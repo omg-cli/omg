@@ -447,7 +447,6 @@ impl ErlangManager {
                 return Err(error);
             }
         }
-        make_staged_executable(&version_dir.join("bin/erl"))?;
         let after_setup =
             self.security
                 .prepare_staged("erlang", version, &version_dir, &version_dir)?;
@@ -461,6 +460,10 @@ impl ErlangManager {
             ));
         }
 
+        make_staged_executable(&version_dir.join("bin/erl"))?;
+        let _finished =
+            self.security
+                .prepare_staged("erlang", version, &version_dir, &version_dir)?;
         fs::remove_file(version_dir.join(super::common::INSTALL_PENDING_MARKER))?;
         Ok(())
     }
