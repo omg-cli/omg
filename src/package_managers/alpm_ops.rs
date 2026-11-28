@@ -455,10 +455,9 @@ fn clean_cache_internal(keep_versions: usize, dry_run: bool) -> Result<(usize, u
                 let archive_len = std::fs::metadata(&old).map_or(0, |metadata| metadata.len());
                 freed = freed.saturating_add(archive_len);
                 let signature = old.with_added_extension("sig");
-                if let Ok(metadata) = std::fs::metadata(signature) {
-                    removed += 1;
-                    freed = freed.saturating_add(metadata.len());
-                }
+                let signature_len =
+                    std::fs::metadata(signature).map_or(0, |metadata| metadata.len());
+                freed = freed.saturating_add(signature_len);
             } else {
                 // Only credit bytes that were actually freed; failures are
                 // logged with their cause so callers are not told space was
