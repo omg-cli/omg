@@ -550,9 +550,10 @@ impl HomebrewPackageManager {
 
         let cache_path = Self::binary_cache_path()?;
 
-        // Serialize using rkyv without deep-cloning the formula/cask vectors
-        let data = rkyv::to_bytes::<rkyv::rancor::Error>(&(&cache.formulas, &cache.casks))
-            .context("Failed to serialize cache")?;
+        // Serialize using rkyv
+        let data =
+            rkyv::to_bytes::<rkyv::rancor::Error>(&(cache.formulas.clone(), cache.casks.clone()))
+                .context("Failed to serialize cache")?;
 
         crate::core::safe_ops::atomic_write_file(&cache_path, &data)
             .await
