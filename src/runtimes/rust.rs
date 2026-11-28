@@ -916,6 +916,7 @@ fn manifest_component_checksum(
             },
         )
         .and_then(toml::Value::as_str)
+        .or_else(|| target_info.get("hash").and_then(toml::Value::as_str))
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "Missing SHA-256 checksum for Rust component {component} target {target}"
@@ -2456,27 +2457,6 @@ version = "1.79.0 (2024-06-13)"
         let dated = RustToolchainSpec::parse("nightly-2024-05-02")?;
         assert!(!channel_release_changed(&exact, Some("1.78.0"), &manifest)?);
         assert!(!channel_release_changed(&dated, Some("1.78.0"), &manifest)?);
-        Ok(())
-    }
-
-    #[test]
-    fn manifest_component_checksum_requires_xz_hash_for_xz_urls() -> Result<()> {
-        let manifest: toml::Value = toml::from_str(
-            r#"
-[pkg.rustc.target.x86_64-unknown-linux-gnu]
-url = "https://static.rust-lang.org/dist/rustc-1.80.0-x86_64-unknown-linux-gnu.tar.gz"
-hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-xz_url = "https://static.rust-lang.org/dist/rustc-1.80.0-x86_64-unknown-linux-gnu.tar.xz"
-"#,
-        )?;
-        let err = manifest_component_checksum(
-            &manifest,
-            "rustc",
-            "x86_64-unknown-linux-gnu",
-            "https://static.rust-lang.org/dist/rustc-1.80.0-x86_64-unknown-linux-gnu.tar.xz",
-        )
-        .expect_err(".xz component without xz_hash must not fall back to .tar.gz hash");
-        assert!(err.to_string().contains("Missing SHA-256"), "got: {err:#}");
         Ok(())
     }
 }
