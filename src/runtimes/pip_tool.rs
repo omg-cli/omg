@@ -922,22 +922,23 @@ mod tests {
     }
 
     #[test]
-    fn inspect_wheel_allows_folded_author_email_but_rejects_folded_requires_dist_url() -> Result<()>
-    {
+    fn inspect_wheel_allows_folded_author_email_but_rejects_folded_requires_dist_url() {
         use std::io::Write as _;
 
-        let dir = tempfile::tempdir()?;
-        let write_wheel = |filename: &str, metadata: &str| -> Result<(std::path::PathBuf, Wheel)> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let write_wheel = |filename: &str, metadata: &str| -> (std::path::PathBuf, Wheel) {
             let path = dir.path().join(filename);
-            let mut archive = zip::ZipWriter::new(fs::File::create(&path)?);
-            archive.start_file(
-                "demo-1.0.0.dist-info/METADATA",
-                zip::write::SimpleFileOptions::default(),
-            )?;
-            archive.write_all(metadata.as_bytes())?;
-            archive.finish()?;
-            let digest = artifacts::hash(&fs::read(&path)?);
-            Ok((
+            let mut archive = zip::ZipWriter::new(fs::File::create(&path).expect("create wheel"));
+            let opts = zip::write::SimpleFileOptions::default();
+            archive
+                .start_file("demo-1.0.0.dist-info/METADATA", opts)
+                .expect("start metadata");
+            archive
+                .write_all(metadata.as_bytes())
+                .expect("write metadata");
+            archive.finish().expect("finish wheel");
+            let digest = artifacts::hash(&fs::read(&path).expect("read wheel"));
+            (
                 path,
                 Wheel {
                     name: "demo".to_owned(),
@@ -948,20 +949,19 @@ mod tests {
                     sha256: digest,
                     public: true,
                 },
-            ))
+            )
         };
 
         let (ok_path, ok_wheel) = write_wheel(
             "demo-1.0.0-py3-none-any.whl",
             "Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\nAuthor-email:\n Jane <jane@example.com>\nRequires-Dist: click>=8\n\n",
-        )?;
-        inspect_wheel(&ok_path, &ok_wheel)?;
+        );
+        inspect_wheel(&ok_path, &ok_wheel).expect("folded author email should pass");
 
         let (bad_path, bad_wheel) = write_wheel(
             "demo-1.0.0-py3-none-any.bad.whl",
             "Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\nRequires-Dist:\n dep @ https://evil.example/dep.whl\n\n",
-        )?;
+        );
         assert!(inspect_wheel(&bad_path, &bad_wheel).is_err());
-        Ok(())
     }
 }
