@@ -216,7 +216,7 @@ pub(super) fn srcinfo_version(content: &str) -> Option<String> {
         }
     }
     let prefix = epoch
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && *value != "0")
         .map_or_else(String::new, |value| format!("{value}:"));
     match (pkgver, pkgrel) {
         (Some(v), Some(r)) => Some(format!("{prefix}{v}-{r}")),
@@ -714,6 +714,10 @@ mod tests {
         assert_eq!(
             srcinfo_version("epoch = \npkgver = 1.0"),
             Some("1.0".to_owned())
+        );
+        assert_eq!(
+            srcinfo_version("epoch = 0\npkgver = 1.0\npkgrel = 1"),
+            Some("1.0-1".to_owned())
         );
         assert_eq!(srcinfo_version("pkgname = example"), None);
     }

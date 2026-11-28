@@ -46,6 +46,28 @@ pub fn validate_path_inside(base: &Path, target: &Path) -> Result<PathBuf> {
         .canonicalize()
         .with_context(|| format!("Base directory does not exist: {}", base.display()))?;
 
+    // Reject symlinks (including dangling symlinks, where `exists()` returns false)
+    // before falling back to parent canonicalization.
+    if target
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        let resolved = target.canonicalize().with_context(|| {
+            format!(
+                "Security: Refusing dangling symlink inside base directory: {}",
+                target.display()
+            )
+        })?;
+        if !resolved.starts_with(&base_canonical) {
+            bail!(
+                "Security: Path escapes base directory!\n  Base: {}\n  Target: {}",
+                base_canonical.display(),
+                resolved.display()
+            );
+        }
+        return Ok(resolved);
+    }
+
     // For target, if it exists, canonicalize it. If not, canonicalize parent and append filename.
     let target_canonical = if target.exists() {
         target
@@ -769,5 +791,32 @@ mod tests {
             "production must retain the permission denial: {error:#}"
         );
         assert!(error.to_string().contains("fail"), "got: {error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_path_inside_handles_dangling_escaping_and_internal_symlinks() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let base = temp.path().join("base");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(outside.join("nonexistent"), &dangling).expect("dangling");
+        assert!(validate_path_inside(&base, &dangling).is_err());
+
+        let escaping = base.join("escape");
+        std::os::unix::fs::symlink(&outside, &escaping).expect("escaping");
+        assert!(validate_path_inside(&base, &escaping).is_err());
+
+        let inner_file = base.join("real.txt");
+        std::fs::write(&inner_file, b"ok").expect("inner file");
+        let internal = base.join("link.txt");
+        std::os::unix::fs::symlink(&inner_file, &internal).expect("internal");
+        assert_eq!(
+            validate_path_inside(&base, &internal).expect("internal symlink allowed"),
+            inner_file.canonicalize().expect("canonical inner")
+        );
     }
 }

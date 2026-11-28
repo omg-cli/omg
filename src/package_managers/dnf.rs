@@ -1828,8 +1828,8 @@ impl DnfPackageManager {
             .map(InstalledPackage::as_package)
             .collect();
         let matches_query = |name: &str, summary: &str| {
-            name.to_lowercase().contains(query_lower)
-                || summary.to_lowercase().contains(query_lower)
+            crate::package_managers::types::contains_ignore_case(name, query_lower)
+                || crate::package_managers::types::contains_ignore_case(summary, query_lower)
         };
         // Any matching summary admits the identity. The installed row, or the
         // first repository row for an uninstalled identity, supplies its fields.
