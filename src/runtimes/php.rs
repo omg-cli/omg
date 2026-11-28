@@ -267,19 +267,25 @@ fn find_php_binary(staging: &Path, channel: &str) -> Option<PathBuf> {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_symlink() {
+        for (entry, file_type) in entries
+            .flatten()
+            .filter_map(|entry| entry.file_type().ok().map(|ft| (entry, ft)))
+        {
+            if file_type.is_symlink() {
                 continue;
             }
-            if path.is_dir() {
+            let path = entry.path();
+            if file_type.is_dir() {
                 if depth < MAX_BINARY_SEARCH_DEPTH {
                     stack.push((path, depth + 1));
                 }
-            } else if path.file_name().and_then(|name| name.to_str()) == Some("php") {
-                plain.push((depth, path));
-            } else if path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str()) {
-                versioned.push((depth, path));
+            } else if file_type.is_file() {
+                if path.file_name().and_then(|name| name.to_str()) == Some("php") {
+                    plain.push((depth, path));
+                } else if path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
+                {
+                    versioned.push((depth, path));
+                }
             }
         }
     }

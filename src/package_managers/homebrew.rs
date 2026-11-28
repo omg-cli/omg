@@ -550,10 +550,9 @@ impl HomebrewPackageManager {
 
         let cache_path = Self::binary_cache_path()?;
 
-        // Serialize using rkyv
-        let data =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&(cache.formulas.clone(), cache.casks.clone()))
-                .context("Failed to serialize cache")?;
+        // Serialize using rkyv without deep-cloning the formula/cask vectors
+        let data = rkyv::to_bytes::<rkyv::rancor::Error>(&(&cache.formulas, &cache.casks))
+            .context("Failed to serialize cache")?;
 
         crate::core::safe_ops::atomic_write_file(&cache_path, &data)
             .await
@@ -1324,10 +1323,9 @@ impl PackageManager for HomebrewPackageManager {
                             .and_then(|&idx| cache.casks[idx].version.clone())
                     });
                 if let Some(available_version) = available_version {
-                    let current = parse_version_or_zero(&pkg.version);
-                    let available = parse_version_or_zero(&available_version);
-
-                    if available > current {
+                    if Self::compare_homebrew_versions(&available_version, &pkg.version)
+                        == std::cmp::Ordering::Greater
+                    {
                         updates.push(UpdateInfo {
                             architecture: None,
                             name: pkg.name.clone(),

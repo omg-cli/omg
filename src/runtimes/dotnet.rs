@@ -350,9 +350,10 @@ fn select_sdk_file(files: &[serde_json::Value], rid: &str) -> Option<(String, St
     Some((url, checksum))
 }
 
-/// The extracted tree must expose the `dotnet` host binary at its root.
+/// The extracted tree must expose the `dotnet` host binary at its root as a
+/// regular file (never a symlink).
 fn require_staged_dotnet(binary: &Path) -> Result<()> {
-    if binary.is_file() {
+    if fs::symlink_metadata(binary).is_ok_and(|meta| meta.file_type().is_file()) {
         Ok(())
     } else {
         anyhow::bail!("Installed .NET SDK archive but found no `dotnet` binary inside")
@@ -742,5 +743,19 @@ mod tests {
                 std::env::consts::ARCH
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_staged_dotnet_rejects_symlinks_and_missing_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("dotnet");
+        assert!(require_staged_dotnet(&real).is_err());
+        fs::write(&real, b"#!/bin/sh\n")?;
+        require_staged_dotnet(&real)?;
+        let link = dir.path().join("dotnet-link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert!(require_staged_dotnet(&link).is_err());
+        Ok(())
     }
 }

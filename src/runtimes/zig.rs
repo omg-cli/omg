@@ -247,7 +247,7 @@ async fn stage_zig_tree(download_path: &Path, staging: &Path) -> Result<()> {
             super::common::clear_dir_contents(staging)?;
         }
         extract_tar_xz(download_path, staging, strip).await?;
-        if staging.join("zig").is_file() {
+        if fs::symlink_metadata(staging.join("zig")).is_ok_and(|meta| meta.file_type().is_file()) {
             break;
         }
         if strip == 0 {
