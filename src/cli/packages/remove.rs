@@ -8,8 +8,6 @@ use super::dispatch_backend;
 
 #[cfg(feature = "arch")]
 mod arch;
-#[cfg(feature = "debian")]
-mod debian;
 mod generic;
 
 /// Remove packages.
@@ -178,7 +176,7 @@ async fn remove_dry_run(
         return arch::remove_dry_run(packages, recursive);
     }
     dispatch_backend! {
-        debian: { debian::remove_dry_run(packages).await },
+        debian: { generic::remove_dry_run(packages).await },
         arch: { arch::remove_dry_run(packages, recursive) },
         generic: { generic::remove_dry_run(packages).await },
     }

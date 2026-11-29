@@ -475,42 +475,25 @@ pub fn render_panel(
     use std::fmt::Write as _;
 
     let unicode = crate::cli::style::use_unicode();
-    let colors = crate::cli::style::colors_enabled();
     let (tl, tr, bl, br, ml, mr, h, v) = if unicode {
         ("╭", "╮", "╰", "╯", "├", "┤", "─", "│")
     } else {
         ("+", "+", "+", "+", "+", "+", "-", "|")
     };
-    let border_color = tone.border_color();
-    let paint_border = |text: &str| -> String {
-        if colors {
-            Style::new().foreground(border_color).render(text)
-        } else {
-            text.to_owned()
-        }
-    };
+    let border_style = Style::new().foreground(tone.border_color());
+    let paint_border = |text: &str| border_style.render(text);
 
-    let styled_title = if colors {
-        Style::new()
-            .foreground(tone.title_color())
-            .bold(true)
-            .render(title)
-    } else {
-        title.to_owned()
-    };
+    let styled_title = Style::new()
+        .foreground(tone.title_color())
+        .bold(true)
+        .render(title);
     let header_line = if badge_label.is_empty() {
         styled_title
     } else {
         format!("{} {styled_title}", render_badge(tone, badge_label))
     };
     let body_lines: Vec<String> = body.lines().map(ToOwned::to_owned).collect();
-    let styled_footer = footer.map(|foot| {
-        if colors {
-            Style::new().foreground(Color::Gray).render(foot)
-        } else {
-            foot.to_owned()
-        }
-    });
+    let styled_footer = footer.map(|foot| Style::new().foreground(Color::Gray).render(foot));
 
     let inner_width = panel_inner_width(
         &body_lines,
@@ -664,36 +647,18 @@ pub(crate) fn render_security_review_card(
     let highlighted_details = highlight_security_details(details, critical);
     let mut card = render_panel(tone, badge, title, &highlighted_details, Some(&footer));
 
-    let colors = crate::cli::style::colors_enabled();
     let accent_color = if critical { Color::Red } else { Color::Yellow };
+    let accent_style = Style::new().foreground(accent_color).bold(true);
     let pointer_glyph = if crate::cli::style::use_unicode() {
         "❯"
     } else {
         ">"
     };
-    let pointer = if colors {
-        Style::new()
-            .foreground(accent_color)
-            .bold(true)
-            .render(pointer_glyph)
-    } else {
-        pointer_glyph.to_owned()
-    };
-    let phrase_styled = if colors {
-        Style::new()
-            .foreground(accent_color)
-            .bold(true)
-            .render(phrase)
-    } else {
-        phrase.to_owned()
-    };
-    let cancel_hint = if colors {
-        Style::new()
-            .foreground(Color::Gray)
-            .render("(default: cancel): ")
-    } else {
-        "(default: cancel): ".to_owned()
-    };
+    let pointer = accent_style.render(pointer_glyph);
+    let phrase_styled = accent_style.render(phrase);
+    let cancel_hint = Style::new()
+        .foreground(Color::Gray)
+        .render("(default: cancel): ");
     use std::fmt::Write as _;
     let _ = write!(
         card,
