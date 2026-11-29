@@ -208,7 +208,10 @@ pub fn parse_sources_list_content(content: &str, source_file: &Path) -> Result<V
 
 /// Parse a single source line
 fn parse_source_line(line: &str, source_file: &Path, enabled: bool) -> Option<Repository> {
-    let line = line.trim();
+    let line = line
+        .split_once('#')
+        .map_or(line, |(before, _)| before)
+        .trim();
 
     // Determine type. The type must be a complete word so lines like
     // "debsomething ..." are rejected instead of parsing "something" as URI.
@@ -405,10 +408,13 @@ fn expand_deb822_stanza(stanza: &HashMap<String, String>, source_file: &Path) ->
         .filter(|value| !value.contains('\n'))
         .map(PathBuf::from);
 
-    // Check if enabled
-    let enabled = stanza
-        .get("enabled")
-        .is_none_or(|s| s != "no" && s != "false");
+    // Check if enabled (APT StringToBool is case-insensitive)
+    let enabled = stanza.get("enabled").is_none_or(|s| {
+        !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "no" | "false" | "0" | "off"
+        )
+    });
 
     // Build options map from remaining fields
     let mut options = HashMap::new();
@@ -737,5 +743,24 @@ random text here
             repos[0].options.get("x-notes").map(String::as_str),
             Some("first\nsecond\nthird")
         );
+    }
+
+    #[test]
+    fn inline_comments_and_case_insensitive_deb822_enabled() {
+        let list_repos = parse_sources_list_content(
+            "deb http://deb.debian.org/debian bookworm main contrib # trailing comment\n",
+            Path::new("/etc/apt/sources.list"),
+        )
+        .expect("parse sources.list");
+        assert_eq!(list_repos.len(), 1);
+        assert_eq!(list_repos[0].components, vec!["main", "contrib"]);
+
+        let deb822 = "Types: deb\nURIs: http://example.com\nSuites: stable\nEnabled: No\n\nTypes: deb\nURIs: http://example.com\nSuites: testing\nEnabled: FALSE\n\nTypes: deb\nURIs: http://example.com\nSuites: unstable\nEnabled: Yes\n";
+        let deb822_repos =
+            parse_deb822_content(deb822, Path::new("/t.sources")).expect("parse deb822");
+        assert_eq!(deb822_repos.len(), 3);
+        assert!(!deb822_repos[0].enabled);
+        assert!(!deb822_repos[1].enabled);
+        assert!(deb822_repos[2].enabled);
     }
 }

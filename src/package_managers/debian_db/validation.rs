@@ -88,7 +88,7 @@ fn available_bytes(path: &Path) -> Result<u64> {
 fn verify_package_hash(file_path: &Path, expected_hash: &str, package_name: &str) -> Result<()> {
     let computed_hash = sha256_file(file_path)?;
 
-    if computed_hash != expected_hash {
+    if !computed_hash.eq_ignore_ascii_case(expected_hash) {
         anyhow::bail!(
             "Package verification failed for {}: hash mismatch\n\
             Expected: {}\n\
