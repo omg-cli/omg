@@ -245,10 +245,16 @@ fn hook_env_output(shell: &str, cwd: &Path) -> Result<String> {
     match shell.to_ascii_lowercase().as_str() {
         "bash" | "zsh" => {
             if !additions.is_empty() {
-                let quoted: Vec<String> =
-                    additions.iter().map(|p| posix_single_quoted(p)).collect();
-                let paths = quoted.join(":");
-                let owned = quoted.join(" ");
+                let paths = additions
+                    .iter()
+                    .map(|p| posix_single_quoted(p))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                let owned = additions
+                    .iter()
+                    .map(|path| posix_single_quoted(path))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 writeln!(output, "_OMG_PATH_ADDITIONS=({owned})")?;
                 writeln!(output, "_omg_base=${{_OMG_PATH_BASE-$PATH}}")?;
                 writeln!(
@@ -547,8 +553,16 @@ pub(crate) fn selected_runtime_paths<S: std::hash::BuildHasher>(
                 };
                 path
             }
-            "bun" | "dotnet" => {
-                let Some(path) = resolve_flat_runtime_bin_path(&data_dir, runtime, version)? else {
+            "bun" => {
+                let Some(path) = resolve_bun_bin_path(&data_dir, version)? else {
+                    continue;
+                };
+                path
+            }
+            // .NET SDKs install flat with the `dotnet` host at the version
+            // root, mirroring Bun's layout instead of the `bin/` convention.
+            "dotnet" => {
+                let Some(path) = resolve_dotnet_bin_path(&data_dir, version)? else {
                     continue;
                 };
                 path
@@ -599,21 +613,31 @@ fn resolve_node_bin_path(data_dir: &Path, version: &str) -> Result<Option<PathBu
     nvm_node_bin(normalized)
 }
 
-// Flat-layout runtimes (Bun, .NET SDKs) install binaries directly at the
-// version root instead of a `bin/` subdirectory.
-fn resolve_flat_runtime_bin_path(
-    data_dir: &Path,
-    runtime: &str,
-    version: &str,
-) -> Result<Option<PathBuf>> {
+fn resolve_bun_bin_path(data_dir: &Path, version: &str) -> Result<Option<PathBuf>> {
     let normalized = version.trim_start_matches('v');
-    let versions_dir = data_dir.join("versions").join(runtime);
-    if let Some(path) = flat_version_bin_path(&versions_dir, normalized) {
+    let versions_dir = data_dir.join("versions/bun");
+    if let Some(path) = bun_version_bin_path(&versions_dir, normalized) {
         return Ok(Some(path));
     }
 
     if let Some(resolved) = resolve_installed_version_req(&versions_dir, normalized)?
-        && let Some(path) = flat_version_bin_path(&versions_dir, &resolved)
+        && let Some(path) = bun_version_bin_path(&versions_dir, &resolved)
+    {
+        return Ok(Some(path));
+    }
+
+    Ok(None)
+}
+
+fn resolve_dotnet_bin_path(data_dir: &Path, version: &str) -> Result<Option<PathBuf>> {
+    let normalized = version.trim_start_matches('v');
+    let versions_dir = data_dir.join("versions/dotnet");
+    if let Some(path) = dotnet_version_bin_path(&versions_dir, normalized) {
+        return Ok(Some(path));
+    }
+
+    if let Some(resolved) = resolve_installed_version_req(&versions_dir, normalized)?
+        && let Some(path) = dotnet_version_bin_path(&versions_dir, &resolved)
     {
         return Ok(Some(path));
     }
@@ -695,7 +719,15 @@ fn fish_single_quoted(value: &str) -> String {
     format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-fn flat_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
+fn bun_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
+    crate::core::security::validate_runtime_version(version).ok()?;
+    let path = versions_dir.join(version);
+    (crate::runtimes::common::is_valid_version_dir(&path)
+        && crate::runtimes::common::is_trusted_runtime_bin_dir(&path))
+    .then_some(path)
+}
+
+fn dotnet_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
     crate::core::security::validate_runtime_version(version).ok()?;
     let path = versions_dir.join(version);
     (crate::runtimes::common::is_valid_version_dir(&path)
@@ -2030,7 +2062,7 @@ path = "hostile"
         fs::create_dir_all(dir.path().join("versions/bin")).unwrap();
 
         assert!(node_version_bin_path(&versions_dir, "..").is_none());
-        assert!(flat_version_bin_path(&versions_dir, "..").is_none());
+        assert!(bun_version_bin_path(&versions_dir, "..").is_none());
     }
 
     #[test]
@@ -2078,10 +2110,10 @@ path = "hostile"
         let versions = dir.path().join("dotnet");
         let version = versions.join("9.0.100");
         fs::create_dir_all(&version).unwrap();
-        assert!(flat_version_bin_path(&versions, "9.0.100").is_none());
+        assert!(dotnet_version_bin_path(&versions, "9.0.100").is_none());
 
         mark_test_runtime_complete(&version).unwrap();
-        assert_eq!(flat_version_bin_path(&versions, "9.0.100"), Some(version));
+        assert_eq!(dotnet_version_bin_path(&versions, "9.0.100"), Some(version));
     }
 
     #[test]

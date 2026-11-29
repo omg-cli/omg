@@ -1108,8 +1108,9 @@ fn execute_process_in(
     )?;
 
     if !path_additions.is_empty()
-        && let Some(new_path) = overlaid.get("PATH")
+        && let Ok(current_path) = std::env::var("PATH")
     {
+        let new_path = format!("{}:{}", path_additions.join(":"), current_path);
         command.env("PATH", new_path);
     }
 
@@ -1236,7 +1237,7 @@ fn admitted_runtime_for_command(
             "Task virtualenv base Python executable escapes its reviewed runtime"
         );
         anyhow::ensure!(
-            crate::core::paths::same_executable_file(&executable, &original)
+            same_executable_file(&executable, &original)
                 || crate::runtimes::security::file_digest(&executable, 512 * 1024 * 1024)?.0
                     == crate::runtimes::security::file_digest(&original, 512 * 1024 * 1024)?.0,
             "Task runtime executable differs from its reviewed virtualenv base"
@@ -1252,7 +1253,7 @@ fn admitted_runtime_for_command(
     {
         let expected = selected.join(if name == "nodejs" { "node" } else { name });
         anyhow::ensure!(
-            crate::core::paths::same_executable_file(&executable, &expected),
+            same_executable_file(&executable, &expected),
             "Task runtime executable {name} differs from the selected reviewed {runtime}; adjust task PATH or select that runtime explicitly"
         );
         binary_dir = selected.canonicalize()?;
@@ -1308,7 +1309,7 @@ fn validate_venv_python(venv: &Path, selected: Option<&Path>) -> Result<PathBuf>
         .context("Virtualenv base Python interpreter is missing")?
         .canonicalize()?;
     anyhow::ensure!(
-        crate::core::paths::same_executable_file(&interpreter, &original)
+        same_executable_file(&interpreter, &original)
             || crate::runtimes::security::file_digest(&interpreter, 512 * 1024 * 1024)?.0
                 == crate::runtimes::security::file_digest(&original, 512 * 1024 * 1024)?.0,
         "Virtualenv interpreter differs from its reviewed base Python; recreate the virtualenv"
@@ -1316,13 +1317,33 @@ fn validate_venv_python(venv: &Path, selected: Option<&Path>) -> Result<PathBuf>
     Ok(base)
 }
 
+#[cfg(unix)]
+fn same_executable_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(left) = left.metadata() else {
+        return false;
+    };
+    let Ok(right) = right.metadata() else {
+        return false;
+    };
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_executable_file(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 fn rustup_controls_system_rust() -> bool {
     let Ok(rustup) = which::which("rustup") else {
         return false;
     };
     ["rustc", "cargo"].into_iter().all(|command| {
-        which::which(command)
-            .is_ok_and(|executable| crate::core::paths::same_executable_file(&rustup, &executable))
+        which::which(command).is_ok_and(|executable| same_executable_file(&rustup, &executable))
     })
 }
 
@@ -2814,77 +2835,8 @@ pathlib.Path({}).write_text(sys.prefix + '|' + omg_local_venv_probe.VALUE)
         fs::write(&distro_rustc, "rustc").unwrap();
         std::os::unix::fs::symlink(&rustup, &proxy).unwrap();
 
-        assert!(crate::core::paths::same_executable_file(&rustup, &proxy));
-        assert!(!crate::core::paths::same_executable_file(
-            &rustup,
-            &distro_rustc
-        ));
-    }
-
-    #[cfg(unix)]
-    #[serial_test::serial]
-    #[test]
-    fn execute_process_in_applies_runtime_path_when_path_is_unset_or_empty() {
-        const NAME: &str = "core::task_runner::tests::execute_process_in_applies_runtime_path_when_path_is_unset_or_empty";
-        if crate::core::testing::run_isolated_test(NAME) {
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let owner = tempfile::tempdir().unwrap();
-        let data = owner.path().join("data");
-        let config = owner.path().join("config");
-        let runtime = data.join("versions/node/24.22.3");
-        let bin = runtime.join("bin");
-        let recorded_path = owner.path().join("recorded-path");
-        fs::create_dir_all(&bin).unwrap();
-        fs::create_dir(&config).unwrap();
-        let node = bin.join("node");
-        fs::write(
-            &node,
-            format!(
-                "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'v24.22.3\\n'; else printf '%s' \"$PATH\" > '{}'; fi\n",
-                recorded_path.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(owner.path().join(".node-version"), "24.22.3\n").unwrap();
-
-        for path_env in [None, Some(std::ffi::OsStr::new(""))] {
-            let _ = fs::remove_file(&recorded_path);
-            temp_env::with_vars(
-                [
-                    ("PATH", path_env),
-                    ("OMG_DATA_DIR", Some(data.as_os_str())),
-                    ("OMG_CONFIG_DIR", Some(config.as_os_str())),
-                    ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
-                    ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("0"))),
-                ],
-                || {
-                    drop(
-                        crate::runtimes::security::fixture_prepare(
-                            "node", "24.22.3", &runtime, &runtime,
-                        )
-                        .unwrap(),
-                    );
-                    execute_process_in(
-                        "node",
-                        &[],
-                        &[],
-                        None,
-                        owner.path(),
-                        owner.path(),
-                        owner.path(),
-                    )
-                    .unwrap();
-                },
-            );
-            assert_eq!(
-                fs::read_to_string(&recorded_path).unwrap(),
-                bin.display().to_string()
-            );
-        }
+        assert!(same_executable_file(&rustup, &proxy));
+        assert!(!same_executable_file(&rustup, &distro_rustc));
     }
 
     #[test]

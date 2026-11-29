@@ -20,16 +20,6 @@ static SHARED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         Some(DEFAULT_TIMEOUT),
         DEFAULT_CONNECT_TIMEOUT,
         DEFAULT_READ_TIMEOUT,
-        redirect_policy(),
-    )
-});
-
-static CREDENTIAL_BODY_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    build_client(
-        Some(DEFAULT_TIMEOUT),
-        DEFAULT_CONNECT_TIMEOUT,
-        DEFAULT_READ_TIMEOUT,
-        redirect::Policy::custom(|attempt| attempt.error("refusing to redirect a credential body")),
     )
 });
 
@@ -37,14 +27,8 @@ static CREDENTIAL_BODY_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 ///
 /// Uses `.read_timeout()` to detect stalled downloads - this timeout resets after
 /// each successful read, unlike `.timeout()` which covers the entire request.
-static DOWNLOAD_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    build_client(
-        None,
-        DOWNLOAD_CONNECT_TIMEOUT,
-        DOWNLOAD_READ_TIMEOUT,
-        redirect_policy(),
-    )
-});
+static DOWNLOAD_CLIENT: LazyLock<Client> =
+    LazyLock::new(|| build_client(None, DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT));
 
 fn validate_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
     if previous.len() > MAX_REDIRECTS {
@@ -349,11 +333,10 @@ fn build_client(
     timeout: Option<Duration>,
     connect_timeout: Duration,
     read_timeout: Duration,
-    redirects: redirect::Policy,
 ) -> Client {
     let mut builder = Client::builder()
         .user_agent("omg-package-manager")
-        .redirect(redirects)
+        .redirect(redirect_policy())
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .pool_max_idle_per_host(32)
@@ -431,11 +414,6 @@ pub fn redact_url(raw: &str) -> String {
 #[inline]
 pub fn shared_client() -> &'static Client {
     &SHARED_CLIENT
-}
-
-/// HTTP client for fixed service endpoints that receive credentials in the body.
-pub(super) fn credential_body_client() -> &'static Client {
-    &CREDENTIAL_BODY_CLIENT
 }
 
 /// Shared HTTP client with extended timeouts for large downloads.
@@ -609,12 +587,7 @@ mod tests {
 
         // Read timeout must stay well above the 50ms inter-byte gap so CI
         // scheduling jitter cannot look like a stalled download.
-        let client = build_client(
-            None,
-            Duration::from_secs(1),
-            Duration::from_secs(5),
-            redirect_policy(),
-        );
+        let client = build_client(None, Duration::from_secs(1), Duration::from_secs(5));
         let body = client
             .get(format!("http://{address}"))
             .send()
@@ -996,20 +969,6 @@ mod metadata_limit_tests {
 
     fn metadata_client() -> Client {
         Client::builder().no_proxy().build().unwrap()
-    }
-
-    #[tokio::test]
-    async fn credential_body_client_refuses_temporary_redirect() -> anyhow::Result<()> {
-        let response = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://example.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let fixture = RetryFixture::new(vec![response.to_vec()], false).await?;
-        let error = credential_body_client()
-            .get(&fixture.url)
-            .send()
-            .await
-            .expect_err("credential transport must reject redirects");
-        assert!(error.is_redirect(), "unexpected transport failure: {error}");
-        assert_eq!(fixture.finish().await?.len(), 1);
-        Ok(())
     }
 
     #[test]

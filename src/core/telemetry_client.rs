@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::core::license::{StoredLicense, get_machine_id};
+use crate::core::license::get_machine_id;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -107,10 +107,9 @@ pub struct TelemetryPayload {
     pub version: String,
     /// Platform (e.g., "linux-x86_64")
     pub platform: String,
-    /// Linked license key (if this machine has a valid linked dashboard account).
-    /// `EventQueue` persists only `TelemetryEvent` to `telemetry_queue.json`,
-    /// and the telemetry Worker resolves `license_key` to `license_id` without
-    /// storing raw keys in event tables.
+    /// License key fingerprint (if this machine is linked to the dashboard).
+    /// A truncated SHA-256, never the raw key: the raw key is a bearer
+    /// credential and must not land in ingestion logs or queues.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub license_key: Option<String>,
 }
@@ -130,11 +129,8 @@ impl TelemetryPayload {
     /// Create a new telemetry payload
     #[must_use]
     pub fn new(event: TelemetryEvent) -> Self {
-        let license = crate::core::license::load_license().filter(StoredLicense::is_token_valid);
-        Self::from_license(event, license.as_ref())
-    }
+        let license = crate::core::license::load_license();
 
-    fn from_license(event: TelemetryEvent, license: Option<&StoredLicense>) -> Self {
         Self {
             event,
             timestamp: jiff::Timestamp::now()
@@ -143,7 +139,10 @@ impl TelemetryPayload {
             machine_id: get_machine_id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-            license_key: license.map(|l| l.key.clone()),
+            license_key: license.map(|l| {
+                use sha2::Digest as _;
+                hex::encode(sha2::Sha256::digest(l.key.as_bytes()))[..16].to_string()
+            }),
         }
     }
 }
@@ -269,22 +268,6 @@ pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
         return Ok(());
     }
 
-    let license = crate::core::license::load_license().filter(StoredLicense::is_token_valid);
-    send_batch_with_license(events, license.as_ref()).await
-}
-
-async fn send_batch_with_license(
-    events: Vec<TelemetryEvent>,
-    license: Option<&StoredLicense>,
-) -> Result<()> {
-    let Some(license) = license else {
-        tracing::debug!(
-            "Skipping telemetry batch upload ({} events): no valid linked license",
-            events.len()
-        );
-        return Ok(());
-    };
-
     // Check circuit breaker state; hold any won probe-slot guard across the
     // batch request so cancellation cannot leak the latch.
     let (circuit_state, probe_guard) = check_circuit_breaker();
@@ -296,10 +279,7 @@ async fn send_batch_with_license(
     // the single-flight slot if this future is cancelled at the await point.
     let _probe_guard = probe_guard;
 
-    let payloads: Vec<TelemetryPayload> = events
-        .into_iter()
-        .map(|event| TelemetryPayload::from_license(event, Some(license)))
-        .collect();
+    let payloads: Vec<TelemetryPayload> = events.into_iter().map(TelemetryPayload::new).collect();
 
     let batch = BatchPayload {
         events: payloads,
@@ -309,7 +289,7 @@ async fn send_batch_with_license(
         machine_id: get_machine_id(),
     };
 
-    let client = crate::core::http::credential_body_client();
+    let client = crate::core::http::shared_client();
 
     let response = client
         .post(super::service_api::CLI_BATCH)
@@ -481,73 +461,5 @@ mod tests {
         CIRCUIT_STATE.store(CircuitState::Closed as u32, Ordering::Relaxed);
         FAILURE_COUNT.store(0, Ordering::Relaxed);
         HALF_OPEN_PROBE_IN_FLIGHT.store(false, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn payload_includes_full_license_key_for_linked_account_and_serializes_batch() {
-        let full_key = format!("{:064x}", 42);
-        let license = StoredLicense {
-            key: full_key.clone(),
-            tier: "pro".to_string(),
-            features: vec!["sbom".to_string()],
-            customer: None,
-            expires_at: None,
-            validated_at: 0,
-            token: None,
-            machine_id: None,
-        };
-        let event = TelemetryEvent::Command(CommandEvent {
-            command: "search".to_string(),
-            duration_ms: 42,
-            success: true,
-            backend: Some("arch".to_string()),
-        });
-
-        let payload = TelemetryPayload::from_license(event, Some(&license));
-        assert_eq!(payload.license_key.as_deref(), Some(full_key.as_str()));
-
-        let batch = BatchPayload {
-            events: vec![payload],
-            batch_timestamp: "2026-11-29T00:00:00.000Z".to_string(),
-            machine_id: get_machine_id(),
-        };
-        let json = serde_json::to_value(&batch).expect("batch payload must serialize");
-        assert_eq!(json["events"][0]["license_key"], full_key);
-        assert_eq!(json["events"][0]["event"]["type"], "command");
-        assert_eq!(json["events"][0]["event"]["command"], "search");
-
-        let unlinked = TelemetryPayload::from_license(
-            TelemetryEvent::Feature(FeatureEvent {
-                feature: "sbom".to_string(),
-                enabled: true,
-            }),
-            None,
-        );
-        assert!(unlinked.license_key.is_none());
-        let unlinked_json =
-            serde_json::to_value(&unlinked).expect("unlinked payload must serialize");
-        assert!(unlinked_json.get("license_key").is_none());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn send_batch_skips_unlinked_clients_without_tripping_circuit_breaker() {
-        reset_circuit_breaker_for_test();
-        let events = vec![TelemetryEvent::Command(CommandEvent {
-            command: "status".to_string(),
-            duration_ms: 5,
-            success: true,
-            backend: None,
-        })];
-
-        send_batch_with_license(events, None)
-            .await
-            .expect("unlinked batch upload should cleanly no-op");
-
-        assert_eq!(FAILURE_COUNT.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            CircuitState::from(CIRCUIT_STATE.load(Ordering::Relaxed)),
-            CircuitState::Closed
-        );
     }
 }

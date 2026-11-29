@@ -239,8 +239,6 @@ omg config get telemetry.enabled
 
 Queued events are stored in the user's data directory. The final best-effort network flush can add up to its five-second request timeout. Review [telemetry implementation](../src/core/telemetry.rs) and [client](../src/core/telemetry_client.rs) for the exact collection path.
 
-For opted-in installations with a valid linked dashboard account, CLI telemetry and aggregate usage requests authenticate to the OMG API over HTTPS with the linked license key. The local event queue stores event data without the key. The API records telemetry and usage against an internal license ID.
-
 ## See also
 
 - [Enterprise reports](./enterprise.md).

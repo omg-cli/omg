@@ -97,11 +97,16 @@ fn elevated_user_home() -> Option<PathBuf> {
     }
     elevated_home_from(
         std::env::var("SUDO_USER").ok().as_deref(),
+        std::env::var("SUDO_HOME").ok().as_deref(),
         std::env::var("DOAS_USER").ok().as_deref(),
     )
 }
 
-fn elevated_home_from(sudo_user: Option<&str>, doas_user: Option<&str>) -> Option<PathBuf> {
+fn elevated_home_from(
+    sudo_user: Option<&str>,
+    _sudo_home: Option<&str>,
+    doas_user: Option<&str>,
+) -> Option<PathBuf> {
     elevated_home_from_lookup(sudo_user, doas_user, |user| {
         nix::unistd::User::from_name(user)
             .ok()
@@ -228,32 +233,6 @@ pub fn sibling_binary(name: &str) -> Option<PathBuf> {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
         .filter(|path| path.is_file())
-}
-
-/// Check whether two paths refer to the same underlying executable file.
-///
-/// Returns `None` when either path cannot be inspected (missing, unreadable,
-/// or uncanonicalizable on non-Unix platforms).
-#[must_use]
-pub fn try_same_executable_file(left: &std::path::Path, right: &std::path::Path) -> Option<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let left = left.metadata().ok()?;
-        let right = right.metadata().ok()?;
-        Some(left.dev() == right.dev() && left.ino() == right.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        Some(left.canonicalize().ok()? == right.canonicalize().ok()?)
-    }
-}
-
-/// Return `true` when both paths resolve to the same executable file.
-#[must_use]
-pub fn same_executable_file(left: &std::path::Path, right: &std::path::Path) -> bool {
-    try_same_executable_file(left, right) == Some(true)
 }
 
 /// Daemon data directory. Root daemons use the system data directory.
@@ -522,12 +501,24 @@ pub fn pacman_cache_dirs_result() -> anyhow::Result<Vec<PathBuf>> {
     Ok(vec![root.join("var/cache/pacman/pkg")])
 }
 
+/// Pacman cache root directory (default: /var/cache/pacman).
+#[must_use]
+pub fn pacman_cache_root_dir() -> PathBuf {
+    env_path("OMG_PACMAN_CACHE_ROOT_DIR").unwrap_or_else(|| pacman_root().join("var/cache/pacman"))
+}
+
 #[cfg(feature = "arch")]
 pub fn pacman_cache_root_dir_result() -> anyhow::Result<PathBuf> {
     if let Some(root) = env_path("OMG_PACMAN_CACHE_ROOT_DIR") {
         return require_absolute_pacman_path(root, "OMG_PACMAN_CACHE_ROOT_DIR");
     }
     Ok(pacman_root_result()?.join("var/cache/pacman"))
+}
+
+/// Pacman mirrorlist path (default: /etc/pacman.d/mirrorlist).
+#[must_use]
+pub fn pacman_mirrorlist_path() -> PathBuf {
+    env_path("OMG_PACMAN_MIRRORLIST").unwrap_or_else(|| PathBuf::from("/etc/pacman.d/mirrorlist"))
 }
 
 /// Pacman configuration file path (default: /etc/pacman.conf).
@@ -1251,35 +1242,5 @@ mod tests {
             let local = pacman_local_dir();
             assert_eq!(local, pacman_db_dir().join("local"));
         });
-    }
-
-    #[test]
-    fn try_same_executable_file_distinguishes_links_distinct_and_missing_paths() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let original = dir.path().join("tool");
-        let other = dir.path().join("other");
-        let missing = dir.path().join("missing");
-        std::fs::write(&original, "a").expect("write original");
-        std::fs::write(&other, "b").expect("write other");
-
-        assert_eq!(try_same_executable_file(&original, &original), Some(true));
-        assert!(same_executable_file(&original, &original));
-        assert_eq!(try_same_executable_file(&original, &other), Some(false));
-        assert!(!same_executable_file(&original, &other));
-        assert_eq!(try_same_executable_file(&original, &missing), None);
-        assert!(!same_executable_file(&original, &missing));
-
-        #[cfg(unix)]
-        {
-            let symlink = dir.path().join("tool-symlink");
-            let hardlink = dir.path().join("tool-hardlink");
-            std::os::unix::fs::symlink(&original, &symlink).expect("create symlink");
-            std::fs::hard_link(&original, &hardlink).expect("create hardlink");
-
-            assert_eq!(try_same_executable_file(&original, &symlink), Some(true));
-            assert!(same_executable_file(&original, &symlink));
-            assert_eq!(try_same_executable_file(&original, &hardlink), Some(true));
-            assert!(same_executable_file(&original, &hardlink));
-        }
     }
 }
