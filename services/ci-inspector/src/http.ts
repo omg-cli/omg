@@ -3,7 +3,7 @@ import type { ReadableStreamDefaultReader } from "@cloudflare/workers-types/inde
 
 export type InspectionRequest = Pick<Request, "url" | "method"> & {
   headers: Pick<Headers, "get">;
-  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel"> } | null;
+  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> } | null;
 };
 
 export type InspectorResult = { summary: string; model?: string; usage?: unknown };
