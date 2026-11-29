@@ -400,32 +400,35 @@ impl App {
         (0, 0)
     }
 
+    fn parse_netdev_stats(netdev: &str) -> (u64, u64) {
+        let mut total_rx = 0u64;
+        let mut total_tx = 0u64;
+
+        for line in netdev.lines().skip(2) {
+            let Some((iface, stats)) = line.split_once(':') else {
+                continue;
+            };
+            if iface.trim() == "lo" {
+                continue;
+            }
+            let mut fields = stats.split_whitespace();
+            let (Some(rx), Some(tx)) = (fields.next(), fields.nth(7)) else {
+                continue;
+            };
+            if let (Ok(rx), Ok(tx)) = (rx.parse::<u64>(), tx.parse::<u64>()) {
+                total_rx = total_rx.saturating_add(rx);
+                total_tx = total_tx.saturating_add(tx);
+            }
+        }
+
+        (total_rx, total_tx)
+    }
+
     fn get_network_stats() -> (u64, u64) {
         // Read /proc/net/dev for network stats
-        if let Ok(netdev) = std::fs::read_to_string("/proc/net/dev") {
-            let mut total_rx = 0u64;
-            let mut total_tx = 0u64;
-
-            for line in netdev.lines().skip(2) {
-                let mut fields = line.split_whitespace();
-                let Some(interface) = fields.next() else {
-                    continue;
-                };
-                if interface.starts_with("lo") {
-                    continue;
-                }
-                let (Some(rx), Some(tx)) = (fields.next(), fields.nth(7)) else {
-                    continue;
-                };
-                if let (Ok(rx), Ok(tx)) = (rx.parse::<u64>(), tx.parse::<u64>()) {
-                    total_rx = total_rx.saturating_add(rx);
-                    total_tx = total_tx.saturating_add(tx);
-                }
-            }
-
-            return (total_rx, total_tx);
-        }
-        (0, 0)
+        std::fs::read_to_string("/proc/net/dev")
+            .map(|netdev| Self::parse_netdev_stats(&netdev))
+            .unwrap_or((0, 0))
     }
 
     pub async fn search_packages(query: &str) -> Result<Vec<crate::package_managers::SyncPackage>> {
@@ -1134,5 +1137,22 @@ mod tests {
         // Returning to Packages starts clean.
         app.handle_key(KeyCode::Tab);
         assert_eq!(app.current_tab, Tab::Team);
+    }
+
+    #[test]
+    fn parse_netdev_stats_handles_unspaced_colon_and_loopback() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999   100    0    0    0     0          0         0 88888888   100    0    0    0     0       0          0
+enp0s31f6:123456789012  98765  0  0  0  0  0  0  55555555555  43210  0  0  0  0  0  0
+  lo0:   1000    10    0    0    0     0          0         0    2000    20    0    0    0     0       0          0
+malformed line without colon
+short: 1 2 3
+";
+        assert_eq!(
+            App::parse_netdev_stats(sample),
+            (123_456_789_012 + 1000, 55_555_555_555 + 2000)
+        );
     }
 }

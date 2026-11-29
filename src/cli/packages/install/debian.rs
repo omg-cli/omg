@@ -90,9 +90,6 @@ pub async fn install(packages: &[String]) -> Result<()> {
         ),
     );
 
-    let pb = modern_ui::modern_spinner("Resolving", "debian packages");
-    modern_ui::finish_clear(&pb);
-
     pm.install(&install_targets).await?;
 
     let labels = packages
