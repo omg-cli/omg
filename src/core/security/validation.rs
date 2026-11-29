@@ -360,6 +360,10 @@ fn validate_version_shape(version: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::VersionPathComponent);
     }
 
+    if version.starts_with('-') {
+        return Err(ValidationError::VersionInvalidChar { character: '-' });
+    }
+
     Ok(())
 }
 
@@ -811,5 +815,17 @@ mod tests {
         assert!(validate_image_ref("a b").is_err());
         assert!(validate_image_ref("../etc/passwd").is_err());
         assert!(validate_image_ref("img/../../etc").is_err());
+    }
+
+    #[test]
+    fn validate_version_rejects_leading_dash() {
+        assert_eq!(
+            validate_version("-1.0"),
+            Err(ValidationError::VersionInvalidChar { character: '-' })
+        );
+        assert_eq!(
+            validate_runtime_version("--flag"),
+            Err(ValidationError::VersionInvalidChar { character: '-' })
+        );
     }
 }
