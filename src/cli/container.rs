@@ -248,8 +248,17 @@ pub fn run(
 
     // SECURITY: Validate image name and container name
     validate_container_ref("image", image)?;
-    if let Some(ref n) = name {
-        validate_container_ref("container", n)?;
+    if let Some(ref n) = name
+        && (n.is_empty()
+            || n.starts_with('-')
+            || n.chars()
+                .any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
+    {
+        execute_cmd(Components::error_with_suggestion(
+            "Invalid container name",
+            "Container names must be alphanumeric with hyphens or underscores only",
+        ))?;
+        anyhow::bail!("Invalid container name");
     }
 
     // Parse user inputs before emitting any UI so malformed env/volume
