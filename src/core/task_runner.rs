@@ -548,9 +548,11 @@ fn needs_arg_separator(command: &str) -> bool {
 }
 
 fn validate_task_name(task_name: &str) -> Result<()> {
-    if task_name
-        .chars()
-        .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | ':' | '.'))
+    if task_name.is_empty()
+        || task_name.starts_with('-')
+        || task_name
+            .chars()
+            .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | ':' | '.'))
     {
         anyhow::bail!("Invalid task name: {task_name}");
     }
@@ -3642,5 +3644,13 @@ var_colon ::= value
     fn mise_ecosystem_resolves_by_name() {
         assert!(Ecosystem::Mise.matches("mise"));
         assert_eq!(Ecosystem::Mise.to_string(), "mise");
+    }
+
+    #[test]
+    fn validate_task_name_rejects_empty_and_option_like_names() {
+        assert!(validate_task_name("build:prod").is_ok());
+        assert!(validate_task_name("").is_err());
+        assert!(validate_task_name("-f").is_err());
+        assert!(validate_task_name("--version").is_err());
     }
 }

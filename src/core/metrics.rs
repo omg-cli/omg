@@ -105,7 +105,8 @@ impl Metrics {
     /// behaviour can be exercised deterministically without sleeping.
     pub(crate) fn record_request_failure_at(&self, now_ms: u64) {
         let start = self.failures_window_start_ms.load(Ordering::Relaxed);
-        if start != FAILURE_WINDOW_UNSET && now_ms.wrapping_sub(start) < FAILURE_HEALTH_WINDOW_MS {
+        if start != FAILURE_WINDOW_UNSET && now_ms.saturating_sub(start) < FAILURE_HEALTH_WINDOW_MS
+        {
             self.failures_in_window.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -121,7 +122,8 @@ impl Metrics {
     /// [`FAILURE_HEALTH_WINDOW_MS`] window ending at `now_ms`.
     pub(crate) fn request_failures_within_window(&self, now_ms: u64) -> u64 {
         let start = self.failures_window_start_ms.load(Ordering::Relaxed);
-        if start == FAILURE_WINDOW_UNSET || now_ms.wrapping_sub(start) >= FAILURE_HEALTH_WINDOW_MS {
+        if start == FAILURE_WINDOW_UNSET || now_ms.saturating_sub(start) >= FAILURE_HEALTH_WINDOW_MS
+        {
             return 0;
         }
         self.failures_in_window.load(Ordering::Relaxed)
@@ -305,5 +307,13 @@ mod tests {
         assert_eq!(metrics.request_failures_within_window(0), 0);
         metrics.record_request_failure_at(0);
         assert_eq!(metrics.request_failures_within_window(0), 1);
+    }
+
+    #[test]
+    fn backward_clock_step_preserves_active_failure_window() {
+        let metrics = Metrics::new();
+        metrics.record_request_failure_at(EPOCH_MS);
+        metrics.record_request_failure_at(EPOCH_MS - 1);
+        assert_eq!(metrics.request_failures_within_window(EPOCH_MS - 1), 2);
     }
 }
