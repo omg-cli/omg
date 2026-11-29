@@ -642,35 +642,6 @@ pub fn get_package_manager() -> anyhow::Result<Arc<dyn PackageManager>> {
 
 // apt exports are available with debian feature
 #[cfg(feature = "debian")]
-pub fn apt_search_sync(query: &str) -> anyhow::Result<Vec<SyncPackage>> {
-    if crate::core::paths::test_mode() {
-        let pm = get_package_manager()?;
-        let results = futures::executor::block_on(pm.search(query))?;
-        return Ok(results
-            .into_iter()
-            .map(|p| SyncPackage {
-                name: p.name,
-                version: p.version,
-                description: p.description,
-                repo: "main".to_string(),
-                download_size: 0,
-                installed: p.installed,
-            })
-            .collect());
-    }
-    apt::search_sync(query)
-}
-
-#[cfg(feature = "debian")]
-pub fn apt_list_explicit() -> anyhow::Result<Vec<String>> {
-    if crate::core::paths::test_mode() {
-        let pm = get_package_manager()?;
-        return futures::executor::block_on(pm.list_explicit());
-    }
-    apt::list_explicit()
-}
-
-#[cfg(feature = "debian")]
 pub use apt::{
     AptPackageManager, get_sync_pkg_info as apt_get_sync_pkg_info,
     get_system_status as apt_get_system_status,

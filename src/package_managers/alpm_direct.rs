@@ -95,26 +95,6 @@ where
     })
 }
 
-/// Get a mutable cached ALPM handle.
-pub fn with_handle_mut<F, R>(f: F) -> Result<R>
-where
-    F: FnOnce(&mut Alpm) -> Result<R>,
-{
-    ALPM_HANDLE.with(|cell| {
-        let current_epoch = CACHE_EPOCH.load(Ordering::Acquire);
-        let mut maybe_handle = cell
-            .try_borrow_mut()
-            .context("Nested ALPM handle access is not supported")?;
-        refresh_cached_handle(&mut maybe_handle, current_epoch)?;
-
-        let handle = &mut maybe_handle
-            .as_mut()
-            .context("ALPM handle initialization failed")?
-            .handle;
-        f(handle)
-    })
-}
-
 /// Invalidate ALPM handles across all threads.
 ///
 /// Increments the global cache epoch, causing all threads to create fresh
