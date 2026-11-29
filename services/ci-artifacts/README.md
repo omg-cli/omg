@@ -56,15 +56,16 @@ do not establish actual GitHub claims, R2 authorization or hosted performance.
 ## Trusted bootstrap
 
 The manual `cloudflare-artifacts.yml` workflow runs only from OMG main in the
-production environment. It installs pinned existing tools, proves direct Rust
+`cloudflare-ci-artifacts` environment. It installs pinned tools, proves direct Rust
 output against a remote seed result, creates small immutable admission markers,
 and deploys this separate Worker. Existing native-controller deployment is not
 called or changed. No replacement parent key is created.
 
 Required existing values are repository secrets `OMG_R2_CACHE_ACCESS_KEY_ID`
 and `OMG_R2_CACHE_SECRET_ACCESS_KEY`, repository variable
-`OMG_R2_CACHE_ACCOUNT_ID`, and production secrets `CLOUDFLARE_ACCOUNT_ID` and
-`CLOUDFLARE_API_TOKEN`. Account IDs must agree. The script streams the existing
+`OMG_R2_CACHE_ACCOUNT_ID`, the environment variable `CLOUDFLARE_ACCOUNT_ID`, and
+the environment secret `CLOUDFLARE_API_TOKEN` with Editor access to the
+`omg-ci-artifacts` Worker. Account IDs must agree. The script streams the existing
 pair into `wrangler secret bulk` on stdin after an offline dry-run and deployment.
 It suppresses child output, reads the final deployment after secret upload, and
 checks source/policy/seed health and unauthenticated refusal. A token scope
