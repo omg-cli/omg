@@ -679,6 +679,11 @@ mod tests {
     #[test]
     fn init_and_golden_path_create_return_err_on_invalid_inputs() {
         let ctx = CliContext { json: false };
+        assert!(validate_team_id("acme/core_team-1").is_ok());
+        assert!(validate_team_id("").is_err());
+        assert!(validate_team_remote("https://gist.github.com/alice/0123abcdef").is_ok());
+        assert!(validate_team_remote("http://gist.github.com/alice/0123abcdef").is_err());
+        assert!(validate_team_remote("https://gist.github.com/").is_err());
         assert!(init("bad team!", None, &ctx).is_err());
         assert!(golden_path::create("", None, None, None, &ctx).is_err());
         assert!(golden_path::create("-flag", None, None, None, &ctx).is_err());

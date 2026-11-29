@@ -133,7 +133,6 @@ fn collect_local_privacy_data_from(
 
 fn write_private_export(path: &Path, contents: &[u8]) -> Result<()> {
     crate::core::safe_ops::atomic_write_file_sync_private(path, contents)
-        .with_context(|| format!("Failed to write private export: {}", path.display()))
 }
 
 fn read_bounded_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
