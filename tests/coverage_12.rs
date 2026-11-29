@@ -698,7 +698,7 @@ fn dockerfile_rust_installs_exact_toolchain_via_rustup() {
     assert!(
         df.contains("-o /tmp/omg-rustup-init.sh")
             && df.contains("https://sh.rustup.rs")
-            && df.contains("sh /tmp/omg-rustup-init.sh -s -- -y --default-toolchain 1.75.0"),
+            && df.contains("sh /tmp/omg-rustup-init.sh -y --default-toolchain 1.75.0"),
         "rustup invocation must pass the requested toolchain verbatim, got:\n{df}"
     );
 }

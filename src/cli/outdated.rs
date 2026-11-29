@@ -6,14 +6,59 @@ use serde::Serialize;
 use crate::cli::tea::{Cmd, UpdateType};
 use crate::core::packages::PackageService;
 use crate::package_managers::get_package_manager;
+use crate::package_managers::types::qualified_package_name;
+
+#[cfg(feature = "fedora")]
+use anyhow::Context;
 
 #[derive(Debug, Serialize)]
 pub struct OutdatedPackage {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
     pub current_version: String,
     pub new_version: String,
     pub update_type: UpdateType,
     pub repo: String,
+    #[cfg(feature = "fedora")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    replaces: Vec<crate::package_managers::dnf::ReplacedRpm>,
+}
+
+impl OutdatedPackage {
+    fn package_label(&self) -> std::borrow::Cow<'_, str> {
+        qualified_package_name(&self.name, self.architecture.as_deref())
+    }
+
+    fn other_update_line(&self) -> String {
+        #[cfg(feature = "fedora")]
+        if !self.replaces.is_empty() {
+            let replaced = self
+                .replaces
+                .iter()
+                .map(|package| {
+                    format!(
+                        "{}.{} {}",
+                        package.name, package.architecture, package.version
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!(
+                "{} {} ({}) replaces {replaced}",
+                self.package_label(),
+                self.new_version,
+                self.repo
+            );
+        }
+        format!(
+            "{} {} → {} ({})",
+            self.package_label(),
+            self.current_version,
+            self.new_version,
+            self.repo
+        )
+    }
 }
 
 struct UpdateGroups<'a> {
@@ -57,10 +102,75 @@ pub async fn run(json: bool) -> Result<()> {
     }
 
     let pm = get_package_manager()?;
+    #[cfg(feature = "fedora")]
+    let fedora = pm.name() == "dnf";
     let service = PackageService::builder(pm).without_history().build()?;
+    #[cfg(feature = "fedora")]
+    let (updates, mut replacement_candidates) = if fedora {
+        tokio::try_join!(
+            service.list_updates(),
+            crate::package_managers::DnfPackageManager::replacement_candidates(),
+        )?
+    } else {
+        (
+            service.list_updates().await?,
+            std::collections::BTreeMap::new(),
+        )
+    };
+    #[cfg(not(feature = "fedora"))]
     let updates = service.list_updates().await?;
 
-    if updates.is_empty() {
+    let mut outdated: Vec<OutdatedPackage> = updates
+        .into_iter()
+        .map(|u| {
+            #[cfg(feature = "fedora")]
+            let replaces = u
+                .architecture
+                .as_ref()
+                .and_then(|arch| replacement_candidates.remove(&(u.name.clone(), arch.clone())))
+                .filter(|candidate| {
+                    candidate.new_version == u.new_version && candidate.repo == u.repo
+                })
+                .map_or_else(Vec::new, |candidate| candidate.replaces);
+            let update_type = classify_update(&u.old_version, &u.new_version);
+            #[cfg(feature = "fedora")]
+            let update_type = if replaces.is_empty() {
+                update_type
+            } else {
+                UpdateType::Unknown
+            };
+            OutdatedPackage {
+                update_type,
+                name: u.name,
+                architecture: u.architecture,
+                current_version: u.old_version,
+                new_version: u.new_version,
+                repo: u.repo,
+                #[cfg(feature = "fedora")]
+                replaces,
+            }
+        })
+        .collect();
+    #[cfg(feature = "fedora")]
+    for ((name, architecture), candidate) in replacement_candidates {
+        let current_version = candidate
+            .replaces
+            .first()
+            .context("DNF replacement candidate has no installed version")?
+            .version
+            .clone();
+        outdated.push(OutdatedPackage {
+            name,
+            architecture: Some(architecture),
+            current_version,
+            new_version: candidate.new_version,
+            update_type: UpdateType::Unknown,
+            repo: candidate.repo,
+            replaces: candidate.replaces,
+        });
+    }
+
+    if outdated.is_empty() {
         if json {
             println!("[]");
         } else {
@@ -69,18 +179,7 @@ pub async fn run(json: bool) -> Result<()> {
         return Ok(());
     }
 
-    let mut outdated: Vec<OutdatedPackage> = updates
-        .into_iter()
-        .map(|u| OutdatedPackage {
-            update_type: classify_update(&u.old_version, &u.new_version),
-            name: u.name,
-            current_version: u.old_version,
-            new_version: u.new_version,
-            repo: u.repo,
-        })
-        .collect();
-
-    outdated.sort_by(|a, b| a.name.cmp(&b.name));
+    outdated.sort_by(|a, b| (&a.name, &a.architecture).cmp(&(&b.name, &b.architecture)));
 
     if json {
         println!("{}", serde_json::to_string_pretty(&outdated)?);
@@ -109,7 +208,10 @@ pub async fn run(json: bool) -> Result<()> {
                 .map(|p| {
                     format!(
                         "{} {} → {} ({})",
-                        p.name, p.current_version, p.new_version, p.repo
+                        p.package_label(),
+                        p.current_version,
+                        p.new_version,
+                        p.repo
                     )
                 })
                 .collect(),
@@ -133,7 +235,14 @@ pub async fn run(json: bool) -> Result<()> {
                 .minor
                 .iter()
                 .take(minor_count)
-                .map(|p| format!("{} {} → {}", p.name, p.current_version, p.new_version))
+                .map(|p| {
+                    format!(
+                        "{} {} → {}",
+                        p.package_label(),
+                        p.current_version,
+                        p.new_version
+                    )
+                })
                 .collect(),
         ));
 
@@ -156,7 +265,14 @@ pub async fn run(json: bool) -> Result<()> {
                 .patch
                 .iter()
                 .take(patch_count)
-                .map(|p| format!("{} {} → {}", p.name, p.current_version, p.new_version))
+                .map(|p| {
+                    format!(
+                        "{} {} → {}",
+                        p.package_label(),
+                        p.current_version,
+                        p.new_version
+                    )
+                })
                 .collect(),
         ));
 
@@ -173,17 +289,12 @@ pub async fn run(json: bool) -> Result<()> {
     if !groups.unknown.is_empty() {
         let unknown_shown = groups.unknown.len().min(15);
         commands.push(Cmd::card(
-            "Other Updates (unclassified versions)".to_string(),
+            "Other Updates".to_string(),
             groups
                 .unknown
                 .iter()
                 .take(unknown_shown)
-                .map(|package| {
-                    format!(
-                        "{} {} → {} ({})",
-                        package.name, package.current_version, package.new_version, package.repo
-                    )
-                })
+                .map(|package| package.other_update_line())
                 .collect(),
         ));
         if groups.unknown.len() > 15 {
@@ -230,16 +341,46 @@ mod tests {
     fn unknown_versions_remain_visible_in_output_groups() {
         let packages = vec![OutdatedPackage {
             name: "rolling-package".to_string(),
+            architecture: None,
             current_version: "release-a".to_string(),
             new_version: "release-b".to_string(),
             update_type: UpdateType::Unknown,
             repo: "custom".to_string(),
+            #[cfg(feature = "fedora")]
+            replaces: Vec::new(),
         }];
 
         let groups = group_updates(&packages);
 
         assert_eq!(groups.unknown.len(), 1);
         assert_eq!(groups.total(), packages.len());
+        assert_eq!(groups.unknown[0].package_label(), "rolling-package");
+        assert!(
+            serde_json::to_value(groups.unknown[0])
+                .expect("JSON package without an architecture")
+                .get("architecture")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn multilib_rows_keep_their_names_in_json_and_distinct_terminal_labels() {
+        for (architecture, label) in [("i686", "lib.i686"), ("x86_64", "lib.x86_64")] {
+            let package = OutdatedPackage {
+                name: "lib".into(),
+                architecture: Some(architecture.into()),
+                current_version: "1-1".into(),
+                new_version: "2-1".into(),
+                update_type: UpdateType::Unknown,
+                repo: "updates".into(),
+                #[cfg(feature = "fedora")]
+                replaces: Vec::new(),
+            };
+            assert_eq!(package.package_label(), label);
+            let row = serde_json::to_value(package).expect("multilib update row");
+            assert_eq!(row["name"], "lib");
+            assert_eq!(row["architecture"], architecture);
+        }
     }
 
     #[test]

@@ -157,6 +157,7 @@ pub fn get_update_list() -> Result<Vec<UpdateInfo>> {
         return Ok(updates
             .into_iter()
             .map(|update| UpdateInfo {
+                architecture: None,
                 name: update.name,
                 old_version: update.old_version.to_string(),
                 new_version: update.new_version.to_string(),
@@ -210,6 +211,7 @@ pub(crate) fn collect_updates(alpm: &alpm::Alpm) -> Result<Vec<UpdateInfo>> {
                 == std::cmp::Ordering::Greater
         {
             updates.push(UpdateInfo {
+                architecture: None,
                 name: name.to_string(),
                 old_version: local_ver_str.to_string(),
                 new_version: sync_pkg.version().to_string(),
@@ -460,7 +462,7 @@ fn clean_cache_internal(keep_versions: usize, dry_run: bool) -> Result<(usize, u
                 // Only credit bytes that were actually freed; failures are
                 // logged with their cause so callers are not told space was
                 // reclaimed when it was not.
-                freed += remove_cache_file_and_signature(&old, &mut removed);
+                freed = freed.saturating_add(remove_cache_file_and_signature(&old, &mut removed));
             }
         }
     }
@@ -2358,6 +2360,7 @@ struct UnknownArchiveAcknowledgement {
 fn confirm_advisory_prompt(
     details: &str,
     digest: &str,
+    kind: crate::core::security::advisory_review::AdvisoryReviewKind,
     invoking_uid: u32,
     signals: &AdmissionSignals,
 ) -> Result<()> {
@@ -2369,7 +2372,7 @@ fn confirm_advisory_prompt(
         "{details}\nArch advisory source: {}\n",
         crate::core::security::vulnerability::ARCH_UPSTREAM_URL
     );
-    crate::core::privilege::confirm_security_review(&details, digest, invoking_uid, &|| {
+    crate::core::privilege::confirm_security_review(&details, digest, kind, invoking_uid, &|| {
         signals.check()
     })
 }
@@ -2378,6 +2381,7 @@ fn confirm_advisory_prompt(
 fn confirm_advisory_prompt(
     _details: &str,
     _digest: &str,
+    _kind: crate::core::security::advisory_review::AdvisoryReviewKind,
     _invoking_uid: u32,
     _signals: &AdmissionSignals,
 ) -> Result<()> {
@@ -2427,7 +2431,13 @@ fn confirm_unknown_archives(
     signals: &AdmissionSignals,
 ) -> Result<UnknownArchiveAcknowledgement> {
     let prompt = unknown_archives_prompt(packages, digest, invoking_uid)?;
-    confirm_advisory_prompt(&prompt, digest, invoking_uid, signals)?;
+    confirm_advisory_prompt(
+        &prompt,
+        digest,
+        crate::core::security::advisory_review::AdvisoryReviewKind::CoverageUnknown,
+        invoking_uid,
+        signals,
+    )?;
     Ok(UnknownArchiveAcknowledgement {
         batch_digest: digest.to_owned(),
         invoking_uid,
@@ -2637,6 +2647,7 @@ impl PreparedAdvisoryAdmission {
             confirm_advisory_prompt(
                 review.details(),
                 review.id(),
+                review.kind(),
                 invoking_uid,
                 signals
                     .as_ref()
@@ -3017,6 +3028,7 @@ mod tests {
         let error = super::confirm_advisory_prompt(
             "SECURITY WARNING: fixture 1.0-1 CVE-2026-12345 https://www.cve.org/CVERecord?id=CVE-2026-12345",
             &"ab".repeat(32),
+            crate::core::security::advisory_review::AdvisoryReviewKind::Advisory,
             crate::core::privilege::invoking_uid()?,
             &signals,
         )

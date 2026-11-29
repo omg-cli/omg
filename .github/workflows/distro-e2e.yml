@@ -39,8 +39,26 @@ env:
   RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
 jobs:
+  scope:
+    name: Distro E2E scope
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      required: ${{ steps.changes.outputs.required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Inspect push scope
+        id: changes
+        run: python3 scripts/ci-change-scope.py --distro-e2e
+
   container-e2e:
     name: "Distro E2E (${{ matrix.distro }} / ${{ matrix.arch }})"
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.required != 'false') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     container:
@@ -49,11 +67,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - distro: arch
-            arch: x86_64
-            runner: ubuntu-24.04
-            image: archlinux:latest@sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6
-            features: "arch,pgp,license"
           - distro: debian
             arch: x86_64
             runner: ubuntu-24.04
@@ -69,11 +82,6 @@ jobs:
             runner: ubuntu-24.04
             image: ubuntu:24.04
             features: "debian,pgp,license"
-          - distro: fedora
-            arch: x86_64
-            runner: ubuntu-24.04
-            image: fedora:latest@sha256:6c75d5bf57cb0fa5aa4b92c6a83c86c791644496d9ac230de7711f5b8ec3b898
-            features: "fedora,pgp,license"
           # Native ARM64 lanes — run directly on GitHub's ubuntu-24.04-arm runner without /dev/kvm!
           - distro: debian
             arch: aarch64
@@ -90,7 +98,7 @@ jobs:
             runner: ubuntu-24.04-arm
             image: fedora:latest@sha256:e402cca673711fee025f9ce21c6c08b1bd25ee26b3c482119c8675fbaaedbc85
             features: "fedora,pgp,license"
-    steps:
+    steps: &distro-smoke-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -187,8 +195,32 @@ jobs:
         shell: bash
         run: sccache --show-stats || true
 
+  # Source changes run Arch and Fedora x86_64 smoke checks in required native CI.
+  native-x86-standalone:
+    name: "Distro E2E (${{ matrix.distro }} / x86_64)"
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: arch
+            arch: x86_64
+            image: archlinux:latest@sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6
+            features: "arch,pgp,license"
+          - distro: fedora
+            arch: x86_64
+            image: fedora:latest@sha256:6c75d5bf57cb0fa5aa4b92c6a83c86c791644496d9ac230de7711f5b8ec3b898
+            features: "fedora,pgp,license"
+    steps: *distro-smoke-steps
+
   systemd-daemon-e2e:
     name: "Native systemd + daemon E2E (Ubuntu x86_64)"
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.required != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -229,7 +261,7 @@ jobs:
           export OMG_DATA_DIR="$state/data"
           export OMG_CONFIG_DIR="$state/config"
           export OMG_CACHE_DIR="$state/cache"
-          export OMG_NO_TELEMETRY=1
+          export OMG_DISABLE_TELEMETRY=1
           ./target/ci/omgd >"$state/omgd.log" 2>&1 &
           DAEMON_PID=$!
           for _ in $(seq 1 30); do

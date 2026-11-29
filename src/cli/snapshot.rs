@@ -2,10 +2,12 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::style;
+use crate::core::env::files::{self, Symlinks};
 use crate::core::env::fingerprint::EnvironmentState;
 use crate::core::paths;
 
@@ -50,24 +52,9 @@ fn load_index() -> Result<SnapshotIndex> {
                 .with_context(|| format!("Failed to inspect snapshot index: {}", path.display()));
         }
     }
-    let content = read_snapshot_file(&path)
-        .with_context(|| format!("Failed to read snapshot index: {}", path.display()))?;
+    let content = files::read_utf8(&path, "snapshot index", Symlinks::Refuse)?;
     serde_json::from_str(&content)
         .with_context(|| format!("Failed to parse snapshot index: {}", path.display()))
-}
-
-/// Read a snapshot-sidecar file, refusing symlinks so a planted link
-/// cannot redirect the read outside the snapshots directory.
-fn read_snapshot_file(path: &PathBuf) -> Result<String> {
-    let is_symlink =
-        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
-    if is_symlink {
-        anyhow::bail!(
-            "Refusing to read snapshot file that is a symlink: {}",
-            path.display()
-        );
-    }
-    Ok(fs::read_to_string(path)?)
 }
 
 fn load_index_for_update() -> Result<(fs::File, SnapshotIndex)> {
@@ -98,9 +85,14 @@ fn load_index_for_update() -> Result<(fs::File, SnapshotIndex)> {
     Ok((lock, index))
 }
 
-fn save_index(index: &SnapshotIndex) -> Result<()> {
-    let path = index_path();
-    crate::core::safe_ops::atomic_write_file_sync(&path, serde_json::to_string_pretty(index)?)
+fn encode_index(index: &SnapshotIndex, path: &Path) -> Result<String> {
+    let content = serde_json::to_string_pretty(index)?;
+    files::ensure_size(content.len() as u64, "snapshot index", path)?;
+    Ok(content)
+}
+
+fn save_index(path: &Path, content: String) -> Result<()> {
+    crate::core::safe_ops::atomic_write_file_sync(path, content)
         .with_context(|| format!("Failed to write snapshot index: {}", path.display()))
 }
 
@@ -134,6 +126,21 @@ pub async fn create(message: Option<String>) -> Result<()> {
         state,
     };
 
+    let snapshot_content = serde_json::to_string_pretty(&snapshot)?;
+    files::ensure_size(
+        snapshot_content.len() as u64,
+        "snapshot file",
+        &snapshot_path,
+    )?;
+    index.snapshots.push(SnapshotMeta {
+        id: id.clone(),
+        message: message.clone(),
+        created_at: snapshot.created_at,
+        hash: snapshot.state.hash.clone(),
+    });
+    let index_path = index_path();
+    let index_content = encode_index(&index, &index_path)?;
+
     // Save snapshot file. Claim the path with a hard link instead of
     // `persist` rename: link fails with AlreadyExists when another `create`
     // wins the race, so the non-overwrite guarantee holds atomically.
@@ -143,7 +150,7 @@ pub async fn create(message: Option<String>) -> Result<()> {
         let dir = snapshots_dir();
         let mut temp = tempfile::NamedTempFile::new_in(&dir)
             .with_context(|| format!("Failed to stage snapshot in {}", dir.display()))?;
-        temp.write_all(serde_json::to_string_pretty(&snapshot)?.as_bytes())
+        temp.write_all(snapshot_content.as_bytes())
             .with_context(|| format!("Failed to write snapshot: {}", snapshot_path.display()))?;
         temp.as_file()
             .sync_all()
@@ -161,13 +168,12 @@ pub async fn create(message: Option<String>) -> Result<()> {
         }
     }
 
-    index.snapshots.push(SnapshotMeta {
-        id: id.clone(),
-        message: message.clone(),
-        created_at: snapshot.created_at,
-        hash: snapshot.state.hash.clone(),
-    });
-    save_index(&index)?;
+    save_index(&index_path, index_content).with_context(|| {
+        format!(
+            "Could not confirm the index update for snapshot '{id}'. \
+             Recover the saved snapshot with `omg snapshot restore {id}`"
+        )
+    })?;
 
     println!("  {} Snapshot created!", style::positive("✓"));
     println!("  ID: {}", style::accent(&id));
@@ -233,7 +239,10 @@ pub fn list() -> Result<()> {
 /// Restore a snapshot
 pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
     // SECURITY: Validate snapshot ID
-    if id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+    if id.is_empty()
+        || id.starts_with('-')
+        || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')
+    {
         anyhow::bail!("Invalid snapshot ID: {id}");
     }
 
@@ -254,31 +263,60 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         anyhow::bail!("Snapshot '{id}' not found");
     }
 
-    let content = read_snapshot_file(&snapshot_path)
-        .with_context(|| format!("Failed to read snapshot file: {}", snapshot_path.display()))?;
+    let content = files::read_utf8(&snapshot_path, "snapshot file", Symlinks::Refuse)?;
     let snapshot: Snapshot = serde_json::from_str(&content)
         .with_context(|| format!("Failed to parse snapshot: {}", snapshot_path.display()))?;
+    anyhow::ensure!(
+        snapshot.state.schema_version <= EnvironmentState::SCHEMA_VERSION,
+        "Snapshot '{id}' uses schema {}, which requires a newer omg",
+        snapshot.state.schema_version
+    );
+    anyhow::ensure!(
+        snapshot.state.hash == snapshot.state.calculate_hash(),
+        "Snapshot '{id}' failed its integrity check because the saved checksum does not match"
+    );
 
-    // Capture current state
-    let current = EnvironmentState::capture().await?;
+    for (runtime, target_ver) in &snapshot.state.runtimes {
+        crate::cli::runtimes::validate_restore_version(runtime, target_ver).with_context(|| {
+            format!(
+                "Invalid snapshot runtime '{}'",
+                style::sanitize_terminal_text(runtime)
+            )
+        })?;
+    }
+    crate::cli::packages::validate_install_request(&snapshot.state.packages, false)
+        .context("Invalid snapshot package targets")?;
 
-    // Calculate diff
+    let current = EnvironmentState::capture()
+        .await
+        .context("Failed to inspect the current environment for snapshot restore")?;
+    let runtime_changes: Vec<_> = snapshot
+        .state
+        .runtimes
+        .iter()
+        .filter_map(|(runtime, target_ver)| {
+            let current_ver = current.runtimes.get(runtime);
+            (current_ver != Some(target_ver)).then_some((runtime, current_ver, target_ver))
+        })
+        .collect();
+
+    let current_pkgs: BTreeSet<_> = current.packages.iter().collect();
+    let target_pkgs: BTreeSet<_> = snapshot.state.packages.iter().collect();
+    let to_install: Vec<String> = target_pkgs
+        .difference(&current_pkgs)
+        .map(|s| (*s).clone())
+        .collect();
+    let to_remove: Vec<String> = current_pkgs
+        .difference(&target_pkgs)
+        .map(|s| (*s).clone())
+        .collect();
     println!("  {}", style::emphasis("Changes to apply:"));
     println!();
-
-    // Runtime changes
-    let mut runtime_changes = Vec::new();
-    for (runtime, target_ver) in &snapshot.state.runtimes {
-        let current_ver = current.runtimes.get(runtime);
-        if current_ver != Some(target_ver) {
-            runtime_changes.push((runtime.clone(), current_ver.cloned(), target_ver.clone()));
-        }
-    }
 
     if !runtime_changes.is_empty() {
         println!("  Runtimes:");
         for (runtime, from, to) in &runtime_changes {
-            let from_str = from.as_deref().unwrap_or("(none)");
+            let from_str = from.map_or("(none)", String::as_str);
             println!(
                 "    {} {} → {}",
                 style::caution(&style::sanitize_terminal_text(runtime)),
@@ -288,19 +326,6 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         }
         println!();
     }
-
-    // Package changes
-    let current_pkgs: std::collections::HashSet<_> = current.packages.iter().collect();
-    let target_pkgs: std::collections::HashSet<_> = snapshot.state.packages.iter().collect();
-
-    let to_install: Vec<String> = target_pkgs
-        .difference(&current_pkgs)
-        .map(|s| (*s).clone())
-        .collect();
-    let to_remove: Vec<String> = current_pkgs
-        .difference(&target_pkgs)
-        .map(|s| (*s).clone())
-        .collect();
 
     if !to_install.is_empty() {
         println!("  Packages to install ({}):", to_install.len());
@@ -383,19 +408,25 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
 
     for (runtime, _, target_ver) in &runtime_changes {
         println!("    Switching {runtime} to {target_ver}...");
-        crate::cli::runtimes::restore_version(runtime, target_ver).await?;
+        crate::cli::runtimes::restore_version(runtime, target_ver)
+            .await
+            .with_context(|| {
+                format!("Snapshot '{id}' stopped while switching {runtime} to {target_ver}")
+            })?;
     }
 
-    if has_package_changes {
-        if !to_install.is_empty() {
-            println!("    Installing {} packages...", to_install.len());
-            crate::cli::packages::install(&to_install, true, false, false).await?;
-        }
+    if !to_install.is_empty() {
+        println!("    Installing {} packages...", to_install.len());
+        crate::cli::packages::install(&to_install, true, false, false)
+            .await
+            .context("Snapshot restore stopped while installing packages")?;
+    }
 
-        if !to_remove.is_empty() {
-            println!("    Removing {} packages...", to_remove.len());
-            crate::cli::packages::remove(&to_remove, false, true, false).await?;
-        }
+    if !to_remove.is_empty() {
+        println!("    Removing {} packages...", to_remove.len());
+        crate::cli::packages::remove(&to_remove, false, true, false)
+            .await
+            .context("Snapshot restore stopped while removing packages")?;
     }
 
     println!();
@@ -411,20 +442,38 @@ fn short_hash(hash: &str) -> String {
 /// Delete a snapshot
 pub fn delete(id: &str) -> Result<()> {
     // SECURITY: Validate snapshot ID
-    if id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+    if id.is_empty()
+        || id.starts_with('-')
+        || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')
+    {
         anyhow::bail!("Invalid snapshot ID: {id}");
     }
 
     let (_index_lock, mut index) = load_index_for_update()?;
     let snapshot_path = snapshots_dir().join(format!("{id}.json"));
+    let has_payload = match fs::symlink_metadata(&snapshot_path) {
+        Ok(metadata) => {
+            anyhow::ensure!(!metadata.is_dir(), "Snapshot '{id}' path is a directory");
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let entries_before = index.snapshots.len();
+    index.snapshots.retain(|snapshot| snapshot.id != id);
+    let listed = index.snapshots.len() != entries_before;
+    anyhow::ensure!(has_payload || listed, "Snapshot '{id}' not found");
 
-    if !snapshot_path.exists() {
-        anyhow::bail!("Snapshot '{id}' not found");
+    // Commit the index first so a failed write cannot discard the saved file.
+    if listed {
+        let index_path = index_path();
+        let index_content = encode_index(&index, &index_path)?;
+        save_index(&index_path, index_content)?;
     }
-
-    fs::remove_file(&snapshot_path)?;
-    index.snapshots.retain(|s| s.id != id);
-    save_index(&index)?;
+    if has_payload {
+        fs::remove_file(&snapshot_path)?;
+        crate::core::safe_ops::sync_parent_directory_sync(&snapshot_path)?;
+    }
 
     println!(
         "{} Deleted snapshot {}",
@@ -475,5 +524,13 @@ mod tests {
     fn timestamps_render_as_compact_strings_or_unknown() {
         assert_eq!(format_timestamp(0).len(), 16);
         assert_eq!(format_timestamp(i64::MAX), "unknown");
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_empty_and_option_like_snapshot_ids() {
+        assert!(restore("", true, false).await.is_err());
+        assert!(restore("-flag", true, false).await.is_err());
+        assert!(delete("").is_err());
+        assert!(delete("-flag").is_err());
     }
 }

@@ -1,5 +1,7 @@
 //! Shared package manager types
 
+use std::borrow::Cow;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct PackageStatus {
     pub total: usize,
@@ -116,6 +118,23 @@ impl SecurityPackage {
             .map_or((&self.name, &self.version), |(name, version)| {
                 (name.as_str(), version.as_str())
             })
+    }
+}
+
+/// Installed software metadata used by the system SBOM.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SbomPackage {
+    pub package: SecurityPackage,
+    /// Vendor declared in the installed RPM header.
+    pub rpm_vendor: Option<String>,
+}
+
+impl From<SecurityPackage> for SbomPackage {
+    fn from(package: SecurityPackage) -> Self {
+        Self {
+            package,
+            rpm_vendor: None,
+        }
     }
 }
 
@@ -903,7 +922,20 @@ pub struct PackageInfo {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UpdateInfo {
     pub name: String,
+    /// Architecture of the available build when the backend supplies it.
+    #[serde(default)]
+    pub architecture: Option<String>,
     pub old_version: String,
     pub new_version: String,
     pub repo: String,
+}
+
+pub(crate) fn qualified_package_name<'a>(
+    name: &'a str,
+    architecture: Option<&str>,
+) -> Cow<'a, str> {
+    match architecture {
+        Some(architecture) => Cow::Owned(format!("{name}.{architecture}")),
+        None => Cow::Borrowed(name),
+    }
 }

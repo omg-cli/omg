@@ -24,6 +24,100 @@ def step_script(block, name):
 
 
 class ReleaseWorkflowBoundaryTests(unittest.TestCase):
+    def replay_r2_publication(self, failure='none', workflow=None):
+        if workflow is None:
+            workflow = (WORKFLOWS / 'release.yml').read_text(encoding='utf-8')
+        job = job_block(workflow, 'sync-r2')
+        mirror = step_script(job, 'Upload release artifacts to R2')
+        if '      - name: Verify round-trip integrity of uploaded objects\n' in job:
+            mirror += '\n' + step_script(job, 'Verify round-trip integrity of uploaded objects')
+        script = 'set -euo pipefail\n' + mirror + '\n' + step_script(job, 'Upload latest-version marker')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / 'release'
+            release.mkdir()
+            scratch = root / 'scratch'
+            scratch.mkdir()
+            objects = root / 'objects'
+            objects.mkdir()
+            expected = {}
+            for target in ('x86_64-linux-arch', 'x86_64-linux-debian', 'x86_64-linux-debian-trixie',
+                           'x86_64-linux-ubuntu', 'x86_64-linux-fedora', 'aarch64-darwin'):
+                archive = f'omg-v1.2.3-{target}.tar.gz'
+                expected[archive] = target.encode()
+                expected[archive + '.sha256'] = f'checksum for {archive}'.encode()
+            for name, data in expected.items():
+                (release / name).write_bytes(data)
+            (root / 'install.sh').write_bytes(b'installer fixture\n')
+
+            wrangler = root / '.github/deps/release-tools/node_modules/.bin/wrangler'
+            wrangler.parent.mkdir(parents=True)
+            wrangler.write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                if [[ "$1" == --version ]]; then
+                  echo '4.153.0'
+                  exit
+                fi
+                [[ "$1 $2" == 'r2 object' && "$4" == omg-releases/* && "$5" == --remote ]]
+                key=${4#omg-releases/}
+                file=${6#--file=}
+                action=$3
+                printf 'begin %s %s\\n' "$action" "$key" >> events
+                trap 'printf "end %s %s\\n" "$action" "$key" >> events' EXIT
+                sleep 0.12
+                if [[ "$key" == omg-v1.2.3-aarch64-darwin.tar.gz ]]; then
+                  [[ "$FAILURE" != "$action" ]] || exit 43
+                fi
+                case "$action" in
+                  put) cp -- "$file" "objects/$key" ;;
+                  get)
+                    cp -- "objects/$key" "$file"
+                    if [[ "$FAILURE" == corrupt && "$key" == omg-v1.2.3-aarch64-darwin.tar.gz ]]; then
+                      printf 'changed bytes' > "$file"
+                    fi ;;
+                  *) exit 42 ;;
+                esac
+                """), encoding='utf-8', newline='\n')
+            wrangler.chmod(0o700)
+            result = subprocess.run(
+                [BASH, '-c', script], cwd=root, env=dict(os.environ, VERSION='1.2.3',
+                    TMPDIR=scratch.as_posix(), FAILURE=failure),
+                capture_output=True, text=True, timeout=20,
+            )
+            events = (root / 'events').read_text(encoding='utf-8').splitlines()
+            return result, events, {path.name: path.read_bytes() for path in objects.iterdir()}, expected
+
+    def test_release_objects_are_verified_in_parallel_before_publishing_the_marker(self):
+        result, events, objects, expected = self.replay_r2_publication()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({key: objects[key] for key in expected}, expected)
+        self.assertEqual(objects['latest-version'], b'1.2.3')
+        marker = events.index('begin put latest-version')
+        active = peak = 0
+        for event in events[:marker]:
+            kind, _, key = event.split()
+            if key in expected:
+                active += 1 if kind == 'begin' else -1
+                peak = max(peak, active)
+        self.assertEqual(active, 0)
+        self.assertEqual(peak, 3)
+        for key in expected:
+            self.assertLess(events.index(f'end put {key}'), events.index(f'end get {key}'))
+            self.assertLess(events.index(f'end get {key}'), marker)
+
+    def test_release_mirror_failure_prevents_installer_and_marker_publication(self):
+        for failure in ('put', 'get', 'corrupt'):
+            with self.subTest(failure=failure):
+                result, events, objects, _ = self.replay_r2_publication(failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('latest-version', objects)
+                self.assertNotIn('install.sh', objects)
+                self.assertCountEqual(
+                    (event.removeprefix('begin ') for event in events if event.startswith('begin ')),
+                    (event.removeprefix('end ') for event in events if event.startswith('end ')),
+                )
+
     def test_published_upgrade_requires_explicit_installer_method(self):
         workflow = (WORKFLOWS / 'release-smoke.yml').read_text(encoding='utf-8')
         script = step_script(job_block(workflow, 'upgrade'),
@@ -84,7 +178,7 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
         self.assertNotIn('needs:', block)
         self.assertIn('uses: ./.github/workflows/authorize-release.yml', legacy)
         self.assertIn('ci-success]', legacy)
-        for platform in ('linux-matrix', 'sandbox-cancellation', 'feature-intersections', 'macos', 'ubuntu'):
+        for platform in ('linux-matrix', 'linux-arch', 'sandbox-cancellation', 'feature-intersections', 'macos', 'ubuntu'):
             self.assertIn(f"needs.{platform}.result == 'success'", legacy)
         self.assertRegex(ci, r'(?m)^      release-candidate:\n        description: [^\n]+\n'
                              r'        type: string\n        default: ""$')
@@ -164,6 +258,7 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
                                'fi\nprintf "%s %s\\n" "$1" "$2" >> lookups\n'
                                'test "$PUSH_CI" = success || exit 1\n'
                                '[ "$3" = --stage-linux ] || exit 2\n'
+                               '[ "$5" = --include-macos ] || exit 2\n'
                                'test "$NATIVE_STAGE" = success\n',
                 }
                 (root / 'scripts').mkdir()
@@ -261,22 +356,73 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
                                  expected_gate)
         self.assertIn("if: inputs.smoke_ci_sha == ''", job_block(release, 'build-macos'))
         self.assertIn("inputs.smoke_ci_sha == ''", job_block(release, 'sync-r2'))
+        self.assertIn("inputs.smoke_ci_macos != true", job_block(release, 'sync-r2'))
 
     def test_reused_linux_bytes_are_matched_before_attesting(self):
         release = (WORKFLOWS / 'release.yml').read_text(encoding='utf-8')
         gate = job_block(release, 'gate-on-ci')
         for distro in ('arch', 'debian', 'debian-trixie', 'ubuntu', 'fedora'):
-            self.assertIn(f'name: {distro}-build\n          path: verified-linux/{distro}-build/', gate)
-            self.assertIn("if: needs.gate-on-ci.outputs.linux-version == ''",
+            self.assertIn(f'name: {distro}-build\n          path: verified-native/{distro}-build/', gate)
+            self.assertIn("if: needs.gate-on-ci.outputs.staged-version == ''",
                           job_block(release, f'build-{distro}'))
         publish = job_block(release, 'release')
         match = 'Match release bytes to verified CI archives'
         self.assertLess(publish.index('Collect and verify exact release files'), publish.index(match))
         self.assertLess(publish.index(match), publish.index('Attest release archives and SBOM'))
         self.assertIn('.source_sha == $sha', step_script(publish, match))
+        self.assertIn('["arch", "debian", "debian-trixie", "fedora", "macos", "ubuntu"]',
+                      step_script(publish, match))
         self.assertIn('sha256sum --strict --check', step_script(publish, match))
-        for state in ('failure', 'cancelled', 'skipped'):
-            self.assertIn(f"!contains(needs.*.result, '{state}')", publish)
+        dependencies = re.search(r'^    needs: \[([^\]]+)\]', publish, re.M)[1].split(', ')
+        condition = publish.split('permissions:', 1)[0]
+        self.assertEqual(re.findall(r"needs\.([\w-]+)\.result == 'success'", condition), dependencies)
+        self.assertNotIn('needs.*.result', condition)
+
+    def test_publish_run_reports_a_skipped_release_or_r2_sync(self):
+        release = (WORKFLOWS / 'release.yml').read_text(encoding='utf-8')
+        completion = job_block(release, 'verify-publication')
+        self.assertIn("inputs.smoke_ci_sha == ''", completion)
+        self.assertIn("inputs.smoke_ci_macos != true", completion)
+        self.assertIn("inputs.dry_run == 'false'", completion)
+        self.assertIn("needs: [release, sync-r2]", completion)
+        script = step_script(completion, 'Require release and mirror completion')
+        for sync_only, publish, sync, expected in (
+            ('false', 'success', 'success', 0), ('false', 'skipped', 'skipped', 1),
+            ('false', 'failure', 'success', 1), ('false', 'success', 'skipped', 1),
+            ('true', 'skipped', 'success', 0), ('true', 'skipped', 'failure', 1),
+        ):
+            with self.subTest(sync_only=sync_only, publish=publish, sync=sync):
+                result = subprocess.run([BASH, '-eu', '-o', 'pipefail', '-c', script], capture_output=True,
+                                        text=True, timeout=5, env=dict(os.environ, SYNC_ONLY=sync_only,
+                                            PUBLISH_RESULT=publish, SYNC_RESULT=sync))
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_archive_stage_requires_macos_for_publication_and_explicit_smoke(self):
+        release = (WORKFLOWS / 'release.yml').read_text(encoding='utf-8')
+        script = step_script(job_block(release, 'gate-on-ci'), 'Stage verified native archives')
+        commands = (
+            'python3() { printf "%s\\n" "$@" > arguments; }\n'
+            'jq() { case "$2" in *fedora*) echo 1.2.3;; *) echo "$MACOS_DIGEST";; esac; }\n'
+        )
+        sha, digest = 'a' * 40, 'b' * 64
+        for smoke, include, value, expected, status in (
+            ('', 'false', digest, True, 0), (sha, 'true', digest, True, 0),
+            (sha, 'false', '', False, 0), ('', 'false', '', True, 1),
+        ):
+            with self.subTest(smoke=smoke, include=include, status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / 'output'
+                env = dict(os.environ, SOURCE_SHA=sha, CI_RUN='123', CI_ATTEMPT='1',
+                           SMOKE_CI_SHA=smoke, SMOKE_CI_MACOS=include, MACOS_DIGEST=value,
+                           GITHUB_OUTPUT=str(output))
+                result = subprocess.run([BASH, '-eu', '-o', 'pipefail', '-c', commands + script],
+                                        cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual('--include-macos' in (root / 'arguments').read_text().splitlines(), expected)
+                if status:
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(output.read_text().splitlines(), ['version=1.2.3', 'macos-sha256=' + value])
 
     def test_every_rebuilt_release_platform_is_smoked_before_publication(self):
         release = (WORKFLOWS / 'release.yml').read_text(encoding='utf-8')
@@ -298,6 +444,10 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
                 self.assertIn(f'name: staged-linux-smoke-{distro}', linux)
         macos = job_block(release, 'smoke-macos')
         self.assertIn('name: macos-build', macos)
+        self.assertIn('needs: [gate-on-ci, build-macos]', macos)
+        self.assertIn("needs.gate-on-ci.result == 'success'", macos)
+        self.assertIn("needs.gate-on-ci.outputs.macos-sha256 != '' && needs.build-macos.result == 'skipped'", macos)
+        self.assertIn("needs.build-macos.result == 'success'", macos)
         self.assertIn('needs.build-macos.outputs.archive_sha256', macos)
         self.assertIn('test "$actual" = "$ARCHIVE_SHA256"', macos)
         self.assertIn('--staged-dir staged-release', macos)

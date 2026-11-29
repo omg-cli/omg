@@ -514,6 +514,7 @@ mod dnf_integration {
                 assert_eq!(actual["name"], info.name);
                 assert_eq!(actual["version"], info.version.to_string());
                 assert_eq!(actual["installed"], false);
+                assert_eq!(actual["source"], "dnf_repository");
             } else {
                 let actual = std::str::from_utf8(&output.stdout)?;
                 assert!(
@@ -523,6 +524,12 @@ mod dnf_integration {
                 assert!(
                     actual.contains(&info.version.to_string()),
                     "missing version: {actual}"
+                );
+                assert!(
+                    actual
+                        .lines()
+                        .any(|line| line.trim() == "Source: Configured DNF repository"),
+                    "missing DNF repository source: {actual}"
                 );
                 assert!(
                     actual
@@ -730,6 +737,11 @@ mod dnf_integration {
             text.contains(&name) && text.contains(&version),
             "native installed metadata absent: {text}"
         );
+        assert!(
+            text.lines()
+                .any(|line| line.trim() == "Source: Installed RPM database"),
+            "missing installed RPM database source: {text}"
+        );
         Ok(())
     }
 
@@ -758,34 +770,69 @@ mod dnf_integration {
     #[test]
     fn full_status_accepts_a_live_fedora_daemon_reply_after_half_a_second() -> Result<()> {
         use omg_lib::daemon::protocol::{
-            Request, Response, ResponseResult, StatusResult, encode_frame, read_frame, split_frame,
-            write_frame,
+            Request, Response, ResponseResult, StatusAdvisorySummary, StatusMetadata, encode_frame,
+            read_frame, split_frame, write_frame,
         };
         use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
         use std::time::{Duration, Instant};
 
-        for args in [&["status", "--json"][..], &["status"][..]] {
+        let rpm = std::process::Command::new("/usr/bin/rpm")
+            .args(["-qa", "--queryformat", "%{NAME}\n"])
+            .output()?;
+        anyhow::ensure!(
+            rpm.status.success(),
+            "native installed package query failed"
+        );
+        let installed_count = std::str::from_utf8(&rpm.stdout)?.lines().count();
+        let observation = DnfPackageManager::new()
+            .installed_catalog_observation()?
+            .context("native RPM inventory could not be observed")?;
+        let fingerprint = observation
+            .rpm_inventory_fingerprint()
+            .context("native RPM inventory fingerprint is missing")?;
+        let mut mismatched_fingerprint = fingerprint;
+        mismatched_fingerprint[0] ^= 1;
+        for (args, inventory_fingerprint) in [
+            (&["status", "--json"][..], fingerprint),
+            (&["status"][..], fingerprint),
+            (&["status"][..], mismatched_fingerprint),
+        ] {
             let home = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")?;
             let socket = home.path().join("omg.sock");
             let listener = UnixListener::bind(&socket)?;
             listener.set_nonblocking(true)?;
+            let mut command = std::process::Command::new("/usr/bin/timeout");
+            command
+                .args(["--kill-after=1s", "8s"])
+                .arg(assert_cmd::cargo::cargo_bin!("omg"))
+                .args(args)
+                .current_dir(home.path())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home.path())
+                .env("XDG_RUNTIME_DIR", home.path())
+                .env("OMG_DISABLE_TELEMETRY", "1")
+                .env("NO_COLOR", "1");
+            if args.contains(&"--json") {
+                let output = command.output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Fedora status JSON failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                assert_eq!(status["total_packages"], installed_count, "{status}");
+                assert_eq!(status["updates_and_orphans_checked"], true, "{status}");
+                assert!(matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
+                continue;
+            }
             let (output, sent) = std::thread::scope(|scope| -> Result<_> {
-                let run = scope.spawn(|| {
-                    std::process::Command::new("/usr/bin/timeout")
-                        .args(["--kill-after=1s", "8s"])
-                        .arg(assert_cmd::cargo::cargo_bin!("omg"))
-                        .args(args)
-                        .current_dir(home.path())
-                        .env_clear()
-                        .env("PATH", "/usr/bin:/bin")
-                        .env("HOME", home.path())
-                        .env("XDG_RUNTIME_DIR", home.path())
-                        .env("OMG_DISABLE_TELEMETRY", "1")
-                        .env("NO_COLOR", "1")
-                        .output()
-                });
+                let run = scope.spawn(move || command.output());
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut stream = loop {
                     match listener.accept() {
@@ -804,19 +851,21 @@ mod dnf_integration {
                 let frame = read_frame(&mut stream)?;
                 let (_, body) = split_frame(&frame)?;
                 let request: Request = bitcode::deserialize(body)?;
-                assert!(matches!(request, Request::Status { .. }), "{request:?}");
+                assert!(
+                    matches!(request, Request::StatusMetadata { .. }),
+                    "{request:?}"
+                );
                 std::thread::sleep(Duration::from_millis(700));
                 let frame = encode_frame(&Response::Success {
                     id: request.id(),
-                    result: ResponseResult::Status(StatusResult {
-                        total_packages: 31_415,
-                        explicit_packages: 76,
-                        orphan_packages: 4,
-                        updates_available: 7,
-                        security_vulnerabilities: 1,
-                        vulnerabilities_scanned: true,
-                        security_unknown_packages: Some(2),
+                    result: ResponseResult::StatusMetadata(StatusMetadata {
                         runtime_versions: vec![("node".into(), "24.25.0".into())],
+                        rpm_advisories: Some(StatusAdvisorySummary {
+                            installed_packages: installed_count,
+                            inventory_fingerprint,
+                            findings: 1,
+                            unknown_packages: 2,
+                        }),
                     }),
                 })?;
                 stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -830,16 +879,16 @@ mod dnf_integration {
                 "{args:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            if args.contains(&"--json") {
-                let status: serde_json::Value = serde_json::from_str(stdout)?;
-                assert_eq!(status["total_packages"], 31_415, "{status}");
-                assert_eq!(status["updates_available"], 7, "{status}");
-            } else {
-                assert!(stdout.contains("31415 packages installed"), "{stdout}");
+            let installed = format!("{installed_count} packages installed");
+            assert!(stdout.contains(&installed), "{stdout}");
+            if inventory_fingerprint == fingerprint {
                 assert!(stdout.contains("1 findings"), "{stdout}");
-                assert!(stdout.contains("24.25.0"), "{stdout}");
-                assert!(stdout.contains("Running"), "{stdout}");
+            } else {
+                assert!(stdout.contains("Advisory coverage unreported"), "{stdout}");
+                assert!(!stdout.contains("1 findings"), "{stdout}");
             }
+            assert!(stdout.contains("24.25.0"), "{stdout}");
+            assert!(stdout.contains("Running"), "{stdout}");
             sent.context("live daemon reply was discarded")?;
         }
         Ok(())
@@ -864,6 +913,7 @@ mod dnf_integration {
         assert_eq!(value["name"], name);
         assert_eq!(value["version"], version);
         assert_eq!(value["installed"], true);
+        assert_eq!(value["source"], "rpm_database");
         Ok(())
     }
 
@@ -997,45 +1047,54 @@ mod dnf_integration {
     }
 
     #[tokio::test]
-    async fn explicit_cli_matches_native_backend_without_a_daemon() -> Result<()> {
+    async fn explicit_cli_reads_native_reasons_without_waiting_for_daemon() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let mut expected = DnfPackageManager::new().list_explicit().await?;
         expected.sort();
         expected.dedup();
-        let binary = assert_cmd::cargo::cargo_bin!("omg");
-        let mut listing = tokio::process::Command::new(binary);
-        listing
-            .args(["--json", "explicit"])
-            .env("OMG_DISABLE_DAEMON", "1")
-            .env("OMG_DISABLE_TELEMETRY", "1")
-            .env("OMG_TEST_MODE", "0")
-            .env_remove("OMG_TEST_DISTRO")
-            .env_remove("OMG_NATIVE_TEST_DATA_DIR");
-        let mut child = spawn_bounded_child(&mut listing)?;
-        let listing = bounded_child_output(&mut child, std::time::Duration::from_mins(1)).await?;
-        assert!(
-            listing.status.success(),
-            "{}",
-            String::from_utf8_lossy(&listing.stderr)
-        );
-        let listing: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
-        assert_eq!(listing["packages"], serde_json::json!(expected));
-        let mut count = tokio::process::Command::new(binary);
-        count
-            .args(["--json", "explicit", "--count"])
-            .env("OMG_DISABLE_DAEMON", "1")
-            .env("OMG_DISABLE_TELEMETRY", "1")
-            .env("OMG_TEST_MODE", "0")
-            .env_remove("OMG_TEST_DISTRO")
-            .env_remove("OMG_NATIVE_TEST_DATA_DIR");
-        let mut child = spawn_bounded_child(&mut count)?;
-        let count = bounded_child_output(&mut child, std::time::Duration::from_mins(1)).await?;
-        assert!(
-            count.status.success(),
-            "{}",
-            String::from_utf8_lossy(&count.stderr)
-        );
-        let count: serde_json::Value = serde_json::from_slice(&count.stdout)?;
-        assert_eq!(count["count"], serde_json::json!(expected.len()));
+        let runtime = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let listener = tokio::net::UnixListener::bind(runtime.path().join("omg.sock"))?;
+        let count = serde_json::json!({ "count": expected.len() });
+        for (arguments, wanted) in [
+            (
+                &["--json", "explicit"][..],
+                serde_json::json!({ "count": expected.len(), "packages": expected }),
+            ),
+            (&["--json", "explicit", "--count"][..], count.clone()),
+            (&["--json", "ec"][..], count),
+            (&["ec"][..], serde_json::json!(expected.len())),
+        ] {
+            let mut command = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("omg"));
+            command
+                .args(arguments)
+                .env("XDG_RUNTIME_DIR", runtime.path())
+                .env_remove("OMG_SOCKET_PATH")
+                .env_remove("OMG_DISABLE_DAEMON")
+                .env("OMG_DISABLE_TELEMETRY", "1")
+                .env("OMG_TEST_MODE", "0")
+                .env_remove("OMG_TEST_DISTRO")
+                .env_remove("OMG_NATIVE_TEST_DATA_DIR");
+            let mut child = spawn_bounded_child(&mut command)?;
+            let output = tokio::select! {
+                biased;
+                connected = listener.accept() => {
+                    let (_connection, _) = connected?;
+                    child.kill().await?;
+                    anyhow::bail!("{arguments:?} contacted the daemon for native DNF reasons");
+                }
+                output = bounded_child_output(&mut child, std::time::Duration::from_mins(1)) => output?,
+            };
+            assert!(
+                output.status.success(),
+                "{arguments:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(value, wanted, "{arguments:?}");
+        }
         Ok(())
     }
 
@@ -1270,6 +1329,50 @@ mod dnf_integration {
     }
 
     #[test]
+    fn why_cli_uses_system_inventory_with_a_separate_user_rpm_database() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let database = home.path().join("rpmdb");
+        let user_config = home.path().join(".config");
+        let user_macros = user_config.join("rpm");
+        std::fs::create_dir(&database)?;
+        std::fs::create_dir_all(&user_macros)?;
+        let initialized = std::process::Command::new("rpm")
+            .arg("--dbpath")
+            .arg(&database)
+            .arg("--initdb")
+            .output()?;
+        assert!(initialized.status.success());
+        let macros = format!("%_dbpath {}\n", database.display());
+        std::fs::write(home.path().join(".rpmmacros"), &macros)?;
+        std::fs::write(user_macros.join("macros"), macros)?;
+        let selector = format!("glibc.{}", std::env::consts::ARCH);
+        let command = |program: &std::ffi::OsStr| {
+            let mut command = std::process::Command::new(program);
+            command
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", &user_config)
+                .env("XDG_STATE_HOME", home.path().join(".local/state"))
+                .env("OMG_DISABLE_DAEMON", "1")
+                .env("NO_COLOR", "1");
+            command
+        };
+        let native = command("rpm".as_ref()).args(["-qa"]).output()?;
+        assert!(native.status.success());
+        assert!(native.stdout.is_empty(), "the user RPM database is empty");
+        let omg = assert_cmd::cargo::cargo_bin!("omg");
+        let result = command(omg.as_os_str()).args(["why", &selector]).output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = std::str::from_utf8(&result.stdout)?;
+        assert!(output.contains("glibc-"));
+        assert!(output.contains("Reason:"));
+        Ok(())
+    }
+
+    #[test]
     fn why_cli_matches_native_reasons_and_reverse_requirements() -> Result<()> {
         let selector = format!("glibc.{}", std::env::consts::ARCH);
         #[expect(
@@ -1428,6 +1531,7 @@ mod dnf_integration {
                 timestamp: timestamp.parse()?,
                 transaction_type: TransactionType::Install,
                 changes: vec![PackageChange {
+                    architecture: None,
                     name: fields[0].to_owned(),
                     old_version: None,
                     new_version: Some(id.to_owned()),
@@ -1440,12 +1544,28 @@ mod dnf_integration {
         let mut previous = transaction("fixture-old", "2026-01-01T00:00:00Z", true)?;
         previous.changes.extend([
             PackageChange {
+                architecture: Some(std::env::consts::ARCH.to_owned()),
+                name: fields[0].to_owned(),
+                old_version: None,
+                new_version: Some("fixture-exact-build".to_owned()),
+                source: "dnf".to_owned(),
+            },
+            PackageChange {
+                architecture: Some("noarch".to_owned()),
+                name: fields[0].to_owned(),
+                old_version: None,
+                new_version: Some("fixture-foreign-build".to_owned()),
+                source: "dnf".to_owned(),
+            },
+            PackageChange {
+                architecture: None,
                 name: fields[0].to_owned(),
                 old_version: None,
                 new_version: Some("fixture-second-build".to_owned()),
                 source: "qa-fixture".to_owned(),
             },
             PackageChange {
+                architecture: None,
                 name: "unrelated-package".to_owned(),
                 old_version: None,
                 new_version: Some("fixture-unrelated-build".to_owned()),
@@ -1468,10 +1588,12 @@ mod dnf_integration {
         assert!(output.contains("failed to install → fixture-failed"));
         assert!(output.contains("installed → fixture-old"));
         assert!(output.contains("installed → fixture-second-build"));
+        assert!(output.contains("installed → fixture-exact-build (dnf)"));
+        assert!(!output.contains("fixture-foreign-build"));
         assert!(!output.contains("fixture-unrelated-build"));
         assert!(output.contains("OMG Transaction History (2)"));
         assert!(output.find("fixture-failed") < output.find("fixture-old"));
-        assert!(output.contains("matched by package name"));
+        assert!(output.contains("architecture unrecorded"));
         assert_eq!(before, std::fs::read(&history_path)?);
         std::fs::write(&history_path, b"invalid history")?;
         let corrupt = invoke(&selector)?;
@@ -2017,8 +2139,29 @@ mod dnf_integration {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        for (row, entry) in rows.iter().zip(&cli) {
+            if !expected.contains(entry) {
+                assert!(
+                    row["replaces"]
+                        .as_array()
+                        .is_some_and(|replaces| !replaces.is_empty()),
+                    "extra update row without outgoing RPMs: {row}"
+                );
+            }
+        }
+        cli.retain(|entry| expected.contains(entry));
         cli.sort();
         assert_eq!(cli, expected, "CLI outdated JSON differs from native DNF");
+        let count = std::process::Command::new(assert_cmd::cargo::cargo_bin!("omg"))
+            .args(["uc", "--json"])
+            .output()?;
+        assert!(
+            count.status.success(),
+            "{}",
+            String::from_utf8_lossy(&count.stderr)
+        );
+        let count: serde_json::Value = serde_json::from_slice(&count.stdout)?;
+        assert_eq!(count["count"], rows.len());
 
         let native_preview = std::process::Command::new("dnf")
             .env("LC_ALL", "C")
@@ -2041,18 +2184,25 @@ mod dnf_integration {
             "native DNF upgrade preview failed: {diagnostics}"
         );
         anyhow::ensure!(!native_plan.is_empty(), "native DNF upgrade plan is empty");
-        let preview = std::process::Command::new(assert_cmd::cargo::cargo_bin!("omg"))
-            .args(["update", "--dry-run", "--yes"])
-            .env("NO_COLOR", "1")
-            .output()?;
-        assert!(
-            preview.status.success(),
-            "{}",
-            String::from_utf8_lossy(&preview.stderr)
-        );
-        let stdout = std::str::from_utf8(&preview.stdout)?;
-        assert!(stdout.contains(native_plan), "{stdout}");
-        assert!(stdout.contains("No changes made (dry run)"), "{stdout}");
+        for flag in ["--dry-run", "--check"] {
+            let preview = std::process::Command::new(assert_cmd::cargo::cargo_bin!("omg"))
+                .args(["update", flag, "--yes"])
+                .env("NO_COLOR", "1")
+                .output()?;
+            assert!(
+                preview.status.success(),
+                "{flag}: {}",
+                String::from_utf8_lossy(&preview.stderr)
+            );
+            let stdout = std::str::from_utf8(&preview.stdout)?;
+            assert!(stdout.contains(native_plan), "{flag}: {stdout}");
+            assert_eq!(
+                stdout.contains("No changes made (dry run)"),
+                flag == "--dry-run",
+                "{flag}: {stdout}"
+            );
+        }
+        assert_eq!(native_query("--installed")?, installed);
         Ok(())
     }
 
@@ -2096,6 +2246,23 @@ mod dnf_rpm_database {
 mod dnf_operations {
     use super::*;
 
+    #[test]
+    fn test_cache_cleanup_preview_declares_downloaded_archives() -> Result<()> {
+        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("omg"))
+            .args(["clean", "--cache", "--dry-run"])
+            .env("NO_COLOR", "1")
+            .output()?;
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains("Clean Preview\n    Downloaded package archives"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Would clear downloaded package archives (dnf clean packages)"));
+        assert!(stdout.contains("No changes made (dry run)"));
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires a disposable VM; installs and removes an orphan fixture"]
     async fn test_orphan_cleanup_history() -> Result<()> {
@@ -2125,6 +2292,7 @@ mod dnf_operations {
         let run = |args: &[&str], answer: &[u8]| -> Result<std::process::Output> {
             let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("omg"))
                 .env("OMG_DATA_DIR", fixture.path())
+                .env("NO_COLOR", "1")
                 .args(args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -2174,9 +2342,10 @@ mod dnf_operations {
             );
             let preview_stdout = String::from_utf8_lossy(&preview.stdout);
             anyhow::ensure!(
-                preview_stdout
-                    .lines()
-                    .any(|line| line.trim() == "Removing:")
+                preview_stdout.contains("Clean Preview\n    Unneeded packages")
+                    && preview_stdout
+                        .lines()
+                        .any(|line| line.trim() == "Removing:")
                     && preview_stdout.lines().any(|line| {
                         line.split_ascii_whitespace()
                             .take(3)
@@ -2184,34 +2353,42 @@ mod dnf_operations {
                     }),
                 "Preview omitted the exact native removal row: {preview_stdout}"
             );
-            let decline = run(&["clean", "--orphans"], b"n\n")?;
-            anyhow::ensure!(
-                decline.status.code() == Some(1) && installed()?,
-                "Native decline did not preserve the fixture"
-            );
-            let declined = history.load()?;
-            anyhow::ensure!(
-                declined.len() == 1 && !declined[0].success && declined[0].changes.is_empty(),
-                "Unexpected decline history: {declined:?}; stderr: {}",
-                String::from_utf8_lossy(&decline.stderr)
-            );
+            for (attempt, answer) in [b"n\n".as_slice(), b"\n"].into_iter().enumerate() {
+                let decline = run(&["clean", "--orphans"], answer)?;
+                anyhow::ensure!(
+                    decline.status.code() == Some(1) && installed()?,
+                    "Native decline did not preserve the fixture for input {answer:?}"
+                );
+                let declined = history.load()?;
+                anyhow::ensure!(
+                    declined.len() == attempt + 1
+                        && declined
+                            .iter()
+                            .all(|entry| !entry.success && entry.changes.is_empty()),
+                    "Unexpected decline history: {declined:?}; stderr: {}",
+                    String::from_utf8_lossy(&decline.stderr)
+                );
+            }
             let accepted = run(&["clean", "--orphans"], b"y\n")?;
             anyhow::ensure!(
                 accepted.status.success() && !installed()?,
                 "Accepted cleanup did not remove the orphan"
             );
+            assert!(
+                std::str::from_utf8(&accepted.stdout)?.contains("Clean\n    Unneeded packages")
+            );
             let records = history.load()?;
             anyhow::ensure!(
-                records.len() == 2
-                    && records[1].success
-                    && records[1].transaction_type == TransactionType::Remove,
+                records.len() == 3
+                    && records[2].success
+                    && records[2].transaction_type == TransactionType::Remove,
                 "Missing cleanup history"
             );
             anyhow::ensure!(
-                records[1].changes.len() == 1
-                    && records[1].changes[0].name == "tree"
-                    && records[1].changes[0].old_version.as_deref() == Some(version)
-                    && records[1].changes[0].new_version.is_none(),
+                records[2].changes.len() == 1
+                    && records[2].changes[0].name == "tree"
+                    && records[2].changes[0].old_version.as_deref() == Some(version)
+                    && records[2].changes[0].new_version.is_none(),
                 "Cleanup history differs from native removal"
             );
             anyhow::ensure!(
@@ -2223,7 +2400,7 @@ mod dnf_operations {
                 "Cache cleanup failed"
             );
             anyhow::ensure!(
-                history.load()?.len() == 2,
+                history.load()?.len() == 3,
                 "Empty or cache cleanup invented package history"
             );
             Ok(())

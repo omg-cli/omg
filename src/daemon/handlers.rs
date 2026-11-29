@@ -10,9 +10,11 @@ use governor::{Quota, RateLimiter};
 
 use super::cache::PackageCache;
 use super::index::PackageIndex;
+#[cfg(feature = "fedora")]
+use super::protocol::StatusAdvisorySummary;
 use super::protocol::{
     DetailedPackageInfo, ExplicitResult, HealthStatus, PackageInfo, Request, RequestId, Response,
-    ResponseResult, SearchResult, StatusResult, UpdateEntry, WirePackageSource, error_codes,
+    ResponseResult, SearchResult, StatusMetadata, StatusResult, WirePackageSource, error_codes,
 };
 use crate::core::metrics::GLOBAL_METRICS;
 use crate::core::security::{AuditEventType, AuditSeverity, audit_log_nonblocking};
@@ -77,6 +79,17 @@ async fn load_observed_index(
     manager: Arc<dyn PackageManager>,
     budget: Arc<tokio::sync::Semaphore>,
 ) -> anyhow::Result<(PackageIndex, Option<Arc<dyn InstalledCatalogObservation>>)> {
+    #[cfg(feature = "fedora")]
+    if let Some((packages, observation)) = manager.observed_package_index().await? {
+        let name_kind = crate::package_managers::SearchNameKind::for_manager(
+            manager.name(),
+            crate::core::paths::test_mode(),
+        );
+        return Ok((
+            PackageIndex::from_packages(packages, name_kind),
+            Some(observation),
+        ));
+    }
     for _ in 0..3 {
         let observation = observe_catalog(Arc::clone(&manager), Arc::clone(&budget), |manager| {
             manager.package_index_observation()
@@ -448,6 +461,19 @@ impl DaemonState {
         }
     }
 
+    #[cfg(feature = "fedora")]
+    async fn observed_rpm_status_is_current(
+        &self,
+        status: &Arc<StatusResult>,
+        observation: Arc<dyn InstalledCatalogObservation>,
+    ) -> bool {
+        self.status_rpm_catalog_is_current(observation).await
+            && self
+                .cache
+                .get_status()
+                .is_some_and(|entry| Arc::ptr_eq(&entry, status))
+    }
+
     /// Rebuild the published index and reincarnate libalpm while owning refresh
     /// serialization through native work and index publication.
     async fn rebuild_production_index(
@@ -513,6 +539,8 @@ impl DaemonState {
             .installed_observation
             .clone();
         match observation {
+            #[cfg(feature = "fedora")]
+            Some(ref observation) if observation.search_index_expired() => Ok(true),
             Some(observation) => Ok(!installed_catalog_is_current(
                 observation,
                 Arc::clone(&self.catalog_observation_budget),
@@ -835,13 +863,30 @@ pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Respon
         };
     }
 
-    if let Request::Search { query, .. } | Request::Suggest { query, .. } = &request {
+    if let Request::Search { id, query, .. } | Request::Suggest { id, query, .. } = &request {
         if query.len() > MAX_QUERY_LENGTH {
             let message = match &request {
                 Request::Suggest { .. } => "Query too long".to_string(),
                 _ => format!("Query too long (max {MAX_QUERY_LENGTH} characters)"),
             };
             return validation_error(request.id(), message);
+        }
+        // These responses are independent of the installed and repository catalogs.
+        let empty_result = match &request {
+            Request::Search { .. } if query.is_empty() => {
+                GLOBAL_METRICS.inc_search_requests();
+                Some(ResponseResult::Search(SearchResult {
+                    packages: Vec::new(),
+                    total: 0,
+                }))
+            }
+            Request::Suggest { limit, .. } if query.is_empty() || *limit == Some(0) => {
+                Some(ResponseResult::Suggest(Vec::new()))
+            }
+            _ => None,
+        };
+        if let Some(result) = empty_result {
+            return Response::Success { id: *id, result };
         }
         if let Err(error) = state.heal_rpm_index_if_changed().await {
             return internal_error(
@@ -897,6 +942,7 @@ pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Respon
         }
         Request::Health { id } => handle_health(&state, id),
         Request::ListUpdates { id } => handle_list_updates(state, id).await,
+        Request::StatusMetadata { id } => handle_status_metadata(&state, id).await,
     }
 }
 
@@ -996,11 +1042,10 @@ async fn handle_debian_search(
     GLOBAL_METRICS.inc_search_requests();
 
     if query.len() > MAX_QUERY_LENGTH {
-        return Response::Error {
+        return validation_error(
             id,
-            code: error_codes::INVALID_PARAMS,
-            message: format!("Query too long (max {MAX_QUERY_LENGTH} characters)"),
-        };
+            format!("Query too long (max {MAX_QUERY_LENGTH} characters)"),
+        );
     }
 
     let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
@@ -1108,15 +1153,6 @@ async fn handle_suggest(
     query: String,
     limit: Option<usize>,
 ) -> Response {
-    // SECURITY: Validate query length
-    if query.len() > MAX_QUERY_LENGTH {
-        return Response::Error {
-            id,
-            code: error_codes::INVALID_PARAMS,
-            message: "Query too long".to_string(),
-        };
-    }
-
     let limit = limit
         .unwrap_or(DEFAULT_SUGGEST_LIMIT)
         .min(MAX_SUGGEST_LIMIT);
@@ -1274,10 +1310,10 @@ async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) ->
                 url: String::new(), // info.url not in Package struct currently
                 size: 0,
                 download_size: 0,
-                repo: if cache_info {
-                    String::new()
+                repo: if !cache_info && info.installed {
+                    super::protocol::DNF_SYSTEM_REPO.into()
                 } else {
-                    "official".into()
+                    String::new()
                 },
                 depends: Vec::new(),
                 licenses: Vec::new(),
@@ -1449,11 +1485,9 @@ async fn handle_status(state: Arc<DaemonState>, id: RequestId) -> Response {
             #[cfg(feature = "fedora")]
             let res = if let Some((cached, observation)) = observed_status
                 && total == cached.total_packages
-                && state.status_rpm_catalog_is_current(observation).await
                 && state
-                    .cache
-                    .get_status()
-                    .is_some_and(|entry| Arc::ptr_eq(&entry, &cached))
+                    .observed_rpm_status_is_current(&cached, observation)
+                    .await
             {
                 StatusResult {
                     security_vulnerabilities: cached.security_vulnerabilities,
@@ -1471,6 +1505,50 @@ async fn handle_status(state: Arc<DaemonState>, id: RequestId) -> Response {
             }
         }
         Err(error) => internal_error(id, format!("Failed to get system status: {error}")),
+    }
+}
+
+#[cfg_attr(
+    not(feature = "fedora"),
+    allow(
+        clippy::unused_async,
+        reason = "RPM observation validation is asynchronous"
+    )
+)]
+async fn handle_status_metadata(state: &DaemonState, id: RequestId) -> Response {
+    GLOBAL_METRICS.inc_status_requests();
+    #[cfg(feature = "fedora")]
+    let rpm_advisories = if state.uses_rpm_catalog()
+        && let Some((cached, observation)) = state.cache.observed_status()
+        && let Some((findings, unknown_packages)) = cached.scanned_vulnerability_summary()
+        && let Some(inventory_fingerprint) = observation.rpm_inventory_fingerprint()
+        && state
+            .observed_rpm_status_is_current(&cached, observation)
+            .await
+    {
+        Some(StatusAdvisorySummary {
+            installed_packages: cached.total_packages,
+            inventory_fingerprint,
+            findings,
+            unknown_packages,
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "fedora"))]
+    let rpm_advisories = None;
+
+    let runtime_versions = state
+        .runtime_versions
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Response::Success {
+        id,
+        result: ResponseResult::StatusMetadata(StatusMetadata {
+            runtime_versions,
+            rpm_advisories,
+        }),
     }
 }
 
@@ -1702,17 +1780,7 @@ async fn handle_list_updates(state: Arc<DaemonState>, id: RequestId) -> Response
 
             Response::Success {
                 id,
-                result: ResponseResult::ListUpdates(
-                    updates
-                        .into_iter()
-                        .map(|update| UpdateEntry {
-                            name: update.name,
-                            old_version: update.old_version,
-                            new_version: update.new_version,
-                            repo: update.repo,
-                        })
-                        .collect(),
-                ),
+                result: ResponseResult::ListUpdates(updates),
             }
         }
         Err(error) => internal_error(id, format!("Failed to list updates: {error}")),
@@ -1949,6 +2017,13 @@ pub(super) mod tests {
                 "inventory unreadable"
             );
             Ok(self.revision.load(Ordering::Acquire) == self.observed)
+        }
+
+        #[cfg(feature = "fedora")]
+        fn rpm_inventory_fingerprint(&self) -> Option<[u8; 32]> {
+            let mut fingerprint = [0; 32];
+            fingerprint[..8].copy_from_slice(&self.observed.to_be_bytes());
+            Some(fingerprint)
         }
     }
 
@@ -2206,6 +2281,15 @@ pub(super) mod tests {
     #[tokio::test]
     async fn fedora_status_drops_scope_when_inventory_changes() -> anyhow::Result<()> {
         let (_directory, state, _, revision, _, _) = mutable_fedora_catalog(true, None)?;
+        let metadata = |state: Arc<DaemonState>| async move {
+            match handle_request(state, Request::StatusMetadata { id: 3 }).await {
+                Response::Success {
+                    id: 3,
+                    result: ResponseResult::StatusMetadata(metadata),
+                } => Ok(metadata),
+                other => anyhow::bail!("Unexpected status metadata response: {other:?}"),
+            }
+        };
         state
             .package_manager
             .install(&["retired-tool.x86_64".to_owned()])
@@ -2239,6 +2323,22 @@ pub(super) mod tests {
         assert_eq!(current.orphan_packages, orphans);
         assert_eq!(current.updates_available, updates);
         assert_eq!(current.scanned_vulnerability_summary(), Some((5, 2)));
+        let advisory = metadata(Arc::clone(&state))
+            .await?
+            .rpm_advisories
+            .context("current inventory should carry its advisory summary")?;
+        assert_eq!(
+            Some(advisory.inventory_fingerprint),
+            observation.rpm_inventory_fingerprint()
+        );
+        assert_eq!(
+            (
+                advisory.installed_packages,
+                advisory.findings,
+                advisory.unknown_packages
+            ),
+            (total, 5, 2)
+        );
 
         revision.fetch_add(1, Ordering::AcqRel);
         let response = handle_request(Arc::clone(&state), Request::Status { id: 2 }).await;
@@ -2251,6 +2351,7 @@ pub(super) mod tests {
         };
         assert_eq!(current.total_packages, total);
         assert_eq!(current.scanned_vulnerability_summary(), None);
+        assert!(metadata(Arc::clone(&state)).await?.rpm_advisories.is_none());
 
         state.cache.clear();
         state
@@ -2672,6 +2773,41 @@ pub(super) mod tests {
                 ..
             }
         ));
+        let Response::Success {
+            result: ResponseResult::Search(empty),
+            ..
+        } = handle_request(
+            Arc::clone(&state),
+            Request::Search {
+                id: 4,
+                query: String::new(),
+                limit: None,
+            },
+        )
+        .await
+        else {
+            panic!("empty search should succeed without reading the package catalog");
+        };
+        assert_eq!(empty.total, 0);
+        assert!(empty.packages.is_empty());
+        for (query, limit) in [("", None), ("retired", Some(0))] {
+            let Response::Success {
+                result: ResponseResult::Suggest(empty),
+                ..
+            } = handle_request(
+                Arc::clone(&state),
+                Request::Suggest {
+                    id: 5,
+                    query: query.into(),
+                    limit,
+                },
+            )
+            .await
+            else {
+                panic!("empty suggestions should succeed without reading the package catalog");
+            };
+            assert!(empty.is_empty());
+        }
         for request in [
             Request::Search {
                 id: 2,
@@ -2757,7 +2893,7 @@ pub(super) mod tests {
                 assert_eq!(info.version, "5.3.9-3", "{query}/{cache_seed}");
                 assert_eq!(info.description, "Installed RPM metadata");
                 assert_eq!(info.source, WirePackageSource::Official);
-                assert_eq!(info.repo, "official");
+                assert_eq!(info.repo, crate::daemon::protocol::DNF_SYSTEM_REPO);
             }
         }
         Ok(())
@@ -2850,7 +2986,7 @@ pub(super) mod tests {
             assert_eq!(info.version, "2.0-2");
             assert_eq!(info.description, "Current available repository metadata");
             assert_eq!(info.source, WirePackageSource::Official);
-            assert_eq!(info.repo, "official");
+            assert!(info.repo.is_empty());
         }
         Ok(())
     }
@@ -2957,6 +3093,7 @@ pub(super) mod tests {
     pub(in crate::daemon) enum PausedLookup {
         Info,
         Explicit,
+        Status,
     }
 
     pub(in crate::daemon) struct PausedInfoBackend {
@@ -3000,7 +3137,14 @@ pub(super) mod tests {
             self.inner.list_installed()
         }
         fn get_status(&self, fast: bool) -> BackendFuture<'_, (usize, usize, usize, usize)> {
-            self.inner.get_status(fast)
+            Box::pin(async move {
+                let result = self.inner.get_status(fast).await;
+                if matches!(self.lookup, PausedLookup::Status) {
+                    self.started.notify_one();
+                    self.resume.notified().await;
+                }
+                result
+            })
         }
         fn list_explicit(&self) -> BackendFuture<'_, Vec<String>> {
             Box::pin(async move {
@@ -3142,6 +3286,9 @@ pub(super) mod tests {
             backend.started.notified(),
         )
         .await?;
+        let counts = tokio::time::timeout(std::time::Duration::from_secs(5), state.status_counts())
+            .await??;
+        assert_eq!(counts, (1, 1, 0, 0));
         backend.inner.remove(&["old-package".into()]).await?;
         backend.inner.set_installed_version("fresh-package", "2")?;
         state.replace_index(
@@ -3965,8 +4112,9 @@ pub(super) mod tests {
     }
 
     #[cfg(feature = "arch")]
-    fn update_entry(name: &str) -> UpdateEntry {
-        UpdateEntry {
+    fn update_entry(name: &str) -> crate::daemon::protocol::UpdateEntry {
+        crate::daemon::protocol::UpdateEntry {
+            architecture: None,
             name: name.to_string(),
             old_version: "1.0".to_string(),
             new_version: "2.0".to_string(),
@@ -4322,6 +4470,54 @@ pub(super) mod tests {
             assert_eq!(result.packages[0].source, WirePackageSource::Official);
             assert_eq!(state.cache.get("tree").unwrap().len(), MAX_SEARCH_LIMIT);
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_suggest_and_debian_search_record_validation_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager: Arc<dyn PackageManager> = Arc::new(
+            crate::package_managers::mock::MockPackageManager::new_in("debian", directory.path()),
+        );
+        let state = Arc::new(
+            DaemonState::new_isolated(directory.path(), PackageIndex::empty(), manager).unwrap(),
+        );
+        let oversized = "x".repeat(MAX_QUERY_LENGTH + 1);
+        let before = GLOBAL_METRICS.snapshot().validation_failures;
+
+        let suggest_resp = handle_request(
+            Arc::clone(&state),
+            Request::Suggest {
+                id: 10,
+                query: oversized.clone(),
+                limit: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            suggest_resp,
+            Response::Error {
+                code: error_codes::INVALID_PARAMS,
+                ..
+            }
+        ));
+
+        let debian_resp = handle_request(
+            state,
+            Request::DebianSearch {
+                id: 11,
+                query: oversized,
+                limit: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            debian_resp,
+            Response::Error {
+                code: error_codes::INVALID_PARAMS,
+                ..
+            }
+        ));
+        assert!(GLOBAL_METRICS.snapshot().validation_failures >= before + 2);
     }
 }
 

@@ -20,9 +20,10 @@ use std::pin::Pin;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::cli::modern_ui::OutputMode;
+use crate::cli::style::sanitize_terminal_diagnostic;
 use crate::core::{Package, PackageSource, is_root};
 use crate::package_managers::PackageManager;
 use crate::package_managers::types::{PackageStatus, UpdateInfo, parse_version_or_zero};
@@ -212,6 +213,10 @@ impl super::InstalledCatalogObservation for RpmInstalledCatalogObservation {
         Ok(self.source.sqlite_path()?.as_ref() == Some(&self.path)
             && self.database.is_current(&self.path))
     }
+
+    fn rpm_inventory_fingerprint(&self) -> Option<[u8; 32]> {
+        Some(self.database.inventory_fingerprint)
+    }
 }
 
 impl RpmDatabaseObservation {
@@ -328,15 +333,22 @@ impl InstalledPackage {
         )
     }
 
+    fn full_nevra(&self) -> String {
+        if self.version.contains(':') {
+            self.nevra()
+        } else {
+            format!(
+                "{}-0:{}-{}.{}",
+                self.name, self.version, self.release, self.architecture
+            )
+        }
+    }
+
     fn matches_selector(&self, selector: &str) -> bool {
         self.name == selector
             || self.identity() == selector
             || self.nevra() == selector
-            || (!self.version.contains(':')
-                && format!(
-                    "{}-0:{}-{}.{}",
-                    self.name, self.version, self.release, self.architecture
-                ) == selector)
+            || (!self.version.contains(':') && self.full_nevra() == selector)
     }
 
     fn as_package(&self) -> Package {
@@ -354,10 +366,17 @@ impl InstalledPackage {
     }
 }
 
+#[derive(Debug)]
 struct AvailablePackage<'a> {
     name: &'a str,
     version: &'a str,
     summary: &'a str,
+}
+
+#[derive(Debug)]
+struct AvailableInfo<'a> {
+    package: AvailablePackage<'a>,
+    repository: &'a str,
 }
 
 impl AvailablePackage<'_> {
@@ -382,21 +401,22 @@ enum RepositoryQuery<'a> {
     InstalledDetails(&'a str),
 }
 
+const REQUIRE_ALL_REPOSITORIES: &str = "--setopt=*.skip_if_unavailable=false";
+const CACHED_UPGRADE_METADATA: &str = "--setopt=cacheonly=metadata";
+
 const UPGRADE_QUERY_ARGS: [&str; 6] = [
     "--quiet",
     "--color=never",
     "--cacheonly",
-    "--setopt=*.skip_if_unavailable=false",
+    REQUIRE_ALL_REPOSITORIES,
     "list",
     "--upgrades",
 ];
 
-const REPOSITORY_REFRESH_ARGS: [&str; 4] = [
-    "--refresh",
-    "--setopt=*.skip_if_unavailable=false",
-    "makecache",
-    "-y",
-];
+const CACHED_UPGRADE_PREVIEW_ARGS: [&str; 3] = ["--cacheonly", REQUIRE_ALL_REPOSITORIES, "upgrade"];
+
+const REPOSITORY_REFRESH_ARGS: [&str; 4] =
+    ["--refresh", REQUIRE_ALL_REPOSITORIES, "makecache", "-y"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstalledSizeQuery<'a> {
@@ -443,6 +463,13 @@ struct NativeTransactionPackage {
     action: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct DnfTransactionPreview {
+    pub(crate) plan: String,
+    pub(crate) diagnostics: String,
+    pub(crate) has_changes: bool,
+}
+
 pub(crate) struct PreparedDnfRemoval {
     directory: tempfile::TempDir,
     packages: Vec<super::types::RemovalPackage>,
@@ -455,7 +482,10 @@ impl PreparedDnfRemoval {
 }
 
 enum DnfAdmission<'a> {
-    InstallOrUpgrade,
+    Install,
+    Upgrade {
+        cached: bool,
+    },
     Remove {
         packages: &'a [String],
         comment: Option<&'a str>,
@@ -509,6 +539,20 @@ struct VersionedPackage {
     architecture: String,
     version: String,
     repository: String,
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+pub(crate) struct ReplacedRpm {
+    pub(crate) name: String,
+    pub(crate) architecture: String,
+    pub(crate) version: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReplacementCandidate {
+    pub(crate) new_version: String,
+    pub(crate) repo: String,
+    pub(crate) replaces: Vec<ReplacedRpm>,
 }
 
 struct PlannedDnfAdvisories;
@@ -648,10 +692,21 @@ impl Default for DnfPackageManager {
 
 impl DnfPackageManager {
     async fn compare_native_evrs(pairs: &[(String, String)]) -> Result<Vec<i32>> {
+        const MAX_INPUT_BYTES: usize = 64 * 1024;
         let mut results = Vec::with_capacity(pairs.len());
-        for chunk in pairs.chunks(128) {
+        let mut pairs = pairs.iter().peekable();
+        while pairs.peek().is_some() {
             let mut input = String::new();
-            for (left, right) in chunk {
+            let mut pair_count = 0;
+            while let Some((left, right)) = pairs.peek() {
+                let pair_bytes = left.len() + right.len() + 2;
+                anyhow::ensure!(
+                    pair_bytes <= MAX_INPUT_BYTES,
+                    "Native RPM comparison input exceeds limit"
+                );
+                if input.len() + pair_bytes > MAX_INPUT_BYTES {
+                    break;
+                }
                 anyhow::ensure!(
                     [left, right]
                         .iter()
@@ -662,11 +717,9 @@ impl DnfPackageManager {
                 input.push('\n');
                 input.push_str(right);
                 input.push('\n');
+                let _ = pairs.next();
+                pair_count += 1;
             }
-            anyhow::ensure!(
-                input.len() <= 64 * 1024,
-                "Native RPM comparison input exceeds limit"
-            );
             let mut command = Self::rpm_query_command()?;
             command.env("OMG_EVR_PAIRS", input).args(["--eval", r#"%{lua:local left=nil; for value in string.gmatch(os.getenv("OMG_EVR_PAIRS"), "[^\n]+") do if left then print(string.format("%d\n",rpm.vercmp(left,value))); left=nil else left=value end end; if left then error("incomplete comparison") end}"#]);
             let output = Self::controlled_query_output(
@@ -688,7 +741,7 @@ impl DnfPackageManager {
                 })
                 .collect::<Result<Vec<_>>>()?;
             anyhow::ensure!(
-                compared.len() == chunk.len(),
+                compared.len() == pair_count,
                 "Incomplete native RPM version comparisons"
             );
             results.extend(compared);
@@ -790,8 +843,7 @@ impl DnfPackageManager {
     pub(crate) async fn prepare_removal(packages: &[String]) -> Result<Option<PreparedDnfRemoval>> {
         Self::validate_package_selectors(packages)?;
         let directory = Self::removal_preview_directory()?;
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command
             .env("LC_ALL", "C")
             .args([
@@ -837,8 +889,7 @@ impl DnfPackageManager {
     ) -> Result<()> {
         // Replay normally loads available repositories. Removal uses only
         // installed packages, and DNF rejects a disable glob with no matches.
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command.args(["repo", "list", "--all", "--json"]);
         let output = Self::query_output(command).await?;
         let repositories: Vec<serde::de::IgnoredAny> =
@@ -876,7 +927,7 @@ impl DnfPackageManager {
         .map(|_| ())
     }
     fn cached_update_args() -> Vec<String> {
-        ["--setopt=cacheonly=metadata", "upgrade", "-y"]
+        [CACHED_UPGRADE_METADATA, "upgrade", "-y"]
             .into_iter()
             .map(str::to_owned)
             .collect()
@@ -986,6 +1037,34 @@ impl DnfPackageManager {
     async fn load_installed_packages(&self) -> Result<Arc<Vec<InstalledPackage>>> {
         let manager = self.cache_handle();
         tokio::task::spawn_blocking(move || manager.load_installed_packages_blocking()).await?
+    }
+
+    pub(crate) async fn status_with_inventory(
+        &self,
+        fast: bool,
+    ) -> Result<(PackageStatus, Option<[u8; 32]>)> {
+        let installed = self.load_installed_packages().await?;
+        let inventory_fingerprint = self
+            .cache_read()
+            .as_ref()
+            .filter(|snapshot| Arc::ptr_eq(&snapshot.packages, &installed))
+            .map(|snapshot| snapshot.observation.inventory_fingerprint);
+        let reasons = Self::current_explicit_package_names(&installed);
+        let (explicit, maintenance) = if fast {
+            (reasons.await?, None)
+        } else {
+            let (explicit, orphans, updates) =
+                tokio::try_join!(reasons, Self::orphan_count(), Self::update_count())?;
+            (explicit, Some((orphans, updates)))
+        };
+        Ok((
+            PackageStatus {
+                total: installed.len(),
+                explicit: explicit.len(),
+                maintenance,
+            },
+            inventory_fingerprint,
+        ))
     }
 
     fn load_installed_packages_blocking(&self) -> Result<Arc<Vec<InstalledPackage>>> {
@@ -1125,12 +1204,75 @@ impl DnfPackageManager {
         Ok(packages)
     }
 
+    fn native_package_command(program: &str) -> Result<std::process::Command> {
+        let mut command = crate::core::privilege::system_command(program)?;
+        // Libdnf loads RPM macros too. Use the same system database as RPM
+        // queries, while retaining DNF's writable user cache and log paths.
+        command.env("HOME", "/").env_remove("XDG_STATE_HOME");
+        if !is_root() {
+            let home = home::home_dir()
+                .filter(|path| path.is_absolute())
+                .context("DNF requires an absolute home directory for user cache and state")?;
+            let state = std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| home.join(".local/state"));
+            command
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .env("XDG_STATE_HOME", state);
+        }
+        Ok(command)
+    }
+
     fn rpm_query_command() -> Result<tokio::process::Command> {
         let mut command =
             tokio::process::Command::from(crate::core::privilege::system_command("rpm")?);
         // Exclude caller macros and preserve the system macro configuration.
         command.env("HOME", "/").env("LC_ALL", "C");
         Ok(command)
+    }
+
+    const RPM_SBOM_QUERY_FORMAT: &str = concat!(
+        "%{NAME:shescape} %|ARCH?{%{ARCH:shescape}}:{''}| %{EPOCHNUM} ",
+        "%{VERSION:shescape} %{RELEASE:shescape} ",
+        "%|VENDOR?{%{VENDOR:shescape}}:{''}| %|LICENSE?{%{LICENSE:shescape}}:{''}|\\n",
+    );
+
+    fn parse_rpm_sbom_inventory(output: &[u8]) -> Result<Vec<super::types::SbomPackage>> {
+        use super::types::{SbomPackage, SecurityOrigin, SecurityPackage};
+
+        let output = std::str::from_utf8(output).context("RPM SBOM inventory is not UTF-8")?;
+        let fields = shell_words::split(output).context("Invalid quoted RPM SBOM inventory")?;
+        let (records, remainder) = fields.as_chunks::<7>();
+        anyhow::ensure!(remainder.is_empty(), "Truncated RPM SBOM record");
+        let mut inventory = Vec::with_capacity(records.len());
+        for [name, architecture, epoch, version, release, vendor, license] in records {
+            // Imported RPM keys are trust records rather than installed software.
+            if name == "gpg-pubkey" && architecture.is_empty() {
+                continue;
+            }
+            Self::validate_versioned_fields(&[name, architecture, epoch, version, release])?;
+            anyhow::ensure!(
+                epoch.bytes().all(|byte| byte.is_ascii_digit()),
+                "Invalid RPM epoch"
+            );
+            inventory.push(SbomPackage {
+                package: SecurityPackage {
+                    origin: SecurityOrigin::DistributionPackage,
+                    name: name.clone(),
+                    version: format!("{epoch}:{version}-{release}"),
+                    advisory_source: None,
+                    architecture: Some(architecture.clone()),
+                    description: String::new(),
+                    licenses: (!license.trim().is_empty())
+                        .then(|| license.clone())
+                        .into_iter()
+                        .collect(),
+                },
+                rpm_vendor: (!vendor.trim().is_empty()).then(|| vendor.clone()),
+            });
+        }
+        Ok(inventory)
     }
 
     fn rpm_query<const N: usize>(
@@ -1164,8 +1306,7 @@ impl DnfPackageManager {
     pub(crate) async fn read_user_installed_names() -> Result<HashSet<String>> {
         // --userinstalled reads the system repo only. An unmatched repo glob
         // would reject a valid local inventory on a host with no configured repos.
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command.args([
             "--cacheonly",
             "--setopt=disable_excludes=*",
@@ -1461,17 +1602,124 @@ impl DnfPackageManager {
             .collect()
     }
 
-    async fn available_packages(package: Option<&str>) -> Result<Vec<Package>> {
-        let bytes = Self::repository_output(RepositoryQuery::Available(package)).await?;
+    async fn available_packages() -> Result<Vec<Package>> {
+        let bytes = Self::repository_output(RepositoryQuery::Available(None)).await?;
         Self::parse_available_packages(&bytes)
     }
 
-    fn select_available_info(
+    pub(crate) fn select_installed_build<T>(
         selector: &str,
-        mut candidates: Vec<Package>,
-    ) -> Result<Option<Package>> {
-        let preferred = |package: &Package| {
-            package
+        mut candidates: Vec<T>,
+        identity: impl Fn(&T) -> String,
+    ) -> Result<Option<T>> {
+        if candidates.len() <= 1 {
+            return Ok(candidates.pop());
+        }
+        let mut identities: Vec<_> = candidates.iter().map(identity).collect();
+        identities.sort_unstable();
+        identities.dedup();
+        anyhow::ensure!(
+            identities.len() > 1,
+            "RPM reports multiple installed records for '{}'",
+            identities[0]
+        );
+        anyhow::bail!(
+            "Package '{selector}' matches multiple installed builds. Choose an exact installed identity.\n  {}",
+            identities.join("\n  ")
+        )
+    }
+
+    fn search_repository_paths() -> Result<(catalog::RepositoryPaths, catalog::Stamps)> {
+        let mut paths = catalog::RepositoryPaths::default();
+        let before = paths.configuration_stamps()?;
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
+        command.env("LC_ALL", "C").arg("--dump-main-config");
+        let config = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(Self::query_output_with_deadline(
+                command,
+                std::time::Duration::from_secs(3),
+            ))?;
+        paths.add_effective_paths(std::str::from_utf8(&config)?)?;
+        anyhow::ensure!(
+            before == catalog::RepositoryPaths::default().configuration_stamps()?,
+            "DNF configuration changed while resolving repository inputs"
+        );
+        let configuration = paths.configuration_stamps()?;
+        Ok((paths, configuration))
+    }
+
+    async fn search_repository_metadata(
+        cache_only: bool,
+    ) -> Result<Vec<catalog::RepositoryMetadata>> {
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
+        command.env("LC_ALL", "C");
+        if cache_only {
+            command.arg("--cacheonly");
+        }
+        command.args(["repo", "info", "--enabled", "--json"]);
+        let output = Self::query_output(command).await?;
+        serde_json::from_slice(&output).context("Invalid DNF repository metadata")
+    }
+
+    async fn search_cached_repositories(
+        repositories: &[&catalog::RepositoryMetadata],
+    ) -> Result<Vec<Package>> {
+        if repositories.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(repositories.len());
+        for repo in repositories {
+            anyhow::ensure!(
+                !repo.id.is_empty()
+                    && repo
+                        .id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte)),
+                "Invalid native DNF repository ID"
+            );
+            ids.push(repo.id.as_str());
+        }
+        // Normal DNF can skip an expired, unavailable repo whose stale
+        // metadata is still readable with --cacheonly. Admit only repositories
+        // that the normal query actually loaded.
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
+        command.args(["--cacheonly", &format!("--repo={}", ids.join(","))]);
+        command.args(Self::repository_query_args(RepositoryQuery::Available(
+            None,
+        ))?);
+        let output = Self::query_output(command).await?;
+        Self::parse_available_packages(&output)
+    }
+
+    fn available_info_rows(output: &[u8]) -> Result<Vec<AvailableInfo<'_>>> {
+        Self::available_rows(output)?
+            .map(|row| {
+                let row = row?;
+                let (repository, summary) = row
+                    .summary
+                    .split_once('\t')
+                    .context("DNF package info row lacks repository or summary")?;
+                anyhow::ensure!(
+                    !repository.is_empty() && !repository.chars().any(char::is_control),
+                    "Invalid DNF package info repository"
+                );
+                Ok(AvailableInfo {
+                    package: AvailablePackage { summary, ..row },
+                    repository,
+                })
+            })
+            .collect()
+    }
+
+    fn prefer_available_info<'a>(
+        selector: &str,
+        mut candidates: Vec<AvailableInfo<'a>>,
+    ) -> Result<Vec<AvailableInfo<'a>>> {
+        let preferred = |candidate: &AvailableInfo<'_>| {
+            candidate
+                .package
                 .name
                 .rsplit_once('.')
                 .is_some_and(|(_, arch)| arch == std::env::consts::ARCH || arch == "noarch")
@@ -1481,11 +1729,75 @@ impl DnfPackageManager {
         if candidates.iter().any(preferred) {
             candidates.retain(preferred);
         }
+        if let Some(first) = candidates.first() {
+            anyhow::ensure!(
+                candidates.iter().all(|candidate| {
+                    candidate.package.name == first.package.name
+                        && candidate.package.version == first.package.version
+                }),
+                "Package '{selector}' has multiple available builds; specify the full NEVRA"
+            );
+        }
+        Ok(candidates)
+    }
+
+    fn available_info_from_native_selection(
+        candidates: Vec<AvailableInfo<'_>>,
+        output: &[u8],
+    ) -> Result<Package> {
+        let native = Self::parse_package_listing(output, "Available packages")?;
+        let [selected] = native.as_slice() else {
+            anyhow::bail!("DNF did not select one available build for the exact NEVRA");
+        };
+        let identity = format!("{}.{}", selected.name, selected.architecture);
+        let mut matches = candidates.into_iter().filter(|candidate| {
+            candidate.package.name == identity
+                && candidate.package.version == selected.version
+                && candidate.repository == selected.repository
+        });
+        let chosen = matches.next().context(
+            "DNF selected a build or repository absent from the package info candidates",
+        )?;
         anyhow::ensure!(
-            candidates.len() <= 1,
-            "Package '{selector}' has multiple available builds; specify the full NEVRA"
+            matches.next().is_none(),
+            "The selected DNF repository returned conflicting metadata for the same build"
         );
-        Ok(candidates.pop())
+        Ok(chosen.package.into_package())
+    }
+
+    async fn available_info(selector: &str) -> Result<Option<Package>> {
+        let output = Self::repository_output(RepositoryQuery::Available(Some(selector))).await?;
+        let mut candidates =
+            Self::prefer_available_info(selector, Self::available_info_rows(&output)?)?;
+        if candidates
+            .windows(2)
+            .all(|pair| pair[0].package.summary == pair[1].package.summary)
+        {
+            return Ok(candidates
+                .pop()
+                .map(|candidate| candidate.package.into_package()));
+        }
+
+        let first = &candidates[0].package;
+        let (name, arch) = first
+            .name
+            .rsplit_once('.')
+            .context("DNF package info lacks architecture")?;
+        let epoch = if first.version.contains(':') {
+            ""
+        } else {
+            "0:"
+        };
+        let exact = format!("{name}-{epoch}{}.{arch}", first.version);
+        Self::validate_query_selector(&exact)?;
+        // DNF's package listing applies repository priority to the exact build.
+        // Use it only when repositories disagree on the summary for the same build.
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
+        command
+            .env("LC_ALL", "C")
+            .args(["--color=never", "list", "--available", &exact]);
+        let selected = Self::query_output(command).await?;
+        Self::available_info_from_native_selection(candidates, &selected).map(Some)
     }
 
     // Put the native newest build first for each installed identity. Keep
@@ -1705,7 +2017,10 @@ impl DnfPackageManager {
     /// through as text instead of a tab, which also fails parsing.
     fn repository_query_format(query: &RepositoryQuery<'_>) -> &'static str {
         match query {
-            RepositoryQuery::Available(_) => "%{name}.%{arch}\t%{evr}\t%{summary}\\n",
+            RepositoryQuery::Available(None) => "%{name}.%{arch}\t%{evr}\t%{summary}\\n",
+            RepositoryQuery::Available(Some(_)) => {
+                "%{name}.%{arch}\t%{evr}\t%{repoid}\t%{summary}\\n"
+            }
             RepositoryQuery::InstalledSizes(_) => "%{full_nevra}\t%{installsize}\\n",
             RepositoryQuery::InstalledReasons(_) => "%{full_nevra}\t%{reason}\\n",
             RepositoryQuery::InstalledDetails(_) => "%{name}\t%{evr}\t%{full_nevra}\t%{reason}\\n",
@@ -1721,8 +2036,7 @@ impl DnfPackageManager {
 
     fn repository_command(query: RepositoryQuery<'_>) -> Result<tokio::process::Command> {
         let args = Self::repository_query_args(query)?;
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command.args(args);
         Ok(command)
     }
@@ -1885,52 +2199,40 @@ impl DnfPackageManager {
             .map(str::trim)
             .rfind(|line| !line.is_empty())
         {
-            let detail = Self::safe_query_diagnostic(detail);
+            let detail = sanitize_terminal_diagnostic(detail);
             anyhow::bail!("{program} query failed: {}: {detail}", output.status);
         }
         anyhow::bail!("{program} query failed: {}", output.status);
     }
 
-    fn safe_query_diagnostic(line: &str) -> String {
-        static URL: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r#"(?i)(?:https?|ftps?)://[^\s"<>]+"#)
-                .expect("diagnostic URL pattern")
-        });
-        let text = crate::cli::style::sanitize_terminal_text(line);
-        URL.replace_all(&text, |captures: &regex::Captures<'_>| {
-            crate::core::http::redact_url(&captures[0])
-        })
-        .into_owned()
-    }
+    const MAX_NATIVE_LINE_BYTES: usize = 64 * 1024;
 
     async fn capture_query_diagnostics(
-        mut stderr: tokio::process::ChildStderr,
+        stderr: tokio::process::ChildStderr,
         forward: bool,
     ) -> std::io::Result<Vec<u8>> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-
-        const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
-        let mut bytes = Vec::new();
-        let mut reader = BufReader::new((&mut stderr).take(MAX_DIAGNOSTIC_BYTES));
-        loop {
-            let start = bytes.len();
-            if reader.read_until(b'\n', &mut bytes).await? == 0 {
-                break;
+        let limit = Self::MAX_NATIVE_LINE_BYTES;
+        let mut bytes = std::collections::VecDeque::new();
+        let mut forward_budget = if forward { limit } else { 0 };
+        Self::read_native_lines(stderr, |line| {
+            if line.len() <= forward_budget {
+                let raw = String::from_utf8_lossy(line);
+                eprintln!("{}", sanitize_terminal_diagnostic(raw.trim_end()));
             }
-            // A truncated URL may end before its '@' or '?'. Keep only
-            // complete lines when the diagnostic byte budget is exhausted.
-            if !bytes.ends_with(b"\n") && reader.get_ref().limit() == 0 {
-                bytes.truncate(start);
-                break;
+            forward_budget = forward_budget.saturating_sub(line.len());
+            // DNF puts the final error or preview outcome after progress.
+            // Evict complete lines so a URL cannot be clipped before redaction.
+            while bytes.len() + line.len() > limit {
+                let oldest_line_bytes = bytes
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |index| index + 1);
+                bytes.drain(..oldest_line_bytes);
             }
-            if forward {
-                let raw = String::from_utf8_lossy(&bytes[start..]);
-                eprintln!("{}", Self::safe_query_diagnostic(raw.trim_end()));
-            }
-        }
-        drop(reader);
-        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-        Ok(bytes)
+            bytes.extend(line);
+        })
+        .await?;
+        Ok(bytes.into())
     }
 
     async fn capture_query(
@@ -2099,8 +2401,7 @@ impl DnfPackageManager {
         let cache = cache
             .to_str()
             .context("DNF advisory cache path is not UTF-8")?;
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         // A fresh user's cache can otherwise be populated from root's stale
         // cache even with --refresh. Use one audit-owned cache for both paths.
         command.args([
@@ -2196,7 +2497,7 @@ impl DnfPackageManager {
         let mut repositories = Self::advisory_command(&cache)?;
         repositories.args([
             "--cacheonly",
-            "--setopt=*.skip_if_unavailable=false",
+            REQUIRE_ALL_REPOSITORIES,
             "repo",
             "info",
             "--enabled",
@@ -2256,8 +2557,7 @@ impl DnfPackageManager {
             repositories.len() <= 64 * 1024,
             "DNF repository scope exceeds its bound"
         );
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("python3")?);
+        let mut command: tokio::process::Command = Self::native_package_command("python3")?.into();
         command
             .args(["-I", "-B", "-c", include_str!("dnf_advisory_lookup.py")])
             .arg(cache)
@@ -2285,8 +2585,7 @@ impl DnfPackageManager {
         {
             return Ok(Vec::new());
         }
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command.args(["history", "info", "--json", &range]);
         let output = match Self::query_output(command).await {
             Err(_)
@@ -2310,8 +2609,7 @@ impl DnfPackageManager {
     }
 
     async fn native_history_is_missing() -> Result<bool> {
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command.arg("--dump-main-config");
         let config = Self::query_output(command).await?;
         Self::history_is_missing(std::str::from_utf8(&config)?)
@@ -2434,27 +2732,32 @@ impl DnfPackageManager {
             }
         }
         let mut result = Vec::new();
-        for ((name, _architecture), changes) in grouped {
+        for ((name, architecture), changes) in grouped {
+            let change = |old_version, new_version| PackageChange {
+                name: name.to_owned(),
+                architecture: Some(architecture.to_owned()),
+                old_version,
+                new_version,
+                source: "dnf".to_owned(),
+            };
             if changes.removed.len() == 1 && changes.added.len() == 1 {
-                result.push(PackageChange {
-                    name: name.to_owned(),
-                    old_version: changes.removed.into_iter().next(),
-                    new_version: changes.added.into_iter().next(),
-                    source: "dnf".to_owned(),
-                });
+                result.push(change(
+                    changes.removed.into_iter().next(),
+                    changes.added.into_iter().next(),
+                ));
             } else {
-                result.extend(changes.removed.into_iter().map(|version| PackageChange {
-                    name: name.to_owned(),
-                    old_version: Some(version),
-                    new_version: None,
-                    source: "dnf".to_owned(),
-                }));
-                result.extend(changes.added.into_iter().map(|version| PackageChange {
-                    name: name.to_owned(),
-                    old_version: None,
-                    new_version: Some(version),
-                    source: "dnf".to_owned(),
-                }));
+                result.extend(
+                    changes
+                        .removed
+                        .into_iter()
+                        .map(|version| change(Some(version), None)),
+                );
+                result.extend(
+                    changes
+                        .added
+                        .into_iter()
+                        .map(|version| change(None, Some(version))),
+                );
             }
         }
         Ok(result)
@@ -2516,7 +2819,7 @@ impl DnfPackageManager {
         }
         let cached = remaining
             .first()
-            .is_some_and(|value| value == "--setopt=cacheonly=metadata");
+            .is_some_and(|value| value == CACHED_UPGRADE_METADATA);
         if cached {
             remaining = &remaining[1..];
         }
@@ -2560,7 +2863,11 @@ impl DnfPackageManager {
             "Install requires package operands"
         );
         Self::validate_install_selectors(packages)?;
-        Ok(DnfAdmission::InstallOrUpgrade)
+        if action == "upgrade" {
+            Ok(DnfAdmission::Upgrade { cached })
+        } else {
+            Ok(DnfAdmission::Install)
+        }
     }
 
     #[doc(hidden)]
@@ -2572,7 +2879,9 @@ impl DnfPackageManager {
         );
         let manager = Self::new();
         match Self::admission_request(args)? {
-            DnfAdmission::InstallOrUpgrade => manager.execute_reviewed_transaction(args).await,
+            DnfAdmission::Install | DnfAdmission::Upgrade { .. } => {
+                manager.execute_reviewed_transaction(args).await
+            }
             DnfAdmission::Remove {
                 packages,
                 comment,
@@ -2597,22 +2906,29 @@ impl DnfPackageManager {
     }
 
     async fn execute_reviewed_transaction(&self, args: &[String]) -> Result<()> {
-        anyhow::ensure!(
-            matches!(
-                Self::admission_request(args)?,
-                DnfAdmission::InstallOrUpgrade
-            ),
-            "DNF install/upgrade admission requires an install or upgrade"
-        );
+        let (prepare_options, replay_options): (&[&str], &'static [&'static str]) =
+            match Self::admission_request(args)? {
+                DnfAdmission::Install => (&[], &[]),
+                DnfAdmission::Upgrade { cached: false } => {
+                    (&[REQUIRE_ALL_REPOSITORIES], &[REQUIRE_ALL_REPOSITORIES])
+                }
+                DnfAdmission::Upgrade { cached: true } => (
+                    &[REQUIRE_ALL_REPOSITORIES],
+                    &[REQUIRE_ALL_REPOSITORIES, CACHED_UPGRADE_METADATA],
+                ),
+                DnfAdmission::Remove { .. } => {
+                    anyhow::bail!("DNF install/upgrade admission requires an install or upgrade");
+                }
+            };
         crate::core::security::policy::require_native_plan_support("DNF")?;
         anyhow::ensure!(
             is_root(),
             "DNF stored transaction must be prepared by its root owner"
         );
         let directory = Self::removal_preview_directory()?;
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command
+            .args(prepare_options)
             .args(args)
             .arg(format!("--store={}", directory.path().display()));
         let Some((directory, bytes)) =
@@ -2650,7 +2966,7 @@ impl DnfPackageManager {
             .first()
             .filter(|value| value.starts_with("--comment=omg-"))
             .cloned();
-        self.replay_stored_transaction(directory, &[], comment)
+        self.replay_stored_transaction(directory, replay_options, comment)
             .await
     }
 
@@ -2913,34 +3229,146 @@ impl DnfPackageManager {
         Ok(())
     }
 
-    fn parse_available_upgrades(output: &[u8]) -> Result<Vec<VersionedPackage>> {
-        let text = std::str::from_utf8(output).context("DNF upgrade listing is not UTF-8")?;
+    fn parse_package_listing(output: &[u8], heading: &str) -> Result<Vec<VersionedPackage>> {
+        let text = std::str::from_utf8(output).context("DNF package listing is not UTF-8")?;
         let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
         let Some(header) = lines.next() else {
             return Ok(Vec::new());
         };
-        anyhow::ensure!(
-            header == "Available upgrades",
-            "Invalid DNF upgrade heading"
-        );
+        anyhow::ensure!(header == heading, "Invalid DNF package listing heading");
         lines
-            .map(|line| {
-                let fields: Vec<_> = line.split_ascii_whitespace().take(4).collect();
-                let &[name_arch, version, repository] = fields.as_slice() else {
-                    anyhow::bail!("DNF upgrade row must have three fields");
-                };
-                let (name, architecture) = name_arch
-                    .rsplit_once('.')
-                    .context("DNF upgrade row lacks architecture")?;
-                Self::validate_versioned_fields(&[name, architecture, version, repository])?;
-                Ok(VersionedPackage {
-                    name: name.to_owned(),
-                    architecture: architecture.to_owned(),
-                    version: version.to_owned(),
-                    repository: repository.to_owned(),
-                })
-            })
+            .map(|line| Self::parse_package_listing_row(line, None))
             .collect()
+    }
+
+    fn parse_package_listing_row(
+        line: &str,
+        default_repository: Option<&str>,
+    ) -> Result<VersionedPackage> {
+        let mut fields = line.split_ascii_whitespace();
+        let name_arch = fields
+            .next()
+            .context("DNF package listing row lacks a name")?;
+        let version = fields
+            .next()
+            .context("DNF package listing row lacks a version")?;
+        let repository = fields
+            .next()
+            .or(default_repository)
+            .context("DNF package listing row lacks a repository")?;
+        anyhow::ensure!(
+            fields.next().is_none(),
+            "DNF package listing row has extra fields"
+        );
+        let (name, architecture) = name_arch
+            .rsplit_once('.')
+            .context("DNF package listing row lacks architecture")?;
+        Self::validate_versioned_fields(&[name, architecture, version, repository])?;
+        Ok(VersionedPackage {
+            name: name.to_owned(),
+            architecture: architecture.to_owned(),
+            version: version.to_owned(),
+            repository: repository.to_owned(),
+        })
+    }
+
+    fn parse_replacement_listing(
+        output: &[u8],
+    ) -> Result<BTreeMap<(String, String), ReplacementCandidate>> {
+        let text = std::str::from_utf8(output).context("DNF replacement listing is not UTF-8")?;
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let Some(header) = lines.next() else {
+            return Ok(BTreeMap::new());
+        };
+        anyhow::ensure!(
+            header.trim() == "Obsoleting packages",
+            "Invalid DNF replacement heading"
+        );
+        let mut groups: Vec<(VersionedPackage, Vec<ReplacedRpm>)> = Vec::new();
+        for line in lines {
+            if let Some(row) = line.strip_prefix("    ") {
+                // DNF's text table indents the installed identities. Old
+                // packages can lack a recorded source repository.
+                let old = Self::parse_package_listing_row(row, Some("<unknown>"))?;
+                groups
+                    .last_mut()
+                    .context("DNF replacement row has no candidate")?
+                    .1
+                    .push(ReplacedRpm {
+                        name: old.name,
+                        architecture: old.architecture,
+                        version: old.version,
+                    });
+            } else {
+                anyhow::ensure!(
+                    !line.starts_with(char::is_whitespace),
+                    "Invalid DNF replacement indentation"
+                );
+                groups.push((Self::parse_package_listing_row(line, None)?, Vec::new()));
+            }
+        }
+        let mut candidates = BTreeMap::<_, ReplacementCandidate>::new();
+        for (candidate, mut replaces) in groups {
+            anyhow::ensure!(
+                !replaces.is_empty(),
+                "DNF replacement candidate has no installed identities"
+            );
+            replaces.sort_unstable();
+            replaces.dedup();
+            let key = (candidate.name, candidate.architecture);
+            // Native list output is sorted by NEVRA. Keep the newest
+            // candidate for each architecture and the first tied mirror.
+            if candidates
+                .get(&key)
+                .is_some_and(|prior| prior.new_version == candidate.version)
+            {
+                continue;
+            }
+            candidates.insert(
+                key,
+                ReplacementCandidate {
+                    new_version: candidate.version,
+                    repo: candidate.repository,
+                    replaces,
+                },
+            );
+        }
+        Ok(candidates)
+    }
+
+    async fn update_listing(args: &[&str]) -> Result<Vec<u8>> {
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
+        command.env("LC_ALL", "C").args(args);
+        Self::query_output(command).await
+    }
+
+    pub(crate) async fn replacement_candidates()
+    -> Result<BTreeMap<(String, String), ReplacementCandidate>> {
+        let mut args = UPGRADE_QUERY_ARGS;
+        args[5] = "--obsoletes";
+        Self::parse_replacement_listing(&Self::update_listing(&args).await?)
+    }
+
+    /// Count available upgrade and replacement candidates from the current cache.
+    ///
+    /// # Errors
+    /// Returns an error when any enabled repository or its listing is unavailable.
+    pub async fn update_count() -> Result<usize> {
+        let (upgrades, replacements) = tokio::try_join!(
+            Self::update_listing(&UPGRADE_QUERY_ARGS),
+            Self::replacement_candidates(),
+        )?;
+        let upgrades = Self::parse_package_listing(&upgrades, "Available upgrades")?;
+        Ok(upgrades
+            .iter()
+            .map(|candidate| (candidate.name.as_str(), candidate.architecture.as_str()))
+            .chain(
+                replacements
+                    .keys()
+                    .map(|(name, arch)| (name.as_str(), arch.as_str())),
+            )
+            .collect::<BTreeSet<_>>()
+            .len())
     }
 
     async fn match_updates(
@@ -3000,6 +3428,7 @@ impl DnfPackageManager {
                 "DNF upgrade has an unchanged version"
             );
             updates.push(UpdateInfo {
+                architecture: Some(candidate.architecture.clone()),
                 name: candidate.name.clone(),
                 old_version: old.version.clone(),
                 new_version: candidate.version.clone(),
@@ -3037,15 +3466,15 @@ impl DnfPackageManager {
             .collect())
     }
 
-    pub(crate) async fn preview_orphan_cleanup() -> Result<(String, String)> {
+    pub(crate) async fn preview_orphan_cleanup() -> Result<DnfTransactionPreview> {
         Self::preview_declined_transaction(["--cacheonly", "autoremove"]).await
     }
 
-    pub(crate) async fn preview_cached_upgrade() -> Result<(String, String)> {
-        Self::preview_declined_transaction(["--cacheonly", "upgrade"]).await
+    pub(crate) async fn preview_cached_upgrade() -> Result<DnfTransactionPreview> {
+        Self::preview_declined_transaction(CACHED_UPGRADE_PREVIEW_ARGS).await
     }
 
-    pub(crate) async fn preview_removal(packages: &[String]) -> Result<(String, String)> {
+    pub(crate) async fn preview_removal(packages: &[String]) -> Result<DnfTransactionPreview> {
         Self::validate_package_selectors(packages)?;
         Self::preview_declined_transaction(
             ["--cacheonly", "remove"]
@@ -3055,7 +3484,7 @@ impl DnfPackageManager {
         .await
     }
 
-    pub(crate) async fn preview_install(packages: &[String]) -> Result<(String, String)> {
+    pub(crate) async fn preview_install(packages: &[String]) -> Result<DnfTransactionPreview> {
         Self::validate_install_selectors(packages)?;
         Self::preview_declined_transaction(
             std::iter::once("install").chain(packages.iter().map(String::as_str)),
@@ -3065,9 +3494,8 @@ impl DnfPackageManager {
 
     async fn preview_declined_transaction<'a>(
         args: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(String, String)> {
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+    ) -> Result<DnfTransactionPreview> {
+        let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command
             .env("LC_ALL", "C")
             .args(["--color=never", "--setopt=assumeyes=false", "--assumeno"])
@@ -3083,14 +3511,14 @@ impl DnfPackageManager {
         Self::transaction_preview_output(&output)
     }
 
-    fn transaction_preview_output(output: &std::process::Output) -> Result<(String, String)> {
+    fn transaction_preview_output(output: &std::process::Output) -> Result<DnfTransactionPreview> {
         let redact = |text: &str| {
             let mut output = String::with_capacity(text.len());
             for line in text.split_inclusive('\n') {
                 let (line, newline) = line
                     .strip_suffix('\n')
                     .map_or((line, ""), |line| (line, "\n"));
-                output.push_str(&Self::safe_query_diagnostic(line));
+                output.push_str(&sanitize_terminal_diagnostic(line));
                 output.push_str(newline);
             }
             output
@@ -3105,14 +3533,22 @@ impl DnfPackageManager {
                 .strip_suffix("Operation aborted by the user.")
             && (prefix.is_empty() || prefix.ends_with('\n'))
         {
-            return Ok((redact(&plan), redact(prefix.trim_end())));
+            return Ok(DnfTransactionPreview {
+                plan: redact(&plan),
+                diagnostics: redact(prefix.trim_end()),
+                has_changes: true,
+            });
         }
         if !output.status.success() && !diagnostics.trim().is_empty() {
             let diagnostics = redact(diagnostics.trim());
             anyhow::bail!("DNF query failed ({})\n{diagnostics}", output.status);
         }
         Self::require_query_success("DNF", output)?;
-        Ok((redact(&plan), redact(&diagnostics)))
+        Ok(DnfTransactionPreview {
+            plan: redact(&plan),
+            diagnostics: redact(&diagnostics),
+            has_changes: false,
+        })
     }
 
     pub(crate) async fn cleanup(
@@ -3125,6 +3561,13 @@ impl DnfPackageManager {
                 let mut arguments = vec!["autoremove".to_owned()];
                 if yes {
                     arguments.push("--assumeyes".to_owned());
+                } else {
+                    // The CLI owns opt-in. DNF's config may skip the prompt or
+                    // select yes when the user's answer is blank.
+                    arguments.extend(
+                        ["--setopt=assumeyes=false", "--setopt=defaultyes=false"]
+                            .map(str::to_owned),
+                    );
                 }
                 self.recorded_mutation(
                     crate::core::history::TransactionType::Remove,
@@ -3148,22 +3591,23 @@ impl DnfPackageManager {
         {
             crate::core::security::policy::require_native_plan_support("DNF")?;
         }
-        let mut cmd = crate::core::privilege::system_command("dnf")?;
+        let mut cmd = Self::native_package_command("dnf")?;
 
         let targets = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         crate::core::security::audit::record_operation("dnf", &targets, "attempt")?;
         cmd.args(args);
-        let status = Self::run_native_command(cmd)?;
+        let status = Self::run_native_command(cmd, args == ["clean", "packages"]);
         crate::core::security::audit::record_operation(
             "dnf",
             &targets,
-            if status.success() {
+            if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
                 "succeeded"
             } else {
                 "failed"
             },
         )?;
 
+        let status = status?;
         if status.success() {
             self.invalidate_installed_cache();
             Ok(())
@@ -3172,17 +3616,23 @@ impl DnfPackageManager {
         }
     }
 
-    /// Run a foreground DNF transaction on its blocking owner. Leave the
-    /// native input and output streams connected for prompts and progress.
+    /// Run DNF on its blocking owner. Foreground transactions retain stdout
+    /// for prompts and progress. Cache cleanup also inspects native stdout.
     pub(crate) fn run_native_command(
-        command: std::process::Command,
+        mut command: std::process::Command,
+        cache_cleanup: bool,
     ) -> std::io::Result<std::process::ExitStatus> {
+        if cache_cleanup {
+            command
+                .env("LC_ALL", "C")
+                .stdout(std::process::Stdio::piped());
+        }
         std::thread::Builder::new()
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(Self::native_command_status(command.into()))
+                runtime.block_on(Self::native_command_status(command.into(), cache_cleanup))
             })?
             .join()
             .map_err(|_| std::io::Error::other("DNF command owner panicked"))?
@@ -3190,8 +3640,10 @@ impl DnfPackageManager {
 
     async fn native_command_status(
         mut command: tokio::process::Command,
+        cache_cleanup: bool,
     ) -> std::io::Result<std::process::ExitStatus> {
         let mut child = command.stderr(std::process::Stdio::piped()).spawn()?;
+        let stdout = child.stdout.take();
         let stderr = child.stderr.take().expect("DNF stderr is piped");
         #[cfg(unix)]
         let forward = {
@@ -3204,64 +3656,114 @@ impl DnfPackageManager {
         };
         #[cfg(not(unix))]
         let forward = true;
-        let diagnostics = Self::forward_native_diagnostics(stderr, forward);
-        tokio::pin!(diagnostics);
-        let (status, diagnostic_result) = tokio::select! {
-            result = &mut diagnostics => (child.wait().await?, result),
-            status = child.wait() => {
-                // A descendant can inherit stderr after DNF itself has exited.
-                let result = tokio::time::timeout(
-                    std::time::Duration::from_secs(1),
-                    &mut diagnostics,
-                ).await.unwrap_or(Ok(()));
-                (status?, result)
+        let mut removal_failed = false;
+        let mut repository_failed = false;
+        let (status, diagnostic_result) = {
+            let diagnostics = async {
+                let stdout = async {
+                    if let Some(stdout) = stdout {
+                        Self::forward_native_lines(stdout, std::io::stdout(), forward, |line| {
+                            removal_failed |= Self::cache_cleanup_report_has_errors(line);
+                        })
+                        .await?;
+                    }
+                    Ok(())
+                };
+                let stderr =
+                    Self::forward_native_lines(stderr, std::io::stderr(), forward, |line| {
+                        repository_failed |= cache_cleanup
+                            && line.starts_with("Failed to cleanup repository cache in path ");
+                    });
+                let (stdout, stderr) = tokio::join!(stdout, stderr);
+                stdout.and(stderr)
+            };
+            tokio::pin!(diagnostics);
+            tokio::select! {
+                result = &mut diagnostics => (child.wait().await?, result),
+                status = child.wait() => {
+                    // Descendants can retain pipes after DNF itself has exited.
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        &mut diagnostics,
+                    ).await.unwrap_or_else(|_| Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Timed out reading DNF diagnostics",
+                    )));
+                    (status?, result)
+                }
             }
         };
-        if let Err(error) = diagnostic_result {
+        if cache_cleanup && status.success() {
+            if removal_failed || repository_failed {
+                return Err(std::io::Error::other(
+                    "DNF reported package cache cleanup errors",
+                ));
+            }
+            diagnostic_result?;
+        } else if let Err(error) = diagnostic_result {
             tracing::debug!(%error, "Could not forward DNF diagnostics");
         }
         Ok(status)
     }
 
-    async fn forward_native_diagnostics(
-        mut stderr: tokio::process::ChildStderr,
-        forward: bool,
+    fn cache_cleanup_report_has_errors(line: &str) -> bool {
+        // DNF5 can exit zero even after reporting failed cache deletions.
+        line.strip_prefix("Removed ")
+            .and_then(|line| line.rsplit_once("). "))
+            .and_then(|(_, report)| report.strip_suffix(" errors occurred."))
+            .and_then(|count| count.parse::<u64>().ok())
+            .is_some_and(|count| count != 0)
+    }
+
+    async fn read_native_lines(
+        input: impl tokio::io::AsyncRead + Unpin,
+        mut inspect_line: impl FnMut(&[u8]),
     ) -> std::io::Result<()> {
-        use std::io::Write as _;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-        if !forward {
-            tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-            return Ok(());
-        }
-        const MAX_LINE_BYTES: u64 = 64 * 1024;
-        let mut reader = BufReader::new(stderr);
-        let mut terminal = std::io::stderr();
+        let mut reader = BufReader::new(input);
         let mut line = Vec::new();
         let mut discarding_line = false;
         loop {
             line.clear();
             let count = (&mut reader)
-                .take(MAX_LINE_BYTES + 1)
+                .take(Self::MAX_NATIVE_LINE_BYTES as u64 + 1)
                 .read_until(b'\n', &mut line)
                 .await?;
             if count == 0 {
                 break;
             }
-            if discarding_line || count as u64 > MAX_LINE_BYTES {
+            if discarding_line || count > Self::MAX_NATIVE_LINE_BYTES {
                 discarding_line = !line.ends_with(b"\n");
                 continue;
             }
-            let raw = String::from_utf8_lossy(&line);
-            let mut safe = Self::safe_query_diagnostic(raw.trim_end_matches(['\r', '\n']));
-            safe.push('\n');
-            if terminal.write_all(safe.as_bytes()).is_err() {
-                // A closed log sink cannot interrupt a running transaction.
-                tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-                return Ok(());
-            }
+            inspect_line(&line);
         }
-        terminal.flush()
+        Ok(())
+    }
+
+    async fn forward_native_lines(
+        input: impl tokio::io::AsyncRead + Unpin,
+        mut terminal: impl std::io::Write,
+        mut forward: bool,
+        mut inspect_line: impl FnMut(&str),
+    ) -> std::io::Result<()> {
+        Self::read_native_lines(input, |line| {
+            let raw = String::from_utf8_lossy(line);
+            let raw = raw.trim_end_matches(['\r', '\n']);
+            inspect_line(raw);
+            if forward {
+                let mut safe = sanitize_terminal_diagnostic(raw);
+                safe.push('\n');
+                // Continue inspecting after a log reader closes its pipe.
+                forward = terminal.write_all(safe.as_bytes()).is_ok();
+            }
+        })
+        .await?;
+        if forward && let Err(error) = terminal.flush() {
+            tracing::debug!(%error, "Could not flush DNF diagnostics to terminal");
+        }
+        Ok(())
     }
 }
 
@@ -3282,38 +3784,78 @@ impl PackageManager for DnfPackageManager {
         })))
     }
 
-    fn package_index_observation(
+    fn observed_package_index(
         &self,
-    ) -> Result<Option<Arc<dyn super::InstalledCatalogObservation>>> {
-        let rpm = self
-            .installed_catalog_observation()?
-            .context("Cannot observe the installed RPM search catalog")?;
-        let mut paths = catalog::RepositoryPaths::default();
-        let before = paths.snapshot()?;
-        let mut command =
-            tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
-        command.env("LC_ALL", "C").arg("--dump-main-config");
-        let config = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(Self::query_output_with_deadline(
-                command,
-                std::time::Duration::from_secs(3),
-            ))?;
-        paths.add_effective_paths(std::str::from_utf8(&config)?)?;
-        let observation = catalog::PackageCatalog::new(rpm, paths)?;
-        anyhow::ensure!(
-            before == catalog::RepositoryPaths::default().snapshot()?,
-            "DNF configuration changed while resolving repository inputs"
-        );
-        Ok(Some(Arc::new(observation)))
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Option<super::traits::ObservedPackageIndex>>> + Send + '_>,
+    > {
+        use super::InstalledCatalogObservation as _;
+        Box::pin(async move {
+            for _ in 0..3 {
+                let (paths, config) =
+                    tokio::task::spawn_blocking(Self::search_repository_paths).await??;
+                let repos = Self::search_repository_metadata(false).await?;
+                let admitted: Vec<_> = repos
+                    .iter()
+                    .filter(|repo| repo.available_pkgs != 0)
+                    .collect();
+                if !admitted.is_empty() && !paths.cache_only {
+                    // Cache-only repo info can touch metadata. Verify its revision
+                    // before observing the read-only index query.
+                    let cached = Self::search_repository_metadata(true).await?;
+                    if admitted.iter().any(|repo| !cached.contains(repo)) {
+                        continue;
+                    }
+                }
+                let refresh_at = if paths.cache_only {
+                    None
+                } else {
+                    catalog::RepositoryMetadata::refresh_at(&repos)?
+                };
+                let owner = self.cache_handle();
+                let observation = tokio::task::spawn_blocking(move || {
+                    if config != paths.configuration_stamps()? {
+                        return Ok::<_, anyhow::Error>(None);
+                    }
+                    let rpm = owner
+                        .installed_catalog_observation()?
+                        .context("Cannot observe the installed RPM search catalog")?;
+                    let observation = catalog::PackageCatalog::new(rpm, paths, refresh_at)?;
+                    Ok((observation.configuration_matches(&config)?).then_some(observation))
+                })
+                .await??;
+                let Some(observation) = observation else {
+                    continue;
+                };
+                let (installed, available) = tokio::try_join!(
+                    self.load_installed_packages(),
+                    Self::search_cached_repositories(&admitted),
+                )?;
+                let installed = Self::order_installed_search_builds(&installed).await?;
+                let packages = Self::search_candidates(installed, available);
+                let observation = tokio::task::spawn_blocking(move || {
+                    observation
+                        .is_current()
+                        .map(|current| current.then_some(observation))
+                })
+                .await??;
+                if let Some(observation) = observation {
+                    return Ok(Some((
+                        packages,
+                        Arc::new(observation) as Arc<dyn super::InstalledCatalogObservation>,
+                    )));
+                }
+            }
+            anyhow::bail!(
+                "Package catalog inputs changed during three package index rebuild attempts"
+            )
+        })
     }
     fn security_inventory(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<super::types::SecurityPackage>>> + Send + '_>> {
         Box::pin(async {
-            let mut command =
-                tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
+            let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
             // Query every installed version and architecture, even excluded
             // packages. Installed inventory needs no repository metadata.
             command.args([
@@ -3337,6 +3879,23 @@ impl PackageManager for DnfPackageManager {
                     licenses: Vec::new(),
                 })
                 .collect())
+        })
+    }
+
+    fn sbom_inventory(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<super::types::SbomPackage>>> + Send + '_>> {
+        Box::pin(async {
+            let mut command = Self::rpm_query_command()?;
+            command.args(["-qa", "--qf", Self::RPM_SBOM_QUERY_FORMAT]);
+            let output = Self::controlled_query_output(
+                "RPM",
+                command,
+                std::time::Duration::from_mins(1),
+                None,
+            )
+            .await?;
+            Self::parse_rpm_sbom_inventory(&output)
         })
     }
 
@@ -3476,7 +4035,7 @@ impl PackageManager for DnfPackageManager {
             let installed = self.load_installed_packages().await?;
             let (installed, available) = tokio::try_join!(
                 Self::order_installed_search_builds(&installed),
-                Self::available_packages(None)
+                Self::available_packages()
             )?;
             Ok(Self::search_candidates(installed, available))
         })
@@ -3548,14 +4107,12 @@ impl PackageManager for DnfPackageManager {
             Self::validate_query_selector(&package)?;
             let manager = self.cache_handle();
             let selector = package.clone();
-            let mut matches =
+            let matches =
                 tokio::task::spawn_blocking(move || manager.matching_installed_packages(&selector))
                     .await??;
-            anyhow::ensure!(
-                matches.len() <= 1,
-                "Package '{package}' has multiple installed builds; specify the full NEVRA"
-            );
-            if let Some(pkg) = matches.pop() {
+            if let Some(pkg) =
+                Self::select_installed_build(&package, matches, InstalledPackage::full_nevra)?
+            {
                 return Ok(Some(Package {
                     name: pkg.identity(),
                     version: parse_version_or_zero(&format!("{}-{}", pkg.version, pkg.release)),
@@ -3565,8 +4122,7 @@ impl PackageManager for DnfPackageManager {
                 }));
             }
 
-            let available = Self::available_packages(Some(&package)).await?;
-            Self::select_available_info(&package, available)
+            Self::available_info(&package).await
         })
     }
 
@@ -3594,45 +4150,34 @@ impl PackageManager for DnfPackageManager {
         fast: bool,
     ) -> Pin<Box<dyn Future<Output = Result<PackageStatus>> + Send + '_>> {
         Box::pin(async move {
-            let installed = self.load_installed_packages().await?;
-            let total = installed.len();
-            let reasons = Self::current_explicit_package_names(&installed);
-            let (explicit, maintenance) = if fast {
-                (reasons.await?, None)
-            } else {
-                let (explicit, orphans, updates) =
-                    tokio::try_join!(reasons, Self::orphan_count(), self.list_updates())?;
-                (explicit, Some((orphans, updates.len())))
-            };
-
-            Ok(PackageStatus {
-                total,
-                explicit: explicit.len(),
-                maintenance,
-            })
+            self.status_with_inventory(fast)
+                .await
+                .map(|(status, _)| status)
         })
     }
 
     fn list_explicit(&self) -> Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + '_>> {
-        Box::pin(async move {
-            let installed = self.load_installed_packages().await?;
-            Self::current_explicit_package_names(&installed).await
+        Box::pin(async {
+            let mut names: Vec<_> = Self::read_user_installed_names()
+                .await
+                .context("Could not load DNF install reasons")?
+                .into_iter()
+                .collect();
+            names.sort_unstable();
+            Ok(names)
         })
     }
 
     fn list_updates(&self) -> Pin<Box<dyn Future<Output = Result<Vec<UpdateInfo>>> + Send + '_>> {
         Box::pin(async move {
-            let mut command =
-                tokio::process::Command::from(crate::core::privilege::system_command("dnf")?);
             // list honors repository priority. JSON for list requires DNF5 5.4.
-            command.env("LC_ALL", "C").args(UPGRADE_QUERY_ARGS);
             let (installed, upgrades) = tokio::try_join!(
                 Self::repository_output(RepositoryQuery::Installed),
-                Self::query_output(command)
+                Self::update_listing(&UPGRADE_QUERY_ARGS)
             )?;
             Self::match_updates(
                 &Self::parse_versioned_packages(&installed)?,
-                &Self::parse_available_upgrades(&upgrades)?,
+                &Self::parse_package_listing(&upgrades, "Available upgrades")?,
             )
             .await
         })
@@ -3867,6 +4412,20 @@ mod tests {
         assert_eq!(&compared[..4], &[1, -1, 0, -1]);
         assert_eq!(compared[128], -1);
         assert!(compared[4..128].iter().all(|value| *value == 0));
+
+        let version = "123456789.".repeat(52);
+        let older = format!("{version}1-1.fc44");
+        let newer = format!("{version}2-1.fc44");
+        let mut larger = vec![(older.clone(), newer.clone()); 129];
+        larger[61] = (newer.clone(), older.clone());
+        larger[62] = (newer.clone(), newer);
+        let mut expected = vec![-1; larger.len()];
+        expected[61] = 1;
+        expected[62] = 0;
+        assert_eq!(
+            DnfPackageManager::compare_native_evrs(&larger).await?,
+            expected
+        );
         assert!(
             DnfPackageManager::compare_native_evrs(&[("1.0\n2.0".into(), "3.0".into())])
                 .await
@@ -4240,8 +4799,7 @@ mod tests {
 
     #[tokio::test]
     async fn security_inventory_preserves_every_native_rpm_identity() {
-        let mut reference =
-            tokio::process::Command::from(crate::core::privilege::system_command("rpm").unwrap());
+        let mut reference = DnfPackageManager::rpm_query_command().unwrap();
         reference.args([
             "-qa",
             "--qf",
@@ -4256,18 +4814,17 @@ mod tests {
             .filter(|line| !line.starts_with("gpg-pubkey\t(none)\t"))
             .map(str::to_owned)
             .collect();
-        let packages = DnfPackageManager::new().security_inventory().await.unwrap();
-        let mut actual: Vec<_> = packages
-            .into_iter()
-            .map(|package| {
-                format!(
-                    "{}\t{}\t{}",
-                    package.name,
-                    package.architecture.unwrap(),
-                    package.version
-                )
-            })
-            .collect();
+        let manager = DnfPackageManager::new();
+        let packages = manager.security_inventory().await.unwrap();
+        let identity = |package: &super::super::types::SecurityPackage| {
+            format!(
+                "{}\t{}\t{}",
+                package.name,
+                package.architecture.as_deref().unwrap(),
+                package.version
+            )
+        };
+        let mut actual: Vec<_> = packages.iter().map(identity).collect();
         expected.sort();
         actual.sort();
         assert!(
@@ -4278,6 +4835,46 @@ mod tests {
             actual, expected,
             "security inventory lost or changed native identities"
         );
+
+        let records = manager.sbom_inventory().await.unwrap();
+        let mut sbom_identities: Vec<_> = records
+            .iter()
+            .map(|record| identity(&record.package))
+            .collect();
+        sbom_identities.sort();
+        assert_eq!(
+            sbom_identities, expected,
+            "SBOM inventory lost native identities"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| !record.package.licenses.is_empty())
+        );
+    }
+
+    #[test]
+    fn rpm_sbom_inventory_preserves_quoted_vendor_and_licenses() {
+        let inventory = DnfPackageManager::parse_rpm_sbom_inventory(
+            b"'gpg-pubkey' '' 0 'public-key' '1' '' 'pubkey'\n\
+              'sample' 'x86_64' 2 '1' '4' 'Example'\\''s Vendor' 'MIT OR Apache-2.0'\n\
+              'sample' 'i686' 0 '1' '4' '' ''\n",
+        )
+        .unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[0].package.version, "2:1-4");
+        assert_eq!(inventory[0].rpm_vendor.as_deref(), Some("Example's Vendor"));
+        assert_eq!(inventory[0].package.licenses, ["MIT OR Apache-2.0"]);
+        assert_eq!(inventory[1].package.architecture.as_deref(), Some("i686"));
+        assert!(inventory[1].rpm_vendor.is_none());
+        assert!(inventory[1].package.licenses.is_empty());
+        for malformed in [
+            b"'sample' 'x86_64' 2 '1' '4' 'Vendor'".as_slice(),
+            b"'sample' 'x86_64' -2 '1' '4' 'Vendor' 'MIT'",
+            b"'sample' 'x86_64' 2 '1' '4' 'Vendor 'MIT'",
+        ] {
+            assert!(DnfPackageManager::parse_rpm_sbom_inventory(malformed).is_err());
+        }
     }
 
     #[tokio::test]
@@ -4324,6 +4921,23 @@ mod tests {
         let error = DnfPackageManager::query_output(upgrades).await.unwrap_err();
         assert!(error.to_string().contains("DNF query failed"), "{error:#}");
 
+        let mut preview = configure();
+        preview
+            .env("LC_ALL", "C")
+            .args(["--color=never", "--assumeno"])
+            .args(CACHED_UPGRADE_PREVIEW_ARGS);
+        let output = DnfPackageManager::capture_query(
+            "DNF",
+            preview,
+            std::time::Duration::from_secs(5),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let error = DnfPackageManager::transaction_preview_output(&output).unwrap_err();
+        assert!(error.to_string().contains("omg-fault"), "{error:#}");
+
         let path = root.to_owned();
         fixture.close().unwrap();
         assert!(!path.exists());
@@ -4343,6 +4957,52 @@ mod tests {
         assert!(UPGRADE_QUERY_ARGS.contains(&"--cacheonly"));
         assert!(UPGRADE_QUERY_ARGS.contains(&"--setopt=*.skip_if_unavailable=false"));
         assert!(!UPGRADE_QUERY_ARGS.contains(&"--setopt=disable_excludes=*"));
+    }
+
+    #[test]
+    fn replacement_listing_keeps_current_identities_and_deduplicates_candidates() -> Result<()> {
+        let output = concat!(
+            "Obsoleting packages\n",
+            "new.pkg.x86_64 2-8 preferred\n",
+            "    old.pkg.i686 1-1 <unknown>\n",
+            "new.pkg.x86_64 2-10 preferred\n",
+            "    old.pkg.x86_64 0:1-2 <unknown>\n",
+            "    old.pkg.i686 1-1\n",
+            "    old.pkg.i686 1-1 <unknown>\n",
+            "new.pkg.x86_64 2-10 tied\n",
+            "    other.pkg.noarch 1-1 <unknown>\n",
+        );
+        let candidates = DnfPackageManager::parse_replacement_listing(output.as_bytes())?;
+        let key = ("new.pkg".to_owned(), "x86_64".to_owned());
+        let candidate = candidates.get(&key).context("preferred replacement")?;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidate.new_version, "2-10");
+        assert_eq!(candidate.repo, "preferred");
+        assert_eq!(
+            candidate.replaces,
+            [
+                ReplacedRpm {
+                    name: "old.pkg".into(),
+                    architecture: "i686".into(),
+                    version: "1-1".into(),
+                },
+                ReplacedRpm {
+                    name: "old.pkg".into(),
+                    architecture: "x86_64".into(),
+                    version: "0:1-2".into(),
+                },
+            ]
+        );
+        assert!(DnfPackageManager::parse_replacement_listing(b"\n")?.is_empty());
+        for invalid in [
+            "Available upgrades\nnew.x86_64 2-1 repo\n",
+            "Obsoleting packages\n    old.x86_64 1-1 @System\n",
+            "Obsoleting packages\nnew.x86_64 2-1 repo\n",
+            "Obsoleting packages\nnew.x86_64 2-1 repo\n  old.x86_64 1-1 @System\n",
+        ] {
+            assert!(DnfPackageManager::parse_replacement_listing(invalid.as_bytes()).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -4528,6 +5188,10 @@ mod tests {
         assert_eq!(updates.len(), candidates.len());
         for (update, candidate) in updates.iter().zip(&candidates) {
             assert_eq!(update.name, candidate.name);
+            assert_eq!(
+                update.architecture.as_deref(),
+                Some(candidate.architecture.as_str())
+            );
             assert_eq!(update.new_version, candidate.version);
             assert_eq!(update.repo, candidate.repository);
         }
@@ -4547,6 +5211,8 @@ mod tests {
             .await
             .expect("matched upgrades");
         assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].architecture.as_deref(), Some("x86_64"));
+        assert_eq!(updates[1].architecture.as_deref(), Some("i686"));
         assert_eq!(updates[0].old_version, "1:2-1");
         assert_eq!(updates[1].old_version, "1:1-1");
         assert_eq!(updates[0].new_version, "1:4-1");
@@ -4617,10 +5283,9 @@ mod tests {
 
     #[test]
     fn cached_upgrade_listing_distinguishes_empty_results_from_invalid_data() -> Result<()> {
-        assert!(DnfPackageManager::parse_available_upgrades(b"\n")?.is_empty());
-        let candidate = DnfPackageManager::parse_available_upgrades(
-            b"Available upgrades\nlib.compat.noarch   2:1-1   updates\n",
-        )?;
+        let parse = |output| DnfPackageManager::parse_package_listing(output, "Available upgrades");
+        assert!(parse(b"\n")?.is_empty());
+        let candidate = parse(b"Available upgrades\nlib.compat.noarch   2:1-1   updates\n")?;
         assert_eq!(candidate[0].name, "lib.compat");
         assert_eq!(candidate[0].version, "2:1-1");
         assert_eq!(candidate[0].architecture, "noarch");
@@ -4631,14 +5296,14 @@ mod tests {
             b"Available upgrades\nlib 2:1-1 updates",
             b"Available upgrades\nlib.noarch 2:1-1 up\x1bdates",
         ] {
-            assert!(DnfPackageManager::parse_available_upgrades(invalid).is_err());
+            assert!(parse(invalid).is_err());
         }
         Ok(())
     }
 
     #[tokio::test]
     async fn repository_lookup_rejects_option_operands_before_spawning() {
-        let error = DnfPackageManager::available_packages(Some("--config=untrusted"))
+        let error = DnfPackageManager::available_info("--config=untrusted")
             .await
             .expect_err("option-like operand must be rejected");
         assert!(
@@ -4736,24 +5401,30 @@ mod tests {
 
     #[test]
     fn available_info_keeps_native_preference_and_accepts_a_unique_multilib_build() -> Result<()> {
-        let manager = DnfPackageManager::select_available_info;
-        let parse = DnfPackageManager::parse_available_packages;
+        let manager = DnfPackageManager::prefer_available_info;
+        let parse = DnfPackageManager::available_info_rows;
         let host = std::env::consts::ARCH;
         let foreign = if host == "i686" { "x86_64" } else { "i686" };
-        let foreign_row = format!("widget.lib.{foreign}\t1.2-3.fc44\tMultilib package\n");
-        let native_row = format!("widget.lib.{host}\t2.0-1.fc44\tNative package\n");
+        let foreign_row = format!("widget.lib.{foreign}\t1.2-3.fc44\tupdates\tMultilib package\n");
+        let native_row = format!("widget.lib.{host}\t2.0-1.fc44\tupdates\tNative package\n");
         let combined = format!("{foreign_row}{native_row}");
-        let selected =
-            manager("widget.lib", parse(combined.as_bytes())?)?.context("native build")?;
+        let selected = manager("widget.lib", parse(combined.as_bytes())?)?
+            .pop()
+            .context("native build")?
+            .package
+            .into_package();
         assert_eq!(selected.name, format!("widget.lib.{host}"));
         assert_eq!(selected.version.to_string(), "2.0-1.fc44");
 
         let selector = format!("widget.lib-0:1.2-3.fc44.{foreign}");
-        let selected =
-            manager(&selector, parse(foreign_row.as_bytes())?)?.context("explicit build")?;
+        let selected = manager(&selector, parse(foreign_row.as_bytes())?)?
+            .pop()
+            .context("explicit build")?
+            .package
+            .into_package();
         assert_eq!(selected.name, format!("widget.lib.{foreign}"));
         assert!(!selected.installed);
-        let independent_row = b"widget.lib.noarch\t2.0-1.fc44\tArchitecture-independent\n";
+        let independent_row = b"widget.lib.noarch\t2.0-1.fc44\tfedora\tArchitecture-independent\n";
         let mut ambiguous = parse(native_row.as_bytes())?;
         ambiguous.extend(parse(independent_row)?);
         assert!(
@@ -4761,6 +5432,72 @@ mod tests {
                 .expect_err("multiple default builds are ambiguous")
                 .to_string()
                 .contains("multiple available builds")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn available_info_uses_the_repository_native_dnf_selected_for_the_exact_build() -> Result<()> {
+        let candidates = || {
+            let rows = DnfPackageManager::available_info_rows(
+                b"widget.lib.noarch\t2:1-1\tfedora\tFirst summary\n\
+                  widget.lib.noarch\t2:1-1\tupdates\tPreferred\tsummary\n",
+            )?;
+            DnfPackageManager::prefer_available_info("widget.lib-2:1-1.noarch", rows)
+        };
+        let native = "Available packages\nwidget.lib.noarch 2:1-1 updates\n";
+        let resolved = DnfPackageManager::available_info_from_native_selection(
+            candidates()?,
+            native.as_bytes(),
+        )?;
+        assert_eq!(resolved.name, "widget.lib.noarch");
+        assert_eq!(resolved.version.to_string(), "2:1-1");
+        assert_eq!(resolved.description, "Preferred\tsummary");
+        for changed in [
+            native.replace("updates", "other"),
+            native.replace("2:1-1", "3:1-1"),
+        ] {
+            assert!(
+                DnfPackageManager::available_info_from_native_selection(
+                    candidates()?,
+                    changed.as_bytes()
+                )
+                .is_err()
+            );
+        }
+        let conflicting = DnfPackageManager::available_info_rows(
+            b"widget.lib.noarch\t2:1-1\tupdates\tOriginal\n\
+              widget.lib.noarch\t2:1-1\tupdates\tConflicting\n",
+        )?;
+        assert!(
+            DnfPackageManager::available_info_from_native_selection(conflicting, native.as_bytes())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_build_selection_reports_sorted_exact_identities() -> Result<()> {
+        let older = "fixture-0:1-1.noarch";
+        let newer = "fixture-2:2-1.noarch";
+        let select = |builds| {
+            DnfPackageManager::select_installed_build(
+                "fixture",
+                builds,
+                std::string::ToString::to_string,
+            )
+        };
+        assert_eq!(select(vec![])?, None);
+        assert_eq!(select(vec![newer])?, Some(newer));
+        let error = select(vec![newer, older]).unwrap_err().to_string();
+        assert!(
+            error.ends_with(&format!("\n  {older}\n  {newer}")),
+            "{error}"
+        );
+        let duplicate = select(vec![older, older]).unwrap_err().to_string();
+        assert_eq!(
+            duplicate,
+            format!("RPM reports multiple installed records for '{older}'")
         );
         Ok(())
     }
@@ -4809,7 +5546,7 @@ mod tests {
             "../widget-1:2-1.x86_64",
             "widget-1:2;id-1.x86_64",
         ] {
-            DnfPackageManager::available_packages(Some(selector))
+            DnfPackageManager::available_info(selector)
                 .await
                 .expect_err("malformed selector must fail before native spawning");
         }
@@ -5256,9 +5993,16 @@ mod tests {
             .find(|change| change.old_version.is_some())
             .unwrap();
         assert_eq!(upgrade.name, "a-b");
+        assert_eq!(upgrade.architecture.as_deref(), Some("x86_64"));
         assert_eq!(upgrade.old_version.as_deref(), Some("2:1-1"));
         assert_eq!(upgrade.new_version.as_deref(), Some("2:2-1"));
         assert_eq!(upgrade.source, "dnf");
+        let install = changes
+            .iter()
+            .find(|change| change.old_version.is_none())
+            .unwrap();
+        assert_eq!(install.display_name(), "a-b.i686");
+        assert_eq!(install.new_version.as_deref(), Some("2:3-1"));
         for package in [
             NativeTransactionPackage {
                 nevra: "broken".to_owned(),
@@ -5333,6 +6077,7 @@ mod tests {
             timestamp: "2026-01-01T00:00:00Z".parse()?,
             transaction_type: TransactionType::Install,
             changes: vec![PackageChange {
+                architecture: None,
                 name: "tree".to_owned(),
                 old_version: None,
                 new_version: Some("2.2.1-4.fc44".to_owned()),
@@ -5435,6 +6180,7 @@ mod tests {
         let history = HistoryManager::new_in(directory.path().join("history.json")).unwrap();
         let result = DnfPackageManager::record_native_result;
         let committed_changes = vec![PackageChange {
+            architecture: None,
             name: "tree".into(),
             old_version: Some("0:2.2.1-4.fc44".into()),
             new_version: None,
@@ -5563,7 +6309,9 @@ mod tests {
             .arg(&pid_file);
         let status = tokio::time::timeout(
             std::time::Duration::from_secs(4),
-            tokio::task::spawn_blocking(move || DnfPackageManager::run_native_command(command)),
+            tokio::task::spawn_blocking(move || {
+                DnfPackageManager::run_native_command(command, false)
+            }),
         )
         .await;
         let child_pid: i32 = std::fs::read_to_string(pid_file)?.trim().parse()?;
@@ -5577,6 +6325,39 @@ mod tests {
                 .code(),
             Some(7)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_cache_cleanup_reports_partial_dnf_failures() -> Result<()> {
+        let run = |script: &str, cache_cleanup| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            DnfPackageManager::run_native_command(command, cache_cleanup)
+        };
+        let summary =
+            "printf '%s\\n' 'Removed 1 files, 1 directories (total of 8 B). 2 errors occurred.'";
+        let repository = "printf '%s\\n' 'Failed to cleanup repository cache in path fixture' >&2";
+        for script in [summary, repository] {
+            assert_eq!(
+                run(script, true).unwrap_err().to_string(),
+                "DNF reported package cache cleanup errors"
+            );
+        }
+        assert!(run(summary, false)?.success());
+        assert!(
+            run(
+                "printf '%s\\n' 'Removed 1 files, 1 directories (total of 8 B). 0 errors occurred.'",
+                true,
+            )?
+            .success()
+        );
+        assert_eq!(run(&format!("{repository}; exit 7"), true)?.code(), Some(7));
+
+        let incomplete = "(sleep 2) & exit 0";
+        let error =
+            run(incomplete, true).expect_err("cleanup requires complete native diagnostics");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         Ok(())
     }
 
@@ -5595,10 +6376,25 @@ mod tests {
         let mut failed = tokio::process::Command::new("/bin/sh");
         failed.stderr(std::process::Stdio::piped()).args([
             "-c",
-            "printf 'Loading repositories\nRepository is unavailable\n' >&2; exit 7",
+            "yes 'Loading repositories' | head -n 4000 >&2; \
+             printf 'Repository is unavailable\n' >&2; exit 7",
         ]);
         let error = DnfPackageManager::query_output(failed).await.unwrap_err();
         assert!(error.to_string().ends_with("Repository is unavailable"));
+
+        let mut preview = tokio::process::Command::new("/bin/sh");
+        preview.args([
+            "-c",
+            "printf 'Removing:\n leaf noarch 0:1-1\n'; \
+             yes 'Loading repositories' | head -n 4000 >&2; \
+             printf 'Operation aborted by the user.\n' >&2; exit 1",
+        ]);
+        let preview =
+            DnfPackageManager::capture_query("DNF", preview, deadline, None, false).await?;
+        assert!(preview.stderr.len() <= 64 * 1024);
+        let preview = DnfPackageManager::transaction_preview_output(&preview)?;
+        assert!(preview.has_changes);
+        assert_eq!(preview.plan, "Removing:\n leaf noarch 0:1-1\n");
 
         let mut authenticated_mirror = tokio::process::Command::new("/bin/sh");
         authenticated_mirror.stderr(std::process::Stdio::piped()).args([
@@ -5638,18 +6434,18 @@ mod tests {
         };
         let preview = DnfPackageManager::transaction_preview_output;
         let protected = "Unneeded protected package: leaf-0:1-1.noarch";
-        assert_eq!(
-            preview(&output(0, "Nothing to do.\n", protected))?,
-            ("Nothing to do.\n".into(), protected.into())
-        );
+        let no_changes = preview(&output(0, "Nothing to do.\n", protected))?;
+        assert!(!no_changes.has_changes);
+        assert_eq!(no_changes.plan, "Nothing to do.\n");
+        assert_eq!(no_changes.diagnostics, protected);
 
         let plan = "Removing:\n leaf noarch 0:1-1\n";
         let abort = "Operation aborted by the user.\n";
         let diagnostics = format!("{protected}\n{abort}");
-        assert_eq!(
-            preview(&output(1, plan, &diagnostics))?,
-            (plan.into(), protected.into())
-        );
+        let declined = preview(&output(1, plan, &diagnostics))?;
+        assert!(declined.has_changes);
+        assert_eq!(declined.plan, plan);
+        assert_eq!(declined.diagnostics, protected);
 
         for failure in [
             output(7, plan, abort),
@@ -5672,12 +6468,12 @@ mod tests {
         let mirror = "https://fixture-user:fixture-pass@mirror.example/repo?secret=fixture-token";
         let message = format!("Repository example ({mirror})");
         let failed_preview = preview(&output(7, "", &message)).unwrap_err().to_string();
-        let (plan, diagnostics) = preview(&output(
+        let declined = preview(&output(
             1,
             &format!("{message}\n"),
             &format!("{message}\n{abort}"),
         ))?;
-        for text in [failed_preview, plan, diagnostics] {
+        for text in [failed_preview, declined.plan, declined.diagnostics] {
             assert!(text.contains("https://mirror.example/repo"), "{text}");
             assert!(!text.contains("fixture-"), "{text}");
         }

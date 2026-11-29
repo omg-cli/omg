@@ -1420,6 +1420,7 @@ async fn apply_security_updates(
                     format!("{package} no longer has an available update; rescan before fixing")
                 })?;
             Ok(PackageChange {
+                architecture: None,
                 name: update.name.clone(),
                 old_version: Some(update.old_version.clone()),
                 new_version: Some(update.new_version.clone()),
@@ -1462,6 +1463,14 @@ pub async fn export_compliance(
     _ctx: &CliContext,
 ) -> Result<()> {
     validate_compliance_export_inputs(framework, period.as_deref(), output)?;
+
+    if !framework.eq_ignore_ascii_case("soc2") {
+        anyhow::bail!(
+            "{} compliance evidence export is not implemented in this build; \
+             only 'soc2' generates evidence files",
+            framework.to_uppercase()
+        );
+    }
 
     println!(
         "{} Generating {} compliance evidence...\n",
@@ -1947,6 +1956,7 @@ mod tests {
         let backend = crate::core::testing::TestPackageManager::new();
         backend.add_package("example", "2.0", "Example");
         backend.set_updates(vec![UpdateInfo {
+            architecture: None,
             name: "example".to_string(),
             old_version: "1.0".to_string(),
             new_version: "2.0".to_string(),
@@ -2026,6 +2036,7 @@ mod tests {
         let backend = TestPackageManager::new();
         backend.add_package("example", "2.0", "Example");
         backend.set_updates(vec![UpdateInfo {
+            architecture: None,
             name: "example".to_string(),
             old_version: "1.0".to_string(),
             new_version: "2.0".to_string(),
@@ -2692,6 +2703,20 @@ mod tests {
                     assert!(!format_finding_severity(sev).is_empty());
                 }
             },
+        );
+    }
+
+    #[tokio::test]
+    async fn export_compliance_rejects_unimplemented_framework_without_creating_dir() {
+        let rel = format!("target/tmp-compliance-test-{}", std::process::id());
+        let ctx = crate::cli::CliContext { json: false };
+        let err = export_compliance("iso27001", None, &rel, &ctx)
+            .await
+            .expect_err("unimplemented framework must fail");
+        assert!(err.to_string().contains("not implemented"));
+        assert!(
+            !std::path::Path::new(&rel).exists(),
+            "output directory must not be created for unimplemented frameworks"
         );
     }
 }

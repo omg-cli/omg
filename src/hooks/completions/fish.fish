@@ -9,7 +9,9 @@ function __omg_dynamic_complete
     end
 
     if test -n "$last"
-        omg complete --shell fish --current "$cur" --last "$last" --full "$full" 2>/dev/null
+        set -l suggestions (omg complete --shell fish --current "$cur" --last "$last" --full "$full" 2>/dev/null)
+        or return
+        string join -- \n $suggestions
     end
 end
 
@@ -18,15 +20,11 @@ function __omg_needs_command
     test (count $cmd) -le 1
 end
 
-function __omg_needs_package_suggestions
-    set -l cmd (commandline -opc)
-    if test (count $cmd) -lt 2
-        return 1
-    end
-
-    set -l last $cmd[-1]
-    switch $last
-        case install i remove r info use ls list which tool env run new
+function __omg_needs_dynamic_suggestions
+    set -l words (string match -rv -- '^-' (commandline -opc))
+    test (count $words) -ge 2; or return 1
+    switch "$words[2]"
+        case install i remove r info use ls list which tool env run new create completions
             return 0
     end
 
@@ -71,7 +69,7 @@ complete -c omg -f -n '__omg_needs_command' -a 'tool' -d 'Manage dev tools'
 complete -c omg -f -n '__omg_needs_command' -a 'env' -d 'Environment management'
 complete -c omg -f -n '__omg_needs_command' -a 'team' -d 'Team collaboration'
 complete -c omg -f -n '__omg_needs_command' -a 'container' -d 'Container integration'
-complete -c omg -f -n '__omg_needs_command' -a 'license' -d 'License management'
+complete -c omg -f -n '__omg_needs_command' -a 'account' -d 'Optional dashboard account (usage tracking)'
 complete -c omg -f -n '__omg_needs_command' -a 'fleet' -d 'Fleet management'
 complete -c omg -f -n '__omg_needs_command' -a 'enterprise' -d 'Enterprise features'
 complete -c omg -f -n '__omg_needs_command' -a 'history' -d 'Transaction history'
@@ -86,7 +84,7 @@ complete -c omg -f -n '__omg_needs_command' -a 's' -d 'Alias for search'
 complete -c omg -f -n '__omg_needs_command' -a 'i' -d 'Alias for install'
 complete -c omg -f -n '__omg_needs_command' -a 'r' -d 'Alias for remove'
 complete -c omg -f -n '__omg_needs_command' -a 'u' -d 'Alias for update'
-complete -c omg -f -n '__omg_needs_command' -a 'sy' -d 'Alias for use'
+complete -c omg -f -n '__omg_needs_command' -a 'sy' -d 'Alias for sync'
 complete -c omg -f -n '__omg_needs_command' -a 'ls' -d 'Alias for list'
 complete -c omg -f -n '__omg_needs_command' -a 'create' -d 'Alias for new'
 complete -c omg -f -n '__omg_needs_command' -a 'd' -d 'Alias for dash'
@@ -94,4 +92,4 @@ complete -c omg -f -n '__omg_needs_command' -a 'up' -d 'Alias for self-update'
 complete -c omg -f -n '__omg_needs_command' -a 'help' -d 'Show help'
 
 # Dynamic package/runtime/tool suggestions
-complete -c omg -f -n '__omg_needs_package_suggestions' -a '(__omg_dynamic_complete)'
+complete -c omg -f -n '__omg_needs_dynamic_suggestions' -a '(__omg_dynamic_complete)'

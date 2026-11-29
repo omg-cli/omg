@@ -313,6 +313,7 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
     let content = if let (Some(content), false) = (&file.content, file.truncated) {
         content.clone()
     } else {
+        validate_gist_raw_url(&file.raw_url, api_base)?;
         client
             .get(&file.raw_url)
             .send()
@@ -327,6 +328,20 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
     backup_replaced_lock(root, &content)?;
     crate::core::safe_ops::atomic_write_file_sync(root.join("omg.lock"), content)
         .context("Failed to write omg.lock from Gist")?;
+    Ok(())
+}
+
+/// Ensure Gist raw lockfile downloads from GitHub stay on the expected
+/// `https://gist.githubusercontent.com` origin.
+fn validate_gist_raw_url(raw_url: &str, api_base: &str) -> Result<()> {
+    let parsed =
+        reqwest::Url::parse(raw_url).with_context(|| format!("Invalid Gist raw_url: {raw_url}"))?;
+    if api_base == "https://api.github.com" {
+        anyhow::ensure!(
+            parsed.scheme() == "https" && parsed.host_str() == Some("gist.githubusercontent.com"),
+            "Refusing Gist raw_url outside https://gist.githubusercontent.com: {raw_url}"
+        );
+    }
     Ok(())
 }
 
@@ -798,5 +813,29 @@ mod tests {
         assert!(!safe.contains('\u{1b}'));
         assert!(!safe.contains('\u{7}'));
         assert_eq!(safe.chars().count(), 200);
+    }
+
+    #[test]
+    fn validate_gist_raw_url_enforces_https_gist_host_for_github_api() {
+        assert!(
+            super::validate_gist_raw_url(
+                "https://gist.githubusercontent.com/alice/0123/raw/omg.lock",
+                "https://api.github.com",
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_gist_raw_url(
+                "http://gist.githubusercontent.com/alice/0123/raw/omg.lock",
+                "https://api.github.com",
+            )
+            .is_err()
+        );
+        assert!(super::validate_gist_raw_url(
+            "https://evil.example/omg.lock",
+            "https://api.github.com",
+        )
+        .is_err());
+        assert!(super::validate_gist_raw_url("not a url", "https://api.github.com").is_err());
     }
 }

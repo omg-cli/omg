@@ -5,14 +5,30 @@ use std::pin::Pin;
 
 use anyhow::Result;
 
-use super::types::PackageStatus;
+use super::types::{PackageStatus, SbomPackage};
 use crate::core::Package;
 
 /// A retained observation of package inventory inputs.
 /// Observation checks can perform native I/O; callers must use a blocking task.
 pub trait InstalledCatalogObservation: Send + Sync {
     fn is_current(&self) -> Result<bool>;
+
+    #[cfg(feature = "fedora")]
+    fn rpm_inventory_fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    #[cfg(feature = "fedora")]
+    fn search_index_expired(&self) -> bool {
+        false
+    }
 }
+
+#[cfg(feature = "fedora")]
+pub type ObservedPackageIndex = (
+    Vec<Package>,
+    std::sync::Arc<dyn InstalledCatalogObservation>,
+);
 
 /// Trait for package manager backends (object-safe for dynamic dispatch)
 ///
@@ -40,6 +56,14 @@ pub trait PackageManager: Send + Sync {
         self.installed_catalog_observation()
     }
 
+    /// Read a search index using a backend's own observation and refresh sequence.
+    #[cfg(feature = "fedora")]
+    fn observed_package_index(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObservedPackageIndex>>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Preserve installed package identities for security exports. Backends
     /// override this when their ordinary package view omits native identity.
     fn security_inventory(
@@ -59,6 +83,20 @@ pub trait PackageManager: Send + Sync {
                     description: package.description,
                     licenses: Vec::new(),
                 })
+                .collect())
+        })
+    }
+
+    /// Collect installed software and its native SBOM metadata.
+    fn sbom_inventory(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SbomPackage>>> + Send + '_>> {
+        Box::pin(async {
+            Ok(self
+                .security_inventory()
+                .await?
+                .into_iter()
+                .map(SbomPackage::from)
                 .collect())
         })
     }

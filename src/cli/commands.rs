@@ -71,7 +71,7 @@ pub async fn complete(_shell: &str, current: &str, last: &str, full: Option<&str
             results.truncate(limit);
             results
         }
-        "use" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
+        "use" | "sy" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
         "tool" => complete_static_candidates(&engine, current, TOOL_COMMANDS),
         "env" => complete_static_candidates(&engine, current, ENV_COMMANDS),
         "run" => complete_task_names(&engine, current)?,
@@ -237,7 +237,12 @@ fn get_installed_package_names() -> Result<Vec<String>> {
             | crate::package_managers::Backend::Mock
     ) {
         return crate::package_managers::list_installed_fast()
-            .map(|installed| installed.into_iter().map(|pkg| pkg.name).collect())
+            .map(|installed| {
+                catalog_completion_names(
+                    backend,
+                    installed.into_iter().map(|package| package.name).collect(),
+                )
+            })
             .context("Failed to list installed packages for completion");
     }
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
@@ -422,8 +427,7 @@ fn complete_runtime_versions(
     let installed_versions = crate::runtimes::common::list_installed_versions(&runtime_dir)
         .with_context(|| format!("Failed to list installed {runtime} versions for completion"))?;
 
-    let fuzzy_installed = engine.fuzzy_match(current, installed_versions);
-    suggestions.extend(fuzzy_installed);
+    suggestions.extend(installed_versions);
     let mut seen = std::collections::HashSet::new();
     suggestions.retain(|suggestion| seen.insert(suggestion.clone()));
     Ok(engine.fuzzy_match(current, suggestions))
@@ -1029,7 +1033,7 @@ pub fn history(
                 let matches = entry
                     .changes
                     .iter()
-                    .any(|c| c.name.to_lowercase().contains(query_lower));
+                    .any(|change| change.display_name().to_lowercase().contains(query_lower));
                 if !matches {
                     return false;
                 }
@@ -1103,14 +1107,15 @@ pub fn history(
 
         // If searching, highlight matching packages.
         for change in &entry.changes {
+            let name = crate::cli::style::sanitize_terminal_text(&change.display_name());
             let pkg_display = if let Some(ref query_lower) = search_lower {
-                if change.name.to_lowercase().contains(query_lower) {
-                    style::success(&change.name)
+                if name.to_lowercase().contains(query_lower) {
+                    style::success(&name)
                 } else {
-                    style::package(&change.name)
+                    style::package(&name)
                 }
             } else {
-                style::package(&change.name)
+                style::package(&name)
             };
 
             println!(
@@ -1435,6 +1440,7 @@ async fn rollback_with_aur_rebuild(
                     let changes = packages
                         .iter()
                         .map(|(name, version)| crate::core::history::PackageChange {
+                            architecture: None,
                             name: name.clone(),
                             old_version: None,
                             new_version: Some(version.clone()),
@@ -1478,6 +1484,7 @@ async fn rollback_with_aur_rebuild(
                 let changes = packages
                     .iter()
                     .map(|(name, version)| crate::core::history::PackageChange {
+                        architecture: None,
                         name: name.clone(),
                         old_version: None,
                         new_version: Some(version.clone()),
@@ -1528,6 +1535,7 @@ async fn rollback_with_aur_rebuild(
                     let changes = restored
                         .iter()
                         .map(|(name, version)| crate::core::history::PackageChange {
+                            architecture: None,
                             name: name.clone(),
                             old_version: None,
                             new_version: Some(version.clone()),
@@ -1738,6 +1746,29 @@ mod tests {
         );
     }
 
+    #[serial_test::serial]
+    #[test]
+    fn complete_runtime_versions_returns_installed_versions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let version_dir = dir.path().join("versions/node/20.11.0");
+        std::fs::create_dir_all(&version_dir).expect("create installed runtime dir");
+        std::fs::write(version_dir.join(".omg-install-complete"), b"")
+            .expect("write install marker");
+        let data_dir = dir.path().to_path_buf();
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(data_dir.as_os_str())),
+            ],
+            || {
+                let engine = crate::core::completion::CompletionEngine::new();
+                let results = complete_runtime_versions(&engine, "20", "node")
+                    .expect("complete node versions");
+                assert!(results.iter().any(|version| version == "20.11.0"));
+            },
+        );
+    }
+
     #[cfg(unix)]
     fn presentation_fixture_output(case: &str) -> String {
         let output = Command::new(std::env::current_exe().unwrap())
@@ -1775,6 +1806,13 @@ mod tests {
         let config = directory.path().join("omg");
         std::fs::create_dir(&config).unwrap();
         std::fs::write(config.join("config.toml"), "telemetry_enabled = true\n").unwrap();
+        if case == "remove" {
+            std::fs::write(
+                data.join("mock_state_apt.json"),
+                br#"{"installed":["widget.i686","widget.x86_64"],"available":{"uninstalled":"1"}}"#,
+            )
+            .unwrap();
+        }
         let fixture = directory.path().to_str().unwrap();
         let config = config.to_str().unwrap();
         let data = data.to_str().unwrap();
@@ -1786,7 +1824,8 @@ mod tests {
                 ("XDG_DATA_HOME", Some(fixture)),
                 ("OMG_DATA_DIR", Some(data)),
                 ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
-                ("OMG_TEST_MODE", None),
+                ("OMG_TEST_MODE", (case == "remove").then_some("1")),
+                ("OMG_TEST_DISTRO", (case == "remove").then_some("debian")),
                 (
                     "OMG_DISABLE_TELEMETRY",
                     if case == "stats-stored" {
@@ -1831,7 +1870,7 @@ mod tests {
                         }
                         stats(false).unwrap();
                     }
-                    "env" | "new" | "tool" => {
+                    "env" | "new" | "tool" | "use" | "sy" | "remove" => {
                         println!("COMPLETIONS_BEGIN");
                         tokio::runtime::Builder::new_current_thread()
                             .enable_all()
@@ -1916,6 +1955,29 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_selection_alias_completes_the_same_names() {
+        let runtimes = emitted_completion_words("use");
+        assert!(runtimes.iter().any(|runtime| runtime == "node"));
+        assert_eq!(emitted_completion_words("sy"), runtimes);
+    }
+
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn remove_completion_uses_the_installed_catalog() {
+        let fixture_available = !crate::core::is_root();
+        let installed = fixture_available.then(|| {
+            let mut packages = emitted_completion_words("remove");
+            packages.sort_unstable();
+            packages
+        });
+        assert_eq!(
+            installed,
+            fixture_available.then(|| vec!["widget.i686".to_string(), "widget.x86_64".to_string()])
+        );
     }
 
     #[cfg(unix)]
@@ -2047,6 +2109,7 @@ mod tests {
             timestamp: jiff::Timestamp::now(),
             transaction_type,
             changes: vec![crate::core::history::PackageChange {
+                architecture: None,
                 name: "example".to_string(),
                 old_version: old_version.map(str::to_string),
                 new_version: Some("2.0-1".to_string()),
@@ -2084,6 +2147,7 @@ mod tests {
         let mut target = transaction(TransactionType::Update, "aur", Some("1.0-1"), true);
         target.id = "a1b2".to_owned();
         target.changes.push(PackageChange {
+            architecture: None,
             name: "unavailable".to_owned(),
             old_version: Some("1.0-1".to_owned()),
             new_version: Some("2.0-1".to_owned()),
@@ -2162,6 +2226,7 @@ mod tests {
             true,
         );
         mixed.changes.push(crate::core::history::PackageChange {
+            architecture: None,
             name: "paru".to_string(),
             old_version: Some("1.9.0".to_string()),
             new_version: Some("2.0.0".to_string()),

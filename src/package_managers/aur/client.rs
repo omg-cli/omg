@@ -2805,32 +2805,7 @@ impl AurClient {
 
     /// Extract `(pkgname, full-version)` from `.PKGINFO` content.
     fn parse_pkginfo_name_version(content: &str) -> Option<(String, String)> {
-        // Tolerant line parser: alpm-pkginfo's schema requires a dozen
-        // mandatory fields; rollback/cache identity checks only need these
-        // two keys and must work even when other metadata is absent.
-        let mut name: Option<String> = None;
-        let mut version: Option<String> = None;
-        for line in content.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            match key.trim() {
-                "pkgname" => {
-                    if name.is_some() {
-                        return None;
-                    }
-                    name = Some(value.trim().to_string());
-                }
-                "pkgver" => {
-                    if version.is_some() {
-                        return None;
-                    }
-                    version = Some(value.trim().to_string());
-                }
-                _ => {}
-            }
-        }
-        Some((name?, version?))
+        Self::parse_pkginfo_fields(content).map(|(name, version, _)| (name, version))
     }
 
     /// Accept a complete, ordered set of cached outputs only when every
@@ -3352,10 +3327,9 @@ impl AurClient {
         Ok(content)
     }
 
-    /// Extract `(pkgname, full-version, pkgbase)` from `.PKGINFO` content.
-    /// `pkgbase` is mandatory for provenance: makepkg always emits it, so an
-    /// archive without one is not a makepkg product and must not be trusted.
-    fn parse_pkginfo_identity(content: &str) -> Option<(String, String, String)> {
+    /// Tolerant `.PKGINFO` line parser returning `(pkgname, full-version, optional pkgbase)`.
+    /// Rejects duplicate keys; `alpm-pkginfo`'s full schema is not required here.
+    fn parse_pkginfo_fields(content: &str) -> Option<(String, String, Option<String>)> {
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
         let mut base: Option<String> = None;
@@ -3385,7 +3359,15 @@ impl AurClient {
                 _ => {}
             }
         }
-        Some((name?, version?, base?))
+        Some((name?, version?, base))
+    }
+
+    /// Extract `(pkgname, full-version, pkgbase)` from `.PKGINFO` content.
+    /// `pkgbase` is mandatory for provenance: makepkg always emits it, so an
+    /// archive without one is not a makepkg product and must not be trusted.
+    fn parse_pkginfo_identity(content: &str) -> Option<(String, String, String)> {
+        let (name, version, base) = Self::parse_pkginfo_fields(content)?;
+        Some((name, version, base?))
     }
 
     /// Extract the `pkgbase` value from `.SRCINFO` text (first occurrence).
@@ -5055,6 +5037,46 @@ mod tests {
         fn drop(&mut self) {
             paths::reset_test_overrides();
         }
+    }
+
+    #[test]
+    fn cached_aur_upgrade_reaches_service_and_cli_update_views() -> Result<()> {
+        use crate::core::packages::PackageService;
+        use crate::package_managers::{Backend, mock::MockPackageManager};
+
+        const CASE: &str = "package_managers::aur::client::tests::cached_aur_upgrade_reaches_service_and_cli_update_views";
+        if crate::core::testing::run_isolated_test(CASE) || Settings::rerun_test_unprivileged(CASE)
+        {
+            return Ok(());
+        }
+        let fixture = S72Fixture::new(&["aur-update-demo"])?;
+        let config = fixture.directory.path().join("config");
+        let data = fixture.directory.path().join("state");
+        temp_env::with_var("OMG_CONFIG_DIR", Some(&config), || {
+            fixture.with_environment(async {
+                S72Fixture::index(&["aur-update-demo"])?;
+                let backend = Arc::new(MockPackageManager::new_in("arch", &data));
+                let service = PackageService::builder(backend)
+                    .aur_client(fixture.client())
+                    .without_history()
+                    .build()?;
+                let updates = service.list_updates().await?;
+                let update = updates
+                    .iter()
+                    .find(|update| update.repo == "aur")
+                    .context("published AUR upgrade")?;
+                assert_eq!(update.name, "aur-update-demo");
+                assert_eq!(update.old_version, "1.0-1");
+                assert_eq!(update.new_version, "2.0-1");
+                assert_eq!(update.architecture, None);
+
+                let cli = (crate::package_managers::resolve_backend().ok() == Some(Backend::Arch))
+                    .then(|| crate::cli::packages::update(true, false, false, true, true));
+                futures::future::OptionFuture::from(cli)
+                    .await
+                    .unwrap_or(Ok(()))
+            })
+        })
     }
 
     #[test]

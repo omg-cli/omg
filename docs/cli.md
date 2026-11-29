@@ -296,6 +296,11 @@ omg update --fast
 3. Build and update AUR packages
 4. Record transaction in history
 
+On Fedora, `--check` and `--dry-run` show the transaction DNF resolves from
+the caller's cache, including package replacements. Applying updates with
+`--no-sync` or `--turbo` uses the system DNF cache for the privileged plan.
+The package security review runs before replay.
+
 On Omarchy, a full `omg update` coordinates Omarchy's system update commands,
 including snapshots, keyrings, migrations, service restarts, and boot checks.
 The official package stage uses Omarchy's system updater and the repositories
@@ -483,6 +488,11 @@ omg why openssl --reverse
 ### omg outdated
 
 Show packages with available updates.
+
+On Fedora, this includes replacement candidates listed by DNF. JSON rows
+identify outgoing builds in `replaces`. For a replacement without a same-name
+update, `current_version` is the first outgoing build's version. Use
+`omg update --check` to see the transaction DNF resolves.
 
 ```bash
 omg outdated [OPTIONS]
@@ -1035,6 +1045,7 @@ omg doctor [OPTIONS]
 - Daemon connectivity
 - Mirror availability
 - Package index health (on Debian/Ubuntu, compressed `*_Packages.lz4`/`.gz`/`.xz` indexes count as healthy)
+- On Fedora, the system RPM inventory and DNF's local dependency and consistency checks
 - PGP keyring status
 - Runtime integrity
 
@@ -1477,9 +1488,15 @@ omg snapshot delete abc123
 ```
 
 Creation and deletion share a persistent `.index.lock` in the snapshots directory.
-A competing mutation fails with a retry message. Both commands validate the index
-before changing snapshot files. This does not make the snapshot file and index a
-crash-atomic pair.
+A competing mutation fails with a retry message. If the index update fails after
+creation saves the file, OMG prints its restore command. Deletion commits the
+index update before removing the saved file. The file and index persist through
+separate writes.
+
+Restore checks the saved schema, checksum, and requested targets before reading
+the current environment. If restore stops, the error identifies the failed step.
+
+A snapshot and its index each have a 16 MiB file limit.
 
 ---
 
@@ -1557,6 +1574,8 @@ omg env sync https://gist.github.com/user/abc123
 ### omg team
 
 Team workspace management.
+
+Team configuration and status files each have a 16 MiB limit.
 
 ```bash
 omg team <SUBCOMMAND>
@@ -1733,12 +1752,9 @@ omg migrate import my-setup.json --dry-run
 omg migrate import my-setup.json
 ```
 
-**Manifest includes:**
+The manifest records names of explicitly installed system packages and versions of active OMG-managed runtimes. Import shows known package renames and keeps the original name for other packages. The dry run validates runtime identifiers and package selectors. The target package manager resolves availability and versions during installation.
 
-- All installed packages with versions
-- Runtime versions
-- Configuration settings
-- Automatic package name mapping between distros
+Migration manifests have a 16 MiB file limit.
 
 ---
 

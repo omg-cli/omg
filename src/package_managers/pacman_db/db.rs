@@ -2083,6 +2083,9 @@ impl PacmanPatterns {
         reason = "POSIX fnmatch is the native pacman pattern grammar; owned CStrings satisfy its read-only pointer contract"
     )]
     pub(crate) fn matching_pattern(&self, name: &str) -> Option<&str> {
+        if self.0.is_empty() {
+            return None;
+        }
         let name = std::ffi::CString::new(name).ok()?;
         self.0.iter().find_map(|(source, pattern)| {
             // SAFETY: both pointers refer to live NUL-terminated strings; fnmatch only reads them.
@@ -2748,6 +2751,15 @@ mod tests {
                 assert_eq!(get_detailed_packages().unwrap()[0].repo, "testing");
                 assert_eq!(get_sync_package("widget").unwrap().unwrap().repo, "stable");
                 assert_eq!(check_updates_cached().unwrap()[0].repo, "stable");
+                temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                    let projected = crate::package_managers::alpm_ops::get_update_list()
+                        .expect("cached native upgrades");
+                    assert_eq!(projected.len(), 1);
+                    assert_eq!(projected[0].name, "widget");
+                    assert_eq!(projected[0].repo, "stable");
+                    assert_eq!(projected[0].new_version, "2-1");
+                    assert_eq!(projected[0].architecture, None);
+                });
             },
         );
     }

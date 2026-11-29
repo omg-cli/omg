@@ -527,11 +527,17 @@ impl Settings {
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
 
-        if config_path.exists() {
-            // Security: refuse symlinks and non-files before reading, so a
-            // planted link cannot redirect the config read.
-            let metadata = std::fs::symlink_metadata(&config_path)
-                .with_context(|| format!("Failed to stat config: {}", config_path.display()))?;
+        // Security: inspect via symlink_metadata without following symlinks so
+        // dangling symlinks cannot bypass the refusal check via `exists() == false`.
+        let metadata = match std::fs::symlink_metadata(&config_path) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to stat config: {}", config_path.display()));
+            }
+        };
+        if let Some(metadata) = metadata {
             if metadata.file_type().is_symlink() {
                 anyhow::bail!("Config must not be a symlink: {}", config_path.display());
             }
@@ -1246,5 +1252,44 @@ mod tests {
                 "allowlist must reject {poisoned}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn load_rejects_dangling_config_symlink() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg_dir = dir.path().join("omg");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        let dangling = cfg_dir.join("config.toml");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent.toml"), &dangling)
+            .expect("create dangling symlink");
+        temp_env::with_vars(
+            [
+                ("OMG_CONFIG_DIR", Some(cfg_dir.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(dir.path().as_os_str())),
+            ],
+            || {
+                let err = Settings::load().expect_err("dangling symlink must be rejected");
+                assert!(err.to_string().contains("symlink"), "got: {err:#}");
+            },
+        );
+
+        let blocked_dir = tempfile::tempdir().expect("blocked temp dir");
+        let blocked_file = blocked_dir.path().join("omg");
+        std::fs::write(&blocked_file, b"not a directory").expect("write blocking file");
+        temp_env::with_vars(
+            [
+                ("OMG_CONFIG_DIR", Some(blocked_file.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(blocked_dir.path().as_os_str())),
+            ],
+            || {
+                let err = Settings::load().expect_err("non-directory parent must fail stat");
+                assert!(
+                    err.to_string().contains("Failed to stat config"),
+                    "got: {err:#}"
+                );
+            },
+        );
     }
 }

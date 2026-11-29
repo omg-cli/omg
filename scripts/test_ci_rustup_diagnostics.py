@@ -1,5 +1,13 @@
-import hashlib,importlib.util,json,os,pathlib,subprocess,tempfile,unittest
+import hashlib,importlib.util,json,os,pathlib,re,subprocess,tempfile,unittest
 C=pathlib.Path(__file__).resolve().parents[1]
+
+
+def expression_contexts(expression):
+    unquoted = re.sub(r"'(?:[^']|'')*'", "''", expression)
+    dotted = re.sub(r'\s*\.\s*', '.', unquoted)
+    return set(re.findall(r'(?<![\w.-])([A-Za-z_][\w-]*)\s*[.\[]', dotted))
+
+
 def helper():
  p=C/'scripts/ci-rustup-diagnostics.py'
  spec=importlib.util.spec_from_file_location('diagnostics',p);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
@@ -208,9 +216,12 @@ class WorkflowBytesTests(unittest.TestCase):
  def test_matrix_bootstrap_installs_declared_toolchain_components(self):
   import os,re,tomllib
   required=set(tomllib.loads((C/'rust-toolchain.toml').read_text())['toolchain']['components'])
-  block=(C/'.github/workflows/ci.yml').read_text().split('  linux-matrix:',1)[1].split('    container:',1)[0]
-  lanes=re.findall(r'^          - platform: (\S+)\n(.*?)(?=^          - platform: |\Z)',block,re.M|re.S)
-  self.assertEqual({lane for lane,_ in lanes},{'arch','debian','debian-trixie','ubuntu-2604','fedora'})
+  text=(C/'.github/workflows/ci.yml').read_text()
+  lanes=[]
+  for job in ('linux-matrix','linux-arch'):
+   block=text.split(f'  {job}:',1)[1].split('    container:',1)[0]
+   lanes.extend(re.findall(r'^          - platform: (\S+)\n(.*?)(?=^          - platform: |\Z)',block,re.M|re.S))
+  self.assertCountEqual([lane for lane,_ in lanes],['arch','debian','debian-trixie','ubuntu-2604','fedora'])
   for lane,row in lanes:
    with self.subTest(platform=lane),tempfile.TemporaryDirectory() as directory:
     home=pathlib.Path(directory);fake=home/'.cargo/bin/rustup';fake.parent.mkdir(parents=True);record=home/'arguments.json'
@@ -220,16 +231,25 @@ class WorkflowBytesTests(unittest.TestCase):
     result=subprocess.run(['sh','-e','-c',snippet],env=environment,capture_output=True,text=True,timeout=5)
     self.assertEqual(result.returncode,0,result.stdout+result.stderr);arguments=json.loads(record.read_text());self.assertEqual(arguments[:2],['component','add']);self.assertLessEqual(required,set(arguments[2:]),lane+' bootstrap omits declared toolchain components')
     result=subprocess.run(['sh','-e','-c',snippet],env=dict(environment,FAKE_EXIT='42'),capture_output=True,text=True,timeout=5);self.assertEqual(result.returncode,42,'component failure must propagate')
+ def test_job_environment_contexts_distinguish_roots_from_properties(self):
+  self.assertEqual(
+   expression_contexts("needs.quick-gate.outputs.result == 'runner.temp' && github.sha"),
+   {'needs','github'},
+  )
+  self.assertEqual(
+   expression_contexts("needs['quick-gate'].outputs[env['KEY']] || runner . temp || 'it''s steps.fake'"),
+   {'needs','env','runner'},
+  )
+
  def test_job_environment_contexts_and_private_diagnostic_path(self):
-  import re
   text=(C/'.github/workflows/ci.yml').read_text()
   allowed={'github','needs','strategy','matrix','vars','secrets','inputs'}
   # GitHub's jobs.<job_id>.env context table excludes runner and env.
   for job,body in re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)',text,re.M|re.S):
-   env=re.search(r'^    env:\n(.*?)(?=^    \S|\Z)',body,re.M|re.S)
+   env=re.search(r'^    env:(?: &[\w-]+)?\n(.*?)(?=^    \S|\Z)',body,re.M|re.S)
    if env:
     for expression in re.findall(r'\$\{\{(.*?)\}\}',env.group(1),re.S):
-     roots=set(re.findall(r'\b([A-Za-z_]\w*)\s*[.\[]',expression))
+     roots=expression_contexts(expression)
      self.assertLessEqual(roots,allowed,f'{job} job env uses unavailable contexts: {roots-allowed}')
   block=text.split('  linux-matrix:',1)[1].split('\n  sandbox-cancellation:',1)[0]
   template=re.search(r'^      RUSTUP_DIAGNOSTICS_DIR: (.+)$',block,re.M).group(1)

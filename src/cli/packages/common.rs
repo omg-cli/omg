@@ -13,12 +13,21 @@ use anyhow::Result;
 
 pub(crate) use crate::core::packages::search::validate_search_query;
 
+pub(crate) const fn dnf_search_label(
+    backend: crate::package_managers::Backend,
+) -> Option<&'static str> {
+    match backend {
+        crate::package_managers::Backend::Fedora => Some("DNF"),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "fedora")]
-pub(super) fn print_dnf_preview(plan: &str, diagnostics: &str) {
-    for line in plan.lines() {
+pub(super) fn print_dnf_preview(preview: &crate::package_managers::dnf::DnfTransactionPreview) {
+    for line in preview.plan.lines() {
         println!("{}", crate::cli::style::sanitize_terminal_text(line));
     }
-    for line in diagnostics.lines() {
+    for line in preview.diagnostics.lines() {
         eprintln!("{}", crate::cli::style::sanitize_terminal_text(line));
     }
 }
@@ -38,18 +47,7 @@ pub fn is_valid_search_query(query: &str) -> bool {
 #[cfg(unix)]
 pub(crate) async fn try_daemon_list_updates() -> Option<Vec<UpdateInfo>> {
     let mut client = DaemonClient::connect().await.ok()?;
-    let entries = client.list_updates().await.ok()?;
-    Some(
-        entries
-            .into_iter()
-            .map(|e| UpdateInfo {
-                name: e.name,
-                old_version: e.old_version,
-                new_version: e.new_version,
-                repo: e.repo,
-            })
-            .collect(),
-    )
+    client.list_updates().await.ok()
 }
 
 /// Non-Unix stub preserving the asynchronous command interface.
@@ -159,6 +157,20 @@ pub(crate) async fn update_official_only(
     mode: UpdateMode,
 ) -> Result<()> {
     let pm = crate::package_managers::get_package_manager()?;
+    #[cfg(feature = "fedora")]
+    let fedora = pm.name() == "dnf";
+    #[cfg(feature = "fedora")]
+    let cached_fedora_upgrade =
+        matches!(mode, UpdateMode::Turbo) || matches!(mode, UpdateMode::Standard) && no_sync;
+    let daemon_updates = async {
+        // DNF keeps metadata in the caller's cache. Even a same-user daemon
+        // can have a different home and therefore a different update list.
+        #[cfg(feature = "fedora")]
+        if fedora {
+            return None;
+        }
+        try_daemon_list_updates().await
+    };
 
     // Preview modes must not mutate repository metadata or request elevation.
     // Keep this consistent with the Arch update lane.
@@ -185,9 +197,20 @@ pub(crate) async fn update_official_only(
     };
     crate::cli::modern_ui::print_phase_header(icon, title, detail);
 
+    #[cfg(feature = "fedora")]
+    if fedora && cached_fedora_upgrade && !check_only && !dry_run && !crate::core::is_root() {
+        // The elevated DNF planner uses the system cache, which may have
+        // different updates from the caller's read-only preview.
+        crate::cli::modern_ui::print_info("DNF will plan the upgrade using the system cache.");
+        if confirm_proceed_with_upgrade(yes).await? {
+            apply_fedora_upgrade(true, "System DNF cache").await?;
+        }
+        return Ok(());
+    }
+
     let check_start = std::time::Instant::now();
     let official_updates = if use_cached {
-        match try_daemon_list_updates().await {
+        match daemon_updates.await {
             Some(updates) => updates,
             None => pm.list_updates().await?,
         }
@@ -201,10 +224,23 @@ pub(crate) async fn update_official_only(
         official_updates_after_sync(
             pm.as_ref(),
             refresh_daemon_index_after_sync(),
-            try_daemon_list_updates(),
+            daemon_updates,
         )
         .await?
     };
+    #[cfg(feature = "fedora")]
+    if fedora && official_updates.is_empty() {
+        // The upgrade solver can replace an installed package under a new name
+        // even when the same-name upgrade list is empty.
+        let preview = crate::package_managers::DnfPackageManager::preview_cached_upgrade().await?;
+        if preview.has_changes {
+            print_dnf_preview(&preview);
+            if !dry_run && !check_only && confirm_proceed_with_upgrade(yes).await? {
+                apply_fedora_upgrade(cached_fedora_upgrade, "DNF upgrade plan").await?;
+            }
+            return Ok(());
+        }
+    }
     crate::cli::modern_ui::print_source_lane(
         "official",
         official_updates.len(),
@@ -234,42 +270,22 @@ pub(crate) async fn update_official_only(
         return Ok(());
     }
 
-    if !yes && console::user_attended() {
-        println!();
-        if !confirm_proceed_with_upgrade().await? {
-            println!();
-            println!("  {} Upgrade cancelled", crate::cli::style::caution("✗"));
-            println!();
-            return Ok(());
-        }
-    } else if !yes {
-        anyhow::bail!("Use --yes for non-interactive updates");
+    if !confirm_proceed_with_upgrade(yes).await? {
+        return Ok(());
+    }
+
+    let count = official_updates.len();
+    let detail = format!("{count} official packages");
+    #[cfg(feature = "fedora")]
+    if fedora {
+        return apply_fedora_upgrade(cached_fedora_upgrade, &detail).await;
     }
 
     println!();
     crate::cli::modern_ui::print_section("Installing updates");
 
-    let count = official_updates.len();
-    let pb =
-        crate::cli::modern_ui::modern_spinner("Upgrading", &format!("{count} official packages"));
+    let pb = crate::cli::modern_ui::modern_spinner("Upgrading", &detail);
     let history = crate::core::history::HistoryManager::new()?;
-    #[cfg(feature = "fedora")]
-    if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Fedora {
-        let cached =
-            matches!(mode, UpdateMode::Turbo) || matches!(mode, UpdateMode::Standard) && no_sync;
-        let changes = crate::package_managers::DnfPackageManager::new()
-            .update_with_history(cached, Some(&history))
-            .await;
-        pb.finish_and_clear();
-        if let Some(changes) = changes?.filter(|&count| count != 0) {
-            let label = if changes == 1 { "change" } else { "changes" };
-            crate::cli::modern_ui::print_success(&format!(
-                "System updated successfully · {changes} package {label}"
-            ));
-            crate::core::usage::track_update_result(changes, true);
-        }
-        return Ok(());
-    }
 
     let native_operation = select_native_update(
         mode,
@@ -295,16 +311,49 @@ pub(crate) async fn update_official_only(
     Ok(())
 }
 
-/// Blocking terminal prompt moved off the async executor thread.
-async fn confirm_proceed_with_upgrade() -> Result<bool> {
-    Ok(tokio::task::spawn_blocking(|| {
+#[cfg(feature = "fedora")]
+async fn apply_fedora_upgrade(cached: bool, detail: &str) -> Result<()> {
+    println!();
+    crate::cli::modern_ui::print_section("Installing updates");
+    let pb = crate::cli::modern_ui::modern_spinner("Upgrading", detail);
+    let history = crate::core::history::HistoryManager::new()?;
+    let changes = crate::package_managers::DnfPackageManager::new()
+        .update_with_history(cached, Some(&history))
+        .await;
+    pb.finish_and_clear();
+    if let Some(changes) = changes?.filter(|&count| count != 0) {
+        let label = if changes == 1 { "change" } else { "changes" };
+        crate::cli::modern_ui::print_success(&format!(
+            "System updated successfully · {changes} package {label}"
+        ));
+        crate::core::usage::track_update_result(changes, true);
+    }
+    Ok(())
+}
+
+async fn confirm_proceed_with_upgrade(yes: bool) -> Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    anyhow::ensure!(
+        console::user_attended(),
+        "Use --yes for non-interactive updates"
+    );
+    println!();
+    let confirmed = tokio::task::spawn_blocking(|| {
         dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
             .with_prompt("Proceed with upgrade?")
             .default(true)
             .interact()
     })
     .await
-    .map_err(|error| anyhow::anyhow!("Confirmation prompt task failed: {error}"))??)
+    .map_err(|error| anyhow::anyhow!("Confirmation prompt task failed: {error}"))??;
+    if !confirmed {
+        println!();
+        println!("  {} Upgrade cancelled", crate::cli::style::caution("✗"));
+        println!();
+    }
+    Ok(confirmed)
 }
 
 /// Dry-run preview shared by the Debian and generic backends.
@@ -410,6 +459,85 @@ pub(crate) async fn report_removal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_update_probe_preserves_multilib_identity_over_a_private_socket() -> Result<()> {
+        use crate::daemon::protocol::{
+            Request, Response, ResponseResult, encode_frame, split_frame,
+        };
+        use anyhow::Context as _;
+        use futures::{SinkExt, StreamExt};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Duration;
+        use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+        const CASE: &str = "cli::packages::common::tests::daemon_update_probe_preserves_multilib_identity_over_a_private_socket";
+        if crate::core::testing::run_isolated_test(CASE) {
+            return Ok(());
+        }
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let runtime_dir = directory.path().to_str().context("UTF-8 runtime path")?;
+        temp_env::with_vars(
+            [
+                ("XDG_RUNTIME_DIR", Some(runtime_dir)),
+                ("OMG_SOCKET_PATH", None),
+                ("OMG_TEST_MODE", None),
+                ("OMG_DISABLE_DAEMON", None),
+            ],
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let socket = directory.path().join("omg.sock");
+                        assert_eq!(crate::core::client::default_socket_path(), socket);
+                        crate::core::client::validate_socket_with_context(&socket)?;
+                        let listener = tokio::net::UnixListener::bind(socket)?;
+                        let serve = async {
+                            let (stream, _) = listener.accept().await?;
+                            let mut frames = Framed::new(stream, LengthDelimitedCodec::new());
+                            let frame = frames.next().await.context("missing daemon request")??;
+                            let (_, payload) = split_frame(&frame)?;
+                            let request: Request = bitcode::deserialize(payload)?;
+                            assert!(
+                                matches!(request, Request::ListUpdates { .. }),
+                                "unexpected daemon request {request:?}"
+                            );
+                            let id = request.id();
+                            let result = ResponseResult::ListUpdates(vec![UpdateInfo {
+                                name: "lib".into(),
+                                architecture: Some("i686".into()),
+                                old_version: "1-1".into(),
+                                new_version: "2-1".into(),
+                                repo: "updates".into(),
+                            }]);
+                            frames
+                                .send(encode_frame(&Response::Success { id, result })?.into())
+                                .await?;
+                            Ok::<_, anyhow::Error>(())
+                        };
+                        let probe = async {
+                            try_daemon_list_updates()
+                                .await
+                                .context("private daemon update response")
+                        };
+                        let ((), updates) = tokio::time::timeout(Duration::from_secs(5), async {
+                            tokio::try_join!(serve, probe)
+                        })
+                        .await??;
+                        assert_eq!(updates.len(), 1, "unexpected daemon updates {updates:?}");
+                        let update = &updates[0];
+                        assert_eq!(update.name, "lib");
+                        assert_eq!(update.architecture.as_deref(), Some("i686"));
+                        assert_eq!(update.new_version, "2-1");
+                        Ok(())
+                    })
+            },
+        )
+    }
 
     #[test]
     fn standard_updates_select_cached_or_refreshable_native_upgrade() {
@@ -546,6 +674,7 @@ mod tests {
         let flag = std::sync::Arc::clone(&refreshed);
 
         let daemon_updates = vec![UpdateInfo {
+            architecture: None,
             name: "curl".to_string(),
             old_version: "1.0".to_string(),
             new_version: "2.0".to_string(),
@@ -578,6 +707,7 @@ mod tests {
     fn dry_run_preview_reports_unknown_download_size() {
         // The preview must never fabricate download sizes it did not resolve.
         let updates = vec![crate::package_managers::types::UpdateInfo {
+            architecture: None,
             name: "example".to_string(),
             old_version: "1.0".to_string(),
             new_version: "2.0".to_string(),

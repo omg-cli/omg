@@ -29,7 +29,44 @@ def step_script(workflow, name):
     return textwrap.dedent(step.split('        run: |\n', 1)[1])
 
 
+def coverage_report_script(name):
+    script = step_script('coverage.yml', name)
+    runner = 'scripts/run-coverage-report.sh'
+    return 'export -f cargo\n' + script.replace(runner, shlex.quote((ROOT / runner).as_posix()))
+
+
 class OptimizationContracts(unittest.TestCase):
+    def test_macos_native_tests_share_the_independent_nextest_runner(self):
+        workflow = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8')
+        release = job_block(workflow, 'macos')
+        native = job_block(workflow, 'macos-nextest-source')
+        for job in (release, native):
+            self.assertIn('needs: quick-gate\n', job)
+            self.assertIn('runs-on: macos-15\n', job)
+        for check in (
+            'Install nextest',
+            'Preserve nextest installer receipts',
+            'Install Fish unit test dependency',
+            'Provision relocatable Python virtualenv fixture',
+            'Run unit tests',
+            'Run macOS platform integration tests',
+            'Preserve compiled parser surfaces',
+        ):
+            with self.subTest(check=check):
+                self.assertIn(f'      - name: {check}\n', native)
+                self.assertNotIn(f'      - name: {check}\n', release)
+        self.assertIn('name: native-release-macos-', release)
+        self.assertIn('scripts/verify-macos-doctor.py target/release/omg', release)
+        self.assertIn('GITHUB_PATH= python3 scripts/install-nextest-macos.py --source-only', native)
+        self.assertIn('name: nextest-source-contract-macos\n', native)
+        self.assertIn('OMG_CONTRACT_PLATFORM: macos\n', native)
+        self.assertIn('name: cli-surfaces-macos\n', native)
+        self.assertIn('prefix-key: macos-tests-v1', native)
+        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' }}", native)
+        gate = job_block(workflow, 'ci-success')
+        self.assertIn('MACOS: ${{ needs.macos.result }}', gate)
+        self.assertIn('MACOS_NEXTEST_SOURCE: ${{ needs.macos-nextest-source.result }}', gate)
+
     def test_native_qemu_cache_identity_binds_the_exact_reviewed_image(self):
         script = step_script('coverage.yml', 'Identify pinned native QEMU image cache')
         manifest = json.loads((ROOT / 'tests/qemu-image-provenance/manifest.json').read_text())
@@ -85,11 +122,18 @@ class OptimizationContracts(unittest.TestCase):
         configure = workflow.split('      - name: Configure signed Ubuntu archive\n', 1)[1]
         archive_step, install = configure.split('      - name: Install Python workflow test dependencies\n', 1)
         install_step = install.split('      - name:', 1)[0]
-        gate = "if: github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true'"
+        gate = "if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')"
         self.assertIn('uses: ./.github/actions/ubuntu-apt', archive_step)
         self.assertIn(gate, archive_step)
         self.assertIn(gate, install_step)
         self.assertIn('sudo apt-get install -y --no-install-recommends python3-venv', install_step)
+        rust_step = workflow.split('      - name: Install Rust\n', 1)[1].split('\n      - name:', 1)[0]
+        self.assertIn(gate, rust_step)
+        checkout = workflow.split('    steps:\n', 1)[1].split('\n      - name:', 1)[0]
+        self.assertIn("fetch-depth: ${{ matrix.shard == 0 && '0' || '1' }}", checkout)
+        execute = workflow.split('      - name: Execute complete helper shard\n', 1)[1].split('\n      - name:', 1)[0]
+        self.assertIn("if: github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true'", execute)
+        self.assertIn('--shard "${{ matrix.shard }}" --shards 2', execute)
 
     @unittest.skipUnless(os.name != 'nt' and shutil.which('jq'), 'Hosted Inspector proof uses Bash and jq')
     def test_inspector_contracts_require_the_event_checkout_before_running(self):
@@ -220,7 +264,7 @@ class OptimizationContracts(unittest.TestCase):
     def test_native_coverage_stages_protected_inputs_from_writable_sources(self):
         script = step_script('coverage.yml', 'Cover sandbox descendant cancellation')
         start = script.index('docker cp "$binary"')
-        end = script.index('\nbash scripts/benchmark-qemu.sh', start)
+        end = script.index('\n(timeout --kill-after', start)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts, evidence, runner = root / 'scripts', root / 'evidence', root / 'runner'
@@ -347,6 +391,13 @@ jq() { "$TEST_PYTHON" "$MANIFEST_ROWS" "$3"; }
             benchmark.write_text('''#!/usr/bin/env bash
 set -euo pipefail
 test "$1" = --distro && test "$2" = arch
+for ((attempt=0; attempt<100; attempt++)); do
+  if test -f "$RUNNER_TEMP/sandbox-started"; then break; fi
+  sleep 0.02
+done
+test -f "$RUNNER_TEMP/sandbox-started"
+touch "$RUNNER_TEMP/qemu-started"
+if test "$QEMU_STATUS" -ne 0; then exit "$QEMU_STATUS"; fi
 while test "$#" -gt 0; do
   if test "$1" = --evidence-dir; then
     mkdir -p "$2/unit-transport/native-evidence/cli" "$2/unit-transport/native-profiles"
@@ -372,7 +423,17 @@ data = sys.stdin.read() if args and args[0] == 'run' and '--interactive' in args
 with open(os.environ['TRACE'], 'a') as trace:
     trace.write(json.dumps([args, data]) + '\\n')
 if args and args[0] == 'create': print('fixture-container')
-if args[:2] == ['start', '--attach']: sys.exit(int(os.environ['START_STATUS']))
+if args[:2] == ['start', '--attach']:
+    from pathlib import Path
+    from time import monotonic, sleep
+    runner_temp = Path(os.environ['RUNNER_TEMP'])
+    (runner_temp / 'sandbox-started').touch()
+    deadline = monotonic() + 4
+    while not (runner_temp / 'qemu-started').is_file():
+        if monotonic() >= deadline:
+            sys.exit(2)
+        sleep(0.02)
+    sys.exit(int(os.environ['START_STATUS']))
 if args and args[0] == 'rm': sys.exit(int(os.environ.get('REMOVE_STATUS', '0')))
 if '--remove' in args: sys.exit(int(os.environ.get('UNLOAD_STATUS', '0')))
 ''')
@@ -382,22 +443,27 @@ sha256sum() { if [ "$1" = --check ]; then cat >/dev/null; else command sha256sum
 jq() { :; }
 git() { printf '%040d\\n' 1; }
 '''
-            for run_id, attempt, status, remove, unload, expected in [
-                    ('123', '1', 0, 0, 0, 0), ('123', '2', 23, 0, 0, 23),
-                    ('123', '3', 23, 7, 9, 23), ('123', '4', 0, 7, 0, 7),
-                    ('123', '5', 0, 0, 9, 9)]:
+            for run_id, attempt, status, qemu, remove, unload, expected in [
+                    ('123', '1', 0, 0, 0, 0, 0), ('123', '2', 23, 0, 0, 0, 23),
+                    ('123', '3', 23, 0, 7, 9, 23), ('123', '4', 0, 0, 7, 0, 7),
+                    ('123', '5', 0, 0, 0, 9, 9), ('123', '6', 0, 42, 0, 0, 42),
+                    ('123', '7', 23, 42, 0, 0, 42)]:
                 trace = root / f'trace-{attempt}'
                 runner_temp = root / ('runner-' + attempt)
                 runner_temp.mkdir()
                 result = subprocess.run([BASH, '-e', '-c', launcher + script], cwd=root,
                     env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
-                             TRACE=str(trace), START_STATUS=str(status), REMOVE_STATUS=str(remove),
+                             TRACE=str(trace), START_STATUS=str(status), QEMU_STATUS=str(qemu),
+                             REMOVE_STATUS=str(remove),
                              UNLOAD_STATUS=str(unload), GITHUB_RUN_ID=run_id,
                              GITHUB_RUN_ATTEMPT=attempt, GITHUB_WORKSPACE=str(root), RUNNER_TEMP=str(runner_temp),
                              NATIVE_IMAGE_CACHE=str(runner_temp / 'provided-image-cache')),
                     text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 calls = [json.loads(line) for line in trace.read_text().splitlines()]
+                for path in ('/evidence/.', '/profiles/.'):
+                    self.assertTrue(any(args[:2] == ['cp', 'fixture-container:' + path]
+                                        for args, _ in calls), f'Missing sandbox collection for {path}')
                 loaders = [(args, data) for args, data in calls if '--entrypoint' in args]
                 self.assertEqual(len(loaders), 1 if remove else 2)
                 name = f'omg-coverage-{run_id}-{attempt}'
@@ -622,8 +688,49 @@ git() { printf '%040d\\n' 1; }
                 if count == 1:
                     self.assertEqual(Path(result.stdout), deps / 'omg_lib-fixture0')
 
+    def test_report_reuses_only_a_current_profile_and_restores_raw_inputs(self):
+        runner = ROOT / 'scripts/run-coverage-report.sh'
+        cases = ((True, 'none', 0), (True, 'none', 23), (True, 'new', 0),
+                 (True, 'modified', 0), (True, 'late', 0), (False, 'none', 0))
+        for reused, change, exit_code in cases:
+            with self.subTest(reused=reused, change=change, exit_code=exit_code), \
+                    tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / 'target/llvm-cov-target'
+                target.mkdir(parents=True)
+                raw = target / 'sample.profraw'
+                raw.write_bytes(b'raw')
+                merged = target / 'omg.profdata'
+                merged.write_bytes(b'merged')
+                (target / 'omg-profraw-list').write_text(f'{raw.as_posix()}\n')
+                os.utime(raw, (1, 1))
+                os.utime(merged, (2, 2))
+                if change == 'new':
+                    (target / 'extra.profraw').write_bytes(b'new profile')
+                if change == 'modified':
+                    os.utime(raw, (3, 3))
+                exporter = '''
+                cargo() {
+                    test "$*" = 'llvm-cov report --lcov' || return 99
+                    if test -e "$RAW"; then printf 'raw visible'; else printf 'merged only'; fi
+                    if test "$CHANGE" = late; then printf 'new profile' > "${RAW%/*}/extra.profraw"; fi
+                    return "$REPORT_STATUS"
+                }
+                export -f cargo
+                bash "$REPORT_RUNNER" --lcov
+                '''
+                result = subprocess.run([BASH, '-e', '-c', textwrap.dedent(exporter)],
+                                        cwd=directory, text=True, capture_output=True, timeout=10,
+                                        env=dict(os.environ, COVERAGE_REUSE_MERGED_PROFILE=str(reused).lower(),
+                                                 REPORT_RUNNER=runner.as_posix(), RAW=raw.as_posix(),
+                                                 CHANGE=change, REPORT_STATUS=str(exit_code)))
+                self.assertEqual(result.returncode, 1 if change == 'late' else exit_code, result.stderr)
+                self.assertEqual(result.stdout, 'merged only' if reused and change in ('none', 'late') else 'raw visible')
+                self.assertEqual(raw.read_bytes(), b'raw')
+                self.assertEqual(merged.read_bytes(), b'merged')
+                self.assertEqual((target / 'extra.profraw').exists(), change in ('new', 'late'))
+
     def test_function_report_is_isolated_and_requires_nonempty_output(self):
-        script = step_script('coverage.yml', 'Generate function coverage evidence')
+        script = coverage_report_script('Generate function coverage evidence')
         exporter = """
         cargo() {
             test "$*" = 'llvm-cov report' || return 99
@@ -643,7 +750,7 @@ git() { printf '%040d\\n' 1; }
                     self.assertEqual((Path(directory) / 'coverage-functions.txt').read_text().strip(), 'audit.rs functions')
 
     def test_coverage_region_evidence_preserves_export_and_failure(self):
-        script = step_script('coverage.yml', 'Generate region evidence')
+        script = coverage_report_script('Generate region evidence')
         for export_status in (0, 23):
             with self.subTest(export_status=export_status), tempfile.TemporaryDirectory() as directory:
                 exporter = """
@@ -731,6 +838,10 @@ git() { printf '%040d\\n' 1; }
                     binary = root / 'omg'
                     binary.write_text(textwrap.dedent('''\
                         #!/usr/bin/env bash
+                        if [[ "${OMG_DISABLE_TELEMETRY:-}" != 1 ]]; then
+                            echo 'Smoke CLI ran without an explicit telemetry opt-out' >&2
+                            exit 1
+                        fi
                         printf 'omg %s\\n' "$*" >> "$CALLS"
                         case "$1" in
                           search) printf '%s\\n' "$2" ;;
@@ -744,6 +855,7 @@ git() { printf '%040d\\n' 1; }
                     if ready:
                         args.append('--metadata-ready')
                     result = subprocess.run(args, cwd=root, env=dict(os.environ, CALLS=str(calls),
+                                            OMG_TELEMETRY='1', OMG_DISABLE_TELEMETRY='0',
                                             PATH=f'{root}{os.pathsep}{os.environ["PATH"]}'),
                                             capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -751,6 +863,73 @@ git() { printf '%040d\\n' 1; }
                     expected = ['omg --version'] + ([] if ready else [refresh])
                     expected += [search, f'omg info {package}', 'omg status', 'omg outdated --json', 'omg doctor']
                     self.assertEqual(calls.read_text().splitlines(), expected)
+
+    def test_distro_systemd_smoke_disables_runtime_telemetry(self):
+        lifecycle = step_script('distro-e2e.yml', 'Verify omgd lifecycle and socket IPC on real systemd host')
+        self.assertIn('export OMG_DISABLE_TELEMETRY=1\n', lifecycle)
+
+    def test_pinned_x86_smokes_use_required_ci_on_automatic_runs(self):
+        distro_workflow = (WORKFLOWS / 'distro-e2e.yml').read_text(encoding='utf-8')
+        matrix = job_block(distro_workflow, 'container-e2e')
+        self.assertIn('  native-x86-standalone:', distro_workflow)
+        standalone = job_block(distro_workflow, 'native-x86-standalone')
+        self.assertIn('distro: fedora\n            arch: aarch64', matrix)
+        self.assertIn("if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", standalone)
+        self.assertIn('steps: &distro-smoke-steps', matrix)
+        self.assertIn('steps: *distro-smoke-steps', standalone)
+
+        ci = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8')
+        native = job_block(ci, 'linux-matrix')
+        arch = job_block(ci, 'linux-arch')
+        self.assertIn('steps: &native-linux-steps', native)
+        self.assertIn('steps: *native-linux-steps', arch)
+        for distro, image_name, job in [('fedora', 'fedora', native), ('arch', 'archlinux', arch)]:
+            with self.subTest(distro=distro):
+                self.assertIn(f'distro: {distro}\n            arch: x86_64', standalone)
+                image = re.search(rf'(?m)^\s+image: ({image_name}:latest@sha256:[a-f0-9]{{64}})$', standalone)
+                self.assertIsNotNone(image)
+                self.assertNotIn(image[1], matrix)
+                self.assertTrue(image[1] in job, f'{distro} smoke and required CI must use the same image')
+                self.assertIn(f'features: "{distro},pgp,license"', standalone)
+                self.assertIn(f'features: {distro},pgp,license', job)
+        smoke = native.split('      - name: Verify release binary with distro smoke checks\n', 1)[1]
+        self.assertIn("if: matrix.phase == 'validation' && (matrix.platform == 'fedora' || matrix.platform == 'arch')",
+                      smoke.split('\n      - ', 1)[0])
+        self.assertLess(native.index('      - name: Build release\n'), native.index(smoke))
+        self.assertLess(native.index(smoke), native.index('      - name: Upload native release pair\n'))
+        gate = job_block(ci, 'ci-success')
+        for producer in ('linux-matrix', 'linux-arch'):
+            self.assertRegex(gate, rf'(?m)^    needs: \[.*\b{producer}\b')
+
+    @unittest.skipIf(os.name == 'nt', 'Native verification uses POSIX Bash and sha256sum')
+    def test_native_smoke_refuses_a_binary_different_from_the_release_manifest(self):
+        name = 'Verify release binary with distro smoke checks'
+        self.assertIn(f'      - name: {name}\n', (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8'))
+        script = step_script('ci.yml', name)
+        for distro, matches in [('fedora', True), ('arch', True), ('fedora', False), ('arch', False)]:
+            with self.subTest(distro=distro, matches=matches), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                cli = root / 'target/release/omg'
+                cli.parent.mkdir(parents=True)
+                cli.write_bytes(b'inert native release fixture\n')
+                script_path = root / 'scripts/distro-e2e.sh'
+                script_path.parent.mkdir()
+                script_path.write_text('printf "%s\\n" "$@" > smoke-arguments\n')
+                manifest = root / 'native-release/native-build.json'
+                manifest.parent.mkdir()
+                digest = hashlib.sha256(cli.read_bytes()).hexdigest() if matches else '0' * 64
+                manifest.write_text(json.dumps({'binaries': {'omg': digest}}))
+                result = subprocess.run([BASH, '-euo', 'pipefail', '-c', script], cwd=root,
+                    env=dict(os.environ, DISTRO=distro, RUNNER_TEMP=directory),
+                    capture_output=True, text=True, timeout=10)
+                arguments = root / 'smoke-arguments'
+                if matches:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(arguments.read_text().splitlines(),
+                                     [distro, './target/release/omg', '--metadata-ready'])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(arguments.exists())
 
     def test_region_artifact_survives_downstream_comparison_failure_with_short_retention(self):
         text = (WORKFLOWS / 'coverage.yml').read_text()
@@ -969,7 +1148,7 @@ git() { printf '%040d\\n' 1; }
         text = (WORKFLOWS / 'mutation.yml').read_text()
         self.assertIn('cargo test --package omg --no-default-features --features pgp,license --locked --no-fail-fast', text)
         self.assertIn('exit "$mutants_exit"', text)
-        full_condition = "if: github.event_name != 'pull_request' && inputs.baseline-only != true"
+        full_condition = "if: inputs.baseline-only != true"
         for name in ('Install cargo-mutants', 'Run mutation testing',
                      'Download all mutation shards', 'Require complete mutation coverage and score'):
             block = text.split(f'      - name: {name}\n', 1)[1].split('\n      - ', 1)[0]
@@ -1074,7 +1253,7 @@ class CoverageProducerDiagnosticsTests(unittest.TestCase):
           test "$EXPORT_STATUS" = 0 || return "$EXPORT_STATUS"
           cp export.json coverage-regions.json
         };\n'''
-        script = step_script('coverage.yml', 'Generate region evidence')
+        script = coverage_report_script('Generate region evidence')
         text = (WORKFLOWS / 'coverage.yml').read_text()
         if '      - name: Validate local coverage evidence\n' in text:
             script += step_script('coverage.yml', 'Validate local coverage evidence')

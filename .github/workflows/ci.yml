@@ -64,6 +64,7 @@ jobs:
     outputs:
       should-build: ${{ github.event_name == 'push' || steps.changes.outputs.required == 'true' }}
       checks-required: ${{ steps.changes.outputs.required }}
+      mutation-baseline-required: ${{ steps.changes.outputs.mutation_baseline_required }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,7 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.shard == 0 && '0' || '1' }}
 
       - name: Test workflow guards on docs-only changes
         if: matrix.shard == 0 && github.event_name != 'push' && needs.quick-gate.outputs.checks-required != 'true'
@@ -120,18 +121,18 @@ jobs:
         run: python3 scripts/debt-ratchet.py --ci
 
       - name: Install Rust
-        if: github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true'
+        if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.95.0"
           components: rustfmt
 
       - name: Configure signed Ubuntu archive
-        if: github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true'
+        if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')
         uses: ./.github/actions/ubuntu-apt
 
       - name: Install Python workflow test dependencies
-        if: github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true'
+        if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')
         run: sudo apt-get install -y --no-install-recommends python3-venv
 
       - name: Install Worker runtime
@@ -313,6 +314,8 @@ jobs:
       OMG_CONTRACT_SURFACE_OUT: target/contract-surfaces
       OMG_CONTRACT_SOURCE_SHA: ${{ github.sha }}
       OMG_CONTRACT_PLATFORM: portable
+      # Share dependency compilation across portable checks and the mutation baseline.
+      OMG_PORTABLE_CARGO_PROFILE: ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -380,27 +383,28 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-r2-cache.py --mode pr-read
 
+      - name: Check fuzz targets
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
+
       - name: Clippy
         run: |
           cargo clippy --all-targets --no-default-features --features pgp,license \
-            --locked -- -D warnings
+              --profile "$OMG_PORTABLE_CARGO_PROFILE" --locked -- -D warnings
 
       - name: Debian feature isolation clippy
         run: |
           cargo clippy --all-targets --no-default-features \
-            --features debian-pure --locked -- -D warnings
+              --features debian-pure --profile "$OMG_PORTABLE_CARGO_PROFILE" --locked -- -D warnings
 
       - name: Verify Node authentication fails closed without PGP
         # Share Cargo dependency artifacts with the portable test suite below.
         run: |
           cargo test --lib --no-default-features --features license --locked \
+            --profile "$OMG_PORTABLE_CARGO_PROFILE" \
             runtimes::node::tests::node_install_without_pgp_refuses_before_contacting_the_publisher \
             -- --exact --nocapture
-
-      - name: Check fuzz targets
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
       - name: Configure signed Ubuntu archive
         uses: ./.github/actions/ubuntu-apt
@@ -423,13 +427,17 @@ jobs:
           tool: nextest
 
       - name: Run portable tests
-        run: python3 scripts/run-native-contracts.py --features pgp,license
+        run: python3 scripts/run-native-contracts.py --features pgp,license --cargo-profile "$OMG_PORTABLE_CARGO_PROFILE"
+
+      - name: Validate portable mutation baseline
+        if: needs.quick-gate.outputs.mutation-baseline-required == 'true'
+        run: cargo test --package omg --no-default-features --features pgp,license --locked --no-fail-fast --profile ci
 
       - name: Test isolated distro override harness
-        run: cargo test --test distro_override --no-default-features --features pgp,license --locked
+        run: cargo test --test distro_override --no-default-features --features pgp,license --locked --profile "$OMG_PORTABLE_CARGO_PROFILE"
 
       - name: Test root library documentation contracts
-        run: cargo test --doc --no-default-features --features pgp,license --locked
+        run: cargo test --doc --no-default-features --features pgp,license --locked --profile "$OMG_PORTABLE_CARGO_PROFILE"
 
       - name: Prepare genuine Node activation fixture
         run: timeout -k 5s 180s python3 scripts/prepare-node-test-fixture.py --destination "$RUNNER_TEMP/node-test-fixture"
@@ -438,7 +446,7 @@ jobs:
         env:
           OMG_CONTRACT_SURFACE_OUT: target/contract-surfaces/debian-pure
           OMG_CONTRACT_PLATFORM: debian-pure
-        run: python3 scripts/run-native-contracts.py --features debian-pure
+        run: python3 scripts/run-native-contracts.py --features debian-pure --cargo-profile "$OMG_PORTABLE_CARGO_PROFILE"
 
       - name: Preserve compiled parser surfaces
         if: always()
@@ -450,7 +458,7 @@ jobs:
           if-no-files-found: error
 
       - name: Verify portable environment CLI round-trip
-        run: cargo nextest run --test env_portability_cli --no-default-features --features pgp,license --locked --profile ci
+        run: cargo nextest run --test env_portability_cli --no-default-features --features pgp,license --locked --profile ci --cargo-profile "$OMG_PORTABLE_CARGO_PROFILE"
 
       - name: Report portable compiler cache
         if: always() && (steps.r2-cache.outputs.enabled == 'true' || steps.r2-pr-cache.outputs.enabled == 'true')
@@ -615,7 +623,7 @@ jobs:
     if: needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.platform == 'ubuntu-2604' && 75 || 60 }}
-    env:
+    env: &native-linux-env
       # Shell and upload action must use the same container path.
       FEDORA_IGNORED_EVIDENCE_DIR: /tmp/omg-fedora-ignored-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTUP_DIAGNOSTICS_DIR: /tmp/rustup-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.phase }}-${{ matrix.platform }}
@@ -635,51 +643,8 @@ jobs:
       max-parallel: 5
       matrix:
         phase: [validation]
-        platform: [arch, debian, debian-trixie, ubuntu-2604, fedora]
+        platform: [debian, debian-trixie, ubuntu-2604, fedora]
         include:
-          - platform: arch
-            image: archlinux:latest@sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6
-            features: arch,pgp,license
-            setup: |
-              pacman -Syu --noconfirm
-              setup_log=$(mktemp)
-              trap 'rm -f "$setup_log"' 0
-              for setup_attempt in 1 2; do
-                if pacman -S --noconfirm --needed base-devel git pkgconf openssl libarchive clang cmake curl jq python fish > "$setup_log" 2>&1; then
-                  cat "$setup_log"
-                  break
-                else
-                  setup_status=$?
-                fi
-                cat "$setup_log" || exit "$setup_status"
-                if [ "$setup_attempt" = 2 ]; then
-                  exit "$setup_status"
-                fi
-                if ! awk '
-                  { previous = last; last = $0 }
-                  END {
-                    retrieval = "error: failed to commit transaction (failed to retrieve some files)"
-                    trailer = "Errors occurred, no packages were upgraded."
-                    exit !(last == retrieval || (last == trailer && previous == retrieval))
-                  }
-                ' "$setup_log"; then
-                  exit "$setup_status"
-                fi
-                printf 'Retrying dependency retrieval after failed attempt %s/2\n' "$setup_attempt" >&2
-                sleep 2
-              done
-            rust_install: |
-              curl --proto '=https' --tlsv1.2 -fsSL \
-                https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init \
-                -o /tmp/rustup-init
-              echo "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init" | sha256sum --check
-              chmod +x /tmp/rustup-init
-              /tmp/rustup-init -y --profile minimal --default-toolchain 1.95.0
-              rm -f /tmp/rustup-init
-              echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-            rust_components: |
-              "$HOME/.cargo/bin/rustup" component add clippy rustfmt
-
           - platform: debian
             image: debian:bookworm@sha256:813017f3d62be4b5891a7acca6a01bdcd4b8513daa81b1ab99d3a50385b26931
             features: debian,pgp,license
@@ -751,7 +716,7 @@ jobs:
             image: fedora:latest@sha256:6c75d5bf57cb0fa5aa4b92c6a83c86c791644496d9ac230de7711f5b8ec3b898
             features: fedora,pgp,license
             setup: |
-              timeout -k 10s 12m dnf \
+              timeout -k 10s 12m dnf --refresh \
                 --setopt='*.skip_if_unavailable=False' --disable-repo=fedora-cisco-openh264 \
                 install -y --setopt=install_weak_deps=False \
                 git clang cmake make perl-core openssl-devel pkgconfig findutils curl procps-ng python3 zsh fish \
@@ -769,10 +734,10 @@ jobs:
             rust_components: |
               "$HOME/.cargo/bin/rustup" component add clippy rustfmt
 
-    container:
+    container: &native-linux-container
       image: ${{ matrix.image }}
 
-    steps:
+    steps: &native-linux-steps
       - name: Configure signed Ubuntu archive before checkout
         if: matrix.platform == 'ubuntu-2604'
         uses: omg-cli/omg/.github/actions/ubuntu-apt@84de6d880056ad0fd4eb539dbca1b45759f35c32
@@ -1274,7 +1239,8 @@ jobs:
 
       - name: Run unit tests
         if: matrix.phase == 'validation'
-        run: python3 scripts/run-native-contracts.py --features ${{ matrix.features }}
+        # Debian's benchmark uses the default profile and shares its dependencies here.
+        run: python3 scripts/run-native-contracts.py --features ${{ matrix.features }} --cargo-profile ${{ matrix.platform == 'debian' && 'test' || 'ci' }}
 
       - name: Build release
         if: matrix.phase == 'validation' && matrix.platform != 'ubuntu-2604'
@@ -1286,6 +1252,19 @@ jobs:
         run: |
           python3 scripts/native-build-artifact.py build --distro "$DISTRO" \
             --image "$BUILD_IMAGE" --features "$BUILD_FEATURES" --destination "$RUNNER_TEMP/native-release"
+
+      - name: Verify release binary with distro smoke checks
+        if: matrix.phase == 'validation' && (matrix.platform == 'fedora' || matrix.platform == 'arch')
+        shell: bash
+        env:
+          DISTRO: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          expected=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["binaries"]["omg"])' \
+            "$RUNNER_TEMP/native-release/native-build.json")
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$expected" ./target/release/omg | sha256sum --strict --check -
+          bash scripts/distro-e2e.sh "$DISTRO" ./target/release/omg --metadata-ready
 
       - name: Build Ubuntu 26.04 validation binary
         if: matrix.phase == 'validation' && matrix.platform == 'ubuntu-2604'
@@ -1328,7 +1307,7 @@ jobs:
       - name: Test emitted shell hooks
         if: matrix.phase == 'validation' && matrix.platform == 'fedora'
         env:
-          OMG_HOOK_TEST_BINARY: ${{ github.workspace }}/target/debug/omg
+          OMG_HOOK_TEST_BINARY: ${{ github.workspace }}/target/ci/omg
           OMG_HOOK_TEST_REQUIRE_SHELLS: bash,zsh,fish
         run: |
           test -x "$OMG_HOOK_TEST_BINARY"
@@ -1343,10 +1322,11 @@ jobs:
           set -euo pipefail
           if [[ '${{ matrix.platform }}' == fedora ]]; then
             cargo test --lib --bins --no-default-features --features ${{ matrix.features }} \
-              --locked --no-fail-fast --message-format=json -- --test-threads=1 \
+              --profile ci --locked --no-fail-fast --message-format=json -- --test-threads=1 \
               | tee target/fedora-serial-libtest.jsonl
           else
-            cargo test --lib --bins --no-default-features --features ${{ matrix.features }} --locked --no-fail-fast -- --test-threads=1
+            cargo test --lib --bins --no-default-features --features ${{ matrix.features }} \
+              --profile ${{ matrix.platform == 'debian' && 'test' || 'ci' }} --locked --no-fail-fast -- --test-threads=1
           fi
 
       - name: Native Fedora ignored integration fixtures
@@ -1367,7 +1347,7 @@ jobs:
           [[ "$status" == 0 ]] || exit "$status"
           timeout --kill-after=5s 140s python3 -I -B scripts/run-fedora-ignored-integrations.py \
             --artifacts target/fedora-serial-libtest.jsonl --features '${{ matrix.features }}' \
-            --evidence-dir "$FEDORA_IGNORED_EVIDENCE_DIR/fixture"
+            --cargo-profile ci --evidence-dir "$FEDORA_IGNORED_EVIDENCE_DIR/fixture"
           test -s "$FEDORA_IGNORED_EVIDENCE_DIR/fixture/receipt.json"
 
       - name: Upload native Fedora ignored integration evidence
@@ -1395,7 +1375,7 @@ jobs:
         run: |
           set -euo pipefail
           binary=$(cargo test --lib --no-run --no-default-features --features arch,pgp,license \
-            --locked --message-format=json | jq -r \
+            --profile ci --locked --message-format=json | jq -r \
             'select(.reason == "compiler-artifact" and .target.name == "omg_lib" and .profile.test) | .executable // empty')
           test -n "$binary"
           install -Dm755 "$binary" target/sandbox-test/omg-lib-tests
@@ -1465,7 +1445,7 @@ jobs:
             cargo_source=(--config "$RUNNER_TEMP/omg-alpm-source/cargo-config.toml")
           fi
           cargo clippy --all-targets --no-default-features --features ${{ matrix.features }} \
-            "${cargo_source[@]}" --locked -- -D warnings
+            "${cargo_source[@]}" --profile ${{ matrix.platform == 'debian' && 'dev' || 'ci' }} --locked -- -D warnings
 
       - name: Record native Clippy execution
         if: always()
@@ -1495,9 +1475,69 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # Give the sandbox consumer an explicit dependency on its sole producer.
+  linux-arch:
+    name: "Linux (${{ matrix.platform }})"
+    needs: quick-gate
+    if: needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: *native-linux-env
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [validation]
+        platform: [arch]
+        include:
+          - platform: arch
+            image: archlinux:latest@sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6
+            contract_platform: arch
+            features: arch,pgp,license
+            setup: |
+              pacman -Syu --noconfirm
+              setup_log=$(mktemp)
+              trap 'rm -f "$setup_log"' 0
+              for setup_attempt in 1 2; do
+                if pacman -S --noconfirm --needed base-devel git pkgconf openssl libarchive clang cmake curl jq python fish > "$setup_log" 2>&1; then
+                  cat "$setup_log"
+                  break
+                else
+                  setup_status=$?
+                fi
+                cat "$setup_log" || exit "$setup_status"
+                if [ "$setup_attempt" = 2 ]; then
+                  exit "$setup_status"
+                fi
+                if ! awk '
+                  { previous = last; last = $0 }
+                  END {
+                    retrieval = "error: failed to commit transaction (failed to retrieve some files)"
+                    trailer = "Errors occurred, no packages were upgraded."
+                    exit !(last == retrieval || (last == trailer && previous == retrieval))
+                  }
+                ' "$setup_log"; then
+                  exit "$setup_status"
+                fi
+                printf 'Retrying dependency retrieval after failed attempt %s/2\n' "$setup_attempt" >&2
+                sleep 2
+              done
+            rust_install: |
+              curl --proto '=https' --tlsv1.2 -fsSL \
+                https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init \
+                -o /tmp/rustup-init
+              echo "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init" | sha256sum --check
+              chmod +x /tmp/rustup-init
+              /tmp/rustup-init -y --profile minimal --default-toolchain 1.95.0
+              rm -f /tmp/rustup-init
+              echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+            rust_components: |
+              "$HOME/.cargo/bin/rustup" component add clippy rustfmt
+    container: *native-linux-container
+    steps: *native-linux-steps
+
   linux-clippy:
     name: Native Clippy proof
-    needs: [quick-gate, linux-matrix]
+    needs: [quick-gate, linux-matrix, linux-arch]
     if: >-
       !cancelled() && needs.quick-gate.result == 'success' &&
       (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
@@ -1524,7 +1564,7 @@ jobs:
 
   sandbox-cancellation:
     name: "AUR sandbox security regressions"
-    needs: [quick-gate, linux-matrix]
+    needs: [quick-gate, linux-arch]
     if: needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1752,10 +1792,6 @@ jobs:
     if: (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && !github.event.act
     runs-on: macos-15
     timeout-minutes: 30
-    env:
-      OMG_CONTRACT_SURFACE_OUT: target/contract-surfaces
-      OMG_CONTRACT_SOURCE_SHA: ${{ github.sha }}
-      OMG_CONTRACT_PLATFORM: macos
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1782,8 +1818,6 @@ jobs:
         env:
           ZSTD_CLEVEL: "6"
         with:
-          # v1 repeatedly missed restoration but could not reserve its key.
-          # Keep dependency compatibility hashes; recover in a fresh namespace.
           prefix-key: "v2-macos-dependencies"
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1796,8 +1830,120 @@ jobs:
         run: bash tests/installer_security.sh
 
       - name: Build
-        run: cargo build --release --no-default-features --features macos,pgp,license --locked
+        run: |
+          python3 scripts/native-build-artifact.py build --distro macos --image macos-15 \
+            --features macos,pgp,license --destination "$RUNNER_TEMP/native-release"
 
+      - name: Verify native Homebrew doctor
+        run: python3 scripts/verify-macos-doctor.py target/release/omg
+
+      - name: Verify binary
+        run: |
+          ./target/release/omg --version
+          file ./target/release/omg
+
+      - name: Upload native macOS release pair
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-release-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-release/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-nextest-source:
+    name: "macOS tests and nextest source contract"
+    needs: quick-gate
+    if: (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && !github.event.act
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      OMG_CONTRACT_SURFACE_OUT: target/contract-surfaces
+      OMG_CONTRACT_SOURCE_SHA: ${{ github.sha }}
+      OMG_CONTRACT_PLATFORM: macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache macOS test dependencies
+        if: inputs.skip-cache != true
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        env:
+          ZSTD_CLEVEL: "6"
+        with:
+          prefix-key: macos-tests-v1
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
+          cache-workspace-crates: false
+
+      - name: Verify nextest installer process ownership
+        run: python3 -B -m unittest scripts.test_install_nextest_macos -v
+
+      - name: Build the admitted nextest registry source
+        run: |
+          GITHUB_PATH= python3 scripts/install-nextest-macos.py --source-only \
+            --destination "$RUNNER_TEMP/nextest-source-contract" \
+            --receipts "$RUNNER_TEMP/nextest-source-receipts"
+
+      - name: Execute a genuine Rust contract with the source-built nextest
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import importlib.util, json, os, pathlib, sys, xml.etree.ElementTree as ET
+          root = pathlib.Path(sys.argv[1])
+          spec = importlib.util.spec_from_file_location('installer', 'scripts/install-nextest-macos.py')
+          installer = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(installer)
+          receipt = json.loads((root / 'nextest-source-receipts/admission.json').read_text())
+          assert receipt['source_only_requested'] and receipt['route'] == 'official-locked-registry-source'
+          assert receipt['source_contract']['archive_sha256'] == installer.REGISTRY_SHA
+          assert receipt['source_contract']['packaged_lock_sha256'] == installer.LOCK_SHA
+          assert receipt['source_contract']['packaged_source_commit'] == installer.SOURCE_COMMIT
+          assert receipt['installer_sha256'] == installer.digest(pathlib.Path(spec.origin))
+          assert receipt['workflow_source_sha'] == os.environ['GITHUB_SHA']
+          binary = root / 'nextest-source-contract/bin/cargo-nextest'
+          assert installer.digest(binary) == receipt['binary_sha256']
+          project = root / 'nextest-rust-contract'
+          project.mkdir(mode=0o700)
+          (project / 'src').mkdir()
+          (project / '.config').mkdir()
+          (project / 'Cargo.toml').write_text('[package]\nname="nextest-installer-contract"\nversion="0.0.0"\nedition="2024"\n')
+          (project / 'Cargo.lock').write_text('version=4\n[[package]]\nname="nextest-installer-contract"\nversion="0.0.0"\n')
+          (project / 'src/lib.rs').write_text('#[test]\nfn genuine_nextest_rust_execution() { assert_eq!(19u32.checked_add(23), Some(42)); }\n')
+          (project / '.config/nextest.toml').write_text('[profile.default]\nretries=0\n[profile.default.junit]\npath="junit.xml"\n')
+          commands = installer.Commands(root / 'nextest-rust-receipts')
+          environment = dict(os.environ, CARGO_TARGET_DIR=str(project / 'target'), CARGO_NET_OFFLINE='true', CARGO_TERM_COLOR='never')
+          code, _, _ = commands.run('genuine-rust-contract', [str(binary), 'nextest', 'run', '--manifest-path', str(project / 'Cargo.toml'), '--locked'], 90, project, environment)
+          assert code == 0
+          report = project / 'target/nextest/default/junit.xml'
+          document = ET.parse(report).getroot()
+          cases = document.findall('.//testcase')
+          assert len(cases) == 1 and cases[0].get('name') == 'genuine_nextest_rust_execution'
+          assert not document.findall('.//skipped') and not document.findall('.//failure') and not document.findall('.//error')
+          assert installer.digest(binary) == receipt['binary_sha256']
+          (root / 'nextest-rust-receipts/junit.xml').write_bytes(report.read_bytes())
+          result = dict(source_sha=os.environ['GITHUB_SHA'], installer_sha256=receipt['installer_sha256'], nextest_sha256=receipt['binary_sha256'], actual_rust_contract_positives=1, failed=0, ignored=0, commands=commands.rows)
+          (root / 'nextest-rust-receipts/result.json').write_text(json.dumps(result, indent=2) + '\n')
+          PY
+
+      - name: Preserve native nextest source proof
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nextest-source-contract-macos
+          path: |
+            ${{ runner.temp }}/nextest-source-receipts/
+            ${{ runner.temp }}/nextest-rust-receipts/
+          retention-days: 14
+          if-no-files-found: error
       - name: Install nextest
         id: install-nextest
         run: |
@@ -1853,105 +1999,12 @@ jobs:
         run: |
           cargo test --test macos_tests --no-default-features --features macos,pgp,license --locked -- --test-threads=1
 
-      - name: Verify native Homebrew doctor
-        run: python3 scripts/verify-macos-doctor.py target/release/omg
-
-      - name: Verify binary
-        run: |
-          ./target/release/omg --version
-          file ./target/release/omg
-
-      - name: Upload binary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: omg-macos-arm64
-          path: target/release/omg
-          retention-days: 7
-
       - name: Preserve compiled parser surfaces
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: cli-surfaces-macos
           path: target/contract-surfaces/
-          retention-days: 14
-          if-no-files-found: error
-
-  macos-nextest-source:
-    name: "macOS nextest source contract"
-    needs: quick-gate
-    if: (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && !github.event.act
-    runs-on: macos-15
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
-        with:
-          toolchain: "1.95.0"
-
-      - name: Verify nextest installer process ownership
-        run: python3 -B -m unittest scripts.test_install_nextest_macos -v
-
-      - name: Build the admitted nextest registry source
-        run: |
-          python3 scripts/install-nextest-macos.py --source-only \
-            --destination "$RUNNER_TEMP/nextest-source-contract" \
-            --receipts "$RUNNER_TEMP/nextest-source-receipts"
-
-      - name: Execute a genuine Rust contract with the source-built nextest
-        run: |
-          python3 - "$RUNNER_TEMP" <<'PY'
-          import importlib.util, json, os, pathlib, sys, xml.etree.ElementTree as ET
-          root = pathlib.Path(sys.argv[1])
-          spec = importlib.util.spec_from_file_location('installer', 'scripts/install-nextest-macos.py')
-          installer = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(installer)
-          receipt = json.loads((root / 'nextest-source-receipts/admission.json').read_text())
-          assert receipt['source_only_requested'] and receipt['route'] == 'official-locked-registry-source'
-          assert receipt['source_contract']['archive_sha256'] == installer.REGISTRY_SHA
-          assert receipt['source_contract']['packaged_lock_sha256'] == installer.LOCK_SHA
-          assert receipt['source_contract']['packaged_source_commit'] == installer.SOURCE_COMMIT
-          assert receipt['installer_sha256'] == installer.digest(pathlib.Path(spec.origin))
-          assert receipt['workflow_source_sha'] == os.environ['GITHUB_SHA']
-          binary = root / 'nextest-source-contract/bin/cargo-nextest'
-          assert installer.digest(binary) == receipt['binary_sha256']
-          project = root / 'nextest-rust-contract'
-          project.mkdir(mode=0o700)
-          (project / 'src').mkdir()
-          (project / '.config').mkdir()
-          (project / 'Cargo.toml').write_text('[package]\nname="nextest-installer-contract"\nversion="0.0.0"\nedition="2024"\n')
-          (project / 'Cargo.lock').write_text('version=4\n[[package]]\nname="nextest-installer-contract"\nversion="0.0.0"\n')
-          (project / 'src/lib.rs').write_text('#[test]\nfn genuine_nextest_rust_execution() { assert_eq!(19u32.checked_add(23), Some(42)); }\n')
-          (project / '.config/nextest.toml').write_text('[profile.default]\nretries=0\n[profile.default.junit]\npath="junit.xml"\n')
-          commands = installer.Commands(root / 'nextest-rust-receipts')
-          environment = dict(os.environ, CARGO_TARGET_DIR=str(project / 'target'), CARGO_NET_OFFLINE='true', CARGO_TERM_COLOR='never')
-          code, _, _ = commands.run('genuine-rust-contract', [str(binary), 'nextest', 'run', '--manifest-path', str(project / 'Cargo.toml'), '--locked'], 90, project, environment)
-          assert code == 0
-          report = project / 'target/nextest/default/junit.xml'
-          document = ET.parse(report).getroot()
-          cases = document.findall('.//testcase')
-          assert len(cases) == 1 and cases[0].get('name') == 'genuine_nextest_rust_execution'
-          assert not document.findall('.//skipped') and not document.findall('.//failure') and not document.findall('.//error')
-          assert installer.digest(binary) == receipt['binary_sha256']
-          (root / 'nextest-rust-receipts/junit.xml').write_bytes(report.read_bytes())
-          result = dict(source_sha=os.environ['GITHUB_SHA'], installer_sha256=receipt['installer_sha256'], nextest_sha256=receipt['binary_sha256'], actual_rust_contract_positives=1, failed=0, ignored=0, commands=commands.rows)
-          (root / 'nextest-rust-receipts/result.json').write_text(json.dumps(result, indent=2) + '\n')
-          PY
-
-      - name: Preserve native nextest source proof
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: nextest-source-contract-macos
-          path: |
-            ${{ runner.temp }}/nextest-source-receipts/
-            ${{ runner.temp }}/nextest-rust-receipts/
           retention-days: 14
           if-no-files-found: error
 
@@ -2063,7 +2116,7 @@ jobs:
       - name: Platform clippy
         run: |
           cargo clippy --all-targets --no-default-features --features debian,pgp,license \
-            --locked -- -D warnings
+            --profile ci --locked -- -D warnings
 
       - name: Install nextest
         uses: taiki-e/install-action@e67fa11c4b9316fa714ddf0abed07a0c3143b95b # v2.87.4
@@ -2076,10 +2129,10 @@ jobs:
         run: timeout -k 5s 180s python3 scripts/prepare-node-test-fixture.py --destination "$RUNNER_TEMP/node-test-fixture"
 
       - name: Run unit tests
-        run: python3 scripts/run-native-contracts.py --features debian,pgp,license
+        run: python3 scripts/run-native-contracts.py --features debian,pgp,license --cargo-profile ci
 
       - name: Run serial library and binary contracts
-        run: cargo test --lib --bins --no-default-features --features debian,pgp,license --locked --no-fail-fast -- --test-threads=1
+        run: cargo test --lib --bins --no-default-features --features debian,pgp,license --profile ci --locked --no-fail-fast -- --test-threads=1
 
       - name: Verify binary
         run: |
@@ -2236,7 +2289,7 @@ jobs:
 
   ci-success:
     name: "CI Success"
-    needs: [quick-gate, workflow-checks, standalone-suites, portable, portable-release, linux-matrix, linux-clippy, fedora-sqlite, sandbox-cancellation, feature-intersections, macos, macos-nextest-source, ubuntu, native-readiness, qemu, qemu-fedora, docs-audit, runtime-usage]
+    needs: [quick-gate, workflow-checks, standalone-suites, portable, portable-release, linux-matrix, linux-arch, linux-clippy, fedora-sqlite, sandbox-cancellation, feature-intersections, macos, macos-nextest-source, ubuntu, native-readiness, qemu, qemu-fedora, docs-audit, runtime-usage]
     if: always() && !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -2263,6 +2316,7 @@ jobs:
           PORTABLE: ${{ needs.portable.result }}
           PORTABLE_RELEASE: ${{ needs.portable-release.result }}
           LINUX_MATRIX: ${{ needs.linux-matrix.result }}
+          LINUX_ARCH: ${{ needs.linux-arch.result }}
           LINUX_CLIPPY: ${{ needs.linux-clippy.result }}
           FEDORA_SQLITE: ${{ needs.fedora-sqlite.result }}
           SANDBOX_CANCELLATION: ${{ needs.sandbox-cancellation.result }}
@@ -2287,12 +2341,13 @@ jobs:
           echo "| Portable Rust | $PORTABLE |" >> $GITHUB_STEP_SUMMARY
           echo "| Portable release | $PORTABLE_RELEASE |" >> $GITHUB_STEP_SUMMARY
           echo "| Linux Matrix | $LINUX_MATRIX |" >> $GITHUB_STEP_SUMMARY
+          echo "| Linux (arch) | $LINUX_ARCH |" >> $GITHUB_STEP_SUMMARY
           echo "| Linux Clippy | $LINUX_CLIPPY |" >> $GITHUB_STEP_SUMMARY
           echo "| Fedora SQLite supply | $FEDORA_SQLITE |" >> $GITHUB_STEP_SUMMARY
           echo "| AUR Sandbox Cancellation | $SANDBOX_CANCELLATION |" >> $GITHUB_STEP_SUMMARY
           echo "| Feature Intersections | $FEATURE_INTERSECTIONS |" >> $GITHUB_STEP_SUMMARY
           echo "| macOS | $MACOS |" >> $GITHUB_STEP_SUMMARY
-          echo "| macOS nextest source contract | $MACOS_NEXTEST_SOURCE |" >> $GITHUB_STEP_SUMMARY
+          echo "| macOS tests and nextest source contract | $MACOS_NEXTEST_SOURCE |" >> $GITHUB_STEP_SUMMARY
           echo "| Ubuntu | $UBUNTU |" >> $GITHUB_STEP_SUMMARY
           echo "| Runtime usage accounting | $RUNTIME_USAGE |" >> $GITHUB_STEP_SUMMARY
           echo "| Native artifact readiness | $NATIVE_READINESS |" >> $GITHUB_STEP_SUMMARY
@@ -2329,12 +2384,13 @@ jobs:
             ["Portable Rust"]="$PORTABLE"
             ["Portable release"]="$PORTABLE_RELEASE"
             ["Linux Matrix"]="$LINUX_MATRIX"
+            ["Linux (arch)"]="$LINUX_ARCH"
             ["Linux Clippy"]="$LINUX_CLIPPY"
             ["Fedora SQLite supply"]="$FEDORA_SQLITE"
             ["AUR Sandbox Cancellation"]="$SANDBOX_CANCELLATION"
             ["Feature Intersections"]="$FEATURE_INTERSECTIONS"
             ["macOS"]="$MACOS"
-            ["macOS nextest source contract"]="$MACOS_NEXTEST_SOURCE"
+            ["macOS tests and nextest source contract"]="$MACOS_NEXTEST_SOURCE"
             ["Ubuntu"]="$UBUNTU"
             ["Runtime usage accounting"]="$RUNTIME_USAGE"
           )
@@ -2348,7 +2404,7 @@ jobs:
             fi
           done
 
-          if [[ "$LINUX_MATRIX" == "success" && "$SANDBOX_CANCELLATION" != "success" ]]; then
+          if [[ "$LINUX_ARCH" == "success" && "$SANDBOX_CANCELLATION" != "success" ]]; then
             echo "::error::Arch builds completed without the required sandbox regression"
             exit 1
           fi
@@ -2359,11 +2415,12 @@ jobs:
   # Keep the full CI dispatch entry point for explicitly requested fresh builds.
   release-tag:
     name: "Tag Release"
-    needs: [quick-gate, portable, linux-matrix, sandbox-cancellation, feature-intersections, macos, ubuntu, ci-success]
+    needs: [quick-gate, portable, linux-matrix, linux-arch, sandbox-cancellation, feature-intersections, macos, ubuntu, ci-success]
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.run_attempt == '1' && inputs['release-candidate'] != '' &&
-      needs.linux-matrix.result == 'success' && needs.sandbox-cancellation.result == 'success' &&
+      needs.linux-matrix.result == 'success' && needs.linux-arch.result == 'success' &&
+      needs.sandbox-cancellation.result == 'success' &&
       needs.feature-intersections.result == 'success' && needs.macos.result == 'success' &&
       needs.ubuntu.result == 'success'
     permissions:

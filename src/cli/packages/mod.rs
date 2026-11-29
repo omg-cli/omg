@@ -23,15 +23,18 @@ mod update;
 
 // Re-export all public functions
 pub use clean::clean;
-pub use explicit::{explicit, explicit_sync, explicit_sync_with_json};
+pub use explicit::{explicit_sync, explicit_sync_with_json};
 #[doc(hidden)]
 pub use info::info_after_fast_miss;
 pub use info::{info, info_sync, info_with_json};
 pub use install::install;
+pub(crate) use install::validate_install_request;
 pub use remove::remove;
 #[cfg(feature = "fedora")]
 pub(crate) use remove::review_fedora_removal;
 pub use search::{search, search_sync_cli, search_sync_cli_with_limit, search_with_json};
+#[cfg(all(unix, feature = "fedora"))]
+pub(crate) use status::{fedora_status_with_daemon, uses_fedora_status};
 pub use status::{status, status_with_json};
 pub use sync_db::sync_databases as sync;
 #[cfg(feature = "arch")]
@@ -76,7 +79,7 @@ fn mock_arch_backend() -> anyhow::Result<bool> {
 ///
 /// This provides a simple println-based execution for reliability
 /// in CI/non-TTY environments where the Elm UI might not be available.
-/// [`Cmd::Error`] is returned without printing so the process-level reporter
+/// [`View::Error`] is returned without printing so the process-level reporter
 /// remains the single owner of user-facing failures.
 pub(crate) fn execute_cmd(cmd: crate::cli::tea::Cmd<()>) -> anyhow::Result<()> {
     use crate::cli::tea::{Cmd, View};

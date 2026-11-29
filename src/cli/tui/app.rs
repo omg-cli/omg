@@ -188,7 +188,11 @@ impl App {
     }
 
     pub fn new() -> Result<Self> {
-        let mut app = Self::initial(true);
+        Self::new_for_tab(Tab::Dashboard)
+    }
+
+    pub(super) fn new_for_tab(tab: Tab) -> Result<Self> {
+        let mut app = Self::initial(true).with_tab(tab);
         app.refresh()?;
         Ok(app)
     }
@@ -213,7 +217,9 @@ impl App {
 
         self.security_policy = Some(crate::core::security::SecurityPolicy::load_default());
 
-        self.update_system_metrics();
+        if self.current_tab == Tab::Dashboard {
+            self.update_system_metrics();
+        }
 
         // Refresh local team state. Remote member data is fetched by the
         // event loop on a background task only while the Team tab is visible.
@@ -223,12 +229,16 @@ impl App {
     }
 
     pub(super) fn read_recent_history() -> Result<Vec<Transaction>> {
-        let entries = crate::core::history::HistoryManager::new()?.load()?;
-        Ok(entries.into_iter().rev().take(50).collect())
+        crate::core::history::HistoryManager::load_recent_existing(50)
     }
 
     #[cfg(unix)]
     pub(crate) async fn fetch_daemon_status() -> (bool, Option<StatusResult>) {
+        #[cfg(feature = "fedora")]
+        if crate::cli::packages::uses_fedora_status() {
+            let (connected, status) = crate::cli::packages::fedora_status_with_daemon().await;
+            return (connected, status.ok());
+        }
         let Ok(mut client) = crate::core::client::DaemonClient::connect().await else {
             return (false, None);
         };
@@ -303,6 +313,7 @@ impl App {
             network_rx,
             network_tx,
         };
+        self.last_update = Instant::now();
     }
 
     /// Read the cumulative `cpu` line of `/proc/stat` as `(total, idle)`.
@@ -337,7 +348,7 @@ impl App {
                 let d_total = sample.0.saturating_sub(prev_total);
                 let d_idle = sample.1.saturating_sub(prev_idle);
                 if d_total > 0 {
-                    (d_total - d_idle) as f32 / d_total as f32 * 100.0
+                    d_total.saturating_sub(d_idle) as f32 / d_total as f32 * 100.0
                 } else {
                     0.0
                 }
@@ -389,38 +400,44 @@ impl App {
         (0, 0)
     }
 
+    fn parse_netdev_stats(netdev: &str) -> (u64, u64) {
+        let mut total_rx = 0u64;
+        let mut total_tx = 0u64;
+
+        for line in netdev.lines().skip(2) {
+            let Some((iface, stats)) = line.split_once(':') else {
+                continue;
+            };
+            if iface.trim() == "lo" {
+                continue;
+            }
+            let mut fields = stats.split_whitespace();
+            let (Some(rx), Some(tx)) = (fields.next(), fields.nth(7)) else {
+                continue;
+            };
+            if let (Ok(rx), Ok(tx)) = (rx.parse::<u64>(), tx.parse::<u64>()) {
+                total_rx = total_rx.saturating_add(rx);
+                total_tx = total_tx.saturating_add(tx);
+            }
+        }
+
+        (total_rx, total_tx)
+    }
+
     fn get_network_stats() -> (u64, u64) {
         // Read /proc/net/dev for network stats
-        if let Ok(netdev) = std::fs::read_to_string("/proc/net/dev") {
-            let mut total_rx = 0u64;
-            let mut total_tx = 0u64;
-
-            for line in netdev.lines().skip(2) {
-                let mut fields = line.split_whitespace();
-                let Some(interface) = fields.next() else {
-                    continue;
-                };
-                if interface.starts_with("lo") {
-                    continue;
-                }
-                let (Some(rx), Some(tx)) = (fields.next(), fields.nth(7)) else {
-                    continue;
-                };
-                if let (Ok(rx), Ok(tx)) = (rx.parse::<u64>(), tx.parse::<u64>()) {
-                    total_rx = total_rx.saturating_add(rx);
-                    total_tx = total_tx.saturating_add(tx);
-                }
-            }
-
-            return (total_rx, total_tx);
-        }
-        (0, 0)
+        std::fs::read_to_string("/proc/net/dev")
+            .map_or((0, 0), |netdev| Self::parse_netdev_stats(&netdev))
     }
 
     pub async fn search_packages(query: &str) -> Result<Vec<crate::package_managers::SyncPackage>> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
+        let repo = crate::package_managers::resolve_backend()
+            .ok()
+            .and_then(crate::cli::packages::common::dnf_search_label)
+            .unwrap_or("official");
 
         #[cfg(unix)]
         if let Ok(mut client) = crate::core::client::DaemonClient::connect().await
@@ -439,7 +456,7 @@ impl App {
                     name: package.name,
                     version: crate::package_managers::parse_version_or_zero(&package.version),
                     description: package.description,
-                    repo: "official".to_string(),
+                    repo: repo.to_owned(),
                     download_size: 0,
                     installed: false,
                 })
@@ -447,23 +464,25 @@ impl App {
         }
 
         let query = query.to_owned();
-        run_direct_search(async move { Self::search_packages_direct_async(&query).await }).await
+        run_direct_search(async move { Self::search_packages_direct_async(&query, repo).await })
+            .await
     }
 
     async fn search_packages_direct_async(
         query: &str,
+        repo: &str,
     ) -> Result<Vec<crate::package_managers::SyncPackage>> {
         let backend = crate::package_managers::get_package_manager()?;
         Ok(backend
             .search_quietly(query)
             .await
-            .context("Failed to search official packages")?
+            .context("Failed to search packages")?
             .into_iter()
             .map(|package| crate::package_managers::SyncPackage {
                 name: package.name,
                 version: package.version,
                 description: package.description,
-                repo: "official".to_string(),
+                repo: repo.to_owned(),
                 download_size: 0,
                 installed: package.installed,
             })
@@ -535,10 +554,14 @@ impl App {
     /// Switch tabs, resetting transient list/search state so a stale
     /// selection or armed search mode cannot leak across tabs.
     pub fn switch_tab(&mut self, tab: Tab) {
+        let entering_dashboard = self.current_tab != Tab::Dashboard && tab == Tab::Dashboard;
         self.current_tab = tab;
         self.selected_index = 0;
         self.search_mode = false;
         self.pending_confirmation = None;
+        if entering_dashboard && self.external_refresh_enabled {
+            self.update_system_metrics();
+        }
     }
 
     /// Record a search-query mutation and invalidate results for the old query.
@@ -557,10 +580,10 @@ impl App {
 
         // Update metrics more frequently
         if self.external_refresh_enabled
+            && self.current_tab == Tab::Dashboard
             && self.last_update.elapsed() >= std::time::Duration::from_secs(1)
         {
             self.update_system_metrics();
-            self.last_update = Instant::now();
         }
 
         Ok(())
@@ -725,6 +748,77 @@ impl App {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn recent_history_reads_empty_state_without_creating_the_store() -> Result<()> {
+        const CASE: &str =
+            "cli::tui::app::tests::recent_history_reads_empty_state_without_creating_the_store";
+        if crate::config::Settings::rerun_test_unprivileged(CASE)
+            || crate::core::testing::run_isolated_test(CASE)
+        {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        let store = fixture.path().join("missing-history");
+        temp_env::with_var("OMG_DATA_DIR", Some(&store), || -> Result<()> {
+            assert!(App::read_recent_history()?.is_empty());
+            assert!(!store.exists());
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recent_history_reads_the_archive_only_when_the_live_window_needs_it() -> Result<()> {
+        use crate::core::history::{HistoryManager, TransactionType};
+
+        const CASE: &str = "cli::tui::app::tests::recent_history_reads_the_archive_only_when_the_live_window_needs_it";
+        if crate::config::Settings::rerun_test_unprivileged(CASE)
+            || crate::core::testing::run_isolated_test(CASE)
+        {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        let archive = fixture.path().join("history.json.archive.jsonl");
+        temp_env::with_var("OMG_DATA_DIR", Some(fixture.path()), || -> Result<()> {
+            let transaction = |id: usize| Transaction {
+                id: id.to_string(),
+                timestamp: jiff::Timestamp::UNIX_EPOCH,
+                transaction_type: TransactionType::Sync,
+                changes: Vec::new(),
+                success: true,
+            };
+            let history = HistoryManager::new()?;
+            let live: Vec<_> = (1..=51).map(transaction).collect();
+            history.save(&live)?;
+            std::fs::write(&archive, b"invalid archive")?;
+
+            let recent = App::read_recent_history()?;
+            assert_eq!(
+                recent,
+                live.iter().rev().take(50).cloned().collect::<Vec<_>>()
+            );
+            assert!(
+                history.load().is_err(),
+                "full history must still check the archive"
+            );
+
+            history.save(&live[..1])?;
+            std::fs::write(&archive, serde_json::to_vec(&transaction(0))?)?;
+            assert_eq!(
+                App::read_recent_history()?,
+                [transaction(1), transaction(0)]
+            );
+
+            history.save(&vec![transaction(1); 51])?;
+            assert_eq!(
+                App::read_recent_history()?,
+                [transaction(1), transaction(0)]
+            );
+            Ok(())
+        })
+    }
+
     #[test]
     fn cache_button_requests_only_cache_on_supported_backends() {
         use crate::package_managers::Backend;
@@ -762,7 +856,7 @@ mod tests {
                 .build()
                 .expect("fixture runtime");
             let results = runtime
-                .block_on(App::search_packages_direct_async("vim-enhanced"))
+                .block_on(App::search_packages("vim-enhanced"))
                 .expect("Fedora search must have a backend");
             assert!(results.iter().any(|package| package.name == "vim-enhanced"));
             return;
@@ -777,6 +871,7 @@ mod tests {
             .env("OMG_TUI_FEDORA_SEARCH_CHILD", "1")
             .env("OMG_TEST_MODE", "1")
             .env("OMG_TEST_DISTRO", "fedora")
+            .env("OMG_DISABLE_DAEMON", "1")
             .env("OMG_DATA_DIR", directory.path())
             .output()
             .expect("isolated Fedora adapter");
@@ -873,6 +968,39 @@ mod tests {
 
         let steady = App::cpu_usage_delta(&mut previous, Some((140, 70)));
         assert!(steady.abs() < f32::EPSILON);
+
+        let corrected = App::cpu_usage_delta(&mut previous, Some((145, 78)));
+        assert!(corrected.abs() < f32::EPSILON);
+        let recovered = App::cpu_usage_delta(&mut previous, Some((165, 88)));
+        assert!((recovered - 50.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn system_metrics_follow_dashboard_visibility() {
+        let mut app = App::new_for_tab(Tab::Runtimes).unwrap();
+        app.handle_key(KeyCode::Char('r'));
+        app.last_update -= std::time::Duration::from_secs(2);
+        app.tick().unwrap();
+        assert!(
+            app.prev_cpu_sample.is_none(),
+            "Runtimes sampled CPU counters"
+        );
+
+        app.handle_key(KeyCode::Char('1'));
+        assert!(
+            app.prev_cpu_sample.is_some(),
+            "Dashboard did not sample CPU counters"
+        );
+
+        app.handle_key(KeyCode::Char('3'));
+        app.last_update -= std::time::Duration::from_secs(2);
+        let hidden_sample = app.last_update;
+        app.tick().unwrap();
+        assert_eq!(app.last_update, hidden_sample);
+
+        app.handle_key(KeyCode::Char('1'));
+        assert!(app.last_update > hidden_sample);
     }
 
     #[test]
@@ -1008,5 +1136,22 @@ mod tests {
         // Returning to Packages starts clean.
         app.handle_key(KeyCode::Tab);
         assert_eq!(app.current_tab, Tab::Team);
+    }
+
+    #[test]
+    fn parse_netdev_stats_handles_unspaced_colon_and_loopback() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999   100    0    0    0     0          0         0 88888888   100    0    0    0     0       0          0
+enp0s31f6:123456789012  98765  0  0  0  0  0  0  55555555555  43210  0  0  0  0  0  0
+  lo0:   1000    10    0    0    0     0          0         0    2000    20    0    0    0     0       0          0
+malformed line without colon
+short: 1 2 3
+";
+        assert_eq!(
+            App::parse_netdev_stats(sample),
+            (123_456_789_012 + 1000, 55_555_555_555 + 2000)
+        );
     }
 }

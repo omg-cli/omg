@@ -36,8 +36,8 @@ fn output_text(output: &CommandResult) -> String {
 async fn native_daemon_supplies_info_and_prompt_counters() -> Result<()> {
     use futures::{SinkExt, StreamExt};
     use omg_lib::daemon::protocol::{
-        DetailedPackageInfo, ExplicitResult, Request, Response, ResponseResult, StatusResult,
-        WirePackageSource, encode_frame, split_frame,
+        DetailedPackageInfo, ExplicitResult, PackageInfo, Request, Response, ResponseResult,
+        SearchResult, StatusMetadata, StatusResult, WirePackageSource, encode_frame, split_frame,
     };
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::Duration;
@@ -56,7 +56,17 @@ async fn native_daemon_supplies_info_and_prompt_counters() -> Result<()> {
     omg_lib::core::client::validate_socket_with_context(&socket)?;
     let listener = tokio::net::UnixListener::bind(&socket)?;
     let server = tokio::spawn(async move {
-        for command in ["application", "repository-only", "oc", "ec", "explicit"] {
+        for command in [
+            "application",
+            "repository-only",
+            "oc",
+            "ec",
+            "explicit",
+            "explicit-fallback",
+            "status",
+            "status-fallback",
+            "search",
+        ] {
             let (stream, _) =
                 tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
             let mut frames = Framed::new(stream, LengthDelimitedCodec::new());
@@ -81,7 +91,7 @@ async fn native_daemon_supplies_info_and_prompt_counters() -> Result<()> {
                         source: WirePackageSource::Official,
                     })
                 }
-                ("oc", Request::Status { .. }) => ResponseResult::Status(StatusResult {
+                ("oc" | "status", Request::Status { .. }) => ResponseResult::Status(StatusResult {
                     total_packages: 9,
                     explicit_packages: 5,
                     orphan_packages: 3,
@@ -97,6 +107,32 @@ async fn native_daemon_supplies_info_and_prompt_counters() -> Result<()> {
                         packages: vec!["private-explicit-fixture".into()],
                     })
                 }
+                ("explicit-fallback", Request::Explicit { .. })
+                | ("status-fallback", Request::Status { .. }) => {
+                    ResponseResult::StatusMetadata(StatusMetadata {
+                        runtime_versions: Vec::new(),
+                        rpm_advisories: None,
+                    })
+                }
+                (
+                    "search",
+                    Request::Search {
+                        query,
+                        limit: Some(2),
+                        ..
+                    },
+                ) if query == "fixture" => ResponseResult::Search(SearchResult {
+                    packages: ["fixture-addon", "fixture"]
+                        .into_iter()
+                        .map(|name| PackageInfo {
+                            name: name.into(),
+                            version: "1.0-1".into(),
+                            description: "Private daemon search fixture".into(),
+                            source: WirePackageSource::Official,
+                        })
+                        .collect(),
+                    total: 2,
+                }),
                 (command, request) => {
                     anyhow::bail!("unexpected private daemon request for {command}: {request:?}")
                 }
@@ -124,6 +160,42 @@ async fn native_daemon_supplies_info_and_prompt_counters() -> Result<()> {
                 output.stdout
             );
         }
+        let explicit = project.run_native_arch_daemon_query(&socket, &["explicit"]);
+        explicit.assert_success();
+        assert!(
+            explicit
+                .stdout
+                .lines()
+                .any(|line| line.trim() == "· application"),
+            "{}",
+            explicit.stdout
+        );
+        for (total, explicit) in [(9, 5), (2, 1)] {
+            let status =
+                project.run_native_arch_daemon_query(&socket, &["status", "--fast", "--json"]);
+            status.assert_success();
+            let status: serde_json::Value = serde_json::from_str(&status.stdout)?;
+            assert_eq!(status["total_packages"], total);
+            assert_eq!(status["explicit_packages"], explicit);
+        }
+        let search = project.run_native_arch_daemon_query(
+            &socket,
+            &["search", "fixture", "--no-aur", "--limit", "2"],
+        );
+        search.assert_success();
+        let exact = search
+            .stdout
+            .lines()
+            .position(|line| line.split_whitespace().next() == Some("fixture"));
+        let addon = search
+            .stdout
+            .lines()
+            .position(|line| line.split_whitespace().next() == Some("fixture-addon"));
+        assert!(
+            matches!((exact, addon), (Some(exact), Some(addon)) if exact < addon),
+            "{}",
+            search.stdout
+        );
         assert_eq!(private_fixture_state(project.pacman_root.path())?, before);
         Ok((text, json))
     })
@@ -142,6 +214,84 @@ async fn native_daemon_supplies_info_and_prompt_counters() -> Result<()> {
     assert_eq!(json["name"], "repository-only");
     assert_eq!(json["version"], "9.9-1");
     assert_eq!(json["installed"], false);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dashboard_search_accepts_rows_from_a_local_daemon() -> anyhow::Result<()> {
+    use futures::{SinkExt, StreamExt};
+    use omg_lib::cli::tui::app::App;
+    use omg_lib::daemon::protocol::{
+        PackageInfo, Request, Response, ResponseResult, SearchResult, WirePackageSource,
+        encode_frame, split_frame,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+    const CHILD: &str = "OMG_TUI_DAEMON_SEARCH_CHILD";
+    if let Some(socket) = std::env::var_os(CHILD) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(async {
+            let listener = tokio::net::UnixListener::bind(socket)?;
+            let server = async {
+                let (stream, _) = listener.accept().await?;
+                let mut frames = Framed::new(stream, LengthDelimitedCodec::new());
+                let frame = frames.next().await.context("missing dashboard query")??;
+                let (_, payload) = split_frame(&frame)?;
+                let request: Request = bitcode::deserialize(payload)?;
+                assert!(matches!(&request, Request::Search { query, limit: Some(50), .. } if query == "fixture"));
+                let response = Response::Success {
+                    id: request.id(),
+                    result: ResponseResult::Search(SearchResult {
+                        packages: vec![PackageInfo {
+                            name: "daemon-only-fixture".into(),
+                            version: "1.2.3-1".into(),
+                            description: "Dashboard IPC fixture".into(),
+                            source: WirePackageSource::Official,
+                        }],
+                        total: 1,
+                    }),
+                };
+                frames.send(encode_frame(&response)?.into()).await?;
+                anyhow::Ok(())
+            };
+            let (rows, ()) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                async { tokio::try_join!(App::search_packages("fixture"), server) },
+            ).await??;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "daemon-only-fixture");
+            assert_eq!(rows[0].repo, "official");
+            assert_eq!(rows[0].description, "Dashboard IPC fixture");
+            Ok(())
+        });
+    }
+
+    if !common::native_arch_fixture_available() {
+        return Ok(());
+    }
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+    let socket = directory.path().join("daemon.sock");
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "dashboard_search_accepts_rows_from_a_local_daemon",
+        ])
+        .env(CHILD, &socket)
+        .env("OMG_SOCKET_PATH", &socket)
+        .env_remove("OMG_DISABLE_DAEMON")
+        .env_remove("OMG_TEST_MODE")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     Ok(())
 }
 
@@ -525,12 +675,22 @@ fn outdated_reports_empty_and_populated_arch_inventory_in_both_formats() -> Resu
             db.display()
         ),
     )?;
-    project.mock_install("git", "2.43.0")?;
-    project.mock_available("git", "2.43.0")?;
+    let upgrades = [
+        ("bash", "5.2", "5.3", "Unknown"),
+        ("curl", "7.0.0", "8.0.0", "Major"),
+        ("git", "2.43.0", "2.44.0", "Minor"),
+        ("ripgrep", "14.0.0", "14.0.1", "Patch"),
+    ];
+    for (package, installed, _, _) in upgrades {
+        project.mock_install(package, installed)?;
+        project.mock_available(package, installed)?;
+    }
     let args: [&[&str]; 2] = [&["outdated"], &["--json", "outdated"]];
     for populated in [false, true] {
         if populated {
-            project.mock_available("git", "2.44.0")?;
+            for (package, _, available, _) in upgrades {
+                project.mock_available(package, available)?;
+            }
         }
         for args in args {
             let output = project.run_with_env(
@@ -559,12 +719,16 @@ fn outdated_reports_empty_and_populated_arch_inventory_in_both_formats() -> Resu
             assert!(output.success, "{}", output_text(&output));
             if args[0] == "--json" {
                 let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout)?;
-                assert_eq!(rows.len(), usize::from(populated));
+                assert_eq!(rows.len(), if populated { upgrades.len() } else { 0 });
                 if populated {
-                    assert_eq!(rows[0]["name"], "git");
-                    assert_eq!(rows[0]["current_version"], "2.43.0");
-                    assert_eq!(rows[0]["new_version"], "2.44.0");
-                    assert_eq!(rows[0]["repo"], "extra");
+                    for (row, (package, installed, available, kind)) in rows.iter().zip(upgrades) {
+                        assert_eq!(row["name"], package);
+                        assert_eq!(row["current_version"], installed);
+                        assert_eq!(row["new_version"], available);
+                        assert_eq!(row["update_type"], kind);
+                        assert!(row.get("architecture").is_none());
+                    }
+                    assert_eq!(rows[2]["repo"], "extra");
                 }
             } else {
                 let text = output_text(&output);
@@ -577,7 +741,20 @@ fn outdated_reports_empty_and_populated_arch_inventory_in_both_formats() -> Resu
                     "{text}"
                 );
                 if populated {
-                    assert!(text.contains("git") && text.contains("2.44.0"), "{text}");
+                    for (package, installed, available, _) in upgrades {
+                        assert!(
+                            text.contains(&format!("{package} {installed} → {available}")),
+                            "{text}"
+                        );
+                    }
+                    for heading in [
+                        "Major Updates",
+                        "Minor Updates",
+                        "Patch Updates",
+                        "Other Updates",
+                    ] {
+                        assert!(text.contains(heading), "{text}");
+                    }
                 }
             }
         }

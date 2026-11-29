@@ -17,6 +17,61 @@ use std::fs;
 
 const FAKE_PKG: &str = "omg-contract-fake-pkg";
 
+#[cfg(target_os = "linux")]
+#[test]
+fn generic_upgrade_decline_preserves_packages_and_history() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let project = TestProject::for_distro("fedora");
+    project.mock_install(FAKE_PKG, "1.0-1").unwrap();
+    project.mock_available(FAKE_PKG, "2.0-1").unwrap();
+    let state = project.data_dir.path().join("mock_state_dnf.json");
+    let before = fs::read(&state).unwrap();
+    let mut terminal = Command::new("/usr/bin/timeout")
+        .args([
+            "--kill-after=2s",
+            "15s",
+            "/usr/bin/script",
+            "--quiet",
+            "--return",
+            "--echo",
+            "never",
+            "-c",
+            "exec \"$OMG_FIXTURE_CLI\" update --no-sync",
+            "/dev/null",
+        ])
+        .current_dir(project.path())
+        .env("OMG_FIXTURE_CLI", common::fixture_cli_path())
+        .env("OMG_TEST_MODE", "1")
+        .env("OMG_TEST_DISTRO", "fedora")
+        .env("OMG_DISABLE_DAEMON", "1")
+        .env("OMG_DISABLE_TELEMETRY", "1")
+        .env("OMG_DATA_DIR", project.data_dir.path())
+        .env("OMG_CONFIG_DIR", project.config_dir.path())
+        .env("HOME", project.home_dir.path())
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    terminal.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let output = terminal.wait_with_output().unwrap();
+    let transcript = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{transcript}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(transcript.contains("Proceed with upgrade?"), "{transcript}");
+    assert!(transcript.contains("Upgrade cancelled"), "{transcript}");
+    assert_eq!(fs::read(&state).unwrap(), before);
+    assert!(!project.data_dir.path().join("history.json").exists());
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -472,6 +527,109 @@ mod why_contracts {
 mod snapshot_contracts {
     use super::*;
 
+    fn write_snapshot_with_checksum(path: &std::path::Path, snapshot: serde_json::Value) {
+        let mut snapshot: omg_lib::cli::snapshot::Snapshot =
+            serde_json::from_value(snapshot).expect("valid snapshot fixture");
+        snapshot.state.hash = snapshot.state.calculate_hash();
+        fs::write(path, serde_json::to_vec_pretty(&snapshot).unwrap()).expect("write snapshot");
+    }
+
+    #[test]
+    fn oversized_inventory_cannot_publish_a_manifest_or_snapshot() {
+        let project = TestProject::new();
+        let id = create_snapshot(&project, "before oversized inventory");
+        let directory = project.data_dir.path().join("snapshots");
+        let index = directory.join("index.json");
+        let snapshot = directory.join(format!("{id}.json"));
+        let before = (fs::read(&index).unwrap(), fs::read(&snapshot).unwrap());
+
+        project
+            .mock_install(&"x".repeat(16 * 1024 * 1024), "1-1")
+            .unwrap();
+        for (arguments, artifact) in [
+            (
+                &["migrate", "export", "--output", "migration.json"][..],
+                "migration manifest",
+            ),
+            (&["snapshot", "create"][..], "snapshot file"),
+        ] {
+            let rejected = project.run(arguments);
+            rejected.assert_failure();
+            assert!(
+                rejected
+                    .stderr
+                    .contains(&format!("{artifact} exceeds the 16777216 byte limit")),
+                "{}",
+                rejected.stderr
+            );
+        }
+        assert!(!project.file_exists("migration.json"));
+        assert_eq!(fs::read(&index).unwrap(), before.0);
+        assert_eq!(fs::read(&snapshot).unwrap(), before.1);
+        assert_eq!(
+            fs::read_dir(&directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "json"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn saved_environment_commands_enforce_the_file_limit() {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let project = TestProject::new();
+        let id = create_snapshot(&project, "bounded files");
+        let directory = project.data_dir.path().join("snapshots");
+        let snapshot = directory.join(format!("{id}.json"));
+        let index = directory.join("index.json");
+        let manifest = project.dir.path().join("migration.json");
+        fs::write(
+            &manifest,
+            r#"{"version":"1.0","source_distro":"arch","created_at":0,"runtimes":{},"packages":[]}"#,
+        )
+        .expect("write migration fixture");
+
+        let snapshot_bytes = fs::read(&snapshot).expect("snapshot fixture");
+        for (path, args) in [
+            (&snapshot, vec!["snapshot", "restore", &id, "--dry-run"]),
+            (&index, vec!["snapshot", "list"]),
+            (
+                &manifest,
+                vec!["migrate", "import", "migration.json", "--dry-run"],
+            ),
+        ] {
+            let mut content = fs::read(path).expect("environment fixture");
+            content.resize(LIMIT, b' ');
+            fs::write(path, &content).expect("write exact-limit fixture");
+            project.run(&args).assert_success();
+            content.push(b' ');
+            fs::write(path, content).expect("write oversized fixture");
+            let rejected = project.run(&args);
+            rejected.assert_failure();
+            assert!(
+                rejected.stderr.contains("16777216 byte limit"),
+                "{}",
+                rejected.stderr
+            );
+            if path == &snapshot {
+                fs::write(path, &snapshot_bytes).expect("restore original fixture");
+            }
+        }
+
+        let rejected = project.run(&["snapshot", "delete", &id]);
+        rejected.assert_failure();
+        assert!(rejected.stderr.contains("16777216 byte limit"));
+        assert_eq!(
+            fs::read(snapshot).expect("snapshot must remain"),
+            snapshot_bytes
+        );
+    }
+
     #[test]
     fn held_index_lock_blocks_snapshot_mutations() -> anyhow::Result<()> {
         let project = TestProject::new();
@@ -653,8 +811,7 @@ mod snapshot_contracts {
             serde_json::from_str(&fs::read_to_string(&snap_path).expect("snapshot readable"))
                 .expect("valid snapshot JSON");
         snap["state"]["packages"] = serde_json::json!([FAKE_PKG]);
-        fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap())
-            .expect("rewrite snapshot");
+        write_snapshot_with_checksum(&snap_path, snap);
         let before = fs::read_to_string(&snap_path).expect("snapshot readable");
 
         let result = project.run(&["snapshot", "restore", &id, "--dry-run"]);
@@ -689,6 +846,125 @@ mod snapshot_contracts {
         assert_eq!(before, after, "dry run must not rewrite the snapshot file");
     }
 
+    #[test]
+    fn restore_checks_the_saved_checksum_and_schema() {
+        use omg_lib::core::env::fingerprint::EnvironmentState;
+
+        let project = TestProject::new();
+        let id = create_snapshot(&project, "checksum contract");
+        let path = project.data_dir.path().join(format!("snapshots/{id}.json"));
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let args = ["snapshot", "restore", id.as_str(), "--dry-run"];
+        for (field, value, diagnostic) in [
+            (
+                "hash",
+                serde_json::json!("0".repeat(64)),
+                "saved checksum does not match",
+            ),
+            (
+                "schema_version",
+                serde_json::json!(EnvironmentState::SCHEMA_VERSION + 1),
+                "requires a newer omg",
+            ),
+        ] {
+            let mut fixture = original.clone();
+            fixture["state"][field] = value;
+            let bytes = serde_json::to_vec(&fixture).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let restored = project.run(&args);
+            restored.assert_failure();
+            assert!(restored.stderr.contains(diagnostic), "{}", restored.stderr);
+            assert!(!restored.stdout.contains("Changes to apply"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+
+        let mut legacy = original;
+        legacy["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("schema_version");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let restored = project.run(&args);
+        restored.assert_success();
+        restored.assert_stdout_contains("Environment already matches snapshot!");
+    }
+
+    #[test]
+    fn restore_rejects_invalid_plan_entries_before_applying() {
+        let project = TestProject::new();
+        let id = create_snapshot(&project, "base");
+        let path = project.data_dir.path().join(format!("snapshots/{id}.json"));
+        let clean: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("snapshot bytes")).expect("snapshot");
+        fs::write(
+            project.data_dir.path().join("mock_state_pacman.json"),
+            b"invalid inventory",
+        )
+        .expect("make the current inventory unreadable");
+
+        for (key, value, diagnostic) in [
+            (
+                "packages",
+                serde_json::json!(["two words"]),
+                "Invalid snapshot package targets",
+            ),
+            (
+                "runtimes",
+                serde_json::json!({"unknown-tool": "1.2.3"}),
+                "Unsupported runtime 'unknown-tool'",
+            ),
+        ] {
+            let mut snapshot = clean.clone();
+            snapshot["state"][key] = value;
+            write_snapshot_with_checksum(&path, snapshot);
+
+            for flag in ["--dry-run", "--yes"] {
+                let result = project.run(&["snapshot", "restore", &id, flag]);
+                result.assert_failure();
+                assert!(result.stderr.contains(diagnostic), "{}", result.stderr);
+                assert!(!result.stdout.contains("Applying changes"));
+            }
+        }
+
+        write_snapshot_with_checksum(&path, clean);
+        let result = project.run(&["snapshot", "restore", &id, "--dry-run"]);
+        result.assert_failure();
+        assert!(
+            result
+                .stderr
+                .contains("Failed to inspect the current environment for snapshot restore"),
+            "{}",
+            result.stderr
+        );
+        assert!(result.stderr.contains("failed to parse mock state"));
+    }
+
+    #[test]
+    fn restore_reports_install_failure_before_removing_packages() {
+        let project = TestProject::new();
+        let id = create_snapshot(&project, "missing install fixture");
+        let path = project.data_dir.path().join(format!("snapshots/{id}.json"));
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        snapshot["state"]["packages"] = serde_json::json!([FAKE_PKG]);
+        write_snapshot_with_checksum(&path, snapshot);
+        project.mock_install("extra-fixture", "1.0").unwrap();
+
+        let result = project.run(&["snapshot", "restore", &id, "--yes"]);
+        result.assert_failure();
+        assert!(
+            result
+                .stderr
+                .contains("Snapshot restore stopped while installing packages"),
+            "{}",
+            result.stderr
+        );
+        assert!(result.stderr.contains(FAKE_PKG));
+        assert!(!result.stdout.contains("Snapshot restore complete"));
+        assert!(read_mock_state(&project).0.contains_key("extra-fixture"));
+    }
+
     /// Contract: a non-interactive restore with pending package changes
     /// refuses to act, exits non-zero, and points at `--yes` as the remedy.
     #[test]
@@ -700,7 +976,7 @@ mod snapshot_contracts {
         let mut snap: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&snap_path).expect("readable")).expect("json");
         snap["state"]["packages"] = serde_json::json!([FAKE_PKG]);
-        fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).expect("rewrite");
+        write_snapshot_with_checksum(&snap_path, snap);
 
         // The harness always pipes stdin, which console::user_attended()
         // treats as non-interactive; spawn the child with the same isolated
@@ -752,8 +1028,9 @@ mod snapshot_contracts {
         let mut snap: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&snap_path).expect("readable")).expect("json");
         snap["state"]["packages"] = serde_json::json!([FAKE_PKG]);
-        fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).expect("rewrite");
+        write_snapshot_with_checksum(&snap_path, snap);
 
+        project.mock_install("extra-fixture", "1.0").unwrap();
         let result = project.run(&["snapshot", "restore", &id, "--yes"]);
 
         result.assert_success();
@@ -772,6 +1049,7 @@ mod snapshot_contracts {
         );
 
         let (installed, _) = read_mock_state(&project);
+        assert!(!installed.contains_key("extra-fixture"));
         let version = installed
             .get(FAKE_PKG)
             .unwrap_or_else(|| panic!("{FAKE_PKG} must be recorded installed, got {installed:?}"));

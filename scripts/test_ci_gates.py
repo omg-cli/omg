@@ -48,8 +48,16 @@ class NativePhaseMatrixTests(unittest.TestCase):
 
     def test_all_five_platforms_reuse_native_targets_for_required_clippy(self) -> None:
         proof = job_block(self.workflow, "linux-clippy")
-        self.assertIn("    needs: [quick-gate, linux-matrix]\n", proof)
-        platforms = ["arch", "debian", "debian-trixie", "ubuntu-2604", "fedora"]
+        arch = job_block(self.workflow, "linux-arch")
+        self.assertIn("    needs: [quick-gate, linux-matrix, linux-arch]\n", proof)
+        expected_name = '    name: "Linux (${{ matrix.platform }})"\n'
+        self.assertIn(expected_name, self.job)
+        self.assertIn(expected_name, arch)
+        self.assertIn("        platform: [arch]\n", arch)
+        for key in ("env", "container", "steps"):
+            self.assertIn(f"    {key}: &native-linux-{key}\n", self.job)
+            self.assertIn(f"    {key}: *native-linux-{key}\n", arch)
+        platforms = ["debian", "debian-trixie", "ubuntu-2604", "fedora"]
         match = re.search(r"^        platform: \[([^\]]+)\]$", self.job, re.MULTILINE)
         self.assertIsNotNone(match)
         assert match is not None
@@ -70,6 +78,7 @@ class NativePhaseMatrixTests(unittest.TestCase):
         self.assertIn("name: native-clippy-${{ matrix.platform }}-${{ github.run_attempt }}", self.job)
         final = job_block(self.workflow, "ci-success").split("    steps:", 1)[0]
         self.assertIn("linux-matrix", final)
+        self.assertIn("linux-arch", final)
         self.assertIn("linux-clippy", final)
         self.assertIn("needs: [qemu-preflight]", job_block(self.workflow, "qemu"))
         self.assertIn("needs: [qemu-preflight, fedora-sqlite]", job_block(self.workflow, "qemu-fedora"))
@@ -102,7 +111,8 @@ class NativePhaseMatrixTests(unittest.TestCase):
                 self.assertIn(f"        if: {condition}\n", self.steps[name])
         clippy = self.steps["Platform clippy"]
         self.assertIn("cargo clippy --all-targets --no-default-features --features ${{ matrix.features }} \\\n"
-                      '            "${cargo_source[@]}" --locked -- -D warnings', clippy)
+                      '            "${cargo_source[@]}" --profile ', clippy)
+        self.assertIn("${{ matrix.platform == 'debian' && 'dev' || 'ci' }} --locked -- -D warnings", clippy)
         self.assertIn("if [ '${{ matrix.platform }}' = debian ]; then\n", clippy)
         self.assertIn('cargo_source=(--config "$RUNNER_TEMP/omg-alpm-source/cargo-config.toml")', clippy)
         for name, command in {
@@ -112,6 +122,11 @@ class NativePhaseMatrixTests(unittest.TestCase):
             "Prepare sandbox regression executable": "cargo test --lib --no-run --no-default-features --features arch,pgp,license",
         }.items():
             self.assertIn(command, self.steps[name])
+        self.assertIn("--cargo-profile ${{ matrix.platform == 'debian' && 'test' || 'ci' }}", self.steps["Run unit tests"])
+        serial = self.steps["Run serial library and binary contracts"]
+        self.assertIn("--profile ci --locked --no-fail-fast --message-format=json", serial)
+        self.assertIn("--profile ${{ matrix.platform == 'debian' && 'test' || 'ci' }}", serial)
+        self.assertIn("${{ github.workspace }}/target/ci/omg", self.steps["Test emitted shell hooks"])
         self.assertIn("name: native-release-${{ matrix.platform }}-${{ github.run_attempt }}", self.steps["Upload native release pair"])
         self.assertIn("name: cli-surfaces-${{ matrix.platform }}", self.steps["Preserve compiled parser surfaces"])
 
@@ -123,6 +138,12 @@ class NativePhaseMatrixTests(unittest.TestCase):
         self.assertIn('python3 scripts/check-alpm-pins.py --prepare-cargo-source "$source"', prepare)
         self.assertIn('cat "$source/cargo-config.toml"', prepare)
         self.assertIn('} >> "$config"', prepare)
+
+    def test_native_profiles_keep_existing_compatible_cache_names(self) -> None:
+        self.assertIn("          prefix-key: v2-platform-dependencies\n", self.steps["Cache Rust dependencies"])
+        ubuntu = job_block(self.workflow, "ubuntu")
+        cache = ubuntu.split("      - name: Setup cache\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn('          prefix-key: "v1-ubuntu-debian"\n', cache)
 
     def test_cache_keeps_compatibility_hash_without_run_specific_diagnostics_or_extra_writers(self) -> None:
         cache = self.steps["Cache Rust dependencies"]
@@ -445,6 +466,7 @@ class FedoraSetupSourceTests(unittest.TestCase):
                     (root / "python3").write_text(
                         f"#!{sys.executable}\n"
                         "import os,sys\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
+                        "assert sys.argv[sys.argv.index('--cargo-profile')+1] == 'ci'\n"
                         "args=SimpleNamespace(evidence_dir=Path(sys.argv[sys.argv.index('--evidence-dir')+1]))\n"
                         + allocation_source + "\n"
                         "Path(os.environ['HELPER_CALL']).write_text(str(out))\n"
@@ -626,6 +648,13 @@ class CiDeduplicationTests(unittest.TestCase):
         self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target", portable)
         self.assertIn("cargo clippy --all-targets", portable)
         self.assertIn("--features debian-pure", portable)
+        self.assertIn("OMG_PORTABLE_CARGO_PROFILE: ci\n", portable)
+        self.assertNotIn("OMG_PORTABLE_CLIPPY_PROFILE", portable)
+        lint = portable.split("- name: Clippy\n", 1)[1].split(
+            "- name: Verify Node authentication fails closed without PGP\n", 1
+        )[0]
+        self.assertEqual(lint.count('--profile "$OMG_PORTABLE_CARGO_PROFILE"'), 2)
+        self.assertEqual(lint.count("--locked -- -D warnings"), 2)
         self.assertIn("python3 scripts/run-native-contracts.py --features pgp,license", portable)
         makefile = (CI_YML.parents[2] / "Makefile").read_text(encoding="utf-8")
         self.assertIn(
@@ -701,8 +730,11 @@ class CiDeduplicationTests(unittest.TestCase):
     def test_arch_combination_has_one_platform_lane(self) -> None:
         text = CI_YML.read_text(encoding="utf-8")
         linux = job_block(text, "linux-matrix")
+        arch = job_block(text, "linux-arch")
         intersections = job_block(text, "feature-intersections")
-        self.assertIn("features: arch,pgp,license", linux)
+        self.assertIn("features: arch,pgp,license", arch)
+        self.assertIn("steps: *native-linux-steps", arch)
+        self.assertNotIn("features: arch,pgp,license", linux)
         self.assertIn("cargo clippy --all-targets", linux)
         self.assertIn("python3 scripts/run-native-contracts.py --features ${{ matrix.features }}", linux)
         self.assertNotIn("features: arch,pgp,license", intersections)
@@ -760,9 +792,9 @@ class NormalPrOriginalOwners(unittest.TestCase):
     EXPECTED = {
         "portable": [
             ["cargo", "test", "--test", "distro_override", "--no-default-features",
-             "--features", "pgp,license", "--locked"],
+             "--features", "pgp,license", "--locked", "--profile", "$OMG_PORTABLE_CARGO_PROFILE"],
             ["cargo", "test", "--doc", "--no-default-features", "--features",
-             "pgp,license", "--locked"],
+             "pgp,license", "--locked", "--profile", "$OMG_PORTABLE_CARGO_PROFILE"],
         ],
         "portable-release": [
             ["cargo", "test", "--release", "--test", "distro_override",
@@ -817,19 +849,25 @@ class NormalPrOriginalOwners(unittest.TestCase):
             cargo.chmod(0o755)
             log = root / "rows.jsonl"
             bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
-            for job, commands in owners.items():
+            for job in ("portable", "portable-release"):
+                commands = owners[job]
+                expected = [
+                    ["ci" if arg == "$OMG_PORTABLE_CARGO_PROFILE" else arg for arg in argv]
+                    for argv in self.EXPECTED[job]
+                ]
                 for failed in range(len(commands) + 1):
                     with self.subTest(job=job, failed=failed):
                         log.unlink(missing_ok=True)
                         result = subprocess.run(
                             [bash, "-e", "-c", "\n".join(x[1] for x in commands)],
                             env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
-                                     OWNER_LOG=str(log), FAIL_OWNER=str(failed)),
+                                     OWNER_LOG=str(log), FAIL_OWNER=str(failed),
+                                     OMG_PORTABLE_CARGO_PROFILE="ci"),
                             capture_output=True, timeout=10,
                         )
                         self.assertEqual(result.returncode, 0 if failed == 0 else 23, result.stderr)
                         self.assertEqual([json.loads(x) for x in log.read_text().splitlines()],
-                                         self.EXPECTED[job][:failed or len(commands)])
+                                         expected[:failed or len(commands)])
 
     def test_missing_each_named_owner_refuses_even_when_other_owners_succeed(self) -> None:
         text = CI_YML.read_text(encoding="utf-8")
@@ -891,7 +929,7 @@ class NormalPrOriginalOwners(unittest.TestCase):
                     self.assertEqual(scope.changed_paths(event, root), [name])
                     self.assertEqual(
                         scope.classify_scope("pull_request", event, root),
-                        (expected, expected),
+                        (expected, expected, False),
                     )
 
 
