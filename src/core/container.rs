@@ -698,7 +698,7 @@ impl ContainerManager {
                     "{runtime}: unsupported version request {version:?}: {error}; use a numeric pin or system"
                 ));
                 push_runtime_request_failure(&mut dockerfile, runtime);
-                String::new()
+                continue;
             } else {
                 version.to_string()
             };
@@ -827,7 +827,7 @@ impl ContainerManager {
                     }
                     let _ = writeln!(
                         dockerfile,
-                        "    && sh /tmp/omg-rustup-init.sh -s -- -y --default-toolchain {toolchain} \\"
+                        "    && sh /tmp/omg-rustup-init.sh -y --default-toolchain {toolchain} \\"
                     );
                     dockerfile.push_str("    && rm -f /tmp/omg-rustup-init.sh\n\n");
                 }
@@ -912,7 +912,9 @@ impl ContainerManager {
                     let ruby_components: Vec<&str> = version
                         .split('.')
                         .take(2)
-                        .filter(|component| component.chars().all(|c| c.is_ascii_digit()))
+                        .filter(|component| {
+                            !component.is_empty() && component.chars().all(|c| c.is_ascii_digit())
+                        })
                         .collect();
                     let ruby_pkg = if ruby_components.is_empty() {
                         "ruby-full".to_string()
@@ -2401,6 +2403,34 @@ printf build > "$root/builder-started"
         assert!(dockerfile.contains("apt-get install -y ruby3.1"));
         assert!(!dockerfile.contains("openjdk-17.0.12"));
         assert!(!dockerfile.contains("ruby3.1.2"));
+
+        // Empty Ruby version falls back to ruby-full instead of bare `ruby`.
+        let fallback = manager
+            .generate_dockerfile("ubuntu:24.04", &[("ruby", "")], &InstallerDigests::new())
+            .content;
+        assert!(fallback.contains("apt-get install -y ruby-full"));
+
+        // Rust installer script is executed from disk, not piped via `sh -s --`.
+        let rust = manager.generate_dockerfile(
+            "ubuntu:24.04",
+            &[("rust", "stable")],
+            &InstallerDigests::new(),
+        );
+        assert!(
+            rust.content
+                .contains("sh /tmp/omg-rustup-init.sh -y --default-toolchain stable")
+        );
+        assert!(!rust.content.contains("omg-rustup-init.sh -s --"));
+
+        // Invalid version stops before emitting an installer or recording unpinned URLs.
+        let invalid = manager.generate_dockerfile(
+            "ubuntu:24.04",
+            &[("rust", "1.0;rm -rf /")],
+            &InstallerDigests::new(),
+        );
+        assert!(!invalid.runtime_errors.is_empty());
+        assert!(invalid.unpinned_urls.is_empty());
+        assert!(!invalid.content.contains("omg-rustup-init.sh"));
     }
 
     /// Remote installer content executed as root during the build must be
