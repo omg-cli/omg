@@ -1324,10 +1324,9 @@ impl PackageManager for HomebrewPackageManager {
                             .and_then(|&idx| cache.casks[idx].version.clone())
                     });
                 if let Some(available_version) = available_version {
-                    let current = parse_version_or_zero(&pkg.version);
-                    let available = parse_version_or_zero(&available_version);
-
-                    if available > current {
+                    if Self::compare_homebrew_versions(&available_version, &pkg.version)
+                        == std::cmp::Ordering::Greater
+                    {
                         updates.push(UpdateInfo {
                             architecture: None,
                             name: pkg.name.clone(),

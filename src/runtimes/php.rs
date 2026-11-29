@@ -267,19 +267,25 @@ fn find_php_binary(staging: &Path, channel: &str) -> Option<PathBuf> {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_symlink() {
+        for (entry, file_type) in entries
+            .flatten()
+            .filter_map(|entry| entry.file_type().ok().map(|ft| (entry, ft)))
+        {
+            if file_type.is_symlink() {
                 continue;
             }
-            if path.is_dir() {
+            let path = entry.path();
+            if file_type.is_dir() {
                 if depth < MAX_BINARY_SEARCH_DEPTH {
                     stack.push((path, depth + 1));
                 }
-            } else if path.file_name().and_then(|name| name.to_str()) == Some("php") {
-                plain.push((depth, path));
-            } else if path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str()) {
-                versioned.push((depth, path));
+            } else if file_type.is_file() {
+                if path.file_name().and_then(|name| name.to_str()) == Some("php") {
+                    plain.push((depth, path));
+                } else if path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
+                {
+                    versioned.push((depth, path));
+                }
             }
         }
     }
@@ -1007,5 +1013,17 @@ mod tests {
         fixture.corrupt_identity("8.5");
         assert!(manager.use_version("8.5").is_err());
         fixture.assert_previous();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_php_binary_matches_plain_regular_php_and_skips_symlinks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().join("php");
+        fs::write(&real, b"#!/bin/sh\n").expect("write php");
+        let sub = dir.path().join("bin");
+        fs::create_dir_all(&sub).expect("create bin");
+        std::os::unix::fs::symlink(&real, sub.join("php")).expect("create symlink");
+        assert_eq!(find_php_binary(dir.path(), "8.5"), Some(real));
     }
 }
