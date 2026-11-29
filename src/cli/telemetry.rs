@@ -132,27 +132,7 @@ fn collect_local_privacy_data_from(
 }
 
 fn write_private_export(path: &Path, contents: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_file()
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to secure existing export: {}", path.display()))?;
-    }
-
-    crate::core::safe_ops::atomic_write_file_sync(path, contents)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to secure privacy export: {}", path.display()))?;
-    }
-
-    Ok(())
+    crate::core::safe_ops::atomic_write_file_sync_private(path, contents)
 }
 
 fn read_bounded_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -175,8 +155,17 @@ fn read_bounded_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
         path.display()
     );
 
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_options
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    open_options
+        .open(path)
         .with_context(|| format!("Failed to open {}", path.display()))?
         .take(MAX_PRIVACY_EXPORT_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -492,6 +481,27 @@ mod tests {
 
         assert!(error.to_string().contains("not a regular file"));
         assert!(error.to_string().contains(&link.display().to_string()));
+    }
+
+    #[test]
+    fn write_private_export_creates_owner_only_file() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let export_path = directory.path().join("privacy-export.json");
+        write_private_export(&export_path, br#"{"ok":true}"#).expect("write private export");
+        assert_eq!(
+            std::fs::read(&export_path).expect("read export"),
+            br#"{"ok":true}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&export_path)
+                .expect("export metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

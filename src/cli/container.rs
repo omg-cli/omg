@@ -249,8 +249,10 @@ pub fn run(
     // SECURITY: Validate image name and container name
     validate_container_ref("image", image)?;
     if let Some(ref n) = name
-        && n.chars()
-            .any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        && (n.is_empty()
+            || n.starts_with('-')
+            || n.chars()
+                .any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
     {
         execute_cmd(Components::error_with_suggestion(
             "Invalid container name",
@@ -820,6 +822,19 @@ mod tests {
         assert!(validate_container_ref("container", "a|b").is_err());
         assert!(validate_container_ref("image", "a&b").is_err());
         assert!(validate_container_ref("image", "a\u{0}b").is_err());
+        assert!(
+            run(
+                "ubuntu:24.04",
+                &[],
+                Some("-evil".to_string()),
+                false,
+                false,
+                &[],
+                &[],
+                None
+            )
+            .is_err()
+        );
     }
 
     /// Go tarball digests come from go.dev's published release metadata,

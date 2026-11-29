@@ -235,7 +235,7 @@ pub(crate) async fn update_official_only(
         let preview = crate::package_managers::DnfPackageManager::preview_cached_upgrade().await?;
         if preview.has_changes {
             print_dnf_preview(&preview);
-            if confirm_proceed_with_upgrade(yes).await? {
+            if !dry_run && !check_only && confirm_proceed_with_upgrade(yes).await? {
                 apply_fedora_upgrade(cached_fedora_upgrade, "DNF upgrade plan").await?;
             }
             return Ok(());

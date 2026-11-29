@@ -10,7 +10,7 @@
 # Options (set before piping to bash):
 #   OMG_NO_TELEMETRY=1  - Disable anonymous telemetry (no prompt)
 #   OMG_SKIP_SHELL=1    - Skip shell integration
-#   OMG_VERSION=v0.1.0  - Install specific version
+#   OMG_VERSION=v0.1.224 - Install specific version
 #
 # Uninstall:
 #   curl -fsSL https://... | bash -s -- --uninstall
@@ -819,7 +819,7 @@ check_platform() {
     success "macOS detected"
     ;;
   *)
-    error "Unsupported platform: ${detected_os}. Please file an issue at https://github.com/PyRo1121/omg/issues"
+    error "Unsupported platform: ${detected_os}. Please file an issue at https://github.com/omg-cli/omg/issues"
     ;;
   esac
 }

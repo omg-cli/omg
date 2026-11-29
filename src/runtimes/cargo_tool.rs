@@ -219,7 +219,7 @@ fn extract_verified_archive(
     destination: &Path,
     prefix: &str,
     work: &Path,
-) -> Result<()> {
+) -> Result<BTreeMap<PathBuf, String>> {
     let bytes = artifacts::read(archive, 128 * 1024 * 1024)?;
     ensure!(
         artifacts::hash(&bytes) == checksum,
@@ -251,8 +251,7 @@ fn extract_verified_archive(
             Ok((!relative.as_os_str().is_empty()).then_some(relative))
         },
     )?;
-    source_files(destination, false)?;
-    Ok(())
+    source_files(destination, false)
 }
 
 fn source_files(root: &Path, cargo_markers: bool) -> Result<BTreeMap<PathBuf, String>> {
@@ -305,8 +304,7 @@ fn verify_extracted_archive(
         .prefix("verified-crate-")
         .tempdir_in(work)?;
     let prefix = format!("{name}-{version}");
-    extract_verified_archive(archive, checksum, private.path(), &prefix, work)?;
-    let expected = source_files(private.path(), false)?;
+    let expected = extract_verified_archive(archive, checksum, private.path(), &prefix, work)?;
     let mut found = false;
     for index in fs::read_dir(cache.join("registry/src"))? {
         let index = index?;

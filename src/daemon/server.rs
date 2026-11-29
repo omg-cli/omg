@@ -92,18 +92,12 @@ impl BackgroundSchedule {
 }
 
 async fn wait_for_termination_signal() -> Result<()> {
-    #[cfg(unix)]
-    {
-        let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        signal
-            .recv()
-            .await
-            .context("SIGTERM listener closed unexpectedly")?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    std::future::pending::<Result<()>>().await
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    signal
+        .recv()
+        .await
+        .context("SIGTERM listener closed unexpectedly")?;
+    Ok(())
 }
 
 /// Run the daemon server
@@ -613,8 +607,8 @@ const MAX_REQUEST_SIZE: usize = 1024 * 1024;
 /// (`read_frame` and the client `Framed` codec). The daemon write codec uses
 /// this same budget so an encoded frame can actually leave the socket;
 /// inbound frames stay capped at [`MAX_REQUEST_SIZE`]. Responses that overflow
-/// it are degraded gracefully by [`encode_bounded_response`] (semantic
-/// truncation of list results), never mapped to `INTERNAL_ERROR`.
+/// it are turned into an explicit `RESPONSE_TOO_LARGE` error by
+/// [`encode_bounded_response`], never mapped to `INTERNAL_ERROR`.
 const MAX_RESPONSE_SIZE: usize = 8 * 1024 * 1024;
 
 // Guard against a future edit raising the response budget past what the
@@ -690,9 +684,8 @@ where
     Ok(())
 }
 
-/// Handle a single client connection
 /// Encode and send one error frame, accounting bytes sent. The shared tail
-/// copies is how a future edit forgets the metric.
+/// keeps a future edit from forgetting the metric.
 async fn send_error_response<W>(
     framed: &mut FramedWrite<W, LengthDelimitedCodec>,
     id: u64,
@@ -709,6 +702,7 @@ async fn send_error_response<W>(
     }
 }
 
+/// Handle a single client connection.
 async fn handle_client(
     stream: tokio::net::UnixStream,
     state: Arc<DaemonState>,

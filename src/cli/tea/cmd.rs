@@ -194,15 +194,6 @@ impl<M> Cmd<M> {
         Self::View(View::StyledText(config))
     }
 
-    /// Render simple bold text
-    #[must_use]
-    pub fn bold(text: impl Into<String>) -> Self {
-        Self::View(View::StyledText(StyledTextConfig {
-            text: text.into(),
-            style: TextStyle::Bold,
-        }))
-    }
-
     /// Print a blank line (spacer)
     #[must_use]
     pub fn spacer() -> Self {
