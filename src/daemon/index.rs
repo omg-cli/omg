@@ -389,7 +389,6 @@ impl PackageIndex {
 
     #[cfg(feature = "debian")]
     fn new_apt() -> Result<Self> {
-        #[cfg(feature = "debian")]
         if !crate::core::paths::test_mode() {
             let packages = crate::package_managers::apt::candidate_index_packages()?;
             let mut index = Self::with_capacity(packages.len(), SearchNameKind::Literal);
@@ -1675,5 +1674,21 @@ mod tests {
         ]);
         let results = index.search("widget", usize::MAX);
         assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn search_with_usize_max_limit_does_not_overflow() {
+        let index = PackageIndex::from_records(&[
+            ("alpha", "1.0", "alpha tool"),
+            ("beta", "1.0", "beta tool"),
+        ]);
+
+        let trigram_hits = index.search("alp", usize::MAX);
+        assert_eq!(trigram_hits.len(), 1);
+        assert_eq!(trigram_hits[0].name, "alpha");
+
+        let short_hits = index.search("al", usize::MAX);
+        assert_eq!(short_hits.len(), 1);
+        assert_eq!(short_hits[0].name, "alpha");
     }
 }

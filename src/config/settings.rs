@@ -320,27 +320,6 @@ impl Settings {
             std::path::Path::new("config.toml"),
         )?;
 
-        const ROOT_KEYS: [&str; 2] = ["telemetry_enabled", "aur"];
-        const AUR_KEYS: [&str; 17] = [
-            "security_profile",
-            "build_method",
-            "build_concurrency",
-            "review_pkgbuild",
-            "secure_makepkg",
-            "allow_unsafe_builds",
-            "allow_network",
-            "use_metadata_archive",
-            "metadata_cache_ttl_secs",
-            "makeflags",
-            "pkgdest",
-            "srcdest",
-            "cache_builds",
-            "enable_ccache",
-            "ccache_dir",
-            "enable_sccache",
-            "sccache_dir",
-        ];
-
         // Legacy sections written by older omg releases. They carry no
         // settings the current schema consumes; recognize them so existing
         // installs keep working, but tell the user they are ignored. Populated
@@ -358,7 +337,7 @@ impl Settings {
 
         let mut unknown = Vec::new();
         for key in table.keys() {
-            if ROOT_KEYS.contains(&key.as_str()) {
+            if Self::TOP_LEVEL_KEYS.contains(&key.as_str()) {
                 continue;
             }
             if LEGACY_KEYS.contains(&key.as_str()) {
@@ -381,7 +360,7 @@ impl Settings {
         }
         if let Some(aur) = table.get("aur").and_then(|value| value.as_table()) {
             for key in aur.keys() {
-                if !AUR_KEYS.contains(&key.as_str()) {
+                if !Self::AUR_KEYS.contains(&key.as_str()) {
                     unknown.push(format!("aur.{key}"));
                 }
             }
@@ -393,8 +372,8 @@ impl Settings {
         anyhow::bail!(
             "unknown configuration keys: {}. Allowed top-level keys: {}; allowed 'aur' keys: {}",
             unknown.join(", "),
-            ROOT_KEYS.join(", "),
-            AUR_KEYS.join(", ")
+            Self::TOP_LEVEL_KEYS.join(", "),
+            Self::AUR_KEYS.join(", ")
         )
     }
 
@@ -527,84 +506,83 @@ impl Settings {
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
 
-        // Security: inspect via symlink_metadata without following symlinks so
-        // dangling symlinks cannot bypass the refusal check via `exists() == false`.
         let metadata = match std::fs::symlink_metadata(&config_path) {
-            Ok(meta) => Some(meta),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(dir) = std::env::var_os("OMG_CONFIG_DIR").filter(|v| !v.is_empty()) {
+                    tracing::warn!(
+                        "OMG_CONFIG_DIR {} is set but {} is missing; using defaults",
+                        PathBuf::from(&dir).display(),
+                        config_path.display()
+                    );
+                }
+                return Ok(Self::default().with_runtime_overrides());
+            }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("Failed to stat config: {}", config_path.display()));
             }
         };
-        if let Some(metadata) = metadata {
-            if metadata.file_type().is_symlink() {
-                anyhow::bail!("Config must not be a symlink: {}", config_path.display());
-            }
-            if !metadata.file_type().is_file() {
-                anyhow::bail!("Config must be a regular file: {}", config_path.display());
-            }
-            // Security: Check file size before reading to prevent DoS
-            if metadata.len() > MAX_CONFIG_SIZE {
-                anyhow::bail!(
-                    "Config file too large: {} bytes (max {} bytes)",
-                    metadata.len(),
-                    MAX_CONFIG_SIZE
-                );
-            }
 
-            let content = std::fs::read_to_string(&config_path)
-                .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
-            Self::validate_known_keys(&content).with_context(|| {
-                format!(
-                    "Invalid config: {} (unknown keys are rejected to catch typos)",
-                    config_path.display()
-                )
-            })?;
-            let settings: Self = toml::from_str(&content)
-                .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
-
-            // Security: Validate all path fields to prevent path traversal
-            settings.validate_paths()?;
-
-            // Security: Validate TTL bounds
-            if settings.aur.metadata_cache_ttl_secs > MAX_CACHE_TTL_SECS {
-                anyhow::bail!(
-                    "aur.metadata_cache_ttl_secs too large: {} (max {} = 7 days)",
-                    settings.aur.metadata_cache_ttl_secs,
-                    MAX_CACHE_TTL_SECS
-                );
-            }
-            // Security: the `omg config set` CLI validates MAKEFLAGS, but
-            // the file itself is a trust boundary (shared dotfiles,
-            // OMG_CONFIG_DIR). Enforce the same allowlist here so
-            // direct-TOML edits cannot smuggle shell metacharacters into
-            // build commands.
-            // Note: build_concurrency is deliberately NOT range-checked
-            // here. The pinned contract
-            // (tests/coverage_1.rs
-            // `build_concurrency_clamps_configured_zero_to_one`) requires
-            // that a configured 0 loads and clamps to 1 at the consumer,
-            // and every consumer already bounds the value
-            // (`build_concurrency()` floors at 1, update checks clamp
-            // 4..=16, parallel builds clamp 1..=8). Rejecting here would
-            // hard-fail every command on out-of-range files for no gain.
-            if let Some(makeflags) = &settings.aur.makeflags {
-                validate_makeflags(makeflags)?;
-            }
-
-            settings.aur.validate_security_profile()?;
-            Ok(settings.with_runtime_overrides())
-        } else {
-            if let Some(dir) = std::env::var_os("OMG_CONFIG_DIR").filter(|v| !v.is_empty()) {
-                tracing::warn!(
-                    "OMG_CONFIG_DIR {} is set but {} is missing; using defaults",
-                    PathBuf::from(&dir).display(),
-                    config_path.display()
-                );
-            }
-            Ok(Self::default().with_runtime_overrides())
+        // Security: refuse symlinks and non-files before reading, so a
+        // planted link cannot redirect the config read.
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!("Config must not be a symlink: {}", config_path.display());
         }
+        if !metadata.file_type().is_file() {
+            anyhow::bail!("Config must be a regular file: {}", config_path.display());
+        }
+        // Security: Check file size before reading to prevent DoS
+        if metadata.len() > MAX_CONFIG_SIZE {
+            anyhow::bail!(
+                "Config file too large: {} bytes (max {} bytes)",
+                metadata.len(),
+                MAX_CONFIG_SIZE
+            );
+        }
+
+        let content = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
+        Self::validate_known_keys(&content).with_context(|| {
+            format!(
+                "Invalid config: {} (unknown keys are rejected to catch typos)",
+                config_path.display()
+            )
+        })?;
+        let settings: Self = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
+
+        // Security: Validate all path fields to prevent path traversal
+        settings.validate_paths()?;
+
+        // Security: Validate TTL bounds
+        if settings.aur.metadata_cache_ttl_secs > MAX_CACHE_TTL_SECS {
+            anyhow::bail!(
+                "aur.metadata_cache_ttl_secs too large: {} (max {} = 7 days)",
+                settings.aur.metadata_cache_ttl_secs,
+                MAX_CACHE_TTL_SECS
+            );
+        }
+        // Security: the `omg config set` CLI validates MAKEFLAGS, but
+        // the file itself is a trust boundary (shared dotfiles,
+        // OMG_CONFIG_DIR). Enforce the same allowlist here so
+        // direct-TOML edits cannot smuggle shell metacharacters into
+        // build commands.
+        // Note: build_concurrency is deliberately NOT range-checked
+        // here. The pinned contract
+        // (tests/coverage_1.rs
+        // `build_concurrency_clamps_configured_zero_to_one`) requires
+        // that a configured 0 loads and clamps to 1 at the consumer,
+        // and every consumer already bounds the value
+        // (`build_concurrency()` floors at 1, update checks clamp
+        // 4..=16, parallel builds clamp 1..=8). Rejecting here would
+        // hard-fail every command on out-of-range files for no gain.
+        if let Some(makeflags) = &settings.aur.makeflags {
+            validate_makeflags(makeflags)?;
+        }
+
+        settings.aur.validate_security_profile()?;
+        Ok(settings.with_runtime_overrides())
     }
 
     fn with_runtime_overrides(mut self) -> Self {
@@ -776,12 +754,6 @@ impl Settings {
         let config_dir = paths::config_dir();
 
         Ok(config_dir.join("config.toml"))
-    }
-
-    /// Get the versions directory
-    #[must_use]
-    pub fn versions_dir(&self) -> PathBuf {
-        self.data_dir.join("versions")
     }
 }
 

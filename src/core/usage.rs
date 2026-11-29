@@ -116,6 +116,23 @@ impl Achievement {
             Self::BugHunter => "Found and addressed vulnerabilities",
         }
     }
+
+    const fn api_id(self) -> &'static str {
+        match self {
+            Self::FirstStep => "first_command",
+            Self::Centurion => "centurion",
+            Self::PowerUser => "power_user",
+            Self::Legend => "legend",
+            Self::MinuteSaver => "minute_saver",
+            Self::HourSaver => "hour_saver",
+            Self::DaySaver => "day_saver",
+            Self::WeekStreak => "week_streak",
+            Self::MonthStreak => "month_streak",
+            Self::Polyglot => "polyglot",
+            Self::SecurityFirst => "security_first",
+            Self::BugHunter => "bug_hunter",
+        }
+    }
 }
 
 /// Usage statistics stored locally
@@ -199,6 +216,23 @@ struct UsageSyncPayload<'a> {
     time_saved_ms: u64,
     current_streak: u32,
     achievements: &'a [Achievement],
+}
+
+#[derive(Serialize)]
+struct UsageReportPayload<'a> {
+    license_key: &'a str,
+    os: &'static str,
+    arch: &'static str,
+    omg_version: &'static str,
+    commands_run: u64,
+    packages_installed: u64,
+    packages_searched: u64,
+    runtimes_switched: u64,
+    sbom_generated: u64,
+    vulnerabilities_found: u64,
+    time_saved_ms: u64,
+    current_streak: u32,
+    achievements: Vec<&'static str>,
 }
 
 impl UsageStats {
@@ -447,17 +481,44 @@ impl UsageStats {
         }
     }
 
-    pub async fn sync(&mut self) -> Result<()> {
-        let payload = self.sync_payload();
-        let client = crate::core::http::shared_client();
-        client
+    fn report_payload<'a>(&'a self, license_key: &'a str) -> UsageReportPayload<'a> {
+        let aggregate = self.sync_payload();
+        UsageReportPayload {
+            license_key,
+            os: aggregate.os,
+            arch: aggregate.arch,
+            omg_version: aggregate.omg_version,
+            commands_run: aggregate.commands_run,
+            packages_installed: aggregate.packages_installed,
+            packages_searched: aggregate.packages_searched,
+            runtimes_switched: aggregate.runtimes_switched,
+            sbom_generated: aggregate.sbom_generated,
+            vulnerabilities_found: aggregate.vulnerabilities_found,
+            time_saved_ms: aggregate.time_saved_ms,
+            current_streak: aggregate.current_streak,
+            achievements: aggregate
+                .achievements
+                .iter()
+                .copied()
+                .map(Achievement::api_id)
+                .collect(),
+        }
+    }
+
+    pub async fn sync(&mut self, license_key: &str) -> Result<()> {
+        let payload = self.report_payload(license_key);
+        let client = crate::core::http::credential_body_client();
+        let response = client
             .post(super::service_api::REPORT_USAGE)
             .json(&payload)
             .timeout(std::time::Duration::from_secs(5))
             .send()
-            .await?
-            .error_for_status()
-            .context("Usage sync server rejected the update")?;
+            .await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Usage sync server rejected the update with status {}",
+            response.status()
+        );
 
         self.last_sync = jiff::Timestamp::now().as_second();
         // Merge only the sync timestamp into freshly-loaded state under the
@@ -739,22 +800,23 @@ fn sync_decision(effective_telemetry_enabled: bool, license_valid: bool) -> bool
     effective_telemetry_enabled && license_valid
 }
 
-fn sync_candidate() -> Option<UsageStats> {
+fn sync_candidate() -> Option<(UsageStats, crate::core::license::StoredLicense)> {
     if crate::core::paths::test_mode() {
         return None;
     }
+    let license = licensed_for_sync();
     if !sync_decision(
         !crate::core::telemetry::is_telemetry_opt_out(),
-        licensed_for_sync().is_some(),
+        license.is_some(),
     ) {
         return None;
     }
-    load_for_tracking()
+    Some((load_for_tracking()?, license?))
 }
 
 /// Sync usage in background if needed
 pub fn maybe_sync_background() {
-    let Some(mut stats) = sync_candidate() else {
+    let Some((mut stats, license)) = sync_candidate() else {
         return;
     };
     if stats.needs_sync() || stats.needs_immediate_sync() {
@@ -763,7 +825,7 @@ pub fn maybe_sync_background() {
             return;
         };
         runtime.spawn(async move {
-            if let Err(e) = stats.sync().await {
+            if let Err(e) = stats.sync(&license.key).await {
                 tracing::debug!("Usage sync failed: {e}");
             }
         });
@@ -772,13 +834,13 @@ pub fn maybe_sync_background() {
 
 /// Sync usage now (awaitable, for end of CLI commands)
 pub async fn sync_usage_now() {
-    let Some(mut stats) = sync_candidate() else {
+    let Some((mut stats, license)) = sync_candidate() else {
         return;
     };
     if stats.total_commands == 0 {
         return;
     }
-    if let Err(e) = stats.sync().await {
+    if let Err(e) = stats.sync(&license.key).await {
         tracing::debug!("Usage sync failed: {e}");
     }
 }
@@ -1256,6 +1318,87 @@ mod tests {
         assert!(!object.contains_key("license_key"));
         assert!(!object.contains_key("machine_id"));
         assert!(!object.contains_key("hostname"));
+    }
+
+    #[test]
+    fn report_usage_wire_payload_includes_license_key_and_canonical_achievement_ids() {
+        let stats = UsageStats {
+            queries_today: 4,
+            installs_today: 2,
+            searches_today: 1,
+            runtimes_today: 1,
+            sbom_generated: 3,
+            vulnerabilities_found: 5,
+            time_saved_today_ms: 900,
+            current_streak: 7,
+            installed_packages: HashMap::from([("private-package-name".to_string(), 2)]),
+            runtime_usage_counts: HashMap::from([("node".to_string(), 1)]),
+            achievements: vec![
+                Achievement::FirstStep,
+                Achievement::Centurion,
+                Achievement::PowerUser,
+                Achievement::Legend,
+                Achievement::MinuteSaver,
+                Achievement::HourSaver,
+                Achievement::DaySaver,
+                Achievement::WeekStreak,
+                Achievement::MonthStreak,
+                Achievement::Polyglot,
+                Achievement::SecurityFirst,
+                Achievement::BugHunter,
+            ],
+            ..Default::default()
+        };
+
+        let wire = serde_json::to_value(stats.report_payload("test-license-key"))
+            .expect("report usage wire payload must serialize");
+        let object = wire.as_object().expect("wire payload must be an object");
+
+        assert_eq!(
+            object.get("license_key"),
+            Some(&serde_json::json!("test-license-key"))
+        );
+        assert_eq!(object.get("commands_run"), Some(&serde_json::json!(4)));
+        assert_eq!(
+            object.get("packages_installed"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(object.get("packages_searched"), Some(&serde_json::json!(1)));
+        assert_eq!(object.get("runtimes_switched"), Some(&serde_json::json!(1)));
+        assert_eq!(object.get("sbom_generated"), Some(&serde_json::json!(3)));
+        assert_eq!(
+            object.get("vulnerabilities_found"),
+            Some(&serde_json::json!(5))
+        );
+        assert_eq!(object.get("time_saved_ms"), Some(&serde_json::json!(900)));
+        assert_eq!(object.get("current_streak"), Some(&serde_json::json!(7)));
+        assert_eq!(
+            object.get("achievements"),
+            Some(&serde_json::json!([
+                "first_command",
+                "centurion",
+                "power_user",
+                "legend",
+                "minute_saver",
+                "hour_saver",
+                "day_saver",
+                "week_streak",
+                "month_streak",
+                "polyglot",
+                "security_first",
+                "bug_hunter",
+            ]))
+        );
+        assert!(!object.contains_key("installed_packages"));
+        assert!(!object.contains_key("runtime_usage_counts"));
+        assert!(!object.contains_key("machine_id"));
+        assert!(!object.contains_key("hostname"));
+
+        // Local aggregate payload remains free of license_key and keeps local serde format.
+        let aggregate = serde_json::to_value(stats.sync_payload())
+            .expect("aggregate usage payload must serialize");
+        assert!(aggregate.get("license_key").is_none());
+        assert_eq!(aggregate["achievements"][0], "FirstStep");
     }
 
     #[test]

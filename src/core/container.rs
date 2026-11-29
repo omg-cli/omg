@@ -1141,16 +1141,12 @@ fn push_unpinned_warning(dockerfile: &mut String, url: &str) {
 /// characters. Anything else (shell metacharacters, whitespace, option-like
 /// prefixes, traversal) must never reach a generated Dockerfile.
 pub(crate) fn normalized_base_image(image: &str) -> &str {
-    if is_safe_image_reference(image) {
+    if crate::core::security::validate_image_ref(image).is_ok() {
         image
     } else {
         tracing::warn!("Refusing unsafe base image {image:?}; falling back to ubuntu:24.04");
         "ubuntu:24.04"
     }
-}
-
-fn is_safe_image_reference(image: &str) -> bool {
-    crate::core::security::validate_image_ref(image).is_ok()
 }
 
 /// Package-manager family selected from the image repository name.

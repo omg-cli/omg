@@ -778,6 +778,17 @@ fn try_fast_status(args: &[String]) -> bool {
     false
 }
 
+fn parse_fast_hook_env_shell(tail: &[String]) -> Option<&str> {
+    match tail {
+        [] => Some("zsh"),
+        [flag, shell] if matches!(flag.as_str(), "-s" | "--shell") && !shell.starts_with('-') => {
+            Some(shell.as_str())
+        }
+        [flag] => flag.strip_prefix("--shell="),
+        _ => None,
+    }
+}
+
 /// Ultra-fast path for hook commands
 fn try_fast_hooks(args: &[String]) -> bool {
     if has_help_flag(args) {
@@ -793,9 +804,8 @@ fn try_fast_hooks(args: &[String]) -> bool {
                 }
             }
             "hook-env"
-                if args.len() == 3
-                    && !args[2].starts_with('-')
-                    && hooks::hook_env(&args[2]).is_ok() =>
+                if let Some(shell) = parse_fast_hook_env_shell(&args[2..])
+                    && hooks::hook_env(shell).is_ok() =>
             {
                 return true;
             }
@@ -936,9 +946,6 @@ fn main() {
     // ELEVATED_MARKER in core::privilege). The marker is honored ONLY for a
     // root process: anyone else invoking the reserved token keeps their
     // arguments untouched and gets clap's unknown-command error.
-    // `reexec_elevated` is consumed only by the arch-gated fast path below;
-    // backend-less builds legitimately ignore elevation markers entirely.
-    #[cfg_attr(not(feature = "arch"), allow(unused_variables))]
     let (reexec_elevated, parent_records) =
         strip_internal_invocation_markers(&mut args, omg_lib::core::privilege::is_root());
     if reexec_elevated
@@ -1882,8 +1889,9 @@ async fn dispatch_command(
 mod fast_path_tests {
     use super::{
         FastCounter, configure_fast_path_output, direct_root_warning_required, has_json_flag,
-        info_package_from_fast_args, parse_fast_counter_cmd, parse_fast_list_tail,
-        root_help_selection, try_fast_completions, try_fast_explicit_count, try_fast_hooks,
+        info_package_from_fast_args, parse_fast_counter_cmd, parse_fast_hook_env_shell,
+        parse_fast_list_tail, root_help_selection, try_fast_completions, try_fast_explicit_count,
+        try_fast_hooks,
     };
 
     #[cfg(feature = "arch")]
@@ -2204,9 +2212,52 @@ mod fast_path_tests {
             !try_fast_completions(&args(&["omg", "completions", "bash", "--stdout", "extra",]))
                 .expect("fast completion parser")
         );
-        assert!(!try_fast_hooks(&args(&[
-            "omg", "hook-env", "bash", "extra",
+        for argv in [
+            vec!["omg", "hook-env", "bash"],
+            vec!["omg", "hook-env", "bash", "extra"],
+            vec!["omg", "hook-env", "-s"],
+            vec!["omg", "hook-env", "-s", "-v"],
+            vec!["omg", "hook-env", "-s", "zsh", "extra"],
+            vec!["omg", "hook-env", "--shell="],
+            vec!["omg", "hook-env", "--shell=powershell"],
+        ] {
+            assert!(
+                !try_fast_hooks(&args(&argv)),
+                "unexpected fast hook dispatch for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_env_fast_path_matches_args_hook_env_flags() {
+        assert_eq!(parse_fast_hook_env_shell(&args_or_panic(&[])), Some("zsh"));
+        assert_eq!(
+            parse_fast_hook_env_shell(&args_or_panic(&["-s", "bash"])),
+            Some("bash")
+        );
+        assert_eq!(
+            parse_fast_hook_env_shell(&args_or_panic(&["--shell", "fish"])),
+            Some("fish")
+        );
+        assert_eq!(
+            parse_fast_hook_env_shell(&args_or_panic(&["--shell=zsh"])),
+            Some("zsh")
+        );
+        assert_eq!(parse_fast_hook_env_shell(&args_or_panic(&["bash"])), None);
+        assert_eq!(
+            parse_fast_hook_env_shell(&args_or_panic(&["-s", "--verbose"])),
+            None
+        );
+        assert_eq!(
+            parse_fast_hook_env_shell(&args_or_panic(&["-s", "bash", "--quiet"])),
+            None
+        );
+        assert!(try_fast_hooks(&args(&["omg", "hook-env"])));
+        assert!(try_fast_hooks(&args(&["omg", "hook-env", "-s", "zsh"])));
+        assert!(try_fast_hooks(&args(&[
+            "omg", "hook-env", "--shell", "bash"
         ])));
+        assert!(try_fast_hooks(&args(&["omg", "hook-env", "--shell=fish"])));
     }
 
     #[test]
