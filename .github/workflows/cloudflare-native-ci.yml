@@ -31,7 +31,7 @@ jobs:
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/plain-cloudflare') &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
-    environment: cloudflare-native-ci
+    environment: production
     timeout-minutes: 75
     outputs:
       image_digest: ${{ steps.deploy.outputs.image_digest }}
@@ -71,7 +71,7 @@ jobs:
       - name: Build, smoke, publish, and deploy immutable image
         id: deploy
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           OMG_NATIVE_CI_TOKEN: ${{ secrets.OMG_NATIVE_CI_TOKEN }}
         run: node services/ci/deploy.mjs
