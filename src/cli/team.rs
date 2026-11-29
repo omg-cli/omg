@@ -111,7 +111,7 @@ pub fn init(team_id: &str, name: Option<&str>, _ctx: &CliContext) -> Result<()> 
             error.to_string(),
             "Team IDs must be alphanumeric with /, -, or _ allowed",
         );
-        execute_cmd(cmd)?;
+        let _ = execute_cmd(cmd);
         return Err(error);
     }
     if let Some(n) = name
@@ -461,7 +461,7 @@ pub mod golden_path {
                 "Invalid template name (alphanumeric and hyphens only)",
                 "Template names must be alphanumeric with hyphens only",
             );
-            execute_cmd(cmd)?;
+            let _ = execute_cmd(cmd);
             anyhow::bail!("Invalid template name: {name}");
         }
         if let Some(v) = node
