@@ -427,8 +427,7 @@ impl App {
     fn get_network_stats() -> (u64, u64) {
         // Read /proc/net/dev for network stats
         std::fs::read_to_string("/proc/net/dev")
-            .map(|netdev| Self::parse_netdev_stats(&netdev))
-            .unwrap_or((0, 0))
+            .map_or((0, 0), |netdev| Self::parse_netdev_stats(&netdev))
     }
 
     pub async fn search_packages(query: &str) -> Result<Vec<crate::package_managers::SyncPackage>> {
