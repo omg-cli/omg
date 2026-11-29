@@ -97,20 +97,7 @@ impl AdvisoryRiskReview {
                 &package.advisory_source,
                 &package.licenses,
             );
-            let provenance = match assessment.coverage.provenance() {
-                Some(AdvisoryProvenance::ArchSnapshot { payload_sha256, .. }) => {
-                    serde_json::json!({"arch_snapshot_sha256": payload_sha256})
-                }
-                Some(AdvisoryProvenance::RuntimeSnapshot {
-                    runtime,
-                    source,
-                    payload_sha256,
-                    ..
-                }) => {
-                    serde_json::json!({"runtime":runtime,"source":source,"payload_sha256":payload_sha256})
-                }
-                other => serde_json::to_value(other)?,
-            };
+            let provenance = provenance_json(assessment.coverage.provenance())?;
             records.push(serde_json::to_string(&(
                 identity,
                 assessment.coverage.unknown_reason(),
@@ -148,15 +135,7 @@ impl AdvisoryRiskReview {
             risk.as_ref().map(Self::id),
             records,
         ))?));
-        let details = details
-            .lines()
-            .map(crate::cli::style::sanitize_terminal_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        anyhow::ensure!(
-            details.len() <= 60 * 1024,
-            "Advisory review exceeds terminal display limit; split the transaction"
-        );
+        let details = sanitize_review_details(&details)?;
         let kind = match risk.as_ref().map(Self::kind) {
             Some(AdvisoryReviewKind::CriticalAdvisory) => AdvisoryReviewKind::CriticalAdvisory,
             Some(_) => AdvisoryReviewKind::AdvisoryWithUnknownCoverage,
@@ -179,20 +158,7 @@ impl AdvisoryRiskReview {
         }
         let mut records = Vec::with_capacity(assessments.len());
         for assessment in assessments {
-            let provenance = match assessment.coverage.provenance() {
-                Some(AdvisoryProvenance::ArchSnapshot { payload_sha256, .. }) => {
-                    serde_json::json!({"arch_snapshot_sha256": payload_sha256})
-                }
-                Some(AdvisoryProvenance::RuntimeSnapshot {
-                    runtime,
-                    source,
-                    payload_sha256,
-                    ..
-                }) => {
-                    serde_json::json!({"runtime":runtime,"source":source,"payload_sha256":payload_sha256})
-                }
-                other => serde_json::to_value(other)?,
-            };
+            let provenance = provenance_json(assessment.coverage.provenance())?;
             let mut findings = assessment
                 .findings
                 .iter()
@@ -319,15 +285,7 @@ impl AdvisoryRiskReview {
                 }
             }
         }
-        let details = details
-            .lines()
-            .map(crate::cli::style::sanitize_terminal_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        anyhow::ensure!(
-            details.len() <= 60 * 1024,
-            "Advisory review exceeds terminal display limit; split the transaction"
-        );
+        let details = sanitize_review_details(&details)?;
         let kind = if assessments
             .iter()
             .flat_map(|assessment| &assessment.findings)
@@ -375,6 +333,36 @@ impl AdvisoryRiskAcceptance {
     pub(crate) fn matches(&self, review: &AdvisoryRiskReview) -> bool {
         self.review_id == review.id
     }
+}
+
+fn provenance_json(provenance: Option<&AdvisoryProvenance>) -> anyhow::Result<serde_json::Value> {
+    Ok(match provenance {
+        Some(AdvisoryProvenance::ArchSnapshot { payload_sha256, .. }) => {
+            serde_json::json!({"arch_snapshot_sha256": payload_sha256})
+        }
+        Some(AdvisoryProvenance::RuntimeSnapshot {
+            runtime,
+            source,
+            payload_sha256,
+            ..
+        }) => {
+            serde_json::json!({"runtime":runtime,"source":source,"payload_sha256":payload_sha256})
+        }
+        other => serde_json::to_value(other)?,
+    })
+}
+
+fn sanitize_review_details(details: &str) -> anyhow::Result<String> {
+    let details = details
+        .lines()
+        .map(crate::cli::style::sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    anyhow::ensure!(
+        details.len() <= 60 * 1024,
+        "Advisory review exceeds terminal display limit; split the transaction"
+    );
+    Ok(details)
 }
 
 pub(crate) fn primary_advisory_link(finding: &Vulnerability) -> Option<String> {

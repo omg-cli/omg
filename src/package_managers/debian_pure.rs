@@ -26,7 +26,12 @@ async fn update_apt_lists(program: &std::path::Path, needs_elevation: bool) -> R
         return Ok(());
     }
 
-    let status = tokio::process::Command::new(program)
+    let resolved = if program.is_absolute() {
+        program.to_path_buf()
+    } else {
+        crate::core::privilege::root_controlled_program_path(program_text)?
+    };
+    let status = tokio::process::Command::new(&resolved)
         .arg("update")
         .status()
         .await
@@ -952,6 +957,14 @@ mod tests {
             chain.contains("exit status: 23"),
             "unexpected apt failure: {chain}"
         );
+    }
+
+    #[tokio::test]
+    async fn native_sync_refuses_untrusted_bare_program_name() {
+        let error = update_apt_lists(std::path::Path::new("omg-nonexistent-apt-get-test"), false)
+            .await
+            .expect_err("bare program name outside trusted root paths must fail");
+        assert!(!error.to_string().is_empty());
     }
     #[test]
     fn package_url_normalizes_trailing_slash_on_publishing_repository() {

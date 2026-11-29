@@ -112,7 +112,10 @@ fn add_fragments(
                 .file_name()
                 .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
         {
-            anyhow::ensure!(files.len() < 256, "Too many mise configuration fragments");
+            anyhow::ensure!(
+                files.len() < MAX_CONFIG_FILES,
+                "Too many mise configuration fragments"
+            );
             files.push(path);
         }
     }

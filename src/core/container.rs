@@ -827,7 +827,7 @@ impl ContainerManager {
                     }
                     let _ = writeln!(
                         dockerfile,
-                        "    && sh /tmp/omg-rustup-init.sh -s -- -y --default-toolchain {toolchain} \\"
+                        "    && sh /tmp/omg-rustup-init.sh -y --default-toolchain {toolchain} \\"
                     );
                     dockerfile.push_str("    && rm -f /tmp/omg-rustup-init.sh\n\n");
                 }
@@ -912,7 +912,9 @@ impl ContainerManager {
                     let ruby_components: Vec<&str> = version
                         .split('.')
                         .take(2)
-                        .filter(|component| component.chars().all(|c| c.is_ascii_digit()))
+                        .filter(|component| {
+                            !component.is_empty() && component.chars().all(|c| c.is_ascii_digit())
+                        })
                         .collect();
                     let ruby_pkg = if ruby_components.is_empty() {
                         "ruby-full".to_string()
@@ -1139,16 +1141,12 @@ fn push_unpinned_warning(dockerfile: &mut String, url: &str) {
 /// characters. Anything else (shell metacharacters, whitespace, option-like
 /// prefixes, traversal) must never reach a generated Dockerfile.
 pub(crate) fn normalized_base_image(image: &str) -> &str {
-    if is_safe_image_reference(image) {
+    if crate::core::security::validate_image_ref(image).is_ok() {
         image
     } else {
         tracing::warn!("Refusing unsafe base image {image:?}; falling back to ubuntu:24.04");
         "ubuntu:24.04"
     }
-}
-
-fn is_safe_image_reference(image: &str) -> bool {
-    crate::core::security::validate_image_ref(image).is_ok()
 }
 
 /// Package-manager family selected from the image repository name.
@@ -2401,6 +2399,24 @@ printf build > "$root/builder-started"
         assert!(dockerfile.contains("apt-get install -y ruby3.1"));
         assert!(!dockerfile.contains("openjdk-17.0.12"));
         assert!(!dockerfile.contains("ruby3.1.2"));
+
+        // Empty Ruby version falls back to ruby-full instead of bare `ruby`.
+        let fallback = manager
+            .generate_dockerfile("ubuntu:24.04", &[("ruby", "")], &InstallerDigests::new())
+            .content;
+        assert!(fallback.contains("apt-get install -y ruby-full"));
+
+        // Rust installer script is executed from disk, not piped via `sh -s --`.
+        let rust = manager.generate_dockerfile(
+            "ubuntu:24.04",
+            &[("rust", "stable")],
+            &InstallerDigests::new(),
+        );
+        assert!(
+            rust.content
+                .contains("sh /tmp/omg-rustup-init.sh -y --default-toolchain stable")
+        );
+        assert!(!rust.content.contains("omg-rustup-init.sh -s --"));
     }
 
     /// Remote installer content executed as root during the build must be
