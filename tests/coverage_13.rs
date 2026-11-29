@@ -587,7 +587,7 @@ fn init_generated_installer_chain_checks_bytes_before_execution() {
     );
     assert_eq!(
         fs::read_to_string(&payload).expect("installer ran"),
-        "-s -- -y --default-toolchain stable\n"
+        "-y --default-toolchain stable\n"
     );
     assert!(
         !downloaded.exists(),
