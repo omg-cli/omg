@@ -1308,6 +1308,7 @@ pub(crate) fn record_exact_release(
     )
 }
 
+#[cfg(any(feature = "pgp", test))]
 pub(crate) fn validate_java_release(tree: &Path, destination: &Path) -> Result<()> {
     let Some(raw) = read_regular(&tree.join("release"), 1024 * 1024)? else {
         return Ok(());
@@ -1329,8 +1330,26 @@ pub(crate) fn validate_java_release(tree: &Path, destination: &Path) -> Result<(
         };
         let identity = read_identity(&canonical_destination(destination)?)?
             .context("Java publisher identity is missing")?;
+        let api_version = identity.version.split('+').next();
+        // Adoptium's API encodes the fourth version component in its semver
+        // build metadata. The exact release tag keeps the patch component.
+        let version = identity
+            .build
+            .strip_prefix("jdk-")
+            .and_then(|tag| tag.split_once('+'))
+            .filter(|(tag_version, build)| {
+                !build.is_empty()
+                    && build.bytes().all(|byte| byte.is_ascii_digit())
+                    && tag_version.rsplit_once('.').is_some_and(|(base, patch)| {
+                        Some(base) == api_version
+                            && !patch.is_empty()
+                            && patch.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+            .map(|(tag_version, _)| tag_version)
+            .or(api_version);
         ensure!(
-            identity.version.split('+').next() == Some(declared.as_str()),
+            version == Some(declared.as_str()),
             "Java archive release disagrees with exact publisher metadata"
         );
     }
@@ -2888,6 +2907,22 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         let invalid = owner.path().join("unresolved");
         fs::create_dir(&invalid)?;
         assert!(fixture_install_identity("node", &invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn java_security_patch_release_matches_exact_adoptium_tag() -> Result<()> {
+        let owner = tempfile::tempdir()?;
+        let root = owner.path().join("21");
+        fs::create_dir(&root)?;
+        fixture_install_identity("java", &root)?;
+        let version = "21.0.13+100000002.0.LTS";
+        let tag = "jdk-21.0.13.1+2";
+        record_exact_release(&root, version, tag, BTreeMap::new())?;
+        fs::write(root.join("release"), "JAVA_VERSION=\"21.0.13.1\"\n")?;
+        validate_java_release(&root, &root)?;
+        fs::write(root.join("release"), "JAVA_VERSION=\"21.0.13\"\n")?;
+        assert!(validate_java_release(&root, &root).is_err());
         Ok(())
     }
 

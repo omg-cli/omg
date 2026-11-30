@@ -6,11 +6,11 @@ D1 stores the current CVE index, provenance, feed checkpoints, leases, compact i
 
 ## HTTP contract
 
-Public routes accept GET only. They require no Cloudflare account credentials.
+Public lookups require no Cloudflare account credentials. The v1 package discovery routes accept package names. The authenticated v2 pilot accepts exact versions.
 
 | Route | Response |
 | --- | --- |
-| `/v1/status` | Schema version 1, archive bootstrap flag, per-feed completion, checked/fetched times, freshness and last ingestion error. |
+| `/v1/status` | Schema version 1, archive bootstrap flag, per-feed completion, checked/fetched times, freshness and last ingestion error. The additive `cve_delta` object shows the current cursor and the last fully consumed publisher event. |
 | `/v1/arch/advisories` | `{schema_version:1,source:"arch-security",fetched_at,checked_at,complete,payload_sha256,payload_json:"exact upstream JSON string"}`. Returns 503 before a snapshot exists. |
 | `/v1/cves/CVE-YYYY-NNNN` | Original CVE JSON string under `payload_json`, source provenance, optional KEV annotation and its independent freshness. Returns 404 for a missing record. |
 | `/v1/cves/recent?limit=100&cursor=...` | Latest stored revisions modified within a rolling 30-day window, metadata only, newest first. At most 100 rows; opaque next cursor fixes the window for pagination. Independent CVE completeness and freshness remain explicit. |
@@ -18,6 +18,8 @@ Public routes accept GET only. They require no Cloudflare account credentials.
 | `/v1/runtimes/{runtime}?version=...&vendor=...&os=...&arch=...` | Exact identity, coverage, disclosed findings, applicability gaps and source content hashes. All four parameters are mandatory and unique. |
 
 `fetched_at` identifies payload acquisition. `checked_at` also advances after a trusted upstream 304 revalidation. A feed is stale after 30 minutes. The Arch snapshot remains available with `complete:false` when stale or after refresh failure. Original `Unknown` Arch issue states remain visible to Rust; snapshot completeness does not turn them into known package safety results.
+
+The CVE delta's `completed_through` and `completed_offset` advance only after a validated feed response has been fully consumed and its selected revisions committed. The offset counts records with the same publisher timestamp. A partial batch can advance `cursor_event` and `cursor_offset` while the watermark remains at the last completed scan. Starting a new baseline resets the watermark. `cve_delta.state` describes live catch-up independently of archive verification. Its values are `unavailable`, `catching_up`, `caught_up`, `stale`, and `error`. Existing deployments acquire a watermark on the next complete check.
 
 Successful fresh public data responses use full-representation SHA-256 ETags and the Workers Cache API. Cache lifetime is at most 60 seconds and ends before any included source check becomes stale. Fresh partial datasets retain `complete:false`; caching does not certify coverage. `/v1/status`, private or authenticated/cookie-bearing requests, errors and stale data return `Cache-Control: no-store`. `If-None-Match` supports conditional 304 responses; `Cache-Control: no-cache` or `max-age=0` forces an origin read for an update. Cache failures fall back to D1/R2. The Cache API is local to each Cloudflare data center, so cold requests still read storage; no production latency guarantee is implied.
 
@@ -82,6 +84,32 @@ The five-minute Cron admits up to 128 changes per invocation on PostgreSQL and 3
 
 Bounds are explicit. CVE records are 3 MiB, snapshots 16 MiB, delta transport 64 MiB, a streamed event about 8 MiB, an archive 1 GiB compressed, a CVE ZIP entry 3 MiB, and compression ratio 500. Oversized input fails partial. KEV normalized annotation JSON is capped below D1's 2,000,000-byte string limit. Updates replace its annotation index atomically only when content changes. Ingestion-run rows are retired after seven days. R2 retains historical payload hashes and SQL-failure orphans; a reviewed garbage collection policy remains future operator work.
 
+## Public registry assessment pilot
+
+`POST /v2/packages/assess` is an opt-in shadow endpoint. Set a dedicated Worker secret `PACKAGE_ASSESSMENT_TOKEN` with at least 32 random characters. The endpoint is unavailable without this secret. Use `Authorization: Bearer …` and `Content-Type: application/json`.
+
+```json
+{
+  "packages": [
+    { "ecosystem": "npm", "name": "lodash", "version": "4.17.21" },
+    { "ecosystem": "PyPI", "name": "requests", "version": "2.32.5" }
+  ]
+}
+```
+
+The batch carries one to eight public npm or PyPI coordinates and receives one result per input in order. Repeated coordinates share the same upstream request within a batch. The Worker sends package coordinates to OSV. Use the pilot for known public registry packages, since a coordinate alone cannot establish artifact origin or authenticity. The response uses `Cache-Control: no-store`. The Worker neither stores the submitted inventory nor forwards the pilot token or cookies to OSV.
+
+OSV returns version candidates. The pilot checks named package identity and applies the corresponding SemVer or PEP 440 comparisons to the supported version evidence. It includes the advisory ID, modification time, matching range or listed version, and known fixed endpoints for matched ranges. A fixed endpoint is a publisher's stated version boundary. Repository availability and suitability of a replacement require separate evidence. Source receipts contain the query time and SHA-256 of every accepted OSV response page. These are observation receipts for a live source.
+
+| Per-package status | Meaning |
+| --- | --- |
+| `matched` | One or more advisories matched the coordinate within the supported OSV evidence. |
+| `no_match` | The checked OSV pages yielded no confirmed match and no unresolved evidence. This is scoped to the source response at query time. |
+| `partial` | A query returned evidence, with a remaining source or applicability gap. Confirmed matches remain in the result. |
+| `unavailable` | The Worker accepted the coordinate but could not obtain an interpretable source page. |
+
+This endpoint revalidates versions supplied by the caller. Private SBOM upload, local advisory snapshots, signed replay, and install-policy enforcement are separate work. The pilot has a 12-second source deadline, at most four pages and 128 advisory records per coordinate, and a 512 KiB limit per source page. Incomplete reads disclose their gaps. [OSV query contract](https://google.github.io/osv.dev/post-v1-query/) · [OSV range schema](https://ossf.github.io/osv-schema/) · [PEP 440](https://packaging.python.org/en/latest/specifications/version-specifiers/)
+
 ## EPSS enrichment
 
 `GET /v1/epss/CVE-YYYY-NNNN` enriches an already imported CVE with [FIRST EPSS](https://www.first.org/epss/data). It returns the score, percentile, score date, attribution and up to 30 days of history as of the response's `as_of` time. `scored`, `missing` and `unavailable` are separate states; a real zero is retained as zero, and a failed lookup never supplies a zero or claims safety. Scores older than two days remain unavailable. EPSS forecasts observed exploitation over the next 30 days; it does not establish package applicability or override CISA KEV, CVEs or required consent.
@@ -122,6 +150,8 @@ Runtime responses contain at most 512 findings, 64 gaps, 16 sources and 2 MiB. O
 ### Scheduled GitHub source refresh
 
 The public GitHub REST quota is [60 requests/hour per originating IP](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), so shared Worker egress can exhaust it even for public feeds. HTTP 403/429 diagnostics expose only bounded numeric remaining/reset/retry headers; error bodies are discarded. This distinguishes known quota exhaustion from other forbidden responses without reflecting credentials.
+
+The optional Cloudflare Cron checks one group of GitHub-backed sources every five minutes. Each of the ten configured sources has a planned 15-minute refresh interval. To enable it, supply the dedicated read-only GitHub App's client ID, installation ID and PKCS#8 PEM as the Worker secrets `ADVISORIES_GITHUB_APP_CLIENT_ID`, `ADVISORIES_GITHUB_APP_INSTALLATION_ID` and `ADVISORIES_GITHUB_APP_PRIVATE_KEY`. Use a dedicated installation with access limited to the repositories and permissions required for public advisory reads. The Worker exchanges a short-lived signed JWT for a GitHub installation token and passes that token through the existing allowlisted runtime refresh path. It forwards neither credential on redirects. The existing scheduled Actions workflow remains available while operators verify hosted Cron freshness. [GitHub App JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) · [Installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) · [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 
 `.github/workflows/advisory-refresh.yml` warms the ten GitHub API-dependent vendor feeds on trusted changes to `main`, every 30 minutes and manual dispatch on `main`. Its checkout is pinned and does not persist credentials; its sole token permission is `contents: read`. The Python standard-library driver posts only to the fixed advisory Worker origin, verifies TLS, disables proxy inheritance, refuses redirects and bounds response size. It continues through all approved feeds and fails the job if a required source refresh is incomplete. A successful source refresh can still have `coverage:unknown` when vendor applicability is incomplete; warming a feed does not certify a version as safe. Scheduler delays or upstream failures can leave a snapshot stale; freshness is never extended to hide that gap.
 

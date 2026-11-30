@@ -2186,6 +2186,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "minisign-verify"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "871285dc19d8d0ebe0eef3d0e99a205f2a71363b122632cbbfa4a6c370a960ce"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2559,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "omg"
-version = "0.1.230"
+version = "0.1.231"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2593,6 +2599,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "mimalloc",
+ "minisign-verify",
  "moka",
  "nix",
  "notify",

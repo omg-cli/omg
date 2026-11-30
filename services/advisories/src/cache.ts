@@ -13,9 +13,21 @@ function conditional(request: Request, response: Response): Response {
     const etag = response.headers.get("etag");
     const matches = request.headers.get("if-none-match")?.split(",")
         .some((tag) => tag.trim() === "*" || tag.trim().replace(/^W\//, "") === etag);
-    return etag && matches
-        ? new Response(null, { status: 304, headers: response.headers }) : response;
+
+    if (!etag || !matches) return response;
+    void response.body?.cancel().catch(() => undefined);
+
+    return new Response(null, { status: 304, headers: response.headers });
 }
+
+async function writeCache(cache: Pick<Cache, "put">, key: Request, response: Response): Promise<void> {
+    try {
+        await cache.put(key, response.clone());
+    } catch (error) {
+        console.error("advisory_cache_write_failed", error);
+    }
+}
+
 export async function publicResponse(request: Request, response: Response, now: string): Promise<Response> {
     response.headers.set("Cache-Control", "no-store");
     if (!publicRead(request) || response.status !== 200) return response;
@@ -82,9 +94,8 @@ export async function cachedRead(
     }
     const response = await load(request);
     if (!noStore && response.status === 200 && response.headers.get("Cache-Control")?.startsWith("public,")) {
-        const write = Promise.resolve(cache.put(key, response.clone())).catch((error) => {
-            console.error("advisory_cache_write_failed", error);
-        });
+        const write = writeCache(cache, key, response);
+
         if (waitUntil) waitUntil(write);
         else await write;
     }

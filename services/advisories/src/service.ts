@@ -16,6 +16,8 @@ import { runtimeReport, refreshRuntime } from "./runtime";
 import { type Fetcher } from "./ingestion";
 import { publicResponse } from "./cache";
 import { BaselineBusyError, baselineImportCommands, verifyBaseline } from "./baseline";
+import { PACKAGE_ASSESSMENT_PATH, assessPackages } from "./package-assessment";
+import { readDeltaCursor } from "./delta";
 async function authorized(
     request: Request,
     token: string | undefined,
@@ -72,12 +74,49 @@ async function baselineSession(
         throw new Error("invalid baseline session binding");
     return row;
 }
-function fresh(checkpoint: Checkpoint, now: string) {
+function fresh(checkpoint: Pick<Checkpoint, "checked_at">, now: string) {
     return (
         checkpoint.checked_at !== null &&
         Date.parse(now) - Date.parse(checkpoint.checked_at) <= 30 * 60_000
     );
 }
+
+function deltaStatus(checkpoint: Pick<Checkpoint, "cursor" | "revision" | "checked_at" | "complete" | "error"> | undefined, now: string) {
+    let cursor = null;
+    let completed = null;
+
+    try {
+        if (checkpoint?.cursor) cursor = readDeltaCursor(checkpoint.cursor);
+
+        if (checkpoint?.revision) completed = readDeltaCursor(checkpoint.revision);
+    } catch {
+        return {
+            state: "error",
+            checked_at: checkpoint?.checked_at ?? null,
+            completed_through: completed?.event ?? null,
+            completed_offset: completed?.offset ?? null,
+            cursor_event: cursor?.event ?? null,
+            cursor_offset: cursor?.offset ?? null,
+        };
+    }
+
+    const checked = checkpoint?.checked_at ?? null;
+
+    const state = checkpoint?.error ? "error" :
+        checked === null ? "unavailable" :
+        Date.parse(checked) > Date.parse(now) || !fresh({ checked_at: checked }, now) ? "stale" :
+        checkpoint?.complete ? "caught_up" : "catching_up";
+
+    return {
+        state,
+        checked_at: checked,
+        completed_through: completed?.event ?? null,
+        completed_offset: completed?.offset ?? null,
+        cursor_event: cursor?.event ?? null,
+        cursor_offset: cursor?.offset ?? null,
+    };
+}
+
 export async function handle(
     request: Request,
     store: Store,
@@ -85,9 +124,35 @@ export async function handle(
     now = new Date().toISOString(),
     fetcher: Fetcher = (url, init) => fetch(url, init),
     runtimeRefreshSecret?: string,
+    packageAssessmentToken?: string,
 ): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === PACKAGE_ASSESSMENT_PATH) {
+        let response: Response;
+
+        if (!packageAssessmentToken || packageAssessmentToken.length < 32 ||
+            packageAssessmentToken === token || packageAssessmentToken === runtimeRefreshSecret) {
+            response = Response.json({ error: "not found" }, { status: 404 });
+        } else if (request.method !== "POST") {
+            response = Response.json({ error: "method not allowed" }, { status: 405, headers: { Allow: "POST" } });
+        } else if (!request.headers.get("authorization")?.startsWith("Bearer ") ||
+            !await authorized(request, packageAssessmentToken)) {
+            response = Response.json({ error: "unauthorized" }, { status: 401 });
+        } else if (url.search || request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+            response = Response.json({ error: "expected application/json and no query parameters" }, { status: 400 });
+        } else {
+            response = await assessPackages(request, now, fetcher);
+        }
+
+        response.headers.set("Cache-Control", "no-store");
+
+        return response;
+    }
+
     return publicResponse(request, await route(request, store, token, now, fetcher, runtimeRefreshSecret), now);
 }
+
 async function route(
     request: Request,
     store: Store,
@@ -230,7 +295,7 @@ async function route(
                         values: [receipt.digest, instance.id, session, url.origin, baseline],
                     },
                     {
-                        sql: "UPDATE source_checkpoint SET cursor=?,baseline_digest=?,complete=0,bootstrap_complete=0,error=NULL,etag=NULL WHERE source=?",
+                        sql: "UPDATE source_checkpoint SET cursor=?,baseline_digest=?,complete=0,bootstrap_complete=0,error=NULL,etag=NULL,revision=NULL WHERE source=?",
                         values: [
                             JSON.stringify({ event: baseline, offset: 0 }),
                             receipt.digest,
@@ -470,6 +535,7 @@ async function route(
             );
             return Response.json({
                 schema_version: 1,
+                cve_delta: deltaStatus(checkpoints.find(checkpoint => checkpoint.source === "cve"), now),
                 baseline: {
                     imported: baseline?.imported ?? 0,
                     caught_up: baseline?.caught_up === 1,

@@ -4,10 +4,12 @@ import { Store, d1Sql, type Sql } from "./storage";
 import { pgSql } from "./pg";
 import { cachedRead } from "./cache";
 import { r2Raw } from "./raw-pack";
+import { RUNTIME_REFRESH_CRON, refreshScheduledRuntimes, type RuntimeRefreshEnvironment } from "./runtime-cron";
 
-type Environment = Omit<Env, "DB_BACKEND" | "HYPERDRIVE"> & {
+type Environment = Omit<Env, "DB_BACKEND" | "HYPERDRIVE"> & RuntimeRefreshEnvironment & {
     INGEST_TOKEN?: string;
     RUNTIME_REFRESH_SECRET?: string;
+    PACKAGE_ASSESSMENT_TOKEN?: string;
     HYPERDRIVE?: Hyperdrive;
     HYPERDRIVE_REPLICA?: Hyperdrive;
     DB_BACKEND?: string;
@@ -79,6 +81,7 @@ export default {
                         new Date().toISOString(),
                         undefined,
                         env.RUNTIME_REFRESH_SECRET,
+                        env.PACKAGE_ASSESSMENT_TOKEN,
                     );
                 } finally {
                     if (close) context.waitUntil(close());
@@ -88,13 +91,24 @@ export default {
             (promise) => context.waitUntil(promise),
         );
     },
-    scheduled(_event, env, context) {
+    scheduled(event, env, context) {
         context.waitUntil(
             (async () => {
-                const { sql, close } = openSql(env, "cron:refresh", false);
+                const runtimeRefresh = event.cron === RUNTIME_REFRESH_CRON;
+
+                const { sql, close } = openSql(env, runtimeRefresh ? "cron:runtime-refresh" : "cron:refresh", false);
+
                 try {
+                    const store = new Store(sql, r2Raw(env.RAW));
+
+                    if (runtimeRefresh) {
+                        await refreshScheduledRuntimes(env, store, event.scheduledTime);
+
+                        return;
+                    }
+
                     await refresh(
-                        new Store(sql, r2Raw(env.RAW)),
+                        store,
                         (url, init) => fetch(url, init),
                         new Date().toISOString(),
                         Number(env.CVE_BATCH_SIZE),

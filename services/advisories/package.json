@@ -10,6 +10,7 @@
     "dry-run": "wrangler deploy --dry-run"
   },
   "dependencies": {
+    "@renovatebot/pep440": "6.0.0",
     "@renovatebot/ruby-semver": "6.0.0",
     "@streamparser/json": "0.0.26",
     "@zip.js/zip.js": "2.25.0",
