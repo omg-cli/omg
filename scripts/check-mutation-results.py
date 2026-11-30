@@ -78,7 +78,7 @@ def verify_phases(outcome, baseline=False):
     for phase in phases:
         full_test(phase)
         duration = phase.get("duration")
-        require(isinstance(duration, (int, float)) and 0 <= duration < float("inf"),
+        require(type(duration) in (int, float) and 0 <= duration < float("inf"),
                 "invalid phase duration")
     failure = lambda status: (isinstance(status, dict) and set(status) == {"Failure"}
                               and type(status["Failure"]) is int and status["Failure"] > 0)
