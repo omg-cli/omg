@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { handle } from "../src/service";
 import { Store, type Sql, type Command, type Checkpoint } from "../src/storage";
-import { refresh, refreshCves, refreshSnapshot } from "../src/ingestion";
+import { refreshSource, refreshScheduledAdvisories, refresh, refreshCves, refreshSnapshot } from "../src/ingestion";
 import {
     SOURCES,
     cveUrl,
@@ -1117,4 +1117,86 @@ test("private CVE catchup respects active owners and fences expired writes",asyn
         expect(db.query("SELECT COUNT(*) count FROM source_record").get()).toEqual({count:0});
         expect(db.query("SELECT COUNT(*) count FROM ingestion_lease").get()).toEqual({count:0});
     }finally{db.close();}
+});
+
+test("a failed catch-up page preserves the last 128 admitted changes", async () => {
+    const { db, store } = setup();
+    const ids = Array.from({ length: 132 }, (_, index) => `CVE-2026-${4000 + index}`);
+
+    const delta = JSON.stringify([{
+        fetchTime: now, numberOfChanges: ids.length,
+        new: ids.map((id) => ({ cveId: id, githubLink: cveUrl(id), dateUpdated: now })),
+        updated: [], error: [],
+    }]);
+
+    const idByUrl = new Map(ids.map((id) => [cveUrl(id), id]));
+    const requests: string[] = [];
+    let failSecondPage = true;
+
+    const retrieve = async (url: string) => {
+        if (url === SOURCES.cve) return new Response(delta);
+        const id = idByUrl.get(url);
+
+        if (!id) throw new Error("unexpected CVE URL");
+        requests.push(id);
+
+        if (id === "CVE-2026-4128" && failSecondPage) return new Response(null, { status: 503 });
+
+        return new Response(cve("PUBLISHED", now, "5.2", id));
+    };
+
+    try {
+        await refreshSource(store, "cve", retrieve, now, 512);
+
+        expect((await store.checkpoint("cve"))?.cursor).toBe(JSON.stringify({ event: now, offset: 128 }));
+        expect((await store.checkpoint("cve"))?.revision).toBeNull();
+        expect((await store.checkpoint("cve"))?.error).toContain("503");
+
+        requests.length = 0;
+        failSecondPage = false;
+        await refreshSource(store, "cve", retrieve, now, 512);
+
+        expect(requests).toEqual(ids.slice(128));
+        expect((await store.checkpoint("cve"))?.cursor).toBe(JSON.stringify({ event: now, offset: 132 }));
+        expect((await store.checkpoint("cve"))?.revision).toBe(JSON.stringify({ event: now, offset: 132 }));
+        expect(db.query("SELECT COUNT(*) AS count FROM source_record").get()).toEqual({ count: 132 });
+    } finally {
+        db.close();
+    }
+});
+
+test("refreshes CVEs every minute and keeps Arch and KEV on their five-minute cadence", async () => {
+    const { db, store } = setup();
+    const seen: string[] = [];
+
+    const fetcher = async (url: string) => {
+        seen.push(url);
+
+        if (url === SOURCES.arch) return new Response("[]");
+
+        if (url === SOURCES.kev)
+            return new Response(JSON.stringify({ catalogVersion: "2026.11.13", dateReleased: now, count: 0, vulnerabilities: [] }));
+
+        if (url === SOURCES.cve)
+            return new Response(JSON.stringify([{
+                fetchTime: now, numberOfChanges: 1,
+                new: [{ cveId: "CVE-2026-5000", githubLink: cveUrl("CVE-2026-5000"), dateUpdated: now }],
+                updated: [], error: [],
+            }]));
+
+        if (url === cveUrl("CVE-2026-5000")) return new Response(cve("PUBLISHED", now, "5.2", "CVE-2026-5000"));
+
+        throw new Error("unexpected scheduled CVE source");
+    };
+
+    try {
+        await refreshScheduledAdvisories(store, fetcher, Date.parse("2026-11-30T16:01:00Z"), 32);
+        expect(seen).toEqual([SOURCES.cve, cveUrl("CVE-2026-5000")]);
+        seen.length = 0;
+
+        await refreshScheduledAdvisories(store, fetcher, Date.parse("2026-11-30T16:05:00Z"), 32);
+        expect(seen).toEqual([SOURCES.cve, SOURCES.arch, SOURCES.kev]);
+    } finally {
+        db.close();
+    }
 });

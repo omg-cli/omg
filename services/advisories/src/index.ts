@@ -1,5 +1,5 @@
 import { handle } from "./service";
-import { refresh } from "./ingestion";
+import { refreshScheduledAdvisories } from "./ingestion";
 import { Store, d1Sql } from "./storage";
 import { cachedRead } from "./cache";
 import { r2Raw } from "./raw-pack";
@@ -27,10 +27,10 @@ export default {
         }
 
         context.waitUntil(
-            refresh(
+            refreshScheduledAdvisories(
                 store,
                 (url, init) => fetch(url, init),
-                new Date().toISOString(),
+                event.scheduledTime,
                 Number(env.CVE_BATCH_SIZE),
             ),
         );

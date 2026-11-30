@@ -1,5 +1,5 @@
 import { handle } from "./service";
-import { refresh } from "./ingestion";
+import { refreshScheduledAdvisories } from "./ingestion";
 import { Store, d1Sql, type Sql } from "./storage";
 import { pgSql } from "./pg";
 import { cachedRead } from "./cache";
@@ -107,10 +107,10 @@ export default {
                         return;
                     }
 
-                    await refresh(
+                    await refreshScheduledAdvisories(
                         store,
                         (url, init) => fetch(url, init),
-                        new Date().toISOString(),
+                        event.scheduledTime,
                         Number(env.CVE_BATCH_SIZE),
                     );
                 } finally {

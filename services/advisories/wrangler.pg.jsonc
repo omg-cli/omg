@@ -26,10 +26,10 @@
         },
     ],
     "r2_buckets": [{ "binding": "RAW", "bucket_name": "omg-advisories-raw" }],
-    "vars": { "CVE_BATCH_SIZE": "128", "DB_BACKEND": "postgres" },
+    "vars": { "CVE_BATCH_SIZE": "512", "DB_BACKEND": "postgres" },
     "limits": { "cpu_ms": 30000 },
     "placement": { "mode": "smart" },
-    "triggers": { "crons": ["*/5 * * * *", "2-57/5 * * * *"] },
+    "triggers": { "crons": ["* * * * *", "2-57/5 * * * *"] },
     "tail_consumers": [{ "service": "omg-cve" }],
     "observability": {
         "enabled": true,

@@ -116,7 +116,7 @@ test("production batch drains 128 changes before resuming from its last committe
 
     expect(remaining.batch.map(({ item }) => item.id)).toEqual(["CVE-2026-1362"]);
     expect(remaining.caughtUp).toBe(true);
-    await expect(deltaBatch(new Response(raw).body, null, 129)).rejects.toThrow("invalid delta batch limit");
+    await expect(deltaBatch(new Response(raw).body, null, 513)).rejects.toThrow("invalid delta batch limit");
 });
 
 test("malformed streams and missing replay history fail closed", async () => {

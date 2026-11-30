@@ -11,6 +11,8 @@ import {
 import { Store, type Command } from "./storage";
 import { deltaBatch, readDeltaCursor } from "./delta";
 
+const CVE_CHECKPOINT_INTERVAL = 128;
+
 export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
 
 export async function ingestCveGroups<T extends { id: string }>(
@@ -159,7 +161,7 @@ export async function refreshCves(
 
     const cursor = checkpoint.cursor ? readDeltaCursor(checkpoint.cursor) : null;
 
-    const { batch, caughtUp, nextCursor, latestCursor } = await deltaBatch(
+    const { batch, caughtUp, cursorAt, latestCursor } = await deltaBatch(
         response.body,
         cursor,
         batchSize,
@@ -173,28 +175,37 @@ export async function refreshCves(
             throw new Error("CVE delta publisher watermark moved backwards");
     }
 
-    await ingestCveGroups(batch.map(({ item }) => item), async (item) => {
-        const record = await upstream(item.url, null, fetcher);
-        await store.cve(
-            await boundedBody(record.body, LIMITS.cveRecord),
-            now,
-            item.id,
-        );
-    });
-    await store.sql.batch([
-        {
-            sql: "UPDATE source_checkpoint SET cursor=?,checked_at=?,fetched_at=?,etag=?,complete=?,revision=?,error=NULL WHERE source=?",
-            values: [
-                nextCursor ? JSON.stringify(nextCursor) : checkpoint.cursor,
+    const pages = Math.max(1, Math.ceil(batch.length / CVE_CHECKPOINT_INTERVAL));
+
+    for (let page = 0; page < pages; page++) {
+        const start = page * CVE_CHECKPOINT_INTERVAL;
+        const records = batch.slice(start, start + CVE_CHECKPOINT_INTERVAL);
+        await ingestCveGroups(records.map(({ item }) => item), async (item) => {
+            const record = await upstream(item.url, null, fetcher);
+            await store.cve(
+                await boundedBody(record.body, LIMITS.cveRecord),
                 now,
-                now,
-                caughtUp ? response.headers.get("etag") : null,
-                Number(caughtUp),
-                caughtUp ? JSON.stringify(latestCursor) : checkpoint.revision,
-                "cve",
-            ],
-        },
-    ]);
+                item.id,
+            );
+        });
+        const last = records.at(-1);
+        const finished = caughtUp && page === pages - 1;
+
+        await store.sql.batch([
+            {
+                sql: "UPDATE source_checkpoint SET cursor=?,checked_at=?,fetched_at=?,etag=?,complete=?,revision=?,error=NULL WHERE source=?",
+                values: [
+                    last ? JSON.stringify(cursorAt(last)) : checkpoint.cursor,
+                    now,
+                    now,
+                    finished ? response.headers.get("etag") : null,
+                    Number(finished),
+                    finished ? JSON.stringify(latestCursor) : checkpoint.revision,
+                    "cve",
+                ],
+            },
+        ]);
+    }
 }
 
 export async function refreshSource(
@@ -261,7 +272,7 @@ export async function refresh(
     now = new Date().toISOString(),
     batchSize = LIMITS.deltaRecords,
 ) {
-    for (const source of ["arch", "kev", "cve"] satisfies Feed[]) {
+    for (const source of ["cve", "arch", "kev"] satisfies Feed[]) {
         await refreshSource(store, source, fetcher, now, batchSize);
     }
 
@@ -273,6 +284,22 @@ export async function refresh(
             ],
         },
     ]);
+}
+
+export async function refreshScheduledAdvisories(
+    store: Store,
+    fetcher: Fetcher,
+    scheduledTime: number,
+    batchSize: number,
+) {
+    const scheduled = new Date(scheduledTime);
+    const now = new Date().toISOString();
+
+    if (scheduled.getUTCMinutes() % 5 === 0) {
+        await refresh(store, fetcher, now, batchSize);
+    } else {
+        await refreshSource(store, "cve", fetcher, now, batchSize);
+    }
 }
 
 type IngestEnvelope = ReturnType<typeof import("./domain").object>;
