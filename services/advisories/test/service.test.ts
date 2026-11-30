@@ -2,9 +2,11 @@ import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { handle } from "../src/service";
 import { Store, type Sql, type Command, type Checkpoint } from "../src/storage";
-import { refreshSource, refreshScheduledAdvisories, refresh, refreshCves, refreshSnapshot } from "../src/ingestion";
+import { reconcilePublishedCves, refreshSource, refreshScheduledAdvisories, refresh, refreshCves, refreshSnapshot } from "../src/ingestion";
+import { cveCommitFeed, cveDiscoveryFeed, kevMirror, scheduledPublisherFetcher } from "../src/publisher";
 import {
     SOURCES,
+    cveServicesUrl,
     cveUrl,
     parseCve,
     sha256,
@@ -1172,6 +1174,8 @@ test("refreshes CVEs every minute and keeps Arch and KEV on their five-minute ca
     const fetcher = async (url: string) => {
         seen.push(url);
 
+        if (url === cveDiscoveryFeed) return new Response("<feed></feed>");
+
         if (url === SOURCES.arch) return new Response("[]");
 
         if (url === SOURCES.kev)
@@ -1195,7 +1199,119 @@ test("refreshes CVEs every minute and keeps Arch and KEV on their five-minute ca
         seen.length = 0;
 
         await refreshScheduledAdvisories(store, fetcher, Date.parse("2026-11-30T16:05:00Z"), 32);
-        expect(seen).toEqual([SOURCES.cve, SOURCES.arch, SOURCES.kev]);
+        expect(seen).toEqual([SOURCES.cve, SOURCES.arch, SOURCES.kev, cveDiscoveryFeed]);
+    } finally {
+        db.close();
+    }
+});
+
+test("pins scheduled CVE manifests and record reads to the same publisher commit", async () => {
+    const gitSha = "a".repeat(40);
+    const id = "CVE-2026-1234";
+    const seen: string[] = [];
+
+    const fetcher = scheduledPublisherFetcher(async url => {
+        seen.push(url);
+
+        if (url === cveCommitFeed) {
+            return new Response('<feed><entry><id>tag:github.com,2008:Grit::Commit/' + gitSha + '</id></entry></feed>');
+        }
+
+        return new Response(null, { status: 200 });
+    });
+
+    await fetcher(SOURCES.cve);
+    await fetcher(cveUrl(id));
+    expect(seen).toEqual([
+        cveCommitFeed,
+        SOURCES.cve.replace("/main/cves/", "/" + gitSha + "/cves/"),
+        cveUrl(id).replace("/main/cves/", "/" + gitSha + "/cves/"),
+    ]);
+});
+
+test("uses CISA's official mirror without retaining its validator for the primary", async () => {
+    const { store, db } = setup();
+
+    try {
+        const seen: string[] = [];
+        await refreshSnapshot(store, "kev", async url => {
+            seen.push(url);
+
+            if (url === SOURCES.kev) return new Response(null, { status: 503 });
+
+            return Response.json(
+                { catalogVersion: "2026.11.13", dateReleased: now, count: 1, vulnerabilities: [{ cveID: "CVE-2026-1234" }] },
+                { headers: { ETag: '"mirror"' } },
+            );
+        }, now);
+        expect(seen).toEqual([SOURCES.kev, kevMirror]);
+        expect(await store.checkpoint("kev")).toMatchObject({ complete: 1, etag: null, revision: "2026.11.13" });
+        expect(db.query("SELECT cve_id FROM kev_annotation").get()).toEqual({ cve_id: "CVE-2026-1234" });
+    } finally {
+        db.close();
+    }
+});
+
+test("independent discovery stores official records without certifying the primary watermark", async () => {
+    const { store, db } = setup();
+    const id = "CVE-2026-1234";
+    const recovery = cveServicesUrl(id);
+    const original = cve("PUBLISHED", now);
+
+    try {
+        await reconcilePublishedCves(store, async url => {
+            if (url === cveDiscoveryFeed) {
+                return new Response('<feed><entry><id>https://vulnerability.circl.lu/vuln/cve-2026-1234</id><updated>' + now + '</updated></entry></feed>');
+            }
+
+            expect(url).toBe(recovery);
+
+            return new Response(original);
+        }, now);
+        const stored = db.query("SELECT source_url,payload_sha256 FROM source_record WHERE id=?").get(id);
+        expect(stored).toEqual({ source_url: recovery, payload_sha256: await sha256(original) });
+        expect(await store.checkpoint("cve")).toMatchObject({ cursor: null, revision: null, complete: 0 });
+        const formattedCopy = JSON.stringify(JSON.parse(original), null, 2);
+        await store.cve(formattedCopy, now, id);
+        await store.cveBatch([{ id, raw: formattedCopy }], now);
+        expect(db.query("SELECT source_url,payload_sha256 FROM source_record WHERE id=?").get(id)).toEqual(stored);
+        await expect(store.cve(original.replace('"original"', '"conflict"'), now, id))
+            .rejects.toThrow("conflicting equal CVE revision");
+    } finally {
+        db.close();
+    }
+});
+
+test("direct CVE fallback rejects an older revision before advancing the primary cursor", async () => {
+    const { store, db } = setup();
+    const id = "CVE-2026-1234";
+    let direct = cve();
+
+    const delta = [{
+        fetchTime: now,
+        numberOfChanges: 1,
+        new: [{ cveId: id, githubLink: cveUrl(id), dateUpdated: now }],
+        updated: [],
+        error: [],
+    }];
+
+    const fetcher = async (url: string) => {
+        if (url === SOURCES.cve) return Response.json(delta);
+
+        if (url === cveUrl(id)) return new Response(null, { status: 404 });
+        expect(url).toBe(cveServicesUrl(id));
+
+        return new Response(direct);
+    };
+
+    try {
+        await expect(refreshCves(store, fetcher, now)).rejects.toThrow("required published revision");
+        expect(await store.checkpoint("cve")).toMatchObject({ revision: null, cursor: null });
+        direct = cve("REJECTED", now);
+        await refreshCves(store, fetcher, now);
+        expect(await store.checkpoint("cve")).toMatchObject({ complete: 1 });
+        expect(db.query("SELECT state,source_url FROM source_record WHERE id=?").get(id))
+            .toEqual({ state: "REJECTED", source_url: cveServicesUrl(id) });
     } finally {
         db.close();
     }

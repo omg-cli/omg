@@ -4,6 +4,7 @@ import { Store, d1Sql, type Sql } from "./storage";
 import { pgSql } from "./pg";
 import { cachedRead } from "./cache";
 import { r2Raw } from "./raw-pack";
+import { scheduledPublisherFetcher } from "./publisher";
 import { RUNTIME_REFRESH_CRON, refreshScheduledRuntimes, type RuntimeRefreshEnvironment } from "./runtime-cron";
 
 type Environment = Omit<Env, "DB_BACKEND" | "HYPERDRIVE"> & RuntimeRefreshEnvironment & {
@@ -109,7 +110,7 @@ export default {
 
                     await refreshScheduledAdvisories(
                         store,
-                        (url, init) => fetch(url, init),
+                        scheduledPublisherFetcher(fetch),
                         event.scheduledTime,
                         Number(env.CVE_BATCH_SIZE),
                     );

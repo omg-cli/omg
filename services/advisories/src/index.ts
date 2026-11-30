@@ -3,6 +3,7 @@ import { refreshScheduledAdvisories } from "./ingestion";
 import { Store, d1Sql } from "./storage";
 import { cachedRead } from "./cache";
 import { r2Raw } from "./raw-pack";
+import { scheduledPublisherFetcher } from "./publisher";
 import { RUNTIME_REFRESH_CRON, refreshScheduledRuntimes, type RuntimeRefreshEnvironment } from "./runtime-cron";
 
 type Environment = Env & RuntimeRefreshEnvironment & {
@@ -29,7 +30,7 @@ export default {
         context.waitUntil(
             refreshScheduledAdvisories(
                 store,
-                (url, init) => fetch(url, init),
+                scheduledPublisherFetcher(fetch),
                 event.scheduledTime,
                 Number(env.CVE_BATCH_SIZE),
             ),

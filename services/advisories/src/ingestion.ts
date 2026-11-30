@@ -2,7 +2,9 @@ import {
     LIMITS,
     SOURCES,
     boundedBody,
+    cveServicesUrl,
     parseArch,
+    parseCve,
     parseKev,
     sha256,
     string,
@@ -10,6 +12,7 @@ import {
 } from "./domain";
 import { Store, type Command } from "./storage";
 import { deltaBatch, readDeltaCursor } from "./delta";
+import { kevMirror, recentCveHints } from "./publisher";
 
 const CVE_CHECKPOINT_INTERVAL = 128;
 
@@ -54,8 +57,10 @@ export async function upstream(
         signal: AbortSignal.timeout(20_000),
     });
 
-    if (response.status !== 304 && !response.ok)
+    if (response.status !== 304 && !response.ok) {
+        void response.body?.cancel().catch(() => undefined);
         throw new Error(`upstream HTTP ${response.status}`);
+    }
 
     return response;
 }
@@ -69,10 +74,17 @@ export async function refreshSnapshot(
     const checkpoint = await store.checkpoint(source);
 
     if (!checkpoint) throw new Error("missing migration");
-    const response = await upstream(SOURCES[source], checkpoint.etag, fetcher);
+
+    const primary = await upstream(SOURCES[source], checkpoint.etag, fetcher).catch(error => {
+        if (source !== "kev") throw error;
+
+        return null;
+    });
+
+    const response = primary ?? await upstream(kevMirror, null, fetcher);
 
     if (response.status === 304) {
-        if (!checkpoint.object_key)
+        if (!primary || !checkpoint.object_key)
             throw new Error("304 without stored snapshot");
         await store.sql.batch([
             {
@@ -122,7 +134,7 @@ export async function refreshSnapshot(
             values: [
                 now,
                 now,
-                response.headers.get("etag"),
+                primary?.headers.get("etag") ?? null,
                 key,
                 hash,
                 revision,
@@ -181,12 +193,30 @@ export async function refreshCves(
         const start = page * CVE_CHECKPOINT_INTERVAL;
         const records = batch.slice(start, start + CVE_CHECKPOINT_INTERVAL);
         await ingestCveGroups(records.map(({ item }) => item), async (item) => {
-            const record = await upstream(item.url, null, fetcher);
-            await store.cve(
-                await boundedBody(record.body, LIMITS.cveRecord),
-                now,
-                item.id,
-            );
+            let raw: string;
+            let sourceUrl: string | undefined;
+
+            try {
+                const record = await upstream(item.url, null, fetcher);
+                raw = await boundedBody(record.body, LIMITS.cveRecord);
+            } catch (originalError) {
+                sourceUrl = cveServicesUrl(item.id);
+
+                try {
+                    const direct = await upstream(sourceUrl, null, fetcher);
+                    raw = await boundedBody(direct.body, LIMITS.cveRecord);
+                } catch {
+                    throw originalError;
+                }
+
+                const received = parseCve(raw, item.id);
+
+                if (!received.supported || received.modified < item.modified || received.modified > now) {
+                    throw new Error("CVE Services did not return the required published revision");
+                }
+            }
+
+            await store.cve(raw, now, item.id, sourceUrl);
         });
         const last = records.at(-1);
         const finished = caughtUp && page === pages - 1;
@@ -297,8 +327,70 @@ export async function refreshScheduledAdvisories(
 
     if (scheduled.getUTCMinutes() % 5 === 0) {
         await refresh(store, fetcher, now, batchSize);
+        await reconcilePublishedCves(store, fetcher, new Date().toISOString());
     } else {
         await refreshSource(store, "cve", fetcher, now, batchSize);
+    }
+}
+
+export async function reconcilePublishedCves(store: Store, fetcher: Fetcher, now: string) {
+    const hints = await recentCveHints(fetcher, now).catch(() => {
+        console.warn(JSON.stringify({ event: "cve_secondary_discovery_unavailable" }));
+
+        return [];
+    });
+
+    if (hints.length === 0) return;
+    const owner = crypto.randomUUID();
+
+    if (!(await store.lease("cve", owner, now))) return;
+    const writer = store.writer("cve", owner);
+
+    try {
+        const known = await writer.sql.all<{ id: string; modified_at: string }>(
+            `SELECT id,modified_at FROM source_record WHERE id IN (${hints.map(() => "?").join(",")})`,
+            hints.map(hint => hint.id),
+        );
+
+        const byId = new Map(known.map(row => [row.id, row.modified_at]));
+        const pending = hints.filter(hint => (byId.get(hint.id) ?? "") < hint.modified).slice(0, 12);
+        let recovered = 0;
+        let unavailable = 0;
+        await ingestCveGroups(pending, async hint => {
+            const url = cveServicesUrl(hint.id);
+            let raw: string;
+
+            try {
+                const response = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(5_000) });
+
+                if (!response.ok) {
+                    void response.body?.cancel().catch(() => undefined);
+                    unavailable++;
+
+                    return;
+                }
+
+                raw = await boundedBody(response.body, LIMITS.cveRecord);
+                const canonical = parseCve(raw, hint.id);
+
+                if (!canonical.supported || canonical.modified < hint.modified || canonical.modified > now) {
+                    unavailable++;
+
+                    return;
+                }
+            } catch {
+                unavailable++;
+
+                return;
+            }
+
+            await writer.cve(raw, now, hint.id, url);
+            recovered++;
+        });
+
+        if (pending.length) console.info(JSON.stringify({ event: "cve_secondary_reconciliation", recovered, unavailable }));
+    } finally {
+        await store.release("cve", owner);
     }
 }
 

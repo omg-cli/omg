@@ -1,4 +1,4 @@
-import { parseCve, sha256, cveUrl } from "./domain";
+import { parseCve, sha256, cveServicesUrl, cveUrl } from "./domain";
 import { packRecords } from "./raw-pack";
 export type Command = { sql: string; values: (string | number | null)[] };
 export interface Sql {
@@ -63,6 +63,13 @@ export type RecordRow = {
     supported: number;
 };
 type CveRecord=ReturnType<typeof parseCve>;
+
+function compactJson(value: string): string {
+    return value.replace(/"(?:\\[\s\S]|[^"\\])*"|[ \t\r\n]+/g, token =>
+        token.startsWith('"') ? token : "",
+    );
+}
+
 function cveChanged(record:CveRecord,hash:string,old:RecordRow|undefined|null):boolean {
     if(old && old.modified_at>record.modified)return false;
     if(old?.payload_sha256===hash) {
@@ -79,6 +86,7 @@ function cveCommands(
     key: string,
     fetchedAt: string,
     inlineRaw?: string | null,
+    sourceUrl = cveUrl(record.id),
 ): Command[] {
     const useInline = inlineRaw !== undefined;
     const inlineValue =
@@ -92,7 +100,7 @@ function cveCommands(
                     values: [
                         record.id,
                         "cve",
-                        cveUrl(record.id),
+                        sourceUrl,
                         record.schema,
                         record.state,
                         record.published,
@@ -111,7 +119,7 @@ function cveCommands(
                     values: [
                         record.id,
                         "cve",
-                        cveUrl(record.id),
+                        sourceUrl,
                         record.schema,
                         record.state,
                         record.published,
@@ -135,6 +143,24 @@ export class Store {
         readonly raw: RawStore,
         readonly clock?: () => string,
     ) {}
+    private async changed(record: CveRecord, raw: string, hash: string, old: RecordRow | undefined | null, sourceUrl?: string) {
+        const direct = cveServicesUrl(record.id);
+        // Office-issued copies can differ in whitespace. Preserve the stored bytes and
+        // digest while requiring identical JSON tokens and an intact stored payload.
+
+        if (old?.supported && old.modified_at === record.modified && old.payload_sha256 !== hash &&
+            (old.source_url === direct || sourceUrl === direct)) {
+            const previous = await this.raw.get(old.object_key);
+
+            if (previous) {
+                const text = await previous.text();
+
+                if (await sha256(text) === old.payload_sha256 && compactJson(text) === compactJson(raw)) return false;
+            }
+        }
+
+        return cveChanged(record, hash, old);
+    }
     writer(source: string, owner: string): Store {
         const sql = this.sql;
         return new Store(
@@ -205,7 +231,14 @@ export class Store {
         const oldRows=await this.sql.all<RecordRow>(`SELECT * FROM source_record WHERE id IN (${records.map(()=>"?").join(",")})`,records.map(record=>record.id));
         const readAt=performance.now();
         const oldById=new Map(oldRows.map(record=>[record.id,record]));
-        const changed=prepared.filter(({record,hash})=>cveChanged(record,hash,oldById.get(record.id)));
+        const changed: typeof prepared = [];
+
+        for (const candidate of prepared) {
+            const { record, raw, hash } = candidate;
+
+            if (await this.changed(record, raw, hash, oldById.get(record.id))) changed.push(candidate);
+        }
+
         if(layout==="packed" && changed.length) {
             const packed=await packRecords(changed.map(candidate=>candidate.raw));
             for(const [index,candidate] of changed.entries()) {
@@ -237,6 +270,7 @@ export class Store {
         raw: string,
         fetchedAt: string,
         expectedId?: string,
+        sourceUrl?: string,
     ): Promise<void> {
         const record = parseCve(raw, expectedId);
         const hash = await sha256(raw);
@@ -244,10 +278,12 @@ export class Store {
             "SELECT * FROM source_record WHERE id=?",
             [record.id],
         );
-        if(!cveChanged(record,hash,old))return;
+
+        if (!await this.changed(record, raw, hash, old, sourceUrl)) return;
         const key = `cve/${record.id}/${hash}.json`;
         await this.raw.put(key, raw);
-        await this.sql.batch(cveCommands(record,hash,key,fetchedAt,this.sql.inlinePayloads ? raw : undefined));
+        await this.sql.batch(cveCommands(record,hash,key,fetchedAt,this.sql.inlinePayloads ? raw : undefined,sourceUrl));
+
         if (!record.supported) {
             await this.sql.batch([
                 {
