@@ -11,6 +11,7 @@ on:
       - services/advisories/**
   schedule:
     - cron: '7,37 * * * *'
+    - cron: '22,52 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -22,7 +23,7 @@ concurrency:
 
 jobs:
   baseline-proof:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || github.event.schedule == '7,37 * * * *')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
