@@ -5,6 +5,8 @@ type Cursor = { event: string; offset: number; feedOrder?: boolean };
 
 type Pending = { item: DeltaItem; offset: number };
 
+export const MAX_CVE_REFRESH_RECORDS = 512;
+
 interface DeltaRange {
     oldest: string | null;
     latest: string | null;
@@ -25,7 +27,7 @@ export async function deltaBatch(
     cursor: Cursor | null,
     limit = LIMITS.deltaRecords,
 ) {
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128)
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CVE_REFRESH_RECORDS)
         throw new Error("invalid delta batch limit");
 
     if (!body) throw new Error("missing delta body");
@@ -137,10 +139,19 @@ export async function deltaBatch(
         count += skippedLegacy;
     }
 
+    const cursorAt = ({ item, offset }: Pending): Cursor => {
+        const marker: Cursor = { event: item.event, offset };
+
+        if (splitEvents.has(marker.event)) marker.feedOrder = true;
+
+        return marker;
+    };
+
     const last = candidates.at(-1);
-    const nextCursor: Cursor | null = last ? { event: last.item.event, offset: last.offset } : null;
 
-    if (nextCursor && splitEvents.has(nextCursor.event)) nextCursor.feedOrder = true;
-
-    return { batch: candidates, caughtUp: count <= limit, nextCursor, latestCursor: { event: range.latest, offset: latestOffset } };
+    return {
+        batch: candidates, caughtUp: count <= limit, cursorAt,
+        nextCursor: last ? cursorAt(last) : null,
+        latestCursor: { event: range.latest, offset: latestOffset },
+    };
 }
