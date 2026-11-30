@@ -24,7 +24,7 @@
     "limits": { "cpu_ms": 30000 },
     // Baseline imports make bounded R2/D1 round trips; place execution near those stores.
     "placement": { "mode": "smart" },
-    "triggers": { "crons": ["* * * * *", "2-57/5 * * * *"] },
+    "triggers": { "crons": ["* * * * *", "2-57/5 * * * *", "3-58/5 * * * *"] },
     "observability": {
         "enabled": true,
         "traces": { "enabled": true, "head_sampling_rate": 0.1 },

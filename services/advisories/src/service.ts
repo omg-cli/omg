@@ -18,6 +18,7 @@ import { publicResponse } from "./cache";
 import { BaselineBusyError, baselineImportCommands, verifyBaseline } from "./baseline";
 import { PACKAGE_ASSESSMENT_PATH, assessPackages } from "./package-assessment";
 import { readDeltaCursor } from "./delta";
+import { nvdReconciliationStatus } from "./nvd";
 async function authorized(
     request: Request,
     token: string | undefined,
@@ -520,6 +521,11 @@ async function route(
                 checked_at: now,
                 product: product ?? "all",
                 cycles,
+            });
+        }
+        if (url.pathname === "/v1/reconciliation/nvd" && !url.search) {
+            return Response.json(await nvdReconciliationStatus(store, now), {
+                headers: { "Cache-Control": "no-store" },
             });
         }
         if (url.pathname === "/v1/status") {

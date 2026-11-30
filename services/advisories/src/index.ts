@@ -4,6 +4,7 @@ import { Store, d1Sql } from "./storage";
 import { cachedRead } from "./cache";
 import { r2Raw } from "./raw-pack";
 import { scheduledPublisherFetcher } from "./publisher";
+import { NVD_RECONCILIATION_CRON, reconcileNvd } from "./nvd";
 import { RUNTIME_REFRESH_CRON, refreshScheduledRuntimes, type RuntimeRefreshEnvironment } from "./runtime-cron";
 
 type Environment = Env & RuntimeRefreshEnvironment & {
@@ -20,6 +21,11 @@ export default {
     },
     scheduled(event, env, context) {
         const store = new Store(d1Sql(env.DB), r2Raw(env.RAW));
+
+        if (event.cron === NVD_RECONCILIATION_CRON) {
+            context.waitUntil(reconcileNvd(store, fetch, event.scheduledTime));
+            return;
+        }
 
         if (event.cron === RUNTIME_REFRESH_CRON) {
             context.waitUntil(refreshScheduledRuntimes(env, store, event.scheduledTime));

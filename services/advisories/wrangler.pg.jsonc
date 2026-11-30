@@ -29,7 +29,7 @@
     "vars": { "CVE_BATCH_SIZE": "512", "DB_BACKEND": "postgres" },
     "limits": { "cpu_ms": 30000 },
     "placement": { "mode": "smart" },
-    "triggers": { "crons": ["* * * * *", "2-57/5 * * * *"] },
+    "triggers": { "crons": ["* * * * *", "2-57/5 * * * *", "3-58/5 * * * *"] },
     "tail_consumers": [{ "service": "omg-cve" }],
     "observability": {
         "enabled": true,
