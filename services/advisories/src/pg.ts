@@ -35,18 +35,19 @@ export function translateSqlForPostgres(input: string): string {
         `to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
     );
 
+    // Bind pre-serialized JSON as text so postgres.js does not encode it again.
     // 2. json_each($N) with explicit alias (e.g. "FROM json_each($1) j") — ignore SQL keywords
     out = out.replace(
         /FROM\s+json_each\((\$\d+)\)\s+(?!(?:WHERE|ON|JOIN|CROSS|LEFT|RIGHT|INNER|OUTER|ORDER|GROUP|LIMIT|UNION|SET|VALUES)\b)([a-zA-Z_][a-zA-Z0-9_]*)\b/gi,
         (_m, param: string, alias: string) =>
-            `FROM jsonb_array_elements(${param}::jsonb) AS ${alias}(value)`,
+            `FROM jsonb_array_elements(${param}::text::jsonb) AS ${alias}(value)`,
     );
 
     // 3. json_each($N) without alias (e.g. "FROM json_each($2)")
     out = out.replace(
         /FROM\s+json_each\((\$\d+)\)/gi,
         (_m, param: string) =>
-            `FROM jsonb_array_elements(${param}::jsonb) AS _je(value)`,
+            `FROM jsonb_array_elements(${param}::text::jsonb) AS _je(value)`,
     );
 
     // 4. json_extract(<expr>, '$.field') -> (<expr>->>'field')
