@@ -178,6 +178,13 @@ impl JavaManager {
     ///
     /// Only Adoptium feature-number requests are accepted; anything else
     /// fails before any network request.
+    #[cfg_attr(
+        not(feature = "pgp"),
+        expect(
+            clippy::unused_async,
+            reason = "Runtime dispatch awaits Java installs in every feature build"
+        )
+    )]
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = java_feature_number(version)?;
         crate::core::security::validate_runtime_version(&version)?;
