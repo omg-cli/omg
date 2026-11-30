@@ -82,6 +82,17 @@ class RequireReleaseEvidence(unittest.TestCase):
         self.assertEqual(read.call_args_list, [mock.call(REPO, SHA)] * 2)
         self.sleep.assert_called_once_with(GATE['POLL_SECONDS'])
 
+    def test_no_extra_request_starts_after_wait_deadline(self):
+        pending = release_snapshot()
+        pending['workflow_runs'][0].update(status='queued', conclusion=None)
+        read = mock.Mock(side_effect=[pending, release_snapshot()])
+        wait = GATE['WAIT_SECONDS']
+        with mock.patch.object(GATE['time'], 'monotonic', side_effect=[0, wait - 1, wait]):
+            with self.assertRaisesRegex(ValueError, 'Timed out waiting for CI'):
+                GATE['require_release_evidence'](REPO, SHA, read)
+        read.assert_called_once_with(REPO, SHA)
+        self.sleep.assert_called_once_with(1)
+
     def test_replacement_run_or_attempt_after_wait_refuses(self):
         for change in (dict(run_attempt=2), dict(id=99)):
             with self.subTest(change=change):
