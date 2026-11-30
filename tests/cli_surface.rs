@@ -539,7 +539,7 @@ fn audit_exports_preserve_raw_evidence_fields_and_source() -> anyhow::Result<()>
 }
 
 #[cfg(unix)]
-fn doctor_eol_fixture(version: Option<&str>) -> anyhow::Result<common::CommandResult> {
+fn eol_fixture(command: &[&str], version: Option<&str>) -> anyhow::Result<common::CommandResult> {
     let project = common::TestProject::new();
     if let Some(version) = version {
         let versions = project.data_dir.path().join("versions/node");
@@ -551,7 +551,7 @@ fn doctor_eol_fixture(version: Option<&str>) -> anyhow::Result<common::CommandRe
         )?;
         std::os::unix::fs::symlink(version, versions.join("current"))?;
     }
-    let result = project.run(&["doctor", "--eol"]);
+    let result = project.run(command);
     project.close_checked();
     Ok(result)
 }
@@ -559,7 +559,7 @@ fn doctor_eol_fixture(version: Option<&str>) -> anyhow::Result<common::CommandRe
 #[cfg(unix)]
 #[test]
 fn doctor_eol_unknown_cycle_does_not_claim_supported() -> anyhow::Result<()> {
-    let result = doctor_eol_fixture(Some("99.1.0"))?;
+    let result = eol_fixture(&["doctor", "--eol"], Some("99.1.0"))?;
     let output = result.combined_output();
     assert!(
         result.success,
@@ -580,7 +580,7 @@ fn doctor_eol_unknown_cycle_does_not_claim_supported() -> anyhow::Result<()> {
 #[cfg(unix)]
 #[test]
 fn doctor_eol_empty_inventory_has_no_support_verdict() -> anyhow::Result<()> {
-    let result = doctor_eol_fixture(None)?;
+    let result = eol_fixture(&["doctor", "--eol"], None)?;
     let output = result.combined_output();
     assert!(result.success, "{output}");
     assert!(
@@ -598,11 +598,45 @@ fn doctor_eol_empty_inventory_has_no_support_verdict() -> anyhow::Result<()> {
 #[cfg(unix)]
 #[test]
 fn doctor_eol_known_expired_cycle_remains_an_issue() -> anyhow::Result<()> {
-    let result = doctor_eol_fixture(Some("16.1.0"))?;
+    let result = eol_fixture(&["doctor", "--eol"], Some("16.1.0"))?;
     let output = result.combined_output();
     assert!(!result.success, "{output}");
     assert!(output.contains("EOL since 2023-09-11"), "{output}");
     assert!(!output.contains("Support data unavailable"), "{output}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_eol_unknown_cycle_has_no_support_verdict() -> anyhow::Result<()> {
+    let result = eol_fixture(&["audit", "eol"], Some("99.1.0"))?;
+    let output = result.combined_output();
+    assert!(result.success, "{output}");
+    assert!(
+        output.contains("node v99.1.0 - Support data unavailable"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("All runtimes are within support period"),
+        "{output}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_eol_empty_inventory_has_no_support_verdict() -> anyhow::Result<()> {
+    let result = eol_fixture(&["audit", "eol"], None)?;
+    let output = result.combined_output();
+    assert!(result.success, "{output}");
+    assert!(
+        output.contains("No managed runtimes were detected"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("All runtimes are within support period"),
+        "{output}"
+    );
     Ok(())
 }
 
