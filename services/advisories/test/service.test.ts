@@ -1055,13 +1055,46 @@ test("private CVE catchup advances fixed 32-record delta batches without fabrica
         const first=await handle(refreshRequest(),store,token,now,fetcher);
         expect(first.status).toBe(200);
         expect(await first.json()).toMatchObject({source:"cve",complete:false,bootstrap_complete:false,cursor:JSON.stringify({event:now,offset:32})});
+        const pending = await handle(req("/v1/status"), store, token, now);
+        expect(await pending.json()).toMatchObject({
+            cve_delta: { state: "catching_up", completed_through: null, completed_offset: null, cursor_event: now, cursor_offset: 32 },
+        });
         expect(db.query("SELECT COUNT(*) count FROM source_record").get()).toEqual({count:32});
         const second=await handle(refreshRequest(),store,token,now,fetcher);
         expect(second.status).toBe(200);
         expect(await second.json()).toMatchObject({complete:true,bootstrap_complete:false,cursor:JSON.stringify({event:now,offset:33})});
+        const current = await handle(req("/v1/status"), store, token, now);
+        expect(await current.json()).toMatchObject({
+            bootstrap_complete: false,
+            cve_delta: { state: "caught_up", completed_through: now, completed_offset: 33, cursor_event: now, cursor_offset: 33 },
+        });
         expect(db.query("SELECT COUNT(*) count FROM source_record").get()).toEqual({count:33});
         expect(peak).toBe(4);expect(active).toBe(0);
         expect(db.query("SELECT COUNT(*) count FROM ingestion_lease").get()).toEqual({count:0});
+
+        const later = "2026-11-13T02:05:00.000Z";
+        const laterIds = ["CVE-2026-8000", "CVE-2026-8001"];
+
+        const extended = JSON.stringify([
+            ...JSON.parse(delta),
+            { fetchTime: later, numberOfChanges: 2, new: laterIds.map(id => ({
+                cveId: id, githubLink: cveUrl(id), dateUpdated: later,
+            })), updated: [], error: [] },
+        ]);
+
+        const nextFeed = async (url: string) => {
+            if (url === SOURCES.cve) return new Response(extended);
+            const id = laterIds.find(candidate => cveUrl(candidate) === url);
+
+            if (!id) throw new Error("unexpected source");
+
+            return new Response(cve("PUBLISHED", later, "5.2", id));
+        };
+        await refreshCves(store, nextFeed, later, 1);
+        const nextPending = await handle(req("/v1/status"), store, token, later);
+        expect(await nextPending.json()).toMatchObject({
+            cve_delta: { state: "catching_up", completed_through: now, completed_offset: 33, cursor_event: later, cursor_offset: 1 },
+        });
     }finally{db.close();}
 });
 test("private CVE catchup respects active owners and fences expired writes",async()=>{

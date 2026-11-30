@@ -85,7 +85,7 @@ export async function boundedBody(
             if (part.done) break;
             length += part.value.byteLength;
             if (length > limit) {
-                await reader.cancel();
+                void reader.cancel().catch(() => undefined);
                 throw new Error("body exceeds limit");
             }
             chunks.push(part.value);

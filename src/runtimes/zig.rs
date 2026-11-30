@@ -4,22 +4,32 @@
 //!
 //! Features:
 //! - Official tarballs from ziglang.org (`download/index.json`)
-//! - Inline SHA-256 verification (the index carries per-target shasums)
+//! - Inline SHA-256 verification and Zig publisher Minisign verification
 //! - Normalized `bin/zig` layout shared with the registry tools
 
 use anyhow::{Context, Result};
+use minisign_verify::{PublicKey, Signature};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::common::{
-    activate_version, begin_staged_install, complete_staged_install, download_with_progress,
-    extract_tar_xz, normalize_version, parse_sha256_digest, print_already_installed,
-    print_installed, print_using, remove_file_best_effort,
+    GITHUB_USER_AGENT, activate_version, begin_staged_install, complete_staged_install,
+    download_with_progress, extract_tar_xz, normalize_version, parse_sha256_digest,
+    print_already_installed, print_installed, print_using, remove_file_best_effort,
 };
-use crate::core::http::BoundedResponseExt;
-use crate::{cli::style, core::http::download_client};
+use crate::cli::style;
+use crate::core::http::{
+    BoundedResponseExt, bounded_metadata_body_with_limit, download_client,
+    fetch_public_download_with_timeout,
+};
 
 const ZIG_INDEX_URL: &str = "https://ziglang.org/download/index.json";
+// Published at https://ziglang.org/download/.
+const ZIG_MINISIGN_KEY: &str = "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U";
+const ZIG_SIGNATURE_LIMIT: usize = 4 * 1024;
+const ZIG_SIGNATURE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Zig release version info (tarball URL and checksum come from the index).
 #[derive(Debug, Clone)]
@@ -31,6 +41,8 @@ pub(crate) struct ZigManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
     client: &'static reqwest::Client,
+    #[cfg(test)]
+    publisher_key: &'static str,
 }
 
 impl ZigManager {
@@ -39,6 +51,8 @@ impl ZigManager {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/zig"),
             client: download_client(),
+            #[cfg(test)]
+            publisher_key: ZIG_MINISIGN_KEY,
         }
     }
 
@@ -110,14 +124,14 @@ impl ZigManager {
         );
 
         let index = self.fetch_index().await?;
-        let (url, checksum) = index_artifact(&index, &version, zig_target()?)?;
-
-        let filename = url
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .with_context(|| format!("Zig tarball URL has no filename: {url}"))?;
-        super::common::validate_download_filename(filename)?;
+        let ZigArtifact {
+            url,
+            filename,
+            checksum,
+        } = index_artifact(&index, &version, zig_target()?)?;
+        let signature = fetch_publisher_signature(&url).await.with_context(|| {
+            format!("Could not fetch the required Zig Minisign signature for {filename}")
+        })?;
 
         fs::create_dir_all(&self.versions_dir)?;
 
@@ -125,11 +139,25 @@ impl ZigManager {
         let downloads = tempfile::Builder::new()
             .prefix(".download-")
             .tempdir_in(&self.versions_dir)?;
-        let download_path = downloads.path().join(filename);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        let download_path = downloads.path().join(&filename);
+        download_with_progress(self.client, url.as_str(), &download_path, &checksum).await?;
+
+        let archive_path = download_path.clone();
+        #[cfg(not(test))]
+        let publisher_key = ZIG_MINISIGN_KEY;
+        #[cfg(test)]
+        let publisher_key = self.publisher_key;
+        tokio::task::spawn_blocking(move || {
+            let archive =
+                fs::File::open(archive_path).context("Could not open downloaded Zig archive")?;
+            verify_publisher_signature(archive, &signature, publisher_key, &filename).with_context(
+                || format!("Zig publisher signature verification failed for {filename}"),
+            )
+        })
+        .await??;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
-        self.publish_download(&download_path, &url, &version)
+        self.publish_download(&download_path, url.as_str(), &version)
             .await?;
 
         remove_file_best_effort(&download_path, "runtime archive");
@@ -214,28 +242,110 @@ fn parse_zig_versions(index: &serde_json::Value) -> Vec<ZigVersion> {
     versions
 }
 
+struct ZigArtifact {
+    url: reqwest::Url,
+    filename: String,
+    checksum: String,
+}
+
 /// Resolve the tarball URL and validated SHA-256 for one index version.
-fn index_artifact(
-    index: &serde_json::Value,
-    version: &str,
-    target: &str,
-) -> Result<(String, String)> {
+fn index_artifact(index: &serde_json::Value, version: &str, target: &str) -> Result<ZigArtifact> {
     let entry = index.get(version).with_context(|| {
         format!("Zig version {version} not found in the release index. Check available versions with: omg list zig --available")
     })?;
     let artifact = entry
         .get(target)
         .with_context(|| format!("Zig {version} has no {target} tarball in the release index"))?;
-    let url = artifact
+    let raw_url = artifact
         .get("tarball")
         .and_then(serde_json::Value::as_str)
-        .with_context(|| format!("Zig {version} {target} entry has no tarball URL"))?
-        .to_owned();
+        .with_context(|| format!("Zig {version} {target} entry has no tarball URL"))?;
+    let url = reqwest::Url::parse(raw_url).context("Invalid Zig tarball URL")?;
+    anyhow::ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("ziglang.org")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+        "Zig tarball URL must be on https://ziglang.org"
+    );
+    let filename = url.path().rsplit('/').next().unwrap_or_default();
+    let (arch, os) = target.split_once('-').context("Invalid Zig target")?;
+    let release = if version == "master" {
+        entry
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .filter(|release| release.contains("-dev."))
+            .context("Zig master entry has no development version")?
+    } else {
+        version
+    };
+    crate::core::security::validate_runtime_version(release)?;
+    // Releases through 0.14.0 used the OS-first filename.
+    anyhow::ensure!(
+        filename == format!("zig-{arch}-{os}-{release}.tar.xz")
+            || filename == format!("zig-{os}-{arch}-{release}.tar.xz"),
+        "Zig tarball filename does not match version {release} and target {target}"
+    );
+    let filename = filename.to_owned();
     let digest = artifact
         .get("shasum")
         .and_then(serde_json::Value::as_str)
         .with_context(|| format!("Zig {version} {target} entry has no shasum"))?;
-    Ok((url, parse_sha256_digest(digest, "Zig release index")?))
+    Ok(ZigArtifact {
+        url,
+        filename,
+        checksum: parse_sha256_digest(digest, "Zig release index")?,
+    })
+}
+
+async fn fetch_publisher_signature(archive_url: &reqwest::Url) -> Result<Signature> {
+    let mut url = archive_url.clone();
+    url.set_path(&format!("{}.minisig", archive_url.path()));
+    let bytes = tokio::time::timeout(ZIG_SIGNATURE_TIMEOUT, async {
+        let response = fetch_public_download_with_timeout(
+            url.as_str(),
+            GITHUB_USER_AGENT,
+            Some(ZIG_SIGNATURE_TIMEOUT),
+        )
+        .await?
+        .error_for_status()?;
+        bounded_metadata_body_with_limit(response, ZIG_SIGNATURE_LIMIT).await
+    })
+    .await
+    .context("Zig Minisign signature request exceeded 30 seconds")??;
+    Ok(Signature::decode(std::str::from_utf8(&bytes)?)?)
+}
+
+fn verify_publisher_signature(
+    mut archive: impl Read,
+    signature: &Signature,
+    publisher_key: &str,
+    filename: &str,
+) -> Result<()> {
+    let public_key = PublicKey::from_base64(publisher_key)?;
+    let mut verifier = public_key.verify_stream(signature)?;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let size = archive.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        verifier.update(&buffer[..size]);
+    }
+    verifier.finalize()?;
+
+    // Zig signs the archive name in a tab-separated trusted comment.
+    let mut signed_filenames = signature
+        .trusted_comment()
+        .split('\t')
+        .filter_map(|field| field.strip_prefix("file:"));
+    anyhow::ensure!(
+        signed_filenames.next() == Some(filename) && signed_filenames.next().is_none(),
+        "Zig signature does not name the requested archive {filename}"
+    );
+    Ok(())
 }
 
 /// Extract a Zig tarball into staging and normalize the layout to
@@ -287,29 +397,65 @@ fn make_staged_executable(_path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    const FIXTURE_VERSION: &str = "0.15.1";
+    const FIXTURE_FILENAME: &str = "zig-x86_64-linux-0.15.1.tar.xz";
+    const FIXTURE_KEY: &str = "RWRPTUcgdGVzdAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4";
+    // The two Minisign comments bind the same synthetic tarball to their respective fixture targets.
+    const FIXTURE_ARCHIVE: &str = concat!(
+        "/Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4Cf/AJ5dAD0aSRWh7TSNYdFeElIW1LEdCRb74NyRGd9z8lV92RbQBvZ1dummaJVlOfQ2U2DR9ZIyk2Ydk",
+        "XE7OeHUebxCUzt4KLMfX9vzuh/fx9KVc+wADLkR/m+XBy4sxQxnKthBZQzrK0/EGR9iHxaaSoLYoaRW9Q3hTvVWLth/sfAcn9xuvsiU07GMGJibV",
+        "yhM4RAW1OrGSc8tWcG2l9KSDVEAAAAAwPzgv2UHAtsAAboBgFAAAPVVgcSxxGf7AgAAAAAEWVo=",
+    );
+
+    fn fixture_signature(target: &str) -> String {
+        let signed_comment = match target {
+            "x86_64-linux" => {
+                "rDN50ylXkKZ/ez+CpLa6wPVG3pwznpyu+QgdJVS4shkUmzLdKhetN26SSyg7m3Cq7VEfDNbpVCkaCtBevV+8Bg=="
+            }
+            "aarch64-linux" => {
+                "TqTxCZhWqoM1D5k3pBn5B3JDuH9pkpTqNcr9vJFgCTROQenLK11zNm4eYLOeNd9brvZkXEsworPF3Qh335pkDw=="
+            }
+            _ => panic!("No Zig signing fixture for {target}"),
+        };
+        format!(
+            "untrusted comment: OMG synthetic fixture\n\
+            RURPTUcgdGVzdEzZ07EFTo69+keUSEF3UcMKolJ2Ne7N7LbU8rf3JZjiOzw7RaQ4hqfOtSGY8kV41naO1jkwif/q/GNbPUe/wwA=\n\
+            trusted comment: timestamp:1760000000\tfile:zig-{target}-{FIXTURE_VERSION}.tar.xz\thashed\n\
+            {signed_comment}\n"
+        )
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires the isolated fixed-public TLS native fixture"]
     async fn native_public_install_preserves_authenticated_download_boundary() {
-        use super::super::test_archive::{PublicationFixture, tar_xz_entries};
+        use super::super::test_archive::PublicationFixture;
         use sha2::{Digest as _, Sha256};
 
-        let version = "0.15.0";
-        let archive = tar_xz_entries(
-            "zig",
-            &[
-                ("zig", b"fixture launcher"),
-                ("lib/owned.data", b"complete Zig implementation"),
-            ],
-        )
-        .unwrap();
+        let version = FIXTURE_VERSION;
+        let archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
         let target = zig_target().unwrap();
         let path = format!("/download/{version}/zig-{target}-{version}.tar.xz");
-        let metadata = serde_json::to_vec(&serde_json::json!({version:{target:{
-            "tarball":format!("https://ziglang.org{path}"),"shasum":hex::encode(Sha256::digest(&archive))
-        }}})).unwrap();
+        let signature = fixture_signature(target);
+        let signature_path = format!("{path}.minisig");
+        let missing_version = "0.16.0";
+        let missing_path =
+            format!("/download/{missing_version}/zig-{target}-{missing_version}.tar.xz");
+        let missing_signature_path = format!("{missing_path}.minisig");
+        let checksum = hex::encode(Sha256::digest(&archive));
+        let metadata = serde_json::to_vec(&json!({
+            version: {target: {"tarball": format!("https://ziglang.org{path}"), "shasum": checksum}},
+            missing_version: {target: {"tarball": format!("https://ziglang.org{missing_path}"), "shasum": checksum}},
+        })).unwrap();
         super::super::test_https::fixed_public_routes(&[
             ("ziglang.org", "/download/index.json", &metadata),
+            ("ziglang.org", &missing_signature_path, b""),
+            ("ziglang.org", "/download/index.json", &metadata),
+            ("ziglang.org", &signature_path, signature.as_bytes()),
             ("ziglang.org", &path, &archive),
         ]);
 
@@ -318,7 +464,17 @@ mod tests {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
             client: download_client(),
+            publisher_key: FIXTURE_KEY,
         };
+        let error = manager
+            .install(missing_version)
+            .await
+            .expect_err("download must require a Minisign signature");
+        assert!(
+            format!("{error:#}").contains("Could not fetch the required Zig Minisign signature")
+        );
+        assert!(!fixture.versions.join(missing_version).exists());
+        fixture.assert_previous();
         manager
             .install(version)
             .await
@@ -344,14 +500,19 @@ mod tests {
         .expect("retain exact authenticated publisher authority")
         .verify(&installed)
         .expect("complete published tree matches its admission");
+        manager
+            .install("1.0.0")
+            .await
+            .expect("reuse the previously reviewed Zig installation without a new signature");
+        assert_eq!(
+            fixture.versions.join("current").canonicalize().unwrap(),
+            fixture.versions.join("1.0.0").canonicalize().unwrap()
+        );
     }
-
-    use super::*;
-    use serde_json::json;
 
     fn fixture_index() -> serde_json::Value {
         json!({
-            "master": {"version": "0.18.0-dev.1+abc", "x86_64-linux": {"tarball": "https://ziglang.org/builds/zig-x86_64-linux-master.tar.xz", "shasum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            "master": {"version": "0.18.0-dev.1+abc", "x86_64-linux": {"tarball": "https://ziglang.org/builds/zig-x86_64-linux-0.18.0-dev.1+abc.tar.xz", "shasum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
             "0.16.0": {"version": "0.16.0", "x86_64-linux": {"tarball": "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz", "shasum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
             "0.15.2": {"version": "0.15.2", "x86_64-linux": {"tarball": "https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz", "shasum": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},
         })
@@ -369,13 +530,41 @@ mod tests {
 
     #[test]
     fn index_artifact_resolves_url_and_validates_shasum() {
-        let (url, checksum) =
+        let artifact =
             index_artifact(&fixture_index(), "0.16.0", "x86_64-linux").expect("fixture artifact");
-        assert!(url.ends_with("zig-x86_64-linux-0.16.0.tar.xz"), "{url}");
+        assert_eq!(artifact.filename, "zig-x86_64-linux-0.16.0.tar.xz");
         assert_eq!(
-            checksum,
+            artifact.checksum,
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         );
+    }
+
+    #[test]
+    fn index_artifact_accepts_os_first_release_and_exact_development_names() {
+        let mut index = fixture_index();
+        index["0.14.0"] = json!({"x86_64-linux": {
+            "tarball": "https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz",
+            "shasum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        }});
+        for version in ["0.14.0", "master"] {
+            assert!(index_artifact(&index, version, "x86_64-linux").is_ok());
+        }
+    }
+
+    #[test]
+    fn index_artifact_rejects_archive_from_other_release_target_or_origin() {
+        let mut index = fixture_index();
+        for url in [
+            "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.15.2.tar.xz",
+            "https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz",
+            "https://example.com/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz",
+        ] {
+            index["0.16.0"]["x86_64-linux"]["tarball"] = json!(url);
+            assert!(
+                index_artifact(&index, "0.16.0", "x86_64-linux").is_err(),
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -383,6 +572,65 @@ mod tests {
         let index = fixture_index();
         assert!(index_artifact(&index, "9.9.9", "x86_64-linux").is_err());
         assert!(index_artifact(&index, "0.16.0", "mips-linux").is_err());
+    }
+
+    #[test]
+    fn publisher_signature_accepts_the_exact_archive() {
+        let archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
+        let signature = Signature::decode(&fixture_signature("x86_64-linux")).unwrap();
+        verify_publisher_signature(
+            archive.as_slice(),
+            &signature,
+            FIXTURE_KEY,
+            FIXTURE_FILENAME,
+        )
+        .expect("valid publisher signature and signed archive name");
+    }
+
+    #[test]
+    fn publisher_signature_rejects_the_wrong_key_and_changed_archive() {
+        let mut archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
+        let signature = Signature::decode(&fixture_signature("x86_64-linux")).unwrap();
+        assert!(
+            verify_publisher_signature(
+                archive.as_slice(),
+                &signature,
+                ZIG_MINISIGN_KEY,
+                FIXTURE_FILENAME
+            )
+            .is_err()
+        );
+        archive[0] ^= 1;
+        assert!(
+            verify_publisher_signature(
+                archive.as_slice(),
+                &signature,
+                FIXTURE_KEY,
+                FIXTURE_FILENAME
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn publisher_signature_rejects_replayed_and_changed_authenticated_filenames() {
+        let archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
+        let text = fixture_signature("x86_64-linux");
+        let other_filename = "zig-x86_64-linux-0.16.0.tar.xz";
+        let signature = Signature::decode(&text).unwrap();
+        let error =
+            verify_publisher_signature(archive.as_slice(), &signature, FIXTURE_KEY, other_filename)
+                .expect_err("a valid signature for another filename must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("does not name the requested archive")
+        );
+        let edited = Signature::decode(&text.replace(FIXTURE_FILENAME, other_filename)).unwrap();
+        assert!(
+            verify_publisher_signature(archive.as_slice(), &edited, FIXTURE_KEY, other_filename)
+                .is_err()
+        );
     }
 
     #[test]
@@ -405,6 +653,7 @@ mod tests {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
             client: download_client(),
+            publisher_key: FIXTURE_KEY,
         };
         let url = "https://ziglang.org/download/0.15.0/zig.tar.xz";
         assert!(
