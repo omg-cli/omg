@@ -27,10 +27,13 @@ if [[ "$run_status" == completed && "$conclusion" == success ]]; then
   echo "$label passed for $commit in run $run_id"
   exit 0
 fi
-if [[ "$run_status" != in_progress && "$run_status" != queued ]]; then
-  echo "::error::Latest $label run $run_id did not succeed: $run_status/$conclusion" >&2
-  exit 1
-fi
+case "$run_status" in
+  in_progress|queued|requested|waiting|pending) ;;
+  *)
+    echo "::error::Latest $label run $run_id did not succeed: $run_status/$conclusion" >&2
+    exit 1
+    ;;
+esac
 
 echo "Waiting for $label run $run_id on $commit"
 if ! gh run watch "$run_id" --repo "$repository" --exit-status; then
