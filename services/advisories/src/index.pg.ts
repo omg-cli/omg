@@ -5,6 +5,7 @@ import { pgSql } from "./pg";
 import { cachedRead } from "./cache";
 import { r2Raw } from "./raw-pack";
 import { scheduledPublisherFetcher } from "./publisher";
+import { NVD_RECONCILIATION_CRON, reconcileNvd } from "./nvd";
 import { RUNTIME_REFRESH_CRON, refreshScheduledRuntimes, type RuntimeRefreshEnvironment } from "./runtime-cron";
 
 type Environment = Omit<Env, "DB_BACKEND" | "HYPERDRIVE"> & RuntimeRefreshEnvironment & {
@@ -96,11 +97,19 @@ export default {
         context.waitUntil(
             (async () => {
                 const runtimeRefresh = event.cron === RUNTIME_REFRESH_CRON;
+                const nvd = event.cron === NVD_RECONCILIATION_CRON;
+                const route = nvd ? "cron:nvd" : runtimeRefresh ? "cron:runtime-refresh" : "cron:refresh";
 
-                const { sql, close } = openSql(env, runtimeRefresh ? "cron:runtime-refresh" : "cron:refresh", false);
+                const { sql, close } = openSql(env, route, false);
 
                 try {
                     const store = new Store(sql, r2Raw(env.RAW));
+
+                    if (nvd) {
+                        await reconcileNvd(store, fetch, event.scheduledTime);
+
+                        return;
+                    }
 
                     if (runtimeRefresh) {
                         await refreshScheduledRuntimes(env, store, event.scheduledTime);
