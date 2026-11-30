@@ -7,6 +7,7 @@ import { Version as RubyVersion } from "@renovatebot/ruby-semver/dist/ruby/versi
 import { boundedBody, cveId, cveUrl, date, decodeUtf8, isGitHubInstallationToken, object, parseCve, sha256, string } from "./domain";
 import { type Fetcher } from "./ingestion";
 import { type Store } from "./storage";
+import { GitHubCooldownActive, githubAwareFetch } from "./github-cooldown";
 
 const MINUTE = 60_000;
 const SOURCE_TTL = 30 * MINUTE;
@@ -151,8 +152,17 @@ class Sources {
         if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port ||
             !["raw.githubusercontent.com", "api.github.com", "codeload.github.com", "api.osv.dev", "builds.dotnet.microsoft.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].includes(parsed.hostname))
             throw new Error("unapproved runtime source origin");
-        return this.fetcher(url, { ...init, redirect: "manual", signal: this.signal,
-            headers: { "User-Agent": "omg-advisories/1.0", Accept: "application/json", ...(this.force ? { "Cache-Control": "no-cache" } : {}), ...init.headers } });
+        const headers = new Headers(init.headers);
+
+        if (!headers.has("User-Agent")) headers.set("User-Agent", "omg-advisories/1.0");
+
+        if (!headers.has("Accept")) headers.set("Accept", "application/json");
+
+        if (this.force && !headers.has("Cache-Control")) headers.set("Cache-Control", "no-cache");
+
+        return githubAwareFetch(this.fetcher, this.store.raw, url, {
+            ...init, headers, redirect: "manual", signal: this.signal,
+        }, this.now, this.credential !== undefined);
     }
     async json(url: string, init?: RequestInit, limit = SOURCE_BYTES): Promise<unknown> {
         const response = await this.response(url, init);
@@ -216,6 +226,12 @@ class Sources {
                 JSON.parse(incoming.raw);
                 if (incoming.revision !== null && (incoming.revision.length > 256 || /[\u0000-\u001f\u007f]/.test(incoming.revision))) throw new Error("invalid source revision");
             } catch (error) {
+                if (error instanceof GitHubCooldownActive) {
+                    if (!previous?.receipt.complete) this.assessment.gap(`${name} refresh deferred until GitHub's retry window ends`);
+
+                    return use(previous);
+                }
+
                 const message = error instanceof Error ? error.message : "unknown source failure";
                 const reason = text(this.credential ? message.replaceAll(this.credential, "[redacted]") : message, 160);
                 await this.store.writer(lease, owner).sql.batch([{
