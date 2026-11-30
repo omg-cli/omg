@@ -1594,9 +1594,15 @@ fn parse_eol_timestamp(eol_date: &str) -> Result<jiff::Timestamp> {
 
 /// Check end-of-life status for installed runtimes
 pub fn check_eol(_ctx: &CliContext) -> Result<()> {
+    check_eol_at(jiff::Timestamp::now(), crate::runtimes::probe_version).map(|_| ())
+}
+
+fn check_eol_at(
+    now: jiff::Timestamp,
+    probe_version: impl Fn(&str) -> Option<String>,
+) -> Result<usize> {
     println!("{} Checking runtime EOL status...\n", style::runtime("OMG"));
 
-    let now = jiff::Timestamp::now();
     // Loop-invariant warning window: a runtime within six calendar months of
     // its EOL date counts as "Ending Soon".
     let warning_ts = eol_warning_cutoff(now).context("Failed to compute EOL warning window")?;
@@ -1608,7 +1614,7 @@ pub fn check_eol(_ctx: &CliContext) -> Result<()> {
     let mut unknown = 0;
 
     for runtime in &runtimes {
-        if let Some(version) = crate::runtimes::probe_version(runtime) {
+        if let Some(version) = probe_version(runtime) {
             detected += 1;
             let installed_components = version_components(&version);
             let Some(entry) = crate::runtimes::eol::find_eol_entry(runtime, &installed_components)
@@ -1669,7 +1675,7 @@ pub fn check_eol(_ctx: &CliContext) -> Result<()> {
 
     println!("\n{} Data source: endoflife.date", style::dim("ℹ"));
 
-    Ok(())
+    Ok(issues)
 }
 
 fn print_vulnerability_summary(total: usize, high: usize) {
@@ -2526,6 +2532,16 @@ mod tests {
         let go = version_components("1.30.1");
         assert!(go.starts_with(&[1, 30][..]));
         assert!(!go.starts_with(&[1, 3][..]));
+    }
+
+    #[test]
+    fn check_eol_counts_runtimes_ending_within_the_warning_window() -> Result<()> {
+        let node = |runtime: &str| (runtime == "node").then(|| "16.1.0".to_owned());
+
+        assert_eq!(check_eol_at("2022-11-01T00:00:00Z".parse()?, node)?, 0);
+        assert_eq!(check_eol_at("2023-06-01T00:00:00Z".parse()?, node)?, 1);
+        assert_eq!(check_eol_at("2023-10-01T00:00:00Z".parse()?, node)?, 1);
+        Ok(())
     }
 
     #[test]
