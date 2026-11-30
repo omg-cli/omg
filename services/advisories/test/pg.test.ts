@@ -21,7 +21,7 @@ describe("translateSqlForPostgres", () => {
         const sql =
             "SELECT b.cve_id FROM json_each(?) j CROSS JOIN baseline_member b ON b.session_id=? AND b.cve_id=json_extract(j.value,'$.id') WHERE b.payload_sha256<>json_extract(j.value,'$.hash') LIMIT 1";
         expect(translateSqlForPostgres(sql)).toBe(
-            "SELECT b.cve_id FROM jsonb_array_elements($1::jsonb) AS j(value) CROSS JOIN baseline_member b ON b.session_id=$2 AND b.cve_id=(j.value->>'id') WHERE b.payload_sha256<>(j.value->>'hash') LIMIT 1",
+            "SELECT b.cve_id FROM jsonb_array_elements($1::text::jsonb) AS j(value) CROSS JOIN baseline_member b ON b.session_id=$2 AND b.cve_id=(j.value->>'id') WHERE b.payload_sha256<>(j.value->>'hash') LIMIT 1",
         );
     });
 
@@ -29,7 +29,7 @@ describe("translateSqlForPostgres", () => {
         const sql =
             "INSERT INTO baseline_member(session_id,cve_id,payload_sha256) SELECT ?,json_extract(value,'$.id'),json_extract(value,'$.hash') FROM json_each(?) WHERE 1 ON CONFLICT(session_id,cve_id) DO NOTHING";
         expect(translateSqlForPostgres(sql)).toBe(
-            "INSERT INTO baseline_member(session_id,cve_id,payload_sha256) SELECT $1,(_je.value->>'id'),(_je.value->>'hash') FROM jsonb_array_elements($2::jsonb) AS _je(value) WHERE true ON CONFLICT(session_id,cve_id) DO NOTHING",
+            "INSERT INTO baseline_member(session_id,cve_id,payload_sha256) SELECT $1,(_je.value->>'id'),(_je.value->>'hash') FROM jsonb_array_elements($2::text::jsonb) AS _je(value) WHERE true ON CONFLICT(session_id,cve_id) DO NOTHING",
         );
     });
 
@@ -37,7 +37,7 @@ describe("translateSqlForPostgres", () => {
         const sql =
             "INSERT INTO kev_annotation(cve_id,payload_json,catalog_sha256) SELECT json_extract(value,'$.cveID'),value,? FROM json_each(?)";
         expect(translateSqlForPostgres(sql)).toBe(
-            "INSERT INTO kev_annotation(cve_id,payload_json,catalog_sha256) SELECT (_je.value->>'cveID'),_je.value::text,$1 FROM jsonb_array_elements($2::jsonb) AS _je(value)",
+            "INSERT INTO kev_annotation(cve_id,payload_json,catalog_sha256) SELECT (_je.value->>'cveID'),_je.value::text,$1 FROM jsonb_array_elements($2::text::jsonb) AS _je(value)",
         );
     });
 });
