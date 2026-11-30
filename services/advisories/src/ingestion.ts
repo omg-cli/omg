@@ -5,35 +5,42 @@ import {
     parseArch,
     parseKev,
     sha256,
-    object,
     string,
-    date,
     type Feed,
 } from "./domain";
 import { Store, type Command } from "./storage";
-import { deltaBatch } from "./delta";
+import { deltaBatch, readDeltaCursor } from "./delta";
+
 export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
+
 export async function ingestCveGroups<T extends { id: string }>(
     records: readonly T[],
     ingest: (record: T) => Promise<void>,
 ) {
     const byId = new Map<string, T[]>();
+
     for (const record of records) {
         const group = byId.get(record.id);
+
         if (group) group.push(record);
         else byId.set(record.id, [record]);
     }
+
     const groups = [...byId.values()];
+
     for (let start = 0; start < groups.length; start += 4) {
         const outcomes = await Promise.allSettled(
             groups.slice(start, start + 4).map(async (group) => {
                 for (const record of group) await ingest(record);
             }),
         );
+
         const failed = outcomes.find((outcome) => outcome.status === "rejected");
+
         if (failed) throw failed.reason;
     }
 }
+
 export async function upstream(
     url: string,
     etag: string | null,
@@ -44,10 +51,13 @@ export async function upstream(
         redirect: "manual",
         signal: AbortSignal.timeout(20_000),
     });
+
     if (response.status !== 304 && !response.ok)
         throw new Error(`upstream HTTP ${response.status}`);
+
     return response;
 }
+
 export async function refreshSnapshot(
     store: Store,
     source: "arch" | "kev",
@@ -55,8 +65,10 @@ export async function refreshSnapshot(
     now: string,
 ) {
     const checkpoint = await store.checkpoint(source);
+
     if (!checkpoint) throw new Error("missing migration");
     const response = await upstream(SOURCES[source], checkpoint.etag, fetcher);
+
     if (response.status === 304) {
         if (!checkpoint.object_key)
             throw new Error("304 without stored snapshot");
@@ -66,11 +78,15 @@ export async function refreshSnapshot(
                 values: [now, source],
             },
         ]);
+
         return;
     }
+
     const raw = await boundedBody(response.body, LIMITS.feed);
     const revision = source === "arch" ? now : parseKev(raw).revision;
+
     if (source === "arch") parseArch(raw);
+
     if (
         source === "kev" &&
         checkpoint.revision &&
@@ -79,10 +95,13 @@ export async function refreshSnapshot(
         throw new Error("KEV revision rollback");
     const hash = await sha256(raw);
     const key = `${source}/${hash}.json`;
+
     if (checkpoint.payload_sha256 !== hash) await store.raw.put(key, raw);
     const annotations: Command[] = [];
+
     if (source === "kev" && checkpoint.payload_sha256 !== hash) {
         const entries = JSON.stringify(parseKev(raw).entries);
+
         if (new TextEncoder().encode(entries).byteLength > 1_900_000)
             throw new Error("KEV annotations exceed D1 string budget");
         annotations.push(
@@ -93,6 +112,7 @@ export async function refreshSnapshot(
             },
         );
     }
+
     await store.sql.batch([
         ...annotations,
         {
@@ -109,6 +129,7 @@ export async function refreshSnapshot(
         },
     ]);
 }
+
 export async function refreshCves(
     store: Store,
     fetcher: Fetcher,
@@ -116,12 +137,15 @@ export async function refreshCves(
     batchSize = LIMITS.deltaRecords,
 ) {
     const checkpoint = await store.checkpoint("cve");
+
     if (!checkpoint) throw new Error("missing migration");
+
     const response = await upstream(
         SOURCES.cve,
         checkpoint.complete ? checkpoint.etag : null,
         fetcher,
     );
+
     if (response.status === 304) {
         await store.sql.batch([
             {
@@ -129,20 +153,18 @@ export async function refreshCves(
                 values: [now, "cve"],
             },
         ]);
+
         return;
     }
-    let cursor: { event: string; offset: number } | null = null;
-    if (checkpoint.cursor) {
-        const parsed = object(JSON.parse(checkpoint.cursor));
-        cursor = { event: date(parsed.event), offset: Number(parsed.offset) };
-        if (!Number.isSafeInteger(cursor.offset) || cursor.offset < 0)
-            throw new Error("invalid cursor");
-    }
-    const { batch, caughtUp } = await deltaBatch(
+
+    const cursor = checkpoint.cursor ? readDeltaCursor(checkpoint.cursor) : null;
+
+    const { batch, caughtUp, nextCursor } = await deltaBatch(
         response.body,
         cursor,
         batchSize,
     );
+
     await ingestCveGroups(batch.map(({ item }) => item), async (item) => {
         const record = await upstream(item.url, null, fetcher);
         await store.cve(
@@ -151,15 +173,11 @@ export async function refreshCves(
             item.id,
         );
     });
-    const last = batch.at(-1);
-    const nextCursor = last
-        ? JSON.stringify({ event: last.item.event, offset: last.offset })
-        : checkpoint.cursor;
     await store.sql.batch([
         {
             sql: "UPDATE source_checkpoint SET cursor=?,checked_at=?,fetched_at=?,etag=?,complete=?,error=NULL WHERE source=?",
             values: [
-                nextCursor,
+                nextCursor ? JSON.stringify(nextCursor) : checkpoint.cursor,
                 now,
                 now,
                 caughtUp ? response.headers.get("etag") : null,
@@ -169,6 +187,7 @@ export async function refreshCves(
         },
     ]);
 }
+
 export async function refreshSource(
     store: Store,
     source: Feed,
@@ -177,6 +196,7 @@ export async function refreshSource(
     batchSize = LIMITS.deltaRecords,
 ): Promise<boolean> {
     const owner = crypto.randomUUID();
+
     if (!(await store.lease(source, owner, now))) return false;
     const writer = store.writer(source, owner);
     await writer.sql.batch([
@@ -185,6 +205,7 @@ export async function refreshSource(
             values: [owner, source, now],
         },
     ]);
+
     try {
         if (source === "cve")
             await refreshCves(writer, fetcher, now, batchSize);
@@ -200,6 +221,7 @@ export async function refreshSource(
             error instanceof Error
                 ? error.message.slice(0, 200)
                 : "ingestion failed";
+
         await writer.sql.batch([
             {
                 sql: "UPDATE source_checkpoint SET error=?,complete=0 WHERE source=?",
@@ -220,8 +242,10 @@ export async function refreshSource(
     } finally {
         await store.release(source, owner);
     }
+
     return true;
 }
+
 export async function refresh(
     store: Store,
     fetcher: Fetcher,
@@ -231,6 +255,7 @@ export async function refresh(
     for (const source of ["arch", "kev", "cve"] satisfies Feed[]) {
         await refreshSource(store, source, fetcher, now, batchSize);
     }
+
     await store.sql.batch([
         {
             sql: "DELETE FROM ingestion_run WHERE started_at < ?",
@@ -240,8 +265,10 @@ export async function refresh(
         },
     ]);
 }
-export function parseBatch(value: unknown, maximum = LIMITS.records): string[] {
-    const batch = object(value);
+
+type IngestEnvelope = ReturnType<typeof import("./domain").object>;
+
+export function parseBatch(batch: IngestEnvelope, maximum = LIMITS.records): string[] {
     if (
         batch.source !== "cve" ||
         !Array.isArray(batch.records) ||
@@ -249,5 +276,6 @@ export function parseBatch(value: unknown, maximum = LIMITS.records): string[] {
         batch.records.length > maximum
     )
         throw new Error("invalid ingest batch");
+
     return batch.records.map((item) => string(item));
 }

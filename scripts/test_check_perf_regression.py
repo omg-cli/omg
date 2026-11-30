@@ -27,6 +27,7 @@ def run_gate(
     current_status_ms: float | None = None,
     current_status_stddev_ms: float | None = None,
     status_samples: int | None = None,
+    search_overrides: dict[str, object] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -50,6 +51,8 @@ def run_gate(
             search_result["stddev"] = current_search_stddev_ms / 1000
         if search_samples is not None:
             search_result["times"] = [current_search_ms / 1000] * search_samples
+        if search_overrides is not None:
+            search_result.update(search_overrides)
         results: list[dict[str, object]] = [search_result]
         if current_pacman_ms is not None:
             pacman_result: dict[str, object] = {
@@ -90,6 +93,33 @@ def run_gate(
 
 
 class PerformanceRegressionGateTests(unittest.TestCase):
+    def test_out_of_range_baseline_reports_invalid_input_without_traceback(self) -> None:
+        result = run_gate(
+            baseline_search_ms=10**400,
+            baseline_speedup=None,
+            current_search_ms=9.4,
+            current_pacman_ms=None,
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Invalid baseline search time", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_malformed_variance_cannot_hide_an_absolute_regression(self) -> None:
+        for evidence in ({"stddev": 1e308}, {"stddev": 0.02, "times": ["invalid"] * 15}):
+            with self.subTest(evidence=evidence):
+                result = run_gate(
+                    baseline_search_ms=6.4,
+                    baseline_speedup=None,
+                    current_search_ms=9.4,
+                    current_pacman_ms=None,
+                    search_samples=15,
+                    search_overrides=evidence,
+                )
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("PERFORMANCE REGRESSION DETECTED", result.stdout)
+
     def test_shared_runner_slowdown_passes_when_control_ratio_is_stable(self) -> None:
         result = run_gate(
             baseline_search_ms=6.4,
