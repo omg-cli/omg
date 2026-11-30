@@ -1,7 +1,23 @@
 import { test, expect } from "bun:test";
 import { deltaBatch } from "../src/delta";
 import { cveUrl } from "../src/domain";
+
+test("preserves a parse error when canceling the delta stream fails", async () => {
+    const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"wrong":{}}'));
+        },
+        cancel() {
+            throw new Error("transport cleanup failed");
+        },
+    });
+
+    await expect(deltaBatch(body, null)).rejects.toThrow("invalid delta root");
+    expect(body.locked).toBe(false);
+});
+
 const time = "2026-11-13T01:00:00.000Z";
+
 function event(ids: string[]) {
     return {
         fetchTime: time,
@@ -15,25 +31,32 @@ function event(ids: string[]) {
         error: [],
     };
 }
+
 test("streamed delta drains oversized events across bounded checkpoint batches", async () => {
     const raw = JSON.stringify([
         event(Array.from({ length: 10 }, (_, i) => `CVE-2026-${1234 + i}`)),
     ]);
+
     const one = await deltaBatch(new Response(raw).body, null);
     expect(one.batch.length).toBe(4);
     expect(one.caughtUp).toBe(false);
     const last = one.batch.at(-1);
+
     if (!last) throw new Error("missing batch");
+
     const two = await deltaBatch(new Response(raw).body, {
         event: time,
         offset: last.offset,
     });
+
     expect(two.batch[0]?.item.id).toBe("CVE-2026-1238");
     expect(two.caughtUp).toBe(false);
+
     const three = await deltaBatch(new Response(raw).body, {
         event: time,
         offset: 8,
     });
+
     expect(three.batch.length).toBe(2);
     expect(three.caughtUp).toBe(true);
 });
