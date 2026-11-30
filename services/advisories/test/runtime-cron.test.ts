@@ -31,7 +31,12 @@ test("exchanges a locally signed short-lived JWT only for the configured install
         expect(url).toBe("https://api.github.com/app/installations/1234/access_tokens");
         expect(init?.method).toBe("POST");
         expect(init?.redirect).toBe("manual");
-        const bearer = new Headers(init?.headers).get("authorization")?.slice(7);
+        expect(init?.body).toBe(JSON.stringify({ permissions: { contents: "read" } }));
+        const headers = new Headers(init?.headers);
+
+        expect(headers.get("user-agent")).toBe("OMG-Advisory-Intake");
+        expect(headers.get("content-type")).toBe("application/json");
+        const bearer = headers.get("authorization")?.slice(7);
         const [header, claims, signature] = bearer?.split(".") ?? [];
 
         if (!header || !claims || !signature) throw new Error("expected signed JWT");

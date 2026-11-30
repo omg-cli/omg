@@ -53,8 +53,14 @@ export async function mintRuntimeRefreshToken(
 
     const response = await fetcher(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28" },
+        headers: {
+            Authorization: `Bearer ${jwt}`,
+            Accept: "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "OMG-Advisory-Intake",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        body: JSON.stringify({ permissions: { contents: "read" } }),
         redirect: "manual",
         signal: AbortSignal.timeout(10_000),
     });
