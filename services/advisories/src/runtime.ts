@@ -4,7 +4,7 @@ import { parse as parseToml } from "smol-toml";
 import { ZipReader, Uint8ArrayReader } from "@zip.js/zip.js/lib/zip-core-native.js";
 import { Requirement as RubyRequirement } from "@renovatebot/ruby-semver/dist/ruby/requirement.js";
 import { Version as RubyVersion } from "@renovatebot/ruby-semver/dist/ruby/version.js";
-import { boundedBody, cveId, cveUrl, date, decodeUtf8, isGitHubInstallationToken, object, parseCve, sha256, string } from "./domain";
+import { boundedBody, cveId, cveServicesUrl, cveUrl, date, decodeUtf8, isGitHubInstallationToken, object, parseCve, sha256, string } from "./domain";
 import { type Fetcher } from "./ingestion";
 import { type Store } from "./storage";
 import { GitHubCooldownActive, githubAwareFetch } from "./github-cooldown";
@@ -144,13 +144,13 @@ class Assessment {
 class Sources {
     readonly signal = AbortSignal.timeout(25_000);
     private requests = 0;
-    constructor(readonly store: Store, readonly fetcher: Fetcher, readonly now: string, readonly force: boolean, readonly assessment: Assessment, private readonly credential?: string) {}
+    constructor(readonly store: Store, readonly fetcher: Fetcher, readonly now: string, readonly force: boolean, readonly assessment: Assessment, private readonly credential?: string, private readonly trustedRefresh = false) {}
     async response(url: string, init: RequestInit = {}): Promise<Response> {
         if (++this.requests > 768) throw new Error("runtime source request budget exceeded");
         this.signal.throwIfAborted();
         const parsed = new URL(url);
         if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port ||
-            !["raw.githubusercontent.com", "api.github.com", "codeload.github.com", "api.osv.dev", "builds.dotnet.microsoft.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].includes(parsed.hostname))
+            !["raw.githubusercontent.com", "api.github.com", "codeload.github.com", "api.osv.dev", "builds.dotnet.microsoft.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "cveawg.mitre.org"].includes(parsed.hostname))
             throw new Error("unapproved runtime source origin");
         const headers = new Headers(init.headers);
 
@@ -160,8 +160,10 @@ class Sources {
 
         if (this.force && !headers.has("Cache-Control")) headers.set("Cache-Control", "no-cache");
 
+        const signal = init.signal ? AbortSignal.any([this.signal, init.signal]) : this.signal;
+
         return githubAwareFetch(this.fetcher, this.store.raw, url, {
-            ...init, headers, redirect: "manual", signal: this.signal,
+            ...init, headers, redirect: "manual", signal,
         }, this.now, this.credential !== undefined);
     }
     async json(url: string, init?: RequestInit, limit = SOURCE_BYTES): Promise<unknown> {
@@ -207,7 +209,8 @@ class Sources {
         let previous = await stored(cached);
         const scheduledGitHubSource = key.startsWith("ghsa:") || ["python:psf", "rust:components", "ruby:mri", "java:temurin-vdr"].includes(key);
         const hasReviewHeadroom = previous !== null && Date.parse(this.now) - Date.parse(previous.receipt.checked_at) < SOURCE_TTL - SOURCE_REVIEW_HEADROOM;
-        if (!this.credential && scheduledGitHubSource && previous?.receipt.complete && (!this.force || hasReviewHeadroom)) return use(previous);
+
+        if (!this.trustedRefresh && scheduledGitHubSource && previous?.receipt.complete && (!this.force || hasReviewHeadroom)) return use(previous);
         const age = cached ? Date.parse(this.now) - Date.parse(cached.checked_at) : Infinity;
         if (!this.force && age >= 0 && age < (cached?.error ? MINUTE : SOURCE_TTL)) return use(previous);
         const lease = `runtime:${await sha256(cacheKey)}`, owner = crypto.randomUUID();
@@ -407,11 +410,24 @@ async function osv(identity: RuntimeIdentity, sources: Sources, result: Assessme
 
 async function github(identity: RuntimeIdentity, sources: Sources, result: Assessment, repo: string, knownNames: string[], completeAuthority = true, components: Map<string, string> | null = null) {
     const url = `https://api.github.com/repos/${repo}/security-advisories`;
-    const loaded = await sources.read(`ghsa:${repo}`, `${repo} publisher advisories`, url, async () => {
+
+    const loaded = await sources.read(`ghsa:${repo}`, `${repo} publisher advisories`, url, async (previous) => {
         const rows: unknown[] = [], ids = new Set<string>();
         let bytes = 2;
+        let etag: string | null = null;
+
         for (let page = 1; page <= 20; page++) {
-            const batch = array(await sources.json(`${url}?per_page=100&page=${page}`), 100);
+            const pageUrl = `${url}?per_page=100&page=${page}`;
+            const etagToCheck = page === 1 && previous?.revision && array(JSON.parse(previous.raw)).length < 100 ? previous.revision : null;
+            const response = await sources.response(pageUrl, etagToCheck ? { headers: { "If-None-Match": etagToCheck } } : {});
+
+            if (response.status === 304 && etagToCheck && previous) return { ...previous, complete: true };
+
+            if (response.status !== 200) throw await sources.failure(response, pageUrl);
+
+            if (page === 1) etag = response.headers.get("etag");
+
+            const batch = array(JSON.parse(await boundedBody(response.body, SOURCE_BYTES)), 100);
             for (const value of batch) {
                 const row = object(value), id = findingId(row.ghsa_id);
                 if (ids.has(id)) throw new Error("duplicate publisher advisory across pages");
@@ -419,7 +435,8 @@ async function github(identity: RuntimeIdentity, sources: Sources, result: Asses
                 if (bytes > SOURCE_BYTES) throw new Error("publisher paginated source exceeds limit");
                 ids.add(id); rows.push(row);
             }
-            if (batch.length < 100) return { raw: JSON.stringify(rows.sort((a, b) => string(object(a).ghsa_id).localeCompare(string(object(b).ghsa_id)))), revision: null, complete: true };
+
+            if (batch.length < 100) return { raw: JSON.stringify(rows.sort((a, b) => string(object(a).ghsa_id).localeCompare(string(object(b).ghsa_id)))), revision: page === 1 ? etag : null, complete: true };
         }
         throw new Error("publisher advisory pagination budget exceeded");
     });
@@ -580,6 +597,30 @@ function cveState(payload: unknown, selected: RuntimeIdentity, dotnet?: DotnetCo
     }
     return affected ? "affected" : !matchedProduct || unknown ? "unknown" : "unaffected";
 }
+
+async function indexedCvePayload(sources: Sources, id: string, indexed: Map<string, { payload_raw: string; payload_sha256: string }>) {
+    const saved = indexed.get(id);
+
+    if (saved && await sha256(saved.payload_raw) === saved.payload_sha256) {
+        const record = parseCve(saved.payload_raw, id);
+
+        if (record.supported) return record.payload;
+    }
+
+    for (const url of [cveUrl(id), cveServicesUrl(id)]) {
+        try {
+            const payload = await sources.json(url, { signal: AbortSignal.timeout(4_000) }, 1024 * 1024);
+            const parsed = parseCve(JSON.stringify(payload), id);
+
+            if (parsed.supported) return payload;
+        } catch {
+            sources.signal.throwIfAborted();
+        }
+    }
+
+    throw new Error("authoritative CVE record unavailable");
+}
+
 async function cveRecords(sources: Sources, result: Assessment, ids: string[]) {
     const allIds = [...new Set(ids.map(cveId))].sort();
     const chosen = allIds.slice(0, 512);
@@ -588,14 +629,21 @@ async function cveRecords(sources: Sources, result: Assessment, ids: string[]) {
         const records: Record<string, unknown> = previous ? object(JSON.parse(previous.raw)) : {};
         let bytes = new TextEncoder().encode(JSON.stringify(records)).length;
         let failures = allIds.length - chosen.length;
+        const checkpoint = sources.store.sql.inlinePayloads ? await sources.store.checkpoint("cve") : null;
+
+        const liveIndex = checkpoint?.complete && checkpoint.bootstrap_complete && !checkpoint.error && checkpoint.checked_at &&
+            checkpoint.checked_at <= sources.now && Date.parse(sources.now) - Date.parse(checkpoint.checked_at) < SOURCE_TTL;
+
         for (let start = 0; start < chosen.length; start += 8) {
             const batch = chosen.slice(start, start + 8);
-            const outcomes = await Promise.allSettled(batch.map(async (id) => {
-                const payload = await sources.json(cveUrl(id), undefined, 1024 * 1024);
-                const parsed = parseCve(JSON.stringify(payload), id);
-                if (!parsed.supported) throw new Error("unsupported CVE schema");
-                return { id, payload };
-            }));
+
+            const stored = liveIndex ? await sources.store.sql.all<{ id: string; payload_raw: string; payload_sha256: string }>(
+                `SELECT id,payload_raw,payload_sha256 FROM source_record WHERE supported=1 AND payload_raw IS NOT NULL AND id IN (${batch.map(() => "?").join(",")})`,
+                batch,
+            ) : [];
+
+            const indexed = new Map(stored.map(row => [row.id, row]));
+            const outcomes = await Promise.allSettled(batch.map(async (id) => ({ id, payload: await indexedCvePayload(sources, id, indexed) })));
             for (const outcome of outcomes) {
                 if (outcome.status === "fulfilled") {
                     const { id, payload } = outcome.value;
@@ -787,6 +835,11 @@ export async function refreshRuntime(input: unknown, store: Store, now: string, 
     const runtime = runtimeName(string(body.runtime));
     const token = body.github_token;
     if (!isGitHubInstallationToken(token)) throw new Error("invalid ephemeral GitHub installation token");
+
+    return refreshRuntimeProfile(runtime, store, now, fetcher, token);
+}
+
+export async function refreshRuntimeProfile(runtime: Runtime, store: Store, now: string, fetcher: Fetcher, token?: string) {
     let version: string, sourceUrl: string;
     switch (runtime) {
         case "python": version = "3.12.14"; sourceUrl = "https://github.com/psf/advisory-database/tree/main"; break;
@@ -811,7 +864,8 @@ export async function refreshRuntime(input: unknown, store: Store, now: string, 
     const authenticated: Fetcher = (url, init = {}) => {
         const target = new URL(url), headers = new Headers(init.headers);
         headers.delete("authorization");
-        if (target.origin === "https://api.github.com") {
+
+        if (token && target.origin === "https://api.github.com") {
             if (target.username || target.password || !approved.has(target.pathname) || (init.method ?? "GET") !== "GET")
                 throw new Error("invalid authenticated source request");
             headers.set("Authorization", `Bearer ${token}`);
@@ -820,17 +874,17 @@ export async function refreshRuntime(input: unknown, store: Store, now: string, 
     };
     const url = new URL(`https://advisories.invalid/v1/runtimes/${runtime}`);
     url.search = new URLSearchParams({ vendor: VENDORS[runtime], version, os: "linux", arch: "x86_64" }).toString();
-    const report = await runtimeReport(url, store, now, authenticated, true, token);
+    const report = await runtimeReport(url, store, now, authenticated, true, token, true);
     const refreshed = report.sources.some((source) => source.url === sourceUrl) && report.sources.every((source) => source.complete) &&
         !report.gaps.some((gap) => gap.startsWith("Runtime evidence could not be established") || gap.includes("refresh failed") || gap.includes("refresh is already in progress"));
     return { schema_version: 1, runtime, refreshed, coverage: report.coverage, checked_at: report.checked_at, sources: report.sources, gaps: report.gaps };
 }
 
-export async function runtimeReport(url: URL, store: Store, now: string, fetcher: Fetcher, force = false, credential?: string) {
+export async function runtimeReport(url: URL, store: Store, now: string, fetcher: Fetcher, force = false, credential?: string, trustedRefresh = false) {
     const selected = identity(url);
     date(now);
     const result = new Assessment();
-    const sources = new Sources(store, fetcher, now, force, result, credential);
+    const sources = new Sources(store, fetcher, now, force, result, credential, trustedRefresh);
     if (selected.vendor !== VENDORS[selected.runtime]) result.gap(`Vendor mapping is not established; expected ${VENDORS[selected.runtime]} for ${selected.runtime}`);
     else if (!valid(selected.version) && !(["java", "erlang"].includes(selected.runtime) && numeric(selected.version.split("+")[0] ?? "")))
         result.gap("Exact upstream runtime release identity is unresolved; aliases and unsupported version forms cannot establish applicability");

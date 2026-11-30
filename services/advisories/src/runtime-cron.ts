@@ -1,6 +1,6 @@
 import { boundedBody, date, isGitHubInstallationToken, object } from "./domain";
 import { type Fetcher } from "./ingestion";
-import { refreshRuntime } from "./runtime";
+import { refreshRuntimeProfile } from "./runtime";
 import { type Store } from "./storage";
 
 export const RUNTIME_REFRESH_CRON = "2-57/5 * * * *";
@@ -9,7 +9,7 @@ const GROUPS = [
     ["java", "zig", "swift"],
     ["python", "erlang", "deno"],
     ["rust", "ruby", "bun", "php"],
-];
+] as const;
 
 const fetchUpstream: Fetcher = (url, init) => fetch(url, init);
 
@@ -78,29 +78,30 @@ export async function refreshScheduledRuntimes(
     const { ADVISORIES_GITHUB_APP_CLIENT_ID: clientId, ADVISORIES_GITHUB_APP_INSTALLATION_ID: installationId,
         ADVISORIES_GITHUB_APP_PRIVATE_KEY: key } = env;
 
-    if (!clientId && !installationId && !key) return;
+    let token: string | undefined;
 
-    if (!clientId || !installationId || !key) {
+    if (clientId && installationId && key) {
+        try {
+            token = await mintRuntimeRefreshToken(clientId, installationId, key, new Date(), fetcher);
+        } catch {
+            console.error(JSON.stringify({ event: "advisory_runtime_cron_token_failed" }));
+        }
+    } else if (clientId || installationId || key) {
         console.error(JSON.stringify({ event: "advisory_runtime_cron_incomplete_configuration" }));
-
-        return;
-    }
-
-    let token: string;
-
-    try {
-        token = await mintRuntimeRefreshToken(clientId, installationId, key, new Date(), fetcher);
-    } catch {
-        console.error(JSON.stringify({ event: "advisory_runtime_cron_token_failed" }));
-
-        return;
     }
 
     for (const runtime of runtimeRefreshBatch(scheduledTime)) {
-        try {
-            const result = await refreshRuntime({ runtime, github_token: token }, store, new Date().toISOString(), fetcher);
+        if (!token && runtime !== "python" && runtime !== "erlang") continue;
 
-            if (!result.refreshed) console.warn(JSON.stringify({ event: "advisory_runtime_cron_incomplete", runtime }));
+        try {
+            const checkedAt = new Date().toISOString();
+            const result = await refreshRuntimeProfile(runtime, store, checkedAt, fetcher, token);
+            const checked = result.refreshed && result.sources.every(source => source.checked_at === checkedAt);
+            const event = checked ? "advisory_runtime_cron_complete" : "advisory_runtime_cron_incomplete";
+            const evidence = JSON.stringify({ event, runtime, scheduled_at: new Date(scheduledTime).toISOString(), sources: result.sources.map(source => ({ name: source.name, complete: source.complete, checked_at: source.checked_at })) });
+
+            if (checked) console.info(evidence);
+            else console.warn(evidence);
         } catch {
             console.error(JSON.stringify({ event: "advisory_runtime_cron_failed", runtime }));
         }

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { URL as NodeURL } from "node:url";
 import { Store, type Sql, type Command } from "../src/storage";
 import { handle } from "../src/service";
+import { refreshScheduledRuntimes } from "../src/runtime-cron";
 import { object } from "../src/domain";
 import { sha256 } from "../src/domain";
 import { ZipWriter, Uint8ArrayWriter, TextReader } from "@zip.js/zip.js/lib/zip-core-native.js";
@@ -324,6 +325,66 @@ test("Erlang resolves four-component OTP and application release versions", asyn
         expect((await report(store, "erlang", "28.5.0.7", "erlang", fetcher)).findings).toMatchObject([{ applicability: "applicable" }]);
     } finally { db.close(); }
 });
+
+test("the runtime timer checks Python and Erlang without an Actions credential", async () => {
+    const { store, db, setClock } = setup();
+    const id = "CVE-2026-12345";
+    const etag = '"fixture-otp"';
+    const schedule = Date.parse("2026-11-30T14:07:00Z");
+    let rawCves = 0;
+    let canonicalCves = 0;
+    let conditionalChecks = 0;
+
+    const psf = await archiveFetcher("psf/advisory-database", {
+        "advisories/python/PSF-2026-1.json": JSON.stringify({ id: "PSF-2026-1", aliases: [id] }),
+    });
+
+    const fetcher = async (url: string, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+
+        expect(headers.get("authorization")).toBeNull();
+
+        if (url.endsWith(`/${id}.json`)) {
+            rawCves++;
+
+            return new Response(null, { status: 503 });
+        }
+
+        if (url === `https://cveawg.mitre.org/api/cve/${id}`) {
+            canonicalCves++;
+
+            return Response.json(cve(id, "Python Software Foundation", "CPython", "3.12.0", "3.12.15"));
+        }
+
+        if (url.endsWith("otp_versions.table")) return new Response("OTP-27.0 : ssl-11.0 :");
+
+        if (url.includes("/erlang/otp/security-advisories?")) {
+            if (headers.get("if-none-match") === etag) {
+                conditionalChecks++;
+
+                return new Response(null, { status: 304 });
+            }
+
+            return Response.json([advisory("OTP", ">=27.0")], { headers: { etag } });
+        }
+
+        return psf(url);
+    };
+
+    try {
+        setClock(new Date().toISOString());
+        await refreshScheduledRuntimes({}, store, schedule, fetcher);
+        await refreshScheduledRuntimes({}, store, schedule + 15 * 60_000, fetcher);
+        const complete = db.query("SELECT count(*) AS count FROM runtime_source WHERE successful_at IS NOT NULL AND error IS NULL").get();
+
+        expect(complete).toEqual({ count: 4 });
+        expect(rawCves).toBe(2);
+        expect(canonicalCves).toBe(2);
+        expect(conditionalChecks).toBe(1);
+    } finally {
+        db.close();
+    }
+});
 test("Zig and Swift empty publisher lists remain explicitly Unknown", async () => {
     const { store, db } = setup();
     try { for (const [runtime, vendor] of [["zig", "ziglang"], ["swift", "swiftlang"]]) {
@@ -437,7 +498,7 @@ test("incomplete CVE applicability refresh cannot replace a previously complete 
     const { store, db } = setup(); let fail = false;
     try {
         const fetcher = await archiveFetcher("psf/advisory-database", { "advisories/python/PSF-2026-1.json": JSON.stringify({ id: "PSF-2026-1", aliases: ["CVE-2026-12345", "CVE-2026-12346"], summary: "Python fixture" }) }, async (url) => {
-            if (fail && url.endsWith("CVE-2026-12346.json")) return new Response(null, { status: 503 });
+            if (fail && /CVE-2026-12346(?:\.json)?$/.test(url)) return new Response(null, { status: 503 });
             const id = url.endsWith("CVE-2026-12345.json") ? "CVE-2026-12345" : "CVE-2026-12346";
             return Response.json(cve(id, "Python Software Foundation", "CPython", "3.12.0", fail ? "3.12.8" : "3.12.9"));
         });
