@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { deltaBatch } from "../src/delta";
+import { deltaBatch, readDeltaCursor } from "../src/delta";
 import { cveUrl } from "../src/domain";
 
 test("preserves a parse error when canceling the delta stream fails", async () => {
@@ -59,6 +59,46 @@ test("streamed delta drains oversized events across bounded checkpoint batches",
 
     expect(three.batch.length).toBe(2);
     expect(three.caughtUp).toBe(true);
+});
+
+test("resumes between feed entries that share a timestamp", async () => {
+    const raw = JSON.stringify([
+        event(["CVE-2026-1234", "CVE-2026-1236"]),
+        event(["CVE-2026-1235", "CVE-2026-1237"]),
+    ]);
+
+    const first = await deltaBatch(new Response(raw).body, null, 2);
+    expect(first.batch.map(({ item, offset }) => [item.id, offset])).toEqual([
+        ["CVE-2026-1234", 1],
+        ["CVE-2026-1236", 2],
+    ]);
+    expect(first.caughtUp).toBe(false);
+
+    expect(first.nextCursor).toEqual({ event: time, offset: 2, feedOrder: true });
+
+    const resumed = await deltaBatch(new Response(raw).body, first.nextCursor, 2);
+    expect(resumed.batch.map(({ item, offset }) => [item.id, offset])).toEqual([
+        ["CVE-2026-1235", 3],
+        ["CVE-2026-1237", 4],
+    ]);
+    expect(resumed.caughtUp).toBe(true);
+});
+
+test("replays a shared timestamp once when resuming a legacy cursor", async () => {
+    const raw = JSON.stringify([
+        event(["CVE-2026-1236", "CVE-2026-1237"]),
+        event(["CVE-2026-1234", "CVE-2026-1235"]),
+    ]);
+
+    const replay = await deltaBatch(new Response(raw).body, { event: time, offset: 2 }, 2);
+
+    expect(replay.batch.map(({ item }) => item.id)).toEqual(["CVE-2026-1236", "CVE-2026-1237"]);
+    expect(replay.nextCursor).toEqual({ event: time, offset: 2, feedOrder: true });
+    expect(replay.caughtUp).toBe(false);
+
+    const next = await deltaBatch(new Response(raw).body, readDeltaCursor(JSON.stringify(replay.nextCursor)), 2);
+    expect(next.batch.map(({ item }) => item.id)).toEqual(["CVE-2026-1234", "CVE-2026-1235"]);
+    expect(next.caughtUp).toBe(true);
 });
 
 test("production batch drains 128 changes before resuming from its last committed offset", async () => {

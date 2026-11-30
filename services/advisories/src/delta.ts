@@ -1,12 +1,22 @@
 import { JSONParser } from "@streamparser/json";
-import { LIMITS, parseDelta, type DeltaItem } from "./domain";
+import { LIMITS, date, object, parseDelta, type DeltaItem } from "./domain";
 
-export type Cursor = { event: string; offset: number };
+type Cursor = { event: string; offset: number; feedOrder?: boolean };
 
-export type Pending = { item: DeltaItem; offset: number };
+type Pending = { item: DeltaItem; offset: number };
 
 interface DeltaRange {
     oldest: string | null;
+}
+
+export function readDeltaCursor(raw: string): Cursor {
+    const parsed = object(JSON.parse(raw));
+    const event = date(parsed.event);
+    const offset = Number(parsed.offset);
+
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("invalid cursor");
+
+    return { event, offset, feedOrder: parsed.feedOrder === true };
 }
 
 export async function deltaBatch(
@@ -26,6 +36,10 @@ export async function deltaBatch(
     });
 
     const candidates: Pending[] = [];
+    const offsets = new Map<string, number>();
+    const splitEvents = new Set<string>();
+    const legacyPrefix: Pending[] = [];
+    let skippedLegacy = 0;
     let count = 0;
     let events = 0;
     const range: DeltaRange = { oldest: null };
@@ -39,34 +53,39 @@ export async function deltaBatch(
 
         if (events > 100_000) throw new Error("too many delta events");
         const entries = parseDelta(JSON.stringify([value]));
-        let event = "";
-        let offset = 0;
+        const event = entries[0]?.event;
+
+        if (!event) return;
+
+        if (range.oldest === null || event < range.oldest) range.oldest = event;
+
+        const previousOffset = offsets.get(event) ?? 0;
+
+        if (previousOffset > 0) splitEvents.add(event);
+        offsets.set(event, previousOffset + entries.length);
+        let offset = previousOffset;
 
         for (const item of entries) {
-            range.oldest =
-                range.oldest === null || item.event < range.oldest
-                    ? item.event
-                    : range.oldest;
-
-            if (item.event !== event) {
-                event = item.event;
-                offset = 0;
-            }
-
             offset++;
 
-            if (
-                cursor &&
-                (item.event < cursor.event ||
-                    (item.event === cursor.event && offset <= cursor.offset))
-            )
+            if (cursor && item.event < cursor.event) continue;
+
+            if (cursor && item.event === cursor.event && offset <= cursor.offset) {
+                if (!cursor.feedOrder) {
+                    skippedLegacy++;
+
+                    if (legacyPrefix.length < limit) legacyPrefix.push({ item, offset });
+                }
+
                 continue;
+            }
+
             count++;
             candidates.push({ item, offset });
             candidates.sort(
                 (a, b) =>
                     a.item.event.localeCompare(b.item.event) ||
-                    a.item.id.localeCompare(b.item.id),
+                    a.offset - b.offset,
             );
 
             if (candidates.length > limit) candidates.pop();
@@ -104,5 +123,17 @@ export async function deltaBatch(
             "delta continuity lost; baseline reconciliation required",
         );
 
-    return { batch: candidates, caughtUp: count <= limit };
+    if (cursor && splitEvents.has(cursor.event) && skippedLegacy) {
+        candidates.unshift(...legacyPrefix);
+
+        if (candidates.length > limit) candidates.length = limit;
+        count += skippedLegacy;
+    }
+
+    const last = candidates.at(-1);
+    const nextCursor: Cursor | null = last ? { event: last.item.event, offset: last.offset } : null;
+
+    if (nextCursor && splitEvents.has(nextCursor.event)) nextCursor.feedOrder = true;
+
+    return { batch: candidates, caughtUp: count <= limit, nextCursor };
 }
