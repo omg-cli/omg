@@ -61,6 +61,10 @@ export function cveUrl(id: string): string {
     if (!number || !year) throw new Error("invalid CVE id");
     return `https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/${year}/${number.slice(0, -3)}xxx/${id}.json`;
 }
+
+export function cveServicesUrl(id: string): string {
+    return `https://cveawg.mitre.org/api/cve/${cveId(id)}`;
+}
 export async function sha256(value: string | Uint8Array): Promise<string> {
     const bytes =
         typeof value === "string"
@@ -180,7 +184,9 @@ export function parseKev(raw: string) {
     });
     return { revision, entries };
 }
-export type DeltaItem = { event: string; id: string; url: string };
+
+export type DeltaItem = { event: string; id: string; url: string; modified: string };
+
 export function parseDelta(raw: string): DeltaItem[] {
     const value: unknown = JSON.parse(raw);
     if (!Array.isArray(value) || value.length > LIMITS.entries)
@@ -203,8 +209,8 @@ export function parseDelta(raw: string): DeltaItem[] {
             const url = cveUrl(id);
             if (record.githubLink !== url)
                 throw new Error("untrusted delta URL");
-            date(record.dateUpdated);
-            entries.push({ event: time, id, url });
+              entries.push({ event: time, id, url, modified: date(record.dateUpdated) });
+
             if (entries.length > LIMITS.entries)
                 throw new Error("too many delta records");
         }
