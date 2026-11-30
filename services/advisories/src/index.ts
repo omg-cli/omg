@@ -24,6 +24,7 @@ export default {
 
         if (event.cron === NVD_RECONCILIATION_CRON) {
             context.waitUntil(reconcileNvd(store, fetch, event.scheduledTime));
+
             return;
         }
 

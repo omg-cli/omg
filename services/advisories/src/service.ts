@@ -523,6 +523,7 @@ async function route(
                 cycles,
             });
         }
+
         if (url.pathname === "/v1/reconciliation/nvd" && !url.search) {
             return Response.json(await nvdReconciliationStatus(store, now), {
                 headers: { "Cache-Control": "no-store" },
