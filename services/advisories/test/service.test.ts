@@ -1259,8 +1259,10 @@ test("independent discovery stores official records without certifying the prima
     const original = cve("PUBLISHED", now);
 
     try {
-        await reconcilePublishedCves(store, async url => {
+        await reconcilePublishedCves(store, async (url, init) => {
             if (url === cveDiscoveryFeed) {
+                expect(new Headers(init?.headers).get("User-Agent")).toContain("https://getomg.dev/security/");
+
                 return new Response('<feed><entry><id>https://vulnerability.circl.lu/vuln/cve-2026-1234</id><updated>' + now + '</updated></entry></feed>');
             }
 

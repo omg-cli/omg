@@ -49,7 +49,10 @@ export function scheduledPublisherFetcher(fetcher: Fetcher): Fetcher {
 export async function recentCveHints(fetcher: Fetcher, now: string) {
     const response = await fetcher(cveDiscoveryFeed, {
         redirect: "manual",
-        headers: { Accept: "application/atom+xml" },
+        headers: {
+            Accept: "application/atom+xml",
+            "User-Agent": "OMG-Advisories/1.0 (+https://getomg.dev/security/)",
+        },
         signal: AbortSignal.timeout(5_000),
     });
 
