@@ -78,6 +78,6 @@ test("refresh workflow has read-only permissions, pinned checkout and trusted-ma
     const source = readFileSync(new NodeURL("../../../.github/workflows/advisory-refresh.yml", import.meta.url), "utf8");
     const document = parseDocument(source); expect(document.errors).toEqual([]);
     const workflow: unknown = document.toJS();
-    expect(workflow).toMatchObject({ permissions: { contents: "read" }, on: { push: { branches: ["main"] }, schedule: [{ cron: "7,37 * * * *" }], workflow_dispatch: null }, jobs: { refresh: { if: "github.ref == 'refs/heads/main'", steps: [{ uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: { "persist-credentials": false } }, { env: { GITHUB_TOKEN: "${{ github.token }}", RUNTIME_REFRESH_SECRET: "${{ secrets.RUNTIME_REFRESH_SECRET }}" }, run: "python3 scripts/refresh-runtime-advisories.py" }] } } });
+    expect(workflow).toMatchObject({ permissions: { contents: "read" }, on: { push: { branches: ["main"] }, schedule: [{ cron: "7,37 * * * *" }, { cron: "22,52 * * * *" }], workflow_dispatch: null }, jobs: { refresh: { if: "github.ref == 'refs/heads/main'", steps: [{ uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: { "persist-credentials": false } }, { env: { GITHUB_TOKEN: "${{ github.token }}", RUNTIME_REFRESH_SECRET: "${{ secrets.RUNTIME_REFRESH_SECRET }}" }, run: "python3 scripts/refresh-runtime-advisories.py" }] } } });
     expect(source).not.toContain("pull_request"); expect(source).not.toContain("INGEST_TOKEN");
 });
