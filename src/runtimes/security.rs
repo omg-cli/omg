@@ -2916,12 +2916,9 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         let root = owner.path().join("21");
         fs::create_dir(&root)?;
         fixture_install_identity("java", &root)?;
-        record_exact_release(
-            &root,
-            "21.0.13+100000002.0.LTS",
-            "jdk-21.0.13.1+2",
-            BTreeMap::new(),
-        )?;
+        let version = "21.0.13+100000002.0.LTS";
+        let tag = "jdk-21.0.13.1+2";
+        record_exact_release(&root, version, tag, BTreeMap::new())?;
         fs::write(root.join("release"), "JAVA_VERSION=\"21.0.13.1\"\n")?;
         validate_java_release(&root, &root)?;
         fs::write(root.join("release"), "JAVA_VERSION=\"21.0.13\"\n")?;

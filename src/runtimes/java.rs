@@ -740,10 +740,12 @@ mod tests {
             ("27", "Metadata exceeds 16384-byte limit"),
             ("16", "Adoptium does not publish a detached signature"),
         ] {
-            let error = manager
-                .install_authenticated(feature, &verifier)
-                .await
-                .expect_err("invalid publisher input cannot install Java");
+            let result = if feature == "16" {
+                manager.install(feature).await
+            } else {
+                manager.install_authenticated(feature, &verifier).await
+            };
+            let error = result.expect_err("invalid publisher input cannot install Java");
             assert!(
                 format!("{error:#}").contains(message),
                 "{feature}: {error:#}"
