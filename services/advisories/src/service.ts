@@ -1,3 +1,4 @@
+import { packageAdvisories } from "./package-advisories";
 import {
     LIMITS,
     SOURCES,
@@ -420,37 +421,7 @@ async function route(
                 }
                 pairs.push({ ecosystem: entry.ecosystem.trim().toLowerCase(), name: entry.name.trim().toLowerCase() });
             }
-            const placeholders = pairs.map(() => "(?,?)").join(",");
-            const flatValues = pairs.flatMap((p) => [p.ecosystem, p.name]);
-            const rows = await store.sql.all<{
-                id: string;
-                ecosystem: string;
-                package_name: string;
-                is_malware: boolean;
-                summary: string | null;
-                severity: string | null;
-                aliases: string[];
-                fixed_versions: string[];
-                modified_at: string | null;
-                epss: number | null;
-                epss_percentile: number | null;
-                in_kev: boolean;
-                in_euvd: boolean;
-            }>(
-                `SELECT a.id, a.ecosystem, a.package_name, a.is_malware, a.summary, a.severity,
-                        a.aliases, a.fixed_versions, a.modified_at,
-                        ep.epss, ep.percentile AS epss_percentile,
-                        (k.cve_id IS NOT NULL) AS in_kev,
-                        (ev.cve_id IS NOT NULL) AS in_euvd
-                 FROM osv_package_advisory a
-                 LEFT JOIN epss_scores ep ON ep.cve_id = ANY(a.aliases) OR ep.cve_id = a.id
-                 LEFT JOIN kev_annotation k ON k.cve_id = ANY(a.aliases) OR k.cve_id = a.id
-                 LEFT JOIN euvd_exploited ev ON ev.cve_id = ANY(a.aliases) OR ev.cve_id = a.id
-                 WHERE (lower(a.ecosystem), lower(a.package_name)) IN (${placeholders})
-                 ORDER BY a.is_malware DESC, (k.cve_id IS NOT NULL) DESC, COALESCE(ep.epss, 0) DESC, a.modified_at DESC
-                 LIMIT 1000`,
-                flatValues,
-            );
+            const rows = await packageAdvisories(store.sql, pairs, 1000);
             return Response.json({
                 schema_version: 1,
                 checked_at: now,
@@ -471,35 +442,7 @@ async function route(
             if (!ecosystem || !name || ecosystem.length > 64 || name.length > 256) {
                 return Response.json({ error: "ecosystem and name query parameters are required" }, { status: 400 });
             }
-            const rows = await store.sql.all<{
-                id: string;
-                ecosystem: string;
-                package_name: string;
-                is_malware: boolean;
-                summary: string | null;
-                severity: string | null;
-                aliases: string[];
-                fixed_versions: string[];
-                modified_at: string | null;
-                epss: number | null;
-                epss_percentile: number | null;
-                in_kev: boolean;
-                in_euvd: boolean;
-            }>(
-                `SELECT a.id, a.ecosystem, a.package_name, a.is_malware, a.summary, a.severity,
-                        a.aliases, a.fixed_versions, a.modified_at,
-                        ep.epss, ep.percentile AS epss_percentile,
-                        (k.cve_id IS NOT NULL) AS in_kev,
-                        (ev.cve_id IS NOT NULL) AS in_euvd
-                 FROM osv_package_advisory a
-                 LEFT JOIN epss_scores ep ON ep.cve_id = ANY(a.aliases) OR ep.cve_id = a.id
-                 LEFT JOIN kev_annotation k ON k.cve_id = ANY(a.aliases) OR k.cve_id = a.id
-                 LEFT JOIN euvd_exploited ev ON ev.cve_id = ANY(a.aliases) OR ev.cve_id = a.id
-                 WHERE lower(a.ecosystem) = ? AND lower(a.package_name) = ?
-                 ORDER BY a.is_malware DESC, (k.cve_id IS NOT NULL) DESC, COALESCE(ep.epss, 0) DESC, a.modified_at DESC
-                 LIMIT 200`,
-                [ecosystem, name],
-            );
+            const rows = await packageAdvisories(store.sql, [{ ecosystem, name }], 200);
             return Response.json({
                 schema_version: 1,
                 checked_at: now,
