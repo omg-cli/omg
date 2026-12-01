@@ -1318,3 +1318,130 @@ test("direct CVE fallback rejects an older revision before advancing the primary
         db.close();
     }
 });
+
+test("CVE summary reads one committed projection without fetching the raw payload", async () => {
+    const { store } = setup();
+    const raw = cve().replace('"original"', JSON.stringify("x".repeat(32 * 1024)));
+
+    await store.cve(raw, now);
+    await store.sql.batch([
+        {
+            sql: "UPDATE source_checkpoint SET checked_at=?, complete=1, bootstrap_complete=1 WHERE source IN ('cve','kev')",
+            values: [now],
+        },
+        {
+            sql: "INSERT INTO kev_annotation(cve_id, payload_json, catalog_sha256) VALUES(?,?,?)",
+            values: [
+                "CVE-2026-1234",
+                JSON.stringify({ cveID: "CVE-2026-1234", dateAdded: "2026-11-12" }),
+                "0".repeat(64),
+            ],
+        },
+    ]);
+
+    const exact = await handle(req("/v1/cves/CVE-2026-1234"), store, undefined, now);
+    expect(exact.status).toBe(200);
+
+    const exactBody = await exact.text();
+    const { payload_json, ...expected } = object(JSON.parse(exactBody));
+
+    expect(payload_json).toBe(raw);
+    expect(expected.cve_complete).toBe(true);
+    expect(expected.kev_complete).toBe(true);
+
+    const statements: string[] = [];
+
+    const readModel = new Store({
+        ...store.sql,
+        first: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.first<T>(query, values);
+        },
+        all: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.all<T>(query, values);
+        },
+    }, {
+        put: async () => { throw new Error("unexpected raw write"); },
+        get: async () => { throw new Error("unexpected raw read"); },
+    });
+
+    const summary = await handle(
+        req("/v1/cves/CVE-2026-1234?view=summary"), readModel, undefined, now,
+    );
+
+    expect(summary.status).toBe(200);
+
+    const summaryBody = await summary.text();
+
+    expect(JSON.parse(summaryBody)).toEqual(expected);
+    expect(summaryBody.length).toBeLessThan(exactBody.length / 10);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).not.toMatch(/payload_raw|payload_jsonb|r\.\*/i);
+});
+
+test("dashboard reads status and the first recent page in one consistent projection", async () => {
+    const { store } = setup();
+    await store.cve(cve(), now);
+
+    for (let id = 2000; id < 2101; id++) await store.cve(cve("PUBLISHED", now, "5.2", `CVE-2026-${id}`), now);
+
+    await store.sql.batch([{
+        sql: "UPDATE source_checkpoint SET checked_at=?, complete=1, bootstrap_complete=1 WHERE source='cve'",
+        values: [now],
+    }]);
+
+    const status = await (await handle(req("/v1/status"), store, undefined, now)).json();
+    const recent = await (await handle(req("/v1/cves/recent"), store, undefined, now)).json();
+    const statements: string[] = [];
+
+    const readOnly = new Store({
+        ...store.sql,
+        first: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.first<T>(query, values);
+        },
+        all: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.all<T>(query, values);
+        },
+    }, {
+        put: async () => { throw new Error("unexpected raw write"); },
+        get: async () => { throw new Error("unexpected raw read"); },
+    });
+
+    const response = await handle(req("/v1/cves/dashboard"), readOnly, undefined, now);
+
+    expect(response.status).toBe(200);
+    const data = object(await response.json());
+    const statusModel = object(data.status);
+    const recentModel = object(data.recent);
+    expect(statusModel.baseline).toEqual(object(status).baseline);
+    expect(statusModel.bootstrap_complete).toBe(true);
+    const feeds = object(status).feeds;
+
+    if (!Array.isArray(feeds)) throw new Error("expected status feeds");
+    expect(statusModel.feeds).toEqual(feeds.map(
+        ({ source, checked_at, fetched_at, complete, fresh, error }) => ({
+            source, checked_at, fetched_at, complete, fresh, error,
+        }),
+    ));
+    const records = object(recent).records;
+
+    if (!Array.isArray(records)) throw new Error("expected recent revisions");
+    expect(recentModel.records).toEqual(records.map(
+        ({ id, state, published_at, modified_at, fetched_at }) => ({
+            id, state, published_at, modified_at, fetched_at,
+        }),
+    ));
+    expect(recentModel.checked_at).toBe(now);
+    expect(recentModel.complete).toBe(true);
+    expect(recentModel.next_cursor).toEqual(expect.any(String));
+    expect(recentModel.next_cursor).toBe(object(recent).next_cursor);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).not.toMatch(/payload_raw|payload_jsonb|payload_sha256|object_key/i);
+});
