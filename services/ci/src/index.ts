@@ -274,9 +274,25 @@ export class NativeCIWorkflow extends WorkflowEntrypoint<Env, Job> {
   }
 }
 
+async function authorized(header: string | null, token: string): Promise<boolean> {
+  if (!header || !token) return false;
+
+  const key = await crypto.subtle.importKey(
+    'raw', encoder.encode(token), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'],
+  );
+
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(`Bearer ${token}`));
+
+  return crypto.subtle.verify('HMAC', key, signature, encoder.encode(header));
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (!env.CI_TOKEN || request.headers.get('Authorization') !== `Bearer ${env.CI_TOKEN}`) return Response.json({ error: 'unauthorized' }, { status: 401 });
+    if (!(await authorized(request.headers.get('Authorization'), env.CI_TOKEN))) {
+      return Response.json({ error: 'unauthorized' }, { status: 401 });
+    }
+
+
     const path = new URL(request.url).pathname;
     try {
       if (request.method === 'GET' && path === '/health') return Response.json({ service: 'omg-native-ci', imageDigest: env.CI_IMAGE_DIGEST });
