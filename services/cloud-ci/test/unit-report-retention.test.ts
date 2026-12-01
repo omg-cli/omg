@@ -497,3 +497,33 @@ test("terminal owner releases on proven absence, blocks on linked parent and del
   expect(delegated).toBe(1);
   expect(active.childListings()).toBe(0);
 });
+
+test("rejects invalid report promptly and releases the reader during asynchronous cancel", async () => {
+  const f = fixture("file", 1);
+  const canceled = Promise.withResolvers<void>();
+  const cleanup = Promise.withResolvers<void>();
+
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(2));
+    },
+    cancel() {
+      canceled.resolve();
+
+      return cleanup.promise;
+    },
+  });
+
+  f.sandbox.readReport = async () => source;
+  const result = retainUnitReport(id, f.sandbox, f.bucket);
+
+  try {
+    await canceled.promise;
+    expect(await Promise.race([result, Bun.sleep(75).then(() => "pending")])).toBe("unavailable");
+    expect(source.locked).toBe(false);
+    expect(f.writes).toEqual([]);
+  } finally {
+    cleanup.resolve();
+    await result;
+  }
+});
