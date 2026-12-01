@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { test } from "bun:test";
+import { mock, test } from "bun:test";
 import { Session } from "@opencode/schema/session";
 import { parseCodingRequest, operationIdentity } from "../src/request";
 import { createCodingActions, type CodingState } from "../src/tools";
 import * as codingTools from "../src/tools";
 import type { OpenCodeHarness } from "agents/harness/opencode";
-import { createRequiredSkillsPlugin } from "../src/skills";
+import { createRequiredSkillsPlugin, requiredSkillsManifest } from "../src/skills";
+import { codingRuntimeIdentity } from "../src/runtime";
 import { gitBlobSha } from "../../../scripts/ai-review-candidate.mjs";
 
 const content = 'export const error = "Existing tests cannot change";\n';
@@ -176,4 +177,72 @@ test("diagnostic export preserves actual authorization template code while redac
     assert.equal(redactDiagnosticText(code, []), code);
     assert.equal(redactDiagnosticText('"Bearer abc.DEF_123+/~=="', []), '"Bearer [REDACTED]"');
     assert.equal(redactDiagnosticText("Bearer fixture-secret", ["fixture-secret"]), "Bearer [REDACTED]");
+});
+
+mock.module("cloudflare:workers", () => ({
+    DurableObject: class {},
+    WorkerEntrypoint: class {},
+    WorkflowEntrypoint: class {},
+    RpcTarget: class {},
+    env: {},
+}));
+
+test("diagnostic status redacts both credentials from reports and failures", async () => {
+    const { Coder } = await import("../src/harness");
+    const ci = "test-ci-token-that-is-long-enough";
+    const coder = "test-coder-token-that-is-long-enough";
+
+    const runtimeEnv = {
+        CI_API_TOKEN: ci,
+        CODER_API_TOKEN: coder,
+        CI_IMAGE_DIGEST: `sha256:${"a".repeat(64)}`,
+        CI_VERIFIER_REVISION: "b".repeat(40),
+    };
+
+    const id = operationIdentity(parseCodingRequest(input));
+
+    const stored = new Map<string, typeof input | string | CodingState>([
+        ["request", input],
+        ["runtime-identity", JSON.stringify(codingRuntimeIdentity(runtimeEnv, requiredSkillsManifest.bundleSha256))],
+    ]);
+
+    const operations = {
+        async get(key: string) { return stored.get(key); },
+        async put(key: string, value: typeof input | string | CodingState) { stored.set(key, value); },
+    };
+
+    const storage = {
+        ...operations,
+        async transaction<T>(access: (transaction: typeof operations) => Promise<T>) {
+            return access(operations);
+        },
+    };
+
+    const report = JSON.stringify({findings: [], edits: [], tests: [], observation: `${ci} ${coder}`});
+
+    const outcomes = [
+        { status: "done", session: "test-session", text: report },
+        { status: "unanswered", session: "test-session", reason: `failed ${ci} ${coder}` },
+    ];
+
+    const instance: InstanceType<typeof Coder> = Object.create(Coder.prototype);
+    Object.assign(instance, {
+        env: runtimeEnv,
+        ctx: {id: {name: id}, storage},
+        harness: {
+            async pending() { return []; },
+            async wait() { return outcomes.shift(); },
+            async messages() {
+                return [{ type: "assistant", error: {type: "ProviderError", message: `failed ${ci} ${coder}`} }];
+            },
+        },
+    });
+    const success = await instance.status();
+    const failed = await instance.status();
+    assert.equal(success.status, "done");
+    assert.equal(failed.status, "unanswered");
+    assert.ok("diagnosis" in success && "failureMetadata" in failed);
+    assert.equal(success.diagnosis, report.replaceAll(ci, "[REDACTED]").replaceAll(coder, "[REDACTED]"));
+    assert.equal(failed.reason, "failed [REDACTED] [REDACTED]");
+    assert.equal(failed.failureMetadata?.[0]?.error?.message, "failed [REDACTED] [REDACTED]");
 });
