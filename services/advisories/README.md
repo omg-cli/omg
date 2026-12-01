@@ -14,6 +14,8 @@ Public lookups require no Cloudflare account credentials. The v1 package discove
 | `/v1/reconciliation/nvd` | Live status of the NVD cross-check, including its last complete window and any pending verification. Uses `no-store`. |
 | `/v1/arch/advisories` | `{schema_version:1,source:"arch-security",fetched_at,checked_at,complete,payload_sha256,payload_json:"exact upstream JSON string"}`. Returns 503 before a snapshot exists. |
 | `/v1/cves/CVE-YYYY-NNNN` | Original CVE JSON string under `payload_json`, source provenance, optional KEV annotation and its independent freshness. Returns 404 for a missing record. |
+| `/v1/cves/CVE-YYYY-NNNN?view=summary` | CVE provenance, completeness, and KEV annotation from one SQL read. Omits the original payload. |
+| `/v1/cves/dashboard` | Feed status and up to 100 recent CVE revisions from one database snapshot. The returned cursor continues through `/v1/cves/recent`. |
 | `/v1/cves/recent?limit=100&cursor=...` | Latest stored revisions modified within a rolling 30-day window, metadata only, newest first. At most 100 rows; opaque next cursor fixes the window for pagination. Independent CVE completeness and freshness remain explicit. |
 | `/v1/epss/CVE-YYYY-NNNN` | FIRST exploitation probability, percentile and bounded history, with explicit missing/unavailable states. |
 | `/v1/runtimes/{runtime}?version=...&vendor=...&os=...&arch=...` | Exact identity, coverage, disclosed findings, applicability gaps and source content hashes. All four parameters are mandatory and unique. |

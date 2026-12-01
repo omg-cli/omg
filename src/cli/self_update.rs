@@ -729,8 +729,12 @@ fn parse_version(raw: &str) -> Result<Version> {
 }
 
 pub(super) async fn fetch_latest_version() -> Result<Version> {
-    let safe_url = crate::core::http::redact_url(LATEST_VERSION_URL);
-    let response = send_get(LATEST_VERSION_URL, &safe_url).await?;
+    fetch_latest_version_from(crate::core::http::shared_client(), LATEST_VERSION_URL).await
+}
+
+async fn fetch_latest_version_from(client: &reqwest::Client, url: &str) -> Result<Version> {
+    let safe_url = crate::core::http::redact_url(url);
+    let response = send_get(client, url, &safe_url).await?;
     let body = read_bounded_body(response, MAX_LATEST_VERSION_BYTES, &safe_url).await?;
     LatestVersion::parse(&body).map(LatestVersion::into_version)
 }
@@ -754,8 +758,8 @@ async fn read_bounded_body(
         .with_context(|| format!("response body from {safe_url} was not UTF-8 text"))
 }
 
-async fn send_get(url: &str, safe_url: &str) -> Result<reqwest::Response> {
-    let response = crate::core::http::shared_client()
+async fn send_get(client: &reqwest::Client, url: &str, safe_url: &str) -> Result<reqwest::Response> {
+    let response = client
         .get(url)
         .send()
         .await
@@ -845,7 +849,7 @@ async fn fetch_release_archive(artifact: &ReleaseArtifact) -> Result<Vec<u8>> {
 
 async fn fetch_checksum(url: &str) -> Result<String> {
     let safe_url = crate::core::http::redact_url(url);
-    let response = send_get(url, &safe_url).await?;
+    let response = send_get(crate::core::http::shared_client(), url, &safe_url).await?;
     let body = read_bounded_body(response, MAX_CHECKSUM_BYTES, &safe_url).await?;
     parse_checksum(&body)
 }
@@ -1650,6 +1654,59 @@ mod tests {
                 "input {raw:?} must not parse as a version"
             );
         }
+    }
+
+    async fn fetch_fixture_marker(status: &str, body: &[u8]) -> Result<Version> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/latest-version", listener.local_addr()?);
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let serve = async {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut request_line = String::new();
+            stream.read_line(&mut request_line).await?;
+            anyhow::ensure!(request_line == "GET /latest-version HTTP/1.1\r\n");
+            let mut stream = stream.into_inner();
+            let headers = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await?;
+            stream.write_all(body).await?;
+            Result::<()>::Ok(())
+        };
+        let (version, served) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch_latest_version_from(&client, &url), serve)
+        })
+        .await?;
+        served?;
+        version
+    }
+
+    #[tokio::test]
+    async fn latest_version_reads_the_release_marker_over_http() -> Result<()> {
+        let version = fetch_fixture_marker("200 OK", b"  1.2.3\n").await?;
+        assert_eq!(version, Version::new(1, 2, 3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn latest_version_rejects_an_oversized_http_body() {
+        let body = vec![b' '; MAX_LATEST_VERSION_BYTES + 1];
+        let error = fetch_fixture_marker("200 OK", &body)
+            .await
+            .expect_err("oversized release marker must fail");
+        assert!(error.to_string().contains("exceeded the 256 byte bound"));
+    }
+
+    #[tokio::test]
+    async fn latest_version_rejects_an_unsuccessful_http_status() {
+        let error = fetch_fixture_marker("503 Service Unavailable", b"1.2.3")
+            .await
+            .expect_err("release marker from a failed HTTP request must be rejected");
+        assert!(error.to_string().contains("Request failed: 503"));
     }
 
     #[test]
