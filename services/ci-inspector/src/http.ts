@@ -3,7 +3,7 @@ import type { ReadableStreamDefaultReader } from "@cloudflare/workers-types/inde
 
 export type InspectionRequest = Pick<Request, "url" | "method"> & {
   headers: Pick<Headers, "get">;
-  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel"> } | null;
+  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> } | null;
 };
 
 export type InspectorResult = { summary: string; model?: string; usage?: unknown };
@@ -61,7 +61,15 @@ export async function readBoundedJson(
       chunks.push(chunk.value);
     }
   } catch {
+    try {
+      await reader.cancel();
+    } catch (cancelError) {
+      console.warn("ci-inspector: reader.cancel failed", cancelError);
+    }
+
     return { kind: "error", status: 400, error: "Invalid body" };
+  } finally {
+    reader.releaseLock();
   }
 
   const bytes = new Uint8Array(size);

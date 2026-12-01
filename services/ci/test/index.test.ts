@@ -103,6 +103,49 @@ describe('native CI boundary', () => {
     await expect(readOutput({ stdout: stream('abc'), stderr: stream('de') }, 4)).rejects.toThrow('output limit');
   });
 
+  test('reports overflow and unlocks stdout before asynchronous cleanup completes', async () => {
+    const cleanup = Promise.withResolvers<void>();
+    const cleanupStarted = Promise.withResolvers<void>();
+
+    const stdout = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(6));
+      },
+      cancel() {
+        cleanupStarted.resolve();
+
+        return cleanup.promise;
+      },
+    });
+
+    const stderr = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    });
+
+    const result = (async () => {
+      try {
+        await readOutput({ stdout, stderr }, 4);
+
+        return null;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    })();
+
+    try {
+      await cleanupStarted.promise;
+      expect(await Promise.race([result, Bun.sleep(100).then(() => null)])).toBe(
+        'combined output limit exceeded',
+      );
+      expect(stdout.locked).toBe(false);
+    } finally {
+      cleanup.resolve();
+      await result;
+    }
+  });
+
   test('drains stderr while stdout is waiting rather than serializing pipes', async () => {
     const stderrRead = Promise.withResolvers<void>();
     const stdout = new ReadableStream({ async pull(controller) { await stderrRead.promise; controller.close(); } });
