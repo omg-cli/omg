@@ -118,13 +118,13 @@ test("pinned clean.rs rejects test-body mutation", () => {
 });
 
 test("pinned explicit.rs rejects lint attribute changes", () => {
-    const updated = explicitSource.replace(
+    const updated = explicitFixtureSource.replace(
         '#[allow(clippy::unused_async, reason = "preserves the async command interface")]',
         "#[allow(clippy::unused_async)]",
     );
-    assert.notEqual(updated, explicitSource);
+    assert.notEqual(updated, explicitFixtureSource);
     assert.throws(
-        () => assertRustSourceChange(explicitPath, explicitSource, updated),
+        () => assertRustSourceChange(explicitPath, explicitFixtureSource, updated),
         /Rust conditional attributes and lint policy must remain unchanged/,
     );
 });
