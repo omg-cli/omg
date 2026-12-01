@@ -62,8 +62,14 @@ export type RecordRow = {
     normalization_version: number;
     supported: number;
 };
-type CveRecord=ReturnType<typeof parseCve>;
-function cveChanged(record:CveRecord,hash:string,old:RecordRow|undefined|null):boolean {
+
+const cveRevisionColumns = "id, modified_at, payload_sha256, supported";
+
+type CveRevision = Pick<RecordRow, "id" | "modified_at" | "payload_sha256" | "supported">;
+
+type CveRecord = ReturnType<typeof parseCve>;
+
+function cveChanged(record: CveRecord, hash: string, old: CveRevision | undefined | null): boolean {
     if(old && old.modified_at>record.modified)return false;
     if(old?.payload_sha256===hash) {
         if(!old.supported)throw new Error("unsupported CVE schema or state preserved as partial");
@@ -202,7 +208,7 @@ export class Store {
             return {record,raw,hash,key:`cve/${record.id}/${hash}.json`};
         }));
         const preparedAt=performance.now();
-        const oldRows=await this.sql.all<RecordRow>(`SELECT * FROM source_record WHERE id IN (${records.map(()=>"?").join(",")})`,records.map(record=>record.id));
+        const oldRows=await this.sql.all<CveRevision>(`SELECT ${cveRevisionColumns} FROM source_record WHERE id IN (${records.map(()=>"?").join(",")})`,records.map(record=>record.id));
         const readAt=performance.now();
         const oldById=new Map(oldRows.map(record=>[record.id,record]));
         const changed=prepared.filter(({record,hash})=>cveChanged(record,hash,oldById.get(record.id)));
@@ -240,8 +246,8 @@ export class Store {
     ): Promise<void> {
         const record = parseCve(raw, expectedId);
         const hash = await sha256(raw);
-        const old = await this.sql.first<RecordRow>(
-            "SELECT * FROM source_record WHERE id=?",
+        const old = await this.sql.first<CveRevision>(
+            `SELECT ${cveRevisionColumns} FROM source_record WHERE id=?`,
             [record.id],
         );
         if(!cveChanged(record,hash,old))return;

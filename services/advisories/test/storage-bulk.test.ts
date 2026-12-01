@@ -47,6 +47,59 @@ test("bulk prevalidation preserves newer records and rejects every equal-date co
     }finally{f.db.close();}
 });
 
+test("unchanged CVE admission reads revision metadata without returning stored payloads", async () => {
+    const f = fixture();
+
+    try {
+        const record = row("CVE-2026-1001");
+        await f.store.lease("cve", "owner", now);
+        await f.writer.cve(record.raw, now);
+        f.db.exec("ALTER TABLE source_record ADD COLUMN payload_raw text; ALTER TABLE source_record ADD COLUMN payload_jsonb text");
+        f.db.run("UPDATE source_record SET payload_raw=?,payload_jsonb=?", [record.raw, record.raw]);
+
+        const projected: string[][] = [];
+
+        function recordColumns<T>(value: T) {
+            if (value != null) projected.push(Object.keys(value).sort());
+        }
+
+        const original = f.store.sql;
+
+        const sql: Sql = {
+            ...original,
+            first: async <T>(text: string, values?: (string | number | null)[]) => {
+                const result = await original.first<T>(text, values);
+
+                recordColumns(result);
+
+                return result;
+            },
+            all: async <T>(text: string, values?: (string | number | null)[]) => {
+                const results = await original.all<T>(text, values);
+
+                for (const result of results) recordColumns(result);
+
+                return results;
+            },
+        };
+
+        const rawWrites: string[] = [];
+
+        const store = new Store(sql, { put: async (key) => { rawWrites.push(key); }, get: async () => null }, () => now);
+        const writer = store.writer("cve", "owner");
+        await writer.cve(record.raw, now);
+        await writer.cveBatch([record], now);
+
+        expect(rawWrites).toEqual([]);
+
+        const columns = ["id", "modified_at", "payload_sha256", "supported"];
+
+        expect(projected).toEqual([columns, columns]);
+    } finally {
+        f.db.close();
+    }
+});
+
 test("bulk R2 failure settles all started writes before rejecting without metadata or after commands",async()=>{
     const f=fixture();try{
         await f.store.lease("cve","owner",now);f.reset();let active=0,settled=0,started=0;
