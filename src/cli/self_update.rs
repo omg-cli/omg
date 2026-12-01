@@ -758,7 +758,11 @@ async fn read_bounded_body(
         .with_context(|| format!("response body from {safe_url} was not UTF-8 text"))
 }
 
-async fn send_get(client: &reqwest::Client, url: &str, safe_url: &str) -> Result<reqwest::Response> {
+async fn send_get(
+    client: &reqwest::Client,
+    url: &str,
+    safe_url: &str,
+) -> Result<reqwest::Response> {
     let response = client
         .get(url)
         .send()
