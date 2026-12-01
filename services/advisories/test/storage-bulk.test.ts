@@ -100,6 +100,30 @@ test("unchanged CVE admission reads revision metadata without returning stored p
     }
 });
 
+test("Postgres admission sends the inline original once for both stored representations", async () => {
+    const writes: Command[] = [];
+
+    const sql: Sql = {
+        inlinePayloads: true,
+        first: async () => null,
+        all: async () => [],
+        batch: async (commands) => { writes.push(...commands); },
+    };
+
+    const store = new Store(sql, { put: async () => {}, get: async () => null });
+    const single = row("CVE-2026-1001");
+    const bulk = row("CVE-2026-1002");
+
+    await store.cve(single.raw, now);
+    await store.cveBatch([bulk], now);
+
+    const inlineWrites = writes.filter(({ sql }) => sql.startsWith("INSERT INTO source_record"));
+
+    expect(inlineWrites).toHaveLength(2);
+    expect(inlineWrites[0]?.values.filter((value) => value === single.raw)).toHaveLength(1);
+    expect(inlineWrites[1]?.values.filter((value) => value === bulk.raw)).toHaveLength(1);
+});
+
 test("bulk R2 failure settles all started writes before rejecting without metadata or after commands",async()=>{
     const f=fixture();try{
         await f.store.lease("cve","owner",now);f.reset();let active=0,settled=0,started=0;
