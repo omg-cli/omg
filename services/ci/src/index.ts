@@ -63,7 +63,16 @@ export async function readOutput(process: Pick<ExecProcess, 'stdout' | 'stderr'>
         if (item.done) return join(parts, size);
         if (!(item.value instanceof Uint8Array)) throw new Error('invalid output chunk');
         used += item.value.byteLength;
-        if (used > limit) throw new Error('combined output limit exceeded');
+
+        if (used > limit) {
+          void reader.cancel().catch(() => {
+            console.warn('Native CI output stream cancellation failed');
+          });
+
+          throw new Error('combined output limit exceeded');
+        }
+
+
         parts.push(item.value);
         size += item.value.byteLength;
       }

@@ -103,6 +103,31 @@ describe('native CI boundary', () => {
     await expect(readOutput({ stdout: stream('abc'), stderr: stream('de') }, 4)).rejects.toThrow('output limit');
   });
 
+  test('cancels an oversized output stream and returns before provider cleanup finishes', async () => {
+    const cleanup = Promise.withResolvers<void>();
+    let canceled = false;
+
+    const stdout = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(6));
+      },
+      cancel() {
+        canceled = true;
+
+        return cleanup.promise;
+      },
+    });
+
+    try {
+      const result = readOutput({ stdout, stderr: stream('') }, 4);
+      await expect(Promise.race([result, Bun.sleep(100).then(() => null)])).rejects.toThrow('combined output limit exceeded');
+      expect(canceled).toBe(true);
+      expect(stdout.locked).toBe(false);
+    } finally {
+      cleanup.resolve();
+    }
+  });
+
   test('drains stderr while stdout is waiting rather than serializing pipes', async () => {
     const stderrRead = Promise.withResolvers<void>();
     const stdout = new ReadableStream({ async pull(controller) { await stderrRead.promise; controller.close(); } });
