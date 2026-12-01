@@ -9,6 +9,7 @@ import hashlib
 import json
 import difflib
 import gzip
+import io
 import subprocess
 import sys
 import tempfile
@@ -164,11 +165,12 @@ def canonical_source(filename, sources):
 
 
 def _read_region_document(path):
-    raw = Path(path).read_bytes()
-    if len(raw) > 32 * 1024 * 1024:
+    archive_limit = 32 * 1024 * 1024
+    with Path(path).open("rb") as archive:
+        raw = archive.read(archive_limit + 1)
+    if len(raw) > archive_limit:
         raise ValueError("Region archive exceeds bound")
-    # Stream at most one bounded JSON payload; gzip bombs remain fatal.
-    with gzip.open(path, "rb") as stream:
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
         decoded = stream.read(256 * 1024 * 1024 + 1)
     if len(decoded) > 256 * 1024 * 1024:
         raise ValueError("Region JSON exceeds bound")
