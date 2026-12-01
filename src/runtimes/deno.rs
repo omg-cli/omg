@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version, begin_download,
-    begin_staged_install, complete_staged_install, download_with_progress, extract_zip,
-    fetch_github_releases, normalize_version, parse_sha256_digest, print_already_installed,
-    print_installed, print_using, require_regular_file, validate_download_filename, version_cmp,
+    begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
+    normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
+    require_regular_file, validate_download_filename, version_cmp,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -143,8 +143,9 @@ impl DenoManager {
         let staging = begin_staged_install(&self.versions_dir)?;
         // Vendor ZIPs carry `deno` at the archive root, so strip 0 lands it
         // at `<version>/bin/deno` and any future sibling tools beside it.
-        let staging_bin = staging.path().join("bin");
-        extract_zip(download_path, &staging_bin, 0).await?;
+        let staging =
+            super::common::extract_zip_staged(download_path, staging, Some(Path::new("bin")), 0)
+                .await?;
         // Publish only a complete vendor tree: the native command must be a
         // real regular file before the version directory can exist at all.
         require_regular_file(&staging.path().join("bin").join("deno"))?;

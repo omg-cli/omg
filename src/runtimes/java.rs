@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+#[cfg(test)]
+use super::common::extract_tar_gz;
 #[cfg(feature = "pgp")]
 use super::common::{
     GITHUB_USER_AGENT, begin_download, download_with_progress, parse_sha256_digest,
@@ -24,7 +26,7 @@ use super::common::{
 };
 use super::common::{activate_version, normalize_version, print_already_installed};
 #[cfg(any(feature = "pgp", test))]
-use super::common::{begin_staged_install, complete_staged_install, extract_tar_gz};
+use super::common::{begin_staged_install, complete_staged_install};
 #[cfg(feature = "pgp")]
 use crate::core::http::{bounded_metadata_body_with_limit, fetch_public_download};
 #[cfg(feature = "pgp")]
@@ -282,7 +284,7 @@ impl JavaManager {
         )
         .context("Failed to record exact Adoptium release metadata")?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        extract_tar_gz(&download_path, staging.path(), 1).await?;
+        let staging = super::common::extract_tar_gz_staged(&download_path, staging, 1).await?;
         self.publish_install(&staging, version)?;
         publisher.commit();
 

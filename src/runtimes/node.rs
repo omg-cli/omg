@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     activate_version_with_lease, begin_download, begin_staged_install, complete_staged_install,
-    download_with_progress, extract_tar_xz, normalize_version, print_already_installed,
-    print_installed, print_using,
+    download_with_progress, normalize_version, print_already_installed, print_installed,
+    print_using,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -215,7 +215,7 @@ impl NodeManager {
         let publisher =
             super::security::record_download("node", &version, &version_dir, &download_path, &url)?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        extract_tar_xz(&download_path, staging.path(), 1).await?;
+        let staging = super::common::extract_tar_xz_staged(&download_path, staging, 1).await?;
         self.publish_install(&staging, &version)?;
         publisher.commit();
 
