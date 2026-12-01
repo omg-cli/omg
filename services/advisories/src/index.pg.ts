@@ -37,6 +37,7 @@ function isReplicaSafeRead(request: Request): boolean {
         pathname === "/v1/eol" ||
         /^\/v1\/eol\/[a-z0-9-]+$/.test(pathname) ||
         pathname === "/v1/cves/recent" ||
+        pathname === "/v1/cves/dashboard" ||
         /^\/v1\/cves\/CVE-\d{4}-\d{4,19}$/.test(pathname)
     );
 }
