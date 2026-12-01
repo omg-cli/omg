@@ -11,7 +11,7 @@ import {
 } from "./domain";
 import { ingestCveGroups, parseBatch, refreshSource } from "./ingestion";
 import { Store, type Checkpoint, type RecordRow } from "./storage";
-import { recentCves } from "./recent";
+import { firstPageSize, recentCves, recentPage, recentWindowStart } from "./recent";
 import { epss } from "./epss";
 import { runtimeReport, refreshRuntime } from "./runtime";
 import { type Fetcher } from "./ingestion";
@@ -117,6 +117,157 @@ function deltaStatus(checkpoint: Pick<Checkpoint, "cursor" | "revision" | "check
         cursor_event: cursor?.event ?? null,
         cursor_offset: cursor?.offset ?? null,
     };
+}
+
+type FeedCheckpoint = Pick<Checkpoint, "source" | "checked_at" | "fetched_at" | "complete" | "bootstrap_complete" | "error">;
+
+type FeedProof = FeedCheckpoint & {
+    baseline_imported: number | null;
+    baseline_caught_up: number | null;
+    baseline_archive_verified: number;
+};
+
+const baselineFields = `r.accepted AS baseline_imported, r.caught_up AS baseline_caught_up,
+       CASE WHEN p.phase='verified' AND p.verified_at IS NOT NULL THEN 1 ELSE 0 END AS baseline_archive_verified`;
+
+const feedJoin = `FROM source_checkpoint c
+    LEFT JOIN baseline_receipt r ON c.source='cve' AND r.digest=c.baseline_digest
+    LEFT JOIN baseline_publisher_proof p ON p.session_id=r.session_id`;
+
+function isCurrent(checkpoint: Pick<FeedCheckpoint, "checked_at" | "complete" | "bootstrap_complete" | "error">, now: string) {
+    return !!checkpoint.complete && !!checkpoint.bootstrap_complete && !checkpoint.error && fresh(checkpoint, now);
+}
+
+function statusModel<T extends FeedProof>(checkpoints: readonly T[], now: string) {
+    const cve = checkpoints.find(checkpoint => checkpoint.source === "cve");
+
+    return {
+        schema_version: 1,
+        baseline: {
+            imported: cve?.baseline_imported ?? 0,
+            caught_up: cve?.baseline_caught_up === 1,
+            archive_verified: cve?.baseline_archive_verified === 1,
+        },
+        bootstrap_complete: cve?.bootstrap_complete === 1,
+        feeds: checkpoints.map(({ baseline_imported: _count, baseline_caught_up: _caughtUp, baseline_archive_verified: _verified, ...checkpoint }) => ({
+            ...checkpoint,
+            complete: isCurrent(checkpoint, now),
+            fresh: fresh(checkpoint, now),
+        })),
+        package_applicability: "Arch feed only; AUR mapping unknown",
+    };
+}
+
+type DashboardRevision = Pick<RecordRow, "id" | "state" | "published_at" | "modified_at" | "fetched_at">;
+
+type DashboardRow = ({ kind: "feed" } & FeedProof) | ({ kind: "record" } & DashboardRevision);
+
+async function dashboardModel(store: Store, now: string) {
+    const rows = await store.sql.all<DashboardRow>(
+        `WITH recent AS (
+            SELECT id, state, published_at, modified_at, fetched_at FROM source_record
+             WHERE modified_at>=? AND modified_at<=?
+             ORDER BY modified_at DESC, id DESC LIMIT ?
+         )
+         SELECT 'record' AS kind, id, state, published_at, modified_at, fetched_at,
+                NULL AS source, NULL AS checked_at, NULL AS complete, NULL AS bootstrap_complete,
+                NULL AS error, NULL AS baseline_imported, NULL AS baseline_caught_up, NULL AS baseline_archive_verified
+           FROM recent
+         UNION ALL
+         SELECT 'feed', NULL, NULL, NULL, NULL, c.fetched_at,
+                c.source, c.checked_at, c.complete, c.bootstrap_complete, c.error, ${baselineFields}
+           ${feedJoin}
+         ORDER BY kind, modified_at DESC, id DESC, source`,
+        [recentWindowStart(now), now, firstPageSize + 1],
+    );
+
+    const feeds: FeedProof[] = [];
+    const records: DashboardRevision[] = [];
+
+    for (const row of rows) {
+        if (row.kind === "record") {
+            const { id, state, published_at, modified_at, fetched_at } = row;
+
+            records.push({ id, state, published_at, modified_at, fetched_at });
+        } else {
+            const { source, checked_at, fetched_at, complete, bootstrap_complete, error,
+                baseline_imported, baseline_caught_up, baseline_archive_verified } = row;
+
+            feeds.push({ source, checked_at, fetched_at, complete, bootstrap_complete, error,
+                baseline_imported, baseline_caught_up, baseline_archive_verified });
+        }
+    }
+
+    const cve = feeds.find(feed => feed.source === "cve");
+    const status = statusModel(feeds, now);
+
+    return {
+        status: {
+            ...status,
+            feeds: status.feeds.map(({ source, checked_at, fetched_at, complete, fresh, error }) => ({
+                source, checked_at, fetched_at, complete, fresh, error,
+            })),
+        },
+        recent: {
+            schema_version: 1,
+            ...recentPage(records, now, firstPageSize),
+            checked_at: cve?.checked_at ?? null,
+            complete: !!cve && isCurrent(cve, now),
+            package_applicability: "unknown",
+        },
+    };
+}
+
+type PublicCveSummary = RecordRow & {
+    source: string;
+    cve_checked_at: string | null;
+    cve_complete: number | null;
+    cve_bootstrap_complete: number | null;
+    cve_error: string | null;
+    kev_payload_json: string | null;
+    kev_checked_at: string | null;
+    kev_complete: number | null;
+    kev_error: string | null;
+};
+
+async function cveSummary(store: Store, id: string, now: string): Promise<Response> {
+    const row = await store.sql.first<PublicCveSummary>(
+        `SELECT r.id, r.source, r.source_url, r.schema_version, r.state, r.published_at,
+               r.modified_at, r.fetched_at, r.payload_sha256, r.object_key,
+               r.normalization_version, r.supported, c.checked_at AS cve_checked_at, c.complete AS cve_complete,
+               c.bootstrap_complete AS cve_bootstrap_complete, c.error AS cve_error,
+               k.payload_json AS kev_payload_json, s.checked_at AS kev_checked_at,
+               s.complete AS kev_complete, s.error AS kev_error
+        FROM source_record r
+        LEFT JOIN source_checkpoint c ON c.source='cve'
+        LEFT JOIN kev_annotation k ON k.cve_id=r.id
+        LEFT JOIN source_checkpoint s ON s.source='kev'
+        WHERE r.id=?`,
+        [id],
+    );
+
+    if (!row)
+        return Response.json(
+            { error: "CVE unavailable", complete: false },
+            { status: 404 },
+        );
+
+    const {
+        cve_checked_at, cve_complete, cve_bootstrap_complete, cve_error,
+        kev_payload_json, kev_checked_at, kev_complete, kev_error, ...provenance
+    } = row;
+
+    return Response.json({
+        schema_version: 1,
+        provenance,
+        cve_checked_at,
+        cve_complete: !!cve_complete && !!cve_bootstrap_complete && !cve_error &&
+            fresh({ checked_at: cve_checked_at }, now),
+        kev: kev_payload_json ? JSON.parse(kev_payload_json) : null,
+        kev_checked_at,
+        kev_complete: !!kev_complete && !kev_error && fresh({ checked_at: kev_checked_at }, now),
+        package_applicability: "unknown",
+    });
 }
 
 export async function handle(
@@ -568,6 +719,12 @@ async function route(
                 kev_latest: kevs.map((k) => ({ cve_id: k.cve_id, kev: JSON.parse(k.payload_json) })),
             });
         }
+
+        if (url.pathname === "/v1/cves/dashboard") {
+            if (url.search) throw new Error("invalid dashboard query");
+
+            return Response.json(await dashboardModel(store, now));
+        }
         if (url.pathname === "/v1/cves/recent") {
             const [page, checkpoint] = await Promise.all([
                 recentCves(url, store.sql, now),
@@ -584,6 +741,8 @@ async function route(
         const match = /^\/v1\/cves\/(CVE-\d{4}-\d{4,19})$/.exec(url.pathname);
         if (match?.[1]) {
             const id = cveId(match[1]);
+
+            if (url.searchParams.get("view") === "summary") return await cveSummary(store, id, now);
             const [joined, checkpoints] = await Promise.all([
                 store.sql.first<
                     RecordRow & {

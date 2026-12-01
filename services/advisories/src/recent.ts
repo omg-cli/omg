@@ -2,13 +2,38 @@ import { cveId, date, object } from "./domain";
 import { type Sql, type RecordRow } from "./storage";
 
 const WINDOW = 30 * 24 * 60 * 60_000;
+
+export const firstPageSize = 100;
+
+export function recentWindowStart(asOf: string) {
+    return new Date(Date.parse(asOf) - WINDOW).toISOString();
+}
+
+export function recentPage<T extends Pick<RecordRow, "id" | "modified_at">>(
+    rows: readonly T[], asOf: string, limit: number,
+) {
+    const records = rows.slice(0, limit);
+    const last = records.at(-1);
+
+    return {
+        window_start: recentWindowStart(asOf),
+        as_of: asOf,
+        records,
+        next_cursor: rows.length > limit && last ? btoa(JSON.stringify({
+            as_of: asOf, modified_at: last.modified_at, id: last.id,
+        })) : null,
+    };
+}
+
 export async function recentCves(url: URL, sql: Sql, now: string) {
     for (const key of url.searchParams.keys()) {
         if (!["limit", "cursor"].includes(key) || url.searchParams.getAll(key).length !== 1)
             throw new Error("invalid recent query");
     }
-    const limitText = url.searchParams.get("limit") ?? "100";
+
+    const limitText = url.searchParams.get("limit") ?? String(firstPageSize);
     if (!/^(?:[1-9]\d?|100)$/.test(limitText)) throw new Error("invalid recent limit");
+
     const limit = Number(limitText);
     let asOf = now, modified = now, id = "\uffff";
     const cursor = url.searchParams.get("cursor");
@@ -29,19 +54,10 @@ export async function recentCves(url: URL, sql: Sql, now: string) {
             throw new Error("invalid recent cursor");
         }
     }
-    const windowStart = new Date(Date.parse(asOf) - WINDOW).toISOString();
     const rows = await sql.all<RecordRow>(
         "SELECT id,source,source_url,schema_version,state,published_at,modified_at,fetched_at,payload_sha256,object_key,normalization_version,supported FROM source_record WHERE modified_at>=? AND modified_at<=? AND (modified_at,id)<(?,?) ORDER BY modified_at DESC,id DESC LIMIT ?",
-        [windowStart, asOf, modified, id, limit + 1],
+        [recentWindowStart(asOf), asOf, modified, id, limit + 1],
     );
-    const records = rows.slice(0, limit);
-    const last = records.at(-1);
-    return {
-        window_start: windowStart,
-        as_of: asOf,
-        records,
-        next_cursor: rows.length > limit && last ? btoa(JSON.stringify({
-            as_of: asOf, modified_at: last.modified_at, id: last.id,
-        })) : null,
-    };
+
+    return recentPage(rows, asOf, limit);
 }

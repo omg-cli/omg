@@ -55,6 +55,28 @@ test("real Worker caches public reads, isolates private reads and uses indexed r
         expect(refreshed.headers.get("etag")).not.toBe(tag);
         expect((await worker.fetch("https://advisories.example/v1/status")).headers.get("cache-control")).toBe("no-store");
 
+        const summaryUrl = `${url}?view=summary`;
+
+        const summary = await worker.fetch(summaryUrl, {
+            headers: { "if-none-match": String(refreshed.headers.get("etag")) },
+        });
+
+        const summaryTag = summary.headers.get("etag");
+
+        expect(summary.status).toBe(200);
+        expect(summaryTag).not.toBe(refreshed.headers.get("etag"));
+        expect(object(await summary.json())).not.toHaveProperty("payload_json");
+        expect((await worker.fetch(summaryUrl, {
+            headers: { "if-none-match": String(summaryTag) },
+        })).status).toBe(304);
+
+        const stillExact = await worker.fetch(url, {
+            headers: { "if-none-match": String(summaryTag) },
+        });
+
+        expect(stillExact.status).toBe(200);
+        expect(object(await stillExact.json())).toHaveProperty("payload_json");
+
         await db.prepare("INSERT INTO epss_cache VALUES(?,?,?,?,0)").bind(id, now, now, JSON.stringify({
             status: "OK", "status-code": 200, total: 1, offset: 0,
             data: [{ cve: id, epss: "0.25", percentile: "0.9", date: now.slice(0, 10), "time-series": [] }],
