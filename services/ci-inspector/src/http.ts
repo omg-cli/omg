@@ -53,7 +53,7 @@ export async function readBoundedJson(
       size += chunk.value.byteLength;
 
       if (size > maximumBytes) {
-        await reader.cancel();
+        void reader.cancel().catch(() => undefined);
 
         return { kind: "error", status: 413, error: "Snapshot too large" };
       }

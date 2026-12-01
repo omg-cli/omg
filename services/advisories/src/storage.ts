@@ -62,7 +62,12 @@ export type RecordRow = {
     normalization_version: number;
     supported: number;
 };
-type CveRecord=ReturnType<typeof parseCve>;
+
+const cveRevisionColumns = "id, modified_at, payload_sha256, supported, source_url, object_key";
+
+type CveRevision = Pick<RecordRow, "id" | "modified_at" | "payload_sha256" | "supported" | "source_url" | "object_key">;
+
+type CveRecord = ReturnType<typeof parseCve>;
 
 function compactJson(value: string): string {
     return value.replace(/"(?:\\[\s\S]|[^"\\])*"|[ \t\r\n]+/g, token =>
@@ -70,7 +75,7 @@ function compactJson(value: string): string {
     );
 }
 
-function cveChanged(record:CveRecord,hash:string,old:RecordRow|undefined|null):boolean {
+function cveChanged(record: CveRecord, hash: string, old: CveRevision | undefined | null): boolean {
     if(old && old.modified_at>record.modified)return false;
     if(old?.payload_sha256===hash) {
         if(!old.supported)throw new Error("unsupported CVE schema or state preserved as partial");
@@ -96,7 +101,7 @@ function cveCommands(
     return [
             useInline
                 ? {
-                    sql: "INSERT INTO source_record(id,source,source_url,schema_version,state,published_at,modified_at,fetched_at,payload_sha256,object_key,normalization_version,supported,payload_raw,payload_jsonb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb) ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url,schema_version=excluded.schema_version,state=excluded.state,published_at=excluded.published_at,modified_at=excluded.modified_at,fetched_at=excluded.fetched_at,payload_sha256=excluded.payload_sha256,object_key=excluded.object_key,normalization_version=excluded.normalization_version,supported=excluded.supported,payload_raw=excluded.payload_raw,payload_jsonb=excluded.payload_jsonb WHERE excluded.modified_at > source_record.modified_at",
+                    sql: "INSERT INTO source_record(id,source,source_url,schema_version,state,published_at,modified_at,fetched_at,payload_sha256,object_key,normalization_version,supported,payload_raw,payload_jsonb) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,payload.raw,payload.raw::jsonb FROM (VALUES (?::text)) AS payload(raw) WHERE true ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url,schema_version=excluded.schema_version,state=excluded.state,published_at=excluded.published_at,modified_at=excluded.modified_at,fetched_at=excluded.fetched_at,payload_sha256=excluded.payload_sha256,object_key=excluded.object_key,normalization_version=excluded.normalization_version,supported=excluded.supported,payload_raw=excluded.payload_raw,payload_jsonb=excluded.payload_jsonb WHERE excluded.modified_at > source_record.modified_at",
                     values: [
                         record.id,
                         "cve",
@@ -110,7 +115,6 @@ function cveCommands(
                         key,
                         1,
                         Number(record.supported),
-                        inlineValue,
                         inlineValue,
                     ],
                 }
@@ -143,7 +147,7 @@ export class Store {
         readonly raw: RawStore,
         readonly clock?: () => string,
     ) {}
-    private async changed(record: CveRecord, raw: string, hash: string, old: RecordRow | undefined | null, sourceUrl?: string) {
+    private async changed(record: CveRecord, raw: string, hash: string, old: CveRevision | undefined | null, sourceUrl?: string) {
         const direct = cveServicesUrl(record.id);
         // Office-issued copies can differ in whitespace. Preserve the stored bytes and
         // digest while requiring identical JSON tokens and an intact stored payload.
@@ -228,7 +232,7 @@ export class Store {
             return {record,raw,hash,key:`cve/${record.id}/${hash}.json`};
         }));
         const preparedAt=performance.now();
-        const oldRows=await this.sql.all<RecordRow>(`SELECT * FROM source_record WHERE id IN (${records.map(()=>"?").join(",")})`,records.map(record=>record.id));
+        const oldRows=await this.sql.all<CveRevision>(`SELECT ${cveRevisionColumns} FROM source_record WHERE id IN (${records.map(()=>"?").join(",")})`,records.map(record=>record.id));
         const readAt=performance.now();
         const oldById=new Map(oldRows.map(record=>[record.id,record]));
         const changed: typeof prepared = [];
@@ -274,8 +278,8 @@ export class Store {
     ): Promise<void> {
         const record = parseCve(raw, expectedId);
         const hash = await sha256(raw);
-        const old = await this.sql.first<RecordRow>(
-            "SELECT * FROM source_record WHERE id=?",
+        const old = await this.sql.first<CveRevision>(
+            `SELECT ${cveRevisionColumns} FROM source_record WHERE id=?`,
             [record.id],
         );
 
