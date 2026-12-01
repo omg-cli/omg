@@ -96,6 +96,8 @@ def require_release_evidence(repository, sha, snapshot=github_snapshot):
     admitted = None
     last_pending = None
     while True:
+        if last_pending is not None and time.monotonic() >= deadline:
+            raise ValueError(f'Timed out waiting for {", ".join(last_pending)} on {sha}')
         latest = latest_required_runs(snapshot(repository, sha), repository, sha)
         pending = []
         identities = {file: (run.id, run.attempt) for file, run in latest.items()}
@@ -119,9 +121,8 @@ def require_release_evidence(repository, sha, snapshot=github_snapshot):
             print(f'Waiting for {", ".join(pending)} on {sha}', flush=True)
             last_pending = pending
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ValueError(f'Timed out waiting for {", ".join(pending)} on {sha}')
-        time.sleep(min(POLL_SECONDS, remaining))
+        if remaining > 0:
+            time.sleep(min(POLL_SECONDS, remaining))
 
 
 if __name__ == '__main__':

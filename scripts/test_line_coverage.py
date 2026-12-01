@@ -29,6 +29,16 @@ def report(hit=1, found=2, counts=(1, 0)):
 
 
 class LineCoverageTests(unittest.TestCase):
+    def test_region_archive_read_is_bounded_before_decompression(self):
+        limit = 32 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "oversized.json.gz"
+            with path.open("wb") as archive:
+                archive.truncate(limit + 1)
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded archive read")):
+                with self.assertRaisesRegex(ValueError, "Region archive exceeds bound"):
+                    coverage._read_region_document(path)
+
     def test_identical_repeated_sources_keep_all_retained_lines_without_alignment(self):
         source = ['fn retained() {', *['    same();'] * 64, '}']
         mapped = dict.fromkeys(range(1, len(source) + 1), 1)
