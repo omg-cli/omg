@@ -87,14 +87,10 @@ mod unix {
     }
 
     fn read_cache(file: &mut File) -> Result<Cache> {
-        let mut body = String::new();
-        file.take(MAX_CACHE + 1).read_to_string(&mut body)?;
+        let mut body = Vec::new();
+        file.take(MAX_CACHE + 1).read_to_end(&mut body)?;
         ensure!(body.len() as u64 <= MAX_CACHE, "Notice cache too large");
-        if body.is_empty() {
-            Ok(Cache::default())
-        } else {
-            Ok(serde_json::from_str(&body)?)
-        }
+        Ok(serde_json::from_slice(&body).unwrap_or_default())
     }
 
     fn save_cache(file: &mut File, cache: &Cache) -> Result<()> {
@@ -228,6 +224,25 @@ mod unix {
             let dir_link = root.join("linked-dir");
             symlink(&root, &dir_link).unwrap();
             assert!(open_cache(&dir_link.join("other.json")).is_err());
+        }
+
+        #[test]
+        fn cache_recovers_from_interrupted_writes() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().canonicalize().unwrap().join("notice.json");
+            let mut file = open_cache(&path).unwrap();
+
+            for body in [b"{\"checked\":".as_slice(), &[0xff]] {
+                file.rewind().unwrap();
+                file.set_len(0).unwrap();
+                file.write_all(body).unwrap();
+                file.rewind().unwrap();
+
+                let cache = read_cache(&mut file).unwrap();
+                assert_eq!(cache.checked, 0);
+                assert!(cache.latest.is_none());
+                assert_eq!(cache.notified, 0);
+            }
         }
     }
 }
