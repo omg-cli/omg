@@ -20,6 +20,7 @@ if [[ "$1 $2" == "run list" ]]; then
   case "$FAKE_GH_STATE" in
     success) printf '101\\tcompleted\\tsuccess\\n' ;;
     pending|failed|newer_during_wait) printf '202\\tin_progress\\t\\n' ;;
+    queued|requested|waiting|pending_status) printf '202\\t%s\\t\\n' "${FAKE_GH_STATE%_status}" ;;
     newer_failure) printf '303\\tcompleted\\tfailure\\n' ;;
     cancelled) printf '303\\tcompleted\\tcancelled\\n' ;;
     skipped) printf '303\\tcompleted\\tskipped\\n' ;;
@@ -27,7 +28,10 @@ if [[ "$1 $2" == "run list" ]]; then
   return 0
 fi
 if [[ "$1 $2" == "run watch" ]]; then
-  [[ "$FAKE_GH_STATE" == pending || "$FAKE_GH_STATE" == newer_during_wait ]] || return 1
+  case "$FAKE_GH_STATE" in
+    pending|newer_during_wait|queued|requested|waiting|pending_status) ;;
+    *) return 1 ;;
+  esac
   export FAKE_GH_FINISHED=1
   return 0
 fi
@@ -70,6 +74,15 @@ class WorkflowSuccessGateTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Waiting for CI run 202", result.stdout)
+
+    def test_waits_for_current_run_in_every_supported_nonterminal_status(self) -> None:
+        for state in ("queued", "requested", "waiting", "pending_status"):
+            with self.subTest(state=state):
+                result = run_gate(state)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Waiting for CI run 202", result.stdout)
+                self.assertIn("CI passed for abc123 in run 202", result.stdout)
 
     def test_rejects_a_failed_in_progress_run(self) -> None:
         result = run_gate("failed")

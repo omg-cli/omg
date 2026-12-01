@@ -243,6 +243,13 @@ class MutationReportsTests(unittest.TestCase):
                     v["outcomes"][1]["phase_results"][-1].update(process_status="Success"))
         self.assert_rejected("phase")
 
+    def test_boolean_phase_duration_is_rejected(self):
+        for duration in (True, False):
+            with self.subTest(duration=duration):
+                self.change("shard-0/mutants.out/outcomes.json", lambda value:
+                            value["outcomes"][0]["phase_results"][0].update(duration=duration))
+                self.assert_rejected("invalid phase duration")
+
     def test_malformed_json_fails_closed(self):
         (self.root / "shard-0/metadata.json").write_text("{")
         self.assert_rejected("metadata")
