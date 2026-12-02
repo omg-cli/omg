@@ -233,8 +233,8 @@ class OptimizationContracts(unittest.TestCase):
 
     def test_cli_workflow_uses_the_public_service_boundary(self):
         workflow = job_block((WORKFLOWS / 'ci.yml').read_text(), 'workflow-checks')
-        self.assertNotIn('services/advisories/', workflow)
-        self.assertNotIn('services/advisory-staging/', workflow)
+        self.assertNotIn('services/advisories', workflow)
+        self.assertNotIn('advisory-staging', workflow)
 
     @unittest.skipIf(os.name == 'nt', 'Native Arch input permissions require POSIX mode bits')
     def test_native_coverage_stages_protected_inputs_from_writable_sources(self):
