@@ -374,7 +374,7 @@ fn test_version_flag() {
 
     let output = result.stdout;
     assert!(
-        output.contains("omg") && output.contains("0.1"),
+        output.contains("omg") && output.contains(env!("CARGO_PKG_VERSION")),
         "Should show version"
     );
 }
