@@ -11,11 +11,12 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+use super::common::extract_tar_gz;
 use super::common::{
     GITHUB_USER_AGENT, GithubRelease, activate_version, begin_download, begin_staged_install,
-    complete_staged_install, download_with_progress, extract_tar_gz, normalize_version,
-    parse_sha256_digest, print_already_installed, print_installed, print_using,
-    validate_download_filename, version_cmp,
+    complete_staged_install, download_with_progress, normalize_version, parse_sha256_digest,
+    print_already_installed, print_installed, print_using, validate_download_filename, version_cmp,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -165,7 +166,7 @@ impl RubyManager {
         let publisher =
             super::security::record_download("ruby", version, &version_dir, download_path, url)?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        extract_tar_gz(download_path, staging.path(), 1).await?;
+        let staging = super::common::extract_tar_gz_staged(download_path, staging, 1).await?;
         self.publish_install(&staging, version)?;
         publisher.commit();
         Ok(())

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     activate_version, begin_staged_install, complete_staged_install, download_with_progress_sha512,
-    extract_tar_gz, normalize_version, parse_sha512_digest, print_already_installed,
-    print_installed, print_using, remove_file_best_effort,
+    normalize_version, parse_sha512_digest, print_already_installed, print_installed, print_using,
+    remove_file_best_effort,
 };
 use crate::core::http::BoundedResponseExt;
 use crate::{cli::style, core::http::download_client};
@@ -176,7 +176,7 @@ impl DotnetManager {
         super::security::record_exact_release(&version_dir, &version, &version, components)?;
         let staging = begin_staged_install(&self.versions_dir)?;
         // SDK tarballs extract flat (no top-level directory).
-        extract_tar_gz(&download_path, staging.path(), 0).await?;
+        let staging = super::common::extract_tar_gz_staged(&download_path, staging, 0).await?;
         let binary = staging.path().join("dotnet");
         require_staged_dotnet(&binary)?;
         make_staged_executable(&binary)?;

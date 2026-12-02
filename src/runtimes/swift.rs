@@ -42,10 +42,9 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GithubRelease, activate_version_with_linked_binary, begin_staged_install,
-    complete_staged_install, download_to_temp_for_signature, extract_tar_gz_with_budget,
-    fetch_github_releases, is_valid_version_dir, normalize_version, print_already_installed,
-    print_installed, print_using, remove_file_best_effort, uninstall_version,
-    validate_download_filename,
+    complete_staged_install, download_to_temp_for_signature, fetch_github_releases,
+    is_valid_version_dir, normalize_version, print_already_installed, print_installed, print_using,
+    remove_file_best_effort, uninstall_version, validate_download_filename,
 };
 
 // Published at https://www.swift.org/keys/active/. Keep this list explicit so
@@ -233,7 +232,13 @@ async fn verify_and_extract_tarball(
     println!("{} Extracting (pure Rust)...", style::informative("→"));
     let staging = begin_staged_install(versions_dir)?;
     // Strip only the vendor's top directory, preserving its usr/ tree.
-    extract_tar_gz_with_budget(tarball, staging.path(), 1, MAX_SWIFT_DECOMPRESSED_BYTES).await?;
+    let staging = super::common::extract_tar_gz_staged_with_budget(
+        tarball,
+        staging,
+        1,
+        MAX_SWIFT_DECOMPRESSED_BYTES,
+    )
+    .await?;
     Ok(staging)
 }
 

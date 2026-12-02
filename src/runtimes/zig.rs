@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use super::common::{
     GITHUB_USER_AGENT, activate_version, begin_staged_install, complete_staged_install,
-    download_with_progress, extract_tar_xz, normalize_version, parse_sha256_digest,
-    print_already_installed, print_installed, print_using, remove_file_best_effort,
+    download_with_progress, normalize_version, parse_sha256_digest, print_already_installed,
+    print_installed, print_using, remove_file_best_effort,
 };
 use crate::cli::style;
 use crate::core::http::{
@@ -168,7 +168,7 @@ impl ZigManager {
         let publisher =
             super::security::record_download("zig", version, &version_dir, download_path, url)?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        stage_zig_tree(download_path, staging.path()).await?;
+        let staging = stage_zig_tree(download_path, staging).await?;
         let _admission =
             self.security
                 .prepare_staged("zig", version, staging.path(), &version_dir)?;
@@ -346,25 +346,30 @@ fn verify_publisher_signature(
 /// Extract a Zig tarball into staging and normalize the layout to
 /// `bin/zig`, keeping the sibling `lib/` tree the compiler resolves its
 /// standard library from.
-async fn stage_zig_tree(download_path: &Path, staging: &Path) -> Result<()> {
+async fn stage_zig_tree(
+    download_path: &Path,
+    mut staging: tempfile::TempDir,
+) -> Result<tempfile::TempDir> {
     for strip in [1_usize, 0] {
         if strip == 0 {
-            super::common::clear_dir_contents(staging)?;
+            super::common::clear_dir_contents(staging.path())?;
         }
-        extract_tar_xz(download_path, staging, strip).await?;
-        if fs::symlink_metadata(staging.join("zig")).is_ok_and(|meta| meta.file_type().is_file()) {
+        staging = super::common::extract_tar_xz_staged(download_path, staging, strip).await?;
+        if fs::symlink_metadata(staging.path().join("zig"))
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
             break;
         }
         if strip == 0 {
             anyhow::bail!("Installed Zig archive but found no `zig` binary inside");
         }
     }
-    let binary = staging.join("zig");
+    let binary = staging.path().join("zig");
     make_staged_executable(&binary)?;
-    let bin_dir = staging.join("bin");
+    let bin_dir = staging.path().join("bin");
     fs::create_dir_all(&bin_dir)?;
     fs::rename(&binary, bin_dir.join("zig")).context("Failed to stage Zig binary into bin dir")?;
-    Ok(())
+    Ok(staging)
 }
 
 /// Ensure a staged binary is executable (archives may drop modes).
@@ -717,5 +722,29 @@ mod tests {
         fixture.corrupt_identity("0.15.0");
         assert!(manager.use_version("0.15.0").is_err());
         fixture.assert_previous();
+
+        // Flat archive (no top-level directory) exercises strip=0 fallback & clear_dir_contents.
+        let mut flat_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut flat_tar);
+            let payload = b"flat zig binary";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "zig", &payload[..])
+                .expect("append flat zig");
+            builder.finish().expect("finish flat tar");
+        }
+        let mut flat_xz = Vec::new();
+        lzma_rs::xz_compress(&mut flat_tar.as_slice(), &mut flat_xz).expect("compress flat xz");
+        let flat_path = fixture.versions.join("flat.tar.xz");
+        fs::write(&flat_path, &flat_xz).expect("write flat archive");
+        let flat_staging = tempfile::tempdir_in(&fixture.versions).expect("flat staging");
+        let staged = stage_zig_tree(&flat_path, flat_staging)
+            .await
+            .expect("flat archive must stage via strip=0 fallback");
+        assert!(staged.path().join("bin/zig").is_file());
     }
 }

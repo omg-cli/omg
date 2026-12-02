@@ -33,10 +33,9 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GithubAsset, GithubRelease, activate_version_with_linked_binary, begin_staged_install,
-    clear_dir_contents, complete_staged_install, download_with_progress, extract_tar_xz,
-    fetch_github_releases, is_valid_version_dir, normalize_version, parse_sha256_digest,
-    print_installed, print_using, remove_file_best_effort, replace_staged_install,
-    uninstall_version, validate_download_filename,
+    clear_dir_contents, complete_staged_install, download_with_progress, fetch_github_releases,
+    is_valid_version_dir, normalize_version, parse_sha256_digest, print_installed, print_using,
+    remove_file_best_effort, replace_staged_install, uninstall_version, validate_download_filename,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -497,11 +496,11 @@ impl PhpManager {
         let staging = begin_staged_install(&self.versions_dir)?;
         // System-root tarballs unwrap one level (`usr/bin/php8.5` becomes
         // `bin/php8.5`); flat archives fall back to strip 0.
-        extract_tar_xz(download_path, staging.path(), 1).await?;
+        let mut staging = super::common::extract_tar_xz_staged(download_path, staging, 1).await?;
         let mut found = find_php_binary(staging.path(), version);
         if found.is_none() {
             clear_dir_contents(staging.path())?;
-            extract_tar_xz(download_path, staging.path(), 0).await?;
+            staging = super::common::extract_tar_xz_staged(download_path, staging, 0).await?;
             found = find_php_binary(staging.path(), version);
         }
         let found = found.with_context(|| {
@@ -516,7 +515,7 @@ impl PhpManager {
                 .prepare_staged("php", version, staging.path(), &version_dir)?;
         admission.before_execution(staging.path())?;
         println!("{} Verifying installation...", style::informative("→"));
-        if let Err(error) = smoke_php(staging.path()) {
+        if let Err(error) = smoke_php_async(staging.path()).await {
             return Err(error.context(format!(
                 "The prebuilt PHP {version} binary does not run here (likely a foreign distro build); try OMG_PHP_DISTRO=<distro>"
             )));
@@ -563,6 +562,7 @@ super::common::impl_runtime_common!(PhpManager);
 /// Smoke-test the installed runtime: the interpreter must start and report
 /// its version. This is also the distro-compatibility probe: a build for a
 /// foreign distro fails here and the install is removed.
+#[cfg(test)]
 fn smoke_php(version_dir: &Path) -> Result<()> {
     let php = version_dir.join("bin/php");
     let mut command = std::process::Command::new(&php);
@@ -573,6 +573,20 @@ fn smoke_php(version_dir: &Path) -> Result<()> {
         "PHP smoke test (`php -v`)",
         std::time::Duration::from_secs(30),
     )?;
+    Ok(())
+}
+
+async fn smoke_php_async(version_dir: &Path) -> Result<()> {
+    let php = version_dir.join("bin/php");
+    let mut command = std::process::Command::new(&php);
+    super::common::harden_untrusted_runtime_command(&mut command, version_dir);
+    command.arg("-v");
+    super::tool_artifacts::run_with_timeout_async(
+        command,
+        "PHP smoke test (`php -v`)",
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
     Ok(())
 }
 
