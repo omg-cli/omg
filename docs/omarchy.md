@@ -160,7 +160,7 @@ A default needs evidence about ordinary users' experience as well as security me
 4. Predictable PATH behavior alongside the existing mise setup, with a straightforward way to undo the integration.
 5. Release artifacts containing the evaluated hardening, with reproducible commands and linked test results.
 
-This document does not report those integration tests as completed. OMG's [CI evidence](https://github.com/omg-cli/omg/actions) and [security timeline](https://getomg.xyz/security/) provide separate implementation and verification history. Generic Arch or QEMU success should not be presented as an Omarchy compatibility result unless the run actually tested that environment.
+This document does not report those integration tests as completed. OMG's [CI evidence](https://github.com/omg-cli/omg/actions) and [security timeline](https://getomg.dev/security/) provide separate implementation and verification history. Generic Arch or QEMU success should not be presented as an Omarchy compatibility result unless the run actually tested that environment.
 
 ## Follow the implementation
 
@@ -170,6 +170,6 @@ This document does not report those integration tests as completed. OMG's [CI ev
 | On main | Merged changes; release inclusion still needs checking. |
 | Released | Included in an identified tagged build users can install. |
 
-For the current Arch integration, start with [PR #1057](https://github.com/omg-cli/omg/pull/1057). Earlier managed-tool work is recorded in [PR #399](https://github.com/omg-cli/omg/pull/399), the [public security timeline](https://getomg.xyz/security/), and the [security model](security.md). Individual changes include [manager configuration isolation](https://github.com/omg-cli/omg/commit/7b0749d2), [managed entrypoint hashing](https://github.com/omg-cli/omg/commit/8bb84cbc), and [activation rollback](https://github.com/omg-cli/omg/commit/8e44e924).
+For the current Arch integration, start with [PR #1057](https://github.com/omg-cli/omg/pull/1057). Earlier managed-tool work is recorded in [PR #399](https://github.com/omg-cli/omg/pull/399), the [public security timeline](https://getomg.dev/security/), and the [security model](security.md). Individual changes include [manager configuration isolation](https://github.com/omg-cli/omg/commit/7b0749d2), [managed entrypoint hashing](https://github.com/omg-cli/omg/commit/8bb84cbc), and [activation rollback](https://github.com/omg-cli/omg/commit/8e44e924).
 
 **The proposal:** give Omarchy users an approachable installation workflow that applies additional controls at the point they need them, with public evidence explaining what those controls do. Evaluate that fit on real Omarchy systems, then use the results to decide whether broader adoption is warranted.

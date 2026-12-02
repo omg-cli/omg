@@ -78,7 +78,7 @@ Before replacing an installed pair, the installer and self-updater verify that b
 > **Warning:** the installer changes your computer. It copies the OMG programs into your home folder and, unless you set `OMG_SKIP_SHELL=1`, it can also add lines to your shell start-up files. Read it before you run it.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
 less omg-install.sh
 ```
 

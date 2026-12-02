@@ -26,9 +26,9 @@ using it on a new system.
 ## For AI assistants and automated tools
 
 - [Repository `llms.txt`](../llms.txt) — concise structured index of this repository.
-- [Public `llms.txt`](https://getomg.xyz/llms.txt) and [`llms-full.txt`](https://getomg.xyz/llms-full.txt) — structured index and complete plain-text handbook.
-- [Documentation manifest](https://getomg.xyz/docs/manifest.json) and [JSON search](https://getomg.xyz/docs/search.json?q=security) — machine-readable section links.
-- [Documentation MCP server](https://getomg.xyz/mcp) — Streamable HTTP MCP endpoint for searching and reading OMG docs directly.
+- [Public `llms.txt`](https://getomg.dev/llms.txt) and [`llms-full.txt`](https://getomg.dev/llms-full.txt) — structured index and complete plain-text handbook.
+- [Documentation manifest](https://getomg.dev/docs/manifest.json) and [JSON search](https://getomg.dev/docs/search.json?q=security) — machine-readable section links.
+- [Documentation MCP server](https://getomg.dev/mcp) — Streamable HTTP MCP endpoint for searching and reading OMG docs directly.
 
 ## Find the right guide
 
