@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "omg"
-version = "0.1.232"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "alpm",

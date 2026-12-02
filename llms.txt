@@ -1,0 +1,44 @@
+# OMG CLI (`omg-cli/omg`)
+
+> One Rust CLI for system packages, 13 language runtimes, developer tools, project tasks, and install-time vulnerability evidence on Arch, Debian, Ubuntu, Fedora, Apple Silicon macOS, and WSL2. Native Windows is not supported.
+
+Release channel: Public Beta (`v0.2.0`). Keep your native package manager (`pacman`, `apt`, `dnf`, or Homebrew) available as a recovery path.
+
+## Quick facts for AI assistants
+
+- **Binary pair:** `omg` (CLI) and `omgd` (optional local Unix-IPC daemon for warm caches and background refreshes).
+- **Supported OS backends:** Arch Linux (`libalpm` + sandboxed Bubblewrap AUR pipeline), Debian 12/13 & Ubuntu 24.04/26.04 (native APT 6 / APT 7 + `apt-get -s` transitive simulation), Fedora (RPM DB + DNF), Apple Silicon macOS (policy-gated Homebrew). Windows is supported only inside WSL2.
+- **Managed runtimes (13 native + Pi):** Node.js, Python, Go, Rust, Ruby, Java, Bun, Deno, Zig, .NET, Erlang, PHP, Swift, plus the Pi coding harness via managed npm.
+- **Install-time security:** Screens exact package and runtime coordinates against `POST https://advisories.latham.cloud/v2/packages/assess/local` (with OSV fallback where needed), returning deterministic `policy_verdict` values (`reject_malware`, `reject_exploited`, `warn_vulnerable`, `warn_partial`, `allow`) enriched with zero-day exploitation evidence, CISA KEV, EUVD, and EPSS. Known risks and unknown coverage require explicit foreground-terminal acceptance (`accept <review-id>`); `--yes` never bypasses security review.
+- **Source of truth for CLI flags:** `src/cli/args.rs` or `omg --all-commands --help`.
+
+## Entry-level documentation
+
+- [Documentation home](docs/index.md)
+- [Getting started](docs/getting-started.md)
+- [Installation](docs/installation.md)
+- [Quickstart](docs/quickstart.md)
+- [Cheat sheet](docs/cheatsheet.md)
+- [Glossary](docs/glossary.md)
+- [FAQ](docs/faq.md)
+
+## Expert-level documentation
+
+- [CLI reference](docs/cli.md)
+- [Security model and evidence limits](docs/security.md)
+- [Runtime management](docs/runtimes.md)
+- [Packages](docs/packages.md) and [AUR policy](docs/aur.md)
+- [Configuration and policy](docs/configuration.md)
+- [Under the hood](docs/under-the-hood.md) and [Architecture](docs/architecture.md)
+- [Daemon](docs/daemon.md), [IPC](docs/ipc.md), and [Cache](docs/cache.md)
+- [Workflows](docs/workflows.md) and [Environment portability](docs/environment-portability.md)
+- [Release operations](docs/release-operations.md) and [Release readiness](docs/release-readiness.md)
+- [Troubleshooting](docs/troubleshooting.md)
+
+## Hosted machine-readable endpoints (`getomg.xyz`)
+
+- [Public `llms.txt`](https://getomg.xyz/llms.txt)
+- [Complete plain-text handbook (`llms-full.txt`)](https://getomg.xyz/llms-full.txt)
+- [Documentation manifest JSON](https://getomg.xyz/docs/manifest.json)
+- [Documentation search JSON](https://getomg.xyz/docs/search.json?q=security)
+- [Documentation MCP server (Streamable HTTP)](https://getomg.xyz/mcp)

@@ -70,9 +70,9 @@ only in a separate report.
 | Boundary | OMG behavior |
 | :--- | :--- |
 | **OMG releases** | The installer verifies the release digest and GitHub build attestation before copying binaries. Self-update replaces `omg` and `omgd` from the same verified archive. |
-| **Runtime downloads** | Each provider's available checksum or signature policy is applied before extraction. Staging is bounded, path-safe, and published only after validation. |
+| **Runtime downloads** | Each provider's available checksum or signature policy is applied before extraction. Staging uses bounded deadlines, async subprocesses, and symlink-safe extraction, and publishes only after validation. |
 | **Developer tools** | npm, Cargo, Go and Python tools review exact resolved registry versions before installation. Frozen artifacts retain their integrity checks; npm scripts require separate permission, Python accepts wheels, and Go disables automatic toolchain downloads and CGO. |
-| **Install-time risk** | Known vulnerabilities show advisory links and require an exact foreground-terminal acceptance. Missing coverage is disclosed as Unknown and also requires acceptance; generic `--yes` cannot acknowledge either risk. |
+| **Install-time risk** | Known vulnerabilities, malware packages, and zero-day / CISA KEV findings are screened through the OMG Advisories engine (`POST /v2/packages/assess/local`, with OSV fallback where needed) before installation across Arch, Debian/Ubuntu (including simulated APT transitive dependencies), Fedora, Homebrew, developer tools, and managed runtimes. Findings show advisory links and require an exact foreground-terminal acceptance. Missing coverage is disclosed as Unknown and also requires acceptance; generic `--yes` cannot acknowledge either risk. |
 | **AUR source** | Recipes and source declarations are reviewed before execution. Builds use Bubblewrap with an isolated home, a cleared environment, and no network by default. |
 | **AUR output** | Archive paths, links, metadata, hooks, capabilities, and setuid/setgid files are inspected. High-risk output requires explicit approval bound to the inspected archive. |
 | **Vulnerability evidence** | Direct and daemon-backed scans share the same inventory and scoring code. OMG preserves published CVSS or advisory severity and does not invent a numeric score when upstream provides none. |
@@ -138,12 +138,12 @@ and uninstalling.
 
 | Platform | Package path | Release status |
 | :--- | :--- | :--- |
-| Arch Linux x86_64 | ALPM plus first-class AUR pipeline | Supported; broadest package-security coverage |
-| Debian 12 / Ubuntu 24.04 x86_64 | APT 6 database | Supported by published v0.1.224 release binaries |
-| Debian 13 / Ubuntu 26.04 x86_64 | APT 7 database | Published v0.1.224 Trixie archive; QEMU guest lifecycle pending |
-| Fedora x86_64 | Direct RPM state plus DNF repository operations | Experimental |
-| Apple silicon macOS | Policy-gated Homebrew integration | Supported on ARM64 |
-| Windows | A supported Linux distribution in WSL | No native Windows build |
+| Arch Linux x86_64 | ALPM plus first-class AUR pipeline | Beta (`v0.2.0`); broadest package-security coverage |
+| Debian 12 / Ubuntu 24.04 x86_64 | APT 6 database plus simulated APT transaction review | Beta (`v0.2.0`) |
+| Debian 13 / Ubuntu 26.04 x86_64 | APT 7 (`debian-trixie`) database plus simulated APT transaction review | Beta (`v0.2.0`); QEMU guest lifecycle continues expanding |
+| Fedora x86_64 | Direct RPM state plus DNF repository operations | Beta (`v0.2.0`) |
+| Apple silicon macOS | Policy-gated Homebrew integration with install-time advisory review | Beta (`v0.2.0`) on ARM64 |
+| Windows | A supported Linux distribution in WSL2 | No native Windows build |
 
 Published releases do not currently target Intel macOS or Linux ARM64. Backend
 availability also does not imply identical policy, audit, or rollback coverage;
@@ -175,12 +175,28 @@ omg history
 
 Useful next reads:
 
-- [Getting started](docs/getting-started.md) — a guided first session.
-- [Quickstart](docs/quickstart.md) — runtimes and tasks in an existing project.
+**Entry-level guides (start here if you are new to OMG or the terminal):**
+
+- [Getting started](docs/getting-started.md) — a guided first session that assumes no prior terminal experience.
+- [Quickstart](docs/quickstart.md) — runtimes and tasks in an existing project without changing system packages.
 - [Cheat sheet](docs/cheatsheet.md) — everyday commands on one page.
+- [Glossary](docs/glossary.md) — plain-language definitions of technical terms used in OMG docs.
+
+**Expert-level reference (internals, security boundaries, and operations):**
+
 - [Under the hood](docs/under-the-hood.md) — backends, caches, IPC, AUR gates, and the audit chain.
+- [Security model](docs/security.md) — advisory verdicts, zero-day/KEV/malware gates, trust boundaries, and policy modes.
+- [Architecture](docs/architecture.md) — process boundaries, daemon IPC, and storage layout.
 - [CLI reference](docs/cli.md) — the complete command surface.
+- [Release operations](docs/release-operations.md) — build provenance, R2 publishing, and rollback.
 - [Troubleshooting](docs/troubleshooting.md) — safe diagnosis and recovery.
+
+**AI & machine-readable documentation:**
+
+- [Repository `llms.txt`](llms.txt) — concise structured index of this repository for coding agents and LLMs.
+- [Public `llms.txt`](https://getomg.xyz/llms.txt) and [`llms-full.txt`](https://getomg.xyz/llms-full.txt) — structured index and complete plain-text handbook for AI ingestion.
+- [Documentation manifest](https://getomg.xyz/docs/manifest.json) and [JSON search](https://getomg.xyz/docs/search.json?q=security) — section-level Markdown links and metadata.
+- [Documentation MCP server](https://getomg.xyz/mcp) — Streamable HTTP MCP endpoint for searching and reading OMG docs directly from AI assistants.
 
 ## Tested like a system tool
 
@@ -198,8 +214,10 @@ actually exercised. See [QEMU evidence](docs/qemu-local.md) and
 
 ## Release status
 
-OMG is approaching beta. The latest published release predates beta, and command
-surfaces, configuration keys, and on-disk formats may change. Keep the native
+OMG is in **public beta** (`v0.2.0`). Core package, runtime, developer-tool, and
+install-time security workflows are live across Arch, Debian, Ubuntu, Fedora,
+Apple Silicon macOS, and WSL2, while command surfaces, configuration keys, and
+on-disk formats may still evolve as beta feedback arrives. Keep your native
 package tool available as a recovery path. See [security](docs/security.md) and
 [release readiness](docs/release-readiness.md) for current guarantees and limits.
 

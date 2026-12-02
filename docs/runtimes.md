@@ -106,7 +106,7 @@ An incremental Rust component or target addition must match the installed toolch
 
 ## Integrity and storage
 
-Provider verification differs. Native archive managers use their supported published checksum or release-digest paths. Pi installation uses the shared managed npm dependency, advisory and signature checks with lifecycle scripts disabled. It requires an admitted OMG-managed Node installation. Do not bypass a failed download or checksum check to make an installation succeed.
+Provider verification differs. Native archive managers use their supported published checksum or release-digest paths. Archive downloads and extraction run in bounded temporary staging directories with explicit network/extraction deadlines, async subprocess execution, and symlink-safe path checks before publishing the final version directory. Pi installation uses the shared managed npm dependency, advisory and signature checks with lifecycle scripts disabled. It requires an admitted OMG-managed Node installation. Do not bypass a failed download or checksum check to make an installation succeed.
 
 New Node.js downloads authenticate `SHASUMS256.txt.asc` with OMG's bundled,
 fingerprint-pinned active release certificates before selecting the exact archive
