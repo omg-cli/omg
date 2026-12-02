@@ -86,7 +86,7 @@ The separate source-build path can offer to install missing build tools with `su
 can look at it. The second command runs it.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
 less omg-install.sh
 ```
 

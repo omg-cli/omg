@@ -12,9 +12,9 @@ assemble a different toolchain on every machine.
 [![CI](https://github.com/omg-cli/omg/actions/workflows/ci.yml/badge.svg)](https://github.com/omg-cli/omg/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/omg-cli/omg)](https://github.com/omg-cli/omg/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb)](LICENSE)
-[![Docs](https://img.shields.io/badge/docs-getomg.xyz-7c3aed)](https://getomg.xyz/docs)
+[![Docs](https://img.shields.io/badge/docs-getomg.dev-7c3aed)](https://getomg.dev/docs)
 
-[Install](#install) · [Why OMG](#why-omg) · [Security](#security-is-part-of-the-workflow) · [Platforms](#supported-platforms) · [Docs](https://getomg.xyz/docs)
+[Install](#install) · [Why OMG](#why-omg) · [Security](#security-is-part-of-the-workflow) · [Platforms](#supported-platforms) · [Docs](https://getomg.dev/docs)
 
 </div>
 
@@ -115,7 +115,7 @@ release pair, verifies its digest and build provenance, and then installs into y
 home directory.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
 less omg-install.sh
 OMG_NO_TELEMETRY=1 OMG_SKIP_SHELL=1 bash omg-install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -194,9 +194,9 @@ Useful next reads:
 **AI & machine-readable documentation:**
 
 - [Repository `llms.txt`](llms.txt) — concise structured index of this repository for coding agents and LLMs.
-- [Public `llms.txt`](https://getomg.xyz/llms.txt) and [`llms-full.txt`](https://getomg.xyz/llms-full.txt) — structured index and complete plain-text handbook for AI ingestion.
-- [Documentation manifest](https://getomg.xyz/docs/manifest.json) and [JSON search](https://getomg.xyz/docs/search.json?q=security) — section-level Markdown links and metadata.
-- [Documentation MCP server](https://getomg.xyz/mcp) — Streamable HTTP MCP endpoint for searching and reading OMG docs directly from AI assistants.
+- [Public `llms.txt`](https://getomg.dev/llms.txt) and [`llms-full.txt`](https://getomg.dev/llms-full.txt) — structured index and complete plain-text handbook for AI ingestion.
+- [Documentation manifest](https://getomg.dev/docs/manifest.json) and [JSON search](https://getomg.dev/docs/search.json?q=security) — section-level Markdown links and metadata.
+- [Documentation MCP server](https://getomg.dev/mcp) — Streamable HTTP MCP endpoint for searching and reading OMG docs directly from AI assistants.
 
 ## Tested like a system tool
 

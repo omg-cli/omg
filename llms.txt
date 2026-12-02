@@ -35,10 +35,10 @@ Release channel: Public Beta (`v0.2.0`). Keep your native package manager (`pacm
 - [Release operations](docs/release-operations.md) and [Release readiness](docs/release-readiness.md)
 - [Troubleshooting](docs/troubleshooting.md)
 
-## Hosted machine-readable endpoints (`getomg.xyz`)
+## Hosted machine-readable endpoints (`getomg.dev`)
 
-- [Public `llms.txt`](https://getomg.xyz/llms.txt)
-- [Complete plain-text handbook (`llms-full.txt`)](https://getomg.xyz/llms-full.txt)
-- [Documentation manifest JSON](https://getomg.xyz/docs/manifest.json)
-- [Documentation search JSON](https://getomg.xyz/docs/search.json?q=security)
-- [Documentation MCP server (Streamable HTTP)](https://getomg.xyz/mcp)
+- [Public `llms.txt`](https://getomg.dev/llms.txt)
+- [Complete plain-text handbook (`llms-full.txt`)](https://getomg.dev/llms-full.txt)
+- [Documentation manifest JSON](https://getomg.dev/docs/manifest.json)
+- [Documentation search JSON](https://getomg.dev/docs/search.json?q=security)
+- [Documentation MCP server (Streamable HTTP)](https://getomg.dev/mcp)
