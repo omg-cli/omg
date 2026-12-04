@@ -143,6 +143,7 @@ run_omg() { echo diagnostic >&2; printf '%s' "$PAYLOAD"; return "$CLI_STATUS"; }
                 ('[]', 0, 0),
                 ('[{"name":"foo","current_version":"1","new_version":"2"}]', 0, 0),
                 ('[{"name":"foo","new_version":2}]', 0, 1),
+                ('[{"name":"x","current_version":"1","new_version":"2","extra":NaN}]', 0, 1),
                 ('{}', 0, 1), ('[] []', 0, 1), ('malformed', 7, 7),
             ]:
                 with self.subTest(payload=payload, cli_status=cli_status):

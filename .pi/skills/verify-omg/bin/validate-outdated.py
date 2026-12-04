@@ -2,8 +2,12 @@
 import json
 import sys
 
+def invalid_constant(value):
+    raise ValueError(f"{value} is not a JSON number")
+
+
 try:
-    updates = json.load(sys.stdin)
+    updates = json.loads(sys.stdin.buffer.read().decode("utf-8"), parse_constant=invalid_constant)
 except (ValueError, UnicodeError) as error:
     sys.exit(f"invalid outdated JSON: {error}")
 
