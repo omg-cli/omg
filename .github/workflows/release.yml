@@ -1020,7 +1020,7 @@ jobs:
 
       - name: Upload release artifacts to R2
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.OMG_RELEASE_R2_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
@@ -1076,7 +1076,7 @@ jobs:
       # archive and checksum is present in R2 AND round-trip verified.
       - name: Upload latest-version marker
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.OMG_RELEASE_R2_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           WRANGLER="$PWD/.github/deps/release-tools/node_modules/.bin/wrangler"
