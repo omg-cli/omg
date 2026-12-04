@@ -4,9 +4,9 @@ Nine isolated workers added JSON output to the verifier's `paths` command on fro
 
 | Instructions available | Root bytes injected | Optional Markdown available | Optional files opened | Independent scores | Median reported input tokens |
 | --- | ---: | ---: | ---: | --- | ---: |
-| A · full checkout guidance | 3,484 | 167 | 0 | 10, 10, 10 | 51,469 |
-| B · domain guidance | 2,714 | 8 | 0 | 10, 10, 10 | 50,839 |
-| C · minimal root | 168 | 0 | 0 | 10, 10, 10 | 48,901 |
+| A Â· full checkout guidance | 3,484 | 167 | 0 | 10, 10, 10 | 51,469 |
+| B Â· domain guidance | 2,714 | 8 | 0 | 10, 10, 10 | 50,839 |
+| C Â· minimal root | 168 | 0 | 0 | 10, 10, 10 | 48,901 |
 
 The task named the target executable and confined edits to that file. Every worker opened it twice. One B worker listed paths twice, which exposed filenames. The harness supplied the assigned root in each worker's input. Other guidance was available on demand. Input-token counts sum four model rounds per worker, including replayed context and cached input. A's median exceeded C's by 2,568 input tokens. Extra context produced no observed change in correctness. The ceiling score and explicit file path limit conclusions about open-ended diagnosis, skill discovery and individual documents.
 
@@ -39,18 +39,18 @@ The documentation index links to the exact Git versions of the November CLI hand
 
 ## Claim classification
 
-Each of the 11,473 baseline source spans has a classification record joined by file and exact byte range. The review verified the source hashes and offsets. Some large skill families used rules-assisted classification and sampled semantic checks. A follow-up examined all 308 initially unresolved spans against the owning source, available tests or corresponding guidance. Together with the QEMU selection and release-gate checks, it resolved 288 classifications. In the evidence archive, `claims/resolutions.tsv` supplies the latest decision and rationale for those 308 rows. Join it to `claims/baseline.tsv` by path, both byte offsets and clause SHA-256.
+Each of the 11,473 baseline source spans has a classification record joined by file and exact byte range. The review verified the source hashes and offsets. Some large skill families used rules-assisted classification and sampled semantic checks. A follow-up examined all 308 initially unresolved spans against the owning source, available tests or corresponding guidance. Together with the QEMU selection and release-gate checks, it resolved 304 classifications. In the evidence archive, `claims/resolutions.tsv` supplies the latest decision and rationale for those 308 rows. Join it to `claims/baseline.tsv` by path, both byte offsets and clause SHA-256.
 
 | Decision | Source spans |
 | --- | ---: |
-| Mechanically enforceable | 3,121 |
-| Irreducible judgment call | 3,845 |
-| Restates code or types | 465 |
-| Evidence or metadata | 3,535 |
+| Mechanically enforceable | 3,124 |
+| Irreducible judgment call | 3,846 |
+| Restates code or types | 475 |
+| Evidence or metadata | 3,537 |
 | Outside the current Worker's capabilities | 487 |
-| Unresolved | 20 |
+| Unresolved | 4 |
 
-The initial normalization flagged 1,692 mixed spans and identified existing scoped checks for 185 mechanically enforceable spans. The follow-up records enforcement status separately from classification. The 20 unresolved spans concern historical TODO observations including linked crypto libraries and terminal output redirection. These need behavior-specific evidence before they can justify code or prose changes.
+The initial normalization flagged 1,692 mixed spans and identified existing scoped checks for 185 mechanically enforceable spans. The follow-up records enforcement status separately from classification. Four September audit spans remain unresolved. They concern run-order dependence after a failed unmount, two clauses alleging byte-comparison failures in the benchmark and inventory harnesses, and color in an ordinary redirected update. On the authenticated v0.1.226 Debian release, both isolated `update --check` runs emitted zero escape bytes. The timed source line moved from stdout to stderr when stderr was attached to a terminal. A retained Linux test binary separately confirms code from both ring and AWS-LC. Its fingerprints attribute ring to rcgen and AWS-LC to rustls. This evidence covers that test profile only. The archive includes the historical plan in `sources/september-audit.md` and the stream measurements in `observations/redirect-streams.json`.
 
 A separate completeness check found 111 additional spans across 12 sources, including instructions in fenced examples, headings and model messages. A follow-up identified 35 contributor-guide spans and 147 historical cloud repair runbook spans that previously had only file-level scope records. All 293 supplement ranges were checked against the frozen source and for overlaps, bringing the total recorded spans to 11,766. They are outside the table's denominator. Other mixed-audience material may still contain unclassified guidance.
 

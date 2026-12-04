@@ -75,7 +75,7 @@ Performance depends on the operation, backend, query, and cache state. Read [ben
 Historical changelogs, dated investigations, and audit reports describe their recorded state, not current feature guarantees. Dated research is kept for provenance and is linked here so it is not mistaken for current guidance:
 
 - [Extreme Technical Review, 2026-08-31](./TECH-DEBT-REVIEW-2026-08-31.md)
-- [Repository root](../), including the historical security and quality audit plan from 2026-09-03.
+- The September 2026 security and quality plan is preserved in the [audit evidence archive](./benchmarks/agent-instruction-ablation-2026-12-04-evidence.zip) under `sources/september-audit.md`. See the [original revision](https://github.com/omg-cli/omg/tree/5b381d71460788a13af8e6edb148f99dcf7a524b) and [December review](./benchmarks/agent-instruction-ablation-2026-12-04.md).
 - [Wave-12 fleet audit plan](https://github.com/omg-cli/omg/blob/54f1ab1869d42a543a9db5168dea9af500d0d6c4/WAVE12-BLOCKERS.md)
 - [CLI audit handoff, 2026-11-24](https://github.com/omg-cli/omg/blob/a958392696ce17c97d7c124dee61cb01292237c6/handoff.md)
 - [Rust CI/CD best practices, 2025-2026](./ci-cd-best-practices-2025.md)

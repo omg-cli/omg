@@ -49,7 +49,7 @@ MAX_BUILD_CONCURRENCY = 8
 def get_md_files(repo, *, include_plans=False):
     files = list((repo / "docs").rglob("*.md")) + [
         repo / f for f in [
-            "README.md", "CONTRIBUTING.md", "SECURITY.md", "TODO.md",
+            "README.md", "CONTRIBUTING.md", "SECURITY.md",
             "FEDORA-ENGINE.md", "GATE-TEST.md"
         ] if (repo / f).exists()
     ]
