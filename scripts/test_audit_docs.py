@@ -125,7 +125,8 @@ class AuditDocumentReadTests(unittest.TestCase):
         paths = ("AGENTS.md", "scripts/README.md", "tests/contracts/README.md",
                  "services/worker/VERIFICATION.md", "services/worker/skills/tool/ADAPTER.md",
                  "services/worker/skills/tool/nested/example.md", ".pi/skills/tool/SKILL.md",
-                 ".cursor/rules/tool/setup.mdc", ".cursorrules")
+                 ".cursor/rules/tool/setup.mdc", ".cursorrules", ".github/pull_request_template.md",
+                 ".github/ISSUE_TEMPLATE/bug_report.md")
         for name in paths:
             guide = self.repo / name
             guide.parent.mkdir(parents=True, exist_ok=True)

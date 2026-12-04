@@ -7,26 +7,15 @@ assignees: ''
 
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+## What happened?
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+Describe what you expected and what happened instead. Include the error text or a screenshot if it helps.
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+## How to reproduce it
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+Give the starting state and the exact command or steps that triggered the problem.
 
-**Environment (please complete the following information):**
- - OS/distro: [e.g. Arch Linux, Ubuntu 24.04, macOS 15]
- - `omg --version` output:
- - Command run: [e.g. `omg install firefox`]
+## Environment
 
-**Additional context**
-Add any other context about the problem here.
+- OS and distribution version:
+- Output of `omg --version`:

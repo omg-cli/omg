@@ -170,7 +170,8 @@ class ScanTest(unittest.TestCase):
         repo = self.repo({})
         paths = ['.pi/skills/verify/SKILL.md', '.pi/skills/verify/features/nested/demo.md',
                  'services/worker/skills/tool/reference/usage.md', '.cursor/rules/cli/search.mdc',
-                 '.cursorrules']
+                 '.cursorrules', '.github/pull_request_template.md',
+                 '.github/ISSUE_TEMPLATE/bug_report.md']
         for name in paths:
             path = repo / name
             path.parent.mkdir(parents=True, exist_ok=True)

@@ -134,6 +134,7 @@ def parse_enums(lines):
 
 def checkout_guides(repo):
     for pattern in ('AGENTS.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'FEDORA-ENGINE.md',
+                    '.github/pull_request_template.md', '.github/ISSUE_TEMPLATE/*.md',
                     '.pi/skills/**/*.md', 'services/*/skills/**/*.md', '.cursorrules',
                     '.cursor/rules/**/*.md', '.cursor/rules/**/*.mdc'):
         yield from repo.glob(pattern)
