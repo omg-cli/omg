@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { JsonObject } from "../../advisories/src/domain";
 import { admit } from "../admission";
 import { STAGE_MODE } from "../stage-identity";
 
@@ -82,9 +83,9 @@ test("unapproved or wrong intended stores are refused before querying Cloudflare
 
     for (const [manifest, intended] of [
         [{ ...approved, d1_id: oldD1 }, config], [{ ...approved, r2_bucket: oldR2 }, config],
-        [approved, { ...config, d1_databases: [{ ...config.d1_databases[0], database_id: unknownD1 }] }],
+        [approved, { ...config, d1_databases: config.d1_databases.map(db => ({ ...db, database_id: unknownD1 })) }],
         [approved, { ...config, workers_dev: true }], [approved, { ...config, routes: [] }],
-    ] as const) await expect(admit(manifest, intended, draft, "fixture-read-only", f.fetcher)).rejects.toThrow();
+    ] satisfies [JsonObject, JsonObject][]) await expect(admit(manifest, intended, draft, "fixture-read-only", f.fetcher)).rejects.toThrow();
     expect(f.calls).toHaveLength(0);
 });
 

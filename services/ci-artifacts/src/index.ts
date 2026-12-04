@@ -1,5 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 
+import { isJsonObject, numberField, parseJson, stringField, type JsonFields, type JsonValue } from '../../ci/src/json';
+
 export const POLICY = {
   version: 'portable-read-v1', audience: 'omg-pr-r2-cache-v1',
   issuer: 'https://token.actions.githubusercontent.com',
@@ -30,27 +32,31 @@ const sourcePattern = /^[a-f0-9]{40}$/;
 
 const integerPattern = /^[1-9][0-9]{0,19}$/;
 
-function record(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Refusal(401);
-
-  return Object.fromEntries(Object.entries(value));
-}
-
-function text(value: unknown, pattern: RegExp): string {
-  if (typeof value !== 'string' || !pattern.test(value)) throw new Refusal(401);
+function record(value: JsonValue | undefined): JsonFields {
+  if (!isJsonObject(value)) throw new Refusal(401);
 
   return value;
 }
 
-function integer(value: unknown, minimum = 0, maximum = Number.MAX_SAFE_INTEGER): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Refusal(401);
+function text(value: JsonValue | undefined, pattern: RegExp): string {
+  const parsed = stringField.safeParse(value);
 
-  return value;
+  if (!parsed.success || !pattern.test(parsed.data)) throw new Refusal(401);
+
+  return parsed.data;
+}
+
+function integer(value: JsonValue | undefined, minimum = 0, maximum = Number.MAX_SAFE_INTEGER): number {
+  const parsed = numberField.safeParse(value);
+
+  if (!parsed.success || !Number.isSafeInteger(parsed.data) || parsed.data < minimum || parsed.data > maximum) throw new Refusal(401);
+
+  return parsed.data;
 }
 
 export function parseSeed(raw: string) {
   if (raw.length > 8192) throw new Refusal(503);
-  const seed = record(JSON.parse(raw));
+  const seed = record(parseJson(raw));
 
   const names = ['schemaVersion', 'recipeDigest', 'compilerIdentityDigest', 'target', 'cwd',
     'sourceDigest', 'argumentsDigest', 'outputDigest', 'outputBytes', 'producerSourceSha',
@@ -80,8 +86,8 @@ function decode(segment: string): Uint8Array {
   catch { throw new Refusal(401); }
 }
 
-function jwtObject(segment: string): Record<string, unknown> {
-  try { return record(JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(decode(segment)))); }
+function jwtObject(segment: string): JsonFields {
+  try { return record(parseJson(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(decode(segment)))); }
   catch { throw new Refusal(401); }
 }
 
@@ -90,7 +96,7 @@ async function sha256(value: string): Promise<string> {
     value => value.toString(16).padStart(2, '0')).join('');
 }
 
-async function boundedJSON(response: Response, limit: number): Promise<unknown> {
+async function boundedJSON(response: Response, limit: number): Promise<JsonValue> {
   if (!response.ok || !response.body) throw new Refusal(502);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = []; let size = 0;
@@ -111,14 +117,16 @@ async function boundedJSON(response: Response, limit: number): Promise<unknown> 
 
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
 
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes));
+  return parseJson(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes));
 }
 
-async function upstream(url: string, limit: number, githubToken?: string): Promise<unknown> {
+async function upstream(url: string, limit: number, githubToken?: string): Promise<JsonValue> {
   try {
-    return await boundedJSON(await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000),
-      headers: { Accept: 'application/json', 'User-Agent': 'omg-ci-artifacts', 'X-GitHub-Api-Version': '2022-11-28',
-        ...(githubToken ? { Authorization: `Bearer ${githubToken}` } : {}) } }), limit);
+    const headers = new Headers({ Accept: 'application/json', 'User-Agent': 'omg-ci-artifacts', 'X-GitHub-Api-Version': '2022-11-28' });
+
+    if (githubToken) headers.set('Authorization', `Bearer ${githubToken}`);
+
+    return await boundedJSON(await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000), headers }), limit);
   } catch { throw new Refusal(502); }
 }
 

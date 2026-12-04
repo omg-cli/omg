@@ -4,7 +4,7 @@ import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { fileHash, scanArchive, type ArchiveState } from "../advisories/scripts/archive";
 import { baselineBinding, operatorPost, proofProgress, readCheckpoint, verifyIngestReply, type BaselineBinding } from "../advisories/scripts/operator";
-import { boundedBody, isGitHubInstallationToken, object } from "../advisories/src/domain";
+import { boundedBody, isGitHubInstallationToken, object, type JsonObject } from "../advisories/src/domain";
 import { CANONICAL_ORIGIN, STAGE_ORIGIN } from "./stage-identity";
 import { stageCheckpoint, stageOperatorFetcher } from "./transport";
 
@@ -36,7 +36,7 @@ async function run() {
     const token = operation === "prove" ? process.env.STAGE_RUNTIME_REFRESH_SECRET : process.env.STAGE_INGEST_TOKEN;
 
     if (!token || token.length < 32) throw new Error("stage-only operation secret required");
-    const post = (path: string, body: unknown) => operatorPost({ endpoint, token, path, body: JSON.stringify(body), fetcher });
+    const post = (path: string, body: JsonObject) => operatorPost({ endpoint, token, path, body: JSON.stringify(body), fetcher });
     let state: ArchiveState = { digest, next_entry: 0, accepted: 0, exhausted: false, finished_at: null };
     let binding: BaselineBinding | undefined;
 
@@ -46,7 +46,7 @@ async function run() {
         if (!info.isFile() || info.isSymbolicLink() || info.size > 16384 || (info.mode & 0o077) !== 0)
             throw new Error("checkpoint must be a bounded private file");
         const saved = stageCheckpoint(JSON.parse(await readFile(path, "utf8")));
-        binding = baselineBinding(saved.baseline, digest, CANONICAL_ORIGIN);
+        binding = baselineBinding(object(saved.baseline), digest, CANONICAL_ORIGIN);
         state = readCheckpoint(saved, binding);
     } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT" && operation === "ingest")) throw error;
@@ -98,7 +98,7 @@ async function run() {
     const target = object(ref.object);
 
     if (target.type !== "commit" || target.sha !== commit || release.tag_name !== release_tag || !Array.isArray(release.assets) ||
-        release.assets.map(object).filter(entry => entry.name === asset && entry.size === size && entry.digest === `sha256:${digest}`).length !== 1)
+        release.assets.map(entry => object(entry)).filter(entry => entry.name === asset && entry.size === size && entry.digest === `sha256:${digest}`).length !== 1)
         throw new Error("publisher stage identity differs");
     const started = baselineBinding(await post("/internal/baseline/start", { digest, baseline_at, ...binding }), digest, CANONICAL_ORIGIN);
 

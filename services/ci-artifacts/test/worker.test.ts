@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test';
+import type { JsonFields } from '../../ci/src/json';
 import { Database } from 'bun:sqlite';
 
-mock.module('cloudflare:workers', () => ({ DurableObject: class {
-  constructor(protected ctx: unknown, protected env: unknown) {}
+mock.module('cloudflare:workers', () => ({ DurableObject: class<Environment> {
+  constructor(protected ctx: DurableObjectState, protected env: Environment) {}
 } }));
 
 const { default: worker, CacheMintBudget, POLICY, parseSeed } = await import('../src/index');
@@ -49,9 +50,9 @@ const keys = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulu
 
 const jwk = { ...await crypto.subtle.exportKey('jwk', keys.publicKey), kid: 'test-key', alg: 'RS256' };
 
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const encode = (value: JsonFields) => Buffer.from(JSON.stringify(value)).toString('base64url');
 
-async function jwt(changes: Record<string, unknown> = {}, header: Record<string, unknown> = {}) {
+async function jwt(changes: JsonFields = {}, header: JsonFields = {}) {
   const now = Math.floor(Date.now() / 1000);
 
   const claims = { iss: 'https://token.actions.githubusercontent.com', aud: POLICY.audience,
@@ -585,7 +586,7 @@ test('persistent mint ledger is bounded, idempotent, expires once and cleans up'
   const storage = { sql: { exec(query: string, ...params: (string | number)[]) {
     const statement = db.query(query);
 
-    if (/^SELECT/.test(query)) return { toArray: () => statement.all(...params) };
+    if (query.startsWith('SELECT')) return { toArray: () => statement.all(...params) };
     statement.run(...params);
 
  return { toArray: () => [] };

@@ -1,3 +1,5 @@
+import { parseJson, type JsonValue } from './json';
+import * as z from 'zod/mini';
 import { DurableObject, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 
 export type Input = { sourceSha: string; runId: string; attempt: number };
@@ -11,10 +13,10 @@ type Log = { key: string; sha256: string; bytes: number };
 type Evidence = {
   schemaVersion: 1; input: Input; mode: Mode; imageDigest: string;
   exitCode: number | null; containerDestroyed: boolean; accepted: boolean;
-  report: unknown; logs: { stdout: Log; stderr: Log }; error: string | null;
+  report: JsonValue; logs: { stdout: Log; stderr: Log }; error: string | null;
 };
 
-type State =
+export type State =
   | { kind: 'running'; job: Job; deadline: number }
   | { kind: 'closing'; job: Job; deadline: number; error: string | null }
   | { kind: 'terminal'; accepted: boolean };
@@ -31,24 +33,26 @@ const LIMIT = 8 * 1024 * 1024;
 
 const decoder = new TextDecoder();
 
-export function parseInput(value: unknown): Input {
-  if (typeof value !== 'object' || value === null || Array.isArray(value) ||
-    Object.keys(value).sort().join(',') !== 'attempt,runId,sourceSha' ||
-    !('sourceSha' in value) || typeof value.sourceSha !== 'string' || !/^[a-f0-9]{40}$/.test(value.sourceSha) ||
-    !('runId' in value) || typeof value.runId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value.runId) ||
-    !('attempt' in value) || typeof value.attempt !== 'number' || !Number.isSafeInteger(value.attempt) || value.attempt < 1) {
-    throw new Error('invalid immutable input');
-  }
+const inputSchema = z.strictObject({
+  sourceSha: z.string().check(z.regex(/^[a-f0-9]{40}$/)),
+  runId: z.string().check(z.regex(/^[1-9][0-9]{0,19}$/)),
+  attempt: z.int().check(z.positive()),
+});
 
-  return { sourceSha: value.sourceSha, runId: value.runId, attempt: value.attempt };
+export function parseInput(value: JsonValue): Input {
+  const parsed = inputSchema.safeParse(value);
+
+  if (!parsed.success) throw new Error('invalid immutable input');
+
+  return parsed.data;
 }
 
 function idFor({ input, mode }: Job): string {
   return `${mode}-${input.runId}-${input.attempt}-${input.sourceSha}`;
 }
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message.slice(0, 1000) : 'native CI failed';
+function message(cause: unknown): string {
+  return cause instanceof Error ? cause.message.slice(0, 1000) : 'native CI failed';
 }
 
 function join(parts: Uint8Array[], size: number): Uint8Array {
@@ -94,18 +98,24 @@ async function hash(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function parseReport(bytes: Uint8Array): unknown {
+function parseReport(bytes: Uint8Array): JsonValue {
   const lines = decoder.decode(bytes).trimEnd().split('\n');
   const line = lines.at(-1);
 
   if (!line?.startsWith('OMG_CI_RESULT=')) throw new Error('missing final trusted report');
 
-  return JSON.parse(line.slice('OMG_CI_RESULT='.length));
+  return parseJson(line.slice('OMG_CI_RESULT='.length));
 }
 
-function acceptedReport(report: unknown, job: Job): boolean {
-  return typeof report === 'object' && report !== null && 'accepted' in report && report.accepted === true &&
-    (job.mode === 'canary' || ('sourceSha' in report && report.sourceSha === job.input.sourceSha));
+const canaryReport = z.object({ accepted: z.literal(true) });
+
+const runReport = z.object({ ...canaryReport.shape, sourceSha: z.string() });
+
+function acceptedReport(report: JsonValue, job: Job): boolean {
+  if (job.mode === 'canary') return canaryReport.safeParse(report).success;
+  const parsed = runReport.safeParse(report);
+
+  return parsed.success && parsed.data.sourceSha === job.input.sourceSha;
 }
 
 const CANARY_SETUP = "import os; os.makedirs('/tmp/omg-ci-owned',exist_ok=False); os.chown('/tmp/omg-ci-owned',10001,10001); open('/tmp/omg-ci-root','w').write('protected'); os.chmod('/tmp/omg-ci-root',0o600)";
@@ -221,8 +231,12 @@ export class NativeRunner extends DurableObject<Env> {
 
     await this.assertRunning(id);
 
+    const execOptions: ContainerExecOptions = { stdout: 'pipe', stderr: 'pipe' };
+
+    if (job.mode === 'canary') execOptions.user = '10001:10001';
+
     const process = await this.container.exec(job.mode === 'canary' ? ['/usr/bin/python3', '-I', '-c', CANARY] : ['/usr/bin/python3', '-I', '/opt/ci/run.py', job.input.sourceSha],
-      { stdout: 'pipe', stderr: 'pipe', ...(job.mode === 'canary' ? { user: '10001:10001' } : {}) });
+      execOptions);
 
     const [output, exitCode, image] = await Promise.all([readOutput(process), process.exitCode, this.container.inspect()]);
 
@@ -233,7 +247,7 @@ export class NativeRunner extends DurableObject<Env> {
     return { ...output, exitCode };
   }
 
-  private async finish(id: string, job: Job, exitCode: number | null, report: unknown, stdout: Uint8Array, stderr: Uint8Array, error: string | null) {
+  private async finish(id: string, job: Job, exitCode: number | null, report: JsonValue, stdout: Uint8Array, stderr: Uint8Array, error: string | null) {
     const save = async (name: string, data: Uint8Array): Promise<Log> => {
       const key = `${id}/${name}`;
       await this.env.CI_BUCKET.put(key, data);
@@ -282,7 +296,8 @@ export class NativeRunner extends DurableObject<Env> {
     if (refused) throw new Error(refused);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stdout: Uint8Array = new Uint8Array(), stderr: Uint8Array = new Uint8Array();
-    let exitCode: number | null = null, report: unknown = null, error: string | null = null;
+    let exitCode: number | null = null, error: string | null = null;
+    let report: ReturnType<typeof parseReport> = null;
 
     try {
       const result = await Promise.race([this.execute(id, job), new Promise<never>((_, reject) => {
@@ -340,7 +355,7 @@ export default {
 
       if (request.method === 'POST' && (path === '/runs' || path === '/canary')) {
         const body = await readOutput({ stdout: request.body, stderr: new ReadableStream({ start(controller) { controller.close(); } }) }, 1024);
-        const job: Job = { input: parseInput(JSON.parse(decoder.decode(body.stdout))), mode: path === '/canary' ? 'canary' : 'run' };
+        const job: Job = { input: parseInput(parseJson(decoder.decode(body.stdout))), mode: path === '/canary' ? 'canary' : 'run' };
         const id = idFor(job);
         await env.CI_WORKFLOW.create({ id, params: job });
 

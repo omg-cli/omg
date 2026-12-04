@@ -1,5 +1,5 @@
 import type { OperatorFetcher } from "../advisories/scripts/operator";
-import { object } from "../advisories/src/domain";
+import { object, type Json } from "../advisories/src/domain";
 import { STAGE_ORIGIN, STAGE_POST_PATHS } from "./stage-identity";
 
 export function stageOperatorFetcher(clientId: string | undefined, clientSecret: string | undefined, fetcher: OperatorFetcher = fetch): OperatorFetcher {
@@ -23,7 +23,7 @@ export function stageOperatorFetcher(clientId: string | undefined, clientSecret:
     };
 }
 
-export function stageCheckpoint(value: unknown) {
+export function stageCheckpoint(value: Json) {
     const saved = object(value);
 
     if (saved.transport_endpoint !== STAGE_ORIGIN) {

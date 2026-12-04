@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { boundedBody, object } from "../advisories/src/domain";
+import { boundedBody, object, string, type Json, type JsonObject } from "../advisories/src/domain";
 import { STAGE_MODE } from "./stage-identity";
 
 const ACCOUNT = "f1e95b3e1b502cf366dfc81a863695fa";
@@ -17,19 +17,19 @@ const HOST = "https://api.cloudflare.com";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
-function require(condition: unknown, message: string): asserts condition {
+function require(condition: boolean, message: string): asserts condition {
     if (!condition) throw new Error(message);
 }
 
-function array(value: unknown) {
+function array(value: Json | undefined) {
     require(Array.isArray(value) && value.length <= 256, "invalid bounded provider list");
 
-    return value.map(object);
+    return value.map(entry => object(entry));
 }
 
-function exactOne(values: unknown) {
+function exactOne(values: Json | undefined) {
     const entries = array(values);
-    require(entries.length === 1 && entries[0], "expected exactly one binding or active version");
+    require(entries.length === 1 && entries[0] !== undefined, "expected exactly one binding or active version");
 
     return entries[0];
 }
@@ -38,35 +38,37 @@ function named(entries: ReturnType<typeof array>, name: string) {
     return exactOne(entries.filter(entry => entry.name === name));
 }
 
-function bindings(version: Record<string, unknown>) {
+function bindings(version: JsonObject) {
     return array(object(version.resources).bindings);
 }
 
 function physical(entries: ReturnType<typeof bindings>) {
     const d1 = named(entries, "DB"), r2 = named(entries, "RAW");
-    require(d1.type === "d1" && typeof d1.id === "string" && UUID.test(d1.id), "missing effective physical D1 ID");
-    require(r2.type === "r2_bucket" && typeof r2.bucket_name === "string" &&
+    const d1Id = string(d1.id), bucketName = string(r2.bucket_name);
+    require(d1.type === "d1" && UUID.test(d1Id), "missing effective physical D1 ID");
+    require(r2.type === "r2_bucket" &&
         (r2.jurisdiction === undefined || r2.jurisdiction === "default"), "missing or non-default effective R2 identity");
 
-    return { d1: d1.id, r2: r2.bucket_name };
+    return { d1: d1Id, r2: bucketName };
 }
 
-function active(deployments: Record<string, unknown>) {
+function active(deployments: JsonObject) {
     const latest = array(deployments.deployments)[0];
-    require(latest, "no effective live deployment to compare");
+    require(latest !== undefined, "no effective live deployment to compare");
     const serving = exactOne(latest.versions);
-    require(serving.percentage === 100 && typeof serving.version_id === "string" && UUID.test(serving.version_id), "ambiguous active deployment");
+    const versionId = string(serving.version_id);
+    require(serving.percentage === 100 && UUID.test(versionId), "ambiguous active deployment");
 
-    return serving.version_id;
+    return versionId;
 }
 
 type ApiFetcher = (url: string, init: RequestInit) => Promise<Response>;
 
-export async function admit(approved: Record<string, unknown>, config: Record<string, unknown>,
+export async function admit(approved: JsonObject, config: JsonObject,
     candidate: string, credential: string, fetcher: ApiFetcher = fetch) {
-    const d1 = approved.d1_id, r2 = approved.r2_bucket;
+    const d1 = string(approved.d1_id), r2 = approved.r2_bucket;
     require(approved.account_id === ACCOUNT && approved.worker === STAGE &&
-        typeof d1 === "string" && UUID.test(d1) && d1 !== INCUMBENT_D1 &&
+        UUID.test(d1) && d1 !== INCUMBENT_D1 &&
         d1 !== "00000000-0000-0000-0000-000000000000" &&
         r2 !== INCUMBENT_R2 && r2 === `${STAGE}-raw` && approved.r2_jurisdiction === "default", "unapproved physical stage identities");
     require(UUID.test(candidate) && credential.length > 0, "exact candidate version and read-only API authorization required");
@@ -78,8 +80,8 @@ export async function admit(approved: Record<string, unknown>, config: Record<st
         intendedR2.binding === "RAW" && intendedR2.bucket_name === r2 &&
         (intendedR2.jurisdiction === undefined || intendedR2.jurisdiction === "default"), "intended physical stage bindings differ");
     require(vars.STAGE_MODE === STAGE_MODE && vars.STAGE_ENABLE_CRON === "false" &&
-        typeof vars.STAGE_ACCESS_AUD === "string" && /^[a-f0-9]{64}$/.test(vars.STAGE_ACCESS_AUD) &&
-        typeof vars.STAGE_DATABASE_INSTANCE_ID === "string" && /^[a-f0-9]{32}$/.test(vars.STAGE_DATABASE_INSTANCE_ID), "intended draft policy is incomplete");
+        /^[a-f0-9]{64}$/.test(string(vars.STAGE_ACCESS_AUD)) &&
+        /^[a-f0-9]{32}$/.test(string(vars.STAGE_DATABASE_INSTANCE_ID)), "intended draft policy is incomplete");
 
     async function get(path: string) {
         const url = `${HOST}/client/v4/accounts/${ACCOUNT}/${path}`;
@@ -129,7 +131,9 @@ export async function admit(approved: Record<string, unknown>, config: Record<st
 if (import.meta.main) {
     try {
         const { values } = parseArgs({ strict: true, options: { approved: { type: "string" }, config: { type: "string" }, version: { type: "string" } } });
-        require(values.approved && values.config && values.version, "approved manifest, fixed stage config and exact draft version required");
+
+        if (!values.approved || !values.config || !values.version) throw new Error("approved manifest, fixed stage config and exact draft version required");
+
         const json = async (path: string) => object(JSON.parse(await readFile(path, "utf8")));
         const [approved, config] = await Promise.all([json(values.approved), json(values.config)]);
         console.log(JSON.stringify(await admit(approved, config, values.version, process.env.CLOUDFLARE_API_TOKEN ?? "")));

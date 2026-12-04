@@ -1,3 +1,5 @@
+import { looseObject } from 'zod/mini';
+
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -5,6 +7,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+
+const providerObject = looseObject({});
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 
@@ -253,7 +257,7 @@ print(json.dumps({'frozen':frozen,'manifest':json.loads(manifest_bytes),'buildRe
             const body = await response.text();
             require(Buffer.byteLength(body) <= 1024 * 1024, 'provider readback exceeds size limit');
             const value = JSON.parse(body);
-            require(response.ok && value.success && value.result !== null && typeof value.result === 'object',
+            require(response.ok && value.success && (Array.isArray(value.result) || providerObject.safeParse(value.result).success),
                 `provider readback failed: HTTP ${response.status}`);
             require(!value.result_info?.next_page_token, 'provider readback unexpectedly paginated');
 

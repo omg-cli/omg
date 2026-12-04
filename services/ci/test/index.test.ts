@@ -1,11 +1,13 @@
+import type { Env, State } from '../src/index';
+import type { WorkflowStepConfig } from 'cloudflare:workers';
 import { describe, expect, mock, test } from 'bun:test';
 
 mock.module('cloudflare:workers', () => ({
   DurableObject: class {
-    constructor(protected ctx: unknown, protected env: unknown) {}
+    constructor(protected ctx: DurableObjectState, protected env: Env) {}
   },
   WorkflowEntrypoint: class {
-    constructor(protected ctx: unknown, protected env: unknown) {}
+    constructor(protected ctx: ExecutionContext, protected env: Env) {}
   },
 }));
 
@@ -22,17 +24,17 @@ const stream = (text: string) => new ReadableStream({ start(controller) {
 } });
 
 function fixture(options: { image?: string; output?: string; destructionFailures?: number } = {}) {
-  const data = new Map<string, unknown>();
-  const objects = new Map<string, unknown>();
-  const calls: { argv: string[]; options: unknown }[] = [];
-  const startOptions: unknown[] = [];
+  const data = new Map<string, State | string>();
+  const objects = new Map<string, Uint8Array | string>();
+  const calls: { argv: string[]; options: ContainerExecOptions }[] = [];
+  const startOptions: ContainerStartupOptions[] = [];
   let starts = 0, destroys = 0, resets = 0, alarm: number | null = null;
   let releaseFailure = false;
   let initialization = Promise.resolve();
 
   const container = {
     running: false,
-    start(options: unknown) { starts++; startOptions.push(options); this.running = true; },
+    start(options: ContainerStartupOptions) { starts++; startOptions.push(options); this.running = true; },
     async setInactivityTimeout() {},
     async inspect() { return this.running ? { image: options.image ?? `registry/example@${imageDigest}` } : null; },
     async destroy() {
@@ -41,7 +43,7 @@ function fixture(options: { image?: string; output?: string; destructionFailures
       if (destroys <= (options.destructionFailures ?? 0)) throw new Error('provider destruction failed');
       this.running = false;
     },
-    async exec(argv: string[], execOptions: unknown) {
+    async exec(argv: string[], execOptions: ContainerExecOptions) {
       calls.push({ argv, options: execOptions });
 
       return { stdout: stream(options.output ?? `OMG_CI_RESULT=${JSON.stringify(report)}\n`), stderr: stream(''), exitCode: Promise.resolve(0) };
@@ -50,9 +52,9 @@ function fixture(options: { image?: string; output?: string; destructionFailures
 
   const storage = {
     async get(key: string) { return data.get(key); },
-    async put(key: string | Record<string, unknown>, value?: unknown) {
-      if (typeof key === 'string') data.set(key, structuredClone(value));
-      else for (const [name, item] of Object.entries(key)) data.set(name, structuredClone(item));
+    async put(...args: [string, State | string] | [Record<string, State | string>]) {
+      if (args.length === 2) data.set(args[0], structuredClone(args[1]));
+      else for (const [name, item] of Object.entries(args[0])) data.set(name, structuredClone(item));
     },
     async delete(key: string) {
       if (key === 'active' && releaseFailure) { releaseFailure = false; throw new Error('reservation release interrupted'); }
@@ -83,7 +85,7 @@ function fixture(options: { image?: string; output?: string; destructionFailures
   } };
 
   const env = { CI_IMAGE_DIGEST: imageDigest, CI_TOKEN: 'do-not-forward', CI_BUCKET: {
-    async put(key: string, value: unknown) { objects.set(key, structuredClone(value)); },
+    async put(key: string, value: string | Uint8Array) { objects.set(key, structuredClone(value)); },
   } };
 
   const runner = new NativeRunner(ctx, env);
@@ -286,13 +288,13 @@ describe('native CI lifecycle', () => {
   });
 
   test('Workflow has one retry-free step and rejects failed evidence', async () => {
-    let seen: unknown;
+    const seen: { name: string; config: WorkflowStepConfig }[] = [];
     const workflow = new NativeCIWorkflow({}, { CI_RUNNER: { getByName() { return { async run() { return { accepted: false, key: 'failure' }; } }; } } });
     await expect(workflow.run({ payload: { input, mode: 'run' } }, {
-      async do(name: string, config: unknown, callback: () => Promise<unknown>) { seen = { name, config };
+      async do<T>(name: string, config: WorkflowStepConfig, callback: () => Promise<T>) { seen.push({ name, config });
 
  return await callback(); },
     })).rejects.toThrow('native CI failed');
-    expect(seen).toEqual({ name: 'native-ci', config: { retries: { limit: 0, delay: '1 second' }, timeout: '45 minutes' } });
+    expect(seen).toEqual([{ name: 'native-ci', config: { retries: { limit: 0, delay: '1 second' }, timeout: '45 minutes' } }]);
   });
 });

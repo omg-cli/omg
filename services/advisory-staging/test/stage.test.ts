@@ -5,7 +5,7 @@ import { URL as NodeURL } from "node:url";
 import { handle } from "../../advisories/src/service";
 import { Store, type Sql, type Command } from "../../advisories/src/storage";
 import type { Fetcher } from "../../advisories/src/ingestion";
-import { object } from "../../advisories/src/domain";
+import { object, type JsonObject } from "../../advisories/src/domain";
 import { handleStage } from "../stage";
 import { CANONICAL_ORIGIN, STAGE_MODE, STAGE_ORIGIN } from "../stage-identity";
 
@@ -57,7 +57,7 @@ function setup() {
     return { db, store, objects };
 }
 
-function request(path: string, body: unknown, token: string) {
+function request(path: string, body: JsonObject, token: string) {
     return new Request(`https://advisories.example${path}`, {
         method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -70,9 +70,9 @@ async function binding(store: Store) {
     }, ingestToken), store, ingestToken, now);
 
     expect(started.status).toBe(200);
-    const value: unknown = await started.json();
+    const value = object(await started.json());
 
-    if (!value || typeof value !== "object" || !("session_id" in value)) throw new Error("missing test baseline session");
+    if (!("session_id" in value)) throw new Error("missing test baseline session");
 
     return value;
 }
@@ -132,7 +132,7 @@ test("private staging proves the canonical session through promotion and reverse
         const publisher = await publisherFetcher();
         const start = { digest: archiveDigest, baseline_at: "2026-11-13T00:00:00.000Z" };
 
-        const stagePost = (path: string, payload: unknown, token = ingestToken, origin = STAGE_ORIGIN) =>
+        const stagePost = (path: string, payload: JsonObject, token = ingestToken, origin = STAGE_ORIGIN) =>
             new Request(origin + path, { method: "POST", body: JSON.stringify(payload),
                 headers: { authorization: `Bearer ${token}`, "content-type": "application/json",
                     "x-forwarded-host": "attacker.example", "cf-access-jwt-assertion": "fixture-untrusted-header" } });
