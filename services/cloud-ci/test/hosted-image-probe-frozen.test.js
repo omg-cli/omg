@@ -24,12 +24,12 @@ function fixture() {
         mkdirSync(path.dirname(path.join(installed, target)), { recursive: true });
         writeFileSync(path.join(installed, target), readFileSync(path.join(root, file.source)));
     }
-    return { root, installed, frozen, assertion: frozenAssertion(frozen, installed) };
+    return { root, installed, assertion: frozenAssertion(frozen, installed) };
 }
 
 describe("generated frozen-input build assertion", () => {
     test("accepts both installed runner copies plus verifier and two scripts", () => {
-        const { root, installed, frozen, assertion } = fixture();
+        const { root, installed, assertion } = fixture();
         try {
             const result = spawnSync(process.execPath, ["--input-type=module", "-e", assertion.script], { encoding: "utf8" });
             expect(result.status).toBe(0);

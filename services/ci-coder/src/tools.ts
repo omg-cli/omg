@@ -585,7 +585,7 @@ export function createCodingActions({ getRequest, env, skills, update }: Actions
           throw new Error("Existing-test audit request exceeds 1 MiB after exact byte reconstruction");
         const id = `cl-${request.runId}-${request.attempt}-${request.sha}-${state.testAudit ? "ta" : "v"}-${proposal.proposalSha256.slice(0, 16)}`;
 
-        const started = z
+        z
           .object({ id: z.literal(id), sha: z.literal(request.sha) })
           .parse(await ciJson(env, "/runs", context.signal, JSON.stringify(ciRequest)));
 

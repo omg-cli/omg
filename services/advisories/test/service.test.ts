@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { handle } from "../src/service";
-import { Store, type Sql, type Command, type Checkpoint } from "../src/storage";
+import { Store, type Sql, type Command } from "../src/storage";
 import { refresh, refreshCves, refreshSnapshot } from "../src/ingestion";
 import {
     SOURCES,

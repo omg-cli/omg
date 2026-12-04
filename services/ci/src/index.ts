@@ -21,7 +21,6 @@ export interface Env {
   CI_WORKFLOW: Workflow<Job>;
 }
 const LIMIT = 8 * 1024 * 1024;
-const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export function parseInput(value: unknown): Input {

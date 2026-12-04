@@ -30,9 +30,9 @@ export async function assertIssueUnchanged(github, range) {
 
 export async function collectIssueSources({ github, sha, number, directory }) {
     if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("Exact issue source SHA required");
-    const snapshot = issueSnapshot(await github.request("GET",
+    const { log, ...issue } = issueSnapshot(await github.request("GET",
         `/repos/${SOURCE_REPOSITORY}/issues/${number}`), number);
-    const paths = [...new Set(snapshot.log.match(/\b(?:src|tests)\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.rs\b/g) ?? [])];
+    const paths = [...new Set(log.match(/\b(?:src|tests)\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.rs\b/g) ?? [])];
     if (!paths.length || paths.length > 12 || paths.some(file => file.split("/").some(p => p === "." || p === "..")))
         throw new Error("Issue must reference one to twelve complete Rust source files");
     const git = async args => (await execute("git", ["--no-pager", "--literal-pathspecs", ...args], {
@@ -50,10 +50,9 @@ export async function collectIssueSources({ github, sha, number, directory }) {
         entries.push({ path: file, blobSha: match[2], size,
             content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) });
     }
-    const issueEvidence = [{ job: `GitHub issue #${number}`, step: "untrusted issue report", log: snapshot.log }];
+    const issueEvidence = [{ job: `GitHub issue #${number}`, step: "untrusted issue report", log }];
     createSourceAuditEvidence({ sha, branch: "main",
         sourceFiles: entries.map(({ path, blobSha, content }) => ({ path, blobSha, content })), ciFailures: issueEvidence });
-    const { log, ...issue } = snapshot;
     return { baseSha: sha, entries, unreviewedPaths: [], issueEvidence,
         sourceRange: { kind: "audit", intake: "github-issue", sha, issue,
             cursor: 0, nextCursor: null, pagePaths: entries.length, totalPaths: entries.length,

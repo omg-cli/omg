@@ -73,7 +73,7 @@ const campaign = (overrides = {}) => ({
 const admit = (targetOverrides = {}, publicationResult = "skipped", campaignOverrides = {}) =>
     admitTestAuditParent(target(targetOverrides), parent(), CONTROLLER, MANIFEST, publicationResult, campaign(campaignOverrides));
 
-const recoveryApi = ({ report, item, publication = "skipped", children = [] }) => {
+const recoveryApi = ({ item, publication = "skipped", children = [] }) => {
     const workflow = { id: 391232924, name: "AI source review", path: ".github/workflows/ai-review.yml" };
     const direct = {
         id: item.id, run_attempt: item.run_attempt, status: "completed",
@@ -102,7 +102,7 @@ const recoveryApi = ({ report, item, publication = "skipped", children = [] }) =
 const runRecovery = async ({ report, item, renewalRecord, publication = "skipped", children = [], imageDigest = IMAGE, verifierRevision = VERIFIER, manifestDigest = MANIFEST }) => {
     const dispatched = [], reruns = [];
     const result = await recoverTestAuditCampaign({
-        ...recoveryApi({ report, item, publication, children }),
+        ...recoveryApi({ item, publication, children }),
         currentSha: CURRENT, revision: CONTROLLER, renewal: renewalRecord,
         imageDigest, verifierRevision, manifestDigest,
         currentRunId: "200", currentRunAttempt: "1",

@@ -118,7 +118,8 @@ export function parseRustExecution({ stdout, stderr, exitCode, testName, file, s
 }
 
 export function rustReport(result, evidence) {
-    const { reportSha256: previousHash, ...fields } = result;
+    const fields = { ...result };
+    delete fields.reportSha256;
     const content = JSON.stringify({ ...evidence, result: fields });
     return { content, result: { ...fields, reportSha256: digest(content) } };
 }

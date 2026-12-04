@@ -54,10 +54,12 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
     for (const phase of phases) {
         const name = `test-audit-${phase}.json`;
         const ref = refs.find((entry) => entry.name === name);
+        const { reportSha256, ...summary } = evidence[phase];
+
         if (
             !ref ||
             ref.key !== `reports/${id}/${name}` ||
-            ref.sha256 !== evidence[phase].reportSha256
+            ref.sha256 !== reportSha256
         )
             throw new Error("Existing-test audit report identity differs.");
         const response = await load(ref.key);
@@ -79,7 +81,6 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
         const raw = JSON.parse(
             new TextDecoder("utf-8", { fatal: true }).decode(bytes),
         );
-        const { reportSha256, ...summary } = evidence[phase];
         const source = testAuditPhaseSource(audit.proposal, phase);
         if (raw.compiler?.exitCode !== 0 || raw.listing?.exitCode !== 0)
             throw new Error("Existing-test compiler or catalog did not pass.");
