@@ -110,106 +110,15 @@ shadow mode and uploads per-case evidence even on failure.
 
 ## benchmark-qemu.sh
 
-Run all five supported x86_64 guest baselines sequentially. The profiles use Arch
-20260901, Debian 12 Bookworm, Debian 13 Trixie, Ubuntu 24.04, and Fedora 44. Each
-image has a pinned checksum. Pass the image policy to require publisher verification.
-Fedora also requires the checked SQLite supply described in `docs/qemu-local.md`.
+Run `./scripts/benchmark-qemu.sh --print-pins` to list the pinned images by distro and architecture. For setup, image provenance and the Fedora SQLite bundle, see the [local QA guide](../docs/qemu-local.md). Use `--help` for the current runner options.
 
 ```bash
 ./scripts/benchmark-qemu.sh --distro all --fedora-sqlite-bundle /path/to/verified-sqlite --staged-dir /path/to/artifacts --benchmark
-./scripts/benchmark-qemu.sh --distro ubuntu --release v0.1.223
 ```
 
-The staged directory must contain the selected distro archives and checksum
-sidecars using the canonical names below. Missing staged inputs fail rather than
-falling back to published files. Omit `--staged-dir` to download published archives.
-The selected release or staged artifacts must still be reviewed against the
-artifact-specific evidence before treating a five-guest result as a release
-qualification.
+Read the suite’s `results.json` before qualifying an artifact. Interrupted or unstarted guests leave coverage open. Use warm-cache results for comparisons only when the measured workloads match. For transaction work, start with `--benchmark-transactions 1` to validate the runner before budgeting repeated guest boots. Run the transaction driver inside its controller.
 
-Requirements are local Docker access, `/dev/kvm` available to the controller,
-`jq`, and GNU coreutils. Benchmarks also require host Python 3 for bounded sample
-validation. Published downloads also require `gh`. Docker validates
-device access. The script does not compile software or install host packages. Prebuilt
-QEMU and SSH tools run inside disposable Debian controllers. Each controller has
-two CPUs and a 3 GiB memory limit. Each guest has two vCPUs and 1536 MiB RAM.
-
-Each guest verifies strict SSH host keys, sudo, a changed boot ID after reboot,
-its distro identity, package search, installation, installed-version parity with
-a native tool, removal, and native absence. Debian and Ubuntu also verify local
-archive consent and a local-file install/remove cycle. Tests use disposable guest
-state. APT fixtures use HTTPS on Ubuntu, IPv4, bounded network retries, no
-translation or desktop indexes, and stopped periodic APT timers. Package signature
-validation remains enabled.
-
-Add `--benchmark` to invoke a frozen copy of the root `benchmark-hyperfine.sh`
-driver: three warmups and 20–50 fresh-process samples per command, with the daemon
-disabled and caches warmed by preflight. It measures package info, untruncated
-JSON search, and explicit installed-package counts. Native comparisons include
-pacman, both apt-cache and apt, and both RPM and DNF where applicable. Counts use
-a common Bash wrapper; native count pipelines include `wc`.
-
-Pre/post checks retain package identities and name sets. `benchmarks/summary.json`
-inside each guest evidence directory records workload-equivalence checks, exact
-command arguments, and the measurement profile. Different search result sets are
-marked non-comparable, not advertised as speedups. Native output can include extra
-fields. The host validates sample statistics, exit receipts, requested scenarios,
-and command identities. A passing measurement run is not a release speedup claim;
-these are warm-cache observations, not cold-cache or repeated-guest statistics.
-
-The experimental transaction profile adds independently reset install/remove
-samples to those read checks:
-
-```bash
-./scripts/benchmark-qemu.sh --distro all --fedora-sqlite-bundle /path/to/verified-sqlite --staged-dir /path/to/artifacts \
-  --benchmark-transactions 20
-```
-
-This requests 320 sample guest boots, plus preparation and restoration. Start with
-`--benchmark-transactions 1` to verify a changed runner before collecting the full
-budget. `scripts/qemu-transactions.sh` runs inside the existing controller; do not
-invoke it as a host package-management tool. It prepares stopped disk bases,
-alternates OMG/native order, and creates a new overlay and boot identity for every
-sample. Hyperfine runs inside the guest, with one transaction and zero warmups;
-boot, SSH, preflight, and evidence collection are outside its clock.
-
-Transaction schema 2 verifies complete installed package/version and manual-reason
-sets before and after. Repository state archives, cache manifests, audit copies,
-exact arguments, binary/base hashes, and firmware hashes where applicable are
-retained. Metadata queries and cache-file hashing warm caches before timing; these
-are not cold-cache measurements. The privileged runtime state stays outside the
-unprivileged evidence directory. A root-owned guest marker prevents accidental
-host invocation of the transaction driver.
-
-`transactions/summary.json` declares every requested trial before execution.
-The host independently rejects missing, partial, failed, or identity-mismatched
-coverage. Raw files are under `transactions/trials/<operation>-<tool>-NNN/`.
-A successful one-sample pilot is correctness evidence, not a performance claim.
-
-Evidence is retained under `~/.cache/build-targets/omg-qemu-benchmark/`.
-An all-distro run produces `suite-*/<distro>/run-*` directories and aggregate
-`results.json`. Logs, raw timing samples, archive checksums, repository hashes,
-reboot proof, and cleanup receipts remain readable by the operator. Private keys
-and guest disks are deleted only after controller absence is verified. If that
-check fails, state is retained for recovery and the run fails; active disks are
-never deleted to produce a clean-looking result. Product failures and setup
-failures remain distinct.
-The guest writes its own exit receipt. A missing receipt or a mismatch with the
-Docker/SSH exit status is a harness error, not a product failure or a pass.
-The optional Sentry reporter runs after timing and cleanup without uploading logs.
-
-The aggregate receipt exists before the first guest starts. It contains four
-requested targets throughout the run. `NOT_RUN` means a target has not started.
-`INCOMPLETE` means it started but the coordinator has not collected a final result.
-Treat either state as unverified, including after interruption. The existing
-`test-release-smoke.sh` suite tests these states and QEMU failure handling with a
-fake Docker boundary. Those fixtures do not claim to execute guest commands.
-
-Cold-cache benchmarks, repeated-guest statistics, and exhaustive CLI coverage
-remain separate work. Passing this runner does not declare that every OMG command
-works on every distro. Its Debian guest is Bookworm (APT 6), so that result does
-not prove Debian 13 behavior. The release pipeline builds a separate Trixie
-(APT 7) archive and smoke-tests it before publication.
+The [coordinator tests](./test-release-smoke.sh) exercise target selection and interruption with a fake engine. Guest execution requires a separate run.
 
 ## Release artifacts
 
