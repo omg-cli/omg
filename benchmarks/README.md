@@ -102,7 +102,7 @@ metadata, result JSON, and cleanup logs. GitHub artifact retention is finite;
 retain the archive and its digest before using it as long-term release evidence.
 
 The release-smoke record above contains Docker results. The separate
-[four-distro QEMU runner](../scripts/README.md#benchmark-qemush) now has a
+[QEMU runner](../scripts/README.md#benchmark-qemush) now has a
 [committed live receipt](records/qemu-four-distros-20260905.json) for Arch,
 Debian 12, Ubuntu 24.04, and Fedora 44. All four guests passed reboot, sudo,
 package lifecycle, native-version checks, and cleanup. The receipt retains

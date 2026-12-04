@@ -58,6 +58,22 @@ class AuditDocumentReadTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("broken file link 'unrelated.md'", findings[0])
 
+    def test_script_guide_direct_invocations_require_executable_git_mode(self):
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        (scripts / "README.md").write_text(
+            "Run `./scripts/check.sh`.\nRun `bash ./scripts/library.sh`.\n", encoding="utf-8")
+        for name in ("check.sh", "library.sh"):
+            (scripts / name).write_text("#!/bin/sh\n", encoding="utf-8")
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        git("init", "-q")
+        git("add", "--chmod=-x", "scripts/check.sh", "scripts/library.sh")
+        self.assertEqual(AUDIT.check_script_examples(self.repo),
+                         ["scripts/README.md:1: direct invocation requires executable scripts/check.sh"])
+        git("update-index", "--chmod=+x", "scripts/check.sh")
+        self.assertEqual(AUDIT.check_script_examples(self.repo), [])
+
     def test_service_readme_links_to_retired_plans_fail(self):
         service = self.repo / "services" / "worker"
         service.mkdir(parents=True)

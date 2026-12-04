@@ -12,6 +12,7 @@ Checks:
 """
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 import importlib.util
@@ -48,6 +49,28 @@ def read_documents(repo, paths, findings):
             findings.append(f"{rel}: cannot read: {type(error).__name__}: {error}")
             continue
         yield path, content
+
+
+def check_script_examples(repo):
+    guide = repo / "scripts" / "README.md"
+    findings = []
+    executable = None
+    if (repo / ".git").exists():
+        listing = subprocess.run(["git", "ls-files", "--stage", "-z", "--", "scripts"],
+                                 cwd=repo, capture_output=True)
+        if listing.returncode:
+            return ["scripts/README.md: cannot read Git executable modes"]
+        executable = {os.fsdecode(entry.split(b"\t", 1)[1]) for entry in listing.stdout.split(b"\0")
+                      if entry.startswith(b"100755 ") and b" 0\t" in entry}
+    command = re.compile(r"(?:^\s*|`)(?:[A-Za-z_][A-Za-z0-9_]*=[^\s`]+\s+)*\./(scripts/[\w./-]+\.sh)\b")
+    for _, content in read_documents(repo, [guide], findings):
+        for lineno, line in enumerate(content.splitlines(), 1):
+            for name in command.findall(line):
+                path = repo / name
+                can_run = name in executable if executable is not None else os.access(path, os.X_OK)
+                if not path.is_file() or not can_run:
+                    findings.append(f"scripts/README.md:{lineno}: direct invocation requires executable {name}")
+    return findings
 
 
 def check_broken_links(repo):
@@ -264,6 +287,7 @@ def main():
     print("AUDIT 4: Command References (inline and code blocks)")
     print("=" * 60)
     cmd_issues = check_all_command_references(REPO_ROOT)
+    cmd_issues.extend(check_script_examples(REPO_ROOT))
     print(f"Command reference issues: {len(cmd_issues)}")
     for c in cmd_issues:
         print(" ", c)

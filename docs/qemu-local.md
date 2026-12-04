@@ -374,7 +374,7 @@ under the [configured log directory](https://dnf5.readthedocs.io/en/stable/dnf5.
 - [Sentry fingerprints](https://docs.sentry.io/platforms/javascript/guides/node/enriching-events/fingerprinting/)
   control issue grouping. Local `reporting.log` proves an attempted event ID and
   HTTP intake acceptance or failure. Indexed visibility requires looking up that
-  event ID in Sentry. See [reporter limits](../scripts/README.md#optional-sentry-reporting).
+  event ID in Sentry. See the [reporter](../scripts/report-smoke-sentry.sh) for its input and payload limits.
 
 These references define tool contracts. A passing OMG claim additionally needs
 its frozen runner and inventory hashes, artifact checksum, guest identity,

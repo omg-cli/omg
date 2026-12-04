@@ -1,22 +1,20 @@
 # Development scripts
 
-Utility scripts for development, testing, and CI of the OMG project.
-
 ## Quick Reference
 
 | Script | Purpose | Usage |
 | -------- | --------- | ------- |
-| `check-perf-regression.py` | Verify no performance regressions | `python3 scripts/check-perf-regression.py` |
-| `check-docs-alignment.py` | Fail when docs name a command or option the parser does not have | `python3 scripts/check-docs-alignment.py .` |
-| `generate-benchmark-chart.py` | Create benchmark visualizations | `python3 scripts/generate-benchmark-chart.py` |
-| `extract-release-notes.sh` | Extract release notes for GitHub releases | `./scripts/extract-release-notes.sh <version>` |
-| `collect-release-artifacts.sh` | Stage release artifacts for publishing | `./scripts/collect-release-artifacts.sh <version> <artifact-dir> <release-dir>` |
-| `debian-smoke-test.sh` | Debian smoke test in a container | `./scripts/debian-smoke-test.sh` |
-| `gen-release-notes.sh` | Generate release notes for a version | `./scripts/gen-release-notes.sh <version>` |
-| `r2-rollback.sh` | Roll back R2 release artifacts | `./scripts/r2-rollback.sh` |
-| `record-benchmark-run.py` | Archive a hyperfine run into `benchmarks/records/` | `python3 scripts/record-benchmark-run.py` |
-| `release-smoke.sh` | Smoke-test published or staged archives in distro containers or a native macOS runner | `./scripts/release-smoke.sh --release latest --distro all` |
-| `debt-ratchet.py` | Fail when per-file debt counts exceed the shrink-only baseline | `python3 scripts/debt-ratchet.py` |
+| [check-perf-regression.py](./check-perf-regression.py) | Verify no performance regressions | `python3 scripts/check-perf-regression.py` |
+| [check-docs-alignment.py](./check-docs-alignment.py) | Fail when docs name a command or option the parser does not have | `python3 scripts/check-docs-alignment.py .` |
+| [generate-benchmark-chart.py](./generate-benchmark-chart.py) | Create benchmark visualizations | `python3 scripts/generate-benchmark-chart.py` |
+| [extract-release-notes.sh](./extract-release-notes.sh) | Extract release notes for GitHub releases | `./scripts/extract-release-notes.sh <version>` |
+| [collect-release-artifacts.sh](./collect-release-artifacts.sh) | Stage release artifacts for publishing | `./scripts/collect-release-artifacts.sh <version> <artifact-dir> <release-dir>` |
+| [debian-smoke-test.sh](./debian-smoke-test.sh) | Debian smoke test in a container | `./scripts/debian-smoke-test.sh` |
+| [gen-release-notes.sh](./gen-release-notes.sh) | Generate release notes for a version | `./scripts/gen-release-notes.sh <version>` |
+| [r2-rollback.sh](./r2-rollback.sh) | Preview a change to the latest-version marker | `./scripts/r2-rollback.sh <version> --dry-run` |
+| [record-benchmark-run.py](./record-benchmark-run.py) | Archive a hyperfine run into `benchmarks/records/` | `python3 scripts/record-benchmark-run.py` |
+| [release-smoke.sh](./release-smoke.sh) | Smoke-test published or staged archives in distro containers or a native macOS runner | `./scripts/release-smoke.sh --release latest --distro all` |
+| [debt-ratchet.py](./debt-ratchet.py) | Fail when per-file debt counts exceed the shrink-only baseline | `python3 scripts/debt-ratchet.py` |
 
 ## Debt checks
 
@@ -77,22 +75,6 @@ The [coordinator tests](./test-release-smoke.sh) exercise target selection and i
 ## Release artifacts
 
 Stage the build outputs with the [release collector](./collect-release-artifacts.sh). It defines the archive filenames, checksum sidecars and CycloneDX inventory required by the [publication workflow](../.github/workflows/release.yml). The [collection tests](./test_release_collection.py) exercise complete and invalid bundles. For host and APT ABI selection, see the [installer](../install.sh).
-
-## Script Conventions
-
-- **Shell scripts:** shebang `#!/usr/bin/env bash`, `set -euo pipefail`, marked `+x`
-- **Python scripts:** shebang `#!/usr/bin/env python3`, Python 3.8+
-- **Exit codes:** `0` success, `1` general failure, `2` invalid usage, `3` missing dependencies, `4` configuration error. Two scripts predate the convention and keep their codes: `r2-rollback.sh` exits `65` (invalid semver) and `66` (missing R2 object); `debian-smoke-test.sh` exits `127` (no container engine).
-
----
-
-## Contributing
-
-1. Create the script with a proper shebang.
-2. Add usage documentation in docstrings/comments.
-3. Make it executable: `chmod +x scripts/your-script.sh`.
-4. Add an entry to this README.
-5. Test locally before committing.
 
 ## Related Documentation
 
