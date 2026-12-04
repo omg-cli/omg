@@ -18,6 +18,9 @@ REVISION = "96551830924cabbc65b023ed244963d12c6b6036"
 RECOVERY_REVISION = "6fda77ff3616037c6fbedc865261d52c786c4f73"
 ASCII_WHITESPACE = b" \t\r\n\v\f"
 COVERAGE_FIELDS = ("path", "audience", "bytes", "spans", "status", "unclassified_nonwhitespace_bytes")
+BUNDLE = "vendor/ci-coder-skills/bundle.json"
+CURRENT_FIELDS = ("path", "current_role", "baseline_bytes", "current_bytes",
+                  "baseline_sha256", "current_sha256", "status")
 
 
 def verify_spans(path, source, claims, *, complete=False):
@@ -67,30 +70,85 @@ def frozen_paths():
     return listing.decode().split("\0")[:-1]
 
 
+def is_document(name):
+    path = PurePosixPath(name)
+    return (path.suffix.lower() in {".md", ".mdc", ".mdx", ".rst", ".adoc"}
+            or path.name in {".cursorrules", ".clinerules"}
+            or bool({"skills", ".cursor", ".clinerules"}.intersection(path.parts)))
+
+
 def verify_inventory_paths(inventory, paths, bundle):
-    required = {"vendor/ci-coder-skills/bundle.json!" + member for member in bundle}
-    for name in paths:
-        path = PurePosixPath(name)
-        if (path.suffix.lower() in {".md", ".mdc", ".mdx", ".rst", ".adoc"}
-                or path.name in {".cursorrules", ".clinerules"}
-                or {"skills", ".cursor", ".clinerules"}.intersection(path.parts)):
-            required.add(name)
+    required = {BUNDLE + "!" + member for member in bundle}
+    required.update(name for name in paths if is_document(name))
     missing = required.difference(inventory)
     if missing:
         raise ValueError("Missing frozen inventory entries: " + ", ".join(sorted(missing)))
 
 
+def working_bytes(name):
+    path = ROOT / name
+    if not path.is_relative_to(ROOT) or path.resolve() != path:
+        raise ValueError(f"Unexpected working source path: {name}")
+    return path.read_bytes() if path.is_file() else None
+
+
+def export_current_inventory(destination, inventory):
+    def git_paths(*flags):
+        output = subprocess.check_output(["git", "ls-files", "-z", *flags], cwd=ROOT)
+        return set(output.decode().split("\0")[:-1])
+
+    tracked = git_paths("--cached")
+    untracked = git_paths("--others", "--exclude-standard")
+    raw_bundle = working_bytes(BUNDLE)
+    members = json.loads(raw_bundle)["files"] if raw_bundle is not None else {}
+    prefix = BUNDLE + "!"
+    names = set(inventory) | {prefix + member for member in members}
+    names.update(name for name in tracked | untracked if is_document(name))
+    rows = []
+    for name in sorted(names):
+        prior = inventory.get(name, {})
+        if name.startswith(prefix):
+            member = members.get(name[len(prefix):])
+            data = member["content"].encode() if member is not None else None
+            role = "virtual-member"
+        else:
+            data = working_bytes(name)
+            if prior.get("provenance") == "ignored-local" and name not in tracked | untracked:
+                role = "ignored-local"
+            else:
+                role = "tracked" if name in tracked else "untracked" if data is not None else "retired"
+        digest = sha256(data).hexdigest() if data is not None else ""
+        if data is None:
+            status = "unavailable" if role == "ignored-local" else "retired"
+        elif not prior:
+            status = "new"
+        else:
+            status = "unchanged" if digest == prior["sha256"] else "changed"
+        rows.append((name, role, prior.get("bytes", ""), len(data) if data is not None else "",
+                     prior.get("sha256", ""), digest, status))
+    with destination.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(CURRENT_FIELDS)
+        writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--coverage-tsv", type=Path, help="export source-by-source classification coverage")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--coverage-tsv", type=Path, help="export source-by-source classification coverage")
+    mode.add_argument("--current-inventory-tsv", type=Path,
+                      help="compare the working tree with the frozen source inventory and exit")
     args = parser.parse_args()
     with zipfile.ZipFile(ARCHIVE) as archive:
-        recorded = table(archive, "inventory/classification-coverage.tsv")
         inventory = {}
         for row in table(archive, "inventory/frozen.tsv") + table(archive, "inventory/supplemental-sources.tsv"):
             if row["path"] in inventory:
                 raise ValueError(f"Duplicate source inventory entry: {row['path']}")
             inventory[row["path"]] = row
+        if args.current_inventory_tsv:
+            export_current_inventory(args.current_inventory_tsv, inventory)
+            return 0
+        recorded = table(archive, "inventory/classification-coverage.tsv")
         baseline = table(archive, "claims/baseline.tsv")
         resolutions = table(archive, "claims/resolutions.tsv")
         decisions = {claim_id(r): r["decision"] for r in resolutions}
@@ -108,7 +166,7 @@ def main():
                 for row in table(archive, name):
                     by_path[row["path"]].append(row)
 
-    bundle = json.loads(git_source("vendor/ci-coder-skills/bundle.json"))["files"]
+    bundle = json.loads(git_source(BUNDLE))["files"]
     verify_inventory_paths(inventory, frozen_paths(), bundle)
     checked = 0
     unavailable = 0
@@ -127,7 +185,7 @@ def main():
         origin = record["provenance"]
         if origin == "virtual-member":
             container, member = path.split("!", 1)
-            if container != "vendor/ci-coder-skills/bundle.json":
+            if container != BUNDLE:
                 raise ValueError(f"Unexpected skill bundle {container}")
             source = bundle[member]["content"].encode("utf-8")
         elif origin == f"git:{REVISION}":

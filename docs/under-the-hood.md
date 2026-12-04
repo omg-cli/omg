@@ -6,111 +6,38 @@ description: How the CLI, daemon, caches, AUR pipeline, history, and audit chain
 
 # Under the hood
 
-**In plain words:** this page explains what really happens when you run a command, which
-files are involved, and where each mechanism stops. Read it when you want to reason about
-a failure instead of guessing at one.
-
 > New to the terminal? Read [Getting started](./getting-started.md) first. The
 > [glossary](./glossary.md) defines every term used here.
 
-Every section below states the mechanism, then its limit. Nothing here is a promise that
-the behaviour is stronger than the code that implements it.
-
 ## Two programs, one workflow
 
-Releases ship a CLI (`omg`) and a daemon (`omgd`). They have separate jobs:
-
-| Program | Owns | Without it |
-| :--- | :--- | :--- |
-| `omg` | Argument parsing, backend queries and mutations, policy, output, prompt counters, interactive views | Nothing works; this is the program you run |
-| `omgd` | A warm in-memory index, cached vulnerability results, background status refresh, the JSON and binary status snapshots | Package commands, vulnerability scans and SOC 2 vulnerability export still work through direct paths; daemon metrics need the daemon |
-
-```bash
-omg daemon --foreground    # start omgd in this terminal so you can read its output
-omg daemon-status          # resolved socket, ownership, and whether a process answers
-```
-
-**Limit:** the daemon keeps derived state only. Killing it cannot corrupt a package
-transaction; restart it and the caches refill on demand.
+The CLI runs package transactions. The daemon serves selected queries and refreshes status in the background. [Architecture](./architecture.md#request-path) · [Commands that need the daemon](./daemon.md#which-commands-need-it)
 
 ## How the CLI talks to the daemon
 
-The transport is a Unix domain socket, resolved in this order: `OMG_SOCKET_PATH`, then
-`$XDG_RUNTIME_DIR/omg.sock`. A missing `XDG_RUNTIME_DIR` never turns the path into
-`/omg.sock`; the CLI refuses to guess.
-
-```
-frame = [ length ][ version prefix ][ bitcode payload ]
-        └ both peers reject a version they do not understand
-```
+To diagnose a connection, run these commands under the account that uses OMG. The first prints the selected socket path. The second reports whether the daemon answers.
 
 ```bash
-# The socket and its parent directory are checked for owner, type, and mode first.
-# A path that fails those checks is not silently replaced by another user's socket.
-ls -l "$XDG_RUNTIME_DIR/omg.sock"
+omg config get socket
 omg daemon-status
 ```
 
-A decode or protocol error fails the call. The CLI never reports a malformed frame as an
-empty success, so "no results" and "the answer never arrived" stay distinguishable.
-
-**Limit:** the socket is local-machine only. It is not a network API and has no transport
-encryption or authentication beyond filesystem ownership.
+For foreground logging, start `omg daemon --foreground` in a separate terminal. The [IPC guide](./ipc.md) explains socket permissions and protocol-version errors.
 
 ## The three caches, and what a "hit" means
 
-| Store | Location | Lifetime | Read by |
-| :--- | :--- | :--- | :--- |
-| In-memory cache | `omgd` process | Process lifetime, bounded eviction | Daemon-served queries |
-| `status-cache.json` | `~/.local/share/omg/` (or `OMG_DAEMON_DATA_DIR`) | Rewritten by each background refresh | Tools that need structured status |
-| `omg.status` | Beside the socket | Rewritten every refresh; read only when ≤ 5 minutes old | `omg ec`, `omg tc`, `omg oc`, `omg uc` |
-
-`status-cache.json` is published atomically: a same-directory temporary file, `fsync`,
-then rename, with owner-only permissions. The binary snapshot is a fixed 32 bytes:
-
-```text
-offset  size  field
-0       4     magic 0x4F4D4753 ("OMGS")
-4       4     format version
-8       16    four u32 counts: total, explicit, orphan, updates-available
-24      8     unix timestamp (seconds)
-```
-
-```bash
-# Prompt counters read that file instead of starting a daemon or querying a backend.
-omg ec      # explicitly installed packages
-omg tc      # total installed packages
-omg oc      # orphan candidates
-omg uc      # available updates
-```
-
-**Limit:** a snapshot can lag reality between refreshes, and a rejected file (wrong
-owner, wrong size, stale timestamp) silently falls back to the slower path. A prompt
-counter is a cache read, not a live transaction record.
+A prompt count may reflect the last refresh. If the count disagrees with a package transaction you just completed, check the native package database. The [cache guide](./cache.md) explains snapshot freshness, direct-query fallbacks, and which files are safe to remove.
 
 ## Reaching the package database
 
-| System | Query path | Mutation path |
-| :--- | :--- | :--- |
-| Arch | `libalpm` through direct FFI, plus the AUR over HTTPS | ALPM transaction, with sudo when the database must change |
-| Debian / Ubuntu | Native APT database | Native APT |
-| Fedora | RPM database reads | DNF, with a subprocess fallback when the database format needs it |
-| macOS | Homebrew data | Homebrew |
-
-OMG binds the Arch library instead of running `pacman` for every query, which is why
-search latency does not track the cost of starting a second process. On Arch, official
-repositories and the AUR are queried concurrently unless you pass `--no-aur`, and the AUR
-lookup has its own timeout.
+On Arch, the CLI can search official packages and the AUR concurrently. Use these commands to isolate official results or request additional package metadata.
 
 ```bash
-omg search ripgrep --no-aur     # skip the network-backed AUR lane entirely
-omg search ripgrep --detailed   # add source metadata such as votes and popularity
+omg search ripgrep --no-aur
+omg search ripgrep --detailed
 ```
 
-**Limit:** a short result list is not proof that a package does not exist. Repositories
-can be unsynced, sources disabled, or the AUR lane timed out. Compare with your native
-tool before concluding anything.
-
+A short result list can reflect stale repository data, disabled sources, or an AUR timeout. Check the enabled sources and compare with the native package tool. [Package search](./package-search.md) · [Platform backends](./architecture.md#package-backends)
 
 ## The AUR pipeline, gate by gate
 
@@ -178,9 +105,7 @@ omg env check                                        # compare the record with t
 omg env sync https://gist.github.com/USER/GIST_ID    # adopt a record; back up a differing local file
 ```
 
-Capture needs a build with the Arch or Debian backend. A Fedora build refuses the
-operation explicitly rather than writing a partial record, so `omg env check` cannot
-silently succeed on an unsupported backend.
+Capture needs an Arch, Debian, or Fedora package backend. On Fedora, OMG uses DNF’s install reasons to identify explicitly installed packages. If the build lacks a supported backend, capture returns an error.
 
 **Limit:** a record is inventory, not a recipe. Neither `check` nor `sync` installs
 anything or reproduces an identical machine, and dependency resolution is not replayed.
@@ -228,17 +153,7 @@ their own chain hash:
 entry N: { …, "hash_version": 1, "prev_hash": hash(entry N-1), "hash": sha256(versioned fields) }
 ```
 
-Version 1 starts its preimage with bytes `0xff, 0x01`. Nine fields follow in order:
-ID, timestamp, event type, severity, user, resource, description, metadata, and previous
-hash. Each field has an eight-byte big-endian UTF-8 byte length followed by its bytes.
-Event type and severity use their Rust Debug names. Metadata is compact JSON, or an
-empty field when absent. This binds field boundaries. The invalid UTF-8 prefix also
-separates the encoding from every legacy preimage, which contains only valid UTF-8.
-
-An absent `hash_version` or explicit zero uses the unchanged historical concatenation.
-Appending writes version 1 and preserves retained legacy bytes and tail linkage. Unknown
-versions fail verification. The faulty version-only prefix from the unpublished PR is
-not accepted as version 1; private deployments of that draft need separate migration.
+The verifier supports retained legacy entries and checks the encoding version on newer ones. The [audit entry encoder and verifier](../src/core/security/audit.rs) define which fields are hashed and how legacy entries link to later ones.
 
 Writers read the last hash under a lock, so two concurrent processes cannot fork the
 chain. `omg audit verify` recomputes the linkage and reports the first entry that does not
@@ -255,13 +170,13 @@ local review, not as an independently anchored record.
 
 ## Privilege and handoffs
 
-OMG asks for elevation only when a validated transaction must change the system package
-database. It refuses to build AUR packages when started as root, and privileged
-subprocesses run from trusted executable paths with dangerous environment settings
-scrubbed.
+Start package operations as your regular user. OMG can request elevation for the system
+transaction after review. AUR builds require an unprivileged account. The
+[privilege helper](../src/core/privilege.rs) checks executable paths and filters the
+environment used by the elevated process.
 
 ```bash
-omg install ripgrep    # your shell stays unprivileged; sudo is requested at the last step
+omg install ripgrep
 ```
 
 
@@ -273,8 +188,7 @@ omg install ripgrep    # your shell stays unprivileged; sudo is requested at the
   schema. Check the specific command before parsing its output.
 - **Prompt counters** use a cached snapshot when it passes validation, then take a
   fallback path when it does not. Shell hooks can print zero for some counters
-  without a valid snapshot. Use `omg status` for a fresh count and the native
-  tool when you need the authority.
+  without a valid snapshot. Use the native package tool when you need a current count from the package database.
 - **Dry runs** preview a plan. They are not a safety verdict about the resulting package.
 
 ## Source map

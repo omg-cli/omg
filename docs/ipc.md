@@ -13,8 +13,7 @@ asked for, and what happens when the two disagree.
 > New to the terminal? Read [Getting started](./getting-started.md) and keep
 > [the glossary](./glossary.md) open while you work.
 
-`omg` and `omgd` are separate programs. They talk over a Unix domain socket on the local
-machine, so a request never leaves the computer and no port is opened.
+`omg` and `omgd` exchange messages over a Unix domain socket on the same machine.
 
 ## Where the socket lives
 
@@ -38,9 +37,7 @@ frame := [ length ][ version prefix ][ bitcode payload ]
              └─ delimiter, so both sides can read one message without guessing at the end
 ```
 
-A framing failure is reported as an error, never as an empty success. This matters when you
-script: "no results" and "the answer never arrived" stay distinguishable, so a broken daemon
-cannot look like a successful search with zero matches.
+A malformed frame fails the IPC request. Commands with a direct backend fallback can still complete the user’s query. For example, package search can return matches from the package manager after a daemon error.
 
 ## What can be asked for
 
@@ -52,20 +49,9 @@ For direct-backend fallbacks and commands that require a live connection, see [W
 
 ## Limits
 
-- **Local only.** The socket is not a network API: there is no listening TCP port, no
-  transport encryption, and no authentication beyond filesystem ownership. Anything that
-  can act as your user on this machine can talk to it.
-- **Version-bounded.** A frame from a different protocol version is rejected with both
-  versions reported (`VersionMismatch`). Keep `omg` and `omgd` from the same release, which
-  is why they ship as a pair; see [installation](./installation.md).
-- **Bounded work.** The server limits an incoming request to 1 MiB, an encoded response to
-  8 MiB, and concurrent client connections to 128. Requests have a 30-second timeout.
-  These are resource limits, not a promise that every query finishes in that time.
-- **Derived state only.** Everything the daemon caches can be rebuilt from the native
-  package databases, so stopping or killing it never corrupts a package transaction.
+If a client reports `VersionMismatch`, it received a frame with a different protocol version. Update `omg` and `omgd` together before retrying. [Installation](./installation.md)
 
-The protocol is an implementation detail and may change between releases. Script against
-the CLI, not against the socket.
+Large requests, slow handlers, and saturated connections can fail. The [server](../src/daemon/server.rs) sets separate limits for incoming frames, encoded responses, concurrent connections, and time spent handling a request. The [protocol types](../src/daemon/protocol.rs) define the version and wire format. Use the CLI for scripts that need to work across releases.
 
 ## Where to go next
 

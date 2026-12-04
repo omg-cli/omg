@@ -1,7 +1,10 @@
+import csv
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +23,55 @@ class ClaimEvidenceTests(unittest.TestCase):
         listing = patch.object(CLAIMS, "frozen_paths", return_value=[])
         listing.start()
         self.addCleanup(listing.stop)
+
+    def test_current_inventory_uses_git_visibility_working_bytes_and_bundle_members(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            schedule = ".pi/subagents/schedules/omg-prebeta-merge-loop/schedule.json"
+            bundle = "vendor/ci-coder-skills/bundle.json"
+            for name, content in {
+                ".gitignore": "node_modules/\n.pi/subagents/\n",
+                schedule: "private", "node_modules/pkg/README.md": "dep", "keep.md": "new",
+                "misc.toml": "", ".pi/skills/check/run": "run",
+                bundle: json.dumps({"files": {"one.md": {"content": "é"}}}),
+            }.items():
+                dest = root / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(content.encode())
+            subprocess.run(["git", "add", "keep.md", "misc.toml", bundle], cwd=root, check=True)
+            archive_path = root / "fixture.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                header = "path\tprovenance\tbytes\tsha256\n"
+                old = [("keep.md", "git", b"old"), ("gone.md", "git", b"gone"),
+                       (schedule, "ignored-local", b"private"), (bundle + "!gone", "virtual-member", b"x")]
+                archive.writestr("inventory/frozen.tsv", header + "".join(
+                    f"{p}\t{origin}\t{len(data)}\t{hashlib.sha256(data).hexdigest()}\n" for p, origin, data in old))
+                archive.writestr("inventory/supplemental-sources.tsv", header +
+                                 f"misc.toml\tgit\t0\t{hashlib.sha256(b'').hexdigest()}\n")
+            output = root / "inventory.tsv"
+
+            def export():
+                with patch.object(CLAIMS, "ROOT", root), patch.object(CLAIMS, "ARCHIVE", archive_path), \
+                        patch.object(sys, "argv", ["verify", "--current-inventory-tsv", str(output)]):
+                    self.assertEqual(CLAIMS.main(), 0)
+                with output.open(encoding="utf-8", newline="") as stream:
+                    return {row["path"]: row for row in csv.DictReader(stream, delimiter="\t")}
+
+            rows = export()
+            self.assertEqual({p: r["status"] for p, r in rows.items()}, {
+                "keep.md": "changed", "gone.md": "retired", "misc.toml": "unchanged",
+                ".pi/skills/check/run": "new", bundle + "!one.md": "new", bundle + "!gone": "retired",
+                schedule: "unchanged",
+            })
+            self.assertEqual(rows[bundle + "!one.md"]["current_bytes"], "2")
+            self.assertEqual(rows["keep.md"]["current_sha256"], hashlib.sha256(b"new").hexdigest())
+            self.assertEqual(rows["gone.md"]["current_bytes"], "")
+            self.assertEqual(rows[".pi/skills/check/run"]["current_role"], "untracked")
+            self.assertEqual(rows[schedule]["current_role"], "ignored-local")
+            (root / schedule).unlink()
+            local = export()[schedule]
+            self.assertEqual((local["status"], local["current_sha256"]), ("unavailable", ""))
 
     def test_doc_and_skill_members_cannot_disappear_from_both_inventory_and_coverage(self):
         paths = ["guide.MD", ".cursor/rules/package.mdc", ".cursorrules", "notes.md.twig",
