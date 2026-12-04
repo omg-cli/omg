@@ -10,6 +10,28 @@ import zipfile
 
 
 ARCHIVE = Path(__file__).with_name("agent-instruction-ablation-2026-12-04-evidence.zip")
+ENTRY_PATH = ".pi/skills/verify-omg/bin/verify-omg"
+
+
+def verify_packet_diff(packet, entry_blob):
+    patch = (packet["diff"] + "\n").encode()
+    with tempfile.TemporaryDirectory() as directory:
+        target = Path(directory) / ENTRY_PATH
+        target.parent.mkdir(parents=True)
+        target.write_bytes(packet["installed_entry_point"].encode())
+        args = ["git", "-c", "core.autocrlf=false", "apply", "--no-index"]
+        stats = subprocess.run([*args, "--numstat", "-z"], cwd=directory,
+                               input=patch, capture_output=True, check=True)
+        paths = [line.split(b"\t", 2)[-1] for line in stats.stdout.split(b"\0") if line]
+        if paths != [ENTRY_PATH.encode()]:
+            raise ValueError(f"Unexpected diff paths for packet {packet['packet']}")
+        applied = subprocess.run([*args, "--reverse"], cwd=directory, input=patch, capture_output=True)
+        if applied.returncode or not target.is_file():
+            raise ValueError(f"Judged diff does not match the artifact for packet {packet['packet']}")
+        base = target.read_bytes()
+        actual = hashlib.sha1(f"blob {len(base)}\0".encode() + base).hexdigest()
+        if actual != entry_blob:
+            raise ValueError(f"Judged diff reconstructs a different baseline for packet {packet['packet']}")
 
 
 def scorecard(results, judgments):
@@ -53,6 +75,11 @@ def main():
                 raise SystemExit(f"Evidence member failed its digest check: {name}")
         harness = evidence.read("trial/probes.py").decode("utf-8-sig")
         results = json.loads(evidence.read("trial/results.json"))
+        baselines = json.loads(evidence.read("trial/reproducibility.json"))
+        blobs = {row["id"]: row["entry_blob"] for row in baselines}
+        if (len(blobs) != len(baselines) or blobs.keys() != {r["id"] for r in results}
+                or len(set(blobs.values())) != 1):
+            raise ValueError("Workers must share one baseline entry and have distinct receipts")
         judgments = {
             Path(name).stem: json.loads(evidence.read(name))
             for name in manifest if name.startswith("trial/judgments/") and name.endswith(".json")
@@ -65,6 +92,7 @@ def main():
         for row in results:
             label = row["blind"]
             packet = json.loads(evidence.read(f"trial/blind/{label}.json"))
+            verify_packet_diff(packet, blobs[row["id"]])
             if packet["packet"] != label or packet["behavior"]["probes"] != row["probes"]:
                 raise SystemExit(f"Packet {label} differs from its reported observations")
             entry.write_bytes(packet["installed_entry_point"].encode())
@@ -80,9 +108,10 @@ def main():
             ], input='{"mode":"grade"}', text=True, capture_output=True, timeout=40)
             if run.returncode:
                 raise SystemExit(f"Packet {label}: {run.stderr.strip()}")
-            observed = json.loads(run.stdout)["probes"]
-            if observed != row["probes"]:
-                raise SystemExit(f"Packet {label}: expected {row['probes']}, got {observed}")
+            behavior = json.loads(run.stdout)
+            if behavior != packet["behavior"]:
+                raise SystemExit(f"Packet {label}: replayed probe results or output samples differ")
+            observed = behavior["probes"]
             print(f"Packet {label}: {sum(observed)}/{len(observed)}")
         print(f"Median scores: {medians}. Selected condition: {selected}.")
 

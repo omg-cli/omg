@@ -18,6 +18,8 @@ class ScorecardTests(unittest.TestCase):
     def setUpClass(cls):
         with zipfile.ZipFile(REPLAY.ARCHIVE) as archive:
             cls.results = json.loads(archive.read("trial/results.json"))
+            cls.packet = json.loads(archive.read("trial/blind/K.json"))
+            cls.entry_blob = json.loads(archive.read("trial/reproducibility.json"))[0]["entry_blob"]
             cls.judgments = {
                 row["blind"]: json.loads(archive.read(f"trial/judgments/{row['blind']}.json"))
                 for row in cls.results
@@ -25,6 +27,14 @@ class ScorecardTests(unittest.TestCase):
 
     def test_original_scorecard(self):
         self.assertEqual(REPLAY.scorecard(self.results, self.judgments), ({"A": 10, "B": 10, "C": 10}, "C"))
+
+    def test_judged_diff_and_tested_artifact_have_the_same_baseline(self):
+        REPLAY.verify_packet_diff(self.packet, self.entry_blob)
+        for change in ({"installed_entry_point": "# changed\n" + self.packet["installed_entry_point"]},
+                       {"diff": self.packet["diff"].replace('    show_paths "$@"', '    show_paths ignored')},
+                       {"diff": self.packet["diff"] + "\n--- /dev/null\n+++ b/extra\n@@ -0,0 +1 @@\n+extra"}):
+            with self.subTest(field=next(iter(change))), self.assertRaises(ValueError):
+                REPLAY.verify_packet_diff(self.packet | change, self.entry_blob)
 
     def test_ineligible_or_inconsistent_results_fail(self):
         first, second = self.results[:2]
