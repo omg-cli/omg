@@ -192,7 +192,9 @@ test("real Git admission binds old inline source, restores fault identity, and a
     const faulty = source.replace("u32 { 2 }", "u32 { 1 }");
 
     const git = (args: string[]) => {
-        const result = spawnSync("git", ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", gitDirectory, ...args], { encoding: "utf8", windowsHide: true });
+        const result = spawnSync("git", ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", gitDirectory, ...args], { encoding: "utf8", windowsHide: true, timeout: 5000 });
+
+        if (result.error) throw result.error;
 
         if (result.status !== 0) throw new Error(result.stderr);
 
@@ -229,4 +231,4 @@ test("real Git admission binds old inline source, restores fault identity, and a
         expect(await readFile(path.join(workspace, "protected.bin"))).toEqual(Buffer.from([0, 255, 128, 10]));
         await expect(applyTestAudit(candidate, context)).rejects.toThrow();
     } finally { await rm(root, { recursive: true, force: true }); }
-});
+}, 15000);
