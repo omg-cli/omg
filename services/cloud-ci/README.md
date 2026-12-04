@@ -2,7 +2,7 @@
 
 This Worker ports CodeLoud's `@cloudflare/ci` 0.2.0 pipeline with its reviewed Bun patches, Sandbox 0.12.14 runtime and an OMG Rust image. Trusted image commands run against an exact commit mirrored into the `omg-ci/omg` Artifacts repository. GitHub credentials stay in the trusted courier/publisher, outside candidate execution and model tools.
 
-See the existing [adaptation research](../../docs/operations/cloudflare-ci-adaptation-research.md), [activation and open questions](../../docs/operations/cloudflare-ci-research-open-questions.md), and [implementation plan](../../docs/plans/2026-10-20-opencode-pipeline.md). The pinned CodeLoud handoff informed this port; it is not copied into this repository.
+The [coding request schema](../ci-coder/src/request.ts) and [verification request schema](src/contract.ts) define the current interfaces. The [adaptation research](../../docs/operations/cloudflare-ci-adaptation-research.md), [activation questions](../../docs/operations/cloudflare-ci-research-open-questions.md) and [October 2026 implementation plan](https://github.com/omg-cli/omg/blob/23f42cddbd5201d7734614a16542a79eef08163f/docs/plans/2026-10-20-opencode-pipeline.md) record the port decisions.
 
 ## Deployment and acceptance
 

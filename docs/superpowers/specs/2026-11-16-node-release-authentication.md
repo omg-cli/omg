@@ -18,6 +18,8 @@ Verification must include generated good/tampered/foreign/expired/revoked cases,
 
 ## Primary references
 
+The [original implementation plan](https://github.com/omg-cli/omg/blob/64bbe7a97f80e47b2b5bf47daa3ef6cdcb1ae404/docs/superpowers/plans/2026-11-16-node-release-authentication.md) records the November 2026 design. The [execution ledger](https://github.com/omg-cli/omg/blob/62b728c00cf3124ab7f2c57f1795183285c3d0ad/docs/superpowers/plans/2026-11-16-node-release-authentication-ledger.md) retains the original test counts, fixture digests and outstanding checks as of that run.
+
 - https://github.com/nodejs/node#verifying-binaries
 - https://github.com/nodejs/node/blob/main/doc/contributing/releases.md
 - https://github.com/nodejs/release-keys

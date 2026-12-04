@@ -55,6 +55,24 @@ class AuditDocumentReadTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("broken file link 'unrelated.md'", findings[0])
 
+    def test_service_readme_links_to_retired_plans_fail(self):
+        service = self.repo / "services" / "worker"
+        service.mkdir(parents=True)
+        guide = service / "README.md"
+        guide.write_text("[Plan](../../docs/retired.md)\n", encoding="utf-8")
+        findings = AUDIT.check_broken_links(self.repo)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("services/worker/README.md:1", findings[0])
+        self.assertIn("broken file link '../../docs/retired.md'", findings[0])
+
+    def test_specification_links_to_removed_source_fail(self):
+        specs = self.repo / "docs" / "superpowers" / "specs"
+        specs.mkdir(parents=True)
+        (specs / "release.md").write_text("[Verifier](../../../src/old.rs)\n", encoding="utf-8")
+        findings = AUDIT.check_broken_links(self.repo)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("docs/superpowers/specs/release.md:1", findings[0])
+
     def test_filesystem_read_failure_fails_every_pass(self):
         # A selected directory produces a real OS read error on Windows and Linux.
         (self.repo / "docs" / "unreadable.md").mkdir()

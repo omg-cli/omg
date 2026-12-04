@@ -46,7 +46,7 @@ AUR_CONFIG_KEYS = frozenset([
 ])
 MAX_BUILD_CONCURRENCY = 8
 
-def get_md_files(repo):
+def get_md_files(repo, *, include_plans=False):
     files = list((repo / "docs").rglob("*.md")) + [
         repo / f for f in [
             "README.md", "CONTRIBUTING.md", "SECURITY.md", "TODO.md",
@@ -56,7 +56,7 @@ def get_md_files(repo):
     # Filter out superpowers and internal review / changelog
     return [
         p for p in files
-        if not any(part in p.parts for part in ("superpowers", ".superpowers"))
+        if (include_plans or not any(part in p.relative_to(repo).parts for part in ("superpowers", ".superpowers")))
         and p.name not in ("changelog.md",)
     ]
 
@@ -74,7 +74,8 @@ def read_documents(repo, paths, findings):
 
 def check_broken_links(repo):
     broken = []
-    documents = list(read_documents(repo, get_md_files(repo), broken))
+    pages = get_md_files(repo, include_plans=True) + sorted((repo / "services").glob("*/README.md"))
+    documents = list(read_documents(repo, pages, broken))
 
     file_headings = {}
     for path, content in documents:
