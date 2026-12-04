@@ -662,8 +662,8 @@
       "source": "ponytail@5.3.2/LICENSE"
     },
     "workerd/ADAPTER.md": {
-      "sha256": "cac6762c797ba264274a28d29dedf66cdd4d84370ca64c3c9aa114fcc79258ce",
-      "bytes": 3116,
+      "sha256": "437ac1d2c603f84bb51de13f0a32366af64ca597cf17fc64ec08f551d4adf2a4",
+      "bytes": 2755,
       "source": "omg-workerd-adapter@1"
     },
     "rust/SKILL.md": {
@@ -737,5 +737,5 @@
       "source": "wshobson/agents@156b7a5e7a8b93642628a339ee4039c925b34c7f/plugins/systems-programming/skills/rust-async-patterns/references/details.md#sha256=cd8a987c59cf704b7a2145e0dea6891b10194e7304b894bd14a5692d9fdfa76d"
     }
   },
-  "bundleSha256": "70e815c270587051e08a86641f2b7a5baafe0e689b1277aadcaa128368c8fc15"
+  "bundleSha256": "4485d809f659e9bed9d3c4974bde9b309d13f6b470cb11d2bd2d4c3795c98b8e"
 }

@@ -1,6 +1,6 @@
 # OMG Workerd coding adapter
 
-Potato, Ponytail, Rust best practices and test-driven development are mandatory for this coding session. Their original entry texts below are active instructions, not a list of optional skills. This adapter takes precedence over platform-specific details in the vendored Codex adapter; user instructions and trusted tool permissions take precedence over every bundled skill.
+This adapter takes precedence over platform-specific details in the vendored Codex adapter; user instructions and trusted tool permissions take precedence over every bundled skill.
 
 Use the virtual `read_skill` tool to read referenced principles and playbooks before applying them. Resolve links relative to their current virtual file. The registry preserves original package paths and source bytes. Referenced executable scripts are not automatically available or authorized. Never invent a successful skill invocation or an unavailable tool.
 
@@ -12,6 +12,6 @@ Do not add lint or format ignore patterns. Do not add suppressions or disable ch
 
 Regular pull requests are authorized after trusted publication admission. Do not merge, enable auto-merge, approve reviews, force-push, reopen closed findings, change secrets, or modify protected policy files. The trusted publisher owns GitHub mutations; the coding agent supplies proposals and evidence requests.
 
-Every model context receives all four complete primary entries and this adapter, including continuations. The server records bundle delivery and versions. Delivery is evidence of instruction provenance and ordering, never proof that the model followed the instructions. Do not claim otherwise.
+A delivery receipt establishes which instructions the server supplied. Claims about agent behavior require execution evidence.
 
 For an existing-test improvement, preserve the original assertions and require old intact, old fault, stronger fault, and stronger intact evidence. A setup error, unavailable tool, timeout or fixture failure is not a behavioral RED. Existing native and QEMU checks remain required before a human reviews and merges the PR.
