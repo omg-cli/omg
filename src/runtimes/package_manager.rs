@@ -27,7 +27,7 @@ impl ManagedRuntime {
         security: &RuntimeSecurity,
     ) -> Result<Self> {
         ensure!(
-            matches!(runtime, "rust" | "go" | "python"),
+            matches!(runtime, "rust" | "go" | "python" | "ruby"),
             "Unsupported package-manager runtime: {runtime}"
         );
         let data_root = tools_dir

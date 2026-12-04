@@ -1,3 +1,5 @@
+mod gem;
+
 use crate::cli::{CliContext, LocalCommandRunner, ToolCommands};
 use anyhow::{Context, Result};
 use console::user_attended;
@@ -81,6 +83,7 @@ fn validate_managed_package(manager: &str, package: &str) -> Result<()> {
     };
     let valid = match manager {
         "npm" => crate::core::security::npm::NpmSpec::parse(package).is_ok(),
+        "gem" => gem::parse_request(package).is_ok(),
         "cargo" => crate::runtimes::cargo_tool::validate_request(package).is_ok(),
         "pip" => crate::runtimes::pip_tool::validate_request(package).is_ok(),
         "pacman" => !package.contains('/') && !package.contains('@') && registry_name(package),
@@ -757,7 +760,7 @@ fn installed_tool_names_in(tools_dir: &Path) -> Result<Vec<String>> {
         }
     }
 
-    for manager in ["cargo", "npm", "pip", "go"] {
+    for manager in ["cargo", "npm", "pip", "go", "gem"] {
         let manager_dir = tools_dir.join(manager);
         let entries = match fs::read_dir(&manager_dir) {
             Ok(entries) => entries,
@@ -842,6 +845,14 @@ pub async fn install(name: &str) -> Result<()> {
         Npm,
         Pip,
         Go,
+    }
+
+    if let Some(request) = name.strip_prefix("gem:") {
+        let (gem_name, _) = gem::parse_request(request)?;
+        let (tools_dir, bin_dir) = get_dirs();
+        crate::core::paths::create_private_data_directory(&tools_dir)?;
+        crate::core::paths::create_private_data_directory(&bin_dir)?;
+        return install_managed("gem", request, gem_name, &tools_dir, &bin_dir).await;
     }
 
     // SECURITY: Validate tool name
@@ -1047,6 +1058,14 @@ fn install_managed_blocking(
                     runtime_security,
                 )?);
             }
+            "gem" => {
+                tool_admission = Some(gem::install(
+                    pkg,
+                    &staging_dir,
+                    tools_dir,
+                    runtime_security,
+                )?)
+            }
             "cargo" | "go" | "pip" => {
                 let install = match manager {
                     "cargo" => crate::runtimes::cargo_tool::install_reviewed,
@@ -1063,7 +1082,7 @@ fn install_managed_blocking(
                 )?);
             }
             _ => anyhow::bail!(
-                "Unknown package manager '{manager}'. Supported: npm, cargo, pip, go, pacman"
+                "Unknown package manager '{manager}'. Supported: npm, cargo, pip, go, gem, pacman"
             ),
         }
         if let Some(admission) = &npm_admission {
@@ -1360,7 +1379,7 @@ pub async fn remove(name: &str) -> Result<()> {
         }
     } else {
         candidates.extend(
-            ["cargo", "npm", "pip", "go"]
+            ["cargo", "npm", "pip", "go", "gem"]
                 .into_iter()
                 .map(|manager| (manager, tools_dir.join(manager).join(name))),
         );
