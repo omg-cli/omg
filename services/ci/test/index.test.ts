@@ -23,13 +23,14 @@ const stream = (text: string) => new ReadableStream({ start(controller) {
   controller.enqueue(new TextEncoder().encode(text)); controller.close();
 } });
 
-function fixture(options: { image?: string; output?: string; destructionFailures?: number } = {}) {
+function fixture(options: { image?: string; output?: string; destructionFailures?: number; alarmFailureAt?: number } = {}) {
   const data = new Map<string, State | string>();
   const objects = new Map<string, Uint8Array | string>();
   const calls: { argv: string[]; options: ContainerExecOptions }[] = [];
   const startOptions: ContainerStartupOptions[] = [];
   let starts = 0, destroys = 0, resets = 0, alarm: number | null = null;
   let releaseFailure = false;
+  let alarmRegistrations = 0;
   let initialization = Promise.resolve();
 
   const container = {
@@ -61,7 +62,13 @@ function fixture(options: { image?: string; output?: string; destructionFailures
 
       return data.delete(key);
     },
-    async setAlarm(value: number) { alarm = value; },
+    async setAlarm(value: number) {
+      alarmRegistrations++;
+
+      if (alarmRegistrations === options.alarmFailureAt) throw new Error('alarm registration failed');
+
+      alarm = value;
+    },
     async deleteAlarm() { alarm = null; },
     async transaction<T>(callback: (transaction: typeof storage) => Promise<T>): Promise<T> {
       const before = new Map(data), previousAlarm = alarm;
@@ -146,6 +153,18 @@ describe('native CI lifecycle', () => {
     expect(f.resets()).toBe(0);
   });
 
+  test('failed deadline registration rolls back the capacity reservation and allows retry', async () => {
+    const f = fixture({ alarmFailureAt: 1 });
+    const job = { input, mode: 'run' } as const;
+    await f.ready();
+    await expect(f.runner.run(job)).rejects.toThrow('alarm registration failed');
+    expect(f.data.size).toBe(0);
+    expect(f.counts()).toEqual({ starts: 0, destroys: 0, alarm: null });
+
+    expect((await f.runner.run(job)).accepted).toBe(true);
+    expect(f.counts()).toEqual({ starts: 1, destroys: 1, alarm: null });
+  });
+
   test('image mismatch cannot pass even with a successful trusted report', async () => {
     const f = fixture({ image: 'registry/wrong@sha256:' + 'c'.repeat(64) });
     await f.ready();
@@ -172,6 +191,20 @@ describe('native CI lifecycle', () => {
     expect(f.evidence()).toMatchObject({ accepted: false, containerDestroyed: true });
     expect(f.counts()).toEqual({ starts: 1, destroys: 2, alarm: null });
     expect(f.calls.length).toBe(1);
+  });
+
+  test('the original deadline alarm can finish cleanup if the follow-up alarm fails', async () => {
+    const f = fixture({ alarmFailureAt: 2 });
+    const job = { input, mode: 'run' } as const;
+    await f.ready();
+    await expect(f.runner.run(job)).rejects.toThrow('alarm registration failed');
+    expect(f.counts().alarm).not.toBeNull();
+    expect(f.data.get('active')).toBe(`run-123-1-${input.sourceSha}`);
+
+    await f.runner.alarm();
+    expect(f.evidence()).toMatchObject({ accepted: false, containerDestroyed: true });
+    expect(f.data.has('active')).toBe(false);
+    expect(f.counts()).toEqual({ starts: 1, destroys: 1, alarm: null });
   });
 
   for (const output of [undefined, 'missing report']) test(`cleanup alarm preserves the ${output ? 'failed' : 'successful'} result while destruction is delayed`, async () => {

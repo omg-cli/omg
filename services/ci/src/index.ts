@@ -283,14 +283,20 @@ export class NativeRunner extends DurableObject<Env> {
     const duration = job.mode === 'canary' ? 120000 : 2400000;
 
     const refused = await this.ctx.blockConcurrencyWhile(async () => {
-      if (await this.ctx.storage.get(id)) return 'job was already submitted; use a new attempt';
+      const reason = await this.ctx.storage.transaction(async transaction => {
+        if (await transaction.get(id)) return 'job was already submitted; use a new attempt';
 
-      if (await this.ctx.storage.get('active')) return 'native CI capacity is busy';
-      await this.ctx.storage.put({ [id]: { kind: 'running', job, deadline: Date.now() + duration } satisfies State, active: id });
-      await this.ctx.storage.setAlarm(Date.now() + duration);
-      this.executing = true;
+        if (await transaction.get('active')) return 'native CI capacity is busy';
+        const deadline = Date.now() + duration;
+        await transaction.put({ [id]: { kind: 'running', job, deadline } satisfies State, active: id });
+        await transaction.setAlarm(deadline);
 
-      return null;
+        return null;
+      });
+
+      if (reason === null) this.executing = true;
+
+      return reason;
     });
 
     if (refused) throw new Error(refused);
@@ -311,15 +317,14 @@ export class NativeRunner extends DurableObject<Env> {
     } catch (failure) { error = message(failure); }
     finally { if (timer !== undefined) clearTimeout(timer); }
 
-    const state = await this.ctx.storage.get<State>(id);
-
-    if (state?.kind === 'closing') error = state.error;
-
-    if (state?.kind === 'running' && Date.now() >= state.deadline) error = 'absolute deadline exceeded';
-    await this.ctx.storage.put(id, { kind: 'closing', job, deadline: 0, error } satisfies State);
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
-
     try {
+      const state = await this.ctx.storage.get<State>(id);
+
+      if (state?.kind === 'closing') error = state.error;
+
+      if (state?.kind === 'running' && Date.now() >= state.deadline) error = 'absolute deadline exceeded';
+      await this.ctx.storage.put(id, { kind: 'closing', job, deadline: 0, error } satisfies State);
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
       await this.destroy();
 
       return await this.ctx.blockConcurrencyWhile(async () => {
