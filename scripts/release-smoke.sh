@@ -798,7 +798,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --release|--staged-dir|--distro|--apt-abi|--case|--family|--tier|--executor|--timeout-seconds|--container-engine|--evidence-dir)
-      [[ $# -ge 2 ]] || { printf 'error: %s requires a value\n' "$1" >&2; exit 2; }
+      [[ -n "${2:-}" ]] || { printf 'error: %s requires a value\n' "$1" >&2; exit 2; }
       case "$1" in
         --release) release=$2; release_set=true ;;
         --staged-dir) staged_dir=$2 ;;
