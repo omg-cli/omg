@@ -264,7 +264,7 @@ impl PacmanConfig {
         Ok(config)
     }
 
-    fn append_signature_option(option: &mut Option<String>, value: Option<&str>) {
+    fn append_option_value(option: &mut Option<String>, value: Option<&str>) {
         let Some(value) = value else {
             return;
         };
@@ -306,13 +306,13 @@ impl PacmanConfig {
                         .extend(value.split_whitespace().map(String::from));
                 }
             }
-            "Architecture" => config.architecture = value.map(String::from),
-            "SigLevel" => Self::append_signature_option(&mut config.sig_level, value),
+            "Architecture" => Self::append_option_value(&mut config.architecture, value),
+            "SigLevel" => Self::append_option_value(&mut config.sig_level, value),
             "LocalFileSigLevel" => {
-                Self::append_signature_option(&mut config.local_file_sig_level, value);
+                Self::append_option_value(&mut config.local_file_sig_level, value);
             }
             "RemoteFileSigLevel" => {
-                Self::append_signature_option(&mut config.remote_file_sig_level, value);
+                Self::append_option_value(&mut config.remote_file_sig_level, value);
             }
             "HoldPkg" => {
                 if let Some(v) = value {
@@ -371,7 +371,7 @@ impl PacmanConfig {
                 let server = value.context("Repository Server requires a value")?;
                 repo.servers.push(server.to_owned());
             }
-            "SigLevel" => Self::append_signature_option(&mut repo.sig_level, value),
+            "SigLevel" => Self::append_option_value(&mut repo.sig_level, value),
             "Include" => repo.include = value.map(String::from),
             "Usage" => {
                 repo.usage |= value
@@ -713,6 +713,20 @@ mod tests {
             config.repos[0].sig_level.as_deref(),
             Some("PackageRequired DatabaseNever")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "arch")]
+    fn repeated_architecture_directives_keep_order_for_alpm_and_mirrors() {
+        let config = PacmanConfig::parse_str(
+            "[options]\nArchitecture = x86_64 i686\nArchitecture = aarch64\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.package_architectures().unwrap(),
+            ["x86_64", "i686", "aarch64"]
+        );
+        assert_eq!(config.primary_package_architecture().unwrap(), "x86_64");
     }
 
     #[test]
