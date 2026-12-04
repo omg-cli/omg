@@ -265,9 +265,9 @@ jobs:
           retention-days: 90
 
       - name: Performance Regression Gate
-        run: |
-          chmod +x scripts/check-perf-regression.py
-          python3 scripts/check-perf-regression.py
+        env:
+          OMG_PERF_REQUIRE_BASELINE: "1"
+        run: python3 scripts/check-perf-regression.py
 
       - name: Report benchmark compiler cache
         if: always() && steps.r2-cache.outputs.enabled == 'true'

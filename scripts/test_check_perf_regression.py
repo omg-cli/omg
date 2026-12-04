@@ -93,6 +93,30 @@ def run_gate(
 
 
 class PerformanceRegressionGateTests(unittest.TestCase):
+    def test_missing_baseline_only_skips_optional_local_checks(self) -> None:
+        workflow = CHECKER.parents[1] / ".github/workflows/benchmark.yml"
+        step = workflow.read_text(encoding="utf-8").split("name: Performance Regression Gate\n")[1]
+        self.assertIn('OMG_PERF_REQUIRE_BASELINE: "1"', step.split("\n      - name:")[0])
+        with tempfile.TemporaryDirectory() as directory:
+            for flag, expected in [("1", 1), ("", 0)]:
+                with self.subTest(flag=flag):
+                    result = subprocess.run([sys.executable, str(CHECKER)], cwd=directory,
+                                            env={**os.environ, "OMG_PERF_REQUIRE_BASELINE": flag},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_unreadable_search_json_uses_valid_legacy_measurement(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "benchmarks").mkdir()
+            (root / "benchmarks/summary.json").write_text('{"search_ms": 5}', encoding="utf-8")
+            (root / "benchmark_results.json").write_bytes(b"\xff")
+            (root / "benchmark_report.md").write_text("| search | 5 ms |\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(CHECKER)], cwd=root,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Current Search: 5.0ms", result.stdout)
+
     def test_out_of_range_baseline_reports_invalid_input_without_traceback(self) -> None:
         result = run_gate(
             baseline_search_ms=10**400,

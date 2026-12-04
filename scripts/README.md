@@ -24,26 +24,9 @@ Run `make debt-check` to check the per-file baselines for debt markers and unuse
 
 The [ratchet](./debt-ratchet.py) defines which occurrences count. The [inventory tests](./test_debt_inventory_spans.py) give executable examples of the path metadata exemption and its limits.
 
-## check-perf-regression.py
+## Benchmark verification
 
-**Purpose:** Automated performance regression detection for CI/CD
-
-**Usage:**
-
-```bash
-python3 scripts/check-perf-regression.py
-```
-
-The script takes no arguments. It reads the baseline from
-`benchmarks/summary.json` and the current search time from
-`benchmark_results/search.json` (hyperfine export), falling back to
-`benchmark_results.json` or `benchmark_report.md`.
-
-**How it works:** Reads Hyperfine JSON output and compares the absolute search mean with two controls. The pacman comparison detects broad search-cost changes. The `omg status` comparison controls for fixed CLI startup, scheduling, and daemon IPC costs on the same runner. A run fails when the available signals regress beyond the default 35% tolerance and their 95% confidence bounds clear the limits. If a control or its distribution data is absent, the remaining signals retain the fail-closed behavior. Missing, unreadable, or corrupt baseline timing also fails closed.
-
-**Used in:** `.github/workflows/benchmark.yml`
-
----
+Run the [regression checker](./check-perf-regression.py) from the repository root after collecting a search benchmark. Set `OMG_PERF_REQUIRE_BASELINE=1` to require the baseline locally, as the [benchmark workflow](../.github/workflows/benchmark.yml) does. The [gate tests](./test_check_perf_regression.py) exercise the timing thresholds, control measurements and fallback behavior.
 
 ## check-docs-alignment.py
 
@@ -74,23 +57,9 @@ when every reference resolves. Generated and internal files are skipped:
 
 ---
 
-## generate-benchmark-chart.py
+## Benchmark charts
 
-**Purpose:** Create visual benchmark comparison charts
-
-**Usage:**
-
-```bash
-python3 scripts/generate-benchmark-chart.py
-python3 scripts/generate-benchmark-chart.py --data benchmark_results/
-python3 scripts/generate-benchmark-chart.py --output docs/assets/
-```
-
-**Requirements:** Python 3.8+, matplotlib, pandas
-
-**Output:** PNG charts saved to `docs/assets/benchmark-comparison.png`
-
----
+The [chart generator](./generate-benchmark-chart.py) plots historical values embedded in the script. For measured runs, use the [benchmark records](../benchmarks/records/INDEX.md).
 
 ## extract-release-notes.sh
 
