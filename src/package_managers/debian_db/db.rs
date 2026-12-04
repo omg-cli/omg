@@ -2028,7 +2028,44 @@ fn parse_status_paragraph(paragraph: &str) -> Option<(String, String, String, St
 /// Security exports read every installed stanza without a name-only cache or
 /// silently dropping incomplete identities.
 pub fn security_inventory() -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
-    parse_security_inventory(&read_native_text(Path::new("/var/lib/dpkg/status"))?)
+    security_inventory_from_admin_dir(Path::new("/var/lib/dpkg"))
+}
+
+fn security_inventory_from_admin_dir(
+    admin_dir: &Path,
+) -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
+    let status = admin_dir.join("status");
+    let updates = admin_dir.join("updates");
+    let before = DpkgFileIdentity::read(&status)?.context("Missing dpkg status file")?;
+    ensure_no_pending_dpkg_updates(&updates)?;
+    let contents = read_native_text(&status)?;
+    ensure_no_pending_dpkg_updates(&updates)?;
+    anyhow::ensure!(
+        DpkgFileIdentity::read(&status)? == Some(before),
+        "dpkg status changed during inventory capture"
+    );
+    parse_security_inventory(&contents)
+}
+
+fn ensure_no_pending_dpkg_updates(updates: &Path) -> Result<()> {
+    let entries = match fs::read_dir(updates) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("Failed to inspect dpkg updates in {}", updates.display())
+            });
+        }
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        anyhow::ensure!(
+            !name.as_encoded_bytes().iter().all(u8::is_ascii_digit),
+            "Cannot capture package inventory with pending dpkg updates in {}",
+            updates.display()
+        );
+    }
+    Ok(())
 }
 
 fn parse_security_inventory(
@@ -2155,6 +2192,48 @@ mod security_inventory_tests {
     use super::parse_security_inventory;
 
     #[test]
+    fn security_inventory_refuses_unmerged_dpkg_updates() -> anyhow::Result<()> {
+        let admin = tempfile::tempdir()?;
+        let updates = admin.path().join("updates");
+        let status = "Package: fixture\nStatus: install ok installed\nVersion: 1\nArchitecture: amd64\nMaintainer: Fixture <fixture@example.invalid>\nDescription: fixture\n";
+        std::fs::write(admin.path().join("status"), status)?;
+        let inventory = super::security_inventory_from_admin_dir(admin.path())?;
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].name, "fixture");
+
+        std::fs::create_dir(&updates)?;
+        std::fs::write(updates.join("tmp.i"), b"")?;
+        assert_eq!(
+            super::security_inventory_from_admin_dir(admin.path())?.len(),
+            1
+        );
+        std::fs::write(
+            updates.join("0000"),
+            status.replace("ok installed", "ok half-installed"),
+        )?;
+        let reference = crate::core::privilege::system_command("dpkg-query")?
+            .arg(format!("--admindir={}", admin.path().display()))
+            .args(["--status", "fixture"])
+            .output()?;
+        assert!(
+            reference.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        assert!(
+            std::str::from_utf8(&reference.stdout)?
+                .lines()
+                .any(|line| line == "Status: install ok half-installed")
+        );
+        let error = super::security_inventory_from_admin_dir(admin.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("pending dpkg updates"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
     #[expect(
         clippy::literal_string_with_formatting_args,
         reason = "dpkg-query field syntax uses literal ${source:Package} and ${source:Version}"
@@ -2164,7 +2243,7 @@ mod security_inventory_tests {
             .unwrap()
             .args([
                 "--show",
-                "--showformat=${Package}\t${Architecture}\t${Version}\t${source:Package}\t${source:Version}\t${db:Status-Status}\n",
+                "--showformat=${Package}\t${Architecture}\t${Version}\t${source:Package}\t${source:Version}\t${Status}\n",
             ])
             .output()
             .unwrap();
@@ -2174,14 +2253,48 @@ mod security_inventory_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let reference = String::from_utf8(output.stdout).unwrap();
-        let mut expected: Vec<_> = reference
-            .lines()
-            .filter_map(|line| {
-                let (identity, state) = line.rsplit_once('\t').expect("dpkg query row lacks state");
-                (state == "installed").then(|| identity.to_owned())
-            })
-            .collect();
-        let mut actual: Vec<_> = super::security_inventory()
+        let mut expected = Vec::new();
+        let mut incomplete = Vec::new();
+        for line in reference.lines() {
+            let (identity, status) = line.rsplit_once('\t').expect("dpkg query row lacks status");
+            let fields: Vec<_> = status.split_whitespace().collect();
+            match fields.as_slice() {
+                [_, "ok", "installed"] => expected.push(identity.to_owned()),
+                [_, "ok", "not-installed" | "config-files"] => {}
+                _ => incomplete.push(status),
+            }
+        }
+        let inventory = super::security_inventory();
+        let pending_update = match std::fs::read_dir("/var/lib/dpkg/updates") {
+            Ok(mut entries) => entries.any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .iter()
+                    .all(u8::is_ascii_digit)
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("cannot inspect dpkg updates: {error}"),
+        };
+        if pending_update {
+            let error = inventory.expect_err("unmerged native updates must be refused");
+            assert!(
+                error.to_string().contains("pending dpkg updates"),
+                "{error:#}"
+            );
+            return;
+        }
+        if !incomplete.is_empty() {
+            let error = inventory.expect_err("incomplete native inventory must be refused");
+            let message = error.to_string();
+            assert!(
+                incomplete.iter().any(|status| message.contains(status)),
+                "unexpected error for incomplete native inventory: {error:#}"
+            );
+            return;
+        }
+        let mut actual: Vec<_> = inventory
             .unwrap()
             .into_iter()
             .map(|package| {
@@ -2753,19 +2866,13 @@ fn status_size_bytes(size_str: &str, package_name: &str) -> Result<i64> {
 
 fn package_size_from_status(content: &str, package_name: &str) -> Result<Option<i64>> {
     for paragraph in status_paragraphs(content) {
-        if !status_paragraph_is_installed(paragraph) {
-            continue;
-        }
-        let mut in_package = false;
-        for line in paragraph.lines() {
-            if let Some(pkg) = line.strip_prefix("Package: ") {
-                in_package = pkg.trim() == package_name;
-            } else if in_package && let Some(size_str) = line.strip_prefix("Installed-Size: ") {
-                return Ok(Some(status_size_bytes(size_str, package_name)?));
-            }
+        if control_field(paragraph, "Package") == Some(package_name)
+            && status_paragraph_is_installed(paragraph)
+            && let Some(size) = control_field(paragraph, "Installed-Size")
+        {
+            return Ok(Some(status_size_bytes(size, package_name)?));
         }
     }
-
     Ok(None)
 }
 
@@ -3892,6 +3999,15 @@ mod tests {
         assert_eq!(
             packages_with_sizes_from_status(with_blank).expect("valid sizes"),
             vec![("vim".to_string(), 3 * 1024)]
+        );
+    }
+
+    #[test]
+    fn package_size_accepts_installed_size_before_package() {
+        let status = "Installed-Size: 11\nStatus: install ok installed\nPackage: vim";
+        assert_eq!(
+            package_size_from_status(status, "vim").unwrap(),
+            Some(11_264)
         );
     }
 
