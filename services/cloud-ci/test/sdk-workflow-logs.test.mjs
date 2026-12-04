@@ -93,6 +93,8 @@ const step={async do(name,config,callback){
 const workflow=new Fixture({}, {BACKUP_BUCKET:bucket,SANDBOX:namespace});
 let failure;
 try{await workflow.run({instanceId:'fixture-run',payload:{provider:'fixture',providerData:{},owner:'fixed',repo:'repo',sha:'a'.repeat(40),ref:'refs/heads/main',event:{type:'push'}}},step);}catch(error){failure=error;}
+// Measure workflow completion before waiting for any late fixture response.
+const finishedAt=Date.now();
 if(mode==='command-read-late')await new Promise(resolve=>setTimeout(resolve,50));
 assert.equal(executions,1,'a completion wait must never restart the command');
 if(!shortDeadline&&!mode.startsWith('command-interrupted'))assert.equal(backgroundCalls,2,'canonical admission and terminal observation share one launch');
@@ -111,7 +113,7 @@ if(['finite-quiet-completed','ok','inline','telemetry-throw','empty-command-outp
  if(mode==='command-read-failure')assert.match(failure.message,/command RPC failed/i);
  if(mode.startsWith('command-interrupted'))assert.match(failure.message,/fixture operation interrupted/i);
  if(['command-timeout','command-read-hang','command-read-late'].includes(mode)){
-   assert.match(failure.message,/timed out/i);assert.ok(Date.now()-startedAt<250,'completion keeps its original deadline');
+   assert.match(failure.message,/timed out/i);assert.ok(finishedAt-startedAt<250,'completion keeps its original deadline');
  }
  if(Object.hasOwn(invalidExits,mode))assert.match(failure.message,/terminal exit code unavailable/i);
  if(mode==='command-invalid-zero'||mode==='command-invalid-nonzero')assert.match(failure.message,/inconsistent command completion/i);
@@ -229,7 +231,7 @@ try{const results=[];for(const mode of ${JSON.stringify(modes)}){const r=await m
       if (["finite-quiet-completed", "ok", "inline", "empty-command-output"].includes(result.mode)) {
         expect(body.telemetry.length, result.mode).toBe(1);
         const [line] = body.telemetry[0];
-        expect(typeof line, result.mode).toBe("string");
+        expect(line, result.mode).toEqual(expect.any(String));
         expect(line.length, result.mode).toBeLessThanOrEqual(256);
         expect(JSON.parse(line), result.mode).toEqual({
           event: "ci-checkpoint-reached",
