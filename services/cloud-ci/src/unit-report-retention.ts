@@ -100,8 +100,8 @@ async function retainFile(
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 20_000_000)
       return "oversized";
     const source = await sandbox.readReport();
-    const reader = source.getReader();
     const body = new Uint8Array(file.size);
+    const reader = source.getReader();
     let bytes = 0;
 
     try {
@@ -128,7 +128,8 @@ async function retainFile(
 
       return "saved";
     } finally {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
     }
   } catch {
     return "unavailable";

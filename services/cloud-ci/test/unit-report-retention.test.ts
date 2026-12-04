@@ -179,6 +179,43 @@ test("a prematurely ended RPC stream cannot be retained as a complete report", a
   expect(f.writes).toEqual([]);
 });
 
+test("retention releases a completed report stream", async () => {
+  const f = fixture();
+  const body = await f.sandbox.readReport();
+  const sandbox = { ...f.sandbox, readReport: async () => body };
+
+  expect(await retainUnitReport(id, sandbox, f.bucket)).toBe("saved");
+  expect(body.locked).toBe(false);
+});
+
+test("retention releases rejected report streams without waiting for provider cleanup", async () => {
+  const f = fixture("file", 1);
+  const cancelStarted = Promise.withResolvers<void>();
+  const cancelDone = Promise.withResolvers<void>();
+
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array([1, 2])); },
+    cancel() {
+      cancelStarted.resolve();
+
+      return cancelDone.promise;
+    },
+  });
+
+  const sandbox = { ...f.sandbox, readReport: async () => body };
+  const result = retainUnitReport(id, sandbox, f.bucket);
+
+  try {
+    await cancelStarted.promise;
+    expect(await Promise.race([result, Bun.sleep(0).then(() => "pending")])).toBe("unavailable");
+    expect(body.locked).toBe(false);
+    expect(f.writes).toEqual([]);
+  } finally {
+    cancelDone.resolve();
+    await result;
+  }
+});
+
 test("retention rejects untrusted identities, linked files and oversized reports before reading", async () => {
   for (const [runId, type, size, status] of [
     ["../other", "file", 1, "invalid-identity"],
