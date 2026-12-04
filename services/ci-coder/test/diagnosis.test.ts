@@ -48,7 +48,7 @@ test("large diagnostic source retains its read-only operation identity", () => {
 });
 
 test("a diagnostic without a final answer resumes once in the original session for reporting", async () => {
-    assert.equal(typeof codingTools.continueCodingDiagnosis, "function", "A settled diagnostic must produce a report instead of silently losing its result");
+    assert.ok(codingTools.continueCodingDiagnosis instanceof Function, "A settled diagnostic must produce a report instead of silently losing its result");
     const request = parseCodingRequest(input);
     const submitted: {id?: string; session?: string}[] = [];
     let pending = true;

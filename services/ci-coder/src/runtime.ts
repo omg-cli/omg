@@ -58,7 +58,7 @@ export function redactDiagnosticText(text: string, secrets: readonly string[]) {
 
   for (const secret of secrets) if (secret) redacted = redacted.replaceAll(secret, "[REDACTED]");
 
-  return redacted.replace(/Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi, "Bearer [REDACTED]");
+  return redacted.replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]");
 }
 
 export function diagnosticHistory(
@@ -99,22 +99,20 @@ export function diagnosticFailureMetadata(
   };
 }
 
+const diagnosticReportSchema = z.object({
+  findings: z.array(z.unknown()),
+  edits: z.array(z.unknown()),
+  tests: z.array(z.unknown()),
+});
+
 export function diagnosticNeedsReport(text: string | null | undefined): boolean {
   if (!text?.trim()) return true;
-  let report: unknown;
 
   try {
-    report = JSON.parse(text);
+    return !diagnosticReportSchema.safeParse(JSON.parse(text)).success;
   } catch {
     return true;
   }
-
-  if (typeof report !== "object" || report === null || Array.isArray(report)) return true;
-  const candidate = report as Record<string, unknown>;
-
-  return !Array.isArray(candidate.findings)
-    || !Array.isArray(candidate.edits)
-    || !Array.isArray(candidate.tests);
 }
 
 export const RATE_LIMIT_RETRY_DELAY_MS = 60_000;

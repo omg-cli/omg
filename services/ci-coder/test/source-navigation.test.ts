@@ -167,7 +167,7 @@ test("ordinary discovery keeps read-only API context even without a selected hyp
 
 test("literal source search is skill-gated, bounded and grants no fabricated read evidence", async () => {
     const f = await fixture(false);
-    assert.equal(typeof f.actions.find_source, "object");
+    assert.ok(Object.hasOwn(f.actions.find_source, "execute"));
     await assert.rejects(
         f.actions.find_source.execute(
             { path: "src/fixture.rs", needle: "fn selected_case(" },

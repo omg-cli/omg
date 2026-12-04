@@ -23,7 +23,9 @@ function metadataVersion(entry: string): string {
     try {
       const metadata = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
 
-      if (typeof metadata.version === "string") return metadata.version;
+      const packageVersion = z.object({version: z.string()}).safeParse(metadata);
+
+      if (packageVersion.success) return packageVersion.data.version;
     } catch (error) {
       if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
     }

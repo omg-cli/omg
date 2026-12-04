@@ -65,9 +65,8 @@ export function dependencyLockRange(
 
 export function validateDependencyPlan(
     task: z.infer<typeof dependencyTaskSchema>,
-    raw: unknown,
+    plan: DependencyPlan,
 ): DependencyPlan {
-    const plan = dependencyPlanSchema.parse(raw);
 
     if (
         plan.updates.length !== task.targets.length ||
@@ -108,7 +107,7 @@ export function validateDependencyPlan(
 }
 
 export function admitDependencyResult(
-    raw: unknown,
+    raw: z.infer<ReturnType<typeof z.json>>,
     request: {
         repository: string;
         sha: string;
@@ -225,7 +224,7 @@ export function createDependencyTool(
 
             if (!request.dependencyTask)
                 throw new Error("No dependency repair task");
-            const plan = validateDependencyPlan(request.dependencyTask, input);
+            const plan = validateDependencyPlan(request.dependencyTask, dependencyPlanSchema.parse(input));
 
             const lock = request.source.sourceFiles.find(
                 (file) => file.path === "Cargo.lock",

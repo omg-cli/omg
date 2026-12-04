@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { z } from "zod";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,8 +14,11 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const WRANGLER_MANIFEST = fileURLToPath(new URL("../node_modules/wrangler/package.json", import.meta.url));
 
 function wranglerCli() {
-  const { bin } = JSON.parse(readFileSync(WRANGLER_MANIFEST, "utf8"));
-  const entry = typeof bin === "string" ? bin : (bin?.wrangler ?? bin?.wrangler2);
+  const stringBin = z.string();
+  const manifest = z.object({ bin: z.union([stringBin, z.object({wrangler: stringBin.optional(), wrangler2: stringBin.optional()})]).optional() });
+  const parsed = manifest.parse(JSON.parse(readFileSync(WRANGLER_MANIFEST, "utf8")));
+  const directBin = stringBin.safeParse(parsed.bin);
+  const entry = directBin.success ? directBin.data : parsed.bin?.wrangler ?? parsed.bin?.wrangler2;
 
   if (!entry) throw new Error("Installed Wrangler package has no CLI bin entry");
   const wrapper = resolve(dirname(WRANGLER_MANIFEST), entry);

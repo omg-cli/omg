@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { z } from "zod";
 import { createHash } from "node:crypto";
 import type { SourceReviewProposal } from "../../ci-inspector/src/review-contract";
 import {
@@ -63,7 +64,7 @@ test("read-only Rust context is identity-bound, bounded and hash-checked before 
 return {id,accepted:true};},status:async()=>({id,status:"done"}),
   })}};
 
-  const send=(body:unknown)=>handleCoderRequest(new Request("https://coder.test/operations",{method:"POST",
+  const send=(body: z.infer<ReturnType<typeof z.json>>)=>handleCoderRequest(new Request("https://coder.test/operations",{method:"POST",
     headers:{Authorization:"Bearer fixture-token"},body:JSON.stringify(body)}),env,async()=>{});
 
   const invalid=await send({...input,rustContext:[{...context,content:"changed"}]});

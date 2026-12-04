@@ -10,7 +10,7 @@ import type { CodingRequest } from "./request";
 
 export function createTestAuditProposal(
     request: CodingRequest,
-    input: unknown,
+    input: z.infer<ReturnType<typeof z.json>>,
 ) {
     const task = request.testAuditTask;
 
@@ -72,31 +72,32 @@ export function createTestAuditProposal(
             "Same-file fault must preserve test line positions and use the library target",
         );
 
-    return {
-        proposal,
-        proposalSha256: testAuditDigest(proposal),
-        handover:
-            proposal.purpose === "existing-test-sensitivity"
-                ? null
-                : {
-                      purpose: proposal.purpose,
-                      repository: proposal.repository,
-                      branch: proposal.branch,
-                      baseSha: proposal.baseSha,
-                      testName: proposal.test.testName,
-                      ...(proposal.test.target
-                          ? { target: proposal.test.target }
-                          : {}),
-                      changes: [
-                          {
-                              path: proposal.test.path,
-                              originalBlobSha: proposal.test.originalBlobSha,
-                              newContent: proposal.test.newContent,
-                              sha256: proposal.test.sha256,
-                          },
-                      ],
-                  },
+    const receipt = { proposal, proposalSha256: testAuditDigest(proposal) };
+
+    if (proposal.purpose === "existing-test-sensitivity")
+        return { ...receipt, handover: null };
+
+    const handover = {
+        purpose: proposal.purpose,
+        repository: proposal.repository,
+        branch: proposal.branch,
+        baseSha: proposal.baseSha,
+        testName: proposal.test.testName,
     };
+
+    const changes = [
+        {
+            path: proposal.test.path,
+            originalBlobSha: proposal.test.originalBlobSha,
+            newContent: proposal.test.newContent,
+            sha256: proposal.test.sha256,
+        },
+    ];
+
+    return proposal.test.target
+        ? { ...receipt, handover: { ...handover, target: proposal.test.target, changes } }
+        : { ...receipt, handover: { ...handover, changes } };
+
 }
 
 export type CoderTestAudit = ReturnType<typeof createTestAuditProposal>;
@@ -124,7 +125,7 @@ export const testAuditToolSchema = z.strictObject({
 
 export function buildTestAuditProposal(
     request: CodingRequest,
-    raw: unknown,
+    raw: z.infer<ReturnType<typeof z.json>>,
 ): CoderTestAudit {
     const input = testAuditToolSchema.parse(raw),
         task = request.testAuditTask;
@@ -179,7 +180,7 @@ export function buildTestAuditProposal(
     const hash = (value: string) =>
         createHash("sha256").update(value).digest("hex");
 
-    return createTestAuditProposal(request, {
+    const proposal = {
         purpose: input.purpose,
         repository: request.repository,
         branch: request.branch,
@@ -198,5 +199,7 @@ export function buildTestAuditProposal(
             newContent: faultContent,
             sha256: hash(faultContent),
         },
-    });
+    };
+
+    return createTestAuditProposal(request, proposal);
 }

@@ -141,10 +141,10 @@ export const operationIdentity = (request: CodingRequest) => {
         source: request.source,
         hypothesis: request.hypothesis ?? null,
         candidateIndex: request.candidateIndex ?? null,
-        ...(request.testAuditTask ? {testAuditTask: request.testAuditTask} : {}),
-        ...(request.dependencyTask ? {dependencyTask: request.dependencyTask} : {}),
-        ...(request.diagnosisTask ? {diagnosisTask: request.diagnosisTask} : {}),
-        ...(request.rustContext ? {rustContext: request.rustContext} : {}),
+        testAuditTask: request.testAuditTask,
+        dependencyTask: request.dependencyTask,
+        diagnosisTask: request.diagnosisTask,
+        rustContext: request.rustContext,
       }),
     )
     .digest("hex");
