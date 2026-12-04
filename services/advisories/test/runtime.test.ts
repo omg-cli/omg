@@ -154,6 +154,72 @@ test("source hashes remain stable on revalidation and change only with content; 
     } finally { db.close(); }
 });
 
+test.each(["missing", "corrupt"])("runtime refresh repairs a %s source object with identical upstream content", async state => {
+    const { store, db, objects } = setup();
+    let fetches = 0;
+
+    const fetcher = async () => {
+        fetches++;
+
+        return Response.json(nodePayload);
+    };
+
+    try {
+        const first = await report(store, "node", "20.10.0", "nodejs", fetcher);
+        const entry = [...objects.entries()][0];
+
+        if (!entry) throw new Error("missing fixture source object");
+
+        const [key, original] = entry;
+
+        if (state === "missing") objects.delete(key);
+        else objects.set(key, "{}");
+
+        expect(await report(store, "node", "20.10.0", "nodejs", fetcher)).toEqual(first);
+        expect(fetches).toBe(2);
+        expect(objects.get(key)).toBe(original);
+        expect(await report(store, "node", "20.10.0", "nodejs", fetcher)).toEqual(first);
+        expect(fetches).toBe(2);
+    } finally {
+        db.close();
+    }
+});
+
+test("a failed runtime cache repair backs off without publishing missing evidence", async () => {
+    const { store, db, objects, setClock } = setup();
+    let fetches = 0;
+
+    const offline = async () => {
+        fetches++;
+
+        return new Response(null, { status: 503 });
+    };
+
+    try {
+        await report(store, "node", "20.10.0", "nodejs", async () => Response.json(nodePayload));
+        objects.clear();
+
+        const failed = await report(store, "node", "20.10.0", "nodejs", offline);
+
+        expect(failed.coverage).toBe("unknown");
+        expect(failed.sources).toEqual([]);
+        expect(failed.findings).toEqual([]);
+        expect(failed.gaps).toContain(`Node.js core advisories refresh failed (source HTTP 503): ${nodeUrl}`);
+        expect((await report(store, "node", "20.10.0", "nodejs", offline)).sources).toEqual([]);
+        expect(fetches).toBe(1);
+
+        const later = "2026-11-17T02:01:00.000Z";
+        setClock(later);
+
+        const recovered = await report(store, "node", "20.10.0", "nodejs", async () => Response.json(nodePayload), later);
+
+        expect(recovered.coverage).toBe("assessed");
+        expect(objects.size).toBe(1);
+    } finally {
+        db.close();
+    }
+});
+
 test("assessed runtime HTTP freshness is bounded and no-cache reaches upstream", async () => {
     const { store, db } = setup(); let calls = 0;
 
@@ -651,6 +717,28 @@ test("rate-limited GitHub source responses expose only bounded numeric diagnosti
         expect(JSON.stringify(body.gaps)).toContain("GitHub rate limit remaining=0 reset=1794891075 retry_after=15");
         expect(JSON.stringify(body)).not.toContain(jobToken);
     } finally { db.close(); }
+});
+
+test("a failed runtime source keeps its HTTP diagnostic when stream cleanup rejects", async () => {
+    const { store, db } = setup();
+    let canceled = false;
+
+    try {
+        const fetcher = async () => new Response(new ReadableStream<Uint8Array>({
+            cancel() {
+                canceled = true;
+                throw new Error("fixture cleanup failure");
+            },
+        }), { status: 503 });
+
+        const body = await report(store, "node", "20.10.0", "nodejs", fetcher);
+
+        expect(body.coverage).toBe("unknown");
+        expect(body.gaps).toContain(`Node.js core advisories refresh failed (source HTTP 503): ${nodeUrl}`);
+        expect(canceled).toBeTrue();
+    } finally {
+        db.close();
+    }
 });
 
 test("ephemeral GitHub credentials are absent from Temurin assets and every release-asset redirect", async () => {

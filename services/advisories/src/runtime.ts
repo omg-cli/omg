@@ -220,12 +220,12 @@ class Sources {
     async json(url: string, init?: RequestInit, limit = SOURCE_BYTES): Promise<unknown> {
         const response = await this.response(url, init);
 
-        if (response.status !== 200) throw await this.failure(response, url);
+        if (response.status !== 200) throw this.failure(response, url);
 
         return JSON.parse(await boundedBody(response.body, limit));
     }
-    async failure(response: Response, url: string): Promise<Error> {
-        await response.body?.cancel();
+    failure(response: Response, url: string): Error {
+        void response.body?.cancel().catch(() => undefined);
         let diagnostic = "";
 
         if (new URL(url).origin === "https://api.github.com" && [403, 429].includes(response.status)) {
@@ -248,15 +248,22 @@ class Sources {
         const stored = async (row: SourceRow | null): Promise<Loaded | null> => {
             if (!row?.object_key || !row.payload_sha256 || !row.successful_at || row.source_url !== url) return null;
 
-            if (!/^[a-f0-9]{64}$/.test(row.payload_sha256) || !row.object_key.startsWith("runtime/")) throw new Error("invalid runtime cache pointer");
+            if (!/^[a-f0-9]{64}$/.test(row.payload_sha256) || !row.object_key.startsWith("runtime/")) return null;
             const raw = await this.store.raw.get(row.object_key);
 
-            if (!raw) throw new Error("runtime source object missing");
+            if (!raw) return null;
             const body = await raw.text();
 
-            if (new TextEncoder().encode(body).length > SOURCE_BYTES || await sha256(body) !== row.payload_sha256) throw new Error("runtime cache payload mismatch");
-            JSON.parse(body);
-            const checked = date(row.successful_at);
+            if (new TextEncoder().encode(body).length > SOURCE_BYTES || await sha256(body) !== row.payload_sha256) return null;
+            let checked: string;
+
+            try {
+                JSON.parse(body);
+                checked = date(row.successful_at);
+            } catch {
+                return null;
+            }
+
             const fresh = checked <= this.now && Date.parse(this.now) - Date.parse(checked) <= SOURCE_TTL;
 
             return { raw: body, receipt: { name, url, revision: row.revision, payload_sha256: row.payload_sha256, checked_at: checked, complete: fresh && row.error === null } };
@@ -279,7 +286,7 @@ class Sources {
         if (!this.credential && scheduledGitHubSource && previous?.receipt.complete && (!this.force || hasReviewHeadroom)) return use(previous);
         const age = cached ? Date.parse(this.now) - Date.parse(cached.checked_at) : Infinity;
 
-        if (!this.force && age >= 0 && age < (cached?.error ? MINUTE : SOURCE_TTL)) return use(previous);
+        if (!this.force && (previous || cached?.error) && age >= 0 && age < (cached?.error ? MINUTE : SOURCE_TTL)) return use(previous);
         const lease = `runtime:${await sha256(cacheKey)}`, owner = crypto.randomUUID();
 
         if (!await this.store.lease(lease, owner, this.now)) {
@@ -319,7 +326,7 @@ class Sources {
             const hash = await sha256(incoming.raw), keyHash = await sha256(cacheKey);
             const objectKey = `runtime/${keyHash}/${hash}.json`;
 
-            if (cached?.payload_sha256 !== hash) await this.store.raw.put(objectKey, incoming.raw);
+            if (!previous || previous.receipt.payload_sha256 !== hash) await this.store.raw.put(objectKey, incoming.raw);
 
             if (!incoming.complete && cached?.error === null && previous) {
                 await this.store.writer(lease, owner).sql.batch([{ sql: "UPDATE runtime_source SET checked_at=?,error=? WHERE cache_key=?", values: [this.now, incoming.gap, cacheKey] }]);
@@ -339,7 +346,7 @@ class Sources {
 
             if (response.status === 304 && previous) return { ...previous, complete: true };
 
-            if (response.status !== 200) { await response.body?.cancel(); throw new Error(`source HTTP ${response.status}`); }
+            if (response.status !== 200) throw this.failure(response, url);
 
             const raw = await boundedBody(response.body, SOURCE_BYTES);
             const payload: unknown = JSON.parse(raw);
@@ -354,7 +361,7 @@ class Sources {
 
             if (response.status === 304 && previous) return { ...previous, complete: true };
 
-            if (response.status !== 200) { await response.body?.cancel(); throw new Error(`source HTTP ${response.status}`); }
+            if (response.status !== 200) throw this.failure(response, url);
 
             return { raw: JSON.stringify({ text: await boundedBody(response.body, SOURCE_BYTES) }), revision: response.headers.get("etag"), complete: true };
         });
