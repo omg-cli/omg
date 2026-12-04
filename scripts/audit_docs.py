@@ -114,9 +114,6 @@ def check_broken_links(repo):
 
                 target_path = (path.parent / file_part).resolve()
                 if not target_path.exists():
-                    # Check if it's a known placeholder in template
-                    if "documentation-style.md" in rel and "related.md" in target:
-                        continue
                     broken.append(f"{rel}:{lineno}: broken file link '{target}' -> {target_path}")
                 elif anchor_part and target_path in file_headings:
                     if anchor_part not in file_headings[target_path]:

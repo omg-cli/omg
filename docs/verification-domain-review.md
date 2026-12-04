@@ -12,23 +12,7 @@ whole-branch review remains required.
 
 ## OMGD Ping
 
-Sources: `Request::Ping { id: u64 }` in `src/daemon/protocol.rs`, its unconditional
-`pong` branch in `src/daemon/handlers.rs`, and the shared request framing and rate
-limiter in `src/daemon/server.rs`.
-
-The request accepts every `u64` ID and has no package, path, query or mutation
-argument. It must return exactly `pong` and preserve the ID. Backend package state
-must remain unchanged. Distinct simultaneous clients must receive their own
-responses. An incomplete, half-closed request must be closed without a successful
-response and must not prevent a fresh client from succeeding. Rate limiting must
-preserve request identity, provide the defined refusal and keep the connection
-usable after refill. Each test must drain the server and check fixture cleanup.
-
-| Requirement | Owning production-server test |
-| --- | --- |
-| Exact response, IDs 0/1/u64::MAX-1/u64::MAX and intermediate values, 16 connected clients released together, unchanged backend state | `concurrent_pings_preserve_boundary_ids_and_backend_state` |
-| Partial length header and partial frame body, bounded EOF after write shutdown, subsequent exact pong | `incomplete_frames_disconnect_without_breaking_a_fresh_client` |
-| Successful burst replies, exact RATE_LIMITED envelopes, same-connection recovery | `rate_limited_burst_rejects_with_exact_envelope_and_keeps_connection_open` |
+The [socket tests](../tests/coverage_18.rs) exercise concurrent request IDs, incomplete frames and recovery after rate limiting. The [contract manifest](../tests/contracts/manifest.json) maps the tests to inventory credit.
 
 The three `omgd.ping-*.server-fixture` contracts replace Ping's generic provisional
 all-kinds gap. All three remain required; a pass in one or two cannot earn surface
@@ -143,34 +127,11 @@ The generic SecurityAudit gap is retained.
 
 ## Beta advisory fetching: pagination repair design
 
-The beta requirement includes real advisory fetching and vulnerability scoring,
-not just inventory admission. Source review found that OsvResponse ignored
-next_page_token, and scan_package cached the first response as complete. OSV's
-query specification explicitly allows pages with only a continuation token.
-This can lose findings or cache a false empty result.
-
-The repair will keep package/ecosystem/version fixed while following page_token,
-accumulate findings until completion, and only then publish the cache entry.
-Continuation cycles or a bounded page-budget exhaustion must be errors, never
-successful partial scans. Regression fixtures must include an empty intermediate
-page, multiple findings with numeric/CVSS scores, exact outgoing continuation
-requests, and no cache entry after a later-page error. Full OMGD/CLI fetching and
-scoring verification remains required after the scanner-level repair.
-
-Primary source: https://google.github.io/osv.dev/post-v1-query/
-
-Pagination regression evidence: the original scanner returned zero findings
-instead of two from a three-page fixture. The repaired scanner passes that test
-and later-page HTTP503, malformed JSON, and repeated-token cases. Each failure
-must return its typed error; a subsequent scan must fetch a fresh complete
-finding instead of returning the earlier partial page. Numeric 7.5/8.1 and CVSS
-3.1 vector9.8 are verified from HTTP responses. The final cache check runs after
-the fixture listener closes, proving complete results are reused.
-
-This repair follows tokens with a100-page budget and rejects token cycles.
-The page-budget failure branch still needs explicit exercise. It does not yet
-establish full daemon/CLI fetching or scoring coverage; those integrations remain
-beta requirements, not optional follow-ups.
+The original scanner cached the first OSV response as complete. An empty page
+with a continuation token could hide every finding. The
+[scanner regressions](../src/core/security/vulnerability.rs) cover that case,
+later-page errors, token cycles, budget exhaustion and cache reuse after a
+complete response. See the [OSV query contract](https://google.github.io/osv.dev/post-v1-query/).
 
 ## Optional daemon: shared scanning architecture
 
@@ -188,7 +149,7 @@ failure without false-clean output or state loss, and recovery after repair.
 The production daemon/Unix-socket/HTTP test verifies populated paginated scans,
 9.8 CVSS and6.9 numeric findings, unknown scores, warm-cache reuse, package-version
 change,503 refusal, recovery and the7.0 high-severity boundary. SIGTERM drain and
-fixture cleanup are asserted. Advisory endpoints are customizable only in cfg(test).
+fixture cleanup are asserted.
 
 Four-distro local batches pass these tests, scanner tests and coverage_18. This
 is still not native advisory-ecosystem certification. In particular, Fedora has
@@ -207,11 +168,6 @@ Linux test builds with the daemon disabled, proving empty-inventory success,
 corrupt-inventory refusal, repaired-state recovery and checked fixture cleanup.
 This does not certify populated native Fedora scans.
 
-One production legacy caller remains: `server.rs` background status refresh
-still calls `VulnerabilityScanner::scan_system`. Consolidation must verify cache
-publication and concurrent background/on-demand fetching; replacing it without
-those checks could introduce duplicate requests or stale status claims.
-
 Background scan consolidation: production status refresh now uses the same
 shared scan as requested audits, with a daemon-owned asynchronous scan lock.
 Isolated daemon construction disables unsolicited background advisory fetching;
@@ -219,11 +175,6 @@ fixtures that test it must explicitly enable it and inject their HTTP endpoint.
 The real-server test requires status publication of all three paginated findings
 before requested audits, preserving the subsequent cache/error/recovery checks.
 Its previous implementation failed that publication deadline on Fedora.
-
-All production call sites of the older ALSA-only `scan_system` path have now
-been removed. The legacy public method and its tests remain; this change does
-not remove API compatibility. Explicit contention/cancellation coverage of the
-new scan lock and native advisory ecosystem coverage remain outstanding.
 
 Cancellation evidence now covers the shared daemon scan task: a real HTTP
 response is withheld, an explicitly polled waiting scan is dropped, the active

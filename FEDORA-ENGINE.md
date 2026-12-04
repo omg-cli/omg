@@ -72,9 +72,9 @@ native asynchronous queries have finished.
 
 `omg blame PACKAGE` combines native installed identity, EVR, installation reason,
 and current direct requiring packages with the selected user's OMG history.
-Qualified selectors use the canonical native package name for history lookup.
-History is name-scoped, not proof about a particular installed architecture or
-build. Failed records are displayed as failed actions.
+History lookup uses the canonical package name. When the selector and record
+both specify an architecture, they must match. Older records without an
+architecture can match any build of that name. Failed actions appear as failed.
 
 The diagnostic uses a locked, read-only history snapshot. Missing history is
 reported as missing. Malformed history fails without quarantine or rewriting.
@@ -90,9 +90,9 @@ installed summaries retain the default-locale string.
 
 ## Native transaction recording
 
-CLI install, remove, update, and orphan cleanup attach a unique DNF5 transaction comment.
-Bounded journal reads select that comment rather than assuming the last native
-transaction belongs to OMG. Successful records retain canonical names and exact
+When OMG records history for a native mutation, the recording caller attaches a
+unique DNF5 transaction comment. Bounded journal reads use it to identify the
+transaction. Successful records retain canonical names and exact
 RPM EVRs. Replacement versions pair only within the same name and architecture.
 Failed native transactions do not turn planned versions into committed changes.
 

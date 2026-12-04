@@ -48,6 +48,13 @@ class AuditDocumentReadTests(unittest.TestCase):
         (self.repo / "docs" / "bad.md").write_bytes(b"\xff[hidden](missing.md)\n")
         self.assert_read_failure("docs/bad.md", "UnicodeDecodeError")
 
+    def test_style_guide_links_receive_the_same_checks_as_other_pages(self):
+        guide = self.repo / "docs" / "documentation-style.md"
+        guide.write_text("[Reference](unrelated.md)\n", encoding="utf-8")
+        findings = AUDIT.check_broken_links(self.repo)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("broken file link 'unrelated.md'", findings[0])
+
     def test_filesystem_read_failure_fails_every_pass(self):
         # A selected directory produces a real OS read error on Windows and Linux.
         (self.repo / "docs" / "unreadable.md").mkdir()
