@@ -50,7 +50,7 @@ def get_md_files(repo):
     files = list((repo / "docs").rglob("*.md")) + [
         repo / f for f in [
             "README.md", "CONTRIBUTING.md", "SECURITY.md", "TODO.md",
-            "FEDORA-ENGINE.md", "GATE-TEST.md", "WAVE12-BLOCKERS.md"
+            "FEDORA-ENGINE.md", "GATE-TEST.md"
         ] if (repo / f).exists()
     ]
     # Filter out superpowers and internal review / changelog
