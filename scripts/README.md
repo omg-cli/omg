@@ -211,37 +211,9 @@ works on every distro. Its Debian guest is Bookworm (APT 6), so that result does
 not prove Debian 13 behavior. The release pipeline builds a separate Trixie
 (APT 7) archive and smoke-tests it before publication.
 
-## Release Artifact Naming (canonical scheme)
+## Release artifacts
 
-All release pipelines and the installer MUST use this single naming convention.
-`.github/workflows/release.yml` produces these assets. `install.sh` selects an
-archive by host and APT ABI, then downloads it and its checksum sidecar from
-the R2 release domain. GitHub Releases remains a release mirror.
-
-| Platform | Archive name |
-| -------- | ------------ |
-| Arch Linux | `omg-v<version>-<arch>-linux-arch.tar.gz` |
-| Debian (APT 6) | `omg-v<version>-x86_64-linux-debian.tar.gz` |
-| Ubuntu (APT 6) | `omg-v<version>-x86_64-linux-ubuntu.tar.gz` |
-| Debian 13 / Ubuntu 26.04 (APT 7) | `omg-v<version>-x86_64-linux-debian-trixie.tar.gz` |
-| Fedora / unknown Linux distro fallback | `omg-v<version>-<arch>-linux-fedora.tar.gz` |
-| macOS | `omg-v<version>-<arch>-darwin.tar.gz` |
-
-- `<version>` is the release tag without the leading `v` (e.g. `0.1.223`).
-- Published Linux archives use `x86_64`; macOS uses `aarch64`. Architecture
-  detection alone does not mean a release archive exists for that target.
-- Debian/Ubuntu selection checks the native APT library ABI. APT 7 uses the
-  Trixie pair on either distro; APT 6 retains the distro-specific archive.
-- Every archive MUST have a sidecar `<archive-name>.sha256` containing exactly
-  one standard `sha256sum` entry. `install.sh` refuses missing, malformed, or
-  mismatched sidecars.
-- `collect-release-artifacts.sh` rejects duplicate, missing, unexpected, or
-  checksum-invalid release files before GitHub publication or R2 upload.
-- Any new release pipeline (local or CI) must emit exactly these names plus
-  checksum sidecars; do not invent alternate schemes such as Rust target-triple
-  names (`x86_64-unknown-linux-gnu`) - the installer will not select them.
-
----
+Stage the build outputs with the [release collector](./collect-release-artifacts.sh). It defines the archive filenames, checksum sidecars and CycloneDX inventory required by the [publication workflow](../.github/workflows/release.yml). The [collection tests](./test_release_collection.py) exercise complete and invalid bundles. For host and APT ABI selection, see the [installer](../install.sh).
 
 ## Script Conventions
 

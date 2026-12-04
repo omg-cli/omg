@@ -50,7 +50,7 @@ if [[ "${discovered[*]}" != "${expected_sorted[*]}" ]]; then
 fi
 
 for name in "${expected_names[@]}"; do
-  mapfile -t matches < <(find "$artifact_dir" -type f -name "$name" -print)
+  mapfile -d '' -t matches < <(find "$artifact_dir" -type f -name "$name" -print0)
   if [[ ${#matches[@]} -ne 1 ]]; then
     echo "expected exactly one artifact named $name" >&2
     exit 65

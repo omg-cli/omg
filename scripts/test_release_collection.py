@@ -151,7 +151,11 @@ class ReleaseCollection(unittest.TestCase):
                         continue
                     name = f'omg-v1.2.3-{platform}.tar.gz'
                     payload = platform.encode()
-                    (artifacts / name).write_bytes(payload)
+                    archive_dir = artifacts
+                    if case == 'complete' and os.name == 'posix' and platform.endswith('trixie'):
+                        archive_dir = artifacts / 'download\nbatch'
+                        archive_dir.mkdir()
+                    (archive_dir / name).write_bytes(payload)
                     (artifacts / (name + '.sha256')).write_text(
                         f'{hashlib.sha256(payload).hexdigest()}  {name}\n', encoding='utf-8', newline='\n')
                 trixie = 'omg-v1.2.3-x86_64-linux-debian-trixie.tar.gz'
@@ -174,7 +178,9 @@ class ReleaseCollection(unittest.TestCase):
                 if case == 'complete':
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(len(list(destination.iterdir())), 13)
-                    for source in artifacts.iterdir():
+                    for source in artifacts.rglob('*'):
+                        if not source.is_file():
+                            continue
                         self.assertEqual((destination / source.name).read_bytes(),
                                          source.read_bytes())
                 else:
