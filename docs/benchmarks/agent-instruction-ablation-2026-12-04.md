@@ -12,6 +12,10 @@ The task named the target executable and confined edits to that file. Every work
 
 ## Trial design
 
+The [evidence archive](./agent-instruction-ablation-2026-12-04-evidence.zip) includes the file sizes and hashes, claim classifications, frozen treatment inventories, preregistration, file-access records, anonymized artifacts, probe code and judge decisions. The portable inventory covers repository-owned material and ignored files with classified claims. The larger inventory of ignored local files stays in the audit workspace.
+
+On Arch Linux with Bubblewrap installed, run `python3 docs/benchmarks/replay-instruction-probes.py` from the repository root. The [replay script](./replay-instruction-probes.py) checks member hashes and reruns the eight automated probes for each artifact in an isolated process. The two model-judged points per artifact come from the archived decisions.
+
 Each worker saw a fresh Git repository. The 1,330 non-treatment files had identical Git modes and blob IDs across all nine baselines. Only root instructions and accessible Markdown varied. Each worker used gpt-6.1-sol through a bounded list/read/edit/verify interface. The harness recorded its exact messages, calls and observations. Product skill data was present in each baseline. No worker opened it. An independent review reconciled the 36 completed rounds, 18 file reads and all actions with the recorded observations.
 
 Eight points came from running the installed, syntax-checked Bash artifact in an unprivileged, offline Bubblewrap namespace. The probes covered plain output, JSON shape, Unicode and spaces, quoting and backslashes, per-run directories, cleanup isolation, invalid inputs and help. A separate gpt-6-astra judge awarded two points for preserving the existing path and initialization policy and serializing arbitrary paths without unrelated behavior. Each packet contained an anonymous diff, runnable artifact and probe observations. The judge received no treatment, branch, commit ID, worker notes or transcript.
