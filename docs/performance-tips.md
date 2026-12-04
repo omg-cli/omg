@@ -30,7 +30,7 @@ change that helps one can be irrelevant to another.
 | `omg update --turbo` | Skips the database sync, uses cached data, parallel extraction | Metadata may be stale; run `omg sync` first if that matters |
 | `OMG_AUR_PARALLEL=<1-8>` | AUR build parallelism for one run, overriding the default | More concurrent `makepkg` processes need more memory |
 | `[aur] build_concurrency` | The configured AUR build default | 1 is the shipped default; raise it deliberately |
-| `[aur] cache_builds`, `enable_ccache`, `enable_sccache` | Reuse built packages and compiler output | Only helps when build inputs are genuinely reusable |
+| `[aur] enable_ccache`, `enable_sccache` | Enable compiler caches in private directories for one build invocation | Later builds start with fresh directories |
 
 ## Where the time actually goes
 
@@ -70,7 +70,6 @@ OMG_AUR_PARALLEL=4 omg update --aur-only
 # ~/.config/omg/config.toml — set the default once
 [aur]
 build_concurrency = 4
-cache_builds = true
 ```
 
 Choose the number from both available memory and CPU cores: a single compiler already uses
@@ -119,7 +118,7 @@ may be memory-backed.
 - **Concurrency is bounded for a reason.** AUR builds are clamped to 1-8; exceeding your memory
   budget causes swapping, which is slower than a lower setting.
 - **Compiler caches are conditional.** ccache and sccache help only when build inputs and cache
-  configuration allow reuse; no fixed percentage improvement is promised.
+  configuration allow reuse within the same invocation; no fixed percentage improvement is promised.
 - **Smoke-test durations are not latency.** They include setup and assertions.
 
 When you report a regression, include the reproducible command, before-and-after artifact

@@ -153,9 +153,7 @@ before hex encoding, and 64 KiB per archive for retained privileged paths and
 encoded capability values. The attended privilege summary has a 32 KiB display
 limit. OMG refuses approval when the complete summary exceeds that limit,
 even if each archive passes inspection. These are OMG compatibility limits,
-not a claim that the metadata is a valid Linux capability. Inspection policy 6
-invalidates admission evidence produced before the current limits and loader-path
-classification.
+not a claim that the metadata is a valid Linux capability. The [artifact inspector](../src/package_managers/aur/artifact_inspector.rs) records the inspection policy version with each result.
 
 Inventory agreement does not vet program behavior or authenticate MTREE content
 hashes. Native file-list agreement also does not prove successful extraction.

@@ -34,7 +34,7 @@ OMG 0.1.223 is available (installed: 0.1.222). Update with your package manager 
 
 ```bash
 # These never show a notice:
-echo hi | omg status      # piped output
+omg status | cat          # stdout is a pipe
 omg status --json         # JSON output
 omg status --quiet        # quiet mode
 omg --help                # help and completion protocols
@@ -63,8 +63,8 @@ interactive, successful, and not already handled by one of those cases.
 ## Where the state lives
 
 ```bash
-# The notice cache, normally under ~/.cache/omg.
-ls -l "${XDG_CACHE_HOME:-$HOME/.cache}/omg/update-notice.json"
+# Notice cache for an unprivileged Linux user.
+ls -l "${OMG_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/omg}/update-notice.json"
 ```
 
 `OMG_CACHE_DIR` overrides the location. The file holds the last check time, last notice time,

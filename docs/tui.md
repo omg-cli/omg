@@ -38,7 +38,6 @@ The keys are defined in `src/cli/tui/app.rs` and `src/cli/tui/mod.rs`.
 
 ## Navigation
 
-- `1` through `6`: Dashboard, Packages, Runtimes, Security, Activity, Team.
 - `Tab` / `Shift+Tab`: change views.
 - Up/Down or `k` / `j`: move the selection.
 - `/`: enter package search from Packages.
