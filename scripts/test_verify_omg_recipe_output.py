@@ -53,3 +53,19 @@ class RecipeOutputTests(unittest.TestCase):
                        title + remote + row + "  • latest\n", title.replace("node", "rust") + remote + row):
             with self.subTest(output=output):
                 self.assert_proof("runtime-list-available", output, 1)
+
+    def test_installed_node_recipe_requires_only_empty_inventory(self):
+        title = "[OMG] node versions\n"
+        empty = "ℹ No installed versions. Run `omg list node --available` to see available versions."
+        for header in (title, "\x1b[1m OMG \x1b[0m node versions\n"):
+            self.assert_proof("runtime-list-installed", header + "\n  " + empty + "\n", 0)
+        for value in (title, empty, title + empty + "\n  • v22.5.1 (active)",
+                      title + empty.replace("node", "python"), title + "  • v22.5.1"):
+            with self.subTest(value=value):
+                self.assert_proof("runtime-list-installed", value, 1)
+
+    def test_detailed_official_recipe_still_requires_matching_official_rows(self):
+        result = "  | Search\n    zsh\n  zsh 5.9-1 Official\n"
+        self.assert_proof("search-detailed", result, 0)
+        for output in (result.replace("Official", "AUR"), result.replace("zsh 5", "fish 5")):
+            self.assert_proof("search-detailed", output, 1)
