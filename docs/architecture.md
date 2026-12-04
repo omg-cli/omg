@@ -108,11 +108,7 @@ Search indexes are rebuilt from native package databases. They are not durable a
 
 ## IPC
 
-- Transport is a Unix domain socket.
-- Frames are length-delimited.
-- Payloads use bitcode, with a version prefix on every frame.
-
-Requests include search, package info, status, security audit, explicit packages, and health checks. See [IPC](./ipc.md).
+For socket diagnostics, message framing, and supported requests, see the [IPC guide](./ipc.md).
 
 ## Security boundaries
 
@@ -133,7 +129,6 @@ On SIGINT or SIGTERM the daemon stops accepting connections and gives workers an
 ## Related pages
 
 - [Daemon](./daemon.md)
-- [IPC](./ipc.md)
 - [Cache](./cache.md)
 - [Package search](./package-search.md)
 - [Runtimes](./runtimes.md)
