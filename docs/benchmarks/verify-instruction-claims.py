@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
+import argparse
 import csv
 from hashlib import sha256
 import io
@@ -15,15 +16,18 @@ ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = Path(__file__).with_name("agent-instruction-ablation-2026-12-04-evidence.zip")
 REVISION = "96551830924cabbc65b023ed244963d12c6b6036"
 RECOVERY_REVISION = "6fda77ff3616037c6fbedc865261d52c786c4f73"
+ASCII_WHITESPACE = b" \t\r\n\v\f"
 
 
-def verify_spans(path, source, claims):
+def verify_spans(path, source, claims, *, complete=False):
     newlines = [i for i, byte in enumerate(source) if byte == 10]
     previous_end = 0
+    uncovered = 0
     for row in sorted(claims, key=lambda item: int(item["byte_start"])):
         start, end = int(row["byte_start"]), int(row["byte_end_exclusive"])
         if not previous_end <= start < end <= len(source):
             raise ValueError(f"{path}: invalid or overlapping range [{start}, {end})")
+        uncovered += len(source[previous_end:start].translate(None, ASCII_WHITESPACE))
         lines = (bisect_left(newlines, start) + 1, bisect_left(newlines, end - 1) + 1)
         if lines != (int(row["start_line"]), int(row["end_line"])):
             raise ValueError(f"{path}: line numbers disagree with bytes [{start}, {end})")
@@ -34,10 +38,19 @@ def verify_spans(path, source, claims):
         if sha256(clause).hexdigest() != expected:
             raise ValueError(f"{path}: claim digest differs for [{start}, {end})")
         previous_end = end
+    uncovered += len(source[previous_end:].translate(None, ASCII_WHITESPACE))
+    if complete and uncovered:
+        raise ValueError(f"{path}: {uncovered} unclassified nonwhitespace bytes")
+    return uncovered
 
 
 def table(archive, name):
-    return list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8")), delimiter="\t"))
+    rows = list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8")), delimiter="\t"))
+    if name.startswith("claims/"):
+        for line, row in enumerate(rows, 2):
+            if not (row.get("decision") or row.get("classification") or "").strip():
+                raise ValueError(f"{name}:{line}: missing classification")
+    return rows
 
 
 def claim_id(row):
@@ -49,6 +62,9 @@ def git_source(path, revision=REVISION):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--coverage-tsv", type=Path, help="export source-by-source classification coverage")
+    args = parser.parse_args()
     with zipfile.ZipFile(ARCHIVE) as archive:
         inventory = {}
         for row in table(archive, "inventory/frozen.tsv") + table(archive, "inventory/supplemental-sources.tsv"):
@@ -75,8 +91,20 @@ def main():
     bundle = json.loads(git_source("vendor/ci-coder-skills/bundle.json"))["files"]
     checked = 0
     unavailable = 0
-    for path, claims in sorted(by_path.items()):
-        record = inventory[path]
+    if by_path.keys() - inventory.keys():
+        raise ValueError("Claims reference sources missing from the frozen inventory")
+    coverage = []
+    for path, record in sorted(inventory.items()):
+        claims = by_path.get(path, [])
+        complete = record["audience"] in {
+            "checkout-agent-guidance", "on-demand-checkout-skill", "active-worker-entry"
+        } or path in {
+            "docs/ci-cd-architecture.md", "docs/superpowers/plans/security-beta-decisions.tsv",
+            "tests/contracts/README.md", "vendor/ci-coder-skills/bundle.json!rust-async/references/details.md",
+        }
+        if not claims and not complete:
+            coverage.append((path, record["audience"], record["bytes"], 0, "inventory only", ""))
+            continue
         origin = record["provenance"]
         if origin == "virtual-member":
             container, member = path.split("!", 1)
@@ -94,6 +122,7 @@ def main():
             if not local.is_file():
                 print(f"Missing local source: {path} ({len(claims)} spans)")
                 unavailable += len(claims)
+                coverage.append((path, record["audience"], record["bytes"], len(claims), "unavailable", ""))
                 continue
             source = local.read_bytes()
         else:
@@ -103,8 +132,16 @@ def main():
             raise ValueError(f"{path}: source differs from its frozen inventory")
         if any(r.get("frozen_file_sha256", digest) != digest for r in claims):
             raise ValueError(f"{path}: supplemental source digest differs")
-        verify_spans(path, source, claims)
+        uncovered = verify_spans(path, source, claims, complete=complete)
+        coverage.append((path, record["audience"], len(source), len(claims),
+                         "partial" if uncovered else "complete", uncovered))
         checked += len(claims)
+    if args.coverage_tsv:
+        with args.coverage_tsv.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            writer.writerow(("path", "audience", "bytes", "spans", "status", "unclassified_nonwhitespace_bytes"))
+            writer.writerows(coverage)
+    print("Source coverage:", json.dumps(Counter(row[4] for row in coverage), sort_keys=True))
     totals = Counter(decisions.get(claim_id(r), r["decision"]) for r in baseline)
     print("Baseline decisions:", json.dumps(totals, sort_keys=True))
     print(f"Verified {checked} claim spans. Unavailable local spans: {unavailable}.")
