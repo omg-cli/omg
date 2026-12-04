@@ -88,7 +88,7 @@ export const patchReviewReceiptSchema = z.strictObject({
 export const patchReviewDigest = (input: PatchReviewInput) =>
   createHash("sha256").update(JSON.stringify(patchReviewInputSchema.parse(input))).digest("hex");
 
-export function admitPatchReview(rawInput: PatchReviewInput, rawReceipt: unknown) {
+export function admitPatchReview(rawInput: PatchReviewInput, rawReceipt: z.input<typeof patchReviewReceiptSchema>) {
   const input = patchReviewInputSchema.parse(rawInput);
   const receipt = patchReviewReceiptSchema.parse(rawReceipt);
 

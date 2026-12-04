@@ -21,7 +21,7 @@ export const runtimePreInferenceReportSchema = z.object({
   runtimeEvents: z.array(reference).length(1), runtimeUnresolved: z.literal(false).optional(),
 });
 
-export function canRecoverRuntimeBeforeInference(raw: unknown,
+export function canRecoverRuntimeBeforeInference(raw: z.input<typeof runtimePreInferenceReportSchema>,
   activeReview: z.infer<typeof runtimeReviewRefSchema>, event: z.infer<typeof reference>) {
   const parsed = runtimePreInferenceReportSchema.safeParse(raw);
 
