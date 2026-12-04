@@ -9,6 +9,7 @@ mock.module("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
 
 test("AI SDK routes a code-mode snapshot read and parses structured output", async () => {
   const { createCodeTool } = await import("@cloudflare/codemode/ai");
+
   const snapshot = snapshotSchema.parse({
     repository: "omg-cli/omg", runId: 1, branch: "main", sha: "a".repeat(40), prompt: "Explain",
     jobs: [{
@@ -16,22 +17,28 @@ test("AI SDK routes a code-mode snapshot read and parses structured output", asy
       failedSteps: [{ name: "Unit", log: "fixture failure" }],
     }],
   });
+
   let reads = 0;
+
   const codemode = createCodeTool({
     tools: snapshotTools(snapshot, () => { reads++; }),
     executor: {
       async execute(code, providers) {
         expect(code).toContain("codemode.readFailedStep");
         const read = providers?.find((provider) => provider.name === "codemode")?.fns.readFailedStep;
+
         if (!read) throw new Error("Snapshot tool was not registered");
+
         return { result: await read({ jobId: 2, step: "Unit" }) };
       },
     },
   });
+
   const usage = {
     inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
     outputTokens: { total: 1, text: 1, reasoning: 0 },
   };
+
   const model = new MockLanguageModelV4({
     doGenerate: [
       {
@@ -47,11 +54,13 @@ test("AI SDK routes a code-mode snapshot read and parses structured output", asy
       },
     ],
   });
+
   const result = await generateText({
     model, tools: { codemode }, prompt: "Summarize the supplied fixture",
     output: Output.object({ schema: z.object({ summary: z.string() }) }),
     stopWhen: stepCountIs(2), maxRetries: 0,
   });
+
   expect(reads).toBe(1);
   expect(result.steps[0]?.toolResults[0]?.output).toEqual({
     result: { jobId: 2, step: "Unit", log: "fixture failure" },

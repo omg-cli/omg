@@ -15,12 +15,18 @@ function isWorkerResponse(response: Response): response is Response & WorkerResp
 
 export default {
   async fetch(request: Request, env: InspectorEnv) {
-    const response =
-      new URL(request.url).pathname === "/patch-review"
-        ? await handlePatchReview(request, env, (input) => reviewPatch(input, env))
-        : new URL(request.url).pathname === "/review"
-        ? await handleSourceReview(request, env, (input) => reviewSource(input, env))
-        : await handleInspection(request, env, (snapshot) => inspectSnapshot(snapshot, env));
+    let response: Response;
+
+    switch (new URL(request.url).pathname) {
+      case "/patch-review":
+        response = await handlePatchReview(request, env, (input) => reviewPatch(input, env));
+        break;
+      case "/review":
+        response = await handleSourceReview(request, env, (input) => reviewSource(input, env));
+        break;
+      default:
+        response = await handleInspection(request, env, (snapshot) => inspectSnapshot(snapshot, env));
+    }
 
     if (!isWorkerResponse(response)) throw new Error("Unsupported Worker response type");
 

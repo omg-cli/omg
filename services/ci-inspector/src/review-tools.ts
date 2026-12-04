@@ -37,9 +37,12 @@ export function sourceReviewTools(
         admit();
         empty.parse(selection);
 
+        const paths: Pick<SourceReviewInput, "changedPaths" | "auditPaths"> = { changedPaths: input.changedPaths };
+
+        if (input.auditPaths) paths.auditPaths = input.auditPaths;
+
         return {
-          changedPaths: input.changedPaths,
-          ...(input.auditPaths ? { auditPaths: input.auditPaths } : {}),
+          ...paths,
           files: input.sourceFiles.map(({ path, blobSha, content }) => ({
             path,
             blobSha,
@@ -103,6 +106,7 @@ export function sourceReviewTools(
 
         if (!failure) throw new Error("Unknown CI failure");
         onFailureRead(index);
+
         return failure;
       },
     },
