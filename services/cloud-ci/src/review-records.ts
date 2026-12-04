@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type * as Workers from "@cloudflare/workers-types/index.ts";
+import { PayloadTooLarge, readRequestBytes } from "./request-body";
 
 type Request = globalThis.Request | Workers.Request;
 
@@ -60,41 +61,10 @@ const intentSchema = z.strictObject({
 
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 
-async function readBody(request: Request): Promise<string | null> {
-  const reader = request.body?.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
+async function readBody(request: Request): Promise<string> {
+  const bytes = await readRequestBytes(request, MAX_RECORD_BYTES);
 
-  if (reader) {
-    try {
-      while (true) {
-        const chunk = await reader.read();
-
-        if (chunk.done) break;
-        size += chunk.value.byteLength;
-
-        if (size > MAX_RECORD_BYTES) {
-          await reader.cancel();
-
-          return null;
-        }
-
-        chunks.push(chunk.value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 type Claim = "created" | "identical" | "conflict";
@@ -103,7 +73,7 @@ async function claim(
   bucket: Bucket,
   key: string,
   encoded: string,
-  parse: (text: string) => unknown,
+  parse: (text: string) => Json,
 ): Promise<Claim> {
   const written = await bucket.put(key, encoded, {
     onlyIf: { etagDoesNotMatch: "*" },
@@ -115,7 +85,7 @@ async function claim(
 
   if (!previous) return "conflict";
 
-  return canonical(parse(await previous.text()) as Json) === encoded ? "identical" : "conflict";
+  return canonical(parse(await previous.text())) === encoded ? "identical" : "conflict";
 }
 
 export async function reviewRecords(request: Request, bucket: Bucket): Promise<Response> {
@@ -149,12 +119,13 @@ export async function reviewRecords(request: Request, bucket: Bucket): Promise<R
     try {
       const text = await readBody(request);
 
-      if (text === null) return json({ error: "Review record too large" }, 413);
       record = envelopeSchema.parse(JSON.parse(text));
 
       if (record.runId !== match[1] || record.attempt !== match[2])
         return json({ error: "Review identity mismatch" }, 400);
-    } catch {
+    } catch (error) {
+      if (error instanceof PayloadTooLarge) return json({ error: "Review record too large" }, 413);
+
       return json({ error: "Invalid review record" }, 400);
     }
 
@@ -199,12 +170,13 @@ async function recoveryIntent(
     try {
       const text = await readBody(request);
 
-      if (text === null) return json({ error: "Review record too large" }, 413);
       intent = intentSchema.parse(JSON.parse(text));
 
       if (intent.runId !== runId || intent.attempt !== attempt)
         return json({ error: "Review identity mismatch" }, 400);
-    } catch {
+    } catch (error) {
+      if (error instanceof PayloadTooLarge) return json({ error: "Review record too large" }, 413);
+
       return json({ error: "Invalid review record" }, 400);
     }
 

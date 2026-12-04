@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type * as Workers from "@cloudflare/workers-types/index.ts";
+import { PayloadTooLarge, readRequestBytes } from "./request-body";
 import { runtimeEvidenceSchema, runtimeReviewRefSchema, type RuntimeEvidence } from "../../ci-inspector/src/runtime-evidence";
 import { canRecoverRuntimeBeforeInference, runtimePreInferenceReportSchema } from "../../ci-inspector/src/runtime-recovery";
 
@@ -88,44 +89,6 @@ const eventSchema = z.object({
   }) }),
 });
 
-class PayloadTooLarge extends Error {}
-
-async function readBytes(request: Request, limit: number) {
-  const reader = request.body?.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-
-  if (reader) {
-    try {
-      while (true) {
-        const chunk = await reader.read();
-
-        if (chunk.done) break;
-        size += chunk.value.byteLength;
-
-        if (size > limit) {
-          await reader.cancel();
-          throw new PayloadTooLarge();
-        }
-
-        chunks.push(chunk.value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return bytes;
-}
-
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)]
   .map((byte) => byte.toString(16).padStart(2, "0")).join("");
 
@@ -163,8 +126,7 @@ async function acknowledged(bucket: Bucket, event: RuntimeEvidence) {
   return true;
 }
 
-function projectEvent(raw: unknown, env: SentryBindings, bodySha256: string): RuntimeEvidence {
-  const { data: { event } } = eventSchema.parse(raw);
+function projectEvent({ data: { event } }: z.infer<typeof eventSchema>, env: SentryBindings, bodySha256: string): RuntimeEvidence {
   const expectedUrl = `https://sentry.io/api/0/projects/${env.SENTRY_ORG_SLUG}/${env.SENTRY_PROJECT_SLUG}/events/${event.event_id}/`;
   const tags = new Map(event.tags ?? []);
   const environment = event.environment ?? tags.get("environment") ?? null;
@@ -245,7 +207,7 @@ export async function receiveSentry(request: Request, env: SentryBindings): Prom
     return json({ error: "Sentry intake is not configured" }, 503);
 
   try {
-    const bytes = await readBytes(request, 262144);
+    const bytes = await readRequestBytes(request, 262144);
     const signature = request.headers.get("Sentry-Hook-Signature") ?? "";
 
     if (!/^[a-f0-9]{64}$/.test(signature)) return json({ error: "Unauthorized" }, 401);
@@ -264,8 +226,8 @@ export async function receiveSentry(request: Request, env: SentryBindings): Prom
     let event: RuntimeEvidence;
 
     try {
-      const raw: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-      event = projectEvent(raw, env, hex(await crypto.subtle.digest("SHA-256", bytes)));
+      const decoded = eventSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+      event = projectEvent(decoded, env, hex(await crypto.subtle.digest("SHA-256", bytes)));
     } catch {
       return json({ error: "Sentry event does not match the admitted project policy" }, 403);
     }
@@ -322,7 +284,7 @@ export async function sentryRecords(request: Request, bucket: Bucket): Promise<R
   if (url.pathname === "/sentry/poll" && request.method === "POST") {
     try {
       z.strictObject({}).parse(JSON.parse(new TextDecoder("utf-8", { fatal: true })
-        .decode(await readBytes(request, 128))));
+        .decode(await readRequestBytes(request, 128))));
     } catch (error) {
       return json({ error: "Invalid runtime poll" }, error instanceof PayloadTooLarge ? 413 : 400);
     }
@@ -363,7 +325,7 @@ export async function sentryRecords(request: Request, bucket: Bucket): Promise<R
     let ack;
 
     try {
-      ack = ackSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBytes(request, 1024))));
+      ack = ackSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readRequestBytes(request, 1024))));
     } catch (error) {
       return json({ error: "Invalid Sentry acknowledgement" }, error instanceof PayloadTooLarge ? 413 : 400);
     }
@@ -403,7 +365,7 @@ export async function sentryRecords(request: Request, bucket: Bucket): Promise<R
   const limit = z.coerce.number().int().min(1).max(50).safeParse(url.searchParams.get("limit") ?? "25");
   const cursor = url.searchParams.get("cursor") ?? undefined;
 
-  if (!limit.success || (cursor && (cursor.length > 2048 || /[\x00-\x1f]/.test(cursor))))
+  if (!limit.success || (cursor && (cursor.length > 2048 || Array.from(cursor).some((character) => character.charCodeAt(0) < 32))))
     return json({ error: "Invalid Sentry page" }, 400);
 
   return json(await pendingPage(bucket, limit.data, cursor));
@@ -411,7 +373,8 @@ export async function sentryRecords(request: Request, bucket: Bucket): Promise<R
 
 async function pendingPage(bucket: Bucket, limit: number, cursor?: string) {
   if (!bucket.list) throw new Error("Sentry listing unavailable");
-  const page = await bucket.list({ prefix: "sentry/pending/", limit, ...(cursor ? { cursor } : {}) });
+  const options = { prefix: "sentry/pending/", limit };
+  const page = await bucket.list(cursor ? { ...options, cursor } : options);
   const events: (RuntimeEvidence & { activeReview?: z.infer<typeof runtimeReviewRefSchema> })[] = [];
 
   for (const object of page.objects) {
@@ -434,7 +397,7 @@ async function pendingPage(bucket: Bucket, limit: number, cursor?: string) {
       throw new Error("Stored Sentry identity mismatch");
 
     if (await acknowledged(bucket, event)) await removePending(bucket, event);
-    else events.push({ ...event, ...(reference.activeReview ? { activeReview: reference.activeReview } : {}) });
+    else events.push(reference.activeReview ? { ...event, activeReview: reference.activeReview } : event);
   }
 
   if (page.truncated && !page.cursor) throw new Error("Missing Sentry page cursor");
@@ -447,7 +410,7 @@ async function reserveRuntimeReview(request: Request, bucket: Bucket, event: Run
 
   try {
     reservation = reservationSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true })
-      .decode(await readBytes(request, 1024))));
+      .decode(await readRequestBytes(request, 1024))));
   } catch (error) {
     return json({ error: "Invalid runtime review reservation" }, error instanceof PayloadTooLarge ? 413 : 400);
   }

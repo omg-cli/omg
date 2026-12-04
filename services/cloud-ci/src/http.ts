@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type * as Workers from "@cloudflare/workers-types/index.ts";
+import { PayloadTooLarge, readRequestBytes } from "./request-body";
 import { reviewRecords } from "./review-records";
 import { diagnosticsHttp } from "./diagnostics-http";
 import { receiveSentry, sentryRecords, type SentryBindings } from "./sentry-intake";
@@ -107,38 +108,8 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
         let size = 0;
 
         try {
-            const reader = request.body?.getReader();
-            const chunks: Uint8Array[] = [];
-
-            if (reader) {
-                try {
-                    while (true) {
-                        const chunk = await reader.read();
-
-                        if (chunk.done) break;
-                        size += chunk.value.byteLength;
-
-                        if (size > (url.pathname === "/source-token" ? 2048 : 1024 * 1024)) {
-                            await reader.cancel();
-
-                            return json({ error: "CI request too large" }, 413);
-                        }
-
-                        chunks.push(chunk.value);
-                    }
-                } finally {
-                    reader.releaseLock();
-                }
-            }
-
-            const bytes = new Uint8Array(size);
-            let offset = 0;
-
-            for (const chunk of chunks) {
-                bytes.set(chunk, offset);
-                offset += chunk.byteLength;
-            }
-
+            const bytes = await readRequestBytes(request, url.pathname === "/source-token" ? 2048 : 1024 * 1024);
+            size = bytes.byteLength;
             const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
             document = JSON.parse(text || (url.pathname === "/source-token" ? "{}" : "null"));
 
@@ -148,8 +119,8 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
                 if (size > (input.testAudit ? 1024 * 1024 : 65536)) return json({ error: "CI request too large" }, 413);
             }
             else z.strictObject({}).parse(document);
-        } catch {
-            if (size > 65536) return json({ error: "CI request too large" }, 413);
+        } catch (error) {
+            if (error instanceof PayloadTooLarge || size > 65536) return json({ error: "CI request too large" }, 413);
 
             return json({ error: "Invalid CI request" }, 400);
         }

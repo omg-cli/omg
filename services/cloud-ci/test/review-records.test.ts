@@ -181,6 +181,7 @@ const sendIntent = (f: ReturnType<typeof fixture>, body?: string) =>
 test("recovery intent is claimed once, reported with its creation flag, and never becomes a report", async () => {
   const f = fixture();
   expect((await sendIntent(f)).status).toBe(404);
+  expect((await sendIntent(f, " ".repeat(2 * 1024 * 1024 + 1))).status).toBe(413);
   expect((await sendIntent(f, JSON.stringify({ ...intent, extra: true }))).status).toBe(400);
   expect((await sendIntent(f, JSON.stringify({ ...intent, attempt: "2" }))).status).toBe(400);
   const created = await sendIntent(f, JSON.stringify(intent));
