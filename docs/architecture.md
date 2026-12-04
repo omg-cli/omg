@@ -128,7 +128,7 @@ Every five minutes the daemon probes installed runtime versions, refreshes vulne
 
 Fedora status reads current package counts from RPM and DNF. The daemon can reuse advisory coverage while the RPM inventory matches the scanned inventory. `omg status --fast` queries only the installed and explicitly installed counts on Fedora.
 
-On SIGINT or SIGTERM the daemon finishes active client requests, stops workers, stops accepting connections, removes the socket, and exits. Restart it with `omg daemon`. Derived caches fill again as requests arrive.
+On SIGINT or SIGTERM the daemon stops accepting connections and gives workers and active requests 30 seconds to finish. If that deadline expires, it cancels the remaining tasks and reports a shutdown error. Blocking work can outlive the deadline. Restart the daemon with `omg daemon`.
 
 ## Related pages
 

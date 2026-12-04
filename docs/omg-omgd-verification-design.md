@@ -180,11 +180,10 @@ off the table based on one representative test per family.
 
 ## OMGD contract matrix
 
-The current wire protocol has 15 requests: Search, Info, Status, Explicit,
-ExplicitCount, SecurityAudit, Ping, CacheStats, CacheClear, RefreshIndex, Metrics,
-Suggest, DebianSearch, Health and ListUpdates. Each needs valid, empty/not-found,
-invalid-input and backend-applicability cases, exact request-ID/response-variant
-checks, and meaningful payload/state assertions through the production server.
+Use the wire protocol's [Request enum](../src/daemon/protocol.rs) as the request
+inventory. For each applicable variant, exercise valid, empty, invalid-input and
+unsupported-backend cases through the production server. Check the request ID,
+response variant, payload and resulting state.
 
 | Area | Required scenarios |
 | --- | --- |
