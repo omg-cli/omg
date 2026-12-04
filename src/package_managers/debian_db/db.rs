@@ -2034,23 +2034,37 @@ pub fn security_inventory() -> Result<Vec<crate::package_managers::types::Securi
 fn security_inventory_from_admin_dir(
     admin_dir: &Path,
 ) -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
+    let contents = settled_dpkg_status(admin_dir)?.with_context(|| {
+        format!(
+            "Cannot capture package inventory with pending dpkg updates in {}",
+            admin_dir.display()
+        )
+    })?;
+    parse_security_inventory(&contents)
+}
+
+fn settled_dpkg_status(admin_dir: &Path) -> Result<Option<String>> {
     let status = admin_dir.join("status");
     let updates = admin_dir.join("updates");
     let before = DpkgFileIdentity::read(&status)?.context("Missing dpkg status file")?;
-    ensure_no_pending_dpkg_updates(&updates)?;
+    if has_pending_dpkg_updates(&updates)? {
+        return Ok(None);
+    }
     let contents = read_native_text(&status)?;
-    ensure_no_pending_dpkg_updates(&updates)?;
+    if has_pending_dpkg_updates(&updates)? {
+        return Ok(None);
+    }
     anyhow::ensure!(
         DpkgFileIdentity::read(&status)? == Some(before),
         "dpkg status changed during inventory capture"
     );
-    parse_security_inventory(&contents)
+    Ok(Some(contents))
 }
 
-fn ensure_no_pending_dpkg_updates(updates: &Path) -> Result<()> {
+fn has_pending_dpkg_updates(updates: &Path) -> Result<bool> {
     let entries = match fs::read_dir(updates) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
             return Err(error).with_context(|| {
                 format!("Failed to inspect dpkg updates in {}", updates.display())
@@ -2059,13 +2073,11 @@ fn ensure_no_pending_dpkg_updates(updates: &Path) -> Result<()> {
     };
     for entry in entries {
         let name = entry?.file_name();
-        anyhow::ensure!(
-            !name.as_encoded_bytes().iter().all(u8::is_ascii_digit),
-            "Cannot capture package inventory with pending dpkg updates in {}",
-            updates.display()
-        );
+        if name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            return Ok(true);
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn parse_security_inventory(
@@ -2902,23 +2914,41 @@ fn packages_with_sizes_from_status(content: &str) -> Result<Vec<(String, i64)>> 
     Ok(results)
 }
 
-/// Get package size from `/var/lib/dpkg/status`.
+fn installed_size_status(admin_dir: &Path) -> Result<String> {
+    if let Some(contents) = settled_dpkg_status(admin_dir)? {
+        return Ok(contents);
+    }
+    let status = fs::symlink_metadata(admin_dir.join("status"))?;
+    anyhow::ensure!(
+        status.is_file() && status.len() <= MAX_INDEX_SNAPSHOT_BYTES,
+        "dpkg status must be a regular file within the size limit"
+    );
+    let mut command = crate::core::privilege::system_command("dpkg-query")?;
+    command
+        .arg("--admindir")
+        .arg(admin_dir)
+        .arg("--status")
+        .env("LC_ALL", "C");
+    let output = crate::runtimes::tool_artifacts::run_with_timeout(
+        command,
+        "dpkg size inventory",
+        std::time::Duration::from_secs(30),
+    )?;
+    String::from_utf8(output).context("Invalid UTF-8 in dpkg size inventory")
+}
+
+/// Get package size from the current dpkg database.
 /// Returns `Ok(None)` if the package is not present.
 pub fn get_package_size(package_name: &str) -> Result<Option<i64>> {
     if crate::core::paths::test_mode() {
         return Ok(Some(1024 * 1024));
     }
 
-    let status_path = Path::new("/var/lib/dpkg/status");
-    if !status_path.exists() {
-        anyhow::bail!("dpkg status file not found: {}", status_path.display());
-    }
-
-    let content = read_native_text(status_path)?;
+    let content = installed_size_status(Path::new("/var/lib/dpkg"))?;
     package_size_from_status(&content, package_name)
 }
 
-/// Get all packages with their sizes from `/var/lib/dpkg/status`
+/// Get all packages with their sizes from the current dpkg database.
 /// Returns `Vec<(package_name, size_in_bytes)>`
 pub fn get_all_packages_with_sizes() -> Result<Vec<(String, i64)>> {
     if crate::core::paths::test_mode() {
@@ -2928,12 +2958,7 @@ pub fn get_all_packages_with_sizes() -> Result<Vec<(String, i64)>> {
         ]);
     }
 
-    let status_path = Path::new("/var/lib/dpkg/status");
-    if !status_path.exists() {
-        anyhow::bail!("dpkg status file not found: {}", status_path.display());
-    }
-
-    let content = read_native_text(status_path)?;
+    let content = installed_size_status(Path::new("/var/lib/dpkg"))?;
     packages_with_sizes_from_status(&content)
 }
 
@@ -3973,6 +3998,33 @@ mod tests {
         unsafe {
             std::env::remove_var("OMG_TEST_MODE");
         }
+    }
+
+    #[test]
+    fn installed_sizes_use_unmerged_dpkg_updates() -> Result<()> {
+        let admin = tempfile::tempdir()?;
+        let updates = admin.path().join("updates");
+        fs::create_dir(&updates)?;
+        let installed = "Package: fixture\nStatus: install ok installed\nVersion: 1\nArchitecture: all\nMaintainer: Fixture <fixture@example.invalid>\nDescription: fixture\nInstalled-Size: 3\n";
+        fs::write(admin.path().join("status"), installed)?;
+        fs::write(
+            updates.join("0000"),
+            installed.replace("ok installed", "reinstreq half-installed"),
+        )?;
+        fs::write(
+            updates.join("0001"),
+            installed.replace("Package: fixture", "Package: added"),
+        )?;
+        let contents = installed_size_status(admin.path())?;
+        assert_eq!(package_size_from_status(&contents, "fixture")?, None);
+        assert_eq!(package_size_from_status(&contents, "added")?, Some(3072));
+        assert_eq!(
+            packages_with_sizes_from_status(&contents)?,
+            [("added".into(), 3072)]
+        );
+        fs::write(updates.join("0002"), "broken field\n")?;
+        assert!(installed_size_status(admin.path()).is_err());
+        Ok(())
     }
 
     #[test]
