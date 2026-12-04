@@ -170,7 +170,7 @@ impl CompletionEngine {
 
         while let Some(path) = dir {
             let suggestion_checkpoint = suggestions.len();
-            let probe_result = (|| -> Result<()> {
+            let probe_result = (|| -> Result<bool> {
                 match runtime {
                     "node" => {
                         let pkg_json = path.join("package.json");
@@ -204,32 +204,33 @@ impl CompletionEngine {
                         for name in ["rust-toolchain", "rust-toolchain.toml"] {
                             let pin = path.join(name);
                             if let Some(content) = read_optional_file(&pin)? {
-                                let request = RustManager::parse_toolchain_content(&pin, &content)
+                                let channel = RustManager::completion_channel(&pin, &content)
                                     .with_context(|| {
                                         format!("Failed to parse {}", pin.display())
                                     })?;
-                                suggestions.push(request.channel);
-                                break;
+                                suggestions.extend(channel);
+                                return Ok(true);
                             }
                         }
                     }
                     _ => {}
                 }
-                Ok(())
+                Ok(!suggestions.is_empty())
             })();
 
-            if let Err(error) = probe_result {
-                suggestions.truncate(suggestion_checkpoint);
-                if path == start {
-                    return Err(error);
+            match probe_result {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    suggestions.truncate(suggestion_checkpoint);
+                    if path == start {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        "Ignoring invalid ancestor runtime completion metadata in {}: {error:#}",
+                        path.display()
+                    );
                 }
-                tracing::warn!(
-                    "Ignoring invalid ancestor runtime completion metadata in {}: {error:#}",
-                    path.display()
-                );
-            }
-            if !suggestions.is_empty() {
-                break;
             }
             dir = path.parent();
         }
@@ -439,6 +440,32 @@ mod tests {
         let candidates = vec!["a".to_string(), "b".to_string()];
         let results = engine.fuzzy_match("", candidates.clone());
         assert_eq!(results, candidates);
+    }
+
+    #[test]
+    fn nearest_rust_toolchain_file_suppresses_an_ancestor_channel() {
+        let project = TempDir::new().unwrap();
+        let child = project.path().join("child");
+        let nested = child.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(project.path().join("rust-toolchain"), "nightly").unwrap();
+        let pin = child.join("rust-toolchain.toml");
+        for settings in ["path = '/opt/custom-rust'", "components = ['rustfmt']"] {
+            std::fs::write(&pin, format!("[toolchain]\n{settings}")).unwrap();
+            assert!(crate::runtimes::RustManager::parse_toolchain_file(&pin).is_err());
+            for start in [&child, &nested] {
+                assert!(
+                    CompletionEngine::probe_context_from(start, "rust")
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        std::fs::write(child.join("rust-toolchain"), "stable").unwrap();
+        assert_eq!(
+            CompletionEngine::probe_context_from(&nested, "rust").unwrap(),
+            ["stable"]
+        );
     }
 
     #[test]

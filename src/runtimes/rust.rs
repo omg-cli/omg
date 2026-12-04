@@ -76,7 +76,6 @@ enum ToolchainPublication {
     Replace,
 }
 
-// Wire types for rust-toolchain.toml; internal to `parse_toolchain_file`.
 #[derive(Debug, Deserialize)]
 struct RustToolchainFile {
     toolchain: RustToolchainSection,
@@ -84,7 +83,8 @@ struct RustToolchainFile {
 
 #[derive(Debug, Deserialize)]
 struct RustToolchainSection {
-    channel: String,
+    channel: Option<String>,
+    path: Option<PathBuf>,
     components: Option<Vec<String>>,
     targets: Option<Vec<String>>,
     profile: Option<String>,
@@ -407,6 +407,29 @@ impl RustManager {
 }
 
 impl RustManager {
+    pub(crate) fn completion_channel(path: &Path, content: &str) -> Result<Option<String>> {
+        if path
+            .file_name()
+            .is_some_and(|name| name == "rust-toolchain")
+            && content.lines().count() == 1
+        {
+            let value = content.trim();
+            anyhow::ensure!(!value.is_empty(), "Empty Rust toolchain file");
+            return Ok((!Path::new(value).is_absolute()).then(|| value.to_owned()));
+        }
+
+        let section = toml::from_str::<RustToolchainFile>(content)?.toolchain;
+        anyhow::ensure!(
+            section.channel.is_some()
+                || section.path.is_some()
+                || section.components.is_some()
+                || section.targets.is_some()
+                || section.profile.is_some(),
+            "Empty Rust toolchain section"
+        );
+        Ok(section.channel)
+    }
+
     pub(crate) fn parse_toolchain_content(
         path: &Path,
         content: &str,
@@ -419,7 +442,10 @@ impl RustManager {
         if is_toml {
             let parsed: RustToolchainFile = toml::from_str(content)?;
             return Ok(RustToolchainRequest {
-                channel: parsed.toolchain.channel,
+                channel: parsed
+                    .toolchain
+                    .channel
+                    .context("Missing Rust toolchain channel")?,
                 profile: parsed.toolchain.profile,
                 components: parsed.toolchain.components.unwrap_or_default(),
                 targets: parsed.toolchain.targets.unwrap_or_default(),
