@@ -187,31 +187,18 @@ AUR packages are community-maintained and not officially verified.
 
 ### For Developers
 
-1. **Run Security Audits:**
+For dependency changes, inspect the affected dependency tree with `cargo tree`.
+Use `cargo machete` to identify potentially unused dependencies for review.
+The [dependency audit](.github/workflows/audit.yml) checks published advisories.
+Use the [test guide](tests/README.md) to select the backend and test that exercise
+the changed security boundary.
 
-   ```bash
-   cargo audit
-   cargo clippy -- -D warnings
-   ```
+**Follow Secure Coding Practices:**
 
-2. **Review Dependencies:**
-
-   ```bash
-   cargo tree
-   cargo machete  # Find unused dependencies
-   ```
-
-3. **Test Security Features:**
-
-   ```bash
-   cargo test --features arch security
-   ```
-
-4. **Follow Secure Coding Practices:**
-   - Avoid `unsafe` blocks unless absolutely necessary
-   - Use `#[must_use]` on query functions
-   - Add context to all errors
-   - Validate all user input
+- Avoid `unsafe` blocks unless absolutely necessary
+- Use `#[must_use]` on query functions
+- Add context to all errors
+- Validate all user input
 
 ## Security Updates
 

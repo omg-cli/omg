@@ -36,7 +36,7 @@ snapshots warm; `omg audit scan` scans directly when the daemon is absent.
 | :--- | :--- |
 | **One workflow across systems** | Manage packages and project tasks through a common CLI on Arch, Debian, Ubuntu, Fedora, macOS, and supported Linux distributions inside WSL. [Security capabilities vary by backend](docs/security.md). |
 | **Security during the operation** | Verify downloads, constrain developer-tool installers, review and sandbox AUR builds, inspect produced archives, and record mutations as they happen. |
-| **The whole development environment** | Manage system packages, 13 language runtimes, the Pi coding harness, 54 curated developer tools, project tasks, environment records, and security evidence from one CLI. |
+| **The whole development environment** | Manage system packages, 13 language runtimes, the Pi coding harness, versioned GitHub-release tools, project tasks, environment records, and security evidence from one CLI. |
 | **Fast paths without a hard daemon dependency** | Read ALPM, APT, and RPM state in process where supported. Run `omgd` for warm caches and background refreshes, or leave it off. |
 | **Evidence instead of promises** | CI exercises real Linux guests through QEMU, preserves per-command receipts, and files detailed issues when a gate fails. Benchmark claims require comparable recorded work. |
 
