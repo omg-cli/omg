@@ -4,9 +4,9 @@ Nine isolated workers added JSON output to the verifier's `paths` command on fro
 
 | Instructions available | Root bytes injected | Optional Markdown available | Optional files opened | Independent scores | Median reported input tokens |
 | --- | ---: | ---: | ---: | --- | ---: |
-| A Â· full checkout guidance | 3,484 | 167 | 0 | 10, 10, 10 | 51,469 |
-| B Â· domain guidance | 2,714 | 8 | 0 | 10, 10, 10 | 50,839 |
-| C Â· minimal root | 168 | 0 | 0 | 10, 10, 10 | 48,901 |
+| A · full checkout guidance | 3,484 | 167 | 0 | 10, 10, 10 | 51,469 |
+| B · domain guidance | 2,714 | 8 | 0 | 10, 10, 10 | 50,839 |
+| C · minimal root | 168 | 0 | 0 | 10, 10, 10 | 48,901 |
 
 The task named the target executable and confined edits to that file. Every worker opened it twice. One B worker listed paths twice, which exposed filenames. The harness supplied the assigned root in each worker's input. Other guidance was available on demand. Input-token counts sum four model rounds per worker, including replayed context and cached input. A's median exceeded C's by 2,568 input tokens. Extra context produced no observed change in correctness. The ceiling score and explicit file path limit conclusions about open-ended diagnosis, skill discovery and individual documents.
 
