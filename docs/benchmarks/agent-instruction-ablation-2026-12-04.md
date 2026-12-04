@@ -12,6 +12,8 @@ The task named the target executable and confined edits to that file. Every work
 
 ## Trial design
 
+For the exact filenames, open `trial/access-and-usage.json` in the evidence archive and read each arm's `never_opened_or_injected` array. All seven Pi verification skill files and `docs/cli.md` were available in B and went unread in every replicate. The three workers in each arm received their root instructions automatically.
+
 The [evidence archive](./agent-instruction-ablation-2026-12-04-evidence.zip) includes the file sizes and hashes, claim classifications, frozen treatment inventories, preregistration, file-access records, anonymized artifacts, probe code and judge decisions. The portable inventory covers repository-owned material and ignored files with classified claims. The larger inventory of ignored local files stays in the audit workspace.
 
 On Arch Linux with Bubblewrap installed, run `python3 docs/benchmarks/replay-instruction-probes.py` from the repository root. The [replay script](./replay-instruction-probes.py) checks member hashes and verifies that reversing each anonymous diff against its tested artifact reconstructs the common baseline Git blob. It reruns the eight automated probes per artifact in an isolated process and compares the recorded output samples as well as the scores. The two model-judged points per artifact come from the archived decisions.
@@ -38,6 +40,8 @@ Follow-up review covered 735 additional spans in the documentation style guide, 
 The documentation index links to the exact Git versions of the November CLI handoff and Wave-12 plan, retiring 6,446 bytes. Eight historical repair, authentication, advisory and release plans or ledgers account for another 43,508 bytes removed. Current service READMEs and specifications point to the request schemas, tests and archived decisions. CI checks their local links.
 
 The [development scripts guide](../../scripts/README.md) shrank from 22,140 to 6,426 bytes (71.0%). Its command index links to each implementation. CI checks the links and the Git executable mode for direct shell invocations. The guide retains operator decisions about sending telemetry, native macOS package changes and interpreting guest results. The blinded trial did not measure the effect of editing this guide.
+
+Subsequent source checks removed duplicate IPC and cache-layout descriptions and shortened the EPSS implementation plan to its historical receipt and current contract tests. Nine EPSS tests exercised the cache and HTTP behavior. A scripts-guide test ran the documented performance check with no baseline and caught a false success. The corrected command failed as intended, and all twelve performance-gate tests passed. These follow-ups were outside the blinded trial.
 
 ## Claim classification
 
