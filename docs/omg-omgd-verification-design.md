@@ -137,11 +137,9 @@ Each contract record needs:
 - Exact test IDs and owner lanes, fixture/artifact versions, bounded resource needs.
 - Explicit gaps or unsupported cases with rationale; no empty mapping counted green.
 
-Each execution receipt needs source SHA, binary digest, build recipe/features,
-platform/architecture, contract and test IDs, seed if generated, attempt number,
-result, duration, assertions performed, and evidence locations. Refuse duplicate,
-unknown, stale, incomplete or mismatched receipts. Preserve existing QEMU inventory
-hash, exact case reconciliation and harness/product failure distinctions.
+The [admission checker](../scripts/check-contract-coverage.py) validates receipt
+identity, attempts and assertions. Preserve evidence locations, the QEMU inventory
+hash, exact case reconciliation and the distinction between harness and product failures.
 
 ## Product scope and required observations
 

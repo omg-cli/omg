@@ -80,6 +80,7 @@ def schema(value):
 def matches_identity(actual, expected, fields):
     require(isinstance(actual, dict), 'missing identity')
     for key in fields:
+        require(key in actual and key in expected, 'missing identity: ' + key)
         if key == 'features':
             require(strings(actual.get(key), empty=True) == strings(expected.get(key), empty=True),
                     'feature identity mismatch')
@@ -337,8 +338,9 @@ def admit(manifest, surfaces, receipts, provenance, required_contracts):
             for _, row in sorted(executions.items())]}
         for key, executions in sorted(attempts.items())
     ]
-    return {'schema_version': 1, 'platform': provenance['platform'], 'lane': provenance['lane'],
-            'source_sha': provenance['source_sha'], 'counts': counts, 'evidence': evidence_counts,
+    return {'schema_version': 1, **{key: provenance[key] for key in IDENTITY},
+            'features': list(provenance['features']), 'binaries': dict(binaries),
+            'counts': counts, 'evidence': evidence_counts,
             'gaps': current_gaps, 'attempts': history,
             'behavioral_progress': behavioral_progress(relevant, current_gaps, passed_contracts,
                 inventory_reviewed=manifest.get('behavioral_inventory_reviewed') is True),
@@ -400,9 +402,7 @@ def aggregate_admissions(manifest, admissions):
         require(text(lane) and lane not in observed, 'duplicate lane')
         selected = strings(required)
         require(selected == expected.get(lane, set()), 'contract owner selection mismatch')
-        require(report.get('source_sha') == provenance['source_sha']
-                and report.get('platform') == provenance['platform']
-                and report.get('lane') == lane, 'admission identity mismatch')
+        matches_identity(report, provenance, IDENTITY + ('binaries',))
         counts = report.get('counts')
         require(isinstance(counts, dict) and counts.get('supported') == len(relevant)
                 and counts.get('required') == len(selected)

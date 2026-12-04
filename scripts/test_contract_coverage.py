@@ -444,6 +444,22 @@ class ContractAdmission(unittest.TestCase):
         self.assertEqual(result['lanes'], ['native-cli-fixture', 'native-parser'])
         self.assertEqual(result['run_attempt'], 1)
 
+    def test_completed_reports_cannot_be_reassigned_to_new_provenance(self):
+        for field, value in (('run_id', 'new-run'), ('run_attempt', 2),
+                             ('recipe_sha256', 'e' * 64), ('features', ['other'])):
+            with self.subTest(field=field):
+                manifest, admissions = self.admitted_native_owner_pair()
+                for provenance, _, _ in admissions:
+                    provenance[field] = value
+                with self.assertRaises(ValueError):
+                    COVERAGE.aggregate_admissions(manifest, admissions)
+
+    def test_completed_report_keeps_its_original_binary_identity(self):
+        manifest, admissions = self.admitted_native_owner_pair()
+        admissions[0][0]['binaries']['omg'] = 'e' * 64
+        with self.assertRaises(ValueError):
+            COVERAGE.aggregate_admissions(manifest, admissions)
+
     def test_mixed_run_attempt_rejected(self):
         self.assert_native_owner_mismatch_rejected('run_attempt', 2)
 
