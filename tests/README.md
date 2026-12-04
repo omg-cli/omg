@@ -525,5 +525,5 @@ These packages are:
 
 - [Rust Testing Book](https://doc.rust-lang.org/book/ch11-00-testing.html)
 - [ALPM Documentation](https://archlinux.org/pacman/alpm.3.html)
-- [OMG Architecture](../README.md#-architecture)
+- [OMG Architecture](../docs/architecture.md)
 - [CLAP Derive](https://docs.rs/clap/latest/clap/)

@@ -74,8 +74,11 @@ def read_documents(repo, paths, findings):
 
 def check_broken_links(repo):
     broken = []
-    pages = get_md_files(repo, include_plans=True) + sorted((repo / "services").glob("*/README.md"))
-    documents = list(read_documents(repo, pages, broken))
+    pages = set(get_md_files(repo, include_plans=True))
+    for pattern in ("*.md", "scripts/README.md", "examples/README.md", "tests/**/README.md",
+                    "services/*/*.md", "services/*/patches/*.md", "services/*/skills/*/*.md"):
+        pages.update(repo.glob(pattern))
+    documents = list(read_documents(repo, sorted(pages), broken))
 
     file_headings = {}
     for path, content in documents:

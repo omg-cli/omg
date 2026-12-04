@@ -65,6 +65,16 @@ class AuditDocumentReadTests(unittest.TestCase):
         self.assertIn("services/worker/README.md:1", findings[0])
         self.assertIn("broken file link '../../docs/retired.md'", findings[0])
 
+    def test_contributor_and_service_instructions_are_link_checked(self):
+        paths = ("AGENTS.md", "scripts/README.md", "tests/contracts/README.md",
+                 "services/worker/VERIFICATION.md", "services/worker/skills/tool/ADAPTER.md")
+        for name in paths:
+            guide = self.repo / name
+            guide.parent.mkdir(parents=True, exist_ok=True)
+            guide.write_text("[Instructions](missing.md)\n", encoding="utf-8")
+        findings = AUDIT.check_broken_links(self.repo)
+        self.assertCountEqual([finding.split(":1:")[0] for finding in findings], paths)
+
     def test_specification_links_to_removed_source_fail(self):
         specs = self.repo / "docs" / "superpowers" / "specs"
         specs.mkdir(parents=True)

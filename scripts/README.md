@@ -18,51 +18,11 @@ Utility scripts for development, testing, and CI of the OMG project.
 | `release-smoke.sh` | Smoke-test published or staged archives in distro containers or a native macOS runner | `./scripts/release-smoke.sh --release latest --distro all` |
 | `debt-ratchet.py` | Fail when per-file debt counts exceed the shrink-only baseline | `python3 scripts/debt-ratchet.py` |
 
----
-## debt-ratchet.py
+## Debt checks
 
-**Purpose:** Freeze technical debt so it can only shrink
+Run `make debt-check` to check the per-file baselines for debt markers and unused-code allowances. After removing debt, run `make debt-refresh` and review the decreased counts.
 
-Each ratchet counts one debt pattern per file and compares the result against a committed
-baseline in `scripts/debt-ratchets/`:
-
-- `todo-markers` — uppercase todo/fixme/hack/xxx marker tokens in maintained text, except source-inventory path values under the strict contract below.
-- `dead-code-allows` — `allow(...)`/`expect(...)` annotations for `dead_code` or `unused*`.
-
-
-Source inventory JSON must have integer `schema: 1` and a `closure` list of unique
-canonical relative paths. Every row must have exactly `path`, `mode`, `blob`,
-`bytes`, and `sha256`: paths use slash-separated ASCII filename components without
-whitespace, dot/parent components or aliases; modes are `100644`/`100755`; byte
-counts are nonnegative integers (excluding booleans/floats), with lowercase
-40/64-digit object/content hashes. Duplicate keys anywhere or an invalid row
-leave all raw markers counted. Only the exact JSON path-value span is metadata;
-identical text in messages, keys or other values remains debt. This validates
-metadata shape, not file existence, object authenticity or a repository-owner
-boundary. Comments and free work items retain the raw marker rule.
-
-A file with no baseline entry must have zero findings, so new code is born clean; a listed
-file may only shrink. The baseline was seeded from the tree as it stood when the gate
-landed, deliberately not from zero: inherited debt stays visible and frozen instead of
-blocking every change.
-
-**Usage:**
-
-```bash
-python3 scripts/debt-ratchet.py            # gate: exit 1 on any increase or new file
-python3 scripts/debt-ratchet.py --report   # list improvements since the baseline
-python3 scripts/debt-ratchet.py --refresh  # lower the floor after a cleanup
-```
-
-`--refresh` refuses to raise a count or to add a file: a baseline that can grow is not a
-gate. Exit codes follow the script conventions — 0 clean, 1 regression or refused
-refresh, 2 invalid usage, 4 malformed baseline. The gate runs unconditionally in the
-`ci.yml` quick job and through `make debt-check`; use `make debt-refresh` locally after
-removing debt.
-
----
-
-
+The [ratchet](./debt-ratchet.py) defines which occurrences count. The [inventory tests](./test_debt_inventory_spans.py) give executable examples of the path metadata exemption and its limits.
 
 ## check-perf-regression.py
 
