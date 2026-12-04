@@ -77,6 +77,7 @@ Historical changelogs, dated investigations, and audit reports describe their re
 - [Extreme Technical Review, 2026-08-31](./TECH-DEBT-REVIEW-2026-08-31.md)
 - The September 2026 security and quality plan is preserved in the [audit evidence archive](./benchmarks/agent-instruction-ablation-2026-12-04-evidence.zip) under `sources/september-audit.md`. See the [original revision](https://github.com/omg-cli/omg/tree/5b381d71460788a13af8e6edb148f99dcf7a524b) and [December review](./benchmarks/agent-instruction-ablation-2026-12-04.md).
 - [Wave-12 fleet audit plan](https://github.com/omg-cli/omg/blob/54f1ab1869d42a543a9db5168dea9af500d0d6c4/WAVE12-BLOCKERS.md)
+- [v0.1.225 security release plan](https://github.com/omg-cli/omg/blob/b59af76393babd0df77f858f1c877cfbcdc798a2/docs/superpowers/plans/2026-11-16-security-beta-batch.md) and [decision ledger](./superpowers/plans/security-beta-decisions.tsv)
 - [CLI audit handoff, 2026-11-24](https://github.com/omg-cli/omg/blob/a958392696ce17c97d7c124dee61cb01292237c6/handoff.md)
 - [Rust CI/CD best practices, 2025-2026](./ci-cd-best-practices-2025.md)
 - [CI/CD deep research, 2026-09-19](./ci-cd-deep-research-2026-09-19.md) with its raw job and source data ([jobs.csv](./ci-cd-research-2026-09-19-jobs.csv), [sources.json](./ci-cd-research-2026-09-19-sources.json))
