@@ -1,0 +1,115 @@
+"""Verify archived instruction claims against the frozen OMG source tree."""
+
+from bisect import bisect_left
+from collections import Counter, defaultdict
+import csv
+from hashlib import sha256
+import io
+import json
+from pathlib import Path
+import subprocess
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+ARCHIVE = Path(__file__).with_name("agent-instruction-ablation-2026-12-04-evidence.zip")
+REVISION = "96551830924cabbc65b023ed244963d12c6b6036"
+RECOVERY_REVISION = "6fda77ff3616037c6fbedc865261d52c786c4f73"
+
+
+def verify_spans(path, source, claims):
+    newlines = [i for i, byte in enumerate(source) if byte == 10]
+    previous_end = 0
+    for row in sorted(claims, key=lambda item: int(item["byte_start"])):
+        start, end = int(row["byte_start"]), int(row["byte_end_exclusive"])
+        if not previous_end <= start < end <= len(source):
+            raise ValueError(f"{path}: invalid or overlapping range [{start}, {end})")
+        lines = (bisect_left(newlines, start) + 1, bisect_left(newlines, end - 1) + 1)
+        if lines != (int(row["start_line"]), int(row["end_line"])):
+            raise ValueError(f"{path}: line numbers disagree with bytes [{start}, {end})")
+        expected = row.get("clause_sha256") or row["source_clause"].removeprefix("sha256:")
+        clause = source[start:end]
+        if "clause_sha256" in row:
+            clause = clause.decode("utf-8").strip().encode("utf-8")
+        if sha256(clause).hexdigest() != expected:
+            raise ValueError(f"{path}: claim digest differs for [{start}, {end})")
+        previous_end = end
+
+
+def table(archive, name):
+    return list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8")), delimiter="\t"))
+
+
+def claim_id(row):
+    return tuple(row[key] for key in ("path", "byte_start", "byte_end_exclusive", "clause_sha256"))
+
+
+def git_source(path, revision=REVISION):
+    return subprocess.check_output(["git", "cat-file", "blob", f"{revision}:{path}"], cwd=ROOT)
+
+
+def main():
+    with zipfile.ZipFile(ARCHIVE) as archive:
+        inventory = {}
+        for row in table(archive, "inventory/frozen.tsv") + table(archive, "inventory/supplemental-sources.tsv"):
+            if row["path"] in inventory:
+                raise ValueError(f"Duplicate source inventory entry: {row['path']}")
+            inventory[row["path"]] = row
+        baseline = table(archive, "claims/baseline.tsv")
+        resolutions = table(archive, "claims/resolutions.tsv")
+        decisions = {claim_id(r): r["decision"] for r in resolutions}
+        if len(decisions) != len(resolutions) or decisions.keys() != {
+            claim_id(r) for r in baseline if r["decision"] == "unresolved"
+        }:
+            raise ValueError("Resolution keys must match the initially unresolved baseline claims")
+        by_path = defaultdict(list)
+        for row in baseline:
+            by_path[row["path"]].append(row)
+        for name in archive.namelist():
+            if name.startswith("claims/") and name.endswith(".tsv") and name not in (
+                "claims/baseline.tsv", "claims/resolutions.tsv"
+            ):
+                for row in table(archive, name):
+                    by_path[row["path"]].append(row)
+
+    bundle = json.loads(git_source("vendor/ci-coder-skills/bundle.json"))["files"]
+    checked = 0
+    unavailable = 0
+    for path, claims in sorted(by_path.items()):
+        record = inventory[path]
+        origin = record["provenance"]
+        if origin == "virtual-member":
+            container, member = path.split("!", 1)
+            if container != "vendor/ci-coder-skills/bundle.json":
+                raise ValueError(f"Unexpected skill bundle {container}")
+            source = bundle[member]["content"].encode("utf-8")
+        elif origin == f"git:{REVISION}":
+            source = git_source(path)
+        elif origin == "authored-untracked" and path == "docs/superpowers/plans/2026-11-30-advisory-assessment-pilot.md":
+            source = git_source(path, RECOVERY_REVISION)
+        elif origin in {"ignored-local", "authored-untracked"}:
+            local = (ROOT / path).resolve()
+            if not local.is_relative_to(ROOT):
+                raise ValueError(f"Unexpected local source {path}")
+            if not local.is_file():
+                print(f"Missing local source: {path} ({len(claims)} spans)")
+                unavailable += len(claims)
+                continue
+            source = local.read_bytes()
+        else:
+            raise ValueError(f"Unknown provenance for {path}: {origin}")
+        digest = sha256(source).hexdigest()
+        if len(source) != int(record["bytes"]) or digest != record["sha256"]:
+            raise ValueError(f"{path}: source differs from its frozen inventory")
+        if any(r.get("frozen_file_sha256", digest) != digest for r in claims):
+            raise ValueError(f"{path}: supplemental source digest differs")
+        verify_spans(path, source, claims)
+        checked += len(claims)
+    totals = Counter(decisions.get(claim_id(r), r["decision"]) for r in baseline)
+    print("Baseline decisions:", json.dumps(totals, sort_keys=True))
+    print(f"Verified {checked} claim spans. Unavailable local spans: {unavailable}.")
+    return 1 if unavailable else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -41,6 +41,10 @@ The [development scripts guide](../../scripts/README.md) shrank from 22,140 to 6
 
 ## Claim classification
 
+Run `python docs/benchmarks/verify-instruction-claims.py` from a checkout containing the frozen history to reproduce the ledger counts. The [claim verifier](./verify-instruction-claims.py) checks source sizes and hashes, byte ranges, line numbers, overlap and resolution keys. Baseline clause hashes use trimmed UTF-8 text. Supplemental hashes use the exact bytes. Two generated files cited by supplemental claims have separate entries in `inventory/supplemental-sources.tsv`.
+
+Of the 12,184 recorded spans, 12,176 can be checked from Git, including the advisory plan preserved in recovery commit `6fda77ff3616037c6fbedc865261d52c786c4f73`. Eight spans require the original ignored schedule file. The verifier reports those as unavailable on a checkout without that file and returns a nonzero status. All 12,184 matched in the originating workspace.
+
 Each of the 11,473 baseline source spans has a classification record joined by file and exact byte range. The review verified the source hashes and offsets. Some large skill families used rules-assisted classification and sampled semantic checks. A follow-up examined all 308 initially unresolved spans against the owning source, available tests or corresponding guidance. Together with the QEMU selection and release-gate checks, it resolved 304 classifications. In the evidence archive, `claims/resolutions.tsv` supplies the latest decision and rationale for those 308 rows. Join it to `claims/baseline.tsv` by path, both byte offsets and clause SHA-256.
 
 | Decision | Source spans |
