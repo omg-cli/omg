@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { codingPolicySha256, instructionManifest } from "../src/instruction-profiles";
 import { test } from "bun:test";
 import { Session } from "@opencode/schema/session";
 import { parseCodingRequest, operationIdentity } from "../src/request";
@@ -64,7 +65,7 @@ test("publisher independently admits cloud plan identity, runtime, skills and ac
         id = operationIdentity(request);
 
     const policy = {
-        bundleSha256: "b".repeat(64),
+        bundleSha256: codingPolicySha256,
         imageDigest: `sha256:${"c".repeat(64)}`,
         verifierRevision: "d".repeat(40),
     };
@@ -79,18 +80,18 @@ test("publisher independently admits cloud plan identity, runtime, skills and ac
         status: "done",
         initialOperation: { operationId: id, status: "done" },
         runtime: {
-            ...policy,
+            ...policy, profile: "full", instructionSha256: instructionManifest.full,
             model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
             reasoningEffort: "low",
         },
         skillsDelivery: {
-            bundleSha256: policy.bundleSha256,
+            profile: "full", bundleSha256: instructionManifest.full,
             sessionId: "ses_fixture",
         },
         result: {
             calls: 4,
             sessionId: "ses_fixture",
-            skillBundleSha256: policy.bundleSha256,
+            skillBundleSha256: instructionManifest.full,
             reads: [
                 { path: "Cargo.toml", start: 1, end: 3 },
                 { path: "Cargo.lock", start: 3, end: 6 },

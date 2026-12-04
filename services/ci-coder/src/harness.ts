@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { createHash } from "node:crypto";
 import { Lifecycle } from "agents/lifecycle";
 import { OpenCodeHarness } from "agents/harness/opencode";
 import { createAI } from "agents/models/opencode";
@@ -12,13 +13,13 @@ import {
   parseCodingRequest,
   type CodingRequest,
 } from "./request.js";
-import { createRequiredSkillsPlugin, requiredSkillsManifest } from "./skills.js";
+import { createRequiredSkillsPlugin } from "./skills.js";
+import { instructionProfile } from "./instruction-profiles.js";
 import { createCodingTools, readCodingResult, pollCodingVerification, updateCodingResult, continueCodingVerification, startCodingVerificationHandoff, continueCodingDiagnosis } from "./tools.js";
 import {
   CODING_MODEL,
   codingRuntimeIdentity,
   assertRuntimeIdentity,
-  parseRuntimeIdentity,
   retryDecision,
   diagnosticFailureMetadata,
   diagnosticHistory,
@@ -30,11 +31,13 @@ export class Coder extends DurableObject<Env> {
   private readonly harness = new OpenCodeHarness({
     opencode: async ({ storage }) => {
       const {OpenCodeWorkerd}=await import("@opencode/sdk/workerd");
-      const skills = await createRequiredSkillsPlugin();
-      const maxTokens = parseCodingRequest(await this.ctx.storage.get("request")).diagnosisTask ? 24000 : 6000;
-      const runtime = codingRuntimeIdentity(this.env, skills.bundleSha256);
+      const request = parseCodingRequest(await this.ctx.storage.get("request"));
+
+      if (this.ctx.id.name !== operationIdentity(request)) throw new Error("Operation instruction policy changed");
+      const skills = await createRequiredSkillsPlugin(undefined, instructionProfile(request));
+      const maxTokens = request.diagnosisTask ? 24000 : 6000;
+      const runtime = codingRuntimeIdentity(this.env, skills.profile);
       assertRuntimeIdentity(await this.ctx.storage.get<string>("runtime-identity"), runtime);
-      await this.ctx.storage.put("runtime-identity", JSON.stringify(runtime));
 
       const policy = Plugin.define({
         id: "omg-coding-runtime-policy",
@@ -110,7 +113,14 @@ export class Coder extends DurableObject<Env> {
       if (previous && JSON.stringify(parseCodingRequest(previous)) !== JSON.stringify(request))
         return true;
 
-      if (!previous) await storage.put("request", request);
+      const runtime = codingRuntimeIdentity(this.env, instructionProfile(request));
+
+      if (previous) {
+        assertRuntimeIdentity(await storage.get<string>("runtime-identity"), runtime);
+      } else {
+        await storage.put("runtime-identity", JSON.stringify(runtime));
+        await storage.put("request", request);
+      }
 
       return false;
     });
@@ -155,10 +165,6 @@ export class Coder extends DurableObject<Env> {
 
     const state = await readCodingResult(this.ctx.storage);
 
-    const pending = (await this.harness.pending()).find(
-      (operation) => operation.operationId === id || operation.session === state.sessionId,
-    );
-
     const identity = {
       id,
       repository: request.repository,
@@ -168,16 +174,33 @@ export class Coder extends DurableObject<Env> {
       attempt: request.attempt,
     };
 
+    if (id !== operationIdentity(request)) return {
+      ...identity, status: "incompatible", reason: "Operation uses an earlier instruction policy",
+      runtime: JSON.parse((await this.ctx.storage.get<string>("runtime-identity")) ?? "null"),
+      skillsDelivery: await this.ctx.storage.get("skills-delivery"), result: null,
+      historical: {
+        sessionId: state.sessionId,
+        skillBundleSha256: state.skillBundleSha256,
+        job: state.verificationJob && { id: state.verificationJob.id, status: state.verificationJob.status },
+        handoffStatus: state.verificationHandoff?.status,
+        verification: state.verification && {
+          id: state.verification.id, proposalSha256: state.verification.proposalSha256,
+          receiptSha256: createHash("sha256").update(JSON.stringify(state.verification.receipt)).digest("hex"),
+        },
+      },
+    };
+
+    const runtime = codingRuntimeIdentity(this.env, instructionProfile(request));
+    assertRuntimeIdentity(await this.ctx.storage.get<string>("runtime-identity"), runtime);
+
+    const pending = (await this.harness.pending()).find(
+      (operation) => operation.operationId === id || operation.session === state.sessionId,
+    );
+
     if (pending) return { ...identity, status: pending.status };
     const initialOutcome = await this.harness.wait(id);
 
     if (diagnosisHistory) {
-      const runtime = parseRuntimeIdentity(
-        (await this.ctx.storage.get<string>("runtime-identity")) ?? "null",
-      );
-
-      assertRuntimeIdentity(JSON.stringify(runtime), codingRuntimeIdentity(this.env, requiredSkillsManifest.bundleSha256));
-
       return {
         ...identity,
         status: initialOutcome.status,
@@ -212,12 +235,6 @@ export class Coder extends DurableObject<Env> {
     }
 
     let continuation;
-
-    const runtime = parseRuntimeIdentity(
-      (await this.ctx.storage.get<string>("runtime-identity")) ?? "null",
-    );
-
-    assertRuntimeIdentity(JSON.stringify(runtime), codingRuntimeIdentity(this.env, requiredSkillsManifest.bundleSha256));
 
     const job = await pollCodingVerification({
       getRequest: () => this.getRequest(), env: this.env,

@@ -7,9 +7,25 @@ const { Coder } = await import("../src/harness.ts");
 
 const { codingRuntimeIdentity } = await import("../src/runtime.ts");
 
-const { requiredSkillsManifest } = await import("../src/skills.ts");
 
 const { operationIdentity, parseCodingRequest } = await import("../src/request.ts");
+
+const { createRequiredSkillsPlugin } = await import("../src/skills.ts");
+
+const { createCodingTools } = await import("../src/tools.ts");
+
+test("the SDK tool transform exposes registry reads only for the full profile", async () => {
+  for (const profile of ["repair", "full"]) {
+    const skills = await createRequiredSkillsPlugin(undefined, profile);
+    const tools = [];
+    const plugin = createCodingTools({ skills });
+    await plugin.setup({ tool: { async transform(register) {
+      register({ list: () => [], add: entry => tools.push(entry.name) });
+    } } });
+    expect(tools.includes("read_skill")).toBe(profile === "full");
+    expect(tools).toContain("read_source");
+  }
+});
 
 function fixture() {
   const content = "export const value = 1;\n";
@@ -29,7 +45,7 @@ function fixture() {
     CI_SERVICE: { fetch() { throw new Error("unexpected verifier request"); } } };
 
   const calls = [];
-  const runtime = codingRuntimeIdentity(env, requiredSkillsManifest.bundleSha256);
+  const runtime = codingRuntimeIdentity(env, "full");
   const values = new Map([["request", request], ["runtime-identity", JSON.stringify(runtime)]]);
 
   const host = Object.assign(Object.create(Coder.prototype), {
@@ -71,10 +87,55 @@ test("actual Coder status reads terminal diagnostic history without model, stora
   expect(result).not.toHaveProperty("reason");
 });
 
-test("actual Coder history read rejects runtime drift before reading the transcript", async () => {
-  const { host, calls, id, values } = fixture();
+test("an earlier named operation returns historical provenance without resuming work", async () => {
+  const { host, values, calls, id } = fixture();
+  host.ctx.id.name = id.replace(/-s-[a-f0-9]+$/, "-s-" + "1".repeat(64));
+  const runtime = { bundleSha256: "b".repeat(64), model: "historical" };
+  const delivery = { bundleSha256: runtime.bundleSha256, sessionId: "ses_old" };
+  values.set("runtime-identity", JSON.stringify(runtime));
+  values.set("skills-delivery", delivery);
+  const receipt = { checks: ["pass"], privateField: "do not expose" };
+  values.set("coding-result", { calls: 2, reads: [], verifiedDigests: [], sessionId: delivery.sessionId,
+    skillBundleSha256: runtime.bundleSha256, verification: { id: "old-job", proposalSha256: "c".repeat(64), receipt } });
+  const response = await host.status();
+  expect(response.status).toBe("incompatible");
+  expect(response.runtime).toEqual(runtime);
+  expect(response.skillsDelivery).toEqual(delivery);
+  expect(response.result).toBeNull();
+  expect(response.historical.verification).toEqual({ id: "old-job", proposalSha256: "c".repeat(64),
+    receiptSha256: createHash("sha256").update(JSON.stringify(receipt)).digest("hex") });
+  expect(JSON.stringify(response)).not.toContain("do not expose");
+  expect(calls).toEqual([]);
+});
+
+test("start pins the runtime with the request before submission and rejects an incompatible retry", async () => {
+  const { host, values, id } = fixture();
+  const request = values.get("request");
+  values.clear();
+  host.ctx.storage.transaction = async run => run({
+    get: async key => values.get(key),
+    put: async (key, value) => { values.set(key, value); },
+  });
+  let submits = 0;
+  host.harness.submit = async () => {
+    expect(values.get("request")).toEqual(request);
+    expect(JSON.parse(values.get("runtime-identity")).profile).toBe("full");
+    submits++;
+
+    return { accepted: true };
+  };
+
+  expect(await host.start(request)).toEqual({ id, accepted: true });
+  const saved = JSON.parse(values.get("runtime-identity"));
+  values.set("runtime-identity", JSON.stringify({ ...saved, instructionSha256: "f".repeat(64) }));
+  await expect(host.start(request)).rejects.toThrow("runtime identity changed");
+  expect(submits).toBe(1);
+});
+
+test("actual Coder rejects runtime drift before waiting on or continuing an operation", async () => {
+  const { host, calls, values } = fixture();
   const runtime = JSON.parse(values.get("runtime-identity"));
   values.set("runtime-identity", JSON.stringify({ ...runtime, verifierRevision: "e".repeat(40) }));
   await expect(host.status({ diagnosisHistory: true })).rejects.toThrow("runtime identity changed");
-  expect(calls).toEqual([`wait:${id}`]);
+  expect(calls).toEqual([]);
 });

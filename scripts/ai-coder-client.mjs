@@ -2,6 +2,7 @@ import { createTestAuditProposal } from "../services/ci-coder/src/test-audit.ts"
 import { proposalDigest } from "./ai-review-publication.mjs";
 import { operationIdentity } from "../services/ci-coder/src/request.ts";
 import { Schema } from "effect";
+import { codingPolicySha256, instructionManifest, instructionProfile } from "../services/ci-coder/src/instruction-profiles.ts";
 
 export async function readCoderNoRepairDiagnostic(readHistory,request) {
     try {return coderNoRepairDiagnostic(await readHistory(),request);}
@@ -26,7 +27,7 @@ export function coderNoRepairDiagnostic(response,request) {
 export function coderEndpoint(config) {
     if (
         config.endpoint !== "https://omg-ci-coder.latham.workers.dev/" ||
-        !/^[a-f0-9]{64}$/.test(config.bundleSha256)
+        config.bundleSha256 !== codingPolicySha256
     )
         throw new Error("Trusted coding endpoint and mandatory skill bundle are required.");
 
@@ -45,19 +46,24 @@ export function admitCoderResult(response, request, policy) {
     const runtime = response.runtime;
     const state = response.result;
     const delivery = response.skillsDelivery;
+    const profile = instructionProfile(request);
+    const contentSha256 = instructionManifest[profile];
 
     if (
         !runtime ||
         !state ||
         !delivery ||
-        !/^[a-f0-9]{64}$/.test(policy.bundleSha256) ||
+        policy.bundleSha256 !== codingPolicySha256 ||
         runtime.bundleSha256 !== policy.bundleSha256 ||
+        runtime.profile !== profile ||
+        runtime.instructionSha256 !== contentSha256 ||
         runtime.imageDigest !== policy.imageDigest ||
         runtime.verifierRevision !== policy.verifierRevision ||
         runtime.model !== "@cf/deepseek-ai/deepseek-v4.1-flash-1017" ||
         runtime.reasoningEffort !== "low" ||
-        delivery.bundleSha256 !== policy.bundleSha256 ||
-        state.skillBundleSha256 !== policy.bundleSha256 ||
+        delivery.profile !== profile ||
+        delivery.bundleSha256 !== contentSha256 ||
+        state.skillBundleSha256 !== contentSha256 ||
         !Schema.is(Schema.String)(delivery.sessionId) ||
         !delivery.sessionId ||
         state.sessionId !== delivery.sessionId ||

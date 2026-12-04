@@ -8,6 +8,7 @@ import {
     operationIdentity,
 } from "../services/ci-coder/src/request.ts";
 import { admitDependencyResult } from "../services/ci-coder/src/dependency.ts";
+import { codingPolicySha256 } from "../services/ci-coder/src/instruction-profiles.ts";
 
 const repository = "omg-cli/omg",
     coder = "https://omg-ci-coder.latham.workers.dev";
@@ -420,8 +421,11 @@ async function cloud(route, body) {
 }
 
 function policy() {
+    const bundleSha256 = process.env.OMG_CI_CODER_SKILL_BUNDLE_SHA256;
+    assert.ok(bundleSha256 === codingPolicySha256, "Protected coder policy differs from the controller");
+
     return {
-        bundleSha256: process.env.OMG_CI_CODER_SKILL_BUNDLE_SHA256,
+        bundleSha256,
         imageDigest: process.env.OMG_CI_IMAGE_DIGEST,
         verifierRevision: process.env.OMG_CI_VERIFIER_REVISION,
     };
@@ -566,6 +570,7 @@ async function verify(root) {
         const id = operationIdentity(request);
         await save(root, "request.json", request);
         await save(root, "registry.json", index);
+        const expectedPolicy = policy();
         const started = await cloud("/operations", request);
         assert.equal(started.id, id);
         const deadline = Date.now() + 10 * 60 * 1000;
@@ -585,7 +590,7 @@ async function verify(root) {
         }
 
         await save(root, "cloud-result.json", state);
-        const plan = admitDependencyResult(state, request, id, policy());
+        const plan = admitDependencyResult(state, request, id, expectedPolicy);
 
         for (const update of plan.updates) {
             const result = command(
@@ -715,8 +720,10 @@ async function readmit(root) {
     assert.equal(operationIdentity(request), receipt.id);
     assert.equal(hash(json(request)), receipt.requestSha256);
 
+    const expectedPolicy = policy();
+
     const state = await cloud(`/operations/${receipt.id}`),
-        plan = admitDependencyResult(state, request, receipt.id, policy());
+        plan = admitDependencyResult(state, request, receipt.id, expectedPolicy);
 
     assert.equal(hash(json(plan)), receipt.planSha256);
 

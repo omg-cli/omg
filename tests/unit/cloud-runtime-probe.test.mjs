@@ -8,10 +8,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { admitHold, admitCoder, helperOutput, probeIdentity } from "../../scripts/cloud-runtime-probe.mjs";
 import { planIdentity } from "../../services/cloud-ci/runner/plan.mjs";
+import { codingPolicySha256 as bundle, instructionManifest } from "../../services/ci-coder/src/instruction-profiles.ts";
 
 const sha = "a".repeat(40);
 
-const bundle = "b".repeat(64);
+const full = instructionManifest.full;
 
 const image = `sha256:${"c".repeat(64)}`;
 
@@ -70,6 +71,44 @@ test("operator workflow reuses one private writer and cannot enter portable or p
   assert.equal(workflow.concurrency["cancel-in-progress"], false);
 });
 
+test("each private config writer rejects a mismatched protected coder policy before writing", async () => {
+  let checked = 0;
+
+  for (const file of ["ai-review", "cloud-ci"]) {
+    const workflow = Bun.YAML.parse(await Bun.file(new URL(`../../.github/workflows/${file}.yml`, import.meta.url)).text());
+
+    for (const job of Object.values(workflow.jobs)) {
+      const writer = job.steps?.find(step => step.name === "Create private OMG service configuration");
+
+      if (!writer) continue;
+      const root = await mkdtemp(path.join(tmpdir(), "omg-pin-writer-"));
+
+      try {
+        const script = writer.run.match(/bun run - <<'JS'\n([\s\S]+)\nJS/)[1];
+
+        const runWriter = pin => Bun.spawnSync([process.execPath, "run", "-"], { stdin: Buffer.from(script), cwd: repo,
+          env: { ...process.env, HOME: root, USERPROFILE: root, OMG_CI_API_TOKEN: "a".repeat(40),
+            OMG_CI_INSPECTOR_TOKEN: "b".repeat(40), OMG_CI_CODER_TOKEN: "c".repeat(40),
+            OMG_CI_IMAGE_DIGEST: image, OMG_CI_VERIFIER_REVISION: verifier, OMG_CI_AUDIT_RENEWAL: "",
+            OMG_CI_CODER_SKILL_BUNDLE_SHA256: pin } });
+
+        const result = runWriter("f".repeat(64));
+        assert.notEqual(result.exitCode, 0);
+        assert.match(result.stderr.toString(), /immutable OMG deployment pins/);
+        assert.equal(await Bun.file(path.join(root, "ci", "omg-ci-coder.token")).exists(), false);
+        assert.equal(runWriter(bundle).exitCode, 0);
+        const coder = await Bun.file(path.join(root, "ci", "omg-ci-coder.json")).json();
+        assert.equal(coder.bundleSha256, bundle);
+        checked++;
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  }
+
+  assert.equal(checked, 3);
+});
+
 function activeHold() {
   const now = Date.parse("2026-11-09T23:30:00Z");
 
@@ -104,13 +143,16 @@ test("configured concurrency groups and a queued or expired step cannot imperson
 
 test("coder policy admission binds explicit safe scalars to protected runtime pins", () => {
   const receipt = { id: `cl-42-1-${sha}-s-${"e".repeat(64)}`, sha, freshAccepted: true, readOnly: true,
-    runtime: { model, reasoningEffort: "low", imageDigest: image, verifierRevision: verifier, bundleSha256: bundle },
-    delivery: { sessionId: "ses_fixture", bundleSha256: bundle }, calls: 1, reads: [{ path: "src/lib.rs", start: 1, end: 1 }],
+    runtime: { model, reasoningEffort: "low", imageDigest: image, verifierRevision: verifier, bundleSha256: bundle,
+      profile: "full", instructionSha256: full },
+    delivery: { sessionId: "ses_fixture", bundleSha256: full, profile: "full" }, calls: 1, reads: [{ path: "src/lib.rs", start: 1, end: 1 }],
     inference: "real-worker", productAcceptance: false };
 
   assert.equal(admitCoder(receipt, identity, { imageDigest: image, verifierRevision: verifier }, { bundleSha256: bundle }).freshAccepted, true);
 
   for (const corrupt of [value => { value.freshAccepted = false; }, value => { value.runtime.bundleSha256 = "f".repeat(64); },
+    value => { value.runtime.profile = "repair"; }, value => { value.delivery.profile = "repair"; },
+    value => { value.runtime.instructionSha256 = "f".repeat(64); }, value => { value.delivery.bundleSha256 = bundle; },
     value => { value.runtime.imageDigest = `sha256:${"f".repeat(64)}`; }, value => { value.reads[0].path = "../private.token"; }]) {
     const value = structuredClone(receipt);
     corrupt(value);
@@ -163,14 +205,15 @@ async function helperCase(scenario = "valid", mutationField) {
       const actualBundle = scenario === "wrong-bundle" ? "f".repeat(64) : bundle;
 
       const result = { calls: 1, reads: [{ path: "src/lib.rs", start: 1, end: 1, privateField: secret }], verifiedDigests: [],
-        sessionId: "ses_fixture", skillBundleSha256: actualBundle };
+        sessionId: "ses_fixture", skillBundleSha256: full };
 
       if (mutationField === "verifiedDigests") result.verifiedDigests.push("e".repeat(64));
       else if (mutationField) result[mutationField] = scenario === "null-mutation" ? null : { privateField: secret };
 
       return Response.json({ id: operationIdentity(submitted), sha: sourceSha, status: "done", result,
-        runtime: { model, reasoningEffort: "low", bundleSha256: actualBundle, imageDigest: image, verifierRevision: verifier, privateField: secret },
-        skillsDelivery: { bundleSha256: actualBundle, sessionId: "ses_fixture", privateField: secret } });
+        runtime: { model, reasoningEffort: "low", bundleSha256: actualBundle, profile: "full", instructionSha256: full,
+          imageDigest: image, verifierRevision: verifier, privateField: secret },
+        skillsDelivery: { profile: "full", bundleSha256: full, sessionId: "ses_fixture", privateField: secret } });
     }
 
     return new Response("fixture route rejected", { status: 404 });
@@ -225,7 +268,7 @@ test("actual helper child sends enforced read-only request and outputs only safe
   const output = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
   assert.equal(output.freshAccepted, true);
   assert.equal(output.readOnly, true);
-  assert.deepEqual(output.delivery, { sessionId: "ses_fixture", bundleSha256: bundle });
+  assert.deepEqual(output.delivery, { sessionId: "ses_fixture", bundleSha256: full, profile: "full" });
   assert.deepEqual(output.reads, [{ path: "src/lib.rs", start: 1, end: 1 }]);
   assert.equal(JSON.stringify(output).includes("privateField"), false);
 }, 30000);
@@ -320,9 +363,10 @@ async function operatorCase(scenario = "valid", mode = "run") {
     if (service === "omg-ci-coder" && submitted && route === `/operations/${operationIdentity(submitted)}`) {
       return Response.json({ id: operationIdentity(submitted), sha: sourceSha, status: "done",
         result: { calls: 1, reads: [{ path: "src/lib.rs", start: 1, end: 1 }], verifiedDigests: [],
-          sessionId: "ses_fixture", skillBundleSha256: bundle },
-        runtime: { model, reasoningEffort: "low", imageDigest: image, verifierRevision: verifier, bundleSha256: bundle },
-        skillsDelivery: { bundleSha256: bundle, sessionId: "ses_fixture" } });
+          sessionId: "ses_fixture", skillBundleSha256: full },
+        runtime: { model, reasoningEffort: "low", imageDigest: image, verifierRevision: verifier, bundleSha256: bundle,
+          profile: "full", instructionSha256: full },
+        skillsDelivery: { profile: "full", bundleSha256: full, sessionId: "ses_fixture" } });
     }
 
     if (service === "omg-ci-inspector" && route === "/inspect" && request.method === "POST") {

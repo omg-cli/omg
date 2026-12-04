@@ -720,7 +720,9 @@ export function createCodingTools(
         editor.add({ name: "read_context", ...actions.read_context });
         editor.add({ name: "read_source", ...actions.read_source });
         editor.add({ name: "find_source", ...actions.find_source });
-        editor.add({ name: "read_skill", ...actions.read_skill });
+
+        if (options.skills.profile === "full")
+          editor.add({ name: "read_skill", ...actions.read_skill });
         editor.add({ name: "propose_fix", ...actions.propose_fix });
         editor.add({ name: "propose_dependency_updates", ...actions.propose_dependency_updates });
         editor.add({ name: "propose_test_strengthening", ...actions.propose_test_strengthening });

@@ -12,6 +12,35 @@ import bundle from "../../../vendor/ci-coder-skills/bundle.json";
 
 const sourceBundle: SkillBundle = bundle;
 
+test("ordinary repair hooks inject only the winning root and issue a content-bound receipt", async () => {
+  const skills = await createRequiredSkillsPlugin(sourceBundle, "repair");
+  const expected = "Use the existing checkout. Create worktrees only on explicit request. Preserve dirty or unmerged work and owner data. Verify changes with the narrowest relevant check.\n";
+  const sessionID = Session.ID.create();
+  const kinds: string[] = [];
+
+  const context: Parameters<typeof skills.plugin.setup>[0] = {
+    skill: { async transform() { throw new Error("Repair must not register optional skills"); } },
+    session: {
+      async hook(kind) {
+        kinds.push(kind);
+
+        return { async dispose() {} };
+      },
+    },
+  };
+
+  const dispose = await skills.plugin.setup(context);
+  assert.deepEqual(kinds, ["context", "compaction", "generate"]);
+  const input: Parameters<typeof skills.contextHook>[0] = { sessionID, system: [] };
+  skills.contextHook(input);
+  assert.deepEqual(input.system, [{ type: "text", text: expected }]);
+  assert.throws(() => skills.read("rust/SKILL.md"));
+  assert.deepEqual(skills.assertDelivered(sessionID), {
+    profile: "repair", bundleSha256: "1d154bdc8558f2f56aedf7cb94b9a70f9640832105153bb4e63dc5733243b875", sessionId: sessionID,
+  });
+  await dispose();
+});
+
 test("Rust async guidance is mandatory in each SDK context hook and its reference is readable", async () => {
   const skills = await createRequiredSkillsPlugin();
   assert(sourceBundle.required.includes("rust-async/SKILL.md"));
@@ -135,7 +164,7 @@ test("model acknowledgement cannot replace server delivery and every continuatio
 
     for (const id of sourceBundle.required) assert(text.includes(sourceBundle.files[id].content));
     assert.deepEqual(skills.assertDelivered(sessionID), {
-      bundleSha256: bundle.bundleSha256,
+      profile: "full", bundleSha256: "4c137ca7f487f0b917dab30651f4b5d6a09c4635592e4038f107d9e5b35eee61",
       sessionId: sessionID,
     });
   }

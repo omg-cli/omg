@@ -3,6 +3,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session";
 import { Skill } from "@opencode/schema/skill";
 import { Schema } from "effect";
 import bundledSkills from "../../../vendor/ci-coder-skills/bundle.json";
+import { instructionManifest, repairInstructions, type InstructionProfile } from "./instruction-profiles.js";
 
 export type SkillBundle = {
   version: number;
@@ -38,12 +39,6 @@ const digest = async (value: string) =>
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 
-export const requiredSkillsManifest = Object.freeze({
-  bundleSha256: bundledSkills.bundleSha256,
-  packages: Object.freeze({ ...bundledSkills.packages }),
-  required: Object.freeze([...required]),
-});
-
 type SkillContext = Pick<SessionContext, "sessionID" | "system">;
 
 type ContextKind = "context" | "compaction" | "generate";
@@ -71,7 +66,7 @@ export async function assertRequiredSkillsBundle(bundle: SkillBundle = bundledSk
     bundle.packages["rust-async"] !== "156b7a5e7a8b93642628a339ee4039c925b34c7f" ||
     bundle.packages.tdd !== "6.4.2" ||
     JSON.stringify(bundle.required) !== JSON.stringify(required) ||
-    bundle.bundleSha256 !== bundledSkills.bundleSha256
+    bundle.bundleSha256 !== instructionManifest.registrySha256
   )
     throw new Error("Required skill policy differs from the pinned bundle");
 
@@ -107,14 +102,19 @@ export async function assertRequiredSkillsBundle(bundle: SkillBundle = bundledSk
     throw new Error("Skill manifest hash mismatch");
 }
 
-export async function createRequiredSkillsPlugin(bundle: SkillBundle = bundledSkills) {
-  const snapshot: SkillBundle = structuredClone(bundle);
-  await assertRequiredSkillsBundle(snapshot);
+export async function createRequiredSkillsPlugin(bundle: SkillBundle = bundledSkills, profile: InstructionProfile = "full") {
+  const snapshot = profile === "full" ? structuredClone(bundle) : undefined;
+
+  if (snapshot) await assertRequiredSkillsBundle(snapshot);
   const delivered = new Set<string>();
 
-  const injectedText =
+  const injectedText = snapshot ?
     "Required coding skills are automatically active. Apply the Workerd adapter when platform-specific instructions differ.\n\n" +
-    snapshot.required.map((id) => `--- ${id} ---\n${snapshot.files[id].content}`).join("\n\n");
+    snapshot.required.map((id) => `--- ${id} ---\n${snapshot.files[id].content}`).join("\n\n") : repairInstructions;
+
+  const instructionSha256 = await digest(injectedText);
+
+  if (instructionSha256 !== instructionManifest[profile]) throw new Error("Instruction content differs from policy");
 
   const contextHook = (context: Pick<SessionContext, "sessionID" | "system">) => {
     context.system.unshift({ type: "text", text: injectedText });
@@ -127,8 +127,10 @@ export async function createRequiredSkillsPlugin(bundle: SkillBundle = bundledSk
       skill: Pick<Plugin.Context["skill"], "transform">;
       session: Pick<Plugin.Context["session"], "hook">;
     }) {
-      const registrations = [
-        await context.skill.transform((editor) => {
+      const registrations = await registerRequiredSkillContexts(context.session.hook, contextHook);
+
+      if (snapshot)
+        registrations.push(await context.skill.transform((editor) => {
           for (const [index, id] of required.filter((id) => id !== "workerd/ADAPTER.md").entries())
             editor.add(
               Schema.decodeUnknownSync(Skill.Info)({
@@ -140,9 +142,7 @@ export async function createRequiredSkillsPlugin(bundle: SkillBundle = bundledSk
                 content: snapshot.files[id].content,
               }),
             );
-        }),
-        ...(await registerRequiredSkillContexts(context.session.hook, contextHook)),
-      ];
+        }));
 
       return async () => {
         for (const registration of registrations) await registration.dispose();
@@ -153,17 +153,19 @@ export async function createRequiredSkillsPlugin(bundle: SkillBundle = bundledSk
 
   return {
     plugin,
-    bundleSha256: snapshot.bundleSha256,
+    profile,
     assertDelivered(sessionId?: string) {
       const id = sessionId ?? (delivered.size === 1 ? delivered.values().next().value : undefined);
 
       if (!id || !delivered.has(id))
         throw new Error("Mandatory skill bundle has not been delivered to this session");
 
-      return { bundleSha256: snapshot.bundleSha256, sessionId: id };
+      return { profile, bundleSha256: instructionSha256, sessionId: id };
     },
     contextHook,
     read(id: string, from?: string) {
+      if (!snapshot) throw new Error("Skill registry is unavailable for ordinary repair");
+
       if (
         !id ||
         id.startsWith("/") ||

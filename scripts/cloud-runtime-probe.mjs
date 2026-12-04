@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { codingPolicySha256, instructionManifest } from "../services/ci-coder/src/instruction-profiles.ts";
 
 const repository = "omg-cli/omg";
 
@@ -122,8 +123,9 @@ export function admitCoder(receipt, identity, ci, coder) {
   const runtime = receipt.runtime;
   check(runtime?.model === model && runtime.reasoningEffort === "low" &&
     runtime.imageDigest === ci.imageDigest && runtime.verifierRevision === ci.verifierRevision &&
-    runtime.bundleSha256 === coder.bundleSha256 && hex64(runtime.bundleSha256), "Coder probe runtime policy differs");
-  check(receipt.delivery?.bundleSha256 === coder.bundleSha256 &&
+    coder.bundleSha256 === codingPolicySha256 && runtime.bundleSha256 === coder.bundleSha256 &&
+    runtime.profile === "full" && runtime.instructionSha256 === instructionManifest.full, "Coder probe runtime policy differs");
+  check(receipt.delivery?.profile === runtime.profile && receipt.delivery.bundleSha256 === runtime.instructionSha256 &&
     typeof receipt.delivery.sessionId === "string" && /^ses_[A-Za-z0-9_-]{1,200}$/.test(receipt.delivery.sessionId),
     "Coder probe skill delivery differs");
   check(Number.isInteger(receipt.calls) && receipt.calls > 0 && receipt.calls <= 96 &&
@@ -137,8 +139,9 @@ export function admitCoder(receipt, identity, ci, coder) {
   });
 
   return { id: receipt.id, sha: identity.controller, freshAccepted: true, readOnly: true,
-    runtime: { model, reasoningEffort: "low", imageDigest: ci.imageDigest, verifierRevision: ci.verifierRevision, bundleSha256: coder.bundleSha256 },
-    delivery: { sessionId: receipt.delivery.sessionId, bundleSha256: coder.bundleSha256 }, calls: receipt.calls, reads };
+    runtime: { model, reasoningEffort: "low", imageDigest: ci.imageDigest, verifierRevision: ci.verifierRevision,
+      bundleSha256: coder.bundleSha256, profile: runtime.profile, instructionSha256: runtime.instructionSha256 },
+    delivery: { sessionId: receipt.delivery.sessionId, profile: runtime.profile, bundleSha256: runtime.instructionSha256 }, calls: receipt.calls, reads };
 }
 
 export function helperOutput(stdout, identity) {
@@ -179,7 +182,7 @@ async function main() {
   const initialHold = await hold(identity, 1_200_000);
   const [ci, coder, inspector] = await Promise.all([service("omg-cloud-ci"), service("omg-ci-coder"), service("omg-ci-inspector")]);
   check(/^sha256:[a-f0-9]{64}$/.test(ci.config.imageDigest ?? "") && hex40(ci.config.verifierRevision) &&
-    hex64(coder.config.bundleSha256), "Probe expected runtime policy is malformed");
+    coder.config.bundleSha256 === codingPolicySha256, "Probe expected runtime policy differs");
   const { admitCloudCiRuntime } = await import("./cloud-ci-evidence.mjs");
   admitCloudCiRuntime(await json(`${ci.config.endpoint}health`, { headers: ci.headers }, 8192, 30000));
   await hold(identity, 1_200_000);

@@ -1,3 +1,4 @@
+import { codingPolicySha256, instructionManifest, instructionProfile } from "./instruction-profiles.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { dependencyTaskSchema, dependencyLockRange } from "./dependency";
@@ -129,9 +130,14 @@ export type CodingRequest = z.infer<typeof codingRequestSchema>;
 export const parseCodingRequest = codingRequestSchema.parse.bind(codingRequestSchema);
 
 export const operationIdentity = (request: CodingRequest) => {
+  const profile = instructionProfile(request);
+
   const digest = createHash("sha256")
     .update(
       JSON.stringify({
+        policy: codingPolicySha256,
+        profile,
+        instructionSha256: instructionManifest[profile],
         source: request.source,
         hypothesis: request.hypothesis ?? null,
         candidateIndex: request.candidateIndex ?? null,
@@ -191,7 +197,7 @@ async function isAuthorized(request: Request, secret: string) {
 export async function handleCoderRequest(
   request: Request,
   env: ApiBindings,
-  assertReady: () => void | Promise<void>,
+  assertReady: (request: CodingRequest) => void | Promise<void>,
 ): Promise<Response> {
   if (!(await isAuthorized(request, env.CODER_API_TOKEN)))
     return respond({ error: "Unauthorized" }, 401);
@@ -247,7 +253,7 @@ export async function handleCoderRequest(
 
       if(input.rustContext&&!(await verifySourceBlobs({...input.source,sourceFiles:input.rustContext})))
         return respond({error:"Rust API context blob hash mismatch"},400);
-      await assertReady();
+      await assertReady(input);
       const id = operationIdentity(input);
       const result = await env.CODER.getByName(id).start(input);
 

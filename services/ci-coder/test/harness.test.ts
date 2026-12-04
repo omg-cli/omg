@@ -13,7 +13,7 @@ test("the coding consumer uses the CI worker's exact image and verifier", () => 
     config.parse(Bun.JSONC.parse(readFileSync(new URL(path, import.meta.url), "utf8"))).vars,
   );
 
-  const runtime = codingRuntimeIdentity({ ...coder, CI_API_TOKEN: "x".repeat(32) }, "a".repeat(64));
+  const runtime = codingRuntimeIdentity({ ...coder, CI_API_TOKEN: "x".repeat(32) }, "repair");
   expect({ image: runtime.imageDigest, verifier: runtime.verifierRevision }).toEqual({
     image: worker.CI_IMAGE_DIGEST, verifier: worker.CI_VERIFIER_REVISION,
   });
@@ -26,7 +26,7 @@ test("a durable coding operation cannot silently change verifier or mandatory sk
     CI_API_TOKEN: "x".repeat(32),
   };
 
-  const identity = codingRuntimeIdentity(configuration, "c".repeat(64));
+  const identity = codingRuntimeIdentity(configuration, "full");
   expect(() => assertRuntimeIdentity(JSON.stringify(identity), identity)).not.toThrow();
 
   for (const previous of [
@@ -38,7 +38,7 @@ test("a durable coding operation cannot silently change verifier or mandatory sk
   ])
     expect(() => assertRuntimeIdentity(previous, identity)).toThrow();
   expect(() =>
-    codingRuntimeIdentity({ ...configuration, CI_API_TOKEN: "missing" }, "c".repeat(64)),
+    codingRuntimeIdentity({ ...configuration, CI_API_TOKEN: "missing" }, "full"),
   ).toThrow();
-  expect(() => codingRuntimeIdentity(configuration, "missing-skill-hash")).toThrow();
+  expect(() => assertRuntimeIdentity(JSON.stringify(identity), codingRuntimeIdentity(configuration, "repair"))).toThrow();
 });

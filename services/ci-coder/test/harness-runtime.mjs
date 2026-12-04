@@ -4,8 +4,10 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { setTimeout } from "node:timers/promises";
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { parseCodingRequest, operationIdentity } from "../src/request.ts";
 import { CODING_MODEL } from "../src/runtime.ts";
+import { codingPolicySha256, instructionManifest } from "../src/instruction-profiles.ts";
 
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 
@@ -33,7 +35,7 @@ async function main() {
 
   const token = (await readFile(config.tokenFile, "utf8")).trim();
 
-  if (!/^[^\s]{32,512}$/.test(token) || !/^[a-f0-9]{64}$/.test(config.bundleSha256 ?? ""))
+  if (!/^[^\s]{32,512}$/.test(token) || config.bundleSha256 !== codingPolicySha256)
     throw new Error("Invalid protected coder policy");
 
   const sourcePath = "src/lib.rs";
@@ -142,11 +144,12 @@ async function main() {
       const delivery = state.skillsDelivery;
       const result = state.result;
       check(runtime?.model === CODING_MODEL && runtime.reasoningEffort === "low" &&
-        runtime.bundleSha256 === config.bundleSha256 && /^sha256:[a-f0-9]{64}$/.test(runtime.imageDigest ?? "") &&
+        runtime.bundleSha256 === config.bundleSha256 && runtime.profile === "full" && runtime.instructionSha256 === instructionManifest.full &&
+        /^sha256:[a-f0-9]{64}$/.test(runtime.imageDigest ?? "") &&
         /^[a-f0-9]{40}$/.test(runtime.verifierRevision ?? ""), "Coder probe runtime policy differs");
-      check(delivery?.bundleSha256 === config.bundleSha256 && typeof delivery.sessionId === "string" &&
-        /^ses_[A-Za-z0-9_-]{1,200}$/.test(delivery.sessionId) && result?.sessionId === delivery.sessionId &&
-        result.skillBundleSha256 === config.bundleSha256, "Coder probe skill delivery differs");
+      check(delivery?.profile === "full" && delivery.bundleSha256 === instructionManifest.full &&
+        z.string().regex(/^ses_[A-Za-z0-9_-]{1,200}$/).safeParse(delivery.sessionId).success && result?.sessionId === delivery.sessionId &&
+        result.skillBundleSha256 === instructionManifest.full, "Coder probe skill delivery differs");
       check(["proposal", "dependencyPlan", "testAudit", "verificationJob", "verificationHandoff", "verification"]
         .every(field => result[field] === undefined) && Array.isArray(result.verifiedDigests) && result.verifiedDigests.length === 0,
         "Read-only coder probe contains mutation or verification state");
@@ -169,8 +172,9 @@ async function main() {
           freshAccepted: true,
           readOnly: true,
           runtime: { model: CODING_MODEL, reasoningEffort: "low", bundleSha256: config.bundleSha256,
+            profile: runtime.profile, instructionSha256: runtime.instructionSha256,
             imageDigest: runtime.imageDigest, verifierRevision: runtime.verifierRevision },
-          delivery: { bundleSha256: config.bundleSha256, sessionId: delivery.sessionId },
+          delivery: { profile: delivery.profile, bundleSha256: delivery.bundleSha256, sessionId: delivery.sessionId },
           calls: result.calls,
           reads,
           inference: "real-worker",

@@ -4,6 +4,17 @@ import { admitCoderResult, coderNoRepairDiagnostic, readCoderNoRepairDiagnostic 
 import { proposalDigest } from "../../scripts/ai-review-publication.mjs";
 import { operationIdentity, parseCodingRequest } from "../../services/ci-coder/src/request.ts";
 import { testAuditProofFixture } from "./fixtures/test-audit-proof.mjs";
+import { codingPolicySha256, instructionManifest } from "../../services/ci-coder/src/instruction-profiles.ts";
+
+test("a full-profile receipt cannot admit an ordinary repair even with a common policy pin", () => {
+    const {request, policy, response} = fixture();
+    response.runtime.profile = "full";
+    response.runtime.instructionSha256 = instructionManifest.full;
+    response.skillsDelivery.profile = "full";
+    response.skillsDelivery.bundleSha256 = instructionManifest.full;
+    response.result.skillBundleSha256 = instructionManifest.full;
+    assert.throws(() => admitCoderResult(response, request, policy), /delivery mismatch/);
+});
 
 test("no-repair diagnostics bind the actual operation and retain only a bounded complete unverified conclusion",()=>{
     const {request}=fixture(),id=operationIdentity(request);
@@ -67,9 +78,12 @@ function auditFixture() {
     const response = {
         ...base.response,
         ...request,
+        runtime: { ...base.response.runtime, profile: "full", instructionSha256: instructionManifest.full },
+        skillsDelivery: { ...base.response.skillsDelivery, profile: "full", bundleSha256: instructionManifest.full },
         id: operationIdentity(request),
         result: {
             ...base.response.result,
+            skillBundleSha256: instructionManifest.full,
             reads: [{ path: proposal.test.path, start: 1, end: 1 }],
             testAudit: { proposal, proposalSha256: digest },
             verification: { proposalSha256: digest, id, receipt: {} },
@@ -133,7 +147,7 @@ function fixture() {
     };
 
     const policy = {
-        bundleSha256: "b".repeat(64),
+        bundleSha256: codingPolicySha256,
         imageDigest: `sha256:${"c".repeat(64)}`,
         verifierRevision: "d".repeat(40),
     };
@@ -153,15 +167,17 @@ function fixture() {
         status: "done",
         runtime: {
             ...policy,
+            profile: "repair",
+            instructionSha256: instructionManifest.repair,
             model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
             reasoningEffort: "low",
         },
-        skillsDelivery: { bundleSha256: policy.bundleSha256, sessionId: "session-1" },
+        skillsDelivery: { profile: "repair", bundleSha256: instructionManifest.repair, sessionId: "session-1" },
         result: {
             calls: 4,
             reads: [{ path: "src/value.rs", start: 1, end: 1 }],
             sessionId: "session-1",
-            skillBundleSha256: policy.bundleSha256,
+            skillBundleSha256: instructionManifest.repair,
             proposal: {
                 proposal,
                 regression: { path: "tests/ci-review-a-1.rs", testName: "value" },

@@ -1,10 +1,13 @@
 import { z } from "zod";
 import type { Env } from "./env.js";
+import { codingPolicySha256, instructionManifest, type InstructionProfile } from "./instruction-profiles.js";
 
 export const CODING_MODEL = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 
 const identitySchema = z.strictObject({
   bundleSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  profile: z.enum(["repair", "full"]),
+  instructionSha256: z.string().regex(/^[a-f0-9]{64}$/),
   imageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   verifierRevision: z.string().regex(/^[a-f0-9]{40}$/),
   model: z.literal(CODING_MODEL),
@@ -13,13 +16,15 @@ const identitySchema = z.strictObject({
 
 export function codingRuntimeIdentity(
   configuration: Pick<Env, "CI_API_TOKEN" | "CI_IMAGE_DIGEST" | "CI_VERIFIER_REVISION">,
-  bundleSha256: string,
+  profile: InstructionProfile,
 ) {
   if (configuration.CI_API_TOKEN.length < 32 || /\s/.test(configuration.CI_API_TOKEN))
     throw new Error("Trusted verifier credential is required");
 
   return identitySchema.parse({
-    bundleSha256,
+    bundleSha256: codingPolicySha256,
+    profile,
+    instructionSha256: instructionManifest[profile],
     imageDigest: configuration.CI_IMAGE_DIGEST,
     verifierRevision: configuration.CI_VERIFIER_REVISION,
     model: CODING_MODEL,
@@ -32,7 +37,7 @@ export function assertRuntimeIdentity(
   current: z.infer<typeof identitySchema>,
 ) {
   if (
-    previous &&
+    !previous ||
     JSON.stringify(identitySchema.parse(JSON.parse(previous))) !== JSON.stringify(current)
   )
     throw new Error("Operation runtime identity changed during recovery");

@@ -2,9 +2,9 @@
 
 This private Worker runs OpenCode in a SQLite Durable Object with direct Workers AI inference. Its only coding tools read an immutable Git snapshot, propose a bounded repair, and request independent Cloudflare CI execution. GitHub credentials stay in the separate trusted publisher.
 
-Potato Mode, Ponytail, Rust best practices, Rust async patterns and TDD are mandatory. The bundled original skill files retain provenance, hashes and licenses. The runtime validates the bundle before creating a session and injects the required instructions into the SDK's context, compaction and generation hooks. Every coding tool requires actual delivery to its session. A model saying it used the skills is insufficient.
+Ordinary repair uses the 168-byte root selected by the [historical Rust repair trial](../../docs/benchmarks/worker-skill-ablation-2026-12-04.md). Its SDK skill registry has no entries supplied by this plugin and its tool list omits `read_skill`. Existing-test audits, diagnoses and dependency tasks use the full pinned guidance: Potato Mode, Ponytail, the Workerd adapter, Rust best practices, Rust async patterns and TDD. They retain registry access. Each profile supplies its exact text on context, compaction and generation requests.
 
-Operations bind the repository, exact commit, branch, run, attempt, source snapshot and hypothesis. Retries reuse the same operation identity. A different skills bundle, image or verifier cannot silently resume an existing operation.
+Operations bind the request, policy manifest, selected profile and its content digest. The runtime identity pins those instruction fields alongside the verifier image, revision and model. Each tool checks a server-recorded session receipt. The receipt records insertion into the SDK request context. Earlier operation IDs remain available for a read-only status lookup.
 
 ## Verify locally
 
@@ -23,7 +23,7 @@ bun run --cwd services/ci-coder build
 
 The Wrangler configuration binds Workers AI, the `Coder` Durable Object, and the existing `omg-cloud-ci` service. `CODER_API_TOKEN` protects the owner API. `CI_API_TOKEN` authenticates verification requests. Store both through Wrangler's secret stdin, never in source or model context. Pin `CI_IMAGE_DIGEST` and `CI_VERIFIER_REVISION` to the trusted verifier deployment.
 
-The trusted courier reads `~/ci/omg-ci-coder.json`. It contains `endpoint`, an absolute protected `tokenFile`, and the expected `bundleSha256`. Keep equivalent protected configuration on each authorized courier. No customer key belongs in this file.
+The trusted courier reads `~/ci/omg-ci-coder.json`. Its `bundleSha256` and the runtime field of that name pin the common policy manifest in `src/instruction-profiles.ts`. The manifest binds both profiles and the full registry. The runtime's `instructionSha256`, delivery's `bundleSha256`, and result's `skillBundleSha256` identify the actual text for the selected profile. The file also contains `endpoint` and an absolute protected `tokenFile`. The profile change was tested locally; deployment and protected courier configuration require coordination.
 
 The task context includes the selected existing test and bounded definition windows, so a recovered session can locate its target again. Source listings include line counts. `find_source` returns at most twenty literal-match locations from one supplied immutable file; it grants no source-read evidence. The agent must use the existing `read_source` tool before citing or proposing a change. Tool-call, source-size, skill and verification limits are unchanged. This uses the existing [OpenCode plugin tool interface](https://developers.cloudflare.com/agents/harnesses/opencode/); it adds no shell or repository-wide file access.
 
