@@ -9,13 +9,21 @@ import re
 import subprocess
 import tempfile
 
-# Debian's signed sid Packages indexes and matching downloads, 2026-10-03.
-# https://security-tracker.debian.org/tracker/CVE-2026-95507
-# https://security-tracker.debian.org/tracker/CVE-2026-95508
-VERSION = "4.9.5-1"
+# Debian's signed sid Packages indexes and matching downloads, 2026-12-04.
+# https://security-tracker.debian.org/tracker/source-package/libslirp
+# Snapshot file IDs locate the archived bytes. The signed index supplies the SHA-256.
+VERSION = "4.9.7-1"
 PINS = {
-    "amd64": {"size": 71872, "sha256": "3fad48bcc3830a8d236678042e246121cfac26931311874d0a69f862dd82e5d3"},
-    "arm64": {"size": 62600, "sha256": "ae1f711bc86fc0336773f67a1df9f5372c9596016181b4130c6fdf36efe159bb"},
+    "amd64": {
+        "size": 73912,
+        "sha256": "0f681317e59fb84aa69bc0246a5b4e5cd4c83ef685657c7a0ce93dc850cfb79e",
+        "snapshot": "2bced765b5df987cd3cbc3e6f57b77fc9ac85657"
+    },
+    "arm64": {
+        "size": 64904,
+        "sha256": "bad25e3be87ccd920859bc8485726109db9385868e861c7af54ebb83675f4066",
+        "snapshot": "5518ed511caafc7dadd0b88852f39d75b34cede6"
+    }
 }
 
 
@@ -45,7 +53,7 @@ def install(qemu_package):
         raise ValueError("Unsupported controller architecture")
     pin = PINS[architecture]
     filename = f"libslirp0_{VERSION}_{architecture}.deb"
-    url = "https://deb.debian.org/debian/pool/main/libs/libslirp/" + filename
+    url = "https://snapshot.debian.org/file/" + pin["snapshot"]
     with tempfile.TemporaryDirectory(prefix="omg-libslirp-") as directory:
         path = Path(directory) / filename
         subprocess.run(["curl", "--fail", "--show-error", "--silent", "--location",
@@ -69,7 +77,7 @@ def install(qemu_package):
     library = ctypes.CDLL(matches[0])
     library.slirp_version_string.restype = ctypes.c_char_p
     runtime = library.slirp_version_string().decode("ascii")
-    if runtime != "4.9.5":
+    if runtime != VERSION.split("-", 1)[0]:
         raise ValueError("Loaded libslirp version mismatch")
     print(json.dumps({"url": url, "sha256": pin["sha256"], "size": pin["size"],
                       "package": fields, "installed": installed, "library": matches[0],
