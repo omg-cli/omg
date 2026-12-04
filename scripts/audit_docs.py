@@ -24,28 +24,6 @@ SPEC = importlib.util.spec_from_file_location(
 ALIGNMENT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ALIGNMENT)
 
-ROOT_CONFIG_KEYS = frozenset({"telemetry_enabled", "aur"})
-AUR_CONFIG_KEYS = frozenset([
-    "security_profile",
-    "build_method",
-    "build_concurrency",
-    "review_pkgbuild",
-    "secure_makepkg",
-    "allow_unsafe_builds",
-    "allow_network",
-    "use_metadata_archive",
-    "metadata_cache_ttl_secs",
-    "makeflags",
-    "pkgdest",
-    "srcdest",
-    "cache_builds",
-    "enable_ccache",
-    "ccache_dir",
-    "enable_sccache",
-    "sccache_dir",
-])
-MAX_BUILD_CONCURRENCY = 8
-
 def get_md_files(repo, *, include_plans=False):
     files = list((repo / "docs").rglob("*.md")) + [
         repo / f for f in [
@@ -149,25 +127,50 @@ def check_forbidden_patterns(repo):
 
 def check_config_keys(repo):
     findings = []
-    # Check config keys in docs/ and examples/
-    files_to_check = get_md_files(repo) + [repo / "examples" / "config.toml"]
+    settings_path = repo / "src/config/settings.rs"
+    try:
+        source = settings_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        return [f"src/config/settings.rs: cannot read: {error}"]
+    fields = re.search(r"^pub struct AurBuildSettings\s*\{(.*?)^\}", source, re.M | re.S)
+    limit = re.search(r"^pub\(crate\) const MAX_BUILD_CONCURRENCY: usize = ([0-9_]+);", source, re.M)
+    if not fields or not limit:
+        return ["src/config/settings.rs: cannot identify AUR settings or concurrency limit"]
+    if re.search(r"^\s*#\[serde", fields[1], re.M):
+        return ["src/config/settings.rs: review AUR field serialization for the documentation audit"]
+    aur_keys = set(re.findall(r"^\s*pub (\w+):", fields[1], re.M))
+    max_concurrency = int(limit[1])
+    example = repo / "examples" / "config.toml"
+    files_to_check = get_md_files(repo) + [example]
     for path, content in read_documents(repo, files_to_check, findings):
         rel = path.relative_to(repo).as_posix()
         
-        # Check for build_concurrency > 8
+        active_table = comment_table = ""
         for lineno, line in enumerate(content.splitlines(), 1):
-            m = re.search(r'build_concurrency\s*=\s*(\d+)', line)
+            if path == example:
+                commented = line.lstrip().startswith("#")
+                entry = line.lstrip().removeprefix("#").strip()
+                table = re.fullmatch(r"\[([\w.-]+)\](?:\s*#.*)?", entry)
+                if table:
+                    comment_table = table[1]
+                    if not commented:
+                        active_table = table[1]
+                elif (comment_table if commented else active_table) == "aur":
+                    key = re.match(r"([\w-]+)\s*=", entry)
+                    if key and key[1] not in aur_keys:
+                        findings.append(f"{rel}:{lineno}: unknown configuration key aur.{key[1]}")
+            m = re.search(r'\bbuild_concurrency\s*=\s*([+-]?\d+(?:_\d+)*)\b', line)
             if m:
                 val = int(m.group(1))
-                if val > MAX_BUILD_CONCURRENCY:
-                    findings.append(f"{rel}:{lineno}: aur.build_concurrency = {val} exceeds MAX_BUILD_CONCURRENCY ({MAX_BUILD_CONCURRENCY})")
+                if not 1 <= val <= max_concurrency:
+                    findings.append(f"{rel}:{lineno}: aur.build_concurrency = {val} outside 1..{max_concurrency}")
             
             # Check aur.<key>
             for m in re.finditer(r'(?:`aur\.([a-z_]+)`|\baur\.([a-z_]+)\b(?!\.(?:md|rs|org|archlinux)))', line):
                 key = m.group(1) or m.group(2)
                 if key in ('md', 'rs', 'archlinux'):
                     continue
-                if key not in AUR_CONFIG_KEYS:
+                if key not in aur_keys:
                     findings.append(f"{rel}:{lineno}: unknown configuration key aur.{key}")
 
     return findings

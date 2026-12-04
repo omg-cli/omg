@@ -27,6 +27,9 @@ class AuditDocumentReadTests(unittest.TestCase):
         (self.repo / "docs").mkdir()
         (self.repo / "examples").mkdir()
         (self.repo / "examples" / "config.toml").write_text("", encoding="utf-8")
+        settings = Path("src/config/settings.rs")
+        (self.repo / settings).parent.mkdir(parents=True)
+        (self.repo / settings).write_bytes((ROOT / settings).read_bytes())
         (self.repo / "src" / "cli").mkdir(parents=True)
         (self.repo / "src" / "cli" / "args.rs").write_bytes(
             (ROOT / "src" / "cli" / "args.rs").read_bytes()
@@ -101,6 +104,24 @@ class AuditDocumentReadTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("examples/config.toml", findings[0])
         self.assertIn("UnicodeDecodeError", findings[0])
+
+    def test_config_examples_follow_the_rust_fields_and_limit(self):
+        path = self.repo / "src/config/settings.rs"
+        path.write_text("pub struct AurBuildSettings {\n    pub enable_network: bool,\n}\n"
+                        "pub(crate) const MAX_BUILD_CONCURRENCY: usize = 4;\n", encoding="utf-8")
+        guide = self.repo / "docs" / "config.md"
+        guide.write_text("Use `aur.enable_network`.\nUse `aur.allow_network`.\n"
+                         "build_concurrency = 4\nbuild_concurrency = 5\n"
+                         "build_concurrency = 0\nbuild_concurrency = -1\n", encoding="utf-8")
+        findings = AUDIT.check_config_keys(self.repo)
+        self.assertEqual([item.split(":")[1] for item in findings], ["2", "4", "5", "6"])
+
+    def test_example_checks_bare_keys_in_active_and_commented_aur_tables(self):
+        example = self.repo / "examples/config.toml"
+        example.write_text("[aur]\n#allow_network = false\n#missing_option = false\n"
+                           "another_typo = 2\n", encoding="utf-8")
+        findings = AUDIT.check_config_keys(self.repo)
+        self.assertEqual([item.split(":")[1] for item in findings], ["3", "4"])
 
     def test_valid_utf8_documents_pass_every_pass(self):
         (self.repo / "docs" / "valid.md").write_text(
