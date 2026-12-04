@@ -105,9 +105,6 @@ def main():
             "docs/ci-cd-architecture.md",
             "tests/contracts/README.md",
         }
-        if not claims and not complete:
-            coverage.append((path, record["audience"], record["bytes"], 0, "inventory only", ""))
-            continue
         origin = record["provenance"]
         if origin == "virtual-member":
             container, member = path.split("!", 1)
@@ -133,6 +130,9 @@ def main():
         digest = sha256(source).hexdigest()
         if len(source) != int(record["bytes"]) or digest != record["sha256"]:
             raise ValueError(f"{path}: source differs from its frozen inventory")
+        if not claims and not complete:
+            coverage.append((path, record["audience"], len(source), 0, "inventory only", ""))
+            continue
         if any(r.get("frozen_file_sha256", digest) != digest for r in claims):
             raise ValueError(f"{path}: supplemental source digest differs")
         uncovered = verify_spans(path, source, claims, complete=complete)
@@ -153,11 +153,12 @@ def main():
             writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
             writer.writerow(COVERAGE_FIELDS)
             writer.writerows(coverage)
-    print("Source coverage:", json.dumps(Counter(row[4] for row in coverage), sort_keys=True))
+    statuses = Counter(row[4] for row in coverage)
+    print("Source coverage:", json.dumps(statuses, sort_keys=True))
     totals = Counter(decisions.get(claim_id(r), r["decision"]) for r in baseline)
     print("Baseline decisions:", json.dumps(totals, sort_keys=True))
     print(f"Verified {checked} claim spans. Unavailable local spans: {unavailable}.")
-    return 1 if unavailable else 0
+    return 1 if statuses["unavailable"] else 0
 
 
 if __name__ == "__main__":

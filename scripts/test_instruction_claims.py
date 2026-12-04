@@ -16,16 +16,39 @@ SPEC.loader.exec_module(CLAIMS)
 
 
 class ClaimEvidenceTests(unittest.TestCase):
+    def test_inventory_only_requires_original_bytes_even_without_claims(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "evidence.zip"
+            digest = hashlib.sha256(b"old").hexdigest()
+            with zipfile.ZipFile(path, "w") as archive:
+                header = "path\tprovenance\taudience\tbytes\tsha256\n"
+                archive.writestr("inventory/frozen.tsv", header + f"note.md\tauthored-untracked\thuman-reference\t3\t{digest}\n")
+                archive.writestr("inventory/supplemental-sources.tsv", header)
+                archive.writestr("inventory/classification-coverage.tsv", "\t".join(CLAIMS.COVERAGE_FIELDS)
+                                 + "\nnote.md\thuman-reference\t3\t0\tinventory only\t\n")
+                for name in ("baseline", "resolutions"):
+                    archive.writestr(f"claims/{name}.tsv", "path\tdecision\n")
+            with patch.object(CLAIMS, "ROOT", root), patch.object(CLAIMS, "ARCHIVE", path), \
+                    patch.object(sys, "argv", ["verify"]), patch.object(CLAIMS, "git_source", return_value=b'{"files":{}}'):
+                self.assertEqual(CLAIMS.main(), 1)
+                (root / "note.md").write_bytes(b"new")
+                with self.assertRaisesRegex(ValueError, "source differs"):
+                    CLAIMS.main()
+                (root / "note.md").write_bytes(b"old")
+                self.assertEqual(CLAIMS.main(), 0)
+
     def test_partial_ledger_cannot_silently_become_inventory_only(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "evidence.zip"
             with zipfile.ZipFile(path, "w") as archive:
                 header = "path\tprovenance\taudience\tbytes\tsha256\n"
-                archive.writestr("inventory/frozen.tsv", header + "guide.md\tgit:old\thuman-reference\t15\tunused\n")
+                digest = hashlib.sha256(b'{"files":{}}').hexdigest()
+                archive.writestr("inventory/frozen.tsv", header + f"guide.md\tgit:{CLAIMS.REVISION}\thuman-reference\t12\t{digest}\n")
                 archive.writestr("inventory/supplemental-sources.tsv", header)
                 archive.writestr("inventory/classification-coverage.tsv",
                                  "path\taudience\tbytes\tspans\tstatus\tunclassified_nonwhitespace_bytes\n"
-                                 "guide.md\thuman-reference\t15\t1\tpartial\t4\n")
+                                 "guide.md\thuman-reference\t12\t1\tpartial\t4\n")
                 for name in ("baseline", "resolutions"):
                     archive.writestr(f"claims/{name}.tsv", "path\tdecision\n")
             with patch.object(CLAIMS, "ARCHIVE", path), patch.object(sys, "argv", ["verify"]), \
