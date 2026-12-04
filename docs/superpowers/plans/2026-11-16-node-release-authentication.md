@@ -1,7 +1,5 @@
 # Node Release Authentication Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Work solo in the existing checkout.
-
 **Goal:** Refuse unauthenticated Node checksum manifests before any archive download or candidate execution.
 
 **Architecture:** Verify the bounded clearsigned checksum manifest with the existing Sequoia backend and reviewed bundled Node certificates. Select the exact archive digest only from authenticated plaintext, preserving the existing download, retry and staging paths.
@@ -12,7 +10,6 @@
 
 ## Global Constraints
 
-- Work solo in the existing main checkout; push only HEAD:codex/arch-hardening.
 - No new dependency, unsigned fallback, automatic trust-authority refresh or user-keyring mutation.
 - Bound signed input and plaintext to 1 MiB each; consume verified EOF before returning plaintext.
 - Preserve current-time, weak-hash, expiration and revocation rejection.

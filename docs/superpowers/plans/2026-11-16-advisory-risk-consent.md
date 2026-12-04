@@ -1,7 +1,5 @@
 # Advisory Risk Consent Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Work solo in the existing checkout.
-
 **Goal:** Warn about affected or watch-listed package/runtime versions with advisory links, and install them only after explicit scoped user acceptance.
 
 **Architecture:** Build a canonical advisory-risk review from the actual resolved subjects and provider evidence. The transaction owner checks source/integrity policy, issues the review, and accepts only a decision bound to that review and transaction. Terminal rendering and input are adapters; generic `--yes` and client-supplied finding counts are not authority. Reuse native prepared-transaction digests and attended acknowledgment instead of creating a parallel installation path.
@@ -19,7 +17,7 @@
 - Do not label a possible match or prediction as confirmed exploitation. Keep unsupported package/runtime mappings Unknown.
 - Keep ordinary default paths covered; do not leave warnings available only to custom policy users. Preserve documented explicit coverage-mode choices and test any intentional contract change.
 - Never add a global persistent accept-all setting or environment-variable bypass. No automatic URL opening or raw terminal control sequences from provider text.
-- Existing main only, no new branch/worktree, push only HEAD:codex/arch-hardening. Original coverage and native acceptance gates remain unchanged.
+- Preserve the original coverage and native acceptance gates.
 - No Cloudflare mutation or spend until account quota/credit coverage is verified.
 
 ## Review Focus

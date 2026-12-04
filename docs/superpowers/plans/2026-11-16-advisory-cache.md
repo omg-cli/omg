@@ -1,7 +1,5 @@
 # Advisory Cache Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Work solo in the existing checkout.
-
 **Goal:** Serve a bounded rolling 30-day CVE view and conditional cached public reads without weakening source completeness or retaining obsolete freshness claims.
 
 **Architecture:** Query the existing D1 current-record index with an additive modification-time index. Keep raw bodies in private R2 and wrap successful public GET responses with representation ETags and short freshness-bounded cache headers. No external feed is queried on user reads.
