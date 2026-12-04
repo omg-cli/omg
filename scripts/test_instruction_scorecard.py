@@ -1,8 +1,11 @@
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -27,6 +30,42 @@ class ScorecardTests(unittest.TestCase):
 
     def test_original_scorecard(self):
         self.assertEqual(REPLAY.scorecard(self.results, self.judgments), ({"A": 10, "B": 10, "C": 10}, "C"))
+
+    def test_all_baseline_trees_match_frozen_source_and_condition(self):
+        with zipfile.ZipFile(REPLAY.ARCHIVE) as archive:
+            receipts = json.loads(archive.read("trial/reproducibility.json"))
+            self.assertIn(b"\r\n", archive.read("trial/conditions/B/AGENTS.md"))
+            verified = REPLAY.verify_baselines(archive, receipts, self.results)
+            self.assertEqual(verified, {row["id"]: self.entry_blob for row in self.results})
+            for change in ({"baseline_tree": receipts[1]["baseline_tree"]},
+                           {"entry_mode": "100644"}, {"invariant_entries": 1329},
+                           {"entry_blob": "0" * 40}, {"mode_and_blob_digest": "0" * 64}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    REPLAY.verify_baselines(archive, [receipts[0] | change, *receipts[1:]], self.results)
+
+    def test_unrelated_executable_change_invalidates_tree_even_with_matching_digest(self):
+        original = subprocess.check_output(["git", "ls-tree", "-rz", REPLAY.FROZEN_COMMIT], cwd=ROOT)
+        records = original.rstrip(b"\0").split(b"\0")
+        index = next(i for i, record in enumerate(records) if record.startswith(b"100755 ")
+                     and record.partition(b"\t")[2].startswith(b"scripts/"))
+        header, path = records[index].split(b"\t", 1)
+        with zipfile.ZipFile(REPLAY.ARCHIVE) as archive:
+            receipts = json.loads(archive.read("trial/reproducibility.json"))
+            docs = set(json.loads(archive.read("trial/conditions/A/inventory.json")))
+            for new_header in (header.replace(b"100755", b"100644"), b"100755 blob " + b"a" * 40):
+                records[index] = new_header + b"\t" + path
+                changed = b"\0".join(records) + b"\0"
+                invariant = {}
+                for record in records:
+                    spec, name = record.split(b"\t", 1)
+                    mode, _, oid = spec.decode().split()
+                    if name.decode() not in docs:
+                        invariant[name.decode()] = [mode, oid]
+                digest = hashlib.sha256(json.dumps(invariant, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                altered = [row | {"mode_and_blob_digest": digest} for row in receipts]
+                with self.subTest(header=new_header), patch.object(subprocess, "check_output", return_value=changed):
+                    with self.assertRaisesRegex(ValueError, "condition tree"):
+                        REPLAY.verify_baselines(archive, altered, self.results)
 
     def test_access_replay_binds_prompt_and_observations(self):
         with zipfile.ZipFile(REPLAY.ARCHIVE) as archive:

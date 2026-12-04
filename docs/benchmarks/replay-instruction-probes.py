@@ -1,7 +1,7 @@
 """Replay the nine verifier artifacts on Arch Linux with Bubblewrap."""
 
 import hashlib
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 from statistics import median
@@ -12,6 +12,72 @@ import zipfile
 
 ARCHIVE = Path(__file__).with_name("agent-instruction-ablation-2026-12-04-evidence.zip")
 ENTRY_PATH = ".pi/skills/verify-omg/bin/verify-omg"
+FROZEN_COMMIT = "96551830924cabbc65b023ed244963d12c6b6036"
+
+
+def git_object_id(kind, contents):
+    return hashlib.sha1(f"{kind} {len(contents)}\0".encode() + contents).hexdigest()
+
+
+def tree_id(entries):
+    directories = defaultdict(list)
+    for path, (mode, oid) in entries.items():
+        parent, _, name = path.rpartition("/")
+        directories[parent].append((name.encode(), mode, oid))
+        while parent:
+            parent = parent.rpartition("/")[0]
+            directories.setdefault(parent, [])
+    for directory in sorted(directories, key=len, reverse=True):
+        children = sorted(directories[directory], key=lambda row: row[0] + (b"/" if row[1] == "40000" else b""))
+        contents = b"".join(mode.encode() + b" " + name + b"\0" + bytes.fromhex(oid)
+                            for name, mode, oid in children)
+        oid = git_object_id("tree", contents)
+        if not directory:
+            return oid
+        parent, _, name = directory.rpartition("/")
+        directories[parent].append((name.encode(), "40000", oid))
+
+
+def verify_baselines(archive, receipts, results):
+    checkout = Path(__file__).resolve().parents[2]
+    listing = subprocess.check_output(["git", "ls-tree", "-rz", FROZEN_COMMIT], cwd=checkout)
+    entries = {}
+    for record in listing.rstrip(b"\0").split(b"\0"):
+        header, path = record.split(b"\t", 1)
+        mode, kind, oid = header.decode().split()
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            raise ValueError(f"Unsupported frozen entry: {path!r}")
+        entries[path.decode()] = (mode, oid)
+    material = {p for p in entries if p.lower().endswith(".md")
+                and {"vendor", "fixtures", "node_modules"}.isdisjoint(p.split("/"))}
+    invariant = {p: entry for p, entry in entries.items() if p not in material}
+    digest = hashlib.sha256(json.dumps(invariant, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    inventories = {
+        "A": material,
+        "B": {p for p in material if p.startswith(".pi/skills/verify-omg/") or p in {"AGENTS.md", "docs/cli.md"}},
+        "C": {"AGENTS.md"},
+    }
+    trees = {}
+    for arm, docs in inventories.items():
+        directory = f"trial/conditions/{arm}"
+        if json.loads(archive.read(f"{directory}/inventory.json")) != sorted(docs):
+            raise ValueError(f"Document inventory differs for condition {arm}")
+        # Windows write_text archived CRLF. The trial checkout used write_bytes on the original LF text.
+        root = archive.read(f"{directory}/AGENTS.md").replace(b"\r\n", b"\n")
+        selected = invariant | {p: entries[p] for p in docs}
+        selected["AGENTS.md"] = (entries["AGENTS.md"][0], git_object_id("blob", root))
+        trees[arm] = tree_id(selected)
+    arms = {r["id"]: r["arm"] for r in results}
+    by_id = {r["id"]: r for r in receipts}
+    if len(by_id) != len(receipts) or len(arms) != len(results) or by_id.keys() != arms.keys():
+        raise ValueError("Baseline receipts and worker identities differ")
+    mode, blob = invariant[ENTRY_PATH]
+    for unit, receipt in by_id.items():
+        if (receipt["baseline_tree"] != trees.get(arms[unit]) or receipt["invariant_entries"] != len(invariant)
+                or receipt["mode_and_blob_digest"] != digest
+                or (receipt["entry_mode"], receipt["entry_blob"]) != (mode, blob)):
+            raise ValueError(f"Frozen modes, blobs or condition tree differ for {unit}")
+    return dict.fromkeys(arms, blob)
 
 
 def verify_access(archive, evidence, results):
@@ -81,7 +147,7 @@ def verify_packet_diff(packet, entry_blob):
         if applied.returncode or not target.is_file():
             raise ValueError(f"Judged diff does not match the artifact for packet {packet['packet']}")
         base = target.read_bytes()
-        actual = hashlib.sha1(f"blob {len(base)}\0".encode() + base).hexdigest()
+        actual = git_object_id("blob", base)
         if actual != entry_blob:
             raise ValueError(f"Judged diff reconstructs a different baseline for packet {packet['packet']}")
         return base.decode("utf-8")
@@ -161,10 +227,7 @@ def main():
         listed = verify_access(evidence, rounds, results)
         print(f"Optional document names listed without reading: {listed}")
         baselines = json.loads(evidence.read("trial/reproducibility.json"))
-        blobs = {row["id"]: row["entry_blob"] for row in baselines}
-        if (len(blobs) != len(baselines) or blobs.keys() != {r["id"] for r in results}
-                or len(set(blobs.values())) != 1):
-            raise ValueError("Workers must share one baseline entry and have distinct receipts")
+        blobs = verify_baselines(evidence, baselines, results)
         judgments = {
             Path(name).stem: json.loads(evidence.read(name))
             for name in manifest if name.startswith("trial/judgments/") and name.endswith(".json")

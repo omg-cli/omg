@@ -17,66 +17,17 @@ the fixing pull request with a GitHub closing keyword after verifying it.
 
 ## Execution lanes
 
-| Leg | Workflow | Distros | Trigger |
-|---|---|---|---|
-| Container smoke | `release-smoke.yml` (`smoke`) | arch, debian, ubuntu, fedora (x86_64) | PR, dispatch, nightly |
-| Native macOS smoke | `release-smoke.yml` (`smoke-macos`) | macos (`macos-14`, `--executor native`) | PR, dispatch, nightly |
-| QEMU x86_64 guests | `qemu-matrix.yml` (`guest`) | arch, debian, ubuntu, fedora | PR staged, dispatch, nightly published |
-| QEMU arm64 guests | `qemu-matrix.yml` (`guest-arm`) | debian, ubuntu, fedora (staged-only; no published `aarch64-linux` archives exist, and upstream has no aarch64 Arch cloud image) | PR staged, dispatch staged |
-
-Every leg uploads per-case `results.json` evidence in the same schema
-(`case_id`, `distro`, `result`, `exit_code`, `elapsed_seconds`).
+Container and native macOS smoke tests exercise the release archives. QEMU tests exercise the CLI and daemon in guest systems. The workflows define the platforms, triggers, and artifact selection for each run. [Release smoke workflow](../.github/workflows/release-smoke.yml) · [QEMU matrix](../.github/workflows/qemu-matrix.yml)
 
 ## Filing and closing issues
 
-The release smoke workflow has a nightly `file-issues` job. It runs
-`scripts/qa-file-issue.sh` with `--source release-smoke`;
-filing errors do not change the smoke result. QEMU filing runs in the separate
-`qemu-report.yml` trusted `workflow_run` workflow. That reporter validates
-completed QEMU Matrix or eligible main-branch CI evidence, then calls the
-same issue helper with `--source qemu-matrix`. It rejects pull-request
-artifacts as inputs to the privileged reporter. Local runs also use
-`--failures-only`.
-
-For both reporters:
-
-- Fingerprint is `source:distro:case` (not the verdict), carried in an
-  HTML marker, so flapping verdicts update one issue instead of dupes.
-- New issues carry: case/distro/result/exit/elapsed, run link, a
-  **scrubbed failure tail** (transcript, `guest-check.log`, or inventory
-  row log), evidence paths, and an **agent runbook** with the rerun
-  command and resolve criteria. Only allowlisted result fields plus
-  scrubbed excerpts leave the machine; full logs stay in run artifacts.
-- Repeat failures while open land as comments (with a fresh excerpt);
-  a recurrence after a close files a follow-up linking the closed issue.
-- Cases reporting `PASS`/`EXPECTED_REJECTION` never close an issue by
-  themselves. The fixing PR should say `Fixes #N` (or another [GitHub closing
-  keyword](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue)); GitHub links and closes that
-  issue when the PR merges to the default branch.
-- Schema violations fail closed before any `gh` mutation; `--dry-run`
-  plans creates/comments without mutating.
+The nightly smoke reporter and the trusted QEMU reporter file eligible failures. Look in the issue for the affected case, the original run, and a scrubbed excerpt when available. The run artifacts hold the full logs. Repeated failures update the open issue. A recurrence after closure can open a follow-up. [QEMU reporter](../.github/workflows/qemu-report.yml) · [Issue reporter](../scripts/qa-file-issue.sh)
 
 ## Agent runbook (the repeat part)
 
-Publishing dispatches must use the version-tag ref so their attestations can
-also pass existing-tag resync verification. Branch dispatches remain available
-for non-publishing dry runs. CI and Benchmark must have passed for the exact
-source commit. Their path filters intentionally omit unrelated documentation
-changes; manually dispatch both at that ref before publishing a documentation-
-only commit. Never substitute a successful run from a different commit.
+Start with the runbook in an open `qa-failure` issue. It supplies the rerun command and evidence paths for that case and architecture. Use the same release tag and any staged artifacts it identifies. Inspect the failure and verify that the proposed change addresses it before promoting a draft PR. [Issue runbook generator](../scripts/qa-file-issue.sh) · [Draft PR helper](../scripts/qa-open-pr.sh)
 
-Smoke resolves a release tag once and waits for its runner fixtures before
-starting distro jobs. Its artifacts remain separated per distro during issue
-collection. Reporting configuration is passed as environment data; failed
-setup gets a sanitized fallback record when no harness results exist.
-
-1. Pick an open `qa-failure` issue. The body has everything: failing
-   case, distro, excerpt, evidence paths, rerun command.
-2. Repro with the runbook command (same release tag as the linked run).
-3. Fix, land the change through the normal PR/CI path.
-4. Link the issue in the fixing PR with `Fixes #N` and merge after its gates
-   pass. A red run appends a fresh excerpt. If the case regresses after
-   closure, a follow-up issue links back here.
+When a fix will ship in a release, check the publication gates for the exact commit. If a documentation-only change skipped a required check, dispatch that check at the release ref. [Release operations](./release-operations.md) · [Release workflow](../.github/workflows/release.yml)
 
 ## What the loop cannot cover (by design)
 
