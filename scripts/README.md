@@ -4,7 +4,7 @@
 
 | Script | Purpose | Usage |
 | -------- | --------- | ------- |
-| [check-perf-regression.py](./check-perf-regression.py) | Verify no performance regressions | `python3 scripts/check-perf-regression.py` |
+| [check-perf-regression.py](./check-perf-regression.py) | Check for a search performance regression | `OMG_PERF_REQUIRE_BASELINE=1 python3 scripts/check-perf-regression.py` |
 | [check-docs-alignment.py](./check-docs-alignment.py) | Fail when docs name a command or option the parser does not have | `python3 scripts/check-docs-alignment.py .` |
 | [generate-benchmark-chart.py](./generate-benchmark-chart.py) | Create benchmark visualizations | `python3 scripts/generate-benchmark-chart.py` |
 | [extract-release-notes.sh](./extract-release-notes.sh) | Extract release notes for GitHub releases | `./scripts/extract-release-notes.sh <version>` |
@@ -24,7 +24,7 @@ The [ratchet](./debt-ratchet.py) defines which occurrences count. The [inventory
 
 ## Benchmark verification
 
-Run the [regression checker](./check-perf-regression.py) from the repository root after collecting a search benchmark. Set `OMG_PERF_REQUIRE_BASELINE=1` to require the baseline locally, as the [benchmark workflow](../.github/workflows/benchmark.yml) does. The [gate tests](./test_check_perf_regression.py) exercise the timing thresholds, control measurements and fallback behavior.
+Run the verification command above from the repository root after collecting a search benchmark. The [gate tests](./test_check_perf_regression.py) exercise the documented command, timing thresholds, control measurements and fallback behavior.
 
 ## Documentation checks
 

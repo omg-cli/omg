@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -93,6 +94,22 @@ def run_gate(
 
 
 class PerformanceRegressionGateTests(unittest.TestCase):
+    def test_documented_verification_command_requires_a_baseline(self) -> None:
+        guide = CHECKER.with_name("README.md").read_text(encoding="utf-8")
+        row = next(line for line in guide.splitlines()
+                   if line.startswith("| [check-perf-regression.py]"))
+        command = shlex.split(row.split("`")[1])
+        self.assertIn("python3", command)
+        executable = command.index("python3")
+        environment = {**os.environ, "OMG_PERF_REQUIRE_BASELINE": ""}
+        environment.update(token.split("=", 1) for token in command[:executable])
+        self.assertEqual(command[executable + 1], "scripts/check-perf-regression.py")
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, str(CHECKER), *command[executable + 2:]],
+                                    cwd=directory, env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("required baseline missing", result.stdout)
+
     def test_missing_baseline_only_skips_optional_local_checks(self) -> None:
         workflow = CHECKER.parents[1] / ".github/workflows/benchmark.yml"
         step = workflow.read_text(encoding="utf-8").split("name: Performance Regression Gate\n")[1]
