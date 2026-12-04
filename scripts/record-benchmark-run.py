@@ -302,10 +302,6 @@ def render_latest_md(meta: dict, source: Path) -> str:
         "",
         "## Preflight",
         "",
-        "Each timed command was executed once before hyperfine. Search and info had to",
-        "print `firefox`. Explicit count had to be a positive integer. Status had to",
-        "succeed. Runs with a non-zero exit are rejected.",
-        "",
     ]
     preflight = meta.get("preflight") or {}
     if preflight:
@@ -318,19 +314,25 @@ def render_latest_md(meta: dict, source: Path) -> str:
                 shown = value
             lines.append(f"| `{key}` | {shown} |")
         lines.append("")
+    else:
+        lines.extend(["No preflight evidence supplied.", ""])
 
     lines.extend(["## Results", ""])
     for name in SCENARIOS:
-        md_path = source / f"{name}.md"
         json_path = source / f"{name}.json"
-        if not md_path.is_file() and not json_path.is_file():
+        if not json_path.is_file():
             continue
+        payload = load_json(json_path)
+        rows = summarize_scenario(payload)
         lines.append(f"### {name}")
         lines.append("")
-        if md_path.is_file():
-            lines.append(md_path.read_text().rstrip())
-            lines.append("")
-        payload = load_json(json_path)
+        lines.extend(["| Command | Mean (ms) | SD (ms) | Min (ms) | Max (ms) | Runs |",
+                      "|---|---:|---:|---:|---:|---:|"])
+        for row in rows:
+            label = " ".join(str(row["command"]).splitlines()).replace("|", "\\|")
+            deviation = row["stddev_ms"] if row["stddev_ms"] is not None else "—"
+            lines.append(f"| {label} | {row['mean_ms']} | {deviation} | {row['min_ms']} | {row['max_ms']} | {row['runs']} |")
+        lines.append("")
         if payload:
             daemon = daemon_result(payload)
             native = native_result(payload)
@@ -487,7 +489,7 @@ def main() -> int:
             "schemaVersion": 1,
             "label": "search",
             "message": (
-                f"{search_ms}ms ({speedup} faster)" if speedup else f"{search_ms}ms"
+                f"{search_ms}ms (pacman/OMG: {speedup})" if speedup else f"{search_ms}ms"
             ),
             "color": "brightgreen",
         }

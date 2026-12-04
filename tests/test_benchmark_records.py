@@ -703,11 +703,28 @@ class HeadlineResolutionTests(unittest.TestCase):
         summary = json.loads((self.source / "benchmarks" / "summary.json").read_text())
         self.assertEqual(summary["speedup"], "2.0x")
 
+        self.write_results(measurement("OMG", 0.8), measurement("pacman", 0.4))
+        slower = subprocess.run([*command[:-1], "slower"], cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(slower.returncode, 0, slower.stderr)
+        badge = json.loads((self.source / "benchmarks" / "badge.json").read_text())
+        self.assertEqual(badge["message"], "800.0ms (pacman/OMG: 0.5x)")
+
     def test_render_uses_current_label(self) -> None:
         self.write_results(measurement("OMG", 0.2), measurement("pacman", 0.4))
         rendered = self.recorder.render_latest_md(meta_fixture(), self.source)
         self.assertIn("Daemon mean **200.0 ms**", rendered)
         self.assertIn("pacman **400.0 ms**", rendered)
+
+    def test_report_only_publishes_measured_rows_and_supplied_preflight(self) -> None:
+        self.write_results(measurement("OMG", 0.2))
+        (self.source / "search.md").write_text("obsolete search winner")
+        (self.source / "info.md").write_text("unmeasured info winner")
+        rendered = self.recorder.render_latest_md(meta_fixture(), self.source)
+        self.assertNotIn("obsolete search winner", rendered)
+        self.assertNotIn("### info", rendered)
+        self.assertNotIn("Each timed command was executed", rendered)
+        self.assertIn("No preflight evidence supplied", rendered)
+        self.assertIn("| OMG | 200.0 |", rendered)
 
     def test_transaction_capture_preserves_exit_and_both_streams(self) -> None:
         if os.name != "posix":
