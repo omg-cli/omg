@@ -100,10 +100,10 @@ def main():
         claims = by_path.get(path, [])
         complete = record["audience"] in {
             "checkout-agent-guidance", "on-demand-checkout-skill", "active-worker-entry",
-            "mixed-design-plan-or-handoff", "worker-skill-source",
+            "mixed-design-plan-or-handoff", "worker-skill-source", "on-demand-worker-library",
         } or path in {
             "docs/ci-cd-architecture.md",
-            "tests/contracts/README.md", "vendor/ci-coder-skills/bundle.json!rust-async/references/details.md",
+            "tests/contracts/README.md",
         }
         if not claims and not complete:
             coverage.append((path, record["audience"], record["bytes"], 0, "inventory only", ""))

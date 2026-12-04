@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 import importlib.util
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -81,6 +82,17 @@ def outside_fences(content):
             yield lineno, line
 
 
+def markdown_headings(lines):
+    headings = set()
+    for _, line in lines:
+        match = re.match(r"^#+\s+(.+)$", line)
+        if match:
+            text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", match[1].strip())
+            slug = re.sub(r"[^\w\s-]", "", text.lower())
+            headings.add(re.sub(r"[\s_]+", "-", slug).strip("-"))
+    return headings
+
+
 def check_broken_links(repo):
     broken = []
     pages = set(get_md_files(repo, include_plans=True))
@@ -90,47 +102,41 @@ def check_broken_links(repo):
     documents = [(path, list(outside_fences(content)))
                  for path, content in read_documents(repo, sorted(pages), broken)]
 
-    file_headings = {}
-    for path, lines in documents:
-        headings = set()
-        for _, line in lines:
-            m = re.match(r"^#+\s+(.+)$", line)
-            if m:
-                text = m.group(1).strip()
-                text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
-                slug = text.lower()
-                slug = re.sub(r"[^\w\s-]", "", slug)
-                slug = re.sub(r"[\s_]+", "-", slug).strip("-")
-                headings.add(slug)
-        file_headings[path.resolve()] = headings
-
-    link_regex = re.compile(r'\[([^\]]+)\]\(([^)]+)\)')
+    file_headings = {path.resolve(): markdown_headings(lines) for path, lines in documents}
+    link_regex = re.compile(r'\[[^\]]+\]\((?:<([^>]+)>|([^)]+))\)')
 
     for path, lines in documents:
         rel = path.relative_to(repo).as_posix()
         for lineno, line in lines:
             for match in link_regex.finditer(line):
-                target = match.group(2).strip()
+                target = (match[1] or match[2]).strip()
                 if target.startswith(("http://", "https://", "mailto:")):
                     continue
                 if target.startswith("#"):
-                    anchor = target[1:].split("?")[0]
+                    anchor = unquote(target[1:])
                     if anchor and anchor not in file_headings.get(path.resolve(), set()):
                         broken.append(f"{rel}:{lineno}: broken local anchor #{anchor}")
                     continue
                 
                 parts = target.split("#", 1)
-                file_part = parts[0].split("?")[0]
-                anchor_part = parts[1] if len(parts) > 1 else None
+                file_part = unquote(parts[0].split("?")[0])
+                anchor_part = unquote(parts[1]) if len(parts) > 1 else None
                 
                 if not file_part:
+                    continue
+                if "\x00" in file_part:
+                    broken.append(f"{rel}:{lineno}: invalid null byte in file link '{target}'")
                     continue
 
                 target_path = (path.parent / file_part).resolve()
                 if not target_path.exists():
                     broken.append(f"{rel}:{lineno}: broken file link '{target}' -> {target_path}")
-                elif anchor_part and target_path in file_headings:
-                    if anchor_part not in file_headings[target_path]:
+                elif anchor_part:
+                    if (target_path not in file_headings and target_path.suffix.lower() == ".md"
+                            and target_path.is_relative_to(repo.resolve()) and target_path.is_file()):
+                        for _, content in read_documents(repo.resolve(), [target_path], broken):
+                            file_headings[target_path] = markdown_headings(outside_fences(content))
+                    if target_path in file_headings and anchor_part not in file_headings[target_path]:
                         broken.append(f"{rel}:{lineno}: anchor #{anchor_part} not found in {file_part}")
                         
     return broken

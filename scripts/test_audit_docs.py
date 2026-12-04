@@ -13,7 +13,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "audit_docs.py"
-FIXTURE = ROOT / "docs" / "zz-audit-docs-gate-fixture.md"
 SPEC = importlib.util.spec_from_file_location("audit_docs", SCRIPT)
 AUDIT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(AUDIT)
@@ -57,6 +56,27 @@ class AuditDocumentReadTests(unittest.TestCase):
         findings = AUDIT.check_broken_links(self.repo)
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("broken file link 'unrelated.md'", findings[0])
+
+    def test_skill_links_resolve_encoded_and_bracketed_destinations(self):
+        guide = self.repo / ".pi/skills/demo/SKILL.md"
+        guide.parent.mkdir(parents=True)
+        notes = self.repo / "reference/Build notes (Linux).md"
+        notes.parent.mkdir()
+        notes.write_text("# Build steps\n", encoding="utf-8")
+        guide.write_text(
+            '[encoded](../../../reference/Build%20notes%20%28Linux%29.md#build-steps)\n'
+            '[bracketed](<../../../reference/Build notes (Linux).md#build-steps>)\n'
+            '[stale](../../../reference/Build%20notes%20%28Linux%29.md#old-steps)\n',
+            encoding="utf-8")
+        findings = AUDIT.check_broken_links(self.repo)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("SKILL.md:3: anchor #old-steps not found", findings[0])
+
+    def test_malformed_encoded_file_link_is_reported(self):
+        (self.repo / "AGENTS.md").write_text("[bad](bad%00.md)\n", encoding="utf-8")
+        findings = AUDIT.check_broken_links(self.repo)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("AGENTS.md:1:", findings[0])
 
     def test_root_agent_instructions_cannot_recommend_a_removed_feature(self):
         (self.repo / "AGENTS.md").write_text("Run `omg workspace sync`.\n", encoding="utf-8")
@@ -167,10 +187,10 @@ class AuditDocumentReadTests(unittest.TestCase):
                 self.assertEqual(check(self.repo), [])
 
 
-def run_audit():
+def run_audit(repo=ROOT):
     return subprocess.run(
-        [sys.executable, str(SCRIPT)],
-        cwd=ROOT,
+        [sys.executable, str(repo / "scripts/audit_docs.py")],
+        cwd=repo,
         capture_output=True,
         text=True,
         timeout=180,
@@ -178,23 +198,32 @@ def run_audit():
 
 
 class AuditDocsGateTests(unittest.TestCase):
-    def tearDown(self):
-        if FIXTURE.is_dir():
-            FIXTURE.rmdir()
-        else:
-            FIXTURE.unlink(missing_ok=True)
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+        for name in ("scripts/audit_docs.py", "scripts/check-docs-alignment.py",
+                     "src/config/settings.rs", "src/cli/args.rs"):
+            target = self.repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / name).read_bytes())
+        (self.repo / "scripts/README.md").write_text("", encoding="utf-8")
+        (self.repo / "examples").mkdir()
+        (self.repo / "examples/config.toml").write_text("", encoding="utf-8")
+        (self.repo / "docs").mkdir()
+        self.fixture = self.repo / "docs/zz-audit-docs-gate-fixture.md"
 
     def test_invalid_utf8_fails_the_gate_with_path_and_cause(self):
-        FIXTURE.write_bytes(b"\xff[hidden](missing.md)\n")
-        result = run_audit()
+        self.fixture.write_bytes(b"\xff[hidden](missing.md)\n")
+        result = run_audit(self.repo)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("docs/zz-audit-docs-gate-fixture.md", result.stdout)
         self.assertIn("UnicodeDecodeError", result.stdout)
         self.assertNotIn("All doc audits passed successfully!", result.stdout)
 
     def test_filesystem_read_failure_fails_the_gate_with_path_and_cause(self):
-        FIXTURE.mkdir()
-        result = run_audit()
+        self.fixture.mkdir()
+        result = run_audit(self.repo)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("docs/zz-audit-docs-gate-fixture.md", result.stdout)
         self.assertIn("cannot read", result.stdout)
@@ -206,28 +235,28 @@ class AuditDocsGateTests(unittest.TestCase):
         self.assertIn("All doc audits passed successfully!", result.stdout)
 
     def test_broken_link_fails_the_gate(self):
-        FIXTURE.write_text(
+        self.fixture.write_text(
             "[missing](../docs/zz-does-not-exist.md)\n", encoding="utf-8"
         )
-        result = run_audit()
+        result = run_audit(self.repo)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Broken links: 1", result.stdout)
 
     def test_inline_phantom_option_fails_the_gate(self):
-        FIXTURE.write_text(
+        self.fixture.write_text(
             "Run `omg install --definitely-not-a-real-flag` now.\n",
             encoding="utf-8",
         )
-        result = run_audit()
+        result = run_audit(self.repo)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Command reference issues: 1", result.stdout)
 
     def test_code_block_phantom_option_fails_the_gate(self):
-        FIXTURE.write_text(
+        self.fixture.write_text(
             "```bash\nomg install --definitely-not-a-real-flag\n```\n",
             encoding="utf-8",
         )
-        result = run_audit()
+        result = run_audit(self.repo)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Command reference issues: 1", result.stdout)
         self.assertIn("code block option --definitely-not-a-real-flag", result.stdout)
