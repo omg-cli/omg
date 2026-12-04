@@ -197,10 +197,12 @@ test("recovery intent is claimed once, reported with its creation flag, and neve
 
 test("concurrent identical recovery intents elect exactly one creator", async () => {
   const f = fixture();
+
   const responses = await Promise.all([
     sendIntent(f, JSON.stringify(intent)),
     sendIntent(f, JSON.stringify(intent)),
   ]);
+
   expect(responses.map((response) => response.status)).toEqual([200, 200]);
   const bodies = await Promise.all(responses.map((response) => response.json()));
   expect(bodies).toHaveLength(2);

@@ -3,7 +3,9 @@ import { fetchCi } from "../src/http";
 import { runtimeEvidenceSchema, runtimeEvidencePageSchema } from "../../ci-inspector/src/runtime-evidence";
 
 const secret = "fixture-sentry-webhook-secret-32-characters";
+
 const eventId = "b".repeat(32);
+
 const payload = {
   action: "triggered",
   installation: { uuid: "11111111-1111-4111-8111-111111111111" },
@@ -36,12 +38,14 @@ async function signed(body: string) {
   const key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
   );
+
   return [...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)))]
     .map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function fixture() {
   const objects = new Map<string, string>();
+
   const env = {
     CI_API_TOKEN: "owner-api-token",
     SENTRY_WEBHOOK_SECRET: secret,
@@ -56,20 +60,26 @@ function fixture() {
         const remaining = keys.filter((key) => !options.cursor || key > options.cursor);
         const selected = remaining.slice(0, options.limit);
         const truncated = selected.length < remaining.length;
+
         return { objects: selected.map((key) => ({ key })), truncated,
           ...(truncated ? { cursor: selected.at(-1) } : {}) };
       },
       async get(key: string) {
         const text = objects.get(key);
+
         return text === undefined ? null : { text: async () => text, body: text, etag: text };
       },
       async put(key: string, value: string, options?: { onlyIf?: unknown }) {
         const condition = options?.onlyIf;
+
         if (condition && typeof condition === "object") {
           if ("etagDoesNotMatch" in condition && objects.has(key)) return null;
+
           if ("etagMatches" in condition && objects.get(key) !== condition.etagMatches) return null;
         }
+
         objects.set(key, value);
+
         return {};
       },
     },
@@ -79,6 +89,7 @@ function fixture() {
       async get() { throw new Error("Unexpected CI status"); },
     },
   };
+
   return {
     env, objects,
     async poll(token = env.CI_API_TOKEN) {
@@ -129,6 +140,7 @@ test("a signed Sentry event is queued privately and readable by the trusted runt
     frames: [{ path: "src/core/cache.rs", line: 12 }],
   });
   const stored = [...state.objects.values()].join("\n");
+
   for (const privateValue of ["private-token", "private@example", "private-value", "attacker.test", "do-not-execute", "/home/private"])
     expect(stored).not.toContain(privateValue);
   expect((await state.read("/sentry/events", "wrong-token")).status).toBe(401);
@@ -168,6 +180,7 @@ test("Sentry test-notification sample tags cannot bypass the production environm
       frames: [{ filename: "sample.rs", lineno: null, in_app: true }],
     } }] },
   };
+
   for (const environment of [undefined, null, "staging"]) {
     const state = fixture();
     expect((await state.send(JSON.stringify({ ...payload,
@@ -175,10 +188,13 @@ test("Sentry test-notification sample tags cannot bypass the production environm
     }))).status).toBe(403);
     expect(state.objects.size).toBe(0);
   }
+
   const state = fixture();
+
   const response = await state.send(JSON.stringify({ ...payload,
     data: { event: { ...sample, tags: [["environment", "production"]] } },
   }));
+
   expect(response.status).toBe(202);
   expect(await response.json()).toMatchObject({ status: "queued", holdReason: "missing-rust-frames" });
   const listed = runtimeEvidencePageSchema.parse(await (await state.read()).json());
@@ -206,9 +222,11 @@ test("duplicate signed events retain one immutable evidence envelope", async () 
 
 test("signed events without Rust frames are retained with an explicit hold reason", async () => {
   const state = fixture();
+
   const body = JSON.stringify({ ...payload, data: { event: { ...payload.data.event,
     exception: { values: [{ stacktrace: { frames: [{ filename: "third-party.js", lineno: 9 }] } }] },
   } } });
+
   const response = await state.send(body);
   expect(response.status).toBe(202);
   expect(await response.json()).toMatchObject({ status: "queued", holdReason: "missing-rust-frames" });
@@ -222,10 +240,12 @@ test("acknowledgement requires the exact event digest in its durable review reco
   const event = runtimeEvidenceSchema.parse(await (await state.read(`/sentry/events/789/${eventId}`)).json());
   const ack = { bodySha256: event.bodySha256, reviewRunId: "876", attempt: "1" };
   expect((await state.acknowledge(ack)).status).toBe(409);
+
   const record = { repository: "omg-cli/omg", runId: "876", attempt: "1", report: {
     repository: "omg-cli/omg", branch: "main", sha: "a".repeat(40),
     runtimeEvents: [{ projectId: "789", eventId, bodySha256: "0".repeat(64) }],
   } };
+
   state.objects.set("reviews/876-1/review.json", JSON.stringify(record));
   expect((await state.acknowledge(ack)).status).toBe(409);
   record.report.runtimeEvents[0].bodySha256 = event.bodySha256;
@@ -243,9 +263,11 @@ test("acknowledgement requires the exact event digest in its durable review reco
 test("missing or historic source attribution stays separate from current-main review identity", async () => {
   for (const tags of [[], [["source_sha", "d".repeat(40)]]]) {
     const state = fixture();
+
     const response = await state.send(JSON.stringify({ ...payload,
       data: { event: { ...payload.data.event, tags } },
     }));
+
     expect(response.status).toBe(202);
     expect(await response.json()).toMatchObject({ status: "queued", holdReason: null });
     const event = runtimeEvidenceSchema.parse(await (await state.read(`/sentry/events/789/${eventId}`)).json());
@@ -278,6 +300,7 @@ test("more than 125 acknowledged historical events cannot starve a fresh pending
   const state = fixture();
   await state.send();
   const event = runtimeEvidenceSchema.parse(await (await state.read(`/sentry/events/789/${eventId}`)).json());
+
   for (let index = 1; index <= 130; index++) {
     const historicalId = index.toString(16).padStart(32, "0");
     state.objects.set(`sentry/events/789/${historicalId}.json`, JSON.stringify({ ...event, eventId: historicalId }));
@@ -285,6 +308,7 @@ test("more than 125 acknowledged historical events cannot starve a fresh pending
       bodySha256: event.bodySha256, reviewRunId: String(index), attempt: "1",
     }));
   }
+
   const page = runtimeEvidencePageSchema.parse(await (await state.read()).json());
   expect(page.events.map((entry) => entry.eventId)).toEqual([eventId]);
   expect(page.cursor).toBeNull();
@@ -292,6 +316,7 @@ test("more than 125 acknowledged historical events cannot starve a fresh pending
 
 test("native thread traces and Rust tracing locations preserve only owned repository frame candidates", async () => {
   const state = fixture();
+
   const event = { ...payload.data.event,
     exception: { values: [{ type: "CacheError", value: "private-token", stacktrace: null }] },
     threads: { values: [{ stacktrace: { frames: [
@@ -306,6 +331,7 @@ test("native thread traces and Rust tracing locations preserve only owned reposi
       module_path: "omgd::main", file: "src/bin/omgd.rs", line: 88,
     } },
   };
+
   const response = await state.send(JSON.stringify({ ...payload, data: { event } }));
   expect(response.status).toBe(202);
   expect(await response.json()).toMatchObject({ holdReason: null });
@@ -326,8 +352,10 @@ test("pending insertion recovers on retry and acknowledgement races cannot resur
       failPending = false;
       throw new Error("private storage failure");
     }
+
     return put(key, value, options);
   };
+
   expect((await state.send()).status).toBe(503);
   expect((await state.send()).status).toBe(200);
   const event = runtimeEvidenceSchema.parse(await (await state.read(`/sentry/events/789/${eventId}`)).json());
@@ -373,9 +401,11 @@ test("concurrent initial runtime reservations admit only one review owner", asyn
   const event = runtimeEvidenceSchema.parse(await (await state.read(`/sentry/events/789/${eventId}`)).json());
   const activeReview = { runId: "876", attempt: "1", sha: "a".repeat(40), controllerRevision: "d".repeat(40) };
   const request = { bodySha256: event.bodySha256, activeReview, expectedActiveReview: null };
+
   const responses = await Promise.all([state.reserve(request), state.reserve({ ...request,
     activeReview: { ...activeReview, runId: "877" },
   })]);
+
   expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
 });
 
@@ -385,13 +415,16 @@ test("reclaiming a format-blocked reservation requires exact pre-inference evide
   const event = runtimeEvidenceSchema.parse(await (await state.read(`/sentry/events/789/${eventId}`)).json());
   const activeReview = { runId: "876", attempt: "1", sha: "a".repeat(40), controllerRevision: "d".repeat(40) };
   await state.reserve({ bodySha256: event.bodySha256, activeReview, expectedActiveReview: null });
+
   const report = { repository: "omg-cli/omg", branch: "main", sha: activeReview.sha,
     controllerRevision: activeReview.controllerRevision, status: "format-blocked", formatting: { status: "blocked" },
     sourceRange: { intake: "sentry-runtime" }, publishRequested: true,
     modelInferencePerformed: false, nativeVerificationPerformed: false,
     publications: [], batches: [], candidateOutcomes: [], readPaths: [],
     runtimeEvents: [{ projectId: event.projectId, eventId, bodySha256: event.bodySha256 }] };
+
   const request = { bodySha256: event.bodySha256, activeReview: { ...activeReview, runId: "877" }, expectedActiveReview: activeReview };
+
   for (const change of [
     { publications: [{ verified: true }] }, { modelInferencePerformed: undefined }, { modelInferencePerformed: true },
     { nativeVerificationPerformed: true }, { batches: [{}] }, { status: "reviewed" }, { publishRequested: false },
@@ -402,11 +435,14 @@ test("reclaiming a format-blocked reservation requires exact pre-inference evide
     expect((await state.reserve(request)).status).toBe(409);
     expect(runtimeEvidencePageSchema.parse(await (await state.read()).json()).events[0].activeReview).toEqual(activeReview);
   }
+
   const encoded = JSON.stringify({ repository: "omg-cli/omg", runId: "876", attempt: "1", report });
   state.objects.set("reviews/876-1/review.json", encoded);
+
   const responses = await Promise.all([state.reserve(request), state.reserve({ ...request,
     activeReview: { ...activeReview, runId: "878" },
   })]);
+
   expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
   expect(state.objects.get("reviews/876-1/review.json")).toBe(encoded);
   expect(state.objects.has(`sentry/events/789/${eventId}.json`)).toBe(true);
@@ -417,6 +453,7 @@ async function addSecondEvent(state: Awaited<ReturnType<typeof fixture>>) {
   await state.send(JSON.stringify({ ...payload, data: { event: { ...payload.data.event,
     event_id: nextId, url: payload.data.event.url.replace(eventId, nextId),
   } } }));
+
   return nextId;
 }
 
@@ -449,8 +486,10 @@ test("a failed cursor write or crash after polling does not lose pending runtime
   let fail = true;
   state.env.BACKUP_BUCKET.put = async (key, value, options) => {
     if (fail && key === "sentry/poll-cursor.json") { fail = false; throw new Error("private cursor write failed"); }
+
     return put(key, value, options);
   };
+
   expect((await state.poll()).status).toBe(503);
   const retried = runtimeEvidencePageSchema.parse(await (await state.poll()).json());
   expect(retried.events.map((item) => item.eventId)).toEqual([eventId]);

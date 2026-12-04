@@ -94,17 +94,23 @@ const causeProbe = z.object({
 
 function classifyCause(error: unknown): InterruptionCause | undefined {
     let current: unknown = error;
+
     for (let depth = 0; depth < 8; depth++) {
         const probe = causeProbe.safeParse(current);
+
         if (!probe.success) return undefined;
         const message = probe.data.message ?? "";
+
         if (/reset because its code was updated|this script has been upgraded/i.test(message))
             return "code-update-reset";
+
         if (/network connection lost/i.test(message)) return "network-connection-lost";
+
         if (/internal error while starting up durable object storage caused object to be reset/i.test(message))
             return "do-storage-startup-reset";
         current = probe.data.cause;
     }
+
     return undefined;
 }
 
@@ -145,9 +151,11 @@ export class PhaseDiagnostics {
         }
 
         if (stored === null) return;
+
         if (new TextEncoder().encode(stored).byteLength > diagnosticByteLimit) {
             this.writable = false;
             this.warnReadFailure();
+
             return;
         }
 
@@ -214,11 +222,13 @@ export class PhaseDiagnostics {
                 sequence: ++this.sequence, phase, outcome, time, error,
                 stop: parsedStop.success ? parsedStop.data : undefined,
             });
+
             while (this.events.length > 64 ||
                 new TextEncoder().encode(this.document()).byteLength > diagnosticByteLimit) {
                 this.events.shift();
                 this.truncated = true;
             }
+
             try {
                 await this.write(this.key, this.document());
             } catch {
@@ -260,6 +270,7 @@ export class PhaseDiagnostics {
     private describeFailure(error: unknown): PhaseEvent["error"] {
         const parsed = failureSchema.safeParse(error);
         const context = parsed.success ? parsed.data.context : undefined;
+
         const validated = diagnosticErrorSchema.safeParse({
             name: parsed.success ? parsed.data.name : "Error",
             code: parsed.success ? parsed.data.code : undefined,

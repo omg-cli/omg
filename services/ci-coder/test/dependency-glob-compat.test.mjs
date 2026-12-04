@@ -7,13 +7,21 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const sdkEntry = fileURLToPath(import.meta.resolve("@opencode/sdk/workerd"));
+
 const utilEntry = Bun.resolveSync("@opencode/util/glob", dirname(sdkEntry));
+
 const require = createRequire(utilEntry);
+
 const { Glob } = await import(pathToFileURL(utilEntry).href);
+
 const { glob } = require("glob");
+
 const mapWorkspaces = createRequire(require.resolve("@npmcli/arborist"))("@npmcli/map-workspaces");
+
 const pacoteRequire = createRequire(require.resolve("pacote"));
+
 const ignoreWalk = createRequire(pacoteRequire.resolve("npm-packlist"))("ignore-walk");
+
 const { rimraf, rimrafSync } = require("rimraf");
 
 test("actual glob and minimatch consumers resolve patched dependency versions", () => {
@@ -22,8 +30,10 @@ test("actual glob and minimatch consumers resolve patched dependency versions", 
     ...["@npmcli/map-workspaces", "@npmcli/package-json", "cacache", "rimraf"].map(name => [require.resolve(name), ["glob"]]),
     ...["@npmcli/arborist", "ignore-walk", "@tufjs/models"].map(name => [require.resolve(name), ["minimatch"]]),
   ];
+
   for (const [entry, dependencies] of consumers) {
     const fromConsumer = createRequire(entry);
+
     for (const dependency of dependencies) {
       const { version } = fromConsumer(`${dependency}/package.json`);
       const range = dependency === "glob" ? ">=14.0.2 <15" : ">=11.0.1 <12";
@@ -34,12 +44,14 @@ test("actual glob and minimatch consumers resolve patched dependency versions", 
 
 test("installed workspace discovery and ignore rules retain their dependency APIs", async () => {
   const root = await mkdtemp(join(tmpdir(), "omg-workspace-dependencies-"));
+
   try {
     for (const name of ["one", "two", "skip"]) {
       const directory = join(root, "packages", name);
       await mkdir(directory, { recursive: true });
       await writeFile(join(directory, "package.json"), JSON.stringify({ name: `fixture-${name}`, version: "1.0.0" }));
     }
+
     await writeFile(join(root, ".npmignore"), "ignored.txt\ncache/\n");
     await writeFile(join(root, "ignored.txt"), "excluded");
     await writeFile(join(root, "keep.txt"), "kept");
@@ -61,6 +73,7 @@ test("installed workspace discovery and ignore rules retain their dependency API
 
 test("installed rimraf async and sync glob deletion stay inside the private fixture", async () => {
   const root = await mkdtemp(join(tmpdir(), "omg-rimraf-dependencies-"));
+
   try {
     for (const name of ["async.tmp", "sync.tmp", "keep.txt"]) await writeFile(join(root, name), name);
     expect(await rimraf("async.*", { glob: { cwd: root } })).toBe(true);
@@ -75,10 +88,12 @@ test("installed rimraf async and sync glob deletion stay inside the private fixt
 
 test("aborted installed glob traversal stops directory reads", async () => {
   const root = await mkdtemp(join(tmpdir(), "omg-glob-abort-"));
+
   try {
     for (let index = 0; index < 12; index++) await mkdir(join(root, String(index), "nested"), { recursive: true });
     const controller = new AbortController();
     let reads = 0;
+
     const filesystem = {
       readdir(path, options, callback) {
         const first = ++reads === 1;
@@ -88,6 +103,7 @@ test("aborted installed glob traversal stops directory reads", async () => {
         });
       },
     };
+
     await expect(glob("**/*", { cwd: root, fs: filesystem, signal: controller.signal })).rejects.toThrow("fixture-abort");
     const readsAtReject = reads;
     await Bun.sleep(50);
@@ -104,12 +120,15 @@ const pattern=Array.from({length:15},(_,index)=>'part'+index+'/**/../').join('')
 const matcher=new Minimatch(pattern,{optimizationLevel:2});
 if(typeof matcher.match('leaf')!=='boolean')throw new Error('Invalid matcher result');
 console.log('completed');`;
+
   const child = Bun.spawn([process.execPath, "--eval", program], {
     stdout: "pipe", stderr: "pipe", timeout: 2000, killSignal: "SIGKILL",
   });
+
   const [code, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ]);
+
   expect(code, stderr).toBe(0);
   expect(stdout.trim()).toBe("completed");
 });

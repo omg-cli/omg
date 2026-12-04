@@ -8,10 +8,13 @@ import { object } from "../src/domain";
 import { cachedRead } from "../src/cache";
 
 const now = "2026-11-16T12:00:00.000Z";
+
 function setup() {
     const db = new Database(":memory:");
+
     for (const name of ["0001_advisories.sql", "0002_baseline_member_counter.sql", "0003_recent_cves.sql", "0006_baseline_publisher_proof.sql"])
         db.exec(readFileSync(new NodeURL(`../migrations/${name}`, import.meta.url), "utf8"));
+
     const sql: Sql = {
         first: async <T>(query: string, values: (string | number | null)[] = []) =>
             db.query<T, (string | number | null)[]>(query).get(...values),
@@ -23,26 +26,34 @@ function setup() {
             })();
         },
     };
+
     const objects = new Map<string, string>();
+
     const store = new Store(sql, {
         put: async (key, value) => { objects.set(key, value); },
         get: async (key) => {
             const value = objects.get(key);
+
             return value === undefined ? null : { text: async () => value };
         },
     });
+
     db.query("UPDATE source_checkpoint SET checked_at=?,complete=1,bootstrap_complete=1").run(now);
+
     const get = (path: string, headers?: HeadersInit, time = now) =>
         handle(new Request(`https://advisories.example${path}`, { headers }), store, undefined, time);
+
     const add = (id: string, modified: string, state = "PUBLISHED") => store.cve(JSON.stringify({
         dataType: "CVE_RECORD", dataVersion: "5.2",
         cveMetadata: { cveId: id, state, dateUpdated: modified, datePublished: modified }, containers: { cna: {} },
     }), now);
+
     return { db, store, get, add };
 }
 
 test("recent CVEs paginate tied revisions in a fixed rolling window and retain old records", async () => {
     const { get, add, db } = setup();
+
     for (const id of ["CVE-2026-1000", "CVE-2026-1001", "CVE-2026-1002"])
         await add(id, "2026-11-15T00:00:00Z");
     await add("CVE-2020-1000", "2026-10-16T12:00:00Z");
@@ -64,6 +75,7 @@ test("recent CVEs paginate tied revisions in a fixed rolling window and retain o
 
 test("recent CVEs reject malformed bounds and cursors and expose incomplete sources", async () => {
     const { get, db } = setup();
+
     for (const query of ["limit=0", "limit=101", "limit=01", "limit=1&limit=2", "days=300", "cursor=oops", "cursor=" + "a".repeat(1025)])
         expect((await get(`/v1/cves/recent?${query}`)).status).toBe(400);
     const future = btoa(JSON.stringify({ as_of: "2027-01-01T00:00:00.000Z", modified_at: now, id: "CVE-2026-1000" }));
@@ -86,6 +98,7 @@ test("public CVE reads support representation ETags but never cache private or s
     expect(changed.headers.get("etag")).not.toBe(etag);
     const near = await get("/v1/cves/CVE-2026-1000", undefined, "2026-11-16T12:29:50.000Z");
     expect(near.headers.get("cache-control")).toBe("public, max-age=10, must-revalidate");
+
     for (const response of [
         await get("/v1/status"), await get("/v1/cves/CVE-2026-9999"),
         await get("/internal/ingest"), await get("/v1/cves/CVE-2026-1000", { authorization: "Bearer private" }),
@@ -98,7 +111,11 @@ test("an edge entry expires before its freshness claim and cache failure falls b
     const milliseconds = Date.parse(now);
     const entry = new Response("cached", { headers: { Expires: new Date(milliseconds + 1000).toUTCString() } });
     let loads = 0;
-    const load = async () => { loads++; return new Response("origin"); };
+
+    const load = async () => { loads++;
+
+ return new Response("origin"); };
+
     const cache = { match: async () => entry.clone(), put: async () => {} };
     expect(await (await cachedRead(request, cache, load, milliseconds)).text()).toBe("cached");
     expect(loads).toBe(0);
@@ -120,18 +137,24 @@ test("edge cache keys stay on the request origin and bound the URL sent to cache
     const reads: string[] = [];
     const writes: string[] = [];
     const loads: string[] = [];
+
     const cache: Pick<Cache, "match" | "put"> = {
         match: async (key) => {
             reads.push(new Request(key).url);
+
             return undefined;
         },
         put: async (key) => { writes.push(new Request(key).url); },
     };
+
     const load = async (input: Request) => {
         loads.push(input.url);
+
         return new Response(input.url, { headers: { "Cache-Control": "public, max-age=60" } });
     };
+
     const requests = [request, anotherPage, preview, oversized, oversizedHost, unsupportedHost];
+
     for (const input of requests)
         expect(await (await cachedRead(input, cache, load)).text()).toBe(input.url);
     expect(loads).toEqual(requests.map((input) => input.url));

@@ -14,6 +14,7 @@ export function createGhClient() {
         async request(method, route, body) {
             if (!route.startsWith("/repos/omg-cli/omg/") || !["GET", "POST"].includes(method))
                 throw new Error("Unexpected GitHub publication request.");
+
             const args = [
                 "api",
                 "--hostname",

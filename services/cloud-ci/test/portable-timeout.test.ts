@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const linuxRoot = process.platform === "linux" && process.getuid?.() === 0;
+
 const name = "portable timeout diagnostics stay bounded on real Linux candidate execution";
 
 if (linuxRoot)

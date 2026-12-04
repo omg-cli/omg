@@ -10,6 +10,7 @@ import {
 } from "../../scripts/review-source-evidence.mjs";
 
 const sha = "a".repeat(40);
+
 const baseSha = "b".repeat(40);
 
 test("source audit evidence carries exact blobs without inventing changed paths or a diff", () => {
@@ -185,6 +186,7 @@ test("workflow-generated Inspector configurations resolve to the source review r
         const text = readFileSync(new URL(`../../.github/workflows/${workflow}`, import.meta.url), "utf8");
         const endpoints = [...text.matchAll(/\["omg-ci-inspector",\s*"OMG_CI_INSPECTOR_TOKEN",\s*"([^"]+)"\]/g)];
         assert.ok(endpoints.length > 0, `${workflow} supplies an Inspector configuration`);
+
         for (const [, endpoint] of endpoints) {
             assert.doesNotThrow(() => {
                 assert.equal(sourceReviewEndpoint({ endpoint }).href,

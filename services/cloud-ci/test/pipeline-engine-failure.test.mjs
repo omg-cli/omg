@@ -1,9 +1,11 @@
 import {expect,test} from 'bun:test';
 import {fileURLToPath} from 'node:url';
+
 test('actual RunnerGroup engine failures alone earn the internal-error category',async()=>{
 const pipeline=fileURLToPath(new URL('../src/pipeline.ts',import.meta.url));
 const runnerGroup=fileURLToPath(new URL('../node_modules/@cloudflare/ci/src/pipeline/runner-group.ts',import.meta.url));
 const plan=fileURLToPath(new URL('../runner/plan.mjs',import.meta.url));
+
 const source=`
 import assert from 'node:assert/strict';
 import {CI} from ${JSON.stringify(pipeline)};
@@ -32,6 +34,7 @@ assert.deepEqual(receipt.checks,[]);
 return Response.json({mode,errorName:error.name,causeName:error.cause?.name,receipt},{status:500});
 }
 }};`;
+
 const built=await Bun.build({entrypoints:['fixture:entry'],target:'browser',external:['node:*'],plugins:[{name:'explicit Workflow invocation fixture',setup(build){
 build.onResolve({filter:/^fixture:entry$/},()=>({path:'entry',namespace:'fixture'}));
 build.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:source,loader:'ts'}));
@@ -39,9 +42,11 @@ build.onResolve({filter:/^@cloudflare\/sandbox$/},()=>({path:'sandbox',namespace
 build.onResolve({filter:/^cloudflare:workers$/},()=>({path:'base',namespace:'fixture-base'}));
 build.onLoad({filter:/.*/,namespace:'fixture-base'},({path})=>({contents:path==='sandbox'?`export const getSandbox=()=>{throw new Error('Unexpected container call in engine failure fixture')};export class OperationInterruptedError extends Error{constructor(context){super('fixture operation interrupted');this.name='OperationInterruptedError';this.context=context;}}`:`export class WorkflowEntrypoint{constructor(ctx,env){this.env=env;}} export class DurableObject{} export class WorkerEntrypoint{} export class RpcTarget{}; export const tracing=undefined;`,loader:'js'}));
 }}]});
+
 expect(built.success,built.logs.join('\n')).toBe(true);
 const worker=await built.outputs[0].text();
 const modes=['engine','message-spoof','nested','plain','ordinary'];
+
 const program=`import {createRequire} from 'node:module';
 const require=createRequire(${JSON.stringify(new URL('../node_modules/wrangler/package.json',import.meta.url).href)});
 const {Miniflare,convertV4MiniflareOptions}=require('miniflare');
@@ -49,6 +54,7 @@ const mf=new Miniflare(convertV4MiniflareOptions({modules:true,compatibilityDate
 let timer;
 const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Workerd engine failure fixture exceeded 20 seconds')),20_000);});
 try{const results=await Promise.race([deadline,(async()=>{const results=[];for(const mode of ${JSON.stringify(modes)}){const response=await mf.dispatchFetch('https://fixture.invalid/'+mode);results.push({mode,status:response.status,body:await response.json()});}return results;})()]);console.log(JSON.stringify(results));}finally{clearTimeout(timer);await mf.dispose();}`;
+
 const child=Bun.spawn(['node','--input-type=module','-'],{stdin:new TextEncoder().encode(program),stdout:'pipe',stderr:'pipe',timeout:25_000,killSignal:'SIGKILL'});
 const [code,output,errors]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
 expect(code,errors).toBe(0);
@@ -58,10 +64,12 @@ expect(byMode.engine.status).toBe(500);
 expect(byMode.engine.body.errorName).toBe('CiRunnerFailure');
 expect(byMode.engine.body.causeName).toBe('WorkflowInternalError');
 expect(byMode.engine.body.receipt.failureCategory).toBe('workflow-internal-error');
+
 for(const mode of ['message-spoof','nested','plain','ordinary']){
 expect(byMode[mode].status).toBe(500);
 expect(byMode[mode].body.errorName).toBe('CiRunnerFailure');
 expect(byMode[mode].body.receipt.failureCategory).toBeUndefined();
 }
+
 expect(byMode.plain.body.causeName).toBe('WorkflowInternalError');
 },30_000);

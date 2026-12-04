@@ -42,7 +42,9 @@ import { collectRustRepairContext } from "./rust-repair-context.mjs";
 import { ciImageInputsSha256 } from "./ci-image-inputs.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
 const command = promisify(execFile);
+
 const prefix = `/repos/${SOURCE_REPOSITORY}`;
 
 export function admitSourceFormatting(receipt, expected, imageDigest) {
@@ -158,30 +160,38 @@ export function admitPortableTestReceipt(receipt, expected, imageDigest) {
 
 export async function verifiedPortableReport(report, load) {
     const response = await load(report.key);
+
     if (!response.ok || !response.body)
         throw new Error(`Portable test report is unavailable: ${report.key}.`);
     const chunks = [];
     let size = 0;
+
     for await (const chunk of response.body) {
         size += chunk.byteLength;
+
         if (size > 20_000_000) throw new Error("Portable test report exceeds its byte budget.");
         chunks.push(chunk);
     }
+
     const bytes = Buffer.concat(chunks);
     await verifyCloudCiObjects({ checks: [], verificationReports: [report] }, async () => new Response(bytes));
+
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 export async function admitPortableAuditRow(row, formatting, io, imageDigest) {
     if (formatting?.status !== "passed" || formatting.sha !== row.request.sha || formatting.ref !== "refs/heads/main")
         throw new Error("Portable test baseline identity mismatch.");
+
     const request = parseCloudCiRequest({repository: SOURCE_REPOSITORY, sha: row.request.sha,
         ref: formatting.ref, runId: formatting.runId, attempt: formatting.attempt});
+
     const id = `cl-${request.runId}-${request.attempt}-${request.sha}`;
     const receipt = await io.receipt(id);
     const report = admitPortableTestReceipt(receipt, request, imageDigest);
     const xml = await verifiedPortableReport(report, key => io.report(id, key));
     const suite = row.task.target === "lib" ? "omg" : `omg::${path.basename(row.task.path, ".rs")}`;
+
     return assertPortableTestMember(xml, suite, row.task.testName);
 }
 
@@ -214,6 +224,7 @@ export async function admitFormattingRun({
         runId,
         attempt,
     });
+
     const currentId = `cl-${currentRequest.runId}-${currentRequest.attempt}-${sha}`;
 
     const admit = async (receipt, expected, image) => {
@@ -221,6 +232,7 @@ export async function admitFormattingRun({
             throw new Error("Formatting evidence is unavailable.");
         const format = admitSourceFormatting(receipt, expected, image);
         await verifyLogs(`cl-${expected.runId}-${expected.attempt}-${expected.sha}`, format);
+
         return format;
     };
 
@@ -243,6 +255,7 @@ export async function admitFormattingRun({
             runId: upstream.runId,
             attempt: upstream.attempt,
         });
+
         const prior = await fetchReceipt(
             `cl-${upstreamRequest.runId}-${upstreamRequest.attempt}-${sha}`,
         );
@@ -319,7 +332,9 @@ export function reviewTarget(eventName, event) {
     if (eventName === "schedule") {
         if (event.schedule === "*/15 * * * *")
             return { branch: "main", sha: null, publish: true, range: { kind: "runtime" } };
+
         if (event.schedule !== undefined && event.schedule !== "23 6 * * 1") throw new Error("Unknown review schedule.");
+
         return { branch: "main", sha: null, publish: true, range: { kind: "audit", cursor: 0 } };
     }
 
@@ -374,28 +389,37 @@ export function reviewTarget(eventName, event) {
             throw new Error("Invalid publication input.");
 
         if (![undefined, "changes", "source-audit", "runtime-events", "test-audit", "issue"].includes(input.scope)) throw new Error("Unknown review scope.");
+
         if (input.scope === "issue") {
             if (typeof input.issue !== "string" || !/^[1-9][0-9]*$/.test(input.issue) || !Number.isSafeInteger(Number(input.issue)) ||
                 [input.audit_sha, input.audit_digest, input.audit_cursor, input.audit_parent, input.audit_manifest].some(Boolean) ||
                 ![undefined, false, "false", ""].includes(input.audit_resnapshot))
                 throw new Error("Issue repair requires one issue number and no audit inputs");
+
             return { branch: branchName(input.branch), sha: null, publish: input.publish === true || input.publish === "true",
                 range: { kind: "issue", issue: Number(input.issue) } };
         }
+
         if (input.issue) throw new Error("Issue number requires issue scope");
+
         if(input.scope === "test-audit") {
             const { issue: _issue, ...auditInput } = input;
+
             return testAuditTarget(auditInput);
         }
+
         if(input.audit_manifest||![undefined,false,"false", ""].includes(input.audit_resnapshot))throw new Error("Campaign inputs require test-audit scope");
         const auditInputs = [input.audit_sha, input.audit_digest, input.audit_cursor, input.audit_parent];
+
         if (input.scope === "source-audit") {
             const cursor = Number(input.audit_cursor || "0");
+
             if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor % 48 ||
                 (cursor === 0 ? auditInputs.some((value) => value && value !== "0") :
                     !/^[a-f0-9]{64}$/.test(input.audit_digest ?? "") ||
                     !/^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/.test(input.audit_parent ?? "")))
                 throw new Error("Invalid source audit cursor or parent identity.");
+
             return {
                 branch: branchName(input.branch), sha: cursor ? exactSha(input.audit_sha) : null,
                 publish: input.publish === true || input.publish === "true",
@@ -403,7 +427,9 @@ export function reviewTarget(eventName, event) {
                 ...(cursor ? { auditParent: input.audit_parent } : {}),
             };
         }
+
         if (auditInputs.some(Boolean)) throw new Error("Audit inputs require source-audit scope.");
+
         if (input.scope === "runtime-events") return {
             branch: branchName(input.branch), sha: null, publish: input.publish === true || input.publish === "true",
             range: { kind: "runtime" },
@@ -421,6 +447,7 @@ export function reviewTarget(eventName, event) {
 
 export function pinReviewTarget(target, triggerSha) {
     exactSha(triggerSha);
+
     return target.sha === null ? { ...target, sha: triggerSha, queuedTrigger: true } : target;
 }
 
@@ -477,6 +504,7 @@ export function validateReviewReceipt(input, response) {
     const supplied = input.sourceFiles.map((file) => file.path);
     const failureReads = response.readCiFailures ?? [];
     const failureCount = input.ciFailures?.length ?? 0;
+
     if (!Array.isArray(failureReads) || failureReads.length !== failureCount ||
         new Set(failureReads).size !== failureReads.length ||
         failureReads.some(index => !Number.isSafeInteger(index) || index < 0 || index >= failureCount))
@@ -534,6 +562,7 @@ export async function runReviewFlow({ target, io }) {
 
     if (target.sha !== null && target.sha !== head) {
         if (!["audit", "test-audit"].includes(target.range?.kind) && !target.queuedTrigger) throw new Error("Review target is stale.");
+
         return {
             repository: SOURCE_REPOSITORY, branch, sha: exactSha(target.sha), currentSha: head, baseSha: target.sha,
             ...(target.range ? { sourceRange: { ...target.range, sha: target.sha } } : {}), status: "incomplete-stale",
@@ -545,9 +574,12 @@ export async function runReviewFlow({ target, io }) {
                 : "The immutable audit snapshot is incomplete because current main changed before this page began.",
         };
     }
+
     const sha = head;
+
     const precollected = ["audit", "runtime", "test-audit", "issue"].includes(target.range?.kind)
         ? await io.collect(sha, branch, target.range, { reserve: target.publish === true }) : undefined;
+
     if (precollected?.replayRef) {
         try {
             return { ...admitRuntimeReplay({ original: precollected.replayReport, replayRef: precollected.replayRef,
@@ -563,12 +595,15 @@ export async function runReviewFlow({ target, io }) {
             };
         }
     }
+
     if (precollected?.sourceRange?.kind === "test-audit" && precollected.entries.length === 0)
         return runTestAuditPage({collected:precollected,sha,branch,formatting:{status:"not-required",reason:"no-admitted-test-task"},publishRequested:target.publish,io});
+
     if (precollected && precollected.entries.length === 0) {
         const formatting = target.upstream
             ? await io.format(sha, branch, target.upstream)
             : { status: "not-required", reason: "no-admitted-source" };
+
         return {
             repository: SOURCE_REPOSITORY, branch, sha, baseSha: precollected.baseSha,
             sourceRange: precollected.sourceRange,
@@ -580,6 +615,7 @@ export async function runReviewFlow({ target, io }) {
             coverageMeaning: "No model inference or native verification was started because no source was admitted.",
         };
     }
+
     const formatting = await io.format(sha, branch, target.upstream, target.range?.kind === "test-audit");
 
     if (formatting.status !== "passed")
@@ -755,6 +791,7 @@ const git = async (args) =>
 
 export async function collectSources(github, sha, range, directory = root) {
     exactSha(sha);
+
     if (range?.kind === "audit") return collectAuditSources(sha, range, directory);
 
     const sourceExecute = (binary, args, encoding = "utf8") =>
@@ -862,8 +899,10 @@ export async function collectSources(github, sha, range, directory = root) {
         ]);
 
         if (numstat.startsWith("-\t")) throw new Error("Binary source change is refused.");
+
         const bytes = (await sourceExecute("git", ["cat-file", "blob", change.newBlob], null))
             .stdout;
+
         const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
 
         if (content.includes("\0")) throw new Error("Binary source is refused.");
@@ -899,39 +938,54 @@ export async function collectSources(github, sha, range, directory = root) {
 
 export async function collectAuditSources(sha, range, directory = root) {
     exactSha(sha);
+
     if (!Number.isSafeInteger(range.cursor) || range.cursor < 0 || range.cursor % 48)
         throw new Error("Invalid audit cursor.");
+
     const sourceGit = async (args, encoding = "utf8") => (await command("git", ["--no-pager", "--literal-pathspecs", ...args], {
         cwd: directory, encoding, timeout: 180000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
     })).stdout;
+
     if ((await sourceGit(["rev-parse", `${sha}^{commit}`])).trim() !== sha) throw new Error("Audit source commit unavailable.");
     const inventory = await sourceGit(["ls-tree", "-r", "-z", "-l", sha]);
     const inventoryDigest = sha256(inventory);
+
     if (range.inventoryDigest && range.inventoryDigest !== inventoryDigest) throw new Error("Audit inventory digest mismatch.");
     const files = inventory.split("\0");
+
     if (files.pop() !== "" || !files.length || files.length > 10000 || range.cursor >= files.length)
         throw new Error("Audit inventory or cursor is outside its bounded tree.");
     const entries = [];
     const unreviewedPaths = [];
     const page = files.slice(range.cursor, range.cursor + 48);
+
     for (const record of page) {
         const match = /^([0-7]{6}) (blob|commit) ([a-f0-9]{40}) +([0-9]+|-)\t([\s\S]+)$/.exec(record);
+
         if (!match) throw new Error("Malformed audit tree entry.");
         const [, mode, type, blobSha, sizeText, file] = match;
         let reason;
+
         if (!["100644", "100755"].includes(mode) || type !== "blob") reason = "nonregular-source";
         else if (file.includes("\\") || /[\x00-\x1f\x7f]/.test(file) || file.startsWith("/") ||
             file.split("/").some((segment) => !segment || segment === "." || segment === "..")) reason = "invalid-source-path";
         else if (!isReviewSourcePath(file)) reason = "unsupported-source-type";
         else if (Number(sizeText) > REVIEW_SOURCE_BYTES) reason = "source-byte-budget-exceeded";
+
         if (reason) { unreviewedPaths.push({ path: file, reason }); continue; }
+
         const bytes = await sourceGit(["cat-file", "blob", blobSha], null);
+
         if (bytes.includes(0)) { unreviewedPaths.push({ path: file, reason: "binary-source" }); continue; }
+
         let content;
+
         try { content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
         catch { unreviewedPaths.push({ path: file, reason: "invalid-utf8-source" }); continue; }
+
         entries.push({ path: file, blobSha, content });
     }
+
     return {
         baseSha: sha, entries, unreviewedPaths,
         sourceRange: { kind: "audit", sha, inventoryDigest, cursor: range.cursor,
@@ -942,26 +996,35 @@ export async function collectAuditSources(sha, range, directory = root) {
 
 export function sourceAuditContinuation(report, currentSha, runId, attempt, publicationResult) {
     if(report.sourceRange?.kind === "test-audit" && report.sourceRange?.manifestDigest) return planTestAuditContinuation(report,currentSha,runId,attempt,publicationResult);
+
     if (report.sourceRange?.kind === "test-audit") return testAuditContinuation(report,currentSha,runId,attempt);
+
     if (report.repository !== SOURCE_REPOSITORY || report.branch !== "main")
         throw new Error("Unexpected audit continuation repository.");
     exactSha(report.sha);
     exactSha(currentSha);
+
     if (!["reviewed", "no-reviewable-source"].includes(report.status))
         return { status: "incomplete-review-blocked" };
     const range = report.sourceRange;
+
     if (range?.kind !== "audit" || range.intake === "sentry-runtime") return { status: "not-a-weekly-audit" };
+
     if (range.sha !== report.sha || !/^[a-f0-9]{64}$/.test(range.inventoryDigest ?? "") ||
         !Number.isSafeInteger(range.cursor) || range.cursor < 0 || range.cursor % 48 ||
         !Number.isSafeInteger(range.totalPaths) || range.totalPaths < 1 || range.totalPaths > 10000 ||
         range.cursor >= range.totalPaths || range.pagePaths !== Math.min(48, range.totalPaths - range.cursor) ||
         range.nextCursor !== (range.cursor + range.pagePaths < range.totalPaths ? range.cursor + range.pagePaths : null))
         throw new Error("Audit continuation cursor or inventory mismatch.");
+
     if (currentSha !== report.sha)
         return { status: "incomplete-stale", remainingPaths: range.totalPaths - range.cursor - range.pagePaths };
+
     if (range.nextCursor === null) return { status: "inventory-exhausted" };
+
     if (!/^[1-9][0-9]{0,19}$/.test(runId ?? "") || !/^[1-9][0-9]{0,5}$/.test(attempt ?? ""))
         throw new Error("Invalid audit continuation run identity.");
+
     return {
         status: "continue",
         inputs: { branch: "main", scope: "source-audit", publish: String(report.publishRequested === true),
@@ -972,6 +1035,7 @@ export function sourceAuditContinuation(report, currentSha, runId, attempt, publ
 
 export function admitAuditResume(target, parent, revision, campaign) {
     if(target.range?.kind === "test-audit" && parent.sourceRange?.manifestDigest) return admitTestAuditParent(target,parent,revision,campaign?.manifestDigest,campaign?.publicationResult,campaign);
+
     if (!/^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/.test(target.auditParent ?? "") ||
         parent.controllerRevision !== revision || parent.sha !== target.sha ||
         parent.sourceRange?.kind !== target.range.kind || parent.sourceRange?.inventoryDigest !== target.range.inventoryDigest ||
@@ -979,12 +1043,16 @@ export function admitAuditResume(target, parent, revision, campaign) {
         !["passed", "not-required"].includes(parent.formatting?.status))
         throw new Error("Audit parent record identity mismatch.");
     const continuation = sourceAuditContinuation(parent, target.sha, ...target.auditParent.split("-"));
+
     if (continuation.status !== "continue") throw new Error("Audit parent did not authorize continuation.");
+
     if (parent.formatting.status !== "passed") return target;
+
     if (parent.formatting.sha !== target.sha || parent.formatting.ref !== "refs/heads/main" ||
         !/^[1-9][0-9]{0,19}$/.test(parent.formatting.runId ?? "") ||
         !/^[1-9][0-9]{0,5}$/.test(parent.formatting.attempt ?? ""))
         throw new Error("Audit formatting identity mismatch.");
+
     return { ...target, upstream: { runId: parent.formatting.runId, attempt: parent.formatting.attempt } };
 }
 
@@ -999,6 +1067,7 @@ export function runtimeReviewCanAcknowledge(report) {
         report.batches.every(batch => {
             try {
                 const response = validateReviewReceipt(batch.sourceInput, batch.modelResponse);
+
                 return ["repository", "sha", "branch"].every(key => batch.sourceInput[key] === report[key]) &&
                     batch.sourceInput.sourceFiles.length > 0 &&
                     batch.sourceInput.sourceFiles.every(file => response.readPaths.includes(file.path));
@@ -1017,10 +1086,12 @@ export function runtimeReviewCanAcknowledge(report) {
 
 export async function finalizeRuntimeReview({ report, publicationResult, acknowledge }) {
     if (report.runtimeUnresolved) throw new Error("Canonical runtime publication remains unresolved; evidence stays pending.");
+
     if (!runtimeReviewCanAcknowledge(report) ||
         (publicationResult !== "success" && !(publicationResult === "skipped" && report.publications.length === 0)))
         throw new Error("Runtime publication did not finish successfully; evidence remains pending.");
     await acknowledge();
+
     return { status: "runtime-evidence-acknowledged" };
 }
 
@@ -1036,28 +1107,39 @@ export function admitRuntimeReplay({ original, replayRef, runtimeEvents, sha, co
         canonicalJson(original.runtimeEvents) !== canonicalJson(runtimeEvents) ||
         (publications !== undefined && canonicalJson(original.publications) !== canonicalJson(publications)))
         throw new Error("Canonical runtime publication source, controller or event identity differs; unresolved evidence must not be replaced.");
+
     return { ...original, status: "publication-replay", replayOf: replayRef };
 }
 
 const transitionKeys = "branch cursor enabled imageDigest inventoryDigest kind manifestDigest pagePaths pageSize parent parentController priorChild priorFormatting priorImageDigest publish repository run source totalPaths verifierRevision".split(" ");
+
 const formattingKeys = "attempt ref runId sha".split(" ");
+
 const exactKeys = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value) &&
     JSON.stringify(Object.keys(value).sort()) === JSON.stringify(keys);
+
 const sha40 = (value) => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+
 const imageSha = (value) => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+
 const hex64 = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
 const runIdentity = (value) => typeof value === "string" && /^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/.test(value);
 
 const renewalKeys = "branch enabled imageDigest inventoryDigest kind manifestDigest parent parentController priorImageDigest publication publish repository source targetController verifierRevision".split(" ");
+
 export async function loadTestAuditRenewal(context, readRecord = document, imageInputs = revision => ciImageInputsSha256(revision, git)) {
     let rawRecord;
+
     try {
         rawRecord = await readRecord(path.join(homedir(), "ci", "test-audit-renewal.json"), 8192);
     } catch (error) {
         if (error?.code === "ENOENT") return undefined;
         throw error;
     }
+
     const controllerOnly = rawRecord?.kind === "test-audit-controller-only-renewal";
+
     if (!exactKeys(rawRecord, controllerOnly ? [...renewalKeys, "imageInputsSha256"].sort() : renewalKeys) ||
         !["test-audit-controller-renewal", "test-audit-controller-only-renewal"].includes(rawRecord.kind) ||
         rawRecord.repository !== SOURCE_REPOSITORY || rawRecord.branch !== "main" ||
@@ -1068,30 +1150,39 @@ export async function loadTestAuditRenewal(context, readRecord = document, image
         !imageSha(rawRecord.priorImageDigest) || !imageSha(rawRecord.imageDigest) ||
         !["success","skipped","failure","cancelled","timed_out"].includes(rawRecord.publication))
         throw new Error("Test audit renewal record is malformed.");
+
     if (!rawRecord.enabled) return undefined;
+
     if (!runIdentity(`${context.runId}-${context.attempt}`) || !sha40(context.controllerRevision) ||
         !imageSha(context.imageDigest) || !sha40(context.verifierRevision))
         throw new Error("Test audit renewal context is malformed.");
+
     if (rawRecord.targetController !== context.controllerRevision || rawRecord.imageDigest !== context.imageDigest ||
         rawRecord.verifierRevision !== context.verifierRevision ||
         rawRecord.parentController === context.controllerRevision ||
         (controllerOnly ? rawRecord.priorImageDigest !== rawRecord.imageDigest : rawRecord.priorImageDigest === rawRecord.imageDigest))
         throw new Error("Test audit renewal runtime or controller context drifted.");
+
     if (controllerOnly) {
         const identities = await Promise.all([rawRecord.source, context.controllerRevision, rawRecord.verifierRevision].map(imageInputs));
+
         if (!hex64(rawRecord.imageInputsSha256) || identities.some(value => value !== rawRecord.imageInputsSha256))
             throw new Error("Controller-only renewal image inputs differ");
     }
+
     return { ...rawRecord, controllerRevision: context.controllerRevision, recordSha256: sha256(JSON.stringify(rawRecord)) };
 }
+
 export async function loadTestAuditTransition(context, readRecord = document) {
     let rawRecord;
+
     try {
         rawRecord = await readRecord(path.join(root, "config/ci/test-audit-transition.json"));
     } catch (error) {
         if (error?.code === "ENOENT") return undefined;
         throw error;
     }
+
     if (!exactKeys(rawRecord, transitionKeys) ||
         rawRecord.kind !== "test-audit-controller-transition" ||
         rawRecord.repository !== SOURCE_REPOSITORY || rawRecord.branch !== "main" ||
@@ -1111,14 +1202,19 @@ export async function loadTestAuditTransition(context, readRecord = document) {
         !/^[1-9][0-9]{0,5}$/.test(rawRecord.priorFormatting.attempt) ||
         !sha40(rawRecord.priorFormatting.sha) || rawRecord.priorFormatting.ref !== "refs/heads/main")
         throw new Error("Test audit transition record is malformed.");
+
     if (!rawRecord.enabled) return undefined;
+
     if (!runIdentity(`${context.runId}-${context.attempt}`) || !sha40(context.controllerRevision) ||
         !imageSha(context.imageDigest) || !sha40(context.verifierRevision))
         throw new Error("Test audit transition context is malformed.");
+
     if (rawRecord.run !== `${context.runId}-${context.attempt}`) return undefined;
+
     if (rawRecord.imageDigest !== context.imageDigest || rawRecord.verifierRevision !== context.verifierRevision ||
         rawRecord.parentController === context.controllerRevision || rawRecord.verifierRevision === context.controllerRevision)
         throw new Error("Test audit transition runtime or controller context drifted.");
+
     return { ...rawRecord, controllerRevision: context.controllerRevision, recordSha256: sha256(JSON.stringify(rawRecord)) };
 }
 
@@ -1197,13 +1293,16 @@ export async function fetchJson(url, token, body, maximum = 256 * 1024) {
 
     if (!response.ok) {
         let failureCode;
+
         try {
             const failure = JSON.parse(text);
+
             if (["TOOL_MODEL_FAILED", "SOURCE_READ_MISSING", "STRUCTURED_MODEL_FAILED", "EVIDENCE_REJECTED", "REVIEW_REJECTED"].includes(failure?.code))
                 failureCode = failure.code;
         } catch (cause) {
             if (!(cause instanceof SyntaxError)) throw cause;
         }
+
         throw Object.assign(new Error(`Service request failed: HTTP ${response.status}${failureCode ? ` (${failureCode})` : ""}.`),
             {status: response.status, ...(failureCode ? {code: failureCode} : {})});
     }
@@ -1238,6 +1337,7 @@ async function createController(github, controllerRevision, transition) {
 
     const code = async (input, review, candidateIndex, testAuditTask) => {
             const rustContext=testAuditTask?[]:await collectRustRepairContext({source:input,directory:root});
+
             const request = parseCodingRequest({
                 repository: input.repository,
                 sha: input.sha,
@@ -1274,7 +1374,9 @@ async function createController(github, controllerRevision, transition) {
                     const adapted = admitCoderResult(state, request, codingPolicy);
 
                     if(adapted)return {...adapted,coding:{id,request}};
+
                     if(testAuditTask)return null;
+
                     return {kind:"no-repair",diagnostic:await readCoderNoRepairDiagnostic(()=>
                         fetchJson(new URL(`/operations/${id}?diagnosis_history=1`,codingEndpoint),
                             codingToken,undefined,512*1024+4096),request)};
@@ -1320,6 +1422,7 @@ async function createController(github, controllerRevision, transition) {
                         await execute("bun", ["scripts/cloud-ci-mirror.mjs", sha]);
 
                         const id = `cl-${startRequest.runId}-${startRequest.attempt}-${sha}`;
+
                         const started = await fetchJson(
                             new URL("/runs", config.endpoint),
                             token,
@@ -1333,6 +1436,7 @@ async function createController(github, controllerRevision, transition) {
                         for (;;) {
                             if (Date.now() >= deadline)
                                 throw new Error("Formatting run deadline exceeded.");
+
                             const state = await fetchJson(
                                 new URL(`/runs/${id}`, config.endpoint),
                                 token,
@@ -1366,6 +1470,7 @@ async function createController(github, controllerRevision, transition) {
                 });
             } catch (error) {
                 if (error instanceof CloudCiEngineFailure) throw error;
+
                 return {
                     status: "blocked",
                     reason: "source-format-evidence-unavailable-or-rejected",
@@ -1379,20 +1484,27 @@ async function createController(github, controllerRevision, transition) {
         collect: async (sha, _branch, range, options) => {
             if (range?.kind === "issue")
                 return collectIssueSources({ github, sha, number: range.issue, directory: root });
+
             if(range?.kind === "test-audit") {
                 const manifest=JSON.parse(await readFile(path.join(root,"config/test-audit-backlog.json"),"utf8"));
                 const page=await collectTestAuditPage({sha,manifest,cursor:range.cursor,pageSize:1,inventoryDigest:range.inventoryDigest,manifestDigest:range.resnapshotOf?range.manifestDigest:undefined,directory:root});
                 const entries=page.rows.filter(row=>row.status==="selected").map(row=>({...row.request.source.sourceFiles[0],size:Buffer.byteLength(row.request.source.sourceFiles[0].content)}));
+
                 return {baseSha:sha,entries,rows:page.rows,unreviewedPaths:page.rows.filter(row=>row.status==="held").map(row=>({path:row.id,reason:row.reason})),
                     sourceRange:{kind:"test-audit",sha,manifestDigest:testAuditManifestDigest(manifest),...(range.resnapshotOf?{resnapshotOf:range.resnapshotOf,qualification:range.qualification}:{}),inventoryDigest:page.inventoryDigest,cursor:page.cursor,nextCursor:page.nextCursor,totalPaths:page.total,pagePaths:page.rows.length,pageSize:1}};
             }
+
             if (range?.kind !== "runtime") return collectSources(github, sha, range);
+
             const collected = await collectRuntimeSources({ github, sha, directory: root, endpoint: config.endpoint, token,
                 request: fetchJson, reviewRef: { runId, attempt, sha, controllerRevision }, ...options });
+
             if (collected.replayRef) {
                 const { runId: originalRun, attempt: originalAttempt } = collected.replayRef;
+
                 if (!/^[1-9][0-9]{0,19}$/.test(originalRun ?? "") || !/^[1-9][0-9]{0,5}$/.test(originalAttempt ?? ""))
                     throw new Error("Invalid canonical runtime review reference.");
+
                 try {
                     collected.replayReport = await fetchJson(new URL(`/review-records/${originalRun}-${originalAttempt}`, config.endpoint), token, undefined, 2 * 1024 * 1024);
                 } catch (error) {
@@ -1400,6 +1512,7 @@ async function createController(github, controllerRevision, transition) {
                     collected.replayReport = null;
                 }
             }
+
             return collected;
         },
         review: (input) => fetchJson(endpoint, inspectorToken, JSON.stringify(input), 128 * 1024),
@@ -1412,13 +1525,17 @@ async function createController(github, controllerRevision, transition) {
         }, policy.imageDigest),
         audit: async (row) => {
             const adapted=await code(row.request.source,undefined,undefined,row.task);
+
             if(!adapted)return null;
+
             const request={repository:SOURCE_REPOSITORY,sha:row.request.sha,ref:"refs/heads/main",runId,attempt,
                 testAudit:{proposal:adapted.proposal,verifierRevision:policy.verifierRevision}};
+
             const id=`cl-${runId}-${attempt}-${request.sha}-ta-${testAuditDigest(adapted.proposal).slice(0,16)}`;
             const receipt=await fetchJson(new URL(`/runs/${id}/receipt`,config.endpoint),token,undefined,2*1024*1024);
             await verifyCloudTestAudit(receipt,request,policy,(key)=>fetch(new URL(`/runs/${id}/${key.split("/")[0]}/${key.split("/")[2]}`,config.endpoint),{
                 headers:{authorization:`Bearer ${token}`},redirect:"error",signal:AbortSignal.timeout(30000)}));
+
             return {request,id,coderOperationId:adapted.coding.id,coding:adapted.coding,readPaths:adapted.readPaths};
         },
         mirror: async (sha) => {
@@ -1528,14 +1645,19 @@ export async function main(args = process.argv.slice(2)) {
         const event = await document(process.env.GITHUB_EVENT_PATH);
         let target = pinReviewTarget(reviewTarget(process.env.GITHUB_EVENT_NAME, event), process.env.GITHUB_SHA);
         let campaignManifest;
+
         if(target.range?.kind === "test-audit") {
             campaignManifest=JSON.parse(await readFile(path.join(root,"config/test-audit-backlog.json"),"utf8"));
             const digest=testAuditManifestDigest(campaignManifest);
+
             if(target.range.manifestDigest && target.range.manifestDigest!==digest)throw new Error("Campaign manifest drift");
+
             if(target.range.cursor>=campaignManifest.rows.length)throw new Error("Campaign cursor outside manifest");
             target={...target,range:{...target.range,sha:target.sha,manifestDigest:digest,totalPaths:campaignManifest.rows.length,pageSize:1,pagePaths:1,nextCursor:target.range.cursor+1<campaignManifest.rows.length?target.range.cursor+1:null}};
         }
+
         let transition;
+
         if (target.auditParent) {
             const config = await protectedConfig("omg-cloud-ci.json");
             const policy = ciPolicy(config);
@@ -1543,38 +1665,50 @@ export async function main(args = process.argv.slice(2)) {
             transition = await loadTestAuditTransition({ runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
                 controllerRevision: revision, imageDigest: policy.imageDigest, verifierRevision: policy.verifierRevision });
             const parent = await fetchJson(new URL(`/review-records/${target.auditParent}`, config.endpoint), token, undefined, 2 * 1024 * 1024);
+
             const renewal = target.range?.kind === "test-audit" && target.range?.resnapshot === true &&
                 parent.controllerRevision !== revision
                 ? await loadTestAuditRenewal({ runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
                     controllerRevision: revision, imageDigest: policy.imageDigest, verifierRevision: policy.verifierRevision })
                 : undefined;
+
             const renewalApplies = renewal !== undefined &&
                 parent.controllerRevision === renewal.parentController &&
                 target.auditParent === renewal.parent;
+
             const mainSha = renewalApplies
                 ? exactSha((await github.request("GET", `${prefix}/git/ref/heads/main`)).object.sha)
                 : undefined;
+
             const priorChild = transition && target.range?.kind === "test-audit" &&
                 transition.source === target.sha && transition.parent === target.auditParent
                 ? await fetchJson(new URL(`/review-records/${transition.priorChild}`, config.endpoint), token, undefined, 2 * 1024 * 1024)
                 : undefined;
+
             target = admitAuditResume(target, parent, revision, campaignManifest ? { transition, renewal: renewalApplies ? renewal : undefined, mainSha, priorChild,
                 runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
                 imageDigest: policy.imageDigest, verifierRevision: policy.verifierRevision,
                 manifestDigest: testAuditManifestDigest(campaignManifest),
                 publicationResult: await parentPublicationResult(github, target.auditParent, parent) } : undefined);
         }
+
         let report;
+
         if(campaignManifest){
             const config=await protectedConfig("omg-cloud-ci.json"),token=await secret(config.tokenFile);
+
             const prior=await findDuplicateTestAuditRecord({github,target,revision,manifestDigest:testAuditManifestDigest(campaignManifest),currentRunId:process.env.GITHUB_RUN_ID,
                 loadRecord:(ref)=>fetchJson(new URL(`/review-records/${ref}`,config.endpoint),token,undefined,2*1024*1024)});
+
             if(prior) report={repository:SOURCE_REPOSITORY,branch:"main",sha:target.sha,baseSha:target.sha,status:"duplicate-noop",sourceRange:target.range,
                 formatting:{status:"not-started",reason:"equivalent-campaign-row-already-recorded"},suppliedPaths:[],readPaths:[],unreviewedPaths:[],batches:[],publications:[],candidateOutcomes:[],testAudits:[],publishRequested:target.publish,
                 duplicateOf:prior,coverageMeaning:"Duplicate campaign intake performed no inference, verification, continuation or coverage credit."};
         }
+
         report ??= await runReviewFlow({ target, io: await createController(github, revision, transition) });
+
         if(campaignManifest){report.campaignParent=target.auditParent??null;report.triggerSha=exactSha(process.env.GITHUB_SHA);report.campaignRun={runId:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT};}
+
         if (target.controllerTransition) report.controllerTransition = target.controllerTransition;
         report.controllerRevision = revision;
         await assertIssueUnchanged(github, report.sourceRange);
@@ -1585,6 +1719,7 @@ export async function main(args = process.argv.slice(2)) {
         const config = await protectedConfig("omg-cloud-ci.json");
 
         ciPolicy(config);
+
         const record = reviewRecord(
             report,
             process.env.GITHUB_RUN_ID,
@@ -1633,15 +1768,19 @@ export async function main(args = process.argv.slice(2)) {
 
     const dispatchAudit=async(inputs)=>{
         const args=["api","--hostname","github.com","--method","POST",`${prefix}/actions/workflows/ai-review.yml/dispatches`,"-f","ref=main"];
+
         for(const[key,value]of Object.entries(inputs))args.push("-f",`inputs[${key}]=${value}`);
         await execute("gh",args);
     };
+
     if(mode === "recover"){
         const manifest=JSON.parse(await readFile(path.join(root,"config/test-audit-backlog.json"),"utf8"));
         const currentSha=exactSha((await github.request("GET",`${prefix}/git/ref/heads/main`)).object.sha);
         const policy=ciPolicy(config);
+
         const renewal=await loadTestAuditRenewal({runId,attempt,controllerRevision:revision,
             imageDigest:policy.imageDigest,verifierRevision:policy.verifierRevision});
+
         const recovered=await recoverTestAuditCampaign({github,currentSha,revision,renewal,
             imageDigest:policy.imageDigest,verifierRevision:policy.verifierRevision,
             manifestDigest:testAuditManifestDigest(manifest),currentRunId:runId,currentRunAttempt:attempt,dispatch:dispatchAudit,
@@ -1649,7 +1788,10 @@ export async function main(args = process.argv.slice(2)) {
             loadIntent:(ref)=>fetchJson(new URL(`/review-records/${ref}/recovery-intent`,config.endpoint),token,undefined,64*1024),
             storeIntent:(ref,body)=>fetchJson(new URL(`/review-records/${ref}/recovery-intent`,config.endpoint),token,JSON.stringify(body),64*1024),
             rerun:(id)=>execute("gh",["api","--hostname","github.com","--method","POST",`${prefix}/actions/runs/${id}/rerun`])});
-        process.stdout.write(`${JSON.stringify(recovered)}\n`);return;
+
+        process.stdout.write(`${JSON.stringify(recovered)}\n`);
+
+return;
     }
 
     const report = await fetchJson(
@@ -1669,8 +1811,10 @@ export async function main(args = process.argv.slice(2)) {
 
     let proofRunId = runId;
     let proofAttempt = attempt;
+
     if (report.replayOf) {
         const { runId: originalRun, attempt: originalAttempt } = report.replayOf;
+
         if (!/^[1-9][0-9]{0,19}$/.test(originalRun ?? "") || !/^[1-9][0-9]{0,5}$/.test(originalAttempt ?? ""))
             throw new Error("Invalid canonical runtime publication reference.");
         const original = await fetchJson(new URL(`/review-records/${originalRun}-${originalAttempt}`, config.endpoint), token, undefined, 2 * 1024 * 1024);
@@ -1684,21 +1828,31 @@ export async function main(args = process.argv.slice(2)) {
         if (report.runtimeEvents?.length) {
             const finalized = await finalizeRuntimeReview({ report, publicationResult: process.env.PUBLICATION_RESULT,
                 acknowledge: () => acknowledgeRuntimeSources({ endpoint: config.endpoint, token, report, runId, attempt, request: fetchJson }) });
+
             process.stdout.write(`${JSON.stringify(finalized)}\n`);
+
             return;
         }
+
         const currentSha = exactSha((await github.request("GET", `${prefix}/git/ref/heads/main`)).object.sha);
         const continuation = sourceAuditContinuation(report, currentSha, runId, attempt, process.env.PUBLICATION_RESULT);
+
         if(report.sourceRange?.kind === "test-audit"){
             const dispatched=await dispatchTestAuditPlan({github,plan:continuation,dispatch:dispatchAudit,currentRunId:runId});
-            process.stdout.write(`${JSON.stringify(dispatched)}\n`);return;
+            process.stdout.write(`${JSON.stringify(dispatched)}\n`);
+
+return;
         }
+
         if (continuation.status === "continue") {
             const args = ["api", "--hostname", "github.com", "--method", "POST", `${prefix}/actions/workflows/ai-review.yml/dispatches`, "-f", "ref=main"];
+
             for (const [key, value] of Object.entries(continuation.inputs)) args.push("-f", `inputs[${key}]=${value}`);
             await execute("gh", args);
         }
+
         process.stdout.write(`${JSON.stringify(continuation)}\n`);
+
         return;
     }
 
@@ -1751,6 +1905,7 @@ export async function main(args = process.argv.slice(2)) {
             JSON.stringify(coded.regression) !== JSON.stringify(regression)
         )
             throw new Error("Publication differs from the skill-required coding result.");
+
         const nativeReceipt = await fetchJson(
             new URL(`/runs/${id}/receipt`, config.endpoint),
             token,
@@ -1801,14 +1956,17 @@ export async function main(args = process.argv.slice(2)) {
         if(audit.request?.testAudit?.proposal?.purpose === "existing-test-sensitivity")continue;
         const {request,id,coding}=audit;
         const expectedId=`cl-${runId}-${attempt}-${report.sha}-ta-${testAuditDigest(request.testAudit.proposal).slice(0,16)}`;
+
         if(id!==expectedId || request.runId!==runId || request.attempt!==attempt || request.sha!==report.sha || request.ref!=="refs/heads/main")
             throw new Error("Test audit publication request identity mismatch.");
         const codingRequest=parseCodingRequest(coding?.request);
+
         if(!codingRequest.testAuditTask || coding.id!==audit.coderOperationId || coding.id!==operationIdentity(codingRequest) ||
             codingRequest.sha!==report.sha || codingRequest.runId!==runId || codingRequest.attempt!==attempt)
             throw new Error("Test audit lacks exact coding provenance.");
         const state=await fetchJson(new URL(`/operations/${coding.id}`,codingEndpoint),codingToken,undefined,2*1024*1024);
         const coded=admitCoderResult(state,codingRequest,codingPolicy);
+
         if(!coded || coded.proposalSha256!==testAuditDigest(request.testAudit.proposal))throw new Error("Test audit coder proposal changed.");
         const receipt=await fetchJson(new URL(`/runs/${id}/receipt`,config.endpoint),token,undefined,2*1024*1024);
         results.push(await publishTestAuditReview({github,request,receipt,policy:ciPolicy(config),publish:flag==="--publish",

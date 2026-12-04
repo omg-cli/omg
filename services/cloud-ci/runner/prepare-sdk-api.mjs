@@ -10,6 +10,7 @@ const sdkDirectories = Schema.Struct({
 });
 
 const upstreamCommit = "c4bbeca07829d9b1634d31598ef6091fb19ace2a";
+
 const version = "2.0.3-beta.26";
 
 const prefixes = [
@@ -21,6 +22,7 @@ const prefixes = [
 ];
 
 const sourcePaths = [...prefixes.map((prefix) => prefix.slice(0, -1)), "LICENSE"];
+
 const maxBytes = 16 * 1024 * 1024;
 
 export async function prepareSdkApi({ sourceDirectory, outputDirectory }) {

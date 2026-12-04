@@ -13,11 +13,14 @@ export function createTestAuditProposal(
     input: unknown,
 ) {
     const task = request.testAuditTask;
+
     if (!task) throw new Error("Existing-test audit task required");
+
     const { proposal } = testAuditSchema.parse({
         verifierRevision: "0".repeat(40),
         proposal: input,
     });
+
     if (
         proposal.repository !== request.repository ||
         proposal.branch !== request.branch ||
@@ -28,15 +31,19 @@ export function createTestAuditProposal(
         proposal.test.originalBlobSha !== task.originalBlobSha
     )
         throw new Error("Existing-test task identity differs from proposal");
+
     for (const file of request.source.sourceFiles)
         if (gitBlobSha(file.content) !== file.blobSha)
             throw new Error("Supplied source Git blob differs");
+
     const originalTest = request.source.sourceFiles.find(
         (file) => file.path === proposal.test.path,
     );
+
     const originalFault = request.source.sourceFiles.find(
         (file) => file.path === proposal.fault.path,
     );
+
     if (
         !originalTest ||
         originalTest.blobSha !== proposal.test.originalBlobSha ||
@@ -54,6 +61,7 @@ export function createTestAuditProposal(
         originalFault.content,
         proposal.fault.newContent,
     );
+
     if (
         proposal.test.path === proposal.fault.path &&
         (proposal.test.target !== "lib" ||
@@ -63,6 +71,7 @@ export function createTestAuditProposal(
         throw new Error(
             "Same-file fault must preserve test line positions and use the library target",
         );
+
     return {
         proposal,
         proposalSha256: testAuditDigest(proposal),
@@ -89,6 +98,7 @@ export function createTestAuditProposal(
                   },
     };
 }
+
 export type CoderTestAudit = ReturnType<typeof createTestAuditProposal>;
 
 export const testAuditToolSchema = z.strictObject({
@@ -113,19 +123,24 @@ export const testAuditToolSchema = z.strictObject({
         replacement: z.string().max(4000),
     }),
 });
+
 export function buildTestAuditProposal(
     request: CodingRequest,
     raw: unknown,
 ): CoderTestAudit {
     const input = testAuditToolSchema.parse(raw),
         task = request.testAuditTask;
+
     if (!task) throw new Error("Existing-test audit task required");
+
     const test = request.source.sourceFiles.find(
         (file) => file.path === task.path,
     );
+
     const fault = request.source.sourceFiles.find(
         (file) => file.path === input.fault.path,
     );
+
     if (
         !test ||
         !fault ||
@@ -136,8 +151,10 @@ export function buildTestAuditProposal(
         );
     const newline = test.content.includes("\r\n") ? "\r\n" : "\n";
     const lines = test.content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+
     if (input.assertion.line > lines.length)
         throw new Error("Audit assertion line outside supplied test");
+
     if (input.purpose === "existing-test-strengthening") {
         if (!input.assertion.source || /[\r\n]/.test(input.assertion.source))
             throw new Error("One assertion source line required");
@@ -150,16 +167,20 @@ export function buildTestAuditProposal(
         throw new Error(
             "Sensitivity uses the existing assertion without inserted source",
         );
+
     const newContent =
         input.purpose === "existing-test-strengthening"
             ? lines.join("")
             : test.content;
+
     const faultContent = fault.content.replace(
         input.fault.oldQuote,
         input.fault.replacement,
     );
+
     const hash = (value: string) =>
         createHash("sha256").update(value).digest("hex");
+
     return createTestAuditProposal(request, {
         purpose: input.purpose,
         repository: request.repository,

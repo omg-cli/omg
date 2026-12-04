@@ -25,12 +25,14 @@ import {
 } from "../../scripts/ai-review-flow.mjs";
 
 const sha = "a".repeat(40);
+
 const repository = { full_name: "omg-cli/omg" };
 
 test("service failures retain bounded diagnostic codes without exposing raw response bodies", async () => {
     let payload = JSON.stringify({error: "private response text", code: "STRUCTURED_MODEL_FAILED"});
     const server = createServer((_request, response) => {response.writeHead(502); response.end(payload);});
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+
     try {
         const address = server.address();
         assert.ok(address && typeof address === "object");
@@ -40,14 +42,17 @@ test("service failures retain bounded diagnostic codes without exposing raw resp
             assert.equal(error.code, "STRUCTURED_MODEL_FAILED");
             assert.match(error.message, /STRUCTURED_MODEL_FAILED/);
             assert.equal(error.message.includes("private response text"), false);
+
             return true;
         });
+
         for (const body of ["<html>private response text</html>", JSON.stringify({code: "PRIVATE_RESPONSE_TEXT"})]) {
             payload = body;
             await assert.rejects(reviewFlow.fetchJson(url, "t".repeat(40)), error => {
                 assert.equal(error.status, 502);
                 assert.equal(error.code, undefined);
                 assert.equal(error.message, "Service request failed: HTTP 502.");
+
                 return true;
             });
         }
@@ -69,10 +74,12 @@ test("weekly source audit targets current main with honest resumable audit ident
 
 test("audit continuation covers the next immutable page and stops explicitly on current-head changes", () => {
     assert.equal(typeof reviewFlow.sourceAuditContinuation, "function");
+
     const report = {
         repository: repository.full_name, sha, branch: "main", status: "reviewed", publishRequested: true,
         sourceRange: { kind: "audit", sha, inventoryDigest: "b".repeat(64), cursor: 0, pagePaths: 48, totalPaths: 53, nextCursor: 48 },
     };
+
     assert.deepEqual(reviewFlow.sourceAuditContinuation(report, sha, "42", "1"), {
         status: "continue", inputs: { branch: "main", scope: "source-audit", publish: "true", audit_sha: sha,
             audit_digest: "b".repeat(64), audit_cursor: "48", audit_parent: "42-1" },
@@ -93,6 +100,7 @@ test("an audit snapshot that became stale leaves an explicit incomplete receipt 
         target: { branch: "main", sha, publish: true, range: { kind: "audit", cursor: 48, inventoryDigest: "b".repeat(64) } },
         io: { head: async () => "c".repeat(40) },
     });
+
     assert.equal(result.status, "incomplete-stale");
     assert.equal(result.sha, sha);
     assert.equal(result.currentSha, "c".repeat(40));
@@ -103,6 +111,7 @@ test("an audit snapshot that became stale leaves an explicit incomplete receipt 
 
 test("a queued manual or scheduled trigger never reviews a later main head", async () => {
     assert.equal(typeof reviewFlow.pinReviewTarget, "function");
+
     for (const target of [
         reviewTarget("workflow_dispatch", { repository, inputs: { branch: "main" } }),
         reviewTarget("schedule", { repository, schedule: "*/15 * * * *" }),
@@ -122,13 +131,16 @@ test("a queued manual or scheduled trigger never reviews a later main head", asy
 
 test("audit resume admits all-held pages and reuses only passed exact formatting identities", () => {
     assert.equal(typeof reviewFlow.admitAuditResume, "function");
+
     const target = reviewTarget("workflow_dispatch", { repository, inputs: {
         branch: "main", scope: "source-audit", publish: "true", audit_sha: sha,
         audit_digest: "b".repeat(64), audit_cursor: "48", audit_parent: "42-1",
     } });
+
     const parent = { repository: repository.full_name, sha, controllerRevision: "d".repeat(40), branch: "main", status: "no-reviewable-source",
         publishRequested: true, formatting: { status: "not-required", reason: "no-admitted-source" },
         sourceRange: { kind: "audit", sha, inventoryDigest: "b".repeat(64), cursor: 0, pagePaths: 48, totalPaths: 53, nextCursor: 48 } };
+
     assert.equal(reviewFlow.admitAuditResume(target, parent, parent.controllerRevision).upstream, undefined);
     parent.status = "reviewed";
     parent.formatting = { status: "passed", runId: "40", attempt: "2", sha, ref: "refs/heads/main" };
@@ -140,6 +152,7 @@ test("audit resume admits all-held pages and reuses only passed exact formatting
 test("held audit pages retain revalidated formatting for the next immutable page", async () => {
     const upstream = { runId: "40", attempt: "2" };
     const formatting = { status: "passed", ...upstream, sha, ref: "refs/heads/main" };
+
     const result = await runReviewFlow({
         target: { branch: "main", sha, publish: true, upstream, range: { kind: "audit", cursor: 48 } },
         io: {
@@ -150,10 +163,12 @@ test("held audit pages retain revalidated formatting for the next immutable page
                 assert.equal(sourceSha, sha);
                 assert.equal(branch, "main");
                 assert.deepEqual(inherited, upstream);
+
                 return formatting;
             },
         },
     });
+
     assert.equal(result.status, "no-reviewable-source");
     assert.deepEqual(result.formatting, formatting);
     const next = reviewFlow.sourceAuditContinuation(result, sha, "42", "1");
@@ -172,6 +187,7 @@ test("held audit pages stop when inherited formatting fails revalidation", async
             format: async () => ({ status: "blocked", reason: "source-format-evidence-unavailable-or-rejected" }),
         },
     });
+
     assert.equal(result.status, "format-blocked");
     assert.equal(result.formatting.status, "blocked");
     assert.deepEqual(reviewFlow.sourceAuditContinuation(result, sha, "42", "1"), { status: "incomplete-review-blocked" });
@@ -181,6 +197,7 @@ test("audit flow sends exact immutable files without diff semantics and records 
     const source = entry(0);
     const held = { path: "notes.txt", reason: "unsupported-source-type" };
     let supplied;
+
     const result = await runReviewFlow({
         target: { branch: "main", sha, publish: false, range: { kind: "audit", cursor: 0 } },
         io: {
@@ -189,12 +206,14 @@ test("audit flow sends exact immutable files without diff semantics and records 
                 sourceRange: { kind: "audit", sha, cursor: 0, pagePaths: 2, totalPaths: 2, nextCursor: null, inventoryDigest: "b".repeat(64) } }),
             review: async (input) => {
                 supplied = input;
+
                 return { repository: input.repository, sha, branch: "main", model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
                     publication: "requires-verifier", suppliedPaths: [source.path], readPaths: [source.path], readDiff: false,
                     codeExecutions: 1, sourceToolCalls: 1, kind: "no-findings", summary: "No supported candidate in retrieved excerpts." };
             },
         },
     });
+
     assert.deepEqual(supplied.changedPaths, []);
     assert.equal(supplied.diff, "");
     assert.deepEqual(supplied.auditPaths, [source.path]);
@@ -206,11 +225,14 @@ test("audit flow sends exact immutable files without diff semantics and records 
 
 test("runtime polling with no source events never starts formatting CI or model inference", async () => {
     const calls = [];
+
     const result = await runReviewFlow({
         target: reviewTarget("schedule", { repository, schedule: "*/15 * * * *" }),
         io: {
             head: async () => sha,
-            collect: async (_sha, _branch, range) => { calls.push(range.kind); return {
+            collect: async (_sha, _branch, range) => { calls.push(range.kind);
+
+ return {
                 baseSha: sha, sourceRange: { kind: "audit", intake: "sentry-runtime" },
                 entries: [], unreviewedPaths: [], runtimeEvents: [],
             }; },
@@ -218,6 +240,7 @@ test("runtime polling with no source events never starts formatting CI or model 
             review: async () => { calls.push("review"); throw new Error("unexpected model"); },
         },
     });
+
     assert.deepEqual(calls, ["runtime"]);
     assert.equal(result.formatting.status, "not-required");
     assert.equal(result.status, "no-reviewable-source");
@@ -252,6 +275,7 @@ test("actionlint queue compatibility applies only to the serialized trusted work
     const diagnostic = 'unexpected key "queue" for "concurrency" section. expected one of "cancel-in-progress", "group"';
     assert.deepEqual(Object.keys(config), ["paths"]);
     assert.deepEqual(Object.keys(config.paths), paths);
+
     for (const file of paths) {
         const policy = config.paths[file];
         assert.deepEqual(Object.keys(policy), ["ignore"]);
@@ -270,6 +294,7 @@ test("runtime evidence is acknowledged only after successful actual publication 
     assert.equal(typeof reviewFlow.finalizeRuntimeReview, "function");
     const acknowledged = [];
     const identity = { repository: "omg-cli/omg", sha, branch: "main" };
+
     const report = { ...identity, status: "reviewed", publishRequested: true, sourceRange: { intake: "sentry-runtime" },
         formatting: { status: "passed" }, batches: [{ sourceInput: { ...identity, sourceFiles: [{ path: "src/value.rs" }] },
             modelResponse: { ...identity, model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017", publication: "requires-verifier",
@@ -277,11 +302,14 @@ test("runtime evidence is acknowledged only after successful actual publication 
         suppliedPaths: ["src/value.rs"], readPaths: ["src/value.rs"], unreviewedPaths: [],
         candidateOutcomes: [{ outcome: "verified-for-publication" }], publications: [{ proposal: {} }],
         runtimeEvents: [{ projectId: "1", eventId: "a".repeat(32), bodySha256: "b".repeat(64) }] };
+
     const acknowledge = async () => { acknowledged.push("ack"); };
+
     for (const publicationResult of ["failure", "cancelled", "skipped", undefined]) {
         await assert.rejects(() => reviewFlow.finalizeRuntimeReview({ report, publicationResult, acknowledge }), /publication/i);
         assert.deepEqual(acknowledged, []);
     }
+
     await assert.rejects(() => reviewFlow.finalizeRuntimeReview({ report: { ...report, publishRequested: false }, publicationResult: "success", acknowledge }), /publication/i);
     assert.deepEqual(acknowledged, []);
     await reviewFlow.finalizeRuntimeReview({ report, publicationResult: "success", acknowledge });
@@ -292,10 +320,12 @@ test("runtime evidence is acknowledged only after successful actual publication 
 test("pending runtime publication replays exact canonical proof without a new model verdict", async () => {
     assert.equal(typeof reviewFlow.admitRuntimeReplay, "function");
     const runtimeEvents = [{ projectId: "1", eventId: "a".repeat(32), bodySha256: "b".repeat(64) }];
+
     const original = { repository: repository.full_name, branch: "main", sha, controllerRevision: "d".repeat(40),
         status: "reviewed", formatting: { status: "passed" }, runtimeEvents, publishRequested: true,
         sourceRange: { kind: "audit", intake: "sentry-runtime" }, suppliedPaths: ["src/value.rs"], readPaths: ["src/value.rs"],
         unreviewedPaths: [], batches: [], candidateOutcomes: [], publications: [{ proposal: { exactProof: "original" } }] };
+
     const replayRef = { runId: "42", attempt: "1" };
     const options = { original, replayRef, runtimeEvents, sha, controllerRevision: original.controllerRevision };
     const replay = reviewFlow.admitRuntimeReplay(options);
@@ -308,22 +338,28 @@ test("pending runtime publication replays exact canonical proof without a new mo
         publications: [{ proposal: { exactProof: "forged replacement" } }],
     }), /canonical|proof/i);
     const calls = [];
+
     const result = await runReviewFlow({
         target: { branch: "main", sha: null, publish: true, range: { kind: "runtime" } },
         io: { head: async () => sha, controllerRevision: original.controllerRevision,
             collect: async () => ({ replayRef, replayReport: original, runtimeEvents, entries: [], unreviewedPaths: [] }),
             format: async () => { calls.push("format"); throw new Error("unexpected CI"); },
-            review: async () => { calls.push("model"); return { kind: "no-findings" }; },
+            review: async () => { calls.push("model");
+
+ return { kind: "no-findings" }; },
         },
     });
+
     assert.deepEqual(calls, []);
     assert.equal(result.status, "publication-replay");
     assert.deepEqual(result.publications, original.publications);
+
     const held = await runReviewFlow({
         target: { branch: "main", sha: null, publish: true, range: { kind: "runtime" } },
         io: { head: async () => "e".repeat(40), controllerRevision: original.controllerRevision,
             collect: async () => ({ replayRef, replayReport: original, runtimeEvents, entries: [], unreviewedPaths: [] }) },
     });
+
     assert.equal(held.runtimeUnresolved, true);
     assert.equal(held.status, "runtime-replay-held");
     assert.deepEqual(held.publications, []);
@@ -334,9 +370,11 @@ test("pending runtime publication replays exact canonical proof without a new mo
 test("audit inventory pages cover the exact committed tree and hold unsupported cohorts", { timeout: 30000 }, async () => {
     assert.equal(typeof reviewFlow.collectAuditSources, "function");
     const directory = await mkdtemp(path.join(tmpdir(), "omg-audit-tree-"));
+
     try {
         const git = (...args) => execFileSync("git", ["-C", directory, ...args], { encoding: "utf8", windowsHide: true }).trim();
         git("init", "--initial-branch=main");
+
         for (let index = 0; index < 50; index++) await writeFile(path.join(directory, `source-${index}.rs`), `pub const VALUE: usize = ${index};\n`);
         await writeFile(path.join(directory, "notes.txt"), "unsupported\n");
         await writeFile(path.join(directory, "oversized.rs"), "x".repeat(256 * 1024 + 1));
@@ -351,9 +389,11 @@ test("audit inventory pages cover the exact committed tree and hold unsupported 
         assert.equal(first.sourceRange.nextCursor, 48);
         assert.equal(first.baseSha, commit);
         assert.deepEqual(first.unreviewedPaths.map(({ reason }) => reason).sort(), ["binary-source", "source-byte-budget-exceeded", "unsupported-source-type"]);
+
         const second = await reviewFlow.collectAuditSources(commit, {
             kind: "audit", cursor: first.sourceRange.nextCursor, inventoryDigest: first.sourceRange.inventoryDigest,
         }, directory);
+
         assert.equal(second.sourceRange.nextCursor, null);
         assert.equal(first.entries.length + second.entries.length, 50);
         assert.equal(new Set([...first.entries, ...second.entries].map(({ path }) => path)).size, 50);
@@ -649,6 +689,7 @@ test("workflow isolates write permission and excludes generated branches from th
     assert.equal(workflow.concurrency["cancel-in-progress"], false);
     assert.equal(workflow.jobs.review["runs-on"], "ubuntu-24.04");
     assert.equal(workflow.jobs.publish["runs-on"], "ubuntu-24.04");
+
     for (const job of [workflow.jobs.review, workflow.jobs.publish]) {
         assert.ok(
             job.steps.some((step) =>
@@ -664,15 +705,18 @@ test("workflow isolates write permission and excludes generated branches from th
                 ),
             ),
         );
+
         const setup = job.steps.find(
             (step) => step.name === "Create private OMG service configuration",
         );
+
         assert.ok(setup);
         assert.equal(setup.env.OMG_CI_API_TOKEN, "${{ secrets.OMG_CI_API_TOKEN }}");
         assert.equal(setup.env.OMG_CI_INSPECTOR_TOKEN, "${{ secrets.OMG_CI_INSPECTOR_TOKEN }}");
         assert.equal(setup.env.OMG_CI_CODER_TOKEN, "${{ secrets.OMG_CI_CODER_TOKEN }}");
         assert.match(setup.run, /mode: 0o600/);
     }
+
     assert.match(workflow.jobs.publish.if, /github.event_name == 'workflow_dispatch'/);
     assert.deepEqual(workflow.jobs.review.permissions,{contents:"read",actions:"read"});
     assert.deepEqual(workflow.jobs.publish.permissions, {
@@ -871,6 +915,7 @@ test("source-only candidates reach the coder without inventing a repair or publi
     const fixture = candidateFixture();
     fixture.response.candidates[0].proposedFix = null;
     const calls = [];
+
     const result = await runReviewFlow({
         target: {branch: "main", sha, publish: true},
         io: {
@@ -882,11 +927,13 @@ test("source-only candidates reach the coder without inventing a repair or publi
             adapt: async (_input, review, index) => {
                 assert.equal(review.candidates[index].proposedFix, null);
                 calls.push("coder");
+
                 return null;
             },
             verify: async () => { throw new Error("No repair may reach verification"); },
         },
     });
+
     assert.deepEqual(calls, [`mirror:${sha}`, "coder"]);
     assert.deepEqual(result.publications, []);
     assert.deepEqual(result.candidateOutcomes, [{title: "Wrong value", outcome: "coding-agent-produced-no-repair"}]);
@@ -895,12 +942,14 @@ test("source-only candidates reach the coder without inventing a repair or publi
 test("an unverified no-repair conclusion is recorded without entering verification or publication",async()=>{
     const f=candidateFixture();f.response.candidates[0].proposedFix=null;
     const diagnostic={scope:"Unverified agent conclusion, not test or repair proof",agentConclusion:"A claimed repair is model text only."};
+
     const result=await runReviewFlow({target:{branch:"main",sha,publish:true},io:{
         head:async()=>sha,format:async()=>({status:"passed"}),
         collect:async()=>({baseSha:"b".repeat(40),entries:[f.source],unreviewedPaths:[]}),review:async()=>f.response,
         mirror:async()=>{},adapt:async()=>({kind:"no-repair",diagnostic}),
         verify:async()=>{throw new Error("A diagnostic is not a repair proposal");},
     }});
+
     assert.deepEqual(result.publications,[]);
     assert.deepEqual(result.candidateOutcomes,[{title:"Wrong value",outcome:"coding-agent-produced-no-repair",diagnostic}]);
 });
@@ -1090,60 +1139,95 @@ test("real runtime intake preserves a failed publication and replays its proof b
     const issues = [];
     const pulls = [];
     let pullAttempts = 0;
+
     const github = { async request(method, route, body) {
         const leaf = route.split("/").at(-1).split("?")[0];
+
         if (method === "GET") {
             if (route.endsWith("/git/ref/heads/main")) return { object: { sha } };
+
             if (route.includes("/git/ref/heads/ai-fix/")) return refs.get(route.split("/git/ref/heads/")[1]) ?? null;
+
             if (route.includes("/git/commits/")) return commits.get(leaf);
+
             if (route.includes("/git/trees/")) return { truncated: false, tree: trees.get(leaf) };
+
             if (route.includes("/git/blobs/")) return { encoding: "base64", content: Buffer.from(blobs.get(leaf)).toString("base64") };
+
             if (route.includes("/issues?")) return issues;
+
             if (route.includes("/pulls?")) return pulls;
         } else if (method === "POST") {
             if (route.endsWith("/issues")) {
                 const issue = { number: 7, html_url: "https://github.com/omg-cli/omg/issues/7", state: "open", user: author, ...body };
-                issues.push(issue); return issue;
+                issues.push(issue);
+
+ return issue;
             }
-            if (route.endsWith("/git/blobs")) { const hash = gitBlobSha(body.content); blobs.set(hash, body.content); return { sha: hash }; }
-            if (route.endsWith("/git/trees")) { const hash = sha256(JSON.stringify(body)).slice(0, 40); trees.set(hash, body.tree); return { sha: hash }; }
+
+            if (route.endsWith("/git/blobs")) { const hash = gitBlobSha(body.content); blobs.set(hash, body.content);
+
+ return { sha: hash }; }
+
+            if (route.endsWith("/git/trees")) { const hash = sha256(JSON.stringify(body)).slice(0, 40); trees.set(hash, body.tree);
+
+ return { sha: hash }; }
+
             if (route.endsWith("/git/commits")) {
                 const hash = sha256(JSON.stringify(body)).slice(0, 40);
                 const commit = { sha: hash, ...body, tree: { sha: body.tree }, parents: body.parents.map((sha) => ({ sha })) };
-                commits.set(hash, commit); return commit;
+                commits.set(hash, commit);
+
+ return commit;
             }
-            if (route.endsWith("/git/refs")) { const ref = { object: { sha: body.sha } }; refs.set(body.ref.slice("refs/heads/".length), ref); return ref; }
+
+            if (route.endsWith("/git/refs")) { const ref = { object: { sha: body.sha } }; refs.set(body.ref.slice("refs/heads/".length), ref);
+
+ return ref; }
+
             if (route.endsWith("/pulls")) {
                 pullAttempts++;
+
                 if (pullAttempts === 1) throw new Error("Injected GitHub publisher outage");
                 const pull = { number: 8, html_url: "https://github.com/omg-cli/omg/pull/8", state: "open", user: author, ...body };
-                pulls.push(pull); return pull;
+                pulls.push(pull);
+
+ return pull;
             }
         }
+
         throw new Error(`Unexpected external GitHub operation ${method} ${route}`);
     } };
+
     let modelCalls = 0;
     const firstRef = { runId: "42", attempt: "1", sha, controllerRevision };
+
     const report = await runReviewFlow({ target: { branch: "main", sha, publish: true, range: { kind: "runtime" } }, io: {
         controllerRevision, head: async () => sha,
         collect: () => collectRuntimeSources({ ...server, github, sha, reviewRef: firstRef }),
         format: async () => ({ status: "passed", runId: "42", attempt: "1", sha, ref: "refs/heads/main",
             sourceFormat: admitSourceFormatting(await server.request(new URL(`/runs/${formatId}/evidence`, server.endpoint), server.token),
                 formatRequest, proof.config.imageDigest) }),
-        review: async () => { modelCalls++; return { ...candidate.response, readDiff: false }; },
+        review: async () => { modelCalls++;
+
+ return { ...candidate.response, readDiff: false }; },
         mirror: async (sourceSha) => assert.equal(sourceSha, sha),
         adapt: async (input, review, candidateIndex) => adaptReviewCandidate({ input, review, candidateIndex, sources: candidate.sources }),
         verify: async (adapted) => ({ ...verifyPublicationProof(proof.receipt, proof.request, proof.config, adapted, proof.sources),
             request: proof.request, nativeReceipt: proof.receipt, regression: adapted.regression }),
     } });
+
     report.controllerRevision = controllerRevision;
+
     const persist = async (report, ref) => server.request(new URL(`/review-records/${ref.runId}-${ref.attempt}`, server.endpoint), server.token,
         JSON.stringify(reviewRecord(report, ref.runId, ref.attempt)));
+
     assert.equal((await persist(report, firstRef)).stored, true);
     const policy = { verifierRevision: proof.config.verifierRevision, requiredChecks: expectedCloudChecks("refs/heads/main") };
     const previousLogin = process.env.OMG_CI_PUBLISHER_LOGIN;
     const previousId = process.env.OMG_CI_PUBLISHER_ID;
     process.env.OMG_CI_PUBLISHER_LOGIN = author.login; process.env.OMG_CI_PUBLISHER_ID = String(author.id);
+
     try {
         await assert.rejects(() => publishAiReview({ ...report.publications[0], ...policy, github, publish: true }), /publisher outage/);
         await assert.rejects(() => reviewFlow.finalizeRuntimeReview({ report, publicationResult: "failure",
@@ -1152,15 +1236,20 @@ test("real runtime intake preserves a failed publication and replays its proof b
         assert.equal(pending.events.length, 1);
         assert.deepEqual(pending.events[0].activeReview, firstRef);
         const nextRef = { ...firstRef, runId: "43" };
+
         const replay = await runReviewFlow({ target: { branch: "main", sha, publish: true, range: { kind: "runtime" } }, io: {
             controllerRevision, head: async () => sha,
             collect: async () => {
                 const selected = await collectRuntimeSources({ ...server, github, sha, reviewRef: nextRef });
                 assert.deepEqual(selected.replayRef, firstRef);
+
                 return { ...selected, replayReport: await server.request(new URL("/review-records/42-1", server.endpoint), server.token) };
             },
-            review: async () => { modelCalls++; return { kind: "no-findings" }; },
+            review: async () => { modelCalls++;
+
+ return { kind: "no-findings" }; },
         } });
+
         assert.equal(modelCalls, 1);
         assert.equal(replay.status, "publication-replay");
         assert.deepEqual(replay.publications, report.publications);
@@ -1181,6 +1270,7 @@ test("real runtime intake preserves a failed publication and replays its proof b
         assert.equal(server.requests.filter(({ path }) => path.endsWith("/ack")).length, 1);
     } finally {
         if (previousLogin === undefined) delete process.env.OMG_CI_PUBLISHER_LOGIN; else process.env.OMG_CI_PUBLISHER_LOGIN = previousLogin;
+
         if (previousId === undefined) delete process.env.OMG_CI_PUBLISHER_ID; else process.env.OMG_CI_PUBLISHER_ID = previousId;
     }
 });
@@ -1268,6 +1358,7 @@ test("model read receipts reject fabricated reads and preserve explicit partial 
 
     assert.deepEqual(validateReviewReceipt(input, response).readPaths, ["src/value-0.rs"]);
     const reported = { ...input, ciFailures: [{ job: "GitHub issue #1011", step: "untrusted report", log: "Inspect the failing behavior" }] };
+
     for (const readCiFailures of [undefined, [], [1], [0, 0], ["0"]])
         assert.throws(() => validateReviewReceipt(reported, { ...response, readCiFailures }), /receipt/);
     assert.deepEqual(validateReviewReceipt(reported, { ...response, readCiFailures: [0] }).readCiFailures, [0]);
@@ -1384,12 +1475,14 @@ test("publisher preflight blocks missing credentials and invalid trusted bot ide
         APP_CLIENT_ID: "${{ vars.OMG_CI_PUBLISHER_APP_CLIENT_ID }}",
         APP_PRIVATE_KEY: "${{ secrets.OMG_CI_PUBLISHER_APP_PRIVATE_KEY }}",
     });
+
     const valid = {
         APP_CLIENT_ID: "Iv1fixture",
         APP_PRIVATE_KEY: "fixture-private-key",
         OMG_CI_PUBLISHER_LOGIN: "omg-publisher[bot]",
         OMG_CI_PUBLISHER_ID: "123456",
     };
+
     const cases = [
         ["valid", {}, 0],
         ["missing client", { APP_CLIENT_ID: "" }, 1],
@@ -1400,15 +1493,18 @@ test("publisher preflight blocks missing credentials and invalid trusted bot ide
         ["invalid id", { OMG_CI_PUBLISHER_ID: "abc" }, 1],
         ["zero id", { OMG_CI_PUBLISHER_ID: "0" }, 1],
     ];
+
     const bash = process.platform === "win32"
         ? path.join(process.env.ProgramFiles ?? "C:/Program Files", "Git/bin/bash.exe")
         : "bash";
+
     for (const [name, overrides, expected] of cases) {
         const result = spawnSync(bash, ["-c", guard.run], {
             env: { ...process.env, ...valid, ...overrides },
             encoding: "utf8",
             timeout: 5000,
         });
+
         assert.ifError(result.error);
         assert.equal(result.status, expected, `${name}: ${result.stderr}`);
     }
@@ -1419,10 +1515,12 @@ test("publisher retries the same trusted command at most three times and preserv
     const step = workflow.jobs.publish.steps.find((step) => step.name === "Re-fetch server proof and publish issues with verified fix PRs");
     const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles ?? "C:/Program Files", "Git/bin/bash.exe") : "bash";
     const stub = `calls=0\nbun() { [ "$*" = 'scripts/ai-review-flow.mjs publish .audit/ai-review --publish' ] || exit 99; calls=$((calls+1)); printf 'attempt:%s\\n' "$calls"; [ "$calls" -gt "$FAIL_UNTIL" ]; }\nsleep() { :; }\n`;
+
     for (const [failUntil, expectedStatus, expectedCalls] of [[0, 0, 1], [2, 0, 3], [3, 1, 3]]) {
         const result = spawnSync(bash, ["-c", stub + step.run], {
             env: { ...process.env, FAIL_UNTIL: String(failUntil) }, encoding: "utf8", timeout: 5000,
         });
+
         assert.ifError(result.error);
         assert.equal(result.status, expectedStatus, result.stderr);
         assert.equal(result.stdout.trim().split("\n").length, expectedCalls);

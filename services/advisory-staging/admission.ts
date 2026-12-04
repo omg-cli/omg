@@ -4,11 +4,17 @@ import { boundedBody, object } from "../advisories/src/domain";
 import { STAGE_MODE } from "./stage-identity";
 
 const ACCOUNT = "f1e95b3e1b502cf366dfc81a863695fa";
+
 const STAGE = "omg-advisories-stage-20261121-1d6c61c4";
+
 const INCUMBENT = "omg-advisories";
+
 const INCUMBENT_D1 = "98202f8c-7d5f-4de9-8ddd-cea35fd95d09";
+
 const INCUMBENT_R2 = "omg-advisories-raw";
+
 const HOST = "https://api.cloudflare.com";
+
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 function require(condition: unknown, message: string): asserts condition {
@@ -17,12 +23,14 @@ function require(condition: unknown, message: string): asserts condition {
 
 function array(value: unknown) {
     require(Array.isArray(value) && value.length <= 256, "invalid bounded provider list");
+
     return value.map(object);
 }
 
 function exactOne(values: unknown) {
     const entries = array(values);
     require(entries.length === 1 && entries[0], "expected exactly one binding or active version");
+
     return entries[0];
 }
 
@@ -39,6 +47,7 @@ function physical(entries: ReturnType<typeof bindings>) {
     require(d1.type === "d1" && typeof d1.id === "string" && UUID.test(d1.id), "missing effective physical D1 ID");
     require(r2.type === "r2_bucket" && typeof r2.bucket_name === "string" &&
         (r2.jurisdiction === undefined || r2.jurisdiction === "default"), "missing or non-default effective R2 identity");
+
     return { d1: d1.id, r2: r2.bucket_name };
 }
 
@@ -47,6 +56,7 @@ function active(deployments: Record<string, unknown>) {
     require(latest, "no effective live deployment to compare");
     const serving = exactOne(latest.versions);
     require(serving.percentage === 100 && typeof serving.version_id === "string" && UUID.test(serving.version_id), "ambiguous active deployment");
+
     return serving.version_id;
 }
 
@@ -73,19 +83,24 @@ export async function admit(approved: Record<string, unknown>, config: Record<st
 
     async function get(path: string) {
         const url = `${HOST}/client/v4/accounts/${ACCOUNT}/${path}`;
+
         const res = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(15_000),
             headers: { authorization: `Bearer ${credential}`, "cf-r2-jurisdiction": "default" } });
+
         require(res.ok && !res.redirected && (!res.url || res.url === url), "Cloudflare read-only evidence unavailable");
         const envelope = object(JSON.parse(await boundedBody(res.body, 1024 * 1024)));
         require(envelope.success === true, "Cloudflare rejected read-only evidence");
+
         return object(envelope.result);
     }
 
     const stageScript = `workers/scripts/${STAGE}`, prodScript = `workers/scripts/${INCUMBENT}`;
+
     const [route, stageDeployments, prodDeployments, database, bucket, draft] = await Promise.all([
         get(`${stageScript}/subdomain`), get(`${stageScript}/deployments`), get(`${prodScript}/deployments`),
         get(`d1/database/${d1}`), get(`r2/buckets/${r2}`), get(`${stageScript}/versions/${candidate}`),
     ]);
+
     require(route.enabled === false && route.previews_enabled === false, "stage routes or previews are already enabled");
     const oldStage = active(stageDeployments), oldProd = active(prodDeployments);
     require(oldStage !== candidate, "candidate is already active");
@@ -102,10 +117,12 @@ export async function admit(approved: Record<string, unknown>, config: Record<st
         candidateStores.d1 !== prodStores.d1 && candidateStores.r2 !== prodStores.r2, "effective stage stores are unknown or overlap the incumbent");
     require(database.uuid === d1 && database.name === STAGE &&
         bucket.name === r2 && bucket.jurisdiction === "default" && bucket.storage_class === "Standard", "physical resource descriptions differ");
+
     for (const name of ["STAGE_MODE", "STAGE_ENABLE_CRON", "STAGE_ACCESS_AUD", "STAGE_DATABASE_INSTANCE_ID"]) {
         const entry = named(actual, name);
         require(entry.type === "plain_text" && entry.text === vars[name], "effective draft policy differs");
     }
+
     return { phase: "admitted_off_traffic", version: candidate, stage_d1_id: d1, stage_r2_bucket: r2, incumbent_version: oldProd };
 }
 

@@ -10,38 +10,67 @@ async function fixture(options) {
     const base = proof.request.sha, head = "b".repeat(40), tree = "c".repeat(40);
     const publisher = { login: "omg-ci-publisher[bot]", id: 345568822 };
     const body = testAuditPublicationBodies(admitted).pullRequest;
+
     const pull = { number: 7, state: "open", draft: false, user: publisher, body,
         base: { ref: "main", sha: base, repo: { full_name: "omg-cli/omg" } },
         head: { ref: `ai-fix/${admitted.proposal.finding.key.slice(0,16)}-${base.slice(0,12)}`, sha: head, repo: { full_name: "omg-cli/omg" } } };
+
     const policy = { ...proof.policy, controllerRevision: "f".repeat(40), reviewControllerRevision: base };
+
     const report = { repository: "omg-cli/omg", branch: "main", sha: base,
         controllerRevision: policy.controllerRevision, publishRequested: true, publications: [],
         testAudits: [{ request: proof.request, receipt: proof.receipt, id: proof.id, coderOperationId: "private-coder-operation" }] };
+
     const files = new Map([[proof.proposal.test.path,proof.original], [proof.proposal.fault.path,proof.production]]);
     const baseTree = { truncated: false, tree: [...files].map(([path,content]) => ({ path,mode:"100644",type:"blob",sha:gitBlobSha(content) })) };
     const headTree = structuredClone(baseTree);
     headTree.tree.find((file) => file.path===proof.proposal.test.path).sha=gitBlobSha(proof.proposal.test.newContent);
     const checks=["CI Success","Instrumented coverage tests","Generate Coverage Report","Orchestration tests, types and dry builds","QEMU behavioral verification / QEMU matrix result"].map(name=>({ name,head_sha:head,status:"completed",conclusion:"success",app:{id:15368,slug:"github-actions"} }));
     const state={posts:[],saved:[],inspected:[],verdict:"approved",pullReads:0,mutateFresh:false};
+
     const github={async request(method,route,data){
-        if(method==="POST"){state.posts.push({route,data});return{id:1,commit_id:data.commit_id,state:"APPROVED",user:{id:41898282,login:"github-actions[bot]"}};}
+        if(method==="POST"){state.posts.push({route,data});
+
+return{id:1,commit_id:data.commit_id,state:"APPROVED",user:{id:41898282,login:"github-actions[bot]"}};}
+
         if(route.includes("/check-runs?"))return{check_runs:checks};
+
         if(route.endsWith("/git/ref/heads/main"))return{object:{sha:base}};
-        if(route.endsWith("/pulls/7")){state.pullReads++;return structuredClone(state.mutateFresh&&state.pullReads>1?{...pull,head:{...pull.head,sha:"9".repeat(40)}}:pull);}
+
+        if(route.endsWith("/pulls/7")){state.pullReads++;
+
+return structuredClone(state.mutateFresh&&state.pullReads>1?{...pull,head:{...pull.head,sha:"9".repeat(40)}}:pull);}
+
         if(route.includes("/reviews?"))return[];
+
         if(route.endsWith("/actions/runs/42/attempts/1"))return{id:42,run_attempt:1,status:"completed",conclusion:"success",event:"workflow_dispatch",repository:{full_name:"omg-cli/omg"},head_branch:"main",head_sha:base,path:".github/workflows/ai-review.yml"};
+
         if(route.includes("/actions/runs/42/attempts/1/jobs?"))return{jobs:[{id:4201,name:"review",workflow_name:"AI source review",run_id:42,run_attempt:1,run_url:"https://api.github.com/repos/omg-cli/omg/actions/runs/42",head_branch:"main",head_sha:base,status:"completed",conclusion:"success"}]};
+
         if(route.endsWith(`/git/commits/${base}`))return{sha:base,tree:{sha:"0".repeat(40)}};
+
         if(route.endsWith(`/git/commits/${head}`))return{sha:head,tree:{sha:tree},parents:[{sha:base}]};
+
         if(route.includes(`/git/trees/${"0".repeat(40)}`))return baseTree;
+
         if(route.includes(`/git/trees/${tree}`))return headTree;
-        if(route.includes("/git/blobs/")){const content=[...files.values()].find(value=>route.endsWith(gitBlobSha(value)));return{encoding:"base64",content:Buffer.from(content).toString("base64")};}
+
+        if(route.includes("/git/blobs/")){const content=[...files.values()].find(value=>route.endsWith(gitBlobSha(value)));
+
+return{encoding:"base64",content:Buffer.from(content).toString("base64")};}
+
         throw new Error("Unexpected audit approval route");
     }};
+
     const services={ciJson:async route=>route.startsWith("/review-records/")?report:proof.receipt,
-        ciRaw:async route=>{const parts=route.split("/");return proof.load(`${parts[3]}/${proof.id}/${parts[4]}`);},
+        ciRaw:async route=>{const parts=route.split("/");
+
+return proof.load(`${parts[3]}/${proof.id}/${parts[4]}`);},
         admitQemu:async()=>{},saveReview:async record=>state.saved.push(record),
-        inspectPatch:async input=>{state.inspected.push(input);return{purpose:input.purpose,inputSha256:patchReviewDigest(input),baseSha:input.baseSha,headSha:input.headSha,headTreeSha:input.headTreeSha,proposalSha256:input.proposalSha256,model:"@cf/deepseek-ai/deepseek-v4.1-flash-1017",readCompletePatch:true,codeExecutions:1,result:{verdict:state.verdict,reason:state.reason??"Additional assertion checks the intended behavior without changing old assertions.",findings:[]}};}};
+        inspectPatch:async input=>{state.inspected.push(input);
+
+return{purpose:input.purpose,inputSha256:patchReviewDigest(input),baseSha:input.baseSha,headSha:input.headSha,headTreeSha:input.headTreeSha,proposalSha256:input.proposalSha256,model:"@cf/deepseek-ai/deepseek-v4.1-flash-1017",readCompletePatch:true,codeExecutions:1,result:{verdict:state.verdict,reason:state.reason??"Additional assertion checks the intended behavior without changing old assertions.",findings:[]}};}};
+
     return{...proof,github,services,number:7,expectedHead:head,publisher,policy,approve:true,state,report,pull,headTree};
 }
 

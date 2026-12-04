@@ -144,11 +144,13 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
 
             if (url.pathname === "/runs") {
                 input = parseStart(document);
+
                 if (size > (input.testAudit ? 1024 * 1024 : 65536)) return json({ error: "CI request too large" }, 413);
             }
             else z.strictObject({}).parse(document);
         } catch {
             if (size > 65536) return json({ error: "CI request too large" }, 413);
+
             return json({ error: "Invalid CI request" }, 400);
         }
 

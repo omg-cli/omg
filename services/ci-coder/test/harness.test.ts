@@ -8,9 +8,11 @@ test("the coding consumer uses the CI worker's exact image and verifier", () => 
     CI_IMAGE_DIGEST: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     CI_VERIFIER_REVISION: z.string().regex(/^[a-f0-9]{40}$/),
   }) });
+
   const [worker, coder] = ["../../cloud-ci/wrangler.jsonc", "../wrangler.jsonc"].map(path =>
     config.parse(Bun.JSONC.parse(readFileSync(new URL(path, import.meta.url), "utf8"))).vars,
   );
+
   const runtime = codingRuntimeIdentity({ ...coder, CI_API_TOKEN: "x".repeat(32) }, "a".repeat(64));
   expect({ image: runtime.imageDigest, verifier: runtime.verifierRevision }).toEqual({
     image: worker.CI_IMAGE_DIGEST, verifier: worker.CI_VERIFIER_REVISION,

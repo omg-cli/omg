@@ -96,18 +96,25 @@ async function main() {
     const reader = response.body.getReader();
     const chunks = [];
     let size = 0;
+
     try {
       for (;;) {
         const chunk = await reader.read();
+
         if (chunk.done) break;
         size += chunk.value.byteLength;
+
         if (size > 2 * 1024 * 1024) { await reader.cancel(); throw new Error("Coder probe response exceeds its budget"); }
+
         chunks.push(chunk.value);
       }
     } finally { reader.releaseLock(); }
+
     const bytes = new Uint8Array(size);
     let offset = 0;
+
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   }
 
@@ -146,12 +153,15 @@ async function main() {
       check(Number.isInteger(result.calls) && result.calls > 0 && result.calls <= 96 && Array.isArray(result.reads) &&
         result.reads.length > 0 && result.reads.length <= result.calls, "Actual bounded source-tool reads are required");
       const lineCount = content.split("\n").length;
+
       const reads = result.reads.map(read => {
         check(read.path === sourcePath && Number.isSafeInteger(read.start) && read.start > 0 &&
           Number.isSafeInteger(read.end) && read.end >= read.start && read.end <= lineCount && read.end - read.start < 80,
           "Coder probe source read metadata differs");
+
         return { path: sourcePath, start: read.start, end: read.end };
       });
+
       console.log(
         JSON.stringify({
           id,

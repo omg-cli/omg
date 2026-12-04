@@ -4,6 +4,7 @@ import { updateCodingResult } from "../../services/ci-coder/src/tools.ts";
 
 test("audit storage budget rejects oversized exact serialized state before any durable put", async () => {
     let puts = 0;
+
     const state = {
         calls: 1,
         reads: [],
@@ -13,12 +14,14 @@ test("audit storage budget rejects oversized exact serialized state before any d
             proposalSha256: "a".repeat(64),
         },
     };
+
     const transaction = {
         get: async () => undefined,
         put: async () => {
             puts++;
         },
     };
+
     const storage = { transaction: async (change) => change(transaction) };
     await assert.rejects(
         updateCodingResult(storage, () => state),

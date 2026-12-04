@@ -8,6 +8,7 @@ import { importTestAuditBacklog } from "../../scripts/import-test-audit-backlog.
 
 test("canonical backlog import preserves suite collisions and rejects changed recovered catalog bytes", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "omg-audit-import-"));
+
     try {
         const catalog = {
             "rust-suites": {
@@ -30,24 +31,30 @@ test("canonical backlog import preserves suite collisions and rejects changed re
                 },
             },
         };
+
         const raw = JSON.stringify(catalog),
             digest = createHash("sha256").update(raw).digest("hex"),
             head = "a".repeat(40);
+
         const write = async (name, data) => {
             const file = path.join(directory, name);
             await writeFile(
                 file,
                 typeof data === "string" ? data : JSON.stringify(data),
             );
+
             return file;
         };
+
         const catalogPath = await write("catalog.json", raw);
+
         const remainingPath = await write("remaining.json", {
             ids: ["module::one"],
             active_unclaimed: 1,
             paused_outside_active_queue: 0,
             retired_alias_catalog_positions: 0,
         });
+
         const globalPath = await write("global.json", {
             source: "b".repeat(40),
             corresponding_API_head: head,
@@ -62,7 +69,9 @@ test("canonical backlog import preserves suite collisions and rejects changed re
             unique_logical_names: 2,
             suite_qualified_identities: 3,
         });
+
         const acceptedPath = await write("accepted.json", { ids: [] });
+
         const catalogReceiptsPath = await write("receipts.json", [
             {
                 path: catalogPath,
@@ -72,12 +81,14 @@ test("canonical backlog import preserves suite collisions and rejects changed re
                 run: { head_sha: head },
             },
         ]);
+
         const input = {
             remainingPath,
             globalPath,
             acceptedPath,
             catalogReceiptsPath,
         };
+
         const result = await importTestAuditBacklog(input);
         assert.equal(result.rows.length, 3);
         assert.equal(

@@ -56,11 +56,16 @@ test("read-only Rust context is identity-bound, bounded and hash-checked before 
   expect(() => parseCodingRequest({...input,rustContext:[{...context,content:"é".repeat(128*1024+1)}]})).toThrow();
   expect(() => parseCodingRequest({...input,diagnosisTask:true,source:{...input.source,changedPaths:[],auditPaths:["src/bug.rs"],diff:""},rustContext:[context]})).toThrow(/read-only/);
   let starts=0;
+
   const env={CODER_API_TOKEN:"fixture-token",CODER:{getByName:(id:string)=>({
-    start:async()=>{starts++;return {id,accepted:true};},status:async()=>({id,status:"done"}),
+    start:async()=>{starts++;
+
+return {id,accepted:true};},status:async()=>({id,status:"done"}),
   })}};
+
   const send=(body:unknown)=>handleCoderRequest(new Request("https://coder.test/operations",{method:"POST",
     headers:{Authorization:"Bearer fixture-token"},body:JSON.stringify(body)}),env,async()=>{});
+
   const invalid=await send({...input,rustContext:[{...context,content:"changed"}]});
   expect(invalid.status).toBe(400);
   expect(starts).toBe(0);
@@ -296,6 +301,7 @@ test("named durable status retains the submitted operation across identity algor
 test("diagnostic history is opt-in, exact and authenticated", async () => {
   const id = operationIdentity(parseCodingRequest(input));
   const calls: ({ diagnosisHistory?: boolean } | undefined)[] = [];
+
   const env = {
     CODER_API_TOKEN: "fixture-token",
     CODER: {
@@ -303,11 +309,13 @@ test("diagnostic history is opt-in, exact and authenticated", async () => {
         start: async () => ({ id: name, accepted: true }),
         status: async (options?: { diagnosisHistory?: boolean }) => {
           calls.push(options);
+
           return { id: name, status: "queued" };
         },
       }),
     },
   };
+
   const get = (query: string, token = "fixture-token") =>
     handleCoderRequest(
       new Request(`https://coder.test/operations/${id}${query}`, {
@@ -336,6 +344,7 @@ test("diagnostic history is opt-in, exact and authenticated", async () => {
 
 test("diagnostic history overflow is rejected explicitly", async () => {
   const id = operationIdentity(parseCodingRequest(input));
+
   const env = {
     CODER_API_TOKEN: "fixture-token",
     CODER: {
@@ -347,6 +356,7 @@ test("diagnostic history overflow is rejected explicitly", async () => {
       }),
     },
   };
+
   const response = await handleCoderRequest(
     new Request(`https://coder.test/operations/${id}?diagnosis_history=1`, {
       headers: { Authorization: "Bearer fixture-token" },
@@ -354,6 +364,7 @@ test("diagnostic history overflow is rejected explicitly", async () => {
     env,
     () => {},
   );
+
   expect(response.status).toBe(413);
   expect(await response.json()).toEqual({ error: "Diagnosis history exceeds 524288 UTF-8 bytes" });
 });

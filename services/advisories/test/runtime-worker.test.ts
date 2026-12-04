@@ -13,35 +13,49 @@ test("real Worker parses vendor ZIP/YAML, persists D1/R2 evidence and never HTTP
     const bytes = await zip.close();
     const build = await Bun.build({ entrypoints: [fileURLToPath(new NodeURL("../src/index.ts", import.meta.url))], target: "browser" });
     expect(build.success).toBe(true);
-    const output = build.outputs[0]; if (!output) throw new Error("missing Worker bundle");
+    const output = build.outputs[0];
+
+ if (!output) throw new Error("missing Worker bundle");
     let requests = 0;
     let nodeRequests = 0;
+
     const runtime = new Miniflare(convertV4MiniflareOptions({
         modules: true, script: await output.text(), compatibilityDate: "2026-11-13", d1Databases: ["DB"], r2Buckets: ["RAW"],
         bindings: { RUNTIME_REFRESH_SECRET: "runtime-refresh-only-workerd-secret-at-least-32" },
         outboundService: async (request) => {
             requests++;
             const url = new URL(request.url);
+
             if (url.hostname === "api.github.com" && url.pathname === "/repos/rubysec/ruby-advisory-db/commits/master") return Response.json({ sha: "a".repeat(40) });
+
             if (url.hostname === "codeload.github.com" && url.pathname === `/rubysec/ruby-advisory-db/zip/${"a".repeat(40)}`) return new Response(bytes);
+
             if (url.hostname === "api.github.com" && url.pathname === "/repos/oven-sh/bun/security-advisories") {
                 expect(request.headers.get("authorization")).toBe(`Bearer ${jobToken}`);
+
                 return Response.json([]);
             }
+
             if (url.hostname === "raw.githubusercontent.com" && url.pathname === "/nodejs/security-wg/main/vuln/core/index.json") {
                 nodeRequests++;
+
                 if (nodeRequests > 1) expect(request.headers.get("cache-control")).toBe("no-cache");
+
                 return Response.json({ "1": { cve: ["CVE-2026-12345"], vulnerable: "3.x", patched: ">=3.2.1", description: "fixture" } });
             }
+
             return new Response("unexpected fixture URL", { status: 404 });
         },
     }));
+
     try {
         const db = await runtime.getD1Database("DB");
+
         for (const name of ["0001_advisories.sql", "0002_baseline_member_counter.sql", "0003_recent_cves.sql", "0004_epss_cache.sql", "0005_runtime_sources.sql", "0006_baseline_publisher_proof.sql"]) {
             const source = await readFile(new NodeURL(`../migrations/${name}`, import.meta.url), "utf8");
             await db.batch(unstable_splitSqlQuery(source).map((query) => db.prepare(query)));
         }
+
         const worker = await runtime.getWorker();
         const url = "https://advisories.example/v1/runtimes/ruby?version=3.2.0&vendor=ruby-lang&os=linux&arch=x86_64";
         const first = await worker.fetch(url);

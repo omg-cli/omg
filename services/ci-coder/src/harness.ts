@@ -61,6 +61,7 @@ export class Coder extends DurableObject<Env> {
           });
           await context.session.hook("retry", (event) => {
             const decision = retryDecision(event);
+
             if (decision) event.decision = decision;
           });
         },
@@ -89,8 +90,10 @@ export class Coder extends DurableObject<Env> {
 
   private async getRequest() {
     const request = parseCodingRequest(await this.ctx.storage.get("request"));
+
     if (request.diagnosisTask && await this.ctx.storage.get("diagnosis-reporting"))
       throw new Error("Diagnostic reporting must use already-read evidence; tool access is closed");
+
     return request;
   }
 
@@ -151,6 +154,7 @@ export class Coder extends DurableObject<Env> {
     const id = storedOperationIdentity(this.ctx.id.name, request);
 
     const state = await readCodingResult(this.ctx.storage);
+
     const pending = (await this.harness.pending()).find(
       (operation) => operation.operationId === id || operation.session === state.sessionId,
     );
@@ -166,11 +170,14 @@ export class Coder extends DurableObject<Env> {
 
     if (pending) return { ...identity, status: pending.status };
     const initialOutcome = await this.harness.wait(id);
+
     if (diagnosisHistory) {
       const runtime = parseRuntimeIdentity(
         (await this.ctx.storage.get<string>("runtime-identity")) ?? "null",
       );
+
       assertRuntimeIdentity(JSON.stringify(runtime), codingRuntimeIdentity(this.env, requiredSkillsManifest.bundleSha256));
+
       return {
         ...identity,
         status: initialOutcome.status,
@@ -185,41 +192,54 @@ export class Coder extends DurableObject<Env> {
         ),
       };
     }
+
     const failureMetadata = request.diagnosisTask && initialOutcome.status === "unanswered"
       ? (await this.harness.messages({session: initialOutcome.session}))
           .filter(message => message.type === "assistant" || message.type === "idle")
           .slice(-8).map(message => diagnosticFailureMetadata(message, [this.env.CI_API_TOKEN]))
       : undefined;
+
     let outcome = initialOutcome;
+
     if (request.diagnosisTask && ((initialOutcome.status === "done" && diagnosticNeedsReport(initialOutcome.text)) ||
         (initialOutcome.status === "unanswered" && (initialOutcome.reason?.includes("inference request per min rate reached") ||
           failureMetadata?.some(message => message.error?.type === "output-limit"))))) {
       await this.ctx.storage.put("diagnosis-reporting", true);
       const report = await continueCodingDiagnosis({operationId: id, sessionId: initialOutcome.session, request, harness: this.harness});
+
       if (report.status === "pending") return {...identity, status: "running"};
       outcome = report.outcome;
     }
+
     let continuation;
+
     const runtime = parseRuntimeIdentity(
       (await this.ctx.storage.get<string>("runtime-identity")) ?? "null",
     );
+
     assertRuntimeIdentity(JSON.stringify(runtime), codingRuntimeIdentity(this.env, requiredSkillsManifest.bundleSha256));
+
     const job = await pollCodingVerification({
       getRequest: () => this.getRequest(), env: this.env,
       update: (change) => updateCodingResult(this.ctx.storage, change),
     }, AbortSignal.timeout(60000));
+
     if (job) {
       if (job.status === "pending") return { ...identity, status: "running" };
       const delivered = await this.ctx.storage.get<{ sessionId: string }>("skills-delivery");
+
       const continued = await continueCodingVerification({ job, parentOperationId: id,
         sessionId: delivered?.sessionId, harness: this.harness });
+
       if (continued.status === "pending") return { ...identity, status: continued.pending.status };
       outcome = continued.outcome;
       continuation = continued.continuation;
       const latest = (await readCodingResult(this.ctx.storage)).verificationJob;
+
       if (latest?.continuationId !== job.continuationId) return { ...identity, status: "running" };
     } else if (request.testAuditTask) {
       const delivered = await this.ctx.storage.get<{ sessionId: string; bundleSha256: string }>("skills-delivery");
+
       const handoff = await startCodingVerificationHandoff({
         state: await readCodingResult(this.ctx.storage),
         outcomeStatus: outcome.status,
@@ -229,8 +249,10 @@ export class Coder extends DurableObject<Env> {
         harness: this.harness,
         update: (change) => updateCodingResult(this.ctx.storage, change),
       });
+
       if (handoff?.status === "pending" || handoff?.status === "settled")
         return { ...identity, status: "running" };
+
       if (handoff?.status === "nojob")
         return { ...identity, status: "unanswered",
           reason: "Verification handoff completed without a verification job",

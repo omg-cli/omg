@@ -9,9 +9,11 @@ import {
 import { candidateReportStatus } from "../runner/unit-report-evidence.mjs";
 
 declare const ReadableStream: typeof Workers.ReadableStream;
+
 declare const Response: typeof Workers.Response;
 
 const id = `cl-123-1-${"a".repeat(40)}`;
+
 const report = "<malformed raw JUnit & diagnostic bytes";
 
 function fixture(
@@ -204,14 +206,17 @@ test("raw runner logs retain exact bytes only in the private diagnostic namespac
   for (const stream of ["stdout", "stderr"]) {
     const bytes = new Uint8Array([60,255,0,38,62]);
     const f = fixture("file", bytes.length, bytes);
+
     const sandbox = {
       ...f.sandbox,
       async listFiles(directory: string) {
         expect(directory).toBe("/tmp");
         const listing = await f.sandbox.listFiles();
+
         return {...listing, files: listing.files.map(file=>({...file,absolutePath:`/tmp/ci-step.${stream === "stdout" ? "out" : "err"}`}))};
       },
     };
+
     const auditId = `${id}-ta-${"b".repeat(16)}`;
     expect(await retainRunnerLog(auditId,"test-audit-four-state",stream,sandbox,f.bucket)).toBe("saved");
     expect(f.writes).toEqual([{key:`diagnostics/runner-logs/${auditId}/test-audit-four-state.${stream}`,content:bytes,contentType:"text/plain; charset=utf-8"}]);
@@ -225,9 +230,14 @@ test("raw runner log admission rejects invalid metadata and unsafe files before 
     expect(f.reads()).toBe(0);
     expect(f.writes).toEqual([]);
   }
+
   for (const [type,size,status] of [["symlink",1,"unsafe"],["file",20_000_001,"oversized"]] as const) {
     const f=fixture(type,size);
-    const sandbox={...f.sandbox,async listFiles(){const listing=await f.sandbox.listFiles();return {...listing,files:listing.files.map(file=>({...file,absolutePath:"/tmp/ci-step.err"}))};}};
+
+    const sandbox={...f.sandbox,async listFiles(){const listing=await f.sandbox.listFiles();
+
+return {...listing,files:listing.files.map(file=>({...file,absolutePath:"/tmp/ci-step.err"}))};}};
+
     expect(await retainRunnerLog(id,"script-contracts","stderr",sandbox,f.bucket)).toBe(status);
     expect(f.reads()).toBe(0);
     expect(f.writes).toEqual([]);
@@ -401,13 +411,16 @@ function parentFixture(
   const f = fixture();
   let childListings = 0;
   const directory: ParentEntry = { name: "omg-ci-unit-evidence", absolutePath: "/tmp/omg-ci-unit-evidence", type: "directory" };
+
   const sandbox = {
     ...f.sandbox,
     async listFiles(path: string) {
       if (path === "/tmp") {
         if (parent === "throw") throw new Error("permission denied");
+
         if (parent === "failed") return { success: false, path: "/tmp", count: 0, timestamp: "fixture", files: [] };
         const files = parent === "partial" ? [directory] : parent;
+
         return {
           success: true,
           path: "/tmp",
@@ -423,13 +436,19 @@ function parentFixture(
           })),
         };
       }
+
       childListings++;
+
       if (child === "throw") throw new Error("transport failed");
+
       if (child === "failed") return { ...(await f.sandbox.listFiles(path)), success: false, count: 0, files: [] };
+
       if (child === "empty") return { ...(await f.sandbox.listFiles(path)), count: 0, files: [] };
+
       return f.sandbox.listFiles(path);
     },
   };
+
   return { ...f, sandbox, childListings: () => childListings };
 }
 
@@ -448,6 +467,7 @@ test("empty child, wrong exact path, file parent and symlink parent are missing 
   const wrong = parentFixture([{ name: "other", absolutePath: "/tmp/omg-ci-unit-evidence-other", type: "directory" }]);
   expect(await retainUnitReport(id, wrong.sandbox, wrong.bucket)).toBe("missing");
   expect(wrong.childListings()).toBe(0);
+
   for (const type of ["file", "symlink"] as const) {
     const f = parentFixture([{ name: "omg-ci-unit-evidence", absolutePath: "/tmp/omg-ci-unit-evidence", type }]);
     expect(await retainUnitReport(id, f.sandbox, f.bucket)).toBe("unsafe");
@@ -463,6 +483,7 @@ test("failed, throwing or partial parent and failed child listings remain unavai
     expect(await retainUnitReport(id, f.sandbox, f.bucket)).toBe("unavailable");
     expect(f.childListings()).toBe(0);
   }
+
   for (const child of ["failed", "throw"] as const) {
     const f = parentFixture([{ name: "omg-ci-unit-evidence", absolutePath: "/tmp/omg-ci-unit-evidence", type: "directory" }], child);
     expect(await retainUnitReport(id, f.sandbox, f.bucket)).toBe("unavailable");

@@ -11,18 +11,22 @@ type StagePolicy = {
     STAGE_INGEST_TOKEN?: string;
     STAGE_RUNTIME_REFRESH_SECRET?: string;
 };
+
 type StageEnv = StagePolicy & Pick<Env, "DB" | "RAW"> & { STAGE_ENABLE_CRON?: string };
 
 function configured(policy: StagePolicy) {
     const { STAGE_ACCESS_AUD: aud, STAGE_DATABASE_INSTANCE_ID: id, STAGE_INGEST_TOKEN: ingest, STAGE_RUNTIME_REFRESH_SECRET: proof } = policy;
+
     if (policy.STAGE_MODE !== STAGE_MODE || !id || !/^[a-f0-9]{32}$/.test(id) ||
         !aud || !/^[a-f0-9]{64}$/.test(aud) ||
         !ingest || !proof || ingest.length < 32 || proof.length < 32 || ingest === proof) return null;
+
     return { aud, id, ingest, proof };
 }
 
 async function isolated(store: Store, id: string) {
     const database = await store.sql.first<{id: string}>("SELECT id FROM database_instance");
+
     return database?.id === id && (await store.raw.get(`stage-isolation/${id}`)) !== null;
 }
 
@@ -33,24 +37,32 @@ export async function handleStage(
     makeStore: () => Store, now: string, fetcher?: Fetcher,
 ) {
     const url = new URL(request.url);
+
     if (url.origin !== STAGE_ORIGIN || !access.access) {
         return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
     }
+
     const options = configured(policy);
+
     if (!options) return unavailable();
+
     if (access.access.aud !== options.aud) {
         return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
     }
+
     if (!(request.method === "GET" && url.pathname.startsWith("/v1/")) &&
         !(request.method === "POST" && !url.search && STAGE_POST_PATHS.has(url.pathname))) {
         return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
     }
+
     const store = makeStore();
+
     try {
         if (!await isolated(store, options.id)) return unavailable();
     } catch {
         return unavailable();
     }
+
     const input = BASELINE_PATHS.has(url.pathname)
         ? new Request(new URL(url.pathname, CANONICAL_ORIGIN), {
             method: request.method, body: request.body,
@@ -60,9 +72,11 @@ export async function handleStage(
             },
         })
         : request;
+
     const response = await handle(input, store, options.ingest, now, fetcher, options.proof);
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", "no-store");
+
     return new Response(response.body, { status: response.status, headers });
 }
 
@@ -74,6 +88,7 @@ export default {
         if (env.STAGE_ENABLE_CRON !== "true") return;
         const options = configured(env);
         const store = new Store(d1Sql(env.DB), r2Raw(env.RAW));
+
         if (!options || !await isolated(store, options.id)) throw new Error("stage bindings not admitted");
         await refresh(store, (url, init) => fetch(url, init), new Date().toISOString(), 32);
     },

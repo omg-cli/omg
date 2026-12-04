@@ -107,12 +107,15 @@ export function createSourceAuditEvidence({ sha, branch, sourceFiles, runtimeEvi
         ciFailures,
         ...(runtimeEvidence ? { runtimeEvidence } : {}),
     });
+
     for (const file of sourceInput.sourceFiles) {
         const bytes = Buffer.from(file.content);
+
         if (bytes.length > REVIEW_SOURCE_BYTES || bytes.includes(0) || createHash("sha1")
             .update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== file.blobSha)
             throw new Error("Audit source differs from exact bounded Git blob.");
     }
+
     return {
         repository: SOURCE_REPOSITORY, sha, baseSha: sha, branch, sourceInput,
         suppliedPaths: sourceInput.auditPaths, reviewedPaths: [], readDiff: false,

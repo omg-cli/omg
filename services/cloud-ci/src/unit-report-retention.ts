@@ -5,6 +5,7 @@ import { cloudCiChecks } from "../runner/plan.mjs";
 type EvidenceSource = Pick<CiSandbox, "listFiles"> & {
   readReport(): Promise<Workers.ReadableStream<Uint8Array>>;
 };
+
 export type RetentionStatus =
   | "saved"
   | "invalid-identity"
@@ -12,9 +13,11 @@ export type RetentionStatus =
   | "unsafe"
   | "oversized"
   | "unavailable";
+
 export const runIdPattern = /^cl-[1-9][0-9]{0,19}-[1-9][0-9]{0,5}-[a-f0-9]{40}(?:-(?:v|ta)-[a-f0-9]{16})?$/;
 
 const baseRunId = (runId: string) => runId.replace(/-(?:v|ta)-[a-f0-9]{16}$/, "");
+
 export const runIdMatchesOwner = (runId: string, owner: string) => baseRunId(runId) === baseRunId(owner);
 
 export async function retainUnitReport(
@@ -67,6 +70,7 @@ export async function retainRunnerLog(
     ![...cloudCiChecks, "regression-red-green", "test-audit-four-state", "test-audit-sensitivity"].includes(step) ||
     (stream !== "stdout" && stream !== "stderr")
   ) return "invalid-identity";
+
   return retainFile({
     directory: "/tmp",
     file: `/tmp/ci-step.${stream === "stdout" ? "out" : "err"}`,

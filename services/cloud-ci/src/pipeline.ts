@@ -46,7 +46,9 @@ const config = {
     commandTimeoutMs: 1_170_000,
     snapshotRetentionSeconds: 86_400,
 };
+
 const rustConfig = { ...config, timeout: rustTimeouts.step, commandTimeoutMs: rustTimeouts.command };
+
 const scriptConfig = { ...config, timeout: scriptTimeouts.step, commandTimeoutMs: scriptTimeouts.command };
 
 const reportSchema = z.strictObject({
@@ -140,6 +142,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                                 throw new Error("Unexpected or duplicate existing-test audit evidence");
                             audit = parseTestAuditEvidence(request, JSON.parse(line.slice("OMG_TEST_AUDIT=".length)));
                         }
+
                         if (line.startsWith("OMG_VERIFICATION=")) {
                             if (name !== "regression-red-green" || verification)
                                 throw new Error("Unexpected or duplicate regression evidence");
@@ -150,6 +153,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                         }
 
                         if (!line.startsWith("OMG_REPORT=")) continue;
+
                         const report = reportSchema.parse(
                             JSON.parse(line.slice("OMG_REPORT=".length)),
                         );
@@ -177,6 +181,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                                 "Regression reports are missing or differ from verified evidence",
                             );
                     }
+
                     if (name === auditCheck) {
                         if (!audit || reports.length !== testAuditStateEntries(audit).length || testAuditStateEntries(audit).some(({ phase, evidence }) =>
                             reports.find((report) => report.name === `test-audit-${phase}.json`)?.sha256 !==
@@ -203,6 +208,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
             });
 
             if (name === "regression-red-green") regression = evidence.verification;
+
             if (name === auditCheck) testAudit = evidence.audit;
         };
 
@@ -282,12 +288,14 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                     throw new Error("Regression runner returned a nonzero exit");
                 await save("regression-red-green", result);
             }
+
             if (request.testAudit) {
                 const result: CheckResult = await deps.runner({
                     name: auditCheck, command: `node /opt/omg-ci/run.mjs ${auditCheck}`,
                     config: { ...config, timeout: 4_000_000, commandTimeoutMs: 3_970_000 },
                     env: { OMG_CI_LEAF_STEP: auditCheck, OMG_EXPECTED_SHA: request.sha, OMG_RUN_ID: request.runId, OMG_RUN_ATTEMPT: request.attempt, ...executionEnv },
                 });
+
                 if (result.exitCode !== 0) throw new Error("Existing-test audit runner returned a nonzero exit");
                 await save(auditCheck, result);
             }
@@ -321,6 +329,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                         await save(name, result);
                     }),
                 );
+
                 for (const outcome of outcomes)
                     if (outcome.status === "rejected") throw outcome.reason;
             }
@@ -403,6 +412,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                 : error instanceof Error
                   ? error.message
                   : "Unknown CI failure";
+
             const failureCategory = isEngineFailure(error)
                 ? "workflow-internal-error"
                 : undefined;

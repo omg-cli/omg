@@ -75,6 +75,7 @@ async function readBody(request: Request): Promise<string | null> {
 
         if (size > MAX_RECORD_BYTES) {
           await reader.cancel();
+
           return null;
         }
 
@@ -119,6 +120,7 @@ async function claim(
 
 export async function reviewRecords(request: Request, bucket: Bucket): Promise<Response> {
   const path = new URL(request.url).pathname;
+
   const intent = /^\/review-records\/([1-9][0-9]{0,19})-([1-9][0-9]{0,5})\/recovery-intent$/.exec(
     path,
   );
@@ -157,6 +159,7 @@ export async function reviewRecords(request: Request, bucket: Bucket): Promise<R
     }
 
     const encoded = canonical(record);
+
     const claimed = await claim(bucket, key, encoded, (text) =>
       envelopeSchema.parse(JSON.parse(text)),
     );

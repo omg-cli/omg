@@ -8,11 +8,14 @@ import { parseCodingRequest, operationIdentity } from "../src/request";
 export function auditFixture() {
     const oldTest =
         "#[test]\nfn checks_value() {\n    let value = 1;\n    assert!(value > 0);\n}\n";
+
     const source = "pub const VALUE: u32 = 1;\n";
+
     const stronger = oldTest.replace(
         "    assert!(value > 0);",
         "    assert_eq!(value, 1);\n    assert!(value > 0);",
     );
+
     const request = {
         repository: "omg-cli/omg",
         branch: "main",
@@ -46,6 +49,7 @@ export function auditFixture() {
             originalBlobSha: gitBlobSha(oldTest),
         },
     };
+
     const proposal: TestAudit["proposal"] = {
         purpose: "existing-test-strengthening",
         repository: "omg-cli/omg",
@@ -68,6 +72,7 @@ export function auditFixture() {
             sha256: sha256(source.replace("= 1", "= 2")),
         },
     };
+
     return { request, proposal };
 }
 
@@ -75,6 +80,7 @@ test("existing-test coder binds task and both original blobs, exports only stren
     const { request, proposal } = auditFixture();
     const parsed = parseCodingRequest(request);
     const result = createTestAuditProposal(parsed, proposal);
+
     if (!result.handover) throw new Error("Strengthening handover missing");
     expect(result.handover.changes).toEqual([
         {
@@ -94,6 +100,7 @@ test("existing-test coder binds task and both original blobs, exports only stren
 
 test("existing-test coder rejects substituted task, source, old bytes and mixed repair hypothesis", () => {
     const { request, proposal } = auditFixture();
+
     for (const forged of [
         { ...proposal, test: { ...proposal.test, testName: "other" } },
         {
@@ -118,9 +125,12 @@ test("existing-test coder rejects substituted task, source, old bytes and mixed 
         }),
     ).toThrow();
 });
+
 import { buildTestAuditProposal } from "../src/test-audit";
+
 test("compact model proposal reconstructs exact test/fault bytes and hashes without model file copies", () => {
     const { request, proposal } = auditFixture();
+
     const input = {
         purpose: "existing-test-strengthening",
         assertion: { line: 4, source: "    assert_eq!(value, 1);" },
@@ -130,6 +140,7 @@ test("compact model proposal reconstructs exact test/fault bytes and hashes with
             replacement: "VALUE: u32 = 2",
         },
     };
+
     const built = buildTestAuditProposal(parseCodingRequest(request), input);
     expect(built.proposal).toEqual(proposal);
     expect(() =>
@@ -148,6 +159,7 @@ test("compact model proposal reconstructs exact test/fault bytes and hashes with
 
 test("sensitivity exports no patch and larger audit sources retain separate operation ownership", () => {
     const { request } = auditFixture();
+
     const result = buildTestAuditProposal(parseCodingRequest(request), {
         purpose: "existing-test-sensitivity",
         assertion: { line: 4 },
@@ -157,13 +169,16 @@ test("sensitivity exports no patch and larger audit sources retain separate oper
             replacement: "VALUE: u32 = 2",
         },
     });
+
     expect(result.handover).toBeNull();
     expect(result.proposal.test.newContent).toBe(
         result.proposal.test.originalContent,
     );
+
     const large =
         "// bounded context\n".repeat(1800) +
         request.source.sourceFiles[0].content;
+
     const widened = {
         ...request,
         source: {
@@ -182,6 +197,7 @@ test("sensitivity exports no patch and larger audit sources retain separate oper
             originalBlobSha: gitBlobSha(large),
         },
     };
+
     expect(() => parseCodingRequest(widened)).not.toThrow();
     const audit = parseCodingRequest(widened);
     const ordinary = parseCodingRequest({ ...widened, testAuditTask: undefined });
@@ -193,6 +209,7 @@ test("sensitivity exports no patch and larger audit sources retain separate oper
 test("compact audit admits a before-boundary production fault and rejects an in-boundary fault", () => {
     const { request: raw } = auditFixture();
     const source = "pub const VALUE: u32 = 1;\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_value() {\n        assert_eq!(super::VALUE, 1);\n    }\n}\n";
+
     const request = parseCodingRequest({
         ...raw,
         source: {
@@ -204,6 +221,7 @@ test("compact audit admits a before-boundary production fault and rejects an in-
             ),
         },
     });
+
     expect(
         buildTestAuditProposal(request, {
             purpose: "existing-test-sensitivity",
@@ -230,6 +248,7 @@ test("compact audit admits a before-boundary production fault and rejects an in-
 
 function sameFileAuditRequest(content: string) {
     const { request } = auditFixture();
+
     return parseCodingRequest({
         ...request,
         source: {
@@ -255,11 +274,14 @@ function sameFileAuditRequest(content: string) {
 test("same-file audit faults preserve line positions outside cfg(test), including CRLF", () => {
     const content =
         "pub const VALUE: u32 = 1;\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_value() {\n        assert_eq!(super::VALUE, 1);\n    }\n}\n";
+
     const request = sameFileAuditRequest(content);
+
     const sensitivity = {
         purpose: "existing-test-sensitivity" as const,
         assertion: { line: 7 },
     };
+
     expect(() =>
         buildTestAuditProposal(request, {
             ...sensitivity,

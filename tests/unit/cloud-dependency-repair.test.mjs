@@ -7,11 +7,13 @@ test("dependency workflow excludes non-main dispatch and untrusted audit events 
             new URL("../../.github/workflows/cloud-ci.yml", import.meta.url),
         ).text(),
     );
+
     const allowed = new Function(
         "github",
         "inputs",
         `return (${workflow.jobs["dependency-verify"].if.replaceAll("==", "===")});`,
     );
+
     const github = {
         repository: "omg-cli/omg",
         ref_name: "main",
@@ -19,6 +21,7 @@ test("dependency workflow excludes non-main dispatch and untrusted audit events 
         event_name: "workflow_dispatch",
         event: {},
     };
+
     assert.equal(allowed(github, { task: "dependencies" }), true);
     assert.equal(
         allowed(
@@ -43,18 +46,22 @@ test("dependency workflow excludes non-main dispatch and untrusted audit events 
         allowed({ ...github, ref: "refs/tags/main" }, { task: "dependencies" }),
         false,
     );
+
     const run = {
         conclusion: "failure",
         event: "push",
         head_branch: "main",
         head_repository: { full_name: "omg-cli/omg" },
     };
+
     const audit = {
         ...github,
         event_name: "workflow_run",
         event: { workflow_run: run },
     };
+
     assert.equal(allowed(audit, {}), true);
+
     for (const change of [
         { conclusion: "success" },
         { event: "pull_request" },
@@ -69,6 +76,7 @@ test("dependency workflow excludes non-main dispatch and untrusted audit events 
             false,
         );
 });
+
 import {
     admitLockChange,
     admitAuditPair,
@@ -85,10 +93,13 @@ const before =
     'version = 4\n\n[[package]]\nname = "example"\nversion = "0.3.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "' +
     "a".repeat(64) +
     '"\n\n[[package]]\nname = "other"\nversion = "1.0.0"\n';
+
 const after = before
     .replace('version = "0.3.1"', 'version = "0.3.2"')
     .replace("a".repeat(64), "b".repeat(64));
+
 const plan = { updates: [{ name: "example", from: "0.3.1", to: "0.3.2" }] };
+
 const index = {
     example: [
         {
@@ -102,6 +113,7 @@ const index = {
 
 test("lockfile verifier admits exact published updates and preserves unrelated packages", () => {
     assert.equal(admitLockChange(before, after, plan, index), true);
+
     for (const lock of [
         before,
         after.replace('version = "1.0.0"', 'version = "1.1.0"'),
@@ -153,11 +165,14 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "${"f".repeat(64)}"
 `;
+
 const realisticProduced = realisticBefore
     .replace('version = "0.4.2"', 'version = "0.4.4"')
     .replace("c".repeat(64), "a".repeat(64))
     .replace('"windows-sys 0.52.0"', '"windows-sys 0.61.2"');
+
 const realisticPlan = { updates: [{ name: "ctutils", from: "0.4.2", to: "0.4.4" }] };
+
 const realisticIndex = { ctutils: [{ name: "ctutils", vers: "0.4.4", cksum: "a".repeat(64), yanked: false }] };
 
 test("producer restores only unplanned dependency edges and the strict gate stays closed", () => {
@@ -178,14 +193,17 @@ test("producer restoration refuses checksum, source, version and inventory chang
         "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb",
         "9".repeat(64),
     );
+
     assert.throws(
         () => restoreUnplannedLockEdges(realisticBefore, checksum, realisticPlan),
         /Unplanned package checksum changed/,
     );
+
     const source = realisticProduced.replace(
         'name = "errno"\nversion = "0.3.14"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
         'name = "errno"\nversion = "0.3.14"\nsource = "git+https://evil.example/index"',
     );
+
     assert.throws(
         () => restoreUnplannedLockEdges(realisticBefore, source, realisticPlan),
         /Unplanned package identity or inventory changed/,
@@ -204,6 +222,7 @@ test("producer restoration refuses checksum, source, version and inventory chang
 
 test("before/after audit requires genuine findings then zero findings with unchanged database", () => {
     const manifest = '[dependencies]\nexample = "0.3"\n';
+
     const baseline = {
         exitCode: 1,
         database: "d".repeat(40),
@@ -215,12 +234,15 @@ test("before/after audit requires genuine findings then zero findings with uncha
             },
         },
     };
+
     const patched = {
         exitCode: 0,
         database: baseline.database,
         report: { vulnerabilities: { found: false, count: 0, list: [] } },
     };
+
     assert.equal(admitAuditPair(baseline, patched, manifest), true);
+
     for (const pair of [
         [{ ...baseline, exitCode: 2 }, patched],
         [{ ...baseline, report: {} }, patched],
@@ -232,6 +254,7 @@ test("before/after audit requires genuine findings then zero findings with uncha
 });
 
 const tokioAdvisory = { id: "RUSTSEC-2026-0386", withdrawn: null, versions: { patched: [">=1.51.6, <1.52.0", ">=1.53.3"], unaffected: ["<0.3.2"] } };
+
 const release = (vers, yanked = false) => ({ vers, yanked });
 
 test("candidate selection applies advisory ranges before the five-item cap", () => {
@@ -252,6 +275,7 @@ test("multiple advisories require a candidate safe for all of them", () => {
 
 test("withdrawn ignored and transitive findings stay explicit", () => {
     const manifest = '[dependencies]\nexample = "0.3"\n';
+
     const report = {
         vulnerabilities: { found: true, count: 2, list: [
             { advisory: { id: "RUSTSEC-2026-0003", withdrawn: "2026-01-01T00:00:00Z" }, package: { name: "example", version: "0.3.1" }, versions: { patched: [], unaffected: [] } },
@@ -262,6 +286,7 @@ test("withdrawn ignored and transitive findings stay explicit", () => {
             { advisory: { id: "RUSTSEC-2026-0005", informational: "unsound", withdrawn: null }, package: { name: "transitive", version: "1.0.0" }, versions: { patched: [], unaffected: [] } },
         ] },
     };
+
     const ignored = new Set(["RUSTSEC-2023-0071"]);
     assert.deepEqual(auditFindings(report, manifest, ignored).map((finding) => finding.advisory.id), ["RUSTSEC-2026-0004"]);
     assert.deepEqual(auditHeld(report, manifest, ignored), []);
@@ -294,6 +319,7 @@ test("warning-only baseline admits only cleared actionable findings", () => {
 
 test("actual cargo-audit envelope carries sibling versions through grouping and selection", () => {
     const manifest = '[dependencies]\ntokio = { version = "1.49" }\n';
+
     const report = {
         vulnerabilities: { found: false, count: 0, list: [] },
         warnings: { unsound: [{
@@ -303,6 +329,7 @@ test("actual cargo-audit envelope carries sibling versions through grouping and 
             versions: { patched: [">=1.51.6, <1.52.0", ">=1.53.3"], unaffected: ["<0.3.2"] },
         }] },
     };
+
     const findings = auditFindings(report, manifest);
     assert.deepEqual(findings[0].versions, { patched: [">=1.51.6, <1.52.0", ">=1.53.3"], unaffected: ["<0.3.2"] });
     const groups = groupFindings(findings);

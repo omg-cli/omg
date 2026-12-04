@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
+
 const execute = promisify(execFile);
+
 const hash = (value) => createHash("sha256").update(value).digest("hex");
+
 const canonical = (value) =>
     JSON.stringify(value, (_, item) =>
         item && typeof item === "object" && !Array.isArray(item)
@@ -11,6 +14,7 @@ const canonical = (value) =>
               )
             : item,
     );
+
 const exact = /^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$/;
 
 export const testAuditManifestDigest = (manifest) => hash(canonical(manifest));
@@ -45,6 +49,7 @@ export async function collectTestAuditPage({
         )
     )
         throw new Error("Invalid test audit inventory");
+
     const git = async (args) =>
         (
             await execute("git", args, {
@@ -53,7 +58,9 @@ export async function collectTestAuditPage({
                 encoding: "utf8",
             })
         ).stdout;
+
     const tree = await git(["ls-tree", "-r", "-z", sha, "--", "src", "tests"]);
+
     const files = tree
         .split("\0")
         .filter(Boolean)
@@ -61,10 +68,13 @@ export async function collectTestAuditPage({
             const m = /^(100644|100755|120000) blob ([a-f0-9]{40})\t(.+)$/.exec(
                 line,
             );
+
             return m ? { mode: m[1], blobSha: m[2], path: m[3] } : null;
         })
         .filter(Boolean);
+
     const digest = hash(canonical({ sha, manifest, files }));
+
     if (
         (cursor > 0 && !inventoryDigest && !manifestDigest) ||
         (manifestDigest &&
@@ -73,17 +83,22 @@ export async function collectTestAuditPage({
         cursor > manifest.rows.length
     )
         throw new Error("Test audit inventory changed or cursor is invalid");
+
     const selected = manifest.rows.slice(cursor, cursor + pageSize),
         rows = [];
+
     for (const row of selected) {
         const hold = (reason) => rows.push({ ...row, status: "held", reason });
+
         if (row.state === "held" || row.cohort === "paused") {
             hold(row.holdReason ?? "historically-paused-native-scope");
             continue;
         }
+
         const testName = row.testName ?? row.id;
         const name = testName.split("::").at(-1);
         let matches;
+
         try {
             matches = (
                 await git([
@@ -106,8 +121,10 @@ export async function collectTestAuditPage({
                 hold("exact-test-source-not-found");
                 continue;
             }
+
             throw error;
         }
+
         const candidates = matches.filter(
             (file) =>
                 (!row.suite ||
@@ -119,27 +136,34 @@ export async function collectTestAuditPage({
                     (entry) => entry.path === file && entry.mode === "100644",
                 ),
         );
+
         if (candidates.length !== 1) {
             hold("ambiguous-or-unsupported-test-source");
             continue;
         }
+
         const file = files.find((entry) => entry.path === candidates[0]);
         const content = await git(["show", `${sha}:${file.path}`]);
+
         if (Buffer.byteLength(content) > 256 * 1024 || content.includes("\0")) {
             hold("source-exceeds-coder-snapshot-budget");
             continue;
         }
+
         const inline = file.path.startsWith("src/");
+
         if (!inline && !/^tests\/[A-Za-z0-9_-]+\.rs$/.test(file.path)) {
             hold("unsupported-cargo-target");
             continue;
         }
+
         const task = {
             path: file.path,
             testName,
             originalBlobSha: file.blobSha,
             ...(inline ? { target: "lib" } : {}),
         };
+
         rows.push({
             ...row,
             status: "selected",
@@ -170,6 +194,7 @@ export async function collectTestAuditPage({
             historicalExecutionCredit: 0,
         });
     }
+
     return {
         kind: "test-audit",
         sha,

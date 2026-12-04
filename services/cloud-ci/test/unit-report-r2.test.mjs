@@ -6,6 +6,7 @@ test("retained unit bytes round trip through the actual Workers R2 binding", asy
     entrypoints: [fileURLToPath(new URL("../src/unit-report-retention.ts", import.meta.url))],
     target: "browser",
   });
+
   expect(built.success, built.logs.map(entry=>entry.message).join("\n")).toBe(true);
   const implementation = await built.outputs[0].text();
 
@@ -55,6 +56,7 @@ test("retained unit bytes round trip through the actual Workers R2 binding", asy
   expect(code, errors).toBe(0);
   const results = JSON.parse(output);
   expect(results.map(result=>result.mode)).toEqual(["unit","stdout","stderr"]);
+
   for (const result of results) {
     expect(result).toEqual({
       mode: result.mode,

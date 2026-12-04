@@ -1,11 +1,14 @@
 const sha = /^[a-f0-9]{40}$/,
     digest = /^[a-f0-9]{64}$/,
     run = /^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/;
+
 export function testAuditRunTitle(parent, source, cursor) {
     return `Test audit ${parent || "initial"} ${source} ${cursor}`;
 }
+
 function checkRange(report) {
     const r = report.sourceRange;
+
     if (
         report.repository !== "omg-cli/omg" ||
         report.branch !== "main" ||
@@ -24,8 +27,10 @@ function checkRange(report) {
         r.nextCursor !== (r.cursor + 1 < r.totalPaths ? r.cursor + 1 : null)
     )
         throw new Error("Invalid campaign manifest or cursor identity");
+
     return r;
 }
+
 export function planTestAuditContinuation(
     report,
     currentSha,
@@ -35,40 +40,52 @@ export function planTestAuditContinuation(
 ) {
     const r = checkRange(report),
         parent = `${runId}-${attempt}`;
+
     if (!sha.test(currentSha) || !run.test(parent))
         throw new Error("Invalid campaign source or parent");
+
     const strengthening = (report.testAudits ?? []).some(
         (audit) =>
             audit.request?.testAudit?.proposal?.purpose ===
             "existing-test-strengthening",
     );
+
     const confirmedPublication =
         publicationResult === "success" && report.publishRequested === true;
+
     const unpublished = strengthening && !confirmedPublication;
+
     const beforeInference = ["incomplete-stale", "format-blocked"].includes(
         report.status,
     );
+
     if (
         !["reviewed", "incomplete-stale", "format-blocked"].includes(
             report.status,
         )
     )
         return { status: "incomplete-review-blocked" };
+
     if (currentSha === report.sha) {
         if (beforeInference) return { status: "incomplete-review-blocked" };
+
         if (unpublished) return { status: "publication-unresolved" };
     }
+
     const resnapshot = currentSha !== report.sha;
+
     const cursor =
         resnapshot && (beforeInference || unpublished)
             ? r.cursor
             : r.nextCursor;
+
     if (cursor === null)
         return {
             status: "inventory-exhausted",
             qualification:
                 "Completion refers to per-source historical attempts, not current whole-tree sensitivity coverage.",
         };
+
     const inputs = {
         branch: "main",
         scope: "test-audit",
@@ -81,8 +98,10 @@ export function planTestAuditContinuation(
             ? { audit_resnapshot: "true" }
             : { audit_digest: r.inventoryDigest }),
     };
+
     if (!resnapshot && !digest.test(r.inventoryDigest ?? ""))
         throw new Error("Campaign inventory digest missing");
+
     return {
         status: "continue",
         inputs,
@@ -93,29 +112,39 @@ export function planTestAuditContinuation(
             : "Exact immutable inventory continuation.",
     };
 }
+
 function shape(value, required, optional = []) {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
     const keys = Object.keys(value);
+
     return required.every((key) => Object.hasOwn(value, key)) &&
         keys.every((key) => required.includes(key) || optional.includes(key)) &&
         keys.length <= required.length + optional.length;
 }
+
 const absentOrEmpty = (value) =>
     value === undefined || (Array.isArray(value) && value.length === 0);
+
 const sameFormat = (formatting, expected) =>
     formatting?.runId === expected.runId &&
     formatting?.attempt === expected.attempt &&
     formatting?.sha === expected.sha &&
     formatting?.ref === expected.ref;
+
 const renewalRecordKeys = "branch controllerRevision enabled imageDigest inventoryDigest kind manifestDigest parent parentController priorImageDigest publication publish recordSha256 repository source targetController verifierRevision".split(" ");
+
 function renewalIntake(target, parent, revision, manifestDigest, publicationResult, campaign) {
     const t = campaign?.renewal,
         parentRef = `${parent?.campaignRun?.runId}-${parent?.campaignRun?.attempt}`;
+
     const controllerOnly = t?.kind === "test-audit-controller-only-renewal";
+
     if (!shape(t, controllerOnly ? [...renewalRecordKeys, "imageInputsSha256"] : renewalRecordKeys))
         throw new Error("Campaign renewal record missing or inferred");
+
     if (!["test-audit-controller-renewal", "test-audit-controller-only-renewal"].includes(t.kind) || t.repository !== "omg-cli/omg" || t.enabled !== true)
         throw new Error("Campaign renewal record is not enabled");
+
     if (!sha.test(revision ?? "") || t.branch !== "main" || t.publish !== true ||
         !sha.test(t.source ?? "") || !sha.test(t.parentController ?? "") ||
         t.controllerRevision !== revision || t.targetController !== revision || !digest.test(t.recordSha256 ?? "") ||
@@ -127,8 +156,10 @@ function renewalIntake(target, parent, revision, manifestDigest, publicationResu
         t.manifestDigest !== manifestDigest || target.range?.manifestDigest !== manifestDigest ||
         target.branch !== "main" || target.publish !== true)
         throw new Error("Campaign renewal controller, runtime or manifest mismatch");
+
     if (campaign.imageDigest !== t.imageDigest || campaign.verifierRevision !== t.verifierRevision)
         throw new Error("Campaign renewal runtime drifted");
+
     if (!run.test(parentRef) || parentRef !== t.parent || target.auditParent !== t.parent ||
         parent.controllerRevision !== t.parentController || parent.status !== "reviewed" ||
         parent.publishRequested !== true || parent.sha !== t.source ||
@@ -139,20 +170,26 @@ function renewalIntake(target, parent, revision, manifestDigest, publicationResu
         target.range?.resnapshot !== true || target.range?.sha !== target.sha ||
         campaign.mainSha !== target.sha || campaign.mainSha === t.source)
         throw new Error("Campaign renewal parent, source or inventory lineage mismatch");
+
     if (!["success","skipped","failure","cancelled","timed_out"].includes(publicationResult) ||
         publicationResult !== t.publication)
         throw new Error("Campaign renewal publication is not terminal or does not match");
+
     return { from: parent.controllerRevision, to: revision, recordSha256: t.recordSha256, parent: parentRef, priorChild: null };
 }
+
 function transitionIntake(target, parent, revision, manifestDigest, campaign) {
     const t = campaign?.transition,
         child = campaign?.priorChild,
         parentRef = `${parent.campaignRun?.runId}-${parent.campaignRun?.attempt}`,
         childRef = `${child?.campaignRun?.runId}-${child?.campaignRun?.attempt}`;
+
     if (!shape(t, ["kind","repository","enabled","source","branch","publish","parent","parentController","priorChild","run","cursor","pageSize","pagePaths","totalPaths","manifestDigest","inventoryDigest","priorFormatting","priorImageDigest","imageDigest","verifierRevision","controllerRevision","recordSha256"]))
         throw new Error("Campaign transition record missing or inferred");
+
     if (t.kind !== "test-audit-controller-transition" || t.repository !== "omg-cli/omg" || t.enabled !== true)
         throw new Error("Campaign transition record is not enabled");
+
     if (!sha.test(revision ?? "") || t.branch !== "main" || t.publish !== true ||
         !sha.test(t.source ?? "") || t.controllerRevision !== revision ||
         !digest.test(t.recordSha256 ?? "") || !sha.test(t.verifierRevision ?? "") ||
@@ -160,11 +197,13 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         t.manifestDigest !== manifestDigest || target.range?.manifestDigest !== manifestDigest ||
         target.branch !== "main" || target.publish !== true)
         throw new Error("Campaign transition controller or manifest mismatch");
+
     if (!run.test(parentRef) || !run.test(childRef) || parentRef !== t.parent ||
         parent.controllerRevision !== t.parentController || parent.status !== "reviewed" ||
         parent.sha !== t.source || target.sha !== t.source || target.auditParent !== t.parent ||
         childRef !== t.priorChild)
         throw new Error("Campaign transition parent or prior child lineage mismatch");
+
     if (!shape(child, ["repository","sha","branch","baseSha","batches","campaignParent","campaignRun","candidateOutcomes","controllerRevision","coverageMeaning","formatting","publications","publishRequested","readPaths","sourceRange","status","suppliedPaths","triggerSha","unreviewedPaths"], ["testAudits","testAuditOutcomes"]) ||
         child.repository !== "omg-cli/omg" || child.branch !== "main" ||
         child.status !== "format-blocked" || child.sha !== t.source ||
@@ -174,10 +213,12 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         !absentOrEmpty(child.testAuditOutcomes) ||
         ![child.batches, child.candidateOutcomes, child.publications, child.readPaths, child.suppliedPaths].every((value) => Array.isArray(value) && value.length === 0))
         throw new Error("Campaign prior child record shape or proof mismatch");
+
     if (campaign?.runId !== child.campaignRun?.runId || campaign?.attempt === child.campaignRun?.attempt ||
         campaign?.attempt === t.priorFormatting?.attempt || t.run !== `${campaign?.runId}-${campaign?.attempt}` ||
         campaign?.imageDigest !== t.imageDigest || campaign?.verifierRevision !== t.verifierRevision)
         throw new Error("Campaign transition current run identity mismatch");
+
     if (!Number.isSafeInteger(t.cursor) || t.cursor < 1 || t.cursor >= t.totalPaths - 1 ||
         t.pageSize !== 1 || t.pagePaths !== 1 || !Number.isSafeInteger(t.totalPaths) ||
         t.totalPaths < 3 || t.totalPaths > 10000 ||
@@ -196,6 +237,7 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         target.range?.cursor !== t.cursor || target.range?.inventoryDigest !== t.inventoryDigest ||
         target.range?.resnapshot === true)
         throw new Error("Campaign transition page or inventory mismatch");
+
     if (!shape(t.priorFormatting, ["runId","attempt","sha","ref"]) ||
         !/^[1-9][0-9]{0,19}$/.test(t.priorFormatting.runId ?? "") ||
         !/^[1-9][0-9]{0,5}$/.test(t.priorFormatting.attempt ?? "") ||
@@ -205,26 +247,33 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         child.formatting?.reason !== "source-format-evidence-unavailable-or-rejected" ||
         !sameFormat(child.formatting, t.priorFormatting))
         throw new Error("Campaign transition formatting lineage mismatch");
+
     if (!/^sha256:[a-f0-9]{64}$/.test(t.imageDigest ?? "") ||
         !/^sha256:[a-f0-9]{64}$/.test(t.priorImageDigest ?? "") ||
         t.imageDigest === t.priorImageDigest)
         throw new Error("Campaign transition runtime identity mismatch");
+
     if (!Array.isArray(child.unreviewedPaths) || child.unreviewedPaths.length !== 1 ||
         !shape(child.unreviewedPaths[0], ["path","reason"]) ||
         child.unreviewedPaths[0].path !== "tests/debian_tests.rs" ||
         child.unreviewedPaths[0].reason !== "source-format-blocked")
         throw new Error("Campaign prior child blocked path mismatch");
+
     return { from: parent.controllerRevision, to: revision, recordSha256: t.recordSha256, parent: parentRef, priorChild: childRef, run: t.run };
 }
+
 export function admitTestAuditParent(target, parent, revision, manifestDigest, publicationResult, campaign) {
     const r = checkRange(parent);
     const renewal = campaign?.renewal;
+
     const renewalApplies = renewal !== undefined && parent.controllerRevision !== revision &&
         parent.controllerRevision === renewal.parentController &&
         target.auditParent === renewal.parent && target.range?.resnapshot === true;
+
     const transition = renewalApplies
         ? renewalIntake(target, parent, revision, manifestDigest, publicationResult, campaign)
         : campaign?.transition === undefined ? null : transitionIntake(target, parent, revision, manifestDigest, campaign);
+
     if (transition === null) {
         if (`${parent.campaignRun?.runId}-${parent.campaignRun?.attempt}` !== target.auditParent ||
             !run.test(target.auditParent ?? "") || parent.controllerRevision !== revision ||
@@ -236,9 +285,11 @@ export function admitTestAuditParent(target, parent, revision, manifestDigest, p
         throw new Error("Campaign parent/controller/manifest mismatch");
     const [runId, attempt] = target.auditParent.split("-");
     const plan = planTestAuditContinuation(parent, target.sha, runId, attempt, publicationResult);
+
     if (plan.status !== "continue" || Number(plan.inputs.audit_cursor) !== target.range.cursor ||
         Boolean(plan.resnapshot) !== Boolean(target.range.resnapshot))
         throw new Error("Campaign parent did not authorize this cursor or source");
+
     if (plan.resnapshot)
         return {
             ...target,
@@ -251,27 +302,35 @@ export function admitTestAuditParent(target, parent, revision, manifestDigest, p
                 qualification: plan.qualification,
             },
         };
+
     if (parent.sha !== target.sha || r.inventoryDigest !== target.range.inventoryDigest)
         throw new Error("Campaign immutable inventory mismatch");
+
     if (parent.formatting?.status !== "passed") return target;
+
     if (parent.formatting.sha !== target.sha || parent.formatting.ref !== "refs/heads/main" ||
         !/^[1-9][0-9]{0,19}$/.test(parent.formatting.runId ?? "") ||
         !/^[1-9][0-9]{0,5}$/.test(parent.formatting.attempt ?? ""))
         throw new Error("Campaign formatting source mismatch");
     const admitted = { ...target, upstream: { runId: parent.formatting.runId, attempt: parent.formatting.attempt } };
+
     return transition === null ? admitted : { ...admitted, controllerTransition: transition };
 }
+
 export async function listTestAuditChildren(
     github,
     { sha: source, parent, cursor, currentRunId },
 ) {
     const title = testAuditRunTitle(parent, source, cursor);
+
     const response = await github.request(
         "GET",
         `/repos/omg-cli/omg/actions/workflows/ai-review.yml/runs?event=workflow_dispatch&head_sha=${source}&per_page=100`,
     );
+
     if (!Array.isArray(response.workflow_runs))
         throw new Error("Workflow inventory unavailable for campaign dedupe");
+
     return response.workflow_runs.filter(
         (item) =>
             String(item.id) !== String(currentRunId) &&
@@ -282,6 +341,7 @@ export async function listTestAuditChildren(
             item.repository?.full_name === "omg-cli/omg",
     );
 }
+
 export function admitDuplicateTestAudit(
     record,
     target,
@@ -300,11 +360,13 @@ export function admitDuplicateTestAudit(
         record.status !== "duplicate-noop"
     );
 }
+
 export function testAuditTarget(input) {
     const cursor = Number(input.audit_cursor || "0"),
         resnapshot =
             input.audit_resnapshot === true ||
             input.audit_resnapshot === "true";
+
     if (
         input.branch !== "main" ||
         ![undefined, false, true, "false", "true", ""].includes(
@@ -316,6 +378,7 @@ export function testAuditTarget(input) {
     )
         throw new Error("Invalid campaign input");
     const hasParent = Boolean(input.audit_parent);
+
     if (resnapshot) {
         if (
             !run.test(input.audit_parent ?? "") ||
@@ -343,6 +406,7 @@ export function testAuditTarget(input) {
         throw new Error(
             "Campaign continuation requires exact immutable parent identity",
         );
+
     return {
         branch: "main",
         sha: hasParent ? input.audit_sha : null,
@@ -361,6 +425,7 @@ export function testAuditTarget(input) {
         ...(hasParent ? { auditParent: input.audit_parent } : {}),
     };
 }
+
 export async function parentPublicationResult(
     github,
     parentRef,
@@ -374,10 +439,12 @@ export async function parentPublicationResult(
     )
         throw new Error("Invalid parent attempt");
     const [id, attempt] = parentRef.split("-");
+
     const [metadata, workflow] = await Promise.all([
         github.request("GET", `/repos/omg-cli/omg/actions/runs/${id}/attempts/${attempt}`),
         github.request("GET", "/repos/omg-cli/omg/actions/workflows/ai-review.yml"),
     ]);
+
     if (
         String(metadata.id) !== id ||
         metadata.run_attempt !== Number(attempt) ||
@@ -393,6 +460,7 @@ export async function parentPublicationResult(
     )
         throw new Error("Campaign parent workflow identity mismatch");
     const retryDelaysMs = [1000, 2000, 4000, 8000, 14000];
+
     const describe = (jobs) =>
         jobs.length
             ? jobs
@@ -402,22 +470,28 @@ export async function parentPublicationResult(
                   )
                   .join(",")
             : "missing";
+
     for (let retry = 0; ; retry++) {
         const result = await github.request(
             "GET",
             `/repos/omg-cli/omg/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
         );
+
         if (!Array.isArray(result.jobs))
             throw new Error("Campaign parent jobs inventory unavailable");
+
         const reviews = result.jobs.filter((job) => job?.name === "review"),
             publish = result.jobs.filter((job) => job?.name === "publish");
+
         if (reviews.length > 1 || publish.length > 1)
             throw new Error("Campaign parent job identity is ambiguous");
+
         if (reviews.length === 1 && reviews[0].status === "completed") {
             if (reviews[0].conclusion !== "success")
                 throw new Error(
                     `Campaign parent review did not succeed: ${describe(reviews)}`,
                 );
+
             if (publish.length === 1 && publish[0].status === "completed") {
                 if (
                     ![
@@ -431,10 +505,13 @@ export async function parentPublicationResult(
                     throw new Error(
                         `Campaign parent publish conclusion is not accepted: ${describe(publish)}`,
                     );
+
                 return publish[0].conclusion;
             }
         }
+
         const observed = `review=${describe(reviews)} publish=${describe(publish)}`;
+
         if (retry >= retryDelaysMs.length)
             throw new Error(
                 `Campaign parent jobs are not terminal after bounded wait: ${observed}`,
@@ -442,6 +519,7 @@ export async function parentPublicationResult(
         await wait(retryDelaysMs[retry]);
     }
 }
+
 export async function dispatchTestAuditPlan({
     github,
     plan,
@@ -450,12 +528,14 @@ export async function dispatchTestAuditPlan({
 }) {
     if (plan.status !== "continue") return plan;
     const inputs = plan.inputs;
+
     const children = await listTestAuditChildren(github, {
         sha: inputs.audit_sha,
         parent: inputs.audit_parent,
         cursor: Number(inputs.audit_cursor),
         currentRunId,
     });
+
     if (children.length)
         return {
             status: "existing-child",
@@ -463,9 +543,12 @@ export async function dispatchTestAuditPlan({
             qualification: plan.qualification,
         };
     await dispatch(inputs);
+
     return { ...plan, status: "dispatched" };
 }
+
 export const MAX_RECOVERY_ATTEMPTS = 3;
+
 export function missingRecordIntent({
     title,
     child,
@@ -478,10 +561,12 @@ export function missingRecordIntent({
         /^Test audit ([1-9][0-9]{0,19}-[1-9][0-9]{0,5}) ([a-f0-9]{40}) ([0-9]+)$/.exec(
             title ?? "",
         );
+
     if (!match) return { held: "recovery-requires-title-named-parent" };
     const [, parent, source, cursorText] = match;
     const cursor = Number(cursorText);
     const childRef = `${child.id}-${child.run_attempt}`;
+
     if (
         !run.test(parent) ||
         parent === childRef ||
@@ -489,8 +574,10 @@ export function missingRecordIntent({
         source !== child.head_sha
     )
         return { held: "recovery-lineage-mismatch" };
+
     if (!Number.isSafeInteger(cursor) || cursor < 1)
         return { held: "recovery-cursor-mismatch" };
+
     if (
         !run.test(`${ownerRunId}-${ownerAttempt}`) ||
         !sha.test(source) ||
@@ -498,6 +585,7 @@ export function missingRecordIntent({
         !digest.test(manifestDigest)
     )
         throw new Error("Invalid recovery intent identity");
+
     return {
         intent: {
             repository: "omg-cli/omg",
@@ -514,6 +602,7 @@ export function missingRecordIntent({
         },
     };
 }
+
 export async function recoverMissingTestAuditRecord({
     github,
     child,
@@ -536,19 +625,23 @@ export async function recoverMissingTestAuditRecord({
             "Missing-record recovery requires parent, intent storage and rerun callers",
         );
     const parentRef = `${child.id}-${child.run_attempt}`;
+
     if (child.status !== "completed")
         return { status: "campaign-already-active", runId: String(child.id) };
+
     if (!["failure", "cancelled", "timed_out"].includes(child.conclusion))
         return {
             status: "campaign-recovery-held",
             parent: parentRef,
             reason: "missing-record-attempt-is-not-a-failed-attempt",
         };
+
     if (Number(child.run_attempt) >= MAX_RECOVERY_ATTEMPTS)
         return {
             status: "campaign-recovery-attempts-exhausted",
             parent: parentRef,
         };
+
     const planned = missingRecordIntent({
         title,
         child,
@@ -557,6 +650,7 @@ export async function recoverMissingTestAuditRecord({
         ownerRunId,
         ownerAttempt,
     });
+
     if (planned.held)
         return {
             status: "campaign-recovery-held",
@@ -565,6 +659,7 @@ export async function recoverMissingTestAuditRecord({
         };
     const intent = planned.intent;
     const owner = `${ownerRunId}-${ownerAttempt}`;
+
     const reread = async () => {
         const [metadata, workflow] = await Promise.all([
             github.request("GET", `/repos/omg-cli/omg/actions/runs/${child.id}`),
@@ -573,6 +668,7 @@ export async function recoverMissingTestAuditRecord({
                 "/repos/omg-cli/omg/actions/workflows/ai-review.yml",
             ),
         ]);
+
         if (
             String(metadata.id) !== String(child.id) ||
             metadata.head_sha !== intent.sha ||
@@ -611,8 +707,10 @@ export async function recoverMissingTestAuditRecord({
             workflow.name !== "AI source review"
         )
             throw new Error("Campaign run workflow identity mismatch");
+
         return metadata;
     };
+
     const reconcile = async (existing) => {
         if (
             existing.kind !== "admission-retry-intent" ||
@@ -628,6 +726,7 @@ export async function recoverMissingTestAuditRecord({
             throw new Error("Recovery intent identity mismatch");
         const observed = await reread();
         const priorOwner = `${existing.ownerRunId}-${existing.ownerAttempt}`;
+
         if (
             Number(observed.run_attempt) > Number(child.run_attempt) ||
             observed.status !== "completed"
@@ -638,6 +737,7 @@ export async function recoverMissingTestAuditRecord({
                 current: `${observed.id}-${observed.run_attempt}`,
                 owner: priorOwner,
             };
+
         if (priorOwner !== owner)
             return {
                 status: "campaign-recovery-intent-conflict",
@@ -646,6 +746,7 @@ export async function recoverMissingTestAuditRecord({
                 qualification:
                     "Another recovery attempt owns the durable rerun intent. This run does not issue a second rerun.",
             };
+
         return {
             status: "campaign-recovery-unknown",
             parent: parentRef,
@@ -654,14 +755,18 @@ export async function recoverMissingTestAuditRecord({
                 "This run already won the durable intent but the child attempt did not advance. The earlier POST outcome is unknown and is not repeated.",
         };
     };
+
     let existing = null;
+
     try {
         existing = await loadIntent(parentRef);
     } catch (error) {
         if (error.status !== 404) throw error;
     }
+
     if (existing) return reconcile(existing);
     let parentRecord;
+
     try {
         parentRecord = await loadRecord(intent.parent);
     } catch (error) {
@@ -673,6 +778,7 @@ export async function recoverMissingTestAuditRecord({
             };
         throw error;
     }
+
     if (
         parentRecord.repository !== "omg-cli/omg" ||
         parentRecord.branch !== "main" ||
@@ -685,6 +791,7 @@ export async function recoverMissingTestAuditRecord({
             reason: "title-named-parent-lineage-mismatch",
         };
     let publicationResult;
+
     try {
         publicationResult = await parentPublicationResult(
             github,
@@ -702,12 +809,14 @@ export async function recoverMissingTestAuditRecord({
                     : "Parent review or publication is not terminal.",
         };
     }
+
     const plan = planTestAuditContinuation(
         parentRecord,
         intent.sha,
         ...intent.parent.split("-"),
         publicationResult,
     );
+
     if (
         plan.status !== "continue" ||
         Number(plan.inputs.audit_cursor) !== intent.cursor ||
@@ -719,6 +828,7 @@ export async function recoverMissingTestAuditRecord({
             reason: "title-named-parent-did-not-authorize-this-cursor",
         };
     const current = await reread();
+
     if (
         current.status !== "completed" ||
         Number(current.run_attempt) !== Number(child.run_attempt) ||
@@ -730,6 +840,7 @@ export async function recoverMissingTestAuditRecord({
             reason: "child-state-changed-before-mutation",
         };
     let won;
+
     try {
         won = await storeIntent(parentRef, intent);
     } catch (error) {
@@ -741,16 +852,21 @@ export async function recoverMissingTestAuditRecord({
             };
         throw error;
     }
+
     if (won?.stored !== true)
         throw new Error("Recovery intent was not acknowledged");
+
     if (won.created !== true) {
         let claimed = null;
+
         try {
             claimed = await loadIntent(parentRef);
         } catch (error) {
             if (error.status !== 404) throw error;
         }
+
         if (claimed) return reconcile(claimed);
+
         return {
             status: "campaign-recovery-intent-held",
             parent: parentRef,
@@ -759,6 +875,7 @@ export async function recoverMissingTestAuditRecord({
                 "The durable intent already existed but could not be read back, so this run does not issue a second rerun.",
         };
     }
+
     try {
         await rerun(String(child.id));
     } catch {
@@ -770,6 +887,7 @@ export async function recoverMissingTestAuditRecord({
                 "The rerun request outcome is unknown. The durable intent prevents a blind repeat; the next recovery reconciles the child attempt.",
         };
     }
+
     return {
         status: "campaign-recovery-rerun-requested",
         parent: parentRef,
@@ -778,6 +896,7 @@ export async function recoverMissingTestAuditRecord({
             "GitHub's rerun endpoint has no compare-and-swap. A concurrent rerun between the recheck and this request can advance the attempt first; the next recovery reconciles by attempt identity.",
     };
 }
+
 export async function recoverTestAuditCampaign({
     github,
     currentSha,
@@ -796,8 +915,10 @@ export async function recoverTestAuditCampaign({
 }) {
     const currentCampaignRun = async (item) => {
         const id = String(item.id ?? "");
+
         if (!/^[1-9][0-9]{0,19}$/.test(id))
             throw new Error("Campaign run identity is malformed");
+
         const [metadata, workflow] = await Promise.all([
             github.request("GET", `/repos/omg-cli/omg/actions/runs/${id}`),
             github.request(
@@ -805,6 +926,7 @@ export async function recoverTestAuditCampaign({
                 "/repos/omg-cli/omg/actions/workflows/ai-review.yml",
             ),
         ]);
+
         if (
             String(metadata.id) !== id ||
             metadata.display_title !== item.display_title ||
@@ -831,15 +953,19 @@ export async function recoverTestAuditCampaign({
             workflow.name !== "AI source review"
         )
             throw new Error("Campaign run workflow identity mismatch");
+
         return metadata;
     };
+
     for (let page = 1; page <= 5; page++) {
         const response = await github.request(
             "GET",
             `/repos/omg-cli/omg/actions/workflows/ai-review.yml/runs?event=workflow_dispatch&branch=main&per_page=100&page=${page}`,
         );
+
         if (!Array.isArray(response.workflow_runs))
             throw new Error("Campaign recovery workflow inventory unavailable");
+
         for (const item of response.workflow_runs) {
             if (
                 !/^Test audit (?:initial|[1-9][0-9]{0,19}-[1-9][0-9]{0,5}) [a-f0-9]{40} [0-9]+$/.test(
@@ -847,6 +973,7 @@ export async function recoverTestAuditCampaign({
                 )
             )
                 continue;
+
             if (
                 item.head_branch !== "main" ||
                 item.path !== ".github/workflows/ai-review.yml" ||
@@ -855,12 +982,14 @@ export async function recoverTestAuditCampaign({
                 continue;
             const metadata = await currentCampaignRun(item);
             const parentRef = `${item.id}-${metadata.run_attempt}`;
+
             if (metadata.status !== "completed")
                 return {
                     status: "campaign-already-active",
                     runId: String(metadata.id),
                 };
             let report;
+
             try {
                 report = await loadRecord(parentRef);
             } catch (error) {
@@ -880,7 +1009,9 @@ export async function recoverTestAuditCampaign({
                     });
                 throw error;
             }
+
             if (report.status === "duplicate-noop") continue;
+
             const renewalApplies = renewal !== undefined &&
                 report.controllerRevision === renewal.parentController &&
                 parentRef === renewal.parent && report.sha === renewal.source &&
@@ -888,6 +1019,7 @@ export async function recoverTestAuditCampaign({
                 report.sourceRange?.manifestDigest === renewal.manifestDigest &&
                 report.sourceRange?.inventoryDigest === renewal.inventoryDigest &&
                 report.status === "reviewed" && currentSha !== report.sha;
+
             if (
                 report.controllerRevision !== revision ||
                 report.sourceRange?.manifestDigest !== manifestDigest
@@ -898,11 +1030,13 @@ export async function recoverTestAuditCampaign({
                         parent: parentRef,
                     };
             }
+
             const publicationResult = await parentPublicationResult(
                 github,
                 parentRef,
                 report,
             );
+
             const plan = planTestAuditContinuation(
                 report,
                 currentSha,
@@ -910,12 +1044,14 @@ export async function recoverTestAuditCampaign({
                 String(metadata.run_attempt),
                 publicationResult,
             );
+
             if (renewalApplies) {
                 if (plan.status !== "continue" || !plan.resnapshot)
                     return {
                         status: "campaign-controller-or-manifest-held",
                         parent: parentRef,
                     };
+
                 try {
                     const admittedTarget = testAuditTarget({
                         branch: "main",
@@ -927,6 +1063,7 @@ export async function recoverTestAuditCampaign({
                         audit_manifest: plan.inputs.audit_manifest,
                         audit_resnapshot: "true",
                     });
+
                     admitTestAuditParent(
                         { ...admittedTarget, range: { ...admittedTarget.range, sha: currentSha } },
                         report,
@@ -942,6 +1079,7 @@ export async function recoverTestAuditCampaign({
                     };
                 }
             }
+
             return dispatchTestAuditPlan({
                 github,
                 plan,
@@ -949,6 +1087,7 @@ export async function recoverTestAuditCampaign({
                 currentRunId,
             });
         }
+
         if (response.workflow_runs.length < 100)
             return {
                 status: "campaign-history-not-found",
@@ -956,12 +1095,14 @@ export async function recoverTestAuditCampaign({
                     "No initial campaign was found. Recovery does not start over or infer completion.",
             };
     }
+
     return {
         status: "campaign-lookback-exhausted",
         qualification:
             "Five pages of 100 manual workflow dispatches were searched. Recovery is held without model calls or invented progress.",
     };
 }
+
 export async function findDuplicateTestAuditRecord({
     github,
     target,
@@ -976,19 +1117,23 @@ export async function findDuplicateTestAuditRecord({
         cursor: target.range.cursor,
         currentRunId,
     });
+
     for (const prior of candidates) {
         let record;
+
         try {
             record = await loadRecord(`${prior.id}-${prior.run_attempt}`);
         } catch (error) {
             if (error.status === 404) continue;
             throw error;
         }
+
         if (admitDuplicateTestAudit(record, target, revision, manifestDigest))
             return {
                 runId: String(prior.id),
                 attempt: String(prior.run_attempt),
             };
     }
+
     return null;
 }

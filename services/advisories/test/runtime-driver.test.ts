@@ -4,12 +4,16 @@ import { readFileSync } from "node:fs";
 import { parseDocument } from "yaml";
 
 const driver = fileURLToPath(new NodeURL("../../../scripts/refresh-runtime-advisories.py", import.meta.url));
+
 function python(code: string) {
     const result = Bun.spawnSync(["python", "-c", `import importlib.util, sys, json, io, contextlib, urllib.error\nspec = importlib.util.spec_from_file_location("refresh_driver", sys.argv[1])\ndriver = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(driver)\n${code}`, driver]);
     const stderr = result.stderr.toString();
+
     if (result.exitCode !== 0) throw new Error(`Python driver test failed: ${stderr}`);
+
     return result.stdout.toString();
 }
+
 test("refresh driver sends credentials only to the fixed endpoint and refreshes every approved feed", () => {
     const output = python(`
 requests = []
@@ -34,8 +38,10 @@ assert driver.refresh_all(job_token, "s" * 40, Opener()) == 0
 assert requests == ["python", "rust", "ruby", "java", "bun", "deno", "zig", "erlang", "php", "swift"], requests
 print("fixed origin verified")
 `);
+
     expect(output).toContain("fixed origin verified");
 });
+
 test("refresh driver rejects redirects, incomplete refreshes and invalid credentials without printing tokens", () => {
     const output = python(`
 secret = "s" * 40
@@ -52,8 +58,10 @@ assert driver.refresh_all(token + "\\n", secret, Redirect()) == 2
 assert driver.refresh_all("ghs_" + "a" * 4096, secret, Redirect()) == 2
 print("secrets and redirects verified")
 `);
+
     expect(output).toContain("secrets and redirects verified");
 });
+
 test("refresh driver rejects incomplete, mismatched and oversized responses and installs its no-redirect handler", () => {
     const output = python(`
 assert any(isinstance(handler, driver.NoRedirect) for handler in driver.secure_opener().handlers)
@@ -72,8 +80,10 @@ for raw in [b'{"schema_version":1,"runtime":"bun","refreshed":false,"coverage":"
         assert driver.refresh_all("ghs_" + "a" * 36, "s" * 40, Opener(raw)) == 1
 print("response bounds verified")
 `);
+
     expect(output).toContain("response bounds verified");
 });
+
 test("refresh workflow has read-only permissions, pinned checkout and trusted-main triggers", () => {
     const source = readFileSync(new NodeURL("../../../.github/workflows/advisory-refresh.yml", import.meta.url), "utf8");
     const document = parseDocument(source); expect(document.errors).toEqual([]);

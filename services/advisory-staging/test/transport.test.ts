@@ -8,13 +8,16 @@ const binding = { digest:"a".repeat(64), endpoint:"https://advisories.example", 
 test("stage credentials cannot leave the fixed protected origin or follow a redirect", async () => {
     let calls = 0;
     const init = { method: "POST", redirect: "error" } satisfies RequestInit;
+
     const fetcher = stageOperatorFetcher("fixture-id", "fixture-secret", async (input, options) => {
         calls++;
         expect(String(input)).toBe(STAGE_ORIGIN + "/internal/ingest");
         expect(options?.redirect).toBe("error");
         expect(new Headers(options?.headers).get("cf-access-client-secret")).toBe("fixture-secret");
+
         return Response.redirect(CANONICAL_ORIGIN + "/internal/ingest");
     });
+
     for (const url of [
         CANONICAL_ORIGIN + "/internal/ingest", "https://other.example/internal/ingest",
         STAGE_ORIGIN + "/internal/ingest?target=other", STAGE_ORIGIN + "/v1/status",

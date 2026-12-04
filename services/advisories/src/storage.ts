@@ -1,6 +1,8 @@
 import { parseCve, sha256, cveUrl } from "./domain";
 import { packRecords } from "./raw-pack";
+
 export type Command = { sql: string; values: (string | number | null)[] };
+
 export interface Sql {
     readonly inlinePayloads?: boolean;
     first<T>(
@@ -10,10 +12,12 @@ export interface Sql {
     all<T>(sql: string, values?: (string | number | null)[]): Promise<T[]>;
     batch(commands: Command[]): Promise<void>;
 }
+
 export interface RawStore {
     put(key: string, value: string): Promise<unknown>;
     get(key: string): Promise<{ text(): Promise<string> } | null>;
 }
+
 export function d1Sql(db: Pick<D1Database, "prepare" | "batch">): Sql {
     return {
         first: (sql, values = []) =>
@@ -35,6 +39,7 @@ export function d1Sql(db: Pick<D1Database, "prepare" | "batch">): Sql {
         },
     };
 }
+
 export type Checkpoint = {
     source: string;
     cursor: string | null;
@@ -49,6 +54,7 @@ export type Checkpoint = {
     payload_sha256: string | null;
     revision: string | null;
 };
+
 export type RecordRow = {
     id: string;
     source_url: string;
@@ -71,14 +77,20 @@ type CveRecord = ReturnType<typeof parseCve>;
 
 function cveChanged(record: CveRecord, hash: string, old: CveRevision | undefined | null): boolean {
     if(old && old.modified_at>record.modified)return false;
+
     if(old?.payload_sha256===hash) {
         if(!old.supported)throw new Error("unsupported CVE schema or state preserved as partial");
+
         return false;
     }
+
     if(old && old.modified_at===record.modified)throw new Error("conflicting equal CVE revision");
+
     return true;
 }
+
 const MAX_INLINE_PAYLOAD_BYTES = 256 * 1024;
+
 function cveCommands(
     record: CveRecord,
     hash: string,
@@ -87,10 +99,12 @@ function cveCommands(
     inlineRaw?: string | null,
 ): Command[] {
     const useInline = inlineRaw !== undefined;
+
     const inlineValue =
         useInline && inlineRaw !== null && inlineRaw.length <= MAX_INLINE_PAYLOAD_BYTES
             ? inlineRaw
             : null;
+
     return [
             useInline
                 ? {
@@ -134,6 +148,7 @@ function cveCommands(
             },
     ];
 }
+
 export class Store {
     constructor(
         readonly sql: Sql,
@@ -142,6 +157,7 @@ export class Store {
     ) {}
     writer(source: string, owner: string): Store {
         const sql = this.sql;
+
         return new Store(
             {
                 inlinePayloads: sql.inlinePayloads,
@@ -177,10 +193,12 @@ export class Store {
                 ],
             },
         ]);
+
         const row = await this.sql.first<{ owner: string }>(
             "SELECT owner FROM ingestion_lease WHERE source=?",
             [source],
         );
+
         return row?.owner === owner;
     }
     async release(source: string, owner: string) {
@@ -193,31 +211,43 @@ export class Store {
     }
     async cveBatch(records:readonly {id:string;raw:string}[],fetchedAt:string,after:Command[]=[],layout:"individual"|"packed"="individual"):Promise<void> {
         const started=performance.now();
+
         if(records.length<1 || records.length>64 || new Set(records.map(record=>record.id)).size!==records.length)throw new Error("bulk CVE admission requires one to 64 distinct IDs");
         let bytes=0;
+
         const parsed=records.map(({id,raw})=>{
             bytes+=new TextEncoder().encode(raw).byteLength;
+
             if(bytes>4*1024*1024)throw new Error("bulk CVE records exceed the batch byte bound");
             const record=parseCve(raw,id);
+
             if(!record.supported)throw new Error("bulk CVE admission requires supported records; use the serial preservation path");
+
             return {record,raw};
         });
+
         const prepared=await Promise.all(parsed.map(async({record,raw})=>{
             const hash=await sha256(raw);
+
             return {record,raw,hash,key:`cve/${record.id}/${hash}.json`};
         }));
+
         const preparedAt=performance.now();
         const oldRows=await this.sql.all<CveRevision>(`SELECT ${cveRevisionColumns} FROM source_record WHERE id IN (${records.map(()=>"?").join(",")})`,records.map(record=>record.id));
         const readAt=performance.now();
         const oldById=new Map(oldRows.map(record=>[record.id,record]));
         const changed=prepared.filter(({record,hash})=>cveChanged(record,hash,oldById.get(record.id)));
+
         if(layout==="packed" && changed.length) {
             const packed=await packRecords(changed.map(candidate=>candidate.raw));
+
             for(const [index,candidate] of changed.entries()) {
                 const key=packed.pointers[index];
+
                 if(!key || !key.endsWith(`:${candidate.hash}`))throw new Error("packed original payload identity mismatch");
                 candidate.key=key;
             }
+
             await this.raw.put(packed.key,packed.body);
         } else {
             let next=0;
@@ -225,15 +255,20 @@ export class Store {
             await Promise.all(Array.from({length:Math.min(6,changed.length)},async()=>{
                 while(failures.length===0) {
                     const candidate=changed[next++];
+
                     if(!candidate)return;
+
                     try {await this.raw.put(candidate.key,candidate.raw);}
                     catch(error){failures.push(error);}
                 }
             }));
+
             if(failures.length)throw failures[0];
         }
+
         const rawAt=performance.now();
         const commands=changed.flatMap(({record,raw,hash,key})=>cveCommands(record,hash,key,fetchedAt,this.sql.inlinePayloads ? raw : undefined));
+
         if(commands.length || after.length)await this.sql.batch([...commands,...after]);
         console.info(JSON.stringify({event:"baseline_write_phases",records:records.length,changed:changed.length,
             prepare_ms:preparedAt-started,read_ms:readAt-preparedAt,raw_ms:rawAt-readAt,metadata_ms:performance.now()-rawAt}));
@@ -245,14 +280,17 @@ export class Store {
     ): Promise<void> {
         const record = parseCve(raw, expectedId);
         const hash = await sha256(raw);
+
         const old = await this.sql.first<CveRevision>(
             `SELECT ${cveRevisionColumns} FROM source_record WHERE id=?`,
             [record.id],
         );
+
         if(!cveChanged(record,hash,old))return;
         const key = `cve/${record.id}/${hash}.json`;
         await this.raw.put(key, raw);
         await this.sql.batch(cveCommands(record,hash,key,fetchedAt,this.sql.inlinePayloads ? raw : undefined));
+
         if (!record.supported) {
             await this.sql.batch([
                 {

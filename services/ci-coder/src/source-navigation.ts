@@ -10,19 +10,25 @@ const locations = (content: string, needle: string) =>
 
 export function testAuditContext(request: CodingRequest) {
     const task = request.testAuditTask;
+
     if (!task) return {};
+
     const file = request.source.sourceFiles.find(
         (file) => file.path === task.path,
     );
+
     if (!file) throw new Error("Selected test source missing");
+
     const name = task.testName.replace(/^.*::/, ""),
         count = file.content.split("\n").length;
+
     return {
         testAuditTask: z.json().parse(task),
         testWindows: locations(file.content, `fn ${name}(`)
             .slice(0, 20)
             .map((line) => {
                 const start = Math.max(1, line - 10);
+
                 return {
                     path: file.path,
                     start,
@@ -34,6 +40,7 @@ export function testAuditContext(request: CodingRequest) {
 
 export function repairContext(request: CodingRequest) {
     if(request.testAuditTask||request.dependencyTask||request.diagnosisTask)return {};
+
     const contract={
         ...(request.rustContext?{rustContext:request.rustContext}:{}),
         ...(request.source.sourceFiles.some(file=>file.path.endsWith(".rs"))?{regressionContract:{
@@ -46,16 +53,21 @@ export function repairContext(request: CodingRequest) {
             },
         }}:{}),
     };
+
     if(request.hypothesis?.kind!=="candidates"||request.candidateIndex===undefined)
         return contract;
     const selected=request.hypothesis.candidates[request.candidateIndex];
+
     if(!selected)throw new Error("Selected repair candidate missing");
+
     return {
         ...contract,
         repairWindows:selected.evidence.map(item=>{
             const file=request.source.sourceFiles.find(file=>file.path===item.path);
+
             if(!file)throw new Error("Repair evidence source missing");
             const start=Math.max(1,item.lineStart-10,item.lineEnd-79);
+
             return {path:item.path,start,lines:Math.min(80,file.content.split("\n").length-start+1)};
         }),
     };
@@ -86,12 +98,15 @@ export function createSourceSearch(
         ) {
             const request = await enter(context),
                 input = searchInput.parse(raw);
+
             const file = request.source.sourceFiles.find(
                 (file) => file.path === input.path,
             );
+
             if (!file)
                 throw new Error("Search is outside the supplied snapshot");
             const matches = locations(file.content, input.needle);
+
             return {
                 content: JSON.stringify({
                     path: file.path,

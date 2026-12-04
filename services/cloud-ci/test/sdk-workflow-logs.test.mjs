@@ -194,6 +194,7 @@ for (const modes of [
       ],
     }).then(async (built) => {
       expect(built.success, built.logs.map((entry) => entry.message).join("\n")).toBe(true);
+
       return built.outputs[0].text();
     });
     const worker = await workerPromise;
@@ -224,6 +225,7 @@ try{const results=[];for(const mode of ${JSON.stringify(modes)}){const r=await m
       expect(result.status, `${result.mode}: ${result.body}`).toBe(200);
       const body = JSON.parse(result.body);
       expect(body.destroyed, result.mode).toBe(true);
+
       if (["finite-quiet-completed", "ok", "inline", "empty-command-output"].includes(result.mode)) {
         expect(body.telemetry.length, result.mode).toBe(1);
         const [line] = body.telemetry[0];

@@ -9,6 +9,7 @@ import { createRequiredSkillsPlugin } from "../src/skills";
 import { gitBlobSha } from "../../../scripts/ai-review-candidate.mjs";
 
 const content = 'export const error = "Existing tests cannot change";\n';
+
 const input = {
     repository: "omg-cli/omg", sha: "a".repeat(40), branch: "main", runId: "45", attempt: "1",
     diagnosisTask: true,
@@ -51,19 +52,23 @@ test("a diagnostic without a final answer resumes once in the original session f
     const request = parseCodingRequest(input);
     const submitted: {id?: string; session?: string}[] = [];
     let pending = true;
+
     const harness: Pick<OpenCodeHarness, "submit" | "pending" | "wait"> = {
         submit: async (_prompt: string, options: {operationId?: string; session?: string}) => {
             submitted.push({id: options.operationId, session: options.session});
+
             return {operationId: options.operationId ?? "", session: options.session ?? "", accepted: submitted.length === 1};
         },
         pending: async () => pending ? [{operationId: "cl-example-report", session: "ses_root", status: "running"}] : [],
         wait: async () => ({operationId: "cl-example-report", session: "ses_root", status: "done", text: '{"findings": []}'}),
     };
+
     const first = await codingTools.continueCodingDiagnosis({operationId: "cl-example", sessionId: "ses_root", request, harness});
     assert.equal(first.status, "pending");
     pending = false;
     const second = await codingTools.continueCodingDiagnosis({operationId: "cl-example", sessionId: "ses_root", request, harness});
     assert.equal(second.status, "completed");
+
     if (second.status !== "completed") throw new Error("Final report missing");
     assert.equal(second.outcome.text, '{"findings": []}');
     assert.deepEqual(submitted, [{id: "cl-example-report", session: "ses_root"}, {id: "cl-example-report", session: "ses_root"}]);
@@ -73,14 +78,17 @@ test("diagnostic report prompt re-sends the validated immutable request determin
     const request = parseCodingRequest({...input, diagnosisTask: {question: "Recover exact source and report edits."}});
     const prompts: string[] = [];
     let pending = true;
+
     const harness: Pick<OpenCodeHarness, "submit" | "pending" | "wait"> = {
         submit: async (prompt: string, options: {operationId?: string; session?: string}) => {
             prompts.push(prompt);
+
             return {operationId: options.operationId ?? "", session: options.session ?? "", accepted: prompts.length === 1};
         },
         pending: async () => pending ? [{operationId: "cl-example-report", session: "ses_root", status: "running"}] : [],
         wait: async () => ({operationId: "cl-example-report", session: "ses_root", status: "done", text: '{"findings": []}'}),
     };
+
     await codingTools.continueCodingDiagnosis({operationId: "cl-example", sessionId: "ses_root", request, harness});
     pending = false;
     await codingTools.continueCodingDiagnosis({operationId: "cl-example", sessionId: "ses_root", request, harness});
@@ -99,11 +107,13 @@ test("cloud diagnosis reads evidence but cannot propose, verify or export a repa
     const request = parseCodingRequest(input), skills = await createRequiredSkillsPlugin(), sessionID = Session.ID.create();
     skills.contextHook({sessionID, system: []});
     let state: CodingState = {calls: 0, reads: [], verifiedDigests: []};
+
     const actions = createCodingActions({getRequest: async () => request, skills,
         update: async change => state = change(state),
         env: {CI_API_TOKEN: "x".repeat(32), CI_IMAGE_DIGEST: `sha256:${"b".repeat(64)}`, CI_VERIFIER_REVISION: "c".repeat(40),
             CI_SERVICE: {fetch: async () => {throw new Error("Diagnosis must not start execution");}}},
     });
+
     const context = {sessionID, signal: new AbortController().signal};
     assert.equal(JSON.parse((await actions.read_source.execute({path: input.source.auditPaths[0], start: 1, lines: 1}, context)).content).content, content.trimEnd());
     await assert.rejects(actions.propose_fix.execute({kind: "no-findings", summary: "No proposed repair"}, context), /read-only diagnosis/);
@@ -113,6 +123,7 @@ test("cloud diagnosis reads evidence but cannot propose, verify or export a repa
     await assert.rejects(actions.export_proposal.execute({proposalSha256: "d".repeat(64)}, context), /read-only diagnosis/);
     assert.equal(state.verificationJob, undefined);
 });
+
 import { diagnosticFailureMetadata, diagnosticNeedsReport } from "../src/runtime";
 
 test("diagnostic failure metadata exposes bounded errors without transcripts or credentials", () => {
@@ -132,6 +143,7 @@ test("diagnostic continuation rejects non-report done text", () => {
   assert.equal(needs(undefined), true);
   assert.equal(needs(null), true);
   const invalid = ["", sp + nl + tab, nl, "I hit the step limit before I could produce the final answer; draft Python script was not emitted.", "not json", "null", "[]", String.fromCharCode(34) + "text" + String.fromCharCode(34), "42", "{}", '{"findings":[],"edits":[]}', '{"findings":{},"edits":[],"tests":[]}'];
+
   for (const text of invalid) assert.equal(needs(text), true, text);
 });
 
@@ -141,10 +153,13 @@ test("diagnostic history keeps ordered assistant text and excludes everything el
     const production = `diff --git a/src/lib.rs b/src/lib.rs
 +pub fn fixed() {}
 `;
+
     const testPatch = `diff --git a/tests/fixed.rs b/tests/fixed.rs
 +#[test] fn fixed() {}
 `;
+
     const secret = "fixture-secret";
+
     const history = diagnosticHistory([
         { type: "user", id: "u1", content: [{ type: "text", text: "ignore user" }] },
         { type: "system", id: "s1", content: [{ type: "text", text: "ignore system" }] },
@@ -155,6 +170,7 @@ test("diagnostic history keeps ordered assistant text and excludes everything el
         ] },
         { type: "assistant", id: "a2", content: [{ type: "text", text: testPatch + ` ${secret}` }] },
     ], [secret]);
+
     assert.deepEqual(history, [
         { id: "a1", text: [production + "Bearer [REDACTED]"] },
         { id: "a2", text: [testPatch + " [REDACTED]"] },

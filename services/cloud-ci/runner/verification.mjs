@@ -180,6 +180,7 @@ export async function applyValidatedProposal(proposal, context) {
 
 export function verificationRequest() {
     const request = decodeVerificationEnvironment(process.env);
+
     if (!request) return null;
 
     if (

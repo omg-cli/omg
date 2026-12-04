@@ -10,22 +10,28 @@ export function translateSqlForPostgres(input: string): string {
     let idx = 0;
     let out = "";
     let inSingleQuote = false;
+
     for (let i = 0; i < input.length; i++) {
         const ch = input[i]!;
+
         if (ch === "'") {
             out += ch;
+
             if (inSingleQuote && input[i + 1] === "'") {
                 out += "'";
                 i++;
             } else {
                 inSingleQuote = !inSingleQuote;
             }
+
             continue;
         }
+
         if (!inSingleQuote && ch === "?") {
             out += `$${++idx}`;
             continue;
         }
+
         out += ch;
     }
 
@@ -54,6 +60,7 @@ export function translateSqlForPostgres(input: string): string {
         /json_extract\(\s*([a-zA-Z_][a-zA-Z0-9_.]*)\s*,\s*'\$\.([a-zA-Z0-9_]+)'\s*\)/gi,
         (_m, target: string, field: string) => {
             const col = target === "value" ? "_je.value" : target;
+
             return `(${col}->>'${field}')`;
         },
     );
@@ -76,6 +83,7 @@ export function translateSqlForPostgres(input: string): string {
 function normalizeRow<T>(row: Record<string, unknown> | undefined): T | null {
     if (!row) return null;
     const out: Record<string, unknown> = {};
+
     for (const [k, v] of Object.entries(row)) {
         // postgres.js returns int8 (e.g. COUNT(*), BIGINT) as string when fetch_types=false
         if (typeof v === "string" && /^-?\d+$/.test(v) && (k === "count" || k === "members" || k === "blobs" || k === "unsupported" || k === "asset_size")) {
@@ -84,6 +92,7 @@ function normalizeRow<T>(row: Record<string, unknown> | undefined): T | null {
             out[k] = v;
         }
     }
+
     return out as T;
 }
 
@@ -99,7 +108,9 @@ export function formatSqlCommenter(tags?: QueryTags): string {
     const safe = (v: string) => encodeURIComponent(v).replaceAll("'", "%27");
     parts.push(`application='${safe(tags.application)}'`);
     parts.push(`route='${safe(tags.route)}'`);
+
     if (tags.target) parts.push(`target='${safe(tags.target)}'`);
+
     return ` /*${parts.join(",")}*/`;
 }
 
@@ -110,16 +121,19 @@ export function pgSql(connectionString: string, tags?: QueryTags): Sql & { close
         prepare: false,
         fetch_types: false,
     });
+
     const suffix = formatSqlCommenter(tags);
 
     return {
         inlinePayloads: true,
         async first<T>(sql: string, values: (string | number | null)[] = []): Promise<T | null> {
             const rows = await client.unsafe(translateSqlForPostgres(sql) + suffix, values);
+
             return normalizeRow<T>(rows[0] as Record<string, unknown> | undefined);
         },
         async all<T>(sql: string, values: (string | number | null)[] = []): Promise<T[]> {
             const rows = await client.unsafe(translateSqlForPostgres(sql) + suffix, values);
+
             return rows.map((r) => normalizeRow<T>(r as Record<string, unknown>)!);
         },
         async batch(commands: Command[]): Promise<void> {
