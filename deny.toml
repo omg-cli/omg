@@ -1,10 +1,4 @@
-# deny.toml - Supply chain security policy for OMG
 # https://embarkstudios.github.io/cargo-deny/
-#
-# AUTHORITY for advisory ignores: the [advisories] ignore list below is the
-# single source of truth. .cargo/audit.toml (cargo-audit) mirrors it because
-# cargo-audit does not read this file — when adding/removing an advisory
-# ignore, update BOTH files in the same change.
 
 [advisories]
 # Escalate unmaintained and unsound advisories only when they affect a direct
@@ -17,7 +11,6 @@ ignore = [
 ]
 
 [licenses]
-# Allow specific licenses only (common open-source licenses)
 allow = [
   "MIT",
   "Apache-2.0",
@@ -33,7 +26,6 @@ allow = [
   "CDLA-Permissive-2.0",
   "MPL-2.0",
 ]
-# Confidence threshold for license detection
 confidence-threshold = 0.8
 
 # Additional licenses are scoped to the implementations that require them;
@@ -56,16 +48,13 @@ exceptions = [
   ], crate = "sequoia-openpgp" },
 ]
 
-# Specific clarifications for crates with complex licensing
 [[licenses.clarify]]
 name = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
 [bans]
-# Warn when multiple versions of the same crate are used (reduces binary size)
 multiple-versions = "warn"
-# Deny wildcards in dependencies (breaks reproducibility)
 wildcards = "deny"
 # Allow multiple versions of these crates (common ecosystem pain points)
 skip = [
@@ -74,19 +63,12 @@ skip = [
   { name = "windows_x86_64_gnu", version = "*" },
   { name = "windows_i686_msvc", version = "*" },
 ]
-# Deny specific crates (known bad actors or security issues)
-deny = [
-  # Example: { name = "openssl-sys", reason = "Use rustls instead for better security" },
-]
-# Skip tree analysis for these crates
+deny = []
 skip-tree = []
 
 [sources]
-# Deny crates from unknown registries
 unknown-registry = "deny"
-# Deny crates from unknown git repos
 unknown-git = "deny"
-# Allow specific git sources for supply chain security
 # Official ALPM and the pinned OpenSSL vendoring fix documented under vendor/.
 allow-git = [
   "https://gitlab.archlinux.org/archlinux/alpm/alpm.git",

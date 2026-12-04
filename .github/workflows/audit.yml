@@ -9,6 +9,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
+      - "scripts/test_cargo_advisory_policy.py"
       - "rust-toolchain.toml"
       - ".cargo/**"
       - ".github/workflows/audit.yml"
@@ -35,6 +36,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Compare advisory exceptions
+        run: python3 scripts/test_cargo_advisory_policy.py
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.95.0"

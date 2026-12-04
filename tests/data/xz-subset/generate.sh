@@ -7,6 +7,7 @@
 # Run from anywhere; it writes next to itself:
 #   bash tests/data/xz-subset/generate.sh
 set -euo pipefail
+unset TAR_OPTIONS XZ_DEFAULTS XZ_OPT
 dest=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -21,7 +22,7 @@ for index in 1 2 3; do
     awk -v n="$index" 'BEGIN { for (line = 0; line < 400; line++) print "repeated line for block splitting " n }'
   } > "tree/file-$index.txt"
 done
-tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+tar --format=gnu --mode='u=rwX,go=rX' --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
   -cf payload.tar -C tree .
 
 # One block, CRC64 (xz's default) and no integrity check.
@@ -37,7 +38,7 @@ xz -0 --block-size=4KiB --check=sha256 -k -c payload.tar > "$dest/multi-block-sh
 # backend so tests exercise the production reader, not only the shared decoder.
 mkdir -p pacman-db/fixture-1-1
 printf '%%NAME%%\nfixture\n\n%%VERSION%%\n1-1\n\n%%DESC%%\nXZ fixture package\n\n' > pacman-db/fixture-1-1/desc
-tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+tar --format=gnu --mode='u=rwX,go=rX' --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
   -cf pacman-sync.tar -C pacman-db fixture-1-1
 xz -0 --check=sha256 -k -c pacman-sync.tar > "$dest/pacman-sync-sha256.db.xz"
 printf 'Package: fixture\nVersion: 1.0\n\n' > Packages
