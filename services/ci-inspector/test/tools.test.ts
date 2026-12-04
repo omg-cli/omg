@@ -40,6 +40,23 @@ test("tool boundary rejects unknown selection and invalid arguments", async () =
   expect(tools.readFailedStep.execute({ jobId: "2", step: "Test" })).rejects.toThrow();
 });
 
+test("both logs are addressable when failed steps share a display name", async () => {
+  const job = snapshot.jobs[0]!;
+
+  const tools = snapshotTools({ ...snapshot, jobs: [{ ...job, failedSteps: [
+    { name: "Test", log: "first failure" },
+    { name: "Cleanup", log: "cleanup failure" },
+    { name: "Test", log: "second failure" },
+  ] }] });
+
+  const read = tools.readFailedStep.execute;
+  await expect(read({ jobId: job.id, step: "Test" })).rejects.toThrow("stepIndex");
+  expect((await read({ jobId: job.id, step: "Test", stepIndex: 0 })).log).toBe("first failure");
+  expect((await read({ jobId: job.id, step: "Test", stepIndex: 2 })).log).toBe("second failure");
+  await expect(read({ jobId: job.id, step: "Test", stepIndex: 1 })).rejects.toThrow("Unknown failed step");
+  await expect(read({ jobId: job.id, step: "Test", stepIndex: 3 })).rejects.toThrow("Unknown failed step");
+});
+
 test("tool budget bounds repeated reads", async () => {
   const tools = snapshotTools(snapshot);
 
