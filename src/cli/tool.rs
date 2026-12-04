@@ -848,11 +848,13 @@ pub async fn install(name: &str) -> Result<()> {
     }
 
     if let Some(request) = name.strip_prefix("gem:") {
-        let (gem_name, _) = gem::parse_request(request)?;
-        let (tools_dir, bin_dir) = get_dirs();
-        crate::core::paths::create_private_data_directory(&tools_dir)?;
-        crate::core::paths::create_private_data_directory(&bin_dir)?;
-        return install_managed("gem", request, gem_name, &tools_dir, &bin_dir).await;
+        return gem::install_request(
+            request,
+            get_dirs(),
+            std::sync::Arc::new(crate::core::security::vulnerability::VulnerabilityScanner::new()),
+            crate::runtimes::security::RuntimeSecurity::default(),
+        )
+        .await;
     }
 
     // SECURITY: Validate tool name
@@ -1064,6 +1066,7 @@ fn install_managed_blocking(
                     &staging_dir,
                     tools_dir,
                     runtime_security,
+                    advisories.as_ref(),
                 )?);
             }
             "cargo" | "go" | "pip" => {
@@ -1943,7 +1946,11 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     }
 
     #[cfg(unix)]
-    fn prepare_managed_registry_fixture(tools: &Path, runtime: &str, programs: &[(&str, &Path)]) {
+    pub(super) fn prepare_managed_registry_fixture(
+        tools: &Path,
+        runtime: &str,
+        programs: &[(&str, &Path)],
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
         let versions = tools.parent().unwrap().join("versions").join(runtime);
         let version = versions.join("1.78.0");
@@ -2003,6 +2010,17 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
             serde_json::to_vec(&lock).unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sources_without_gem_coverage_cannot_authorize_gems() {
+        use crate::core::security::vulnerability::VulnerabilitySource as _;
+        assert!(
+            TestNpmAdvisories::default()
+                .require_clean_gems(&[("fixture".into(), "1".into())])
+                .await
+                .is_err()
+        );
     }
 
     #[derive(Default)]

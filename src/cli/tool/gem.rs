@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
-use crate::core::security::vulnerability::VulnerabilityScanner;
+use crate::core::security::vulnerability::VulnerabilitySource;
 use crate::runtimes::{
     package_manager::{ManagedRuntime, ReviewedTool},
     security::RuntimeSecurity,
@@ -59,22 +59,31 @@ impl ReviewedTool for GemReview {
     }
 }
 
-fn admit(packages: &[(String, String)]) -> Result<()> {
-    tool_artifacts::scoped_future(async {
-        VulnerabilityScanner::new()
-            .require_clean_gems(packages)
-            .await
-    })
+pub(super) async fn install_request(
+    request: &str,
+    (tools, bin): (std::path::PathBuf, std::path::PathBuf),
+    source: std::sync::Arc<dyn VulnerabilitySource>,
+    security: RuntimeSecurity,
+) -> Result<()> {
+    let (name, _) = parse_request(request)?;
+    crate::core::paths::create_private_data_directory(&tools)?;
+    crate::core::paths::create_private_data_directory(&bin)?;
+    super::install_managed_with_advisories("gem", request, name, &tools, &bin, source, security)
+        .await
 }
 
-pub(super) fn install(
-    request: &str,
-    prefix: &Path,
+fn ruby_command(runtime: Option<&ManagedRuntime>) -> Result<std::path::PathBuf> {
+    match runtime {
+        Some(runtime) => runtime.command_path("ruby"),
+        None => crate::core::privilege::root_controlled_program_path("ruby")
+            .context("Select an OMG Ruby or install a system Ruby with RubyGems"),
+    }
+}
+
+fn selected_runtime(
     tools_dir: &Path,
     security: &RuntimeSecurity,
-) -> Result<Box<dyn ReviewedTool>> {
-    let (name, version) = parse_request(request)?;
-    admit(&[(name.to_owned(), version.to_owned())])?;
+) -> Result<Option<ManagedRuntime>> {
     let selected = tools_dir
         .parent()
         .context("Missing OMG data root")?
@@ -84,19 +93,28 @@ pub(super) fn install(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let ruby = match &runtime {
-        Some(runtime) => runtime.command_path("ruby")?,
-        None => crate::core::privilege::root_controlled_program_path("ruby")
-            .context("Select an OMG Ruby or install a system Ruby with RubyGems")?,
+    Ok(runtime)
+}
+
+pub(super) fn install(
+    request: &str,
+    prefix: &Path,
+    tools_dir: &Path,
+    security: &RuntimeSecurity,
+    source: &dyn VulnerabilitySource,
+) -> Result<Box<dyn ReviewedTool>> {
+    let (name, version) = parse_request(request)?;
+    let admit = |packages: &[(String, String)]| {
+        tool_artifacts::scoped_future(source.require_clean_gems(packages))
     };
+    admit(&[(name.to_owned(), version.to_owned())])?;
+    let runtime = selected_runtime(tools_dir, security)?;
     let scratch = tempfile::Builder::new()
         .prefix(".gem-artifacts-")
         .tempdir_in(prefix.parent().context("Missing gem tools directory")?)?;
     let command = |action: &str| -> Result<std::process::Command> {
-        if let Some(runtime) = &runtime {
-            runtime.verify()?;
-        }
-        let mut cmd = super::restricted_manager_command(&ruby, scratch.path())?;
+        let ruby = ruby_command(runtime.as_ref())?;
+        let mut cmd = super::restricted_manager_command(ruby, scratch.path())?;
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", scratch.path())
@@ -111,11 +129,9 @@ pub(super) fn install(
     };
     let mut resolve = command("resolve")?;
     resolve.arg(name).arg(version);
-    let graph: Vec<ResolvedGem> = serde_json::from_slice(&tool_artifacts::run(
-        resolve,
-        "RubyGems metadata resolution",
-        false,
-    )?)?;
+    let metadata = tool_artifacts::run(resolve, "RubyGems metadata resolution", false)?;
+    let graph: Vec<ResolvedGem> =
+        serde_json::from_slice(&metadata).context("Invalid RubyGems resolution metadata")?;
     ensure!(
         !graph.is_empty() && graph.len() <= 256,
         "Invalid RubyGems dependency graph size"
@@ -177,3 +193,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "gem_install_tests.rs"]
+mod install_tests;
