@@ -257,6 +257,18 @@ omg-total-count
                 events = root / "events"
                 self.assertEqual(events.read_text() if events.exists() else "", "cli-fallback\n" if valid else "")
 
+    def test_bash_registers_once_alongside_similarly_named_prompt_commands(self):
+        for assignment in ("PROMPT_COMMAND=my_omg_hook", "PROMPT_COMMAND=(my_omg_hook)"):
+            with self.subTest(assignment=assignment), tempfile.TemporaryDirectory() as tmp:
+                output = self.run_shell("bash", assignment + '''
+source "$HOOK"
+source "$HOOK"
+_omg_hook() { echo omg; }
+my_omg_hook() { echo user; }
+for command in "${PROMPT_COMMAND[@]}"; do eval "$command"; done
+''', Path(tmp))
+                self.assertEqual(output.splitlines(), ["omg", "user"])
+
     def test_bash_keeps_real_virtualenv_and_user_path(self):
         self.preserves_venv("bash")
 

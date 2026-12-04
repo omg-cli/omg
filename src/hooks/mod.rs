@@ -956,9 +956,6 @@ if [[ -z "${chpwd_functions[(r)_omg_hook]+1}" ]]; then
   chpwd_functions=(_omg_hook ${chpwd_functions[@]})
 fi
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# ULTRA-FAST PACKAGE QUERIES (10-50x faster than pacman!)
-#
 # Prompt counters reuse the most recent snapshot read.
 typeset -g _OMG_TOTAL=0
 typeset -g _OMG_EXPLICIT=0
@@ -966,7 +963,6 @@ typeset -g _OMG_ORPHANS=0
 typeset -g _OMG_UPDATES=0
 typeset -g _OMG_CACHE_TIME=0
 
-# Refresh cache from status file (called by prompt hook)
 _omg_status_file_valid() {
   local f=__OMG_STATUS_FILE__
   [[ -f "$f" && ! -L "$f" && -O "$f" ]] || return 1
@@ -1095,7 +1091,7 @@ case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in
   "declare -a"*)
     _omg_prompt_hook_present=false
     for _omg_prompt_command in "${PROMPT_COMMAND[@]}"; do
-      if [[ "$_omg_prompt_command" == *"_omg_hook"* ]]; then
+      if [[ "$_omg_prompt_command" == "_omg_hook" ]]; then
         _omg_prompt_hook_present=true
         break
       fi
@@ -1106,21 +1102,11 @@ case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in
     unset _omg_prompt_command _omg_prompt_hook_present
     ;;
   *)
-    if [[ ! "${PROMPT_COMMAND:-}" =~ _omg_hook ]]; then
+    if [[ ! "${PROMPT_COMMAND:-}" =~ (^|[\;$'\n'])[[:blank:]]*_omg_hook[[:blank:]]*($|[\;$'\n']) ]]; then
       PROMPT_COMMAND="_omg_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
     fi
     ;;
 esac
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# ULTRA-FAST PACKAGE QUERIES (10x+ faster than pacman!)
-#
-# Functions:
-#   omg-ec / omg-explicit-count  - explicit package count
-#   omg-tc / omg-total-count     - total package count
-#   omg-oc / omg-orphan-count    - orphan package count
-#   omg-uc / omg-updates-count   - available updates count
-# ═══════════════════════════════════════════════════════════════════════════════
 
 _omg_status_file_valid() {
   local f=__OMG_STATUS_FILE__
