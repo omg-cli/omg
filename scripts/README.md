@@ -76,6 +76,8 @@ The [coordinator tests](./test-release-smoke.sh) exercise target selection and i
 
 Stage the build outputs with the [release collector](./collect-release-artifacts.sh). It defines the archive filenames, checksum sidecars and CycloneDX inventory required by the [publication workflow](../.github/workflows/release.yml). The [collection tests](./test_release_collection.py) exercise complete and invalid bundles. For host and APT ABI selection, see the [installer](../install.sh).
 
+On Windows, put `jq.exe` on Git Bash's `PATH` to exercise SBOM validation. The installer routing tests also cover valid and dangling library symlinks when the current account can create them.
+
 ## Related Documentation
 
 - **[Makefile](../Makefile)** - Common development commands

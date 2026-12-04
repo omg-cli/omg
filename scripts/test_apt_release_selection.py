@@ -4,9 +4,19 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from test_release_workflow_boundaries import BASH
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = json.loads((ROOT / 'tests/fixtures/apt-release-selection.json').read_text())
+CASES = json.loads((ROOT / 'tests/fixtures/apt-release-selection.json').read_text(encoding='utf-8'))
+
+
+def select_artifact(root, distro, arch):
+    functions = root / 'functions.sh'
+    source = (ROOT / 'install.sh').read_text(encoding='utf-8')
+    functions.write_text(source.rsplit('\n', 2)[0] + '\n', encoding='utf-8', newline='\n')
+    return subprocess.run(
+        [BASH, '-c', 'source ./functions.sh; trap - EXIT; select_artifact v1.2.3 linux "$1" "$2" "$PWD"',
+         'bash', distro, arch], cwd=root, capture_output=True, encoding='utf-8', timeout=10)
 
 
 class AptReleaseSelection(unittest.TestCase):
@@ -27,15 +37,15 @@ class AptReleaseSelection(unittest.TestCase):
                             target = path.with_name(path.name + '.0')
                             if kind == 'symlink':
                                 target.write_bytes(b'library fixture')
-                            path.symlink_to(target.name)
+                            try:
+                                path.symlink_to(target.name)
+                            except OSError as error:
+                                if getattr(error, 'winerror', None) == 1314:
+                                    self.skipTest('Windows requires symlink privilege for this library fixture')
+                                raise
                         else:
                             self.fail('unknown fixture kind: ' + kind)
-                    functions = root / 'functions.sh'
-                    functions.write_text((ROOT / 'install.sh').read_text().rsplit('\n', 2)[0] + '\n')
-                    result = subprocess.run(
-                        ['bash', '-c', 'source "$1"; trap - EXIT; select_artifact v1.2.3 linux "$2" "$3" "$4"',
-                         'bash', str(functions), distro, case['arch'], str(root)],
-                        capture_output=True, text=True, timeout=10)
+                    result = select_artifact(root, distro, case['arch'])
                     if case['suffix'] is None:
                         self.assertNotEqual(result.returncode, 0, result.stdout)
                         self.assertEqual(result.stdout, '')
@@ -49,12 +59,7 @@ class AptReleaseSelection(unittest.TestCase):
         for distro in ('arch', 'fedora', 'unknown'):
             with self.subTest(distro=distro), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                functions = root / 'functions.sh'
-                functions.write_text((ROOT / 'install.sh').read_text().rsplit('\n', 2)[0] + '\n')
-                result = subprocess.run(
-                    ['bash', '-c', 'source "$1"; trap - EXIT; select_artifact v1.2.3 linux "$2" aarch64 "$3"',
-                     'bash', str(functions), distro, str(root)],
-                    capture_output=True, text=True, timeout=10)
+                result = select_artifact(root, distro, 'aarch64')
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(result.stdout, '')
                 self.assertIn('No published OMG Linux artifact', result.stderr)

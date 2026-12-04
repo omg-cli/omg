@@ -18,6 +18,17 @@ PLATFORMS = ('x86_64-linux-arch', 'x86_64-linux-debian',
 
 
 class ReleaseCollection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.has_jq = subprocess.run([BASH, '-c', 'command -v jq >/dev/null'], timeout=10).returncode == 0
+
+    def require_jq(self):
+        if not self.has_jq:
+            message = 'Release SBOM validation requires jq on the Bash PATH'
+            if os.name == 'nt':
+                self.skipTest(message)
+            self.fail(message)
+
     def test_signature_bundle_must_exist_before_publication(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
         script = step_script(workflow, 'Attach release signature bundle')
@@ -45,6 +56,8 @@ class ReleaseCollection(unittest.TestCase):
         validation = script.split('--dir release\n', 1)[1].split('for archive in', 1)[0]
         for substituted in (False, True):
             with self.subTest(substituted=substituted), tempfile.TemporaryDirectory() as directory:
+                if not substituted:
+                    self.require_jq()
                 root = Path(directory)
                 (root / 'release').mkdir()
                 (root / 'scripts').mkdir()
@@ -62,6 +75,8 @@ class ReleaseCollection(unittest.TestCase):
                                         env=dict(os.environ, VERSION='1.2.3'),
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode == 0, not substituted, result.stdout + result.stderr)
+                if substituted:
+                    self.assertIn('exact platform allowlist', result.stderr)
 
     def test_published_resync_requires_six_archive_checksum_pairs(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
@@ -143,6 +158,8 @@ class ReleaseCollection(unittest.TestCase):
         for case in ('complete', 'missing-trixie', 'duplicate-trixie',
                      'corrupt-trixie', 'unexpected', 'malformed-json', 'nested-format'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                if case in ('complete', 'corrupt-trixie', 'malformed-json', 'nested-format'):
+                    self.require_jq()
                 root = Path(directory)
                 artifacts = root / 'artifacts'
                 artifacts.mkdir()
