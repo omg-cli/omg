@@ -219,7 +219,7 @@ export async function handleCoderRequest(
           size += chunk.value.byteLength;
 
           if (size > 512 * 1024) {
-            await reader.cancel();
+            void reader.cancel().catch(() => undefined);
 
             return respond({ error: "Coding request exceeds 512 KiB" }, 413);
           }

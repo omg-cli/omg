@@ -125,7 +125,7 @@ test("authentication and bounded JSON precede operation dispatch", async () => {
     },
   };
 
-  const send = (body: string, token = "fixture-token") =>
+  const send = (body: string | ReadableStream<Uint8Array>, token = "fixture-token") =>
     handleCoderRequest(
       new Request("https://coder.test/operations", {
         method: "POST",
@@ -138,6 +138,19 @@ test("authentication and bounded JSON precede operation dispatch", async () => {
 
   expect((await send(JSON.stringify(input), "wrong")).status).toBe(401);
   expect((await send(" ".repeat(512 * 1024 + 1))).status).toBe(413);
+  let canceled = false;
+
+  const oversized = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array(512 * 1024 + 1)); },
+    cancel() {
+      canceled = true;
+      throw new Error("Transport already closed");
+    },
+  });
+
+  expect((await send(oversized)).status).toBe(413);
+  expect(canceled).toBe(true);
+  expect(starts).toBe(0);
   expect(
     (
       await send(

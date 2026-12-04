@@ -12,7 +12,7 @@ import { expectedCloudReports } from "../../cloud-ci/runner/plan.mjs";
 
 type RawReportCase = "valid" | "missing-baseline" | "missing-patched" | "forged-baseline" | "forged-patched";
 
-type FailureLogCase = "text" | "missing" | "redirect" | "oversized";
+type FailureLogCase = "text" | "missing" | "redirect" | "oversized" | "cancel-failed";
 
 async function fixture(deliver = true, terminal = "errored", rawReports?: RawReportCase, failureLog?: FailureLogCase) {
   const content = "pub const VALUE: u32 = 1;\n";
@@ -178,7 +178,11 @@ async function fixture(deliver = true, terminal = "errored", rawReports?: RawRep
                 else if (pulls === 3) controller.enqueue(encoder.encode("z".repeat(4096)));
                 else controller.close();
               },
-              cancel() { failureLogCanceled = true; },
+              cancel() {
+                failureLogCanceled = true;
+
+                if (failureLog === "cancel-failed") throw new Error("Log stream already closed");
+              },
             }));
           }
 
@@ -503,6 +507,13 @@ test("oversized verifier failure text is bounded to 8192 bytes and the rest of t
   assert.equal(f.failureLogCanceled(), true);
   assert.equal(f.state().verification, undefined);
   await assert.rejects(() => f.actions.export_proposal.execute({ proposalSha256: digest }, f.context), /verified proposal/);
+});
+
+test("a rejected cancellation preserves the verifier log bytes already read", async () => {
+  const { f, job } = await terminalFailure("cancel-failed");
+  assert.equal(f.failureLogCanceled(), true);
+  assert.match(job.reason, /8192 bytes read/);
+  assert.equal(job.reason.split(":\n")[1], "x".repeat(4096) + "y".repeat(4096));
 });
 
 test("an unavailable or redirected failure log still fails the job with an explicit status and no export", async () => {

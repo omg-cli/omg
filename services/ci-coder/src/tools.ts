@@ -251,7 +251,7 @@ async function readBoundedText(response: Response, limit: number) {
       bytes += take.byteLength;
     }
 
-    if (bytes >= limit) await reader.cancel();
+    if (bytes >= limit) void reader.cancel().catch(() => undefined);
   } finally {
     reader.releaseLock();
   }
