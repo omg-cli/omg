@@ -1,10 +1,16 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from wsl_storage import GB, GIB, admit, measure_target, volume_id
+import wsl_storage
 
 
 class StorageAdmissionTests(unittest.TestCase):
@@ -31,6 +37,25 @@ class StorageAdmissionTests(unittest.TestCase):
         for changes in [dict(guest_free=-1), dict(growth=0), dict(vhd_allocated=-1)]:
             with self.assertRaises(ValueError):
                 self.check(**changes)
+
+    def test_cli_requires_explicit_build_target(self):
+        result = subprocess.run([sys.executable, wsl_storage.__file__, "Distro", "--growth-gib", "1"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--target", result.stderr)
+
+    def test_cli_refuses_nonroot_filesystem_even_when_all_budgets_fit(self):
+        target = dict(root_device=10, target_device=20, guest_used=1, guest_free=4*GIB)
+        with (patch.object(sys, "argv", ["guard", "Distro", "--growth-gib", "1", "--target", "/mnt/data"]),
+              patch.object(sys, "platform", "win32"),
+              patch.object(wsl_storage, "registered_vhd", return_value=Path(__file__)),
+              patch.object(wsl_storage, "volume_id", return_value="volume-c"),
+              patch.object(wsl_storage, "allocated", return_value=GB),
+              patch.object(wsl_storage.shutil, "disk_usage", return_value=SimpleNamespace(free=50*GIB)),
+              patch.object(wsl_storage, "measure_target", return_value=target),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(wsl_storage.main(), 1)
+        self.assertIn("target is outside the distro root filesystem", output.getvalue())
 
     @unittest.skipUnless(sys.platform == "linux", "uses Linux filesystem measurements")
     def test_target_with_missing_components_uses_resolved_existing_directory(self):

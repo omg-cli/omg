@@ -1,4 +1,8 @@
-"""Check a WSL native build's projected growth against guest and backing storage."""
+"""Budget growth on the WSL build target and its Windows backing volume.
+
+Both guest usage and the larger of VHD logical file size and physical allocation
+must stay within 100 decimal GB after growth. C: must retain 20 GiB free.
+"""
 import argparse
 import json
 import os
