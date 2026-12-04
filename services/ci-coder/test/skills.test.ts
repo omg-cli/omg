@@ -44,13 +44,13 @@ test("the actual SDK skill transform registers Rust async guidance for automatic
   };
 
   const context = { skill, session: { async hook() { return { async dispose() {} }; } } };
-  const cleanup = await Reflect.apply(skills.plugin.setup, undefined, [context]);
+  const cleanup = await skills.plugin.setup(context);
   const entry = entries.find((entry) => entry.name === "rust-async-patterns");
   assert(entry, "Rust async skill must be registered under its actual name");
   assert.equal(entry.autoinvoke, true);
   assert.equal(entry.content, sourceBundle.files["rust-async/SKILL.md"].content);
 
-  if (cleanup) await cleanup();
+  await cleanup();
 });
 
 test("missing or modified Rust async primary and reference files fail hash admission", async () => {
