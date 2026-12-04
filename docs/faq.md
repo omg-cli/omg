@@ -73,24 +73,13 @@ account service you enabled, because that contact is how they work. See
 
 ## Which runtimes can it manage?
 
-Fourteen: Node.js, Python, Go, Rust, Ruby, Java, Bun, Pi, Deno, Zig, .NET, Erlang, PHP,
-and Swift.
-
-A name that OMG does not manage fails with a message instead of guessing. Each runtime has
-its own platform requirements, so read them before you replace the tooling you already
-have. See [runtime management](./runtimes.md).
+[Runtime management](./runtimes.md) lists the native language managers and their platform requirements. Pi uses the managed npm tool installer. You can pin it with `omg use pi`.
 
 ## Why use a shell hook?
 
 The hook runs when you enter a project folder and puts its installed runtime version
 at the front of your `PATH`. `omg init` can add the hook to your shell's start-up
 file, or you can add the line shown in [shell integration](./shell-integration.md).
-
-Technically, the generated hook saves the original `PATH`, restores it when you leave the
-folder, and calls `command omg hook-env` on each prompt so that a shell function named
-`omg` cannot shadow the real binary. Zsh caches the prompt counters for 60 seconds; Bash
-re-reads the snapshot file on each prompt; Fish registers on `PWD` and `fish_prompt` and
-does not define the counter helpers at all.
 
 It switches between versions you already installed; it does not install a missing version
 by itself. Use the hook from only one runtime manager to avoid conflicts. See
@@ -107,7 +96,7 @@ and this machine. `omg env sync` downloads someone else's record and reports dif
 there too; it backs up a differing local file rather than overwriting it silently. Neither
 installs software, and neither rebuilds a machine.
 
-Capture requires a build with the Arch or Debian backend — a Fedora build refuses instead
+Capture requires a build with the Arch or Debian backend â€” a Fedora build refuses instead
 of writing a partial record, so a passing check on an unsupported backend is not possible.
 
 Review a lockfile before you share it: it can reveal what is on your computer. A secret

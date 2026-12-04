@@ -9,8 +9,7 @@ description: A first walkthrough for people who have never used a terminal befor
 **In plain words:** OMG is a program you use by typing short instructions. It installs
 and updates other programs for you, and it can also choose which version of a
 programming language a project needs. This page walks you through it one step at a time.
-Nothing on this page deletes your files. The steps that change your computer are marked
-clearly, and you can stop after any step.
+The optional practice steps change installed packages and runtime versions. You can stop after any step.
 
 If a word here is unfamiliar, [the glossary](./glossary.md) explains it in everyday
 language. If you would rather have a friend or colleague help you, show them this page.
@@ -83,7 +82,7 @@ prebuilt-release path does not change system files or need an administrator pass
 The separate source-build path can offer to install missing build tools with `sudo`.
 
 **Read the script before you run it.** The first command below only downloads it, so you
-can look at it. The second command runs it.
+can look at it. The second opens it for reading.
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
@@ -135,8 +134,7 @@ If you want OMG to set itself up automatically, run this once. It can add the sh
 omg init
 ```
 
-`omg init` asks questions before it changes anything. You can skip it for now and run it
-later: nothing else on this page needs it.
+Run `omg init` in an interactive terminal to choose your settings. With `--defaults` or without a terminal it applies defaults and can write `omg.lock`. You can skip setup for this walkthrough.
 
 ## Step 4: Try commands that change nothing
 
@@ -220,7 +218,7 @@ Now check that the program is there:
 rg --version
 ```
 
-Finally, remove it again, because this was only practice:
+If ripgrep was already installed before this exercise, leave it installed. If you installed it just for practice, preview the removal and review the package list before confirming:
 
 ```bash
 omg remove --dry-run ripgrep
@@ -315,13 +313,13 @@ Words such as package, dependency, runtime, hook, and daemon are explained in
 
 ## Where to go next
 
-- [Quickstart](./quickstart.md) — the short version for a project you already have.
-- [Installation](./installation.md) — all installer options, source builds, and removal.
-- [Cheat sheet](./cheatsheet.md) — the everyday commands on one page.
-- [Package management](./packages.md) — search, install, update, remove, clean.
-- [Runtime management](./runtimes.md) — all 13 supported language runtimes and the Pi coding harness.
-- [Troubleshooting](./troubleshooting.md) — what to check, and what not to do.
-- [FAQ](./faq.md) — short answers to common questions.
+- [Quickstart](./quickstart.md) â€” the short version for a project you already have.
+- [Installation](./installation.md) â€” all installer options, source builds, and removal.
+- [Cheat sheet](./cheatsheet.md) â€” the everyday commands on one page.
+- [Package management](./packages.md) â€” search, install, update, remove, clean.
+- [Runtime management](./runtimes.md) â€” all 13 supported language runtimes and the Pi coding harness.
+- [Troubleshooting](./troubleshooting.md) â€” what to check, and what not to do.
+- [FAQ](./faq.md) â€” short answers to common questions.
 
 If something looks wrong in these instructions, or a command does not behave as
 described, please [report it](https://github.com/omg-cli/omg/issues) with your OMG version
