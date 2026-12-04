@@ -144,7 +144,7 @@ doctor() {
 
   local expected actual evidence transcript raw status
   expected=$(expected_version)
-  actual=$($OMG_BIN --version)
+  actual=$("$OMG_BIN" --version)
   evidence=$(evidence_dir)
   transcript="$evidence/doctor.txt"
   raw="$(sandbox_dir)/doctor.raw"

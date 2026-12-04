@@ -125,6 +125,23 @@ bc() { printf '1.25\\n'; }
                     if run_id == "run.1":
                         self.assertTrue((root / ".cache/omg-verification/run.1/data").is_dir())
 
+    def test_doctor_accepts_a_target_directory_with_spaces(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        with tempfile.TemporaryDirectory(prefix="omg verification ") as directory:
+            root = Path(directory)
+            binary = root / "omg"
+            binary.write_text('#!/bin/sh\ncase "$1" in\n--version) echo "omg 1.0.0";;\n'
+                              'doctor) echo "health check completed";;\n*) exit 1;;\nesac\n')
+            binary.chmod(0o755)
+            result = self.run_bash(
+                'set -eu\nprepare_run() { :; }\nrequire_fresh_binary() { :; }\n'
+                'expected_version() { echo 1.0.0; }\nsource_digest() { echo fixture; }\n'
+                'sandbox_dir() { echo "$FIXTURE"; }\nevidence_dir() { echo "$FIXTURE"; }\n'
+                + function(helper, "run_omg") + "\n" + function(helper, "doctor") + "\ndoctor",
+                REPO_ROOT=str(ROOT), OMG_BIN=str(binary), FIXTURE=directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("health check completed", (root / "doctor.txt").read_text())
+
     def test_verify_rejects_newer_vendored_build_input(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

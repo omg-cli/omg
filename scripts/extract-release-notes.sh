@@ -19,7 +19,7 @@ VERSION_CLEAN="${VERSION#v}"
 CHANGELOG_FILE="${CHANGELOG_FILE:-docs/changelog.md}"
 
 if [ ! -f "$CHANGELOG_FILE" ]; then
-    echo "Error: Changelog file not found: $CHANGELOG_FILE"
+    echo "Error: Changelog file not found: $CHANGELOG_FILE" >&2
     exit 1
 fi
 
