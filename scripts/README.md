@@ -9,7 +9,7 @@ Utility scripts for development, testing, and CI of the OMG project.
 | `check-perf-regression.py` | Verify no performance regressions | `python3 scripts/check-perf-regression.py` |
 | `check-docs-alignment.py` | Fail when docs name a command or option the parser does not have | `python3 scripts/check-docs-alignment.py .` |
 | `generate-benchmark-chart.py` | Create benchmark visualizations | `python3 scripts/generate-benchmark-chart.py` |
-| `extract-release-notes.sh` | Extract release notes for GitHub releases | `./scripts/extract-release-notes.sh` |
+| `extract-release-notes.sh` | Extract release notes for GitHub releases | `./scripts/extract-release-notes.sh <version>` |
 | `collect-release-artifacts.sh` | Stage release artifacts for publishing | `./scripts/collect-release-artifacts.sh <version> <artifact-dir> <release-dir>` |
 | `debian-smoke-test.sh` | Debian smoke test in a container | `./scripts/debian-smoke-test.sh` |
 | `gen-release-notes.sh` | Generate release notes for a version | `./scripts/gen-release-notes.sh <version>` |
@@ -36,80 +36,19 @@ Run `make audit-docs` to check links, settings, CLI examples and environment-var
 
 The [chart generator](./generate-benchmark-chart.py) plots historical values embedded in the script. For measured runs, use the [benchmark records](../benchmarks/records/INDEX.md).
 
-## extract-release-notes.sh
+## Release notes
 
-**Purpose:** Extract release notes from the changelog for GitHub releases
-
-**Usage:**
-
-```bash
-./scripts/extract-release-notes.sh
-./scripts/extract-release-notes.sh v0.1.204
-./scripts/extract-release-notes.sh v0.1.204 > release-notes.md
-```
-
-**Used in:** `.github/workflows/release.yml`
-
----
+Use the [extractor](./extract-release-notes.sh) for a single changelog section. For the complete draft, run `./scripts/gen-release-notes.sh 0.1.204 > release-notes.md` with the intended version. This is the [release workflow’s](../.github/workflows/release.yml) notes generator.
 
 ## release-smoke.sh
 
-**Purpose:** Verify the exact archives users download or stage for release.
-The runner validates each archive against its sha256 sidecar, pulls a
-digest-pinned distro image, and executes selected release contracts from
-`tests/cli_behavior_inventory.tsv` in disposable containers. No retries or
-soft passes hide product failures.
-
-**Usage:**
+To check staged Linux artifacts before publication, pass the tag represented by the staging directory:
 
 ```bash
-./scripts/release-smoke.sh --release latest --distro arch
-./scripts/release-smoke.sh --release v0.1.223 --distro all --family package
 ./scripts/release-smoke.sh --release v0.1.223 --staged-dir ./dist --distro all
-./scripts/release-smoke.sh --release latest --distro ubuntu \
-  --case release-package-search-tree --tier container
 ```
 
-- `--release` defaults to the latest published, non-draft release. An explicit
-  `vX.Y.Z` tag selects one published release.
-- `--staged-dir` switches artifact acquisition to local archives. It requires
-  an explicit release tag. Staged and published artifacts use the same strict
-  checksum validation path.
-- `--case`, `--family`, and `--tier` select registry contracts. Phase 2 exposes
-  the `package` family and `container` tier. Unknown or empty selections exit
-  2 and list valid contract identifiers.
-- `--distro` accepts `arch`, `debian`, `ubuntu`, `fedora`, or `all`. A product
-  failure on one distribution does not stop the remaining distributions.
-- `--distro all` covers the four Linux container distributions. Native macOS
-  needs `--distro macos --executor native` and an independent digest pin file
-  supplied through `OMG_SMOKE_DIGEST_PIN_FILE`. This mode changes the host's
-  Homebrew state; use a disposable macOS runner. `--apt-abi 7` selects the
-  Trixie archive and Debian 13 or Ubuntu 26.04 for a Debian or Ubuntu run.
-  The default APT ABI is 6.
-- `--timeout-seconds` limits each container execution to 300 seconds by default.
-  GNU `timeout` is required. A timeout reports `HARNESS_ERROR` with exit code
-  124, or 137 if forced termination was needed. Setup failures use code 120.
-  Container launch failures also report `HARNESS_ERROR`.
-- Every executed case records container-removal output in `cleanup.txt` and
-  queries the engine to verify that the case's container is absent. Unverified
-  cleanup overrides a passing product result with `HARNESS_ERROR`.
-- `--container-engine` defaults to `$OMG_SMOKE_ENGINE`, then `docker`. Missing
-  or unavailable infrastructure exits 3. Product failures exit 1. Invalid
-  usage exits 2.
-- Each invocation creates a timestamped `run-*` directory under the evidence
-  base. Each contract writes `transcript.txt`, `probe.sh`, `metadata.txt`, and
-  `result.json` there. The run directory also contains the aggregate
-  `results.json`. Each result contains `case_id`, `distro`, `result`,
-  `exit_code`, `elapsed_seconds`, `expectation`, and `artifact_source`.
-  `artifact_source` distinguishes published archives from local staged artifacts.
-  Historical `known-defect` expectations never override the observed result.
-  A fixed probe passes; a probe that still violates its assertions fails.
-  Result values distinguish
-  `PASS`, `EXPECTED_REJECTION`, `PRODUCT_FAIL`, `HARNESS_ERROR`, and `BLOCKED`.
-  Later invocations never replace prior aggregate or per-case evidence.
-- Downloaded archives and extracted binaries use temporary directories under
-  `~/.cache/build-targets/omg-release-smoke`, not `/tmp`. The runner removes
-  each distribution's temporary directory when that run exits.
+For published releases, ABI selection, case filters and evidence locations, run `./scripts/release-smoke.sh --help`. Native macOS probes change Homebrew state. Use a disposable runner and supply an independently obtained digest pin. The [case inventory](../tests/cli_behavior_inventory.tsv) defines the contracts, and the [coordinator fixtures](./test-release-smoke.sh) exercise failure reporting and cleanup.
 
 ### Optional Sentry reporting
 

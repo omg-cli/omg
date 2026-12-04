@@ -8,6 +8,20 @@ BASH = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else 'bash'
 
 
 class ReleaseNotesTests(unittest.TestCase):
+    def test_extractor_usage_errors_leave_release_notes_empty(self):
+        script = Path(__file__).with_name('extract-release-notes.sh').resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'changelog.md').write_text('## [1.2.3]\nReady.\n', encoding='utf-8')
+            for args in ([], [''], ['1.2.3', 'unexpected']):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        [BASH, str(script), *args], cwd=directory,
+                        env=dict(os.environ, CHANGELOG_FILE='changelog.md'),
+                        capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('Usage:', result.stderr)
+
     def test_build_metadata_selects_its_exact_changelog_section(self):
         script = Path(__file__).with_name('extract-release-notes.sh').resolve()
         with tempfile.TemporaryDirectory() as directory:
