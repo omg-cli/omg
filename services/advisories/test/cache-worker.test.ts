@@ -1,3 +1,4 @@
+import { cachedRead } from "../src/cache";
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, URL as NodeURL } from "node:url";
@@ -113,3 +114,24 @@ test("real Worker caches public reads, isolates private reads and uses indexed r
         await runtime.dispose();
     }
 }, 30_000);
+
+test("discarding an expired cache hit cancels its body before serving the replacement", async () => {
+    let canceled = false;
+
+    const expired = new Response(new ReadableStream<Uint8Array>({
+        cancel() {
+            canceled = true;
+            throw new Error("fixture cache cleanup failed");
+        },
+    }), { headers: { Expires: new Date(0).toUTCString() } });
+
+    const request = new Request("https://advisories.example/v1/cves/recent");
+
+    const fresh = await cachedRead(request, {
+        match: async () => expired,
+        put: async () => { throw new Error("replacement is not cacheable"); },
+    }, async () => new Response("replacement"), 1);
+
+    expect(await fresh.text()).toBe("replacement");
+    expect(canceled).toBeTrue();
+});

@@ -245,3 +245,55 @@ test("EPSS HTTP routing supports ETags and rejects invalid queries without upstr
         expect(calls).toBe(1);
     } finally { db.close(); }
 });
+
+test("invalid persisted EPSS data is replaced even when marked fresh", async () => {
+    const { store, db } = setup();
+
+    try {
+        db.query("INSERT INTO epss_cache VALUES(?,?,?,?,?)").run(id, now, now, "invalid JSON", 0);
+        let fetches = 0;
+
+        const recovered = await epss(store, id, now, async () => {
+            fetches++;
+
+            return Response.json(payload("0.4"));
+        });
+
+        expect(fetches).toBe(1);
+        expect(recovered.status).toBe("scored");
+        expect(recovered.score?.epss).toBe(0.4);
+        expect(await epss(store, id, now, async () => { throw new Error("must reuse validated data"); })).toEqual(recovered);
+    } finally {
+        db.close();
+    }
+});
+
+test("failed EPSS repair backs off without reusing invalid stored evidence", async () => {
+    const { store, db, setClock } = setup();
+
+    try {
+        const invalid = JSON.stringify({ ...payload(), total: 2 });
+        db.query("INSERT INTO epss_cache VALUES(?,?,?,?,?)").run(id, now, now, invalid, 0);
+        let fetches = 0;
+
+        const offline = async () => {
+            fetches++;
+
+            return new Response(null, { status: 503 });
+        };
+
+        const missing = await epss(store, id, now, offline);
+
+        expect(missing.status).toBe("unavailable");
+        expect(missing.fetched_at).toBeNull();
+        expect(missing.history).toEqual([]);
+        expect(await epss(store, id, now, offline)).toEqual(missing);
+        expect(fetches).toBe(1);
+
+        const later = "2026-11-17T02:01:00.000Z";
+        setClock(later);
+        expect((await epss(store, id, later, async () => Response.json(payload("0.7")))).score?.epss).toBe(0.7);
+    } finally {
+        db.close();
+    }
+});

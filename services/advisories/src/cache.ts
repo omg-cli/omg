@@ -12,6 +12,10 @@ function publicRead(request: Request): boolean {
         /^\/v1\/(?:arch\/advisories|bundles\/hot|packages\/check|eol(?:\/[a-z0-9-]+)?|cves\/(?:recent|CVE-\d{4}-\d{4,19})|epss\/CVE-\d{4}-\d{4,19}|runtimes\/[a-z]+)$/.test(new URL(request.url).pathname);
 }
 
+function discardBody(response: Response) {
+    void response.body?.cancel().catch(() => undefined);
+}
+
 function conditional(request: Request, response: Response): Response {
     const etag = response.headers.get("etag");
 
@@ -19,7 +23,7 @@ function conditional(request: Request, response: Response): Response {
         .some((tag) => tag.trim() === "*" || tag.trim().replace(/^W\//, "") === etag);
 
     if (!etag || !matches) return response;
-    void response.body?.cancel().catch(() => undefined);
+    discardBody(response);
 
     return new Response(null, { status: 304, headers: response.headers });
 }
@@ -105,8 +109,11 @@ export async function cachedRead(
         try {
             const hit = await cache.match(key);
 
-            if (hit && Date.parse(hit.headers.get("Expires") ?? "") > now)
-                return conditional(request, hit);
+            if (hit) {
+                if (Date.parse(hit.headers.get("Expires") ?? "") > now)
+                    return conditional(request, hit);
+                discardBody(hit);
+            }
         } catch (error) {
             console.error("advisory_cache_read_failed", error);
         }
