@@ -200,6 +200,7 @@ jobs:
           bun install --cwd services/ci-inspector --frozen-lockfile --ignore-scripts
           bun run --cwd services/ci-inspector check
           bun run --cwd services/ci-inspector test
+          WRANGLER_SEND_METRICS=false CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV=false bun run --cwd services/ci-inspector build
 
       - name: Install frozen Worker dependencies
         if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')
