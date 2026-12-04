@@ -370,6 +370,8 @@ def main() -> int:
         help="Directory containing hyperfine JSON/MD (default: benchmark_results)",
     )
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--badge-only", action="store_true",
+                      help="Print a validated OMG/pacman search badge without recording a run")
     mode.add_argument(
         "--validate-only",
         action="store_true",
@@ -409,7 +411,7 @@ def main() -> int:
         print("Measurement validation passed (not a workload-equivalence assertion)")
         return 0
 
-    git = git_capture(root)
+    git = {} if args.badge_only else git_capture(root)
     benchmarks = root / "benchmarks"
     with tempfile.TemporaryDirectory(dir=benchmarks if benchmarks.is_dir() else root) as scratch:
         snapshot = Path(scratch) / "record"
@@ -451,6 +453,17 @@ def publish_record(args: argparse.Namespace, root: Path, source: Path, git: dict
     speedup = None
     if daemon and pacman and ms(daemon) > 0:
         speedup = f"{ms(pacman) / ms(daemon):.1f}x"
+    badge = {
+        "schemaVersion": 1, "label": "search",
+        "message": f"{search_ms}ms (pacman/OMG: {speedup})" if speedup else f"{search_ms}ms",
+        "color": "brightgreen",
+    }
+    if args.badge_only:
+        if not speedup:
+            print("Cannot generate comparison badge: missing usable OMG or pacman search result", file=sys.stderr)
+            return 1
+        print(json.dumps(badge, indent=2))
+        return 0
     if args.update_gate and (search_ms is None or status_ms is None or not speedup):
         print(
             "Cannot update gate: missing daemon search, daemon status, or pacman result",
@@ -521,14 +534,6 @@ def publish_record(args: argparse.Namespace, root: Path, source: Path, git: dict
     latest.write_text(latest_text)
 
     if search_ms is not None:
-        badge = {
-            "schemaVersion": 1,
-            "label": "search",
-            "message": (
-                f"{search_ms}ms (pacman/OMG: {speedup})" if speedup else f"{search_ms}ms"
-            ),
-            "color": "brightgreen",
-        }
         (root / "benchmarks" / "badge.json").write_text(
             json.dumps(badge, indent=2) + "\n"
         )

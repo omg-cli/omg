@@ -188,15 +188,11 @@ jobs:
     runs-on: ubuntu-24.04
     container: archlinux:latest@sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6
     timeout-minutes: 30
-    outputs:
-      search_time: ${{ steps.bench.outputs.search_time }}
-      speedup: ${{ steps.bench.outputs.speedup }}
-
     steps:
       - name: Install Dependencies
         run: |
           pacman -Syu --noconfirm
-          pacman -S --noconfirm base-devel git curl pkgconf openssl libarchive clang bc python hyperfine jq
+          pacman -S --noconfirm base-devel git curl pkgconf openssl libarchive clang python hyperfine jq
           curl --proto '=https' --tlsv1.2 -fsSL \
             https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init \
             -o /tmp/rustup-init
@@ -243,7 +239,6 @@ jobs:
         run: cargo build --release --features arch --locked
 
       - name: Run Benchmarks (Hyperfine)
-        id: bench
         run: |
           set -o pipefail
 
@@ -253,41 +248,10 @@ jobs:
           OMG_BENCH_BINARY="$GITHUB_WORKSPACE/target/release/omg" \
             ./benchmark-hyperfine.sh --fast 2>&1 | tee benchmark_output.txt
 
-          # Extract metrics from the hyperfine search JSON. Current runs emit
-          # "OMG"; older records used "OMG (Daemon)".
-          SEARCH_JSON="benchmark_results/search.json"
-          if [ ! -f "$SEARCH_JSON" ]; then
-            echo "::error::hyperfine did not produce $SEARCH_JSON"
-            exit 1
-          fi
-
-          SEARCH_TIME=$(jq -r '
-            ([.results[] | select(.command == "OMG")][0].mean) //
-            ([.results[] | select(.command == "OMG (Daemon)")][0].mean) //
-            empty
-          ' "$SEARCH_JSON" | awk '{printf "%.1f", $1 * 1000}')
-          echo "search_time=${SEARCH_TIME}" >> $GITHUB_OUTPUT
-
-          PACMAN_TIME=$(jq -r '.results[] | select(.command == "pacman") | .mean' "$SEARCH_JSON" | awk '{printf "%.1f", $1 * 1000}')
-          if [ -n "$SEARCH_TIME" ] && [ -n "$PACMAN_TIME" ] && [ "$SEARCH_TIME" != "0" ]; then
-            SPEEDUP=$(echo "scale=1; $PACMAN_TIME / $SEARCH_TIME" | bc)
-            echo "speedup=${SPEEDUP}x" >> $GITHUB_OUTPUT
-          fi
-
       - name: Generate Badge JSON
-        env:
-          BENCH_SPEEDUP: ${{ steps.bench.outputs.speedup }}
-          BENCH_SEARCH_TIME: ${{ steps.bench.outputs.search_time }}
         run: |
-          [[ "$BENCH_SEARCH_TIME" =~ ^[0-9]+([.][0-9]+)?$ ]]
-          [[ "$BENCH_SPEEDUP" =~ ^[0-9]+([.][0-9]+)?x$ ]]
-
-          jq -n \
-            --arg message "${BENCH_SEARCH_TIME}ms (${BENCH_SPEEDUP} faster)" \
-            '{schemaVersion: 1, label: "search", message: $message, color: "brightgreen"}' \
-            > benchmark-badge.json
-
-          cat benchmark-badge.json
+          python3 scripts/record-benchmark-run.py --badge-only > benchmark-badge.tmp
+          mv benchmark-badge.tmp benchmark-badge.json
 
       - name: Upload Benchmark Report
         if: always()

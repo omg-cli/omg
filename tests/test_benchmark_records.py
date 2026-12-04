@@ -742,6 +742,21 @@ class HeadlineResolutionTests(unittest.TestCase):
         self.assertIn("No preflight evidence supplied", rendered)
         self.assertIn("| OMG | 200.0 |", rendered)
 
+    def test_ci_badge_uses_raw_durations_and_requires_successful_comparison(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "scripts/record-benchmark-run.py"
+        command = [sys.executable, str(script), "--source", str(self.source), "--badge-only"]
+        omg = measurement("OMG (Daemon)", 0.00004)
+        pacman = measurement("pacman", 0.00002)
+        self.write_results(omg, pacman)
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["message"], "0.0ms (pacman/OMG: 0.5x)")
+        for rows in ((omg,), (omg, {**pacman, "exit_codes": [1]})):
+            self.write_results(*rows)
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
     @unittest.skipUnless(os.name == "posix", "uses a fixture hyperfine executable")
     def test_input_replacement_cannot_split_archive_from_headline(self) -> None:
         script = self.source / "record-benchmark-run.py"
