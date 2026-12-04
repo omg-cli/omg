@@ -13,24 +13,9 @@ The SQLite consumer independently verifies hashes, complete archive inventory,
 original build revision/signatures and GitHub attestation, fresh DNF closure and
 current-consumer admission. Transport success is not provenance admission.
 
-Immutable archive/proof GETs also use the ordinary Workers Cache API. A hit
-returns the same closed URL's guarded size/type/ETag/200 response without an R2
-read. A miss uses one R2 reader and a client-driven cache branch through
-`ctx.waitUntil`. The cache queue holds at most 4 MiB plus one in-flight source
-chunk; backlog overflow clears and errors only that branch. Cache cancellation
-and its 25-second deadline also release that queue, while client cancellation
-stops the one R2 reader and the cache branch. The branch checks the exact byte
-count without cloning or buffering the full archive. Cache failure,
-rejection or invalid cached metadata falls back to the normal guarded R2 path.
-HEAD, latest.json, credentials, OIDC and health never use that edge cache.
-`X-OMG-Artifact-Cache: HIT|MISS|BYPASS` makes the path observable.
+Immutable archive and proof GETs can use the data-center-local Workers Cache API. Archives over 16 MiB bypass the edge cache and can still stream from R2 up to the 160 MiB transport limit. The [handler](src/index.ts) owns cache eligibility, metadata validation, deadlines and cancellation. The response header `X-OMG-Artifact-Cache` reports `HIT`, `MISS` or `BYPASS` on immutable GETs. HEAD requests and mutable pointers bypass edge caching.
 
-This cache is data-center-local, not replicated/tiered storage. Current limits
-are 512 MB per object on Free/Pro/Business (above this courier's 160 MiB cap),
-and `waitUntil` extends at most 30 seconds after response/disconnect. A resolved
-put does not guarantee storage. Verify repeated same-object deployed GETs, exact
-hostname behavior and latency/bytes before claiming a speedup; previews are not
-acceptance. This adds no Cache Reserve subscription or separate paid cache SKU.
+A completed cache write does not establish storage or a speedup. Measure repeated GETs on the deployed hostname and compare actual bytes and latency.
 [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/),
 [Worker/cache limits](https://developers.cloudflare.com/workers/platform/limits/).
 
@@ -94,27 +79,7 @@ field or parent key is required.
 
 ## Portable PR caller
 
-Keep the main secret-bearing configure step and its existing predicate. Add a
-separate own-PR step in portable and portable-release. Install pinned sccache
-0.18.0 when either route is selected; honor skip-cache in both routes. Only these
-jobs need `contents: read`, `id-token: write`, `pull-requests: read`.
-
-```yaml
-- name: Configure PR read-only R2 cache
-  id: r2-pr-cache
-  if: >-
-    github.event_name == 'pull_request' &&
-    github.event.pull_request.head.repo.full_name == github.repository &&
-    vars.OMG_R2_CACHE_ENABLED == 'true' &&
-    vars.OMG_R2_PR_CACHE_ENABLED == 'true' && inputs.skip-cache != true
-  env:
-    OMG_R2_CACHE_ENABLED: ${{ vars.OMG_R2_CACHE_ENABLED }}
-    OMG_R2_PR_CACHE_ENABLED: ${{ vars.OMG_R2_PR_CACHE_ENABLED }}
-    OMG_R2_CACHE_ACCOUNT_ID: ${{ vars.OMG_R2_CACHE_ACCOUNT_ID }}
-    OMG_R2_CACHE_BROKER_URL: ${{ vars.OMG_R2_CACHE_BROKER_URL }}
-    GITHUB_TOKEN: ${{ github.token }}
-  run: python3 scripts/ci-r2-cache.py --mode pr-read
-```
+The [portable CI workflow](../../.github/workflows/ci.yml) contains the two PR cache steps, their permissions, pinned sccache version and skip-cache gates. The PR path uses read-only credentials for same-repository PRs. The main workflow retains the separate secret-bearing cache configuration.
 
 The broker URL is the root HTTPS workers.dev endpoint read back by deployment.
 The runner supplies its standard OIDC request URL/capability. The client obtains

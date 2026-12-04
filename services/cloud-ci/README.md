@@ -67,19 +67,7 @@ The response identifies the run and its status/receipt routes. Poll `GET /runs/<
 
 ## Seven-check Rust plan
 
-`runner/plan.mjs` defines the complete required list for `refs/heads/main`:
-
-| Check | Actual trusted recipe |
-| --- | --- |
-| `frozen-dependencies` | `cargo fetch --locked`, frozen Bun installation and dependency installation for all three required services |
-| `source-format` | `cargo fmt --all -- --check`; a failure blocks dependent checks |
-| `rust-portable-tests` | `scripts/run-native-contracts.py` under `pgp,license` and `debian-pure`, with platform explicitly recorded as portable |
-| `script-contracts` | Shell syntax, Python script unit discovery and the three explicit Python test files in `runner/run.mjs` |
-| `cloud-ci-service` | Required service source present; its `check`, `build` dry-run and `test` scripts |
-| `ci-coder-service` | Required coding service source present; its `check`, `build` dry-run and `test` scripts |
-| `ci-inspector-service` | Required inspector source present; its `check`, `build` dry-run and `test` scripts |
-
-The portable Rust reports are `rust-pgp-license-junit.xml` and `rust-debian-pure-junit.xml`. This is not CodeLoud's renderer/browser/channel or Windows plan. The toolchain includes Rust 1.95.0 and pinned Bun/Node versions; `runner/plan.mjs` is the source of truth.
+The [trusted plan](runner/plan.mjs) lists the seven required checks, their reports and the toolchain pins. The [runner](runner/run.mjs) implements each recipe. The two Rust profiles report under `portable` and `debian-pure`; native platform acceptance requires separate evidence.
 
 Verification requests add the fixed `regression-red-green` recipe. It requires one named new Rust regression to fail with an observed assertion on the original source, then pass after the validated repair, with the proposal applied to all required portable runners. Compiler, setup, missing-test and timeout failures are not behavioral RED. Receipts bind both raw regression reports to their summary hashes; coder and publisher fetch/hash those objects before admission. Dependency changes require their own receipts.
 
