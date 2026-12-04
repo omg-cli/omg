@@ -58,6 +58,12 @@ class AuditDocumentReadTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("broken file link 'unrelated.md'", findings[0])
 
+    def test_root_agent_instructions_cannot_recommend_a_removed_feature(self):
+        (self.repo / "AGENTS.md").write_text("Run `omg workspace sync`.\n", encoding="utf-8")
+        findings = AUDIT.check_forbidden_patterns(self.repo)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("AGENTS.md:1:", findings[0])
+
     def test_fenced_examples_do_not_define_headings_or_live_links(self):
         page = self.repo / "docs" / "guide.md"
         for fence in ("````", "~~~~"):

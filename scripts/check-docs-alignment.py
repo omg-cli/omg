@@ -132,12 +132,14 @@ def parse_enums(lines):
 
 
 
+ROOT_GUIDES = ('AGENTS.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'FEDORA-ENGINE.md')
+
+
 def doc_files(repo):
     """Every markdown file whose command references must resolve."""
     files = [path for path in (repo / 'docs').rglob('*.md')
              if not SKIP_PARTS.intersection(path.parts) and path.name not in SKIP_FILES]
-    for extra in ('README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'FEDORA-ENGINE.md',
-                  'GATE-TEST.md'):
+    for extra in ROOT_GUIDES:
         candidate = repo / extra
         if candidate.exists():
             files.append(candidate)

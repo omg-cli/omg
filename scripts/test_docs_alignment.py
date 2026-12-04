@@ -159,6 +159,13 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('unknown command word', output)
 
+    def test_root_agent_instructions_cannot_recommend_an_unknown_command(self):
+        repo = self.repo({})
+        (repo / 'AGENTS.md').write_text('```bash\nomg searc ripgrep\n```\n', encoding='utf-8')
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        self.assertIn('AGENTS.md', output)
+
     def test_option_the_command_does_not_accept_fails(self):
         repo = self.repo({'bad.md': '```bash\nomg search ripgrep --dry-run\n```\n'})
         code, output = run(repo)

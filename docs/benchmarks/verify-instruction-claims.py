@@ -97,9 +97,10 @@ def main():
     for path, record in sorted(inventory.items()):
         claims = by_path.get(path, [])
         complete = record["audience"] in {
-            "checkout-agent-guidance", "on-demand-checkout-skill", "active-worker-entry"
+            "checkout-agent-guidance", "on-demand-checkout-skill", "active-worker-entry",
+            "mixed-design-plan-or-handoff",
         } or path in {
-            "docs/ci-cd-architecture.md", "docs/superpowers/plans/security-beta-decisions.tsv",
+            "docs/ci-cd-architecture.md",
             "tests/contracts/README.md", "vendor/ci-coder-skills/bundle.json!rust-async/references/details.md",
         }
         if not claims and not complete:

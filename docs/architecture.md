@@ -30,7 +30,7 @@ flowchart LR
     Backends --> OS[Package databases and registries]
 ```
 
-Simple `omg search` and `omg info` use a direct backend path. Other queries use `omgd` when it is running and the same direct backends when it is not. Prompt counters (`omg ec`, `omg tc`, `omg oc`, `omg uc`) read the 32-byte `omg.status` file beside the daemon socket when that file is fresh. Otherwise they ask the daemon, then the package backend. Reading the snapshot does not start a daemon.
+Prompt counters (`omg ec`, `omg tc`, `omg oc`, `omg uc`) read the 32-byte `omg.status` file beside the daemon socket when that file is fresh. Otherwise they ask the daemon, then the package backend. Reading the snapshot does not start a daemon.
 
 ## Binaries
 
@@ -47,30 +47,7 @@ The daemon keeps package indexes and status caches warm. It refreshes status eve
 
 ## Search
 
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant C as omg
-    participant B as Package backend
-    participant D as omgd
-    U->>C: omg search ripgrep
-    alt simple search
-        C->>B: Direct query
-        B-->>C: Matches
-    else daemon path
-        C->>D: Search over the Unix socket
-        alt cache hit
-            D-->>C: Cached result
-        else cache miss
-            D->>B: Native index and remote sources
-            B-->>D: Matches
-            D-->>C: Ranked result
-        end
-    end
-    C-->>U: Formatted output
-```
-
-On Arch, official and AUR searches run concurrently unless `--no-aur` is set. Debian and Ubuntu use APT. Fedora uses DNF and RPM. macOS uses Homebrew. See [package search](./package-search.md).
+The CLI can ask `omgd` for official package matches, including for a simple query. On a cache miss, the daemon searches its in-memory index. The CLI owns the separate Arch AUR lookup. See the [search implementation](../src/cli/packages/search.rs), [daemon handlers](../src/daemon/handlers.rs) and [package search guide](./package-search.md).
 
 ## Runtime switch
 

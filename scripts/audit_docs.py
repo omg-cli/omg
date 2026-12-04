@@ -27,10 +27,7 @@ SPEC.loader.exec_module(ALIGNMENT)
 
 def get_md_files(repo, *, include_plans=False):
     files = list((repo / "docs").rglob("*.md")) + [
-        repo / f for f in [
-            "README.md", "CONTRIBUTING.md", "SECURITY.md",
-            "FEDORA-ENGINE.md", "GATE-TEST.md"
-        ] if (repo / f).exists()
+        repo / f for f in ALIGNMENT.ROOT_GUIDES if (repo / f).exists()
     ]
     # Filter out superpowers and internal review / changelog
     return [
