@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export const LIMITS = {
     cveRecord: 3 * 1024 * 1024,
     batch: 4 * 1024 * 1024,
@@ -15,12 +17,15 @@ export const SOURCES = {
 
 export type Feed = keyof typeof SOURCES;
 
-export function object(value: unknown): Record<string, unknown> {
-    if (typeof value !== "object" || value === null || Array.isArray(value))
-        throw new Error("expected object");
+export const jsonValue = z.json();
 
-    return value as Record<string, unknown>;
-}
+const jsonObject = z.record(z.string(), jsonValue);
+
+export type Json = z.infer<typeof jsonValue>;
+
+export type JsonObject = z.infer<typeof jsonObject>;
+
+export const object = jsonObject.parse;
 
 export function string(value: unknown): string {
     if (typeof value !== "string") throw new Error("expected string");

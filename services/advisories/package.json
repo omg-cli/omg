@@ -17,7 +17,8 @@
     "semver": "7.8.6",
     "smol-toml": "1.9.1",
     "yaml": "2.9.1",
-    "yauzl": "3.4.0"
+    "yauzl": "3.4.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261110.1",

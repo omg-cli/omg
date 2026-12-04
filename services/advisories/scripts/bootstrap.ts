@@ -85,7 +85,7 @@ async function run() {
 
     if (release.tag_name !== tag || !Array.isArray(release.assets))
         throw new Error("invalid release metadata");
-    const asset = release.assets.map(object).find((v) => v.name === name);
+    const asset = release.assets.map(value => object(value)).find((v) => v.name === name);
 
     if (!asset) throw new Error("asset absent from official release");
     const digest = string(asset.digest).replace(/^sha256:/, "");

@@ -133,7 +133,7 @@ export async function verifyBaseline(value: unknown, store: Store, endpoint: str
             const release = await read(`${prefix}releases/tags/${releaseTag}`);
 
             if (release.data.tag_name !== releaseTag || !Array.isArray(release.data.assets)) throw new Error("invalid publisher release metadata");
-            const assets = release.data.assets.map(object).filter((asset) => asset.name === assetName);
+            const assets = release.data.assets.map(value => object(value)).filter((asset) => asset.name === assetName);
             const asset = assets[0];
 
             if (assets.length !== 1 || !asset || asset.digest !== `sha256:${receipt.digest}` || typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > 1024 ** 3)

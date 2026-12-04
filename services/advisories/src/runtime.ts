@@ -571,7 +571,7 @@ async function github(identity: RuntimeIdentity, sources: Sources, result: Asses
         const row = object(value);
 
         if (row.withdrawn_at !== null && row.withdrawn_at !== undefined && date(row.withdrawn_at) <= sources.now) continue;
-        const entries = array(row.vulnerabilities, 256).map(object);
+        const entries = array(row.vulnerabilities, 256).map(value => object(value));
         const hasRuntimeEntry = entries.some((entry) => knownNames.includes(string(object(entry.package).name)));
         let applicable = false, possible = entries.length === 0;
 
@@ -923,7 +923,7 @@ async function dotnet(identity: RuntimeIdentity, sources: Sources, result: Asses
     const payload = object(JSON.parse(loaded.raw));
 
     if (payload["channel-version"] !== channel) throw new Error(".NET release channel mismatch");
-    const releases = array(payload.releases, 2048).map(object);
+    const releases = array(payload.releases, 2048).map(value => object(value));
 
     const selected = releases.filter((release) => {
         const sdks = [...(release.sdk === undefined ? [] : [release.sdk]), ...(release.sdks === undefined ? [] : array(release.sdks, 128))];
@@ -1004,7 +1004,7 @@ async function java(identity: RuntimeIdentity, sources: Sources, result: Assessm
     const loaded = await sources.read("java:temurin-vdr", "Eclipse Adoptium Temurin vulnerability disclosure report", url, async (previous) => {
         const release = object(await sources.json(url));
         const revision = string(release.tag_name);
-        const assets = array(release.assets, 128).map(object).filter((asset) => /^temurin-vdr-[A-Za-z0-9_-]+\.json$/.test(string(asset.name)));
+        const assets = array(release.assets, 128).map(value => object(value)).filter((asset) => /^temurin-vdr-[A-Za-z0-9_-]+\.json$/.test(string(asset.name)));
 
         if (assets.length !== 1) throw new Error("Temurin VDR asset is missing or ambiguous");
         const asset = assets[0];
