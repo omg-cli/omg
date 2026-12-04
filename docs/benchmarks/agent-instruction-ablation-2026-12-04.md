@@ -39,18 +39,18 @@ The documentation index links to the exact Git versions of the November CLI hand
 
 ## Claim classification
 
-Each of the 11,473 baseline source spans has a classification record joined by file and exact byte range. The review verified the source hashes and offsets. Some large skill families used rules-assisted classification and sampled semantic checks. The normalized primary decisions were:
+Each of the 11,473 baseline source spans has a classification record joined by file and exact byte range. The review verified the source hashes and offsets. Some large skill families used rules-assisted classification and sampled semantic checks. A follow-up examined all 308 initially unresolved spans against the owning source, available tests or corresponding guidance. It resolved 283 classifications. In the evidence archive, `claims/resolutions.tsv` supplies the latest decision and rationale for those 308 rows. Join it to `claims/baseline.tsv` by path, both byte offsets and clause SHA-256.
 
 | Decision | Source spans |
 | --- | ---: |
-| Mechanically enforceable | 3,038 |
-| Irreducible judgment call | 3,810 |
-| Restates code or types | 408 |
-| Evidence or metadata | 3,439 |
-| Outside the current Worker's capabilities | 470 |
-| Unresolved | 308 |
+| Mechanically enforceable | 3,119 |
+| Irreducible judgment call | 3,845 |
+| Restates code or types | 462 |
+| Evidence or metadata | 3,535 |
+| Outside the current Worker's capabilities | 487 |
+| Unresolved | 25 |
 
-These counts include 1,692 mixed spans under their primary label. Reviewers identified an existing scoped owner for 185 of the mechanically enforceable spans. Other entries record partial enforcement, language capabilities or proposed checks. The index does not establish that all those checks exist or that all remaining prose has been tested.
+The initial normalization flagged 1,692 mixed spans and identified existing scoped checks for 185 mechanically enforceable spans. The follow-up records enforcement status separately from classification. The 25 unresolved spans concern historical TODO observations including release-gate behavior, linked crypto libraries and terminal output redirection. These need behavior-specific evidence before they can justify code or prose changes.
 
 A separate completeness check found 111 additional spans across 12 sources, including instructions in fenced examples, headings and model messages. A follow-up identified 35 contributor-guide spans and 147 historical cloud repair runbook spans that previously had only file-level scope records. All 293 supplement ranges were checked against the frozen source and for overlaps, bringing the total recorded spans to 11,766. They are outside the table's denominator. Other mixed-audience material may still contain unclassified guidance.
 
