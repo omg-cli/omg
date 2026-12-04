@@ -26,9 +26,7 @@ ALIGNMENT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ALIGNMENT)
 
 def get_md_files(repo, *, include_plans=False):
-    files = list((repo / "docs").rglob("*.md")) + [
-        repo / f for f in ALIGNMENT.ROOT_GUIDES if (repo / f).exists()
-    ]
+    files = [*(repo / "docs").rglob("*.md"), *ALIGNMENT.checkout_guides(repo)]
     # Filter out superpowers and internal review / changelog
     return [
         p for p in files
@@ -87,7 +85,7 @@ def check_broken_links(repo):
     broken = []
     pages = set(get_md_files(repo, include_plans=True))
     for pattern in ("*.md", "scripts/README.md", "examples/README.md", "tests/**/README.md",
-                    "services/*/*.md", "services/*/patches/*.md", "services/*/skills/*/*.md"):
+                    "services/*/*.md", "services/*/patches/*.md"):
         pages.update(repo.glob(pattern))
     documents = [(path, list(outside_fences(content)))
                  for path, content in read_documents(repo, sorted(pages), broken)]

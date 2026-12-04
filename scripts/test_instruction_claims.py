@@ -16,6 +16,23 @@ SPEC.loader.exec_module(CLAIMS)
 
 
 class ClaimEvidenceTests(unittest.TestCase):
+    def test_partial_ledger_cannot_silently_become_inventory_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                header = "path\tprovenance\taudience\tbytes\tsha256\n"
+                archive.writestr("inventory/frozen.tsv", header + "guide.md\tgit:old\thuman-reference\t15\tunused\n")
+                archive.writestr("inventory/supplemental-sources.tsv", header)
+                archive.writestr("inventory/classification-coverage.tsv",
+                                 "path\taudience\tbytes\tspans\tstatus\tunclassified_nonwhitespace_bytes\n"
+                                 "guide.md\thuman-reference\t15\t1\tpartial\t4\n")
+                for name in ("baseline", "resolutions"):
+                    archive.writestr(f"claims/{name}.tsv", "path\tdecision\n")
+            with patch.object(CLAIMS, "ARCHIVE", path), patch.object(sys, "argv", ["verify"]), \
+                    patch.object(CLAIMS, "git_source", return_value=b'{"files":{}}'):
+                with self.assertRaisesRegex(ValueError, "guide.md: .*coverage"):
+                    CLAIMS.main()
+
     def test_inventory_checks_root_even_when_its_entire_ledger_is_missing(self):
         source = b"Use the existing checkout.\n"
         with tempfile.TemporaryDirectory() as directory:
@@ -25,6 +42,8 @@ class ClaimEvidenceTests(unittest.TestCase):
                 archive.writestr("inventory/frozen.tsv", header + f"AGENTS.md\tgit:{CLAIMS.REVISION}\t"
                                  f"checkout-agent-guidance\t{len(source)}\t{hashlib.sha256(source).hexdigest()}\n")
                 archive.writestr("inventory/supplemental-sources.tsv", header)
+                archive.writestr("inventory/classification-coverage.tsv",
+                                 "path\taudience\tbytes\tspans\tstatus\tunclassified_nonwhitespace_bytes\n")
                 for name in ("baseline", "resolutions"):
                     archive.writestr(f"claims/{name}.tsv", "path\tdecision\n")
             blobs = {"vendor/ci-coder-skills/bundle.json": b'{"files":{}}', "AGENTS.md": source}

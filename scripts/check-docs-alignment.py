@@ -132,17 +132,18 @@ def parse_enums(lines):
 
 
 
-ROOT_GUIDES = ('AGENTS.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'FEDORA-ENGINE.md')
+def checkout_guides(repo):
+    for pattern in ('AGENTS.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'FEDORA-ENGINE.md',
+                    '.pi/skills/**/*.md', 'services/*/skills/**/*.md', '.cursorrules',
+                    '.cursor/rules/**/*.md', '.cursor/rules/**/*.mdc'):
+        yield from repo.glob(pattern)
 
 
 def doc_files(repo):
     """Every markdown file whose command references must resolve."""
     files = [path for path in (repo / 'docs').rglob('*.md')
              if not SKIP_PARTS.intersection(path.parts) and path.name not in SKIP_FILES]
-    for extra in ROOT_GUIDES:
-        candidate = repo / extra
-        if candidate.exists():
-            files.append(candidate)
+    files.extend(checkout_guides(repo))
     return sorted(files)
 
 

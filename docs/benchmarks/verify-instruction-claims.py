@@ -17,6 +17,7 @@ ARCHIVE = Path(__file__).with_name("agent-instruction-ablation-2026-12-04-eviden
 REVISION = "96551830924cabbc65b023ed244963d12c6b6036"
 RECOVERY_REVISION = "6fda77ff3616037c6fbedc865261d52c786c4f73"
 ASCII_WHITESPACE = b" \t\r\n\v\f"
+COVERAGE_FIELDS = ("path", "audience", "bytes", "spans", "status", "unclassified_nonwhitespace_bytes")
 
 
 def verify_spans(path, source, claims, *, complete=False):
@@ -66,6 +67,7 @@ def main():
     parser.add_argument("--coverage-tsv", type=Path, help="export source-by-source classification coverage")
     args = parser.parse_args()
     with zipfile.ZipFile(ARCHIVE) as archive:
+        recorded = table(archive, "inventory/classification-coverage.tsv")
         inventory = {}
         for row in table(archive, "inventory/frozen.tsv") + table(archive, "inventory/supplemental-sources.tsv"):
             if row["path"] in inventory:
@@ -98,7 +100,7 @@ def main():
         claims = by_path.get(path, [])
         complete = record["audience"] in {
             "checkout-agent-guidance", "on-demand-checkout-skill", "active-worker-entry",
-            "mixed-design-plan-or-handoff",
+            "mixed-design-plan-or-handoff", "worker-skill-source",
         } or path in {
             "docs/ci-cd-architecture.md",
             "tests/contracts/README.md", "vendor/ci-coder-skills/bundle.json!rust-async/references/details.md",
@@ -137,10 +139,19 @@ def main():
         coverage.append((path, record["audience"], len(source), len(claims),
                          "partial" if uncovered else "complete", uncovered))
         checked += len(claims)
+    recorded_by_path = {row["path"]: row for row in recorded}
+    for row in coverage:
+        path = row[0]
+        fields = COVERAGE_FIELDS[:4] if row[4] == "unavailable" else COVERAGE_FIELDS
+        expected = recorded_by_path.pop(path, {})
+        if any(str(value) != expected.get(field) for field, value in zip(fields, row)):
+            raise ValueError(f"{path}: measured coverage differs from archived coverage")
+    if recorded_by_path or len(recorded) != len(coverage):
+        raise ValueError("Unexpected or duplicate sources in archived coverage")
     if args.coverage_tsv:
         with args.coverage_tsv.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-            writer.writerow(("path", "audience", "bytes", "spans", "status", "unclassified_nonwhitespace_bytes"))
+            writer.writerow(COVERAGE_FIELDS)
             writer.writerows(coverage)
     print("Source coverage:", json.dumps(Counter(row[4] for row in coverage), sort_keys=True))
     totals = Counter(decisions.get(claim_id(r), r["decision"]) for r in baseline)

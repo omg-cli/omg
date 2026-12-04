@@ -166,6 +166,20 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('AGENTS.md', output)
 
+    def test_checkout_skill_and_cursor_examples_are_checked_at_any_depth(self):
+        repo = self.repo({})
+        paths = ['.pi/skills/verify/SKILL.md', '.pi/skills/verify/features/nested/demo.md',
+                 'services/worker/skills/tool/reference/usage.md', '.cursor/rules/cli/search.mdc',
+                 '.cursorrules']
+        for name in paths:
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('```bash\nomg searc ripgrep\n```\n', encoding='utf-8')
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        for name in paths:
+            self.assertIn(name, output.replace('\\', '/'))
+
     def test_option_the_command_does_not_accept_fails(self):
         repo = self.repo({'bad.md': '```bash\nomg search ripgrep --dry-run\n```\n'})
         code, output = run(repo)

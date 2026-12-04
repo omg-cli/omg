@@ -103,7 +103,9 @@ class AuditDocumentReadTests(unittest.TestCase):
 
     def test_contributor_and_service_instructions_are_link_checked(self):
         paths = ("AGENTS.md", "scripts/README.md", "tests/contracts/README.md",
-                 "services/worker/VERIFICATION.md", "services/worker/skills/tool/ADAPTER.md")
+                 "services/worker/VERIFICATION.md", "services/worker/skills/tool/ADAPTER.md",
+                 "services/worker/skills/tool/nested/example.md", ".pi/skills/tool/SKILL.md",
+                 ".cursor/rules/tool/setup.mdc", ".cursorrules")
         for name in paths:
             guide = self.repo / name
             guide.parent.mkdir(parents=True, exist_ok=True)
