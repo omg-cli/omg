@@ -108,6 +108,23 @@ bc() { printf '1.25\\n'; }
             self.assertEqual(rc.read_text(), original)
             self.assertNotIn("Removed OMG integration", result.stdout)
 
+    def test_verification_paths_require_a_distinct_run_directory(self):
+        helper = Path(".pi/skills/verify-omg/bin/verify-omg")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / helper
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / helper, script)
+            for run_id in (".", "..", "run.1"):
+                with self.subTest(run_id=run_id):
+                    result = subprocess.run(
+                        ["bash", str(script), "paths"], text=True, capture_output=True,
+                        env={**os.environ, "HOME": directory, "OMG_VERIFY_RUN_ID": run_id},
+                        timeout=10)
+                    self.assertEqual(result.returncode, 0 if run_id == "run.1" else 2)
+                    if run_id == "run.1":
+                        self.assertTrue((root / ".cache/omg-verification/run.1/data").is_dir())
+
     def test_verify_rejects_newer_vendored_build_input(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

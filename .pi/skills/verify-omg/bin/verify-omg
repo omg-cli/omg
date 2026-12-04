@@ -27,8 +27,8 @@ require_run_id() {
     echo "error: set OMG_VERIFY_RUN_ID to a unique value" >&2
     exit 2
   fi
-  if [[ ! $OMG_VERIFY_RUN_ID =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "error: OMG_VERIFY_RUN_ID may contain only letters, digits, '.', '_' and '-'" >&2
+  if [[ ! $OMG_VERIFY_RUN_ID =~ ^[A-Za-z0-9._-]+$ || $OMG_VERIFY_RUN_ID == "." || $OMG_VERIFY_RUN_ID == ".." ]]; then
+    echo "error: choose a run directory name using letters, digits, '.', '_' or '-'" >&2
     exit 2
   fi
 }

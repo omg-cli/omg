@@ -4,6 +4,10 @@ Marker words are assembled at runtime so this test file does not itself trip
 the ratchet it exercises.
 """
 
+import hashlib
+import json
+import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -89,6 +93,36 @@ class DebtRatchetTests(unittest.TestCase):
         self.assertNotIn("docs/changelog.md", self.baseline_text("todo-markers"))
         self.assertNotIn("vendor/", self.baseline_text("todo-markers"))
 
+    def test_excluded_directories_are_never_enumerated(self):
+        ignored = self.write("src/node_modules/generated/data.json", "{}").parents[1]
+        self.write(".github/workflows/check.yml", f"# {MARKER}\n")
+        probe = """
+import os, runpy, sys
+ignored, *sys.argv = sys.argv[1:]
+def observe(event, args):
+    if event == "os.scandir" and os.fspath(args[0]) == ignored:
+        raise AssertionError("scanner opened node_modules")
+sys.addaudithook(observe)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", probe, str(ignored), str(SCRIPT), "--root", str(self.root),
+             "--baseline-dir", str(self.baselines), "--refresh"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.baseline_text("todo-markers"), "1 = .github/workflows/check.yml\n")
+
+    def test_symlink_files_and_directories_are_skipped(self):
+        candidate_files = runpy.run_path(str(SCRIPT))["candidate_files"]
+        kept = self.write("src/kept.py", "")
+        try:
+            (self.root / "linked.py").symlink_to(kept)
+            (self.root / "cycle").symlink_to(self.root, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        self.assertEqual(list(candidate_files(self.root)), [kept.relative_to(self.root)])
+
     def test_malformed_baseline_is_a_configuration_error(self):
         self.write("src/a.py", "# clean\n")
         self.seed()
@@ -165,11 +199,6 @@ class DebtRatchetTests(unittest.TestCase):
 
 
 # Structured inventory references are metadata; surrounding work items remain debt.
-import hashlib
-import json
-import os
-
-
 class InventoryReferenceDebtTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='omg-inventory-debt-')

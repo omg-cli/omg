@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -238,22 +239,24 @@ RATCHETS = {
 
 
 def candidate_files(root):
-    for path in sorted(root.rglob('*')):
-        if not path.is_file() or path.is_symlink():
-            continue
-        relative = path.relative_to(root)
-        if EXCLUDE_PARTS & set(relative.parts):
-            continue
-        if relative.as_posix() in EXCLUDE_FILES:
-            continue
-        if path.suffix not in ALLOWED_SUFFIXES and path.name not in ALLOWED_NAMES:
-            continue
-        try:
-            if path.stat().st_size > MAX_FILE_BYTES:
+    for directory, children, files in os.walk(root):
+        parent = Path(directory)
+        children[:] = [name for name in children if name not in EXCLUDE_PARTS]
+        if os.name == 'nt' and hasattr(Path, 'is_junction'):
+            children[:] = [name for name in children if not (parent / name).is_junction()]
+        for name in files:
+            path = parent / name
+            if path.suffix not in ALLOWED_SUFFIXES and name not in ALLOWED_NAMES:
                 continue
-        except OSError:
-            continue
-        yield relative
+            relative = path.relative_to(root)
+            if relative.as_posix() in EXCLUDE_FILES:
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FILE_BYTES:
+                yield relative
 
 
 def count_matches(root, pattern):
