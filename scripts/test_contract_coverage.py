@@ -114,6 +114,7 @@ class ContractAdmission(unittest.TestCase):
         report = COVERAGE.admit(manifest, surfaces, receipts, provenance, required)
         admission = (provenance, report, required)
         aggregate = COVERAGE.aggregate_admissions(manifest, [admission])
+        self.assertEqual(aggregate['manifest_sha256'], report['manifest_sha256'])
         self.assertEqual(aggregate['contracts'], {'supported': 1, 'selected': 1, 'passed': 1})
         self.assertEqual(aggregate['behavioral_progress']['covered'], 1)
         self.assertTrue(aggregate['behavioral_progress']['target_met'])
@@ -459,6 +460,21 @@ class ContractAdmission(unittest.TestCase):
         admissions[0][0]['binaries']['omg'] = 'e' * 64
         with self.assertRaises(ValueError):
             COVERAGE.aggregate_admissions(manifest, admissions)
+
+    def test_native_union_uses_the_policy_that_admitted_the_reports(self):
+        for change in ('test ID', 'assertion', 'inventory review'):
+            with self.subTest(change=change):
+                manifest, admissions = self.admitted_native_owner_pair()
+                contract = manifest['contracts'][0]
+                if change == 'test ID':
+                    contract['tests'][0]['id'] = 'replacement-test'
+                elif change == 'assertion':
+                    contract['assertions']['state'].append('verified-extra-state')
+                    contract['tests'][0]['assertions'].append('verified-extra-state')
+                else:
+                    manifest['behavioral_inventory_reviewed'] = False
+                with self.assertRaisesRegex(ValueError, 'policy'):
+                    COVERAGE.aggregate_admissions(manifest, admissions)
 
     def test_mixed_run_attempt_rejected(self):
         self.assert_native_owner_mismatch_rejected('run_attempt', 2)

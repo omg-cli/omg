@@ -139,6 +139,11 @@ def surface_ids(surfaces, provenance):
     return observed
 
 
+def json_sha256(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
 def check_surface_digests(manifest, surfaces, provenance):
     records = manifest.get('surface_digests')
     require(isinstance(records, list) and records, 'missing surface digest policy')
@@ -154,8 +159,7 @@ def check_surface_digests(manifest, surfaces, provenance):
     require(set(selected) == set(provenance['binaries']), 'missing or extra surface digest policy')
     for surface in surfaces:
         payload = {key: value for key, value in surface.items() if key != 'build'}
-        actual = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
-                                           ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+        actual = json_sha256(payload)
         require(actual == selected[surface['binary']], 'compiled surface digest changed; review inventory')
 
 
@@ -340,6 +344,7 @@ def admit(manifest, surfaces, receipts, provenance, required_contracts):
     ]
     return {'schema_version': 1, **{key: provenance[key] for key in IDENTITY},
             'features': list(provenance['features']), 'binaries': dict(binaries),
+            'manifest_sha256': json_sha256(manifest),
             'counts': counts, 'evidence': evidence_counts,
             'gaps': current_gaps, 'attempts': history,
             'behavioral_progress': behavioral_progress(relevant, current_gaps, passed_contracts,
@@ -386,6 +391,7 @@ def aggregate_admissions(manifest, admissions):
     if not admissions:
         raise ValueError('missing contract owner')
     baseline = admissions[0][0]
+    manifest_sha256 = json_sha256(manifest)
     shared = ('source_sha', 'run_id', 'run_attempt', 'platform', 'os', 'arch')
     relevant = {record['id']: record for record in manifest['contracts'] if applies(record, baseline)}
     expected = {}
@@ -403,6 +409,7 @@ def aggregate_admissions(manifest, admissions):
         selected = strings(required)
         require(selected == expected.get(lane, set()), 'contract owner selection mismatch')
         matches_identity(report, provenance, IDENTITY + ('binaries',))
+        require(report.get('manifest_sha256') == manifest_sha256, 'contract policy mismatch')
         counts = report.get('counts')
         require(isinstance(counts, dict) and counts.get('supported') == len(relevant)
                 and counts.get('required') == len(selected)
@@ -419,7 +426,7 @@ def aggregate_admissions(manifest, admissions):
     progress = behavioral_progress(relevant, active_gaps, passed_contracts,
                                    inventory_reviewed=manifest.get('behavioral_inventory_reviewed') is True)
     progress['scope'] = 'admitted-native-owner-union'
-    return {'schema_version': 1, 'source_sha': baseline['source_sha'],
+    return {'schema_version': 1, 'source_sha': baseline['source_sha'], 'manifest_sha256': manifest_sha256,
             'platform': baseline['platform'], 'run_id': baseline['run_id'],
             'run_attempt': baseline['run_attempt'], 'lanes': sorted(observed),
             'contracts': {'supported': len(relevant), 'selected': len(selected),
