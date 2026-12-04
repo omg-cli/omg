@@ -25,12 +25,29 @@ Two earlier cohorts were ineligible under their preregistrations. Three workers 
 - Moved three JavaScript and TypeScript prohibitions into Oxlint and CI. The WSL admission tool now checks the actual guest build destination, backing C: volume, VHD size, allocated bytes and projected headroom.
 - Removed stale Workerd injection counts, obsolete branch and skill directives from three historical plans, and a copied daemon request list. Source review also corrected the public shutdown description and stale Node authentication guidance.
 
-The baseline file inventory contains 247 tracked physical files, three authored untracked files, 13,057 ignored local files and 144 virtual skill members. It records byte counts and hashes. The claim ledger records 11,473 exact source spans alongside 13,215 scope records. The primary ledger and a source-checked architecture supplement cover 1,309 distinct individually reviewed spans. The other 10,164 have candidate classifications. A separate 29-row matrix maps the Pi feature notes to behavioral assertions and remaining gaps. Candidate rows alone did not authorize deletion.
+The baseline inventory records byte counts and hashes for 247 tracked physical files, three authored untracked files, 13,057 ignored local files and 144 virtual skill members. A separate 29-row matrix maps the Pi feature notes to behavioral assertions and remaining gaps. The Node availability recipe now checks the runtime heading and version rows before accepting a successful command.
 
 Reproduce the retained checks with the [verification executable](../../.pi/skills/verify-omg/bin/verify-omg), [shell regressions](../../tests/test_audit_repair_shell.py), [recipe assertions](../../scripts/test_verify_omg_recipe_output.py), [Oxlint rules](../../tools/oxlint/repository.ts) and [WSL storage check](../../scripts/wsl_storage.py).
 
 Follow-up review covered 735 additional spans in the documentation style guide, Fedora engine notes, verification-domain review and advisory assessment pilot. It found an exemption that let broken style-guide links pass CI and superseded descriptions of OSV pagination and daemon scan cancellation. The style guide shrank from 4,408 to 1,097 bytes. Its links now pass the same documentation check as other pages.
 
-Review of the November CLI handoff, Wave-12 plan and historical TODO added 874 distinct spans. The documentation index now links to the exact Git versions of the handoff and Wave-12 plan, retiring 6,446 bytes from the checkout. Across all passes, 2,918 of the 11,473 spans have individual review records. Of the 811 TODO spans, 230 retain explicitly provisional findings. Another 8,555 baseline spans have no individual review record.
+The documentation index links to the exact Git versions of the November CLI handoff and Wave-12 plan, retiring 6,446 bytes. Eight historical repair, authentication, advisory and release plans or ledgers account for another 43,508 bytes removed. Current service READMEs and specifications point to the request schemas, tests and archived decisions. CI checks their local links.
+
+## Claim classification
+
+Each of the 11,473 baseline source spans has a classification record joined by file and exact byte range. The review verified the source hashes and offsets. Some large skill families used rules-assisted classification and sampled semantic checks. The normalized primary decisions were:
+
+| Decision | Source spans |
+| --- | ---: |
+| Mechanically enforceable | 3,038 |
+| Irreducible judgment call | 3,810 |
+| Restates code or types | 408 |
+| Evidence or metadata | 3,439 |
+| Outside the current Worker's capabilities | 470 |
+| Unresolved | 308 |
+
+These counts include 1,692 mixed spans under their primary label. Reviewers identified an existing scoped owner for 185 of the mechanically enforceable spans. Other entries record partial enforcement, language capabilities or proposed checks. The index does not establish that all those checks exist or that all remaining prose has been tested.
+
+A separate completeness check found 111 additional spans across 12 sources, including instructions in fenced examples, headings and model messages. This supplement is outside the table's denominator. A file inventory entry can cover material omitted by the original clause extractor.
 
 The product skill registry is a separate context consumer. The [Worker hook](../../services/ci-coder/src/skills.ts) constructs its context from six primary files containing 40,832 bytes before headers. The registry contains 144 files in total. Nine [skill delivery tests](../../services/ci-coder/test/skills.test.ts) passed locally. These verify delivery and integrity. The verifier trial provides no quality estimate for removing those skills from the Worker.
