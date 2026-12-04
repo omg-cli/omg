@@ -308,6 +308,21 @@ omg-tc
 '''
             self.assertEqual(self.run_shell("zsh", script, root).splitlines(), ["123", "456"])
 
+    def test_zsh_prompt_counts_preserve_the_users_field_separator(self):
+        with tempfile.TemporaryDirectory(prefix="omg-hook-ifs-") as directory:
+            root = Path(directory)
+            (root / "status").write_bytes(struct.pack("<IB3xIIIIQ", 1330464595, 1,
+                                                      123, 45, 6, 7, int(time.time())))
+            script = '''. "$HOOK"
+IFS=:
+_OMG_CACHE_TIME=0
+_omg_refresh_cache
+omg-tc; omg-ec; omg-oc; omg-uc
+printf '%s\\n' "$IFS"
+'''
+            self.assertEqual(self.run_shell("zsh", script, root).splitlines(),
+                             ["123", "45", "6", "7", ":"])
+
     def test_actual_cli_refuses_unreviewed_runtime_path(self):
         binary = os.environ.get("OMG_HOOK_TEST_BINARY")
         if not binary:

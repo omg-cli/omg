@@ -83,9 +83,9 @@ Dynamic package suggestions depend on the backend and available package metadata
 
 ## Prompt counters
 
-Bash and Zsh hooks also provide `omg-ec`, `omg-tc`, `omg-oc`, and `omg-uc` for explicit, total, orphan, and update counts. They read a daemon status snapshot when its size, format, owner, and five-minute age checks pass. Zsh caches values in the shell for up to 60 seconds. Bash reads the snapshot on each helper call. The Fish hook does not define these helpers; use `omg ec` and the other CLI count commands there.
+Bash and Zsh provide `omg-ec`, `omg-tc`, `omg-oc`, and `omg-uc` for explicit, total, orphan, and update counts. Zsh keeps a prompt-local copy. In Fish, use `omg ec`, `omg tc`, `omg oc`, and `omg uc`.
 
-A missing or rejected status snapshot can produce a fallback value. Treat prompt counters as status hints, not a fresh package audit.
+A zero in the prompt can mean the [status snapshot](./cache.md#what-the-binary-snapshot-contains) is unavailable. Use `omg status` to check the package state.
 
 ## If something goes wrong
 

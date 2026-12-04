@@ -959,14 +959,7 @@ fi
 # ═══════════════════════════════════════════════════════════════════════════════
 # ULTRA-FAST PACKAGE QUERIES (10-50x faster than pacman!)
 #
-# Two modes:
-#   1. CACHED (instant): omg-ec uses $_OMG_EXPLICIT - sub-microsecond
-#   2. FRESH (fast): omg-explicit-count reads file - ~1ms
-#
-# The cache is refreshed every 60 seconds by the prompt hook.
-# ═══════════════════════════════════════════════════════════════════════════════
-
-# Cached values (refreshed by _omg_refresh_cache)
+# Prompt counters reuse the most recent snapshot read.
 typeset -g _OMG_TOTAL=0
 typeset -g _OMG_EXPLICIT=0
 typeset -g _OMG_ORPHANS=0
@@ -1003,16 +996,15 @@ _omg_refresh_cache() {
   _OMG_CACHE_TIME=$now
   # Read all values at once
   local data=$(od -An -j8 -N16 -tu4 "$f" 2>/dev/null)
-  read _OMG_TOTAL _OMG_EXPLICIT _OMG_ORPHANS _OMG_UPDATES <<< "$data"
+  IFS=$' \t' read -r _OMG_TOTAL _OMG_EXPLICIT _OMG_ORPHANS _OMG_UPDATES <<< "$data"
 }
 
-# INSTANT access (sub-microsecond) - uses cached values
 omg-ec() { echo ${_OMG_EXPLICIT:-0}; }
 omg-tc() { echo ${_OMG_TOTAL:-0}; }
 omg-oc() { echo ${_OMG_ORPHANS:-0}; }
 omg-uc() { echo ${_OMG_UPDATES:-0}; }
 
-# Fresh read (~1ms) - reads file directly, 10x faster than pacman
+# Read and validate the current snapshot.
 omg-explicit-count() {
   local f=__OMG_STATUS_FILE__
   _omg_status_file_valid || { command omg explicit --count; return; }
