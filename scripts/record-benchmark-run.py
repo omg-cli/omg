@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
+MAX_MEASUREMENT_BYTES = 1 << 20
 SCENARIOS = ("search", "info", "status", "explicit", "update", "install", "remove")
 
 
@@ -247,8 +248,8 @@ def validate_results(source: Path, required: tuple[str, ...] = ()) -> list[str]:
     for name in present:
         try:
             with (source / f"{name}.json").open("rb") as handle:
-                content = handle.read(1048577)
-            if len(content) > 1048576:
+                content = handle.read(MAX_MEASUREMENT_BYTES + 1)
+            if len(content) > MAX_MEASUREMENT_BYTES:
                 errors.append(f"{name}: measurement file exceeds 1 MiB")
                 continue
             payload: object = json.loads(content)
@@ -402,20 +403,44 @@ def main() -> int:
         print(f"No hyperfine output directory at {source}", file=sys.stderr)
         return 1
 
-    errors = validate_results(source, tuple(args.scenario))
-    if errors:
-        print(
-            "Benchmark record rejected — invalid or failed measurements:",
-            file=sys.stderr,
-        )
-        for error in errors:
-            print(f"  - {error}", file=sys.stderr)
-        return 1
-
     if args.validate_only:
+        if not measurements_valid(source, tuple(args.scenario)):
+            return 1
         print("Measurement validation passed (not a workload-equivalence assertion)")
         return 0
 
+    git = git_capture(root)
+    benchmarks = root / "benchmarks"
+    with tempfile.TemporaryDirectory(dir=benchmarks if benchmarks.is_dir() else root) as scratch:
+        snapshot = Path(scratch) / "record"
+        snapshot.mkdir()
+        for path in sorted(source.iterdir()):
+            if path.suffix not in {".json", ".md"} or not path.is_file():
+                continue
+            if path.suffix == ".json" and path.stem in SCENARIOS:
+                with path.open("rb") as stream:
+                    content = stream.read(MAX_MEASUREMENT_BYTES + 1)
+                if len(content) > MAX_MEASUREMENT_BYTES:
+                    print(f"{path.name}: measurement file exceeds 1 MiB", file=sys.stderr)
+                    return 1
+                (snapshot / path.name).write_bytes(content)
+            else:
+                shutil.copy2(path, snapshot / path.name)
+        if not measurements_valid(snapshot, tuple(args.scenario)):
+            return 1
+        return publish_record(args, root, snapshot, git)
+
+
+def measurements_valid(source: Path, required: tuple[str, ...]) -> bool:
+    errors = validate_results(source, required)
+    if errors:
+        print("Benchmark record rejected — invalid or failed measurements:", file=sys.stderr)
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
+    return not errors
+
+
+def publish_record(args: argparse.Namespace, root: Path, source: Path, git: dict) -> int:
     search = load_json(source / "search.json") or {}
     daemon = daemon_result(search)
     pacman = find_result(search.get("results", []), "pacman")
@@ -433,7 +458,6 @@ def main() -> int:
         )
         return 1
 
-    git = git_capture(root)
     host = host_capture()
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -483,19 +507,14 @@ def main() -> int:
     }
     latest_text = render_latest_md(meta, source)
     records_dir.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=records_dir.parent.parent) as scratch:
-        staged = Path(scratch) / "record"
-        staged.mkdir()
-        for path in exports:
-            shutil.copy2(path, staged / path.name)
-        (staged / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-        try:
-            staged.rename(records_dir)
-        except OSError as error:
-            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                raise
-            print(f"Benchmark record already exists: {record_id}", file=sys.stderr)
-            return 1
+    (source / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    try:
+        source.rename(records_dir)
+    except OSError as error:
+        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+        print(f"Benchmark record already exists: {record_id}", file=sys.stderr)
+        return 1
 
     latest = root / "benchmarks" / "latest.md"
     latest.write_text(latest_text)

@@ -742,6 +742,27 @@ class HeadlineResolutionTests(unittest.TestCase):
         self.assertIn("No preflight evidence supplied", rendered)
         self.assertIn("| OMG | 200.0 |", rendered)
 
+    @unittest.skipUnless(os.name == "posix", "uses a fixture hyperfine executable")
+    def test_input_replacement_cannot_split_archive_from_headline(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        self.write_results(measurement("OMG", 0.2))
+        changed = self.source / "replacement"
+        changed.write_text(json.dumps({"results": [measurement("OMG", 0.8)]}))
+        probe = self.source / "hyperfine"
+        probe.write_text('#!/bin/sh\nmv replacement search.json\necho fixture\n')
+        probe.chmod(0o755)
+        result = subprocess.run([sys.executable, str(script), "--source", ".", "--id", "snapshot"],
+                                cwd=self.source, capture_output=True, text=True,
+                                env={**os.environ, "PATH": f"{self.source}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = self.source / "benchmarks/records/snapshot"
+        archived = json.loads((record / "search.json").read_text())["results"][0]["mean"]
+        meta = json.loads((record / "meta.json").read_text())
+        self.assertEqual(archived, 0.2)
+        self.assertEqual(meta["headline"]["search_mean_ms"], archived * 1000)
+        self.assertEqual(meta["scenarios"]["search"][0]["mean_ms"], archived * 1000)
+
     def test_transaction_capture_preserves_exit_and_both_streams(self) -> None:
         if os.name != "posix":
             self.skipTest("QEMU guest transaction capture requires POSIX")
