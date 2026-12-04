@@ -36,6 +36,13 @@ def reject_constant(value):
     raise ValueError('nonfinite JSON number: ' + value)
 
 
+def finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        reject_constant(token)
+    return value
+
+
 def read_json(path):
     path = Path(path)
     require(not path.is_symlink() and path.is_file(), 'invalid evidence file')
@@ -44,7 +51,8 @@ def read_json(path):
         data = stream.read(MAX_BYTES + 1)
     require(len(data) <= MAX_BYTES, 'evidence exceeded limit')
     try:
-        return json.loads(data, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        return json.loads(data, object_pairs_hook=unique_object, parse_constant=reject_constant,
+                          parse_float=finite_float)
     except (UnicodeError, RecursionError) as error:
         raise ValueError('invalid JSON encoding or nesting') from error
 

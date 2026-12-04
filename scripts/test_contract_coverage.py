@@ -478,8 +478,9 @@ class StrictEvidenceReader(unittest.TestCase):
                 COVERAGE.read_json(path)
 
     def test_duplicate_keys_and_nonfinite_numbers_are_rejected(self):
-        for value in ('{"result":"FAIL","result":"PASS"}', '{"duration":NaN}'):
-            with tempfile.TemporaryDirectory() as directory:
+        for value in ('{"result":"FAIL","result":"PASS"}', '{"duration":NaN}',
+                      '{"nested":[1e999]}', '{"nested":[-1e999]}'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'evidence.json'
                 path.write_text(value)
                 with self.assertRaises(ValueError):
