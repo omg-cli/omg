@@ -1,14 +1,10 @@
-# Changelog
-
-All notable changes to OMG are documented here.
-
-OMG is the fastest unified package manager for Linux, replacing pacman, yay, nvm, pyenv, rustup, and more with a single tool.
-
-**Performance**: 22x faster searches than pacman, 59-483x faster than apt-cache on Debian/Ubuntu
-**Unified**: System packages + 13 language runtimes and managed tools in one CLI
-**Secure**: Built-in SLSA, PGP, SBOM, and audit logs
-
 ---
+title: Changelog
+sidebar_position: 99
+description: OMG version history and release notes
+---
+
+# Changelog
 
 ## [Unreleased]
 

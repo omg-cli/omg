@@ -53,20 +53,6 @@ jobs:
           # Escape HTML-like tags for MDX compatibility
           sed -i 's/<\([A-Z][a-zA-Z]*\)>/`<\1>`/g' docs/changelog.md
 
-          # Add Docusaurus frontmatter if not present
-          if ! grep -q "^---$" docs/changelog.md; then
-            {
-              echo "---"
-              echo "title: Changelog"
-              echo "sidebar_position: 99"
-              echo "description: Complete version history and release notes"
-              echo "---"
-              echo ""
-              cat docs/changelog.md
-            } > docs/changelog.md.tmp
-            mv docs/changelog.md.tmp docs/changelog.md
-          fi
-
       - name: Check for changes
         id: changes
         run: |
