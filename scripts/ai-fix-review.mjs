@@ -1,3 +1,4 @@
+import { isString } from "effect/Predicate";
 import { createHash } from "node:crypto";
 import { collectCandidateSources } from "./ai-review-candidate.mjs";
 import { proposalDigest, sha256, canonicalJson } from "./ai-review-publication.mjs";
@@ -37,7 +38,7 @@ export function dependencyRepairPublication(pull, publisher, expectedHead) {
         pull?.user?.id === publisher.id && pull.user.login === publisher.login &&
         pull?.state === "open" && pull?.draft === false &&
         pull?.base?.repo?.full_name === repository && pull?.head?.repo?.full_name === repository &&
-        pull?.base?.ref === "main" && typeof base === "string" && sha40.test(base) &&
+        pull?.base?.ref === "main" && isString(base) && sha40.test(base) &&
         pull?.head?.sha === expectedHead &&
         pull?.title === "fix(deps): cloud-generated dependency audit repairs" &&
         !!branch && !!plan && branch[1] === base.slice(0, 12) && branch[2] === plan.slice(0, 12) &&

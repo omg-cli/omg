@@ -1,3 +1,4 @@
+import { isFunction, isObjectOrArray } from "effect/Predicate";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -35,7 +36,7 @@ test("service failures retain bounded diagnostic codes without exposing raw resp
 
     try {
         const address = server.address();
-        assert.ok(address && typeof address === "object");
+        assert.ok(isObjectOrArray(address));
         const url = new URL(`http://127.0.0.1:${address.port}/review`);
         await assert.rejects(reviewFlow.fetchJson(url, "t".repeat(40)), error => {
             assert.equal(error.status, 502);
@@ -73,7 +74,7 @@ test("weekly source audit targets current main with honest resumable audit ident
 });
 
 test("audit continuation covers the next immutable page and stops explicitly on current-head changes", () => {
-    assert.equal(typeof reviewFlow.sourceAuditContinuation, "function");
+    assert.ok(isFunction(reviewFlow.sourceAuditContinuation));
 
     const report = {
         repository: repository.full_name, sha, branch: "main", status: "reviewed", publishRequested: true,
@@ -110,7 +111,7 @@ test("an audit snapshot that became stale leaves an explicit incomplete receipt 
 });
 
 test("a queued manual or scheduled trigger never reviews a later main head", async () => {
-    assert.equal(typeof reviewFlow.pinReviewTarget, "function");
+    assert.ok(isFunction(reviewFlow.pinReviewTarget));
 
     for (const target of [
         reviewTarget("workflow_dispatch", { repository, inputs: { branch: "main" } }),
@@ -130,7 +131,7 @@ test("a queued manual or scheduled trigger never reviews a later main head", asy
 });
 
 test("audit resume admits all-held pages and reuses only passed exact formatting identities", () => {
-    assert.equal(typeof reviewFlow.admitAuditResume, "function");
+    assert.ok(isFunction(reviewFlow.admitAuditResume));
 
     const target = reviewTarget("workflow_dispatch", { repository, inputs: {
         branch: "main", scope: "source-audit", publish: "true", audit_sha: sha,
@@ -291,7 +292,7 @@ test("actionlint queue compatibility applies only to the serialized trusted work
 });
 
 test("runtime evidence is acknowledged only after successful actual publication or an empty candidate set", async () => {
-    assert.equal(typeof reviewFlow.finalizeRuntimeReview, "function");
+    assert.ok(isFunction(reviewFlow.finalizeRuntimeReview));
     const acknowledged = [];
     const identity = { repository: "omg-cli/omg", sha, branch: "main" };
 
@@ -318,7 +319,7 @@ test("runtime evidence is acknowledged only after successful actual publication 
 });
 
 test("pending runtime publication replays exact canonical proof without a new model verdict", async () => {
-    assert.equal(typeof reviewFlow.admitRuntimeReplay, "function");
+    assert.ok(isFunction(reviewFlow.admitRuntimeReplay));
     const runtimeEvents = [{ projectId: "1", eventId: "a".repeat(32), bodySha256: "b".repeat(64) }];
 
     const original = { repository: repository.full_name, branch: "main", sha, controllerRevision: "d".repeat(40),
@@ -368,7 +369,7 @@ test("pending runtime publication replays exact canonical proof without a new mo
 });
 
 test("audit inventory pages cover the exact committed tree and hold unsupported cohorts", { timeout: 30000 }, async () => {
-    assert.equal(typeof reviewFlow.collectAuditSources, "function");
+    assert.ok(isFunction(reviewFlow.collectAuditSources));
     const directory = await mkdtemp(path.join(tmpdir(), "omg-audit-tree-"));
 
     try {

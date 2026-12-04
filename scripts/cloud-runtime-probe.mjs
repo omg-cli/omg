@@ -9,11 +9,18 @@ const repository = "omg-cli/omg";
 
 const model = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 
-const hex40 = value => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+// Preflight runs before the workflow installs controller dependencies.
+function matchesText(value, pattern) {
+  const match = pattern.exec(value);
 
-const hex64 = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  return match !== null && match[0] === value;
+}
 
-const number = value => typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value) && Number.isSafeInteger(Number(value));
+const hex40 = value => matchesText(value, /^[a-f0-9]{40}$/);
+
+const hex64 = value => matchesText(value, /^[a-f0-9]{64}$/);
+
+const number = value => matchesText(value, /^[1-9][0-9]{0,19}$/) && Number.isSafeInteger(Number(value));
 
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 
@@ -90,7 +97,7 @@ async function json(url, options, maximumBytes, timeoutMs) {
 
 async function hold(identity, minimumRemainingMs) {
   const token = process.env.GH_TOKEN;
-  check(typeof token === "string" && /^[^\s]{20,512}$/.test(token), "Read-only GitHub authentication is required");
+  check(matchesText(token, /^[^\s]{20,512}$/), "Read-only GitHub authentication is required");
   const base = `https://api.github.com/repos/${repository}/actions/runs/${identity.lockRun}`;
   const options = { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10" } };
 
@@ -115,9 +122,15 @@ async function service(name) {
   return { config, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } };
 }
 
+function matchesOperationId(value, prefix) {
+  const suffix = String(value).slice(prefix.length);
+
+  return hex64(suffix) && value === prefix + suffix;
+}
+
 export function admitCoder(receipt, identity, ci, coder) {
   const expected = `cl-${identity.runId}-${identity.attempt}-${identity.controller}-s-`;
-  check(typeof receipt?.id === "string" && receipt.id.startsWith(expected) && hex64(receipt.id.slice(expected.length)) &&
+  check(matchesOperationId(receipt?.id, expected) &&
     receipt.sha === identity.controller && receipt.freshAccepted === true && receipt.readOnly === true &&
     receipt.inference === "real-worker" && receipt.productAcceptance === false, "Coder probe identity or fresh admission differs");
   const runtime = receipt.runtime;
@@ -126,7 +139,7 @@ export function admitCoder(receipt, identity, ci, coder) {
     coder.bundleSha256 === codingPolicySha256 && runtime.bundleSha256 === coder.bundleSha256 &&
     runtime.profile === "full" && runtime.instructionSha256 === instructionManifest.full, "Coder probe runtime policy differs");
   check(receipt.delivery?.profile === runtime.profile && receipt.delivery.bundleSha256 === runtime.instructionSha256 &&
-    typeof receipt.delivery.sessionId === "string" && /^ses_[A-Za-z0-9_-]{1,200}$/.test(receipt.delivery.sessionId),
+    matchesText(receipt.delivery.sessionId, /^ses_[A-Za-z0-9_-]{1,200}$/),
     "Coder probe skill delivery differs");
   check(Number.isInteger(receipt.calls) && receipt.calls > 0 && receipt.calls <= 96 &&
     Array.isArray(receipt.reads) && receipt.reads.length > 0 && receipt.reads.length <= 96, "Coder probe has no bounded source reads");
@@ -150,8 +163,7 @@ export function helperOutput(stdout, identity) {
   const prefix = `cl-${identity.runId}-${identity.attempt}-${identity.controller}-s-`;
 
   for (const [index, line] of lines.entries()) {
-    check(line && typeof line === "object" && !Array.isArray(line) && typeof line.id === "string" &&
-      line.id.startsWith(prefix) && hex64(line.id.slice(prefix.length)) && line.id === lines[0].id && line.sha === identity.controller &&
+    check(matchesOperationId(line?.id, prefix) && line.id === lines[0].id && line.sha === identity.controller &&
       line.productAcceptance === false, "Coder probe output identity differs");
 
     if (line.inference === undefined) {
@@ -218,8 +230,7 @@ async function main() {
   }, 65536, 60000);
 
   check(inspected?.repository === repository && inspected.runId === snapshot.runId && inspected.branch === "main" &&
-    inspected.sha === identity.controller && inspected.model === model && typeof inspected.summary === "string" &&
-    inspected.summary.trim().length > 0 && inspected.summary.length <= 16000 &&
+    inspected.sha === identity.controller && inspected.model === model && matchesText(inspected.summary, /^[\s\S]{1,16000}$/) && inspected.summary.trim().length > 0 &&
     Number.isInteger(inspected.codeExecutions) && inspected.codeExecutions > 0 && inspected.codeExecutions <= 4 &&
     Number.isInteger(inspected.snapshotToolCalls) && inspected.snapshotToolCalls > 0 && inspected.snapshotToolCalls <= 12,
     "Inspector probe did not execute the bounded real model and tools");

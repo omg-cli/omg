@@ -53,7 +53,7 @@ const receiptFor = ({ run = upstream.runId, att = upstream.attempt, portable = t
             reports: portableNames.map((name) => ({ name, key: `reports/${id}/${name}`, sha256: digest(name) })),
         });
 
-    return {
+    const receipt = {
         id,
         repository: "omg-cli/omg",
         sha: receiptSha,
@@ -61,12 +61,15 @@ const receiptFor = ({ run = upstream.runId, att = upstream.attempt, portable = t
         runId: run,
         attempt: att,
         conclusion: "failure",
-        ...(engine ? { failureCategory: "workflow-internal-error" } : {}),
         requiredChecks: expectedCloudChecks(ref),
         checks,
         imageDigest,
         planSha256: cloudCiPlanSha256,
     };
+
+    if (engine) receipt.failureCategory = "workflow-internal-error";
+
+    return receipt;
 };
 
 const verifyLogs = async (_id, format) => {

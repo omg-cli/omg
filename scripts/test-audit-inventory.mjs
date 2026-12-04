@@ -1,3 +1,4 @@
+import { isObject, isString } from "effect/Predicate";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
@@ -8,7 +9,7 @@ const hash = (value) => createHash("sha256").update(value).digest("hex");
 
 const canonical = (value) =>
     JSON.stringify(value, (_, item) =>
-        item && typeof item === "object" && !Array.isArray(item)
+        isObject(item)
             ? Object.fromEntries(
                   Object.entries(item).sort(([a], [b]) => a.localeCompare(b)),
               )
@@ -42,7 +43,7 @@ export async function collectTestAuditPage({
             manifest.rows.length ||
         manifest.rows.some(
             (row) =>
-                typeof row.id !== "string" ||
+                !isString(row.id) ||
                 row.id.length > 600 ||
                 /[\0\r\n]/.test(row.id) ||
                 !exact.test(row.testName ?? row.id),
@@ -161,8 +162,9 @@ export async function collectTestAuditPage({
             path: file.path,
             testName,
             originalBlobSha: file.blobSha,
-            ...(inline ? { target: "lib" } : {}),
         };
+
+        if (inline) task.target = "lib";
 
         rows.push({
             ...row,

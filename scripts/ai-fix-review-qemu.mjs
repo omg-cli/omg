@@ -88,6 +88,9 @@ export async function admitQemuArtifacts({ github, checks, headSha, baseSha, hea
         throw new Error("Incomplete QEMU artifact inventory.");
     const directory = await mkdtemp(path.join(tmpdir(), "omg-fix-review-qemu-"));
 
+    if (path.dirname(directory) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith("omg-fix-review-qemu-"))
+        throw new Error("Refusing to retire a directory outside the owned QEMU review scratch.");
+
     try {
         for (const distro of distros) {
             const matches = artifacts.artifacts.filter((artifact) => artifact.name === `qemu-evidence-${distro}`);
@@ -115,8 +118,6 @@ export async function admitQemuArtifacts({ github, checks, headSha, baseSha, hea
 
         if (fresh.run_attempt !== run.run_attempt) throw new Error("QEMU producer attempt changed during admission.");
     } finally {
-        if (path.dirname(directory) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith("omg-fix-review-qemu-"))
-            throw new Error("Refusing to retire a directory outside the owned QEMU review scratch.");
         await rm(directory, { recursive: true, force: true });
     }
 }

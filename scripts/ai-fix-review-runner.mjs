@@ -15,9 +15,15 @@ const inspector = "https://omg-ci-inspector.latham.workers.dev";
 async function service(url, token, body) {
     if (!/^[^\s]{32,512}$/.test(token ?? "")) throw new Error("Dedicated review service credential missing.");
 
-    const response = await fetch(url, { method: body ? "POST" : "GET", redirect: "error",
-        headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(body ? 120000 : 30000) });
+    const options = { method: body ? "POST" : "GET", redirect: "error",
+        headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(body ? 120000 : 30000) };
+
+    if (body) {
+        options.headers["content-type"] = "application/json";
+        options.body = JSON.stringify(body);
+    }
+
+    const response = await fetch(url, options);
 
     if (!response.ok) throw new Error(`Trusted review service returned HTTP ${response.status}.`);
 

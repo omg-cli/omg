@@ -101,12 +101,14 @@ export function isReviewSourcePath(file) {
 }
 
 export function createSourceAuditEvidence({ sha, branch, sourceFiles, runtimeEvidence, ciFailures = [] }) {
-    const sourceInput = sourceReviewInputSchema.parse({
+    const input = {
         repository: SOURCE_REPOSITORY, sha, branch, changedPaths: [], diff: "",
         auditPaths: sourceFiles.map((file) => file.path), sourceFiles,
         ciFailures,
-        ...(runtimeEvidence ? { runtimeEvidence } : {}),
-    });
+    };
+
+    if (runtimeEvidence) input.runtimeEvidence = runtimeEvidence;
+    const sourceInput = sourceReviewInputSchema.parse(input);
 
     for (const file of sourceInput.sourceFiles) {
         const bytes = Buffer.from(file.content);

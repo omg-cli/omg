@@ -1,3 +1,4 @@
+import { isFunction } from "effect/Predicate";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -14,7 +15,7 @@ const sha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 
 test("source audit evidence carries exact blobs without inventing changed paths or a diff", () => {
-    assert.equal(typeof sourceEvidence.createSourceAuditEvidence, "function");
+    assert.ok(isFunction(sourceEvidence.createSourceAuditEvidence));
     const content = "pub const audited: bool = true;\n";
     const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0${content}`).digest("hex");
     const value = { sha, branch: "main", sourceFiles: [{ path: "src/audit.rs", blobSha, content }] };

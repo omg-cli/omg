@@ -1,3 +1,4 @@
+import { isFunction, isObject, isString } from "effect/Predicate";
 import { createHash } from "node:crypto";
 import { testAuditSchema, testAuditDigest } from "../services/cloud-ci/src/test-audit-contract.ts";
 import { verifyCloudTestAudit } from "./cloud-test-audit-evidence.mjs";
@@ -6,7 +7,7 @@ const hash = (value) => createHash("sha256").update(value).digest("hex");
 
 const blob = (value) => createHash("sha1").update(`blob ${Buffer.byteLength(value)}\0`).update(value).digest("hex");
 
-const canonical = (value) => JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
+const canonical = (value) => JSON.stringify(value, (_, item) => isObject(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
 export function testAuditPublicationProposal(rawAudit) {
@@ -33,7 +34,7 @@ export async function readmitTestAuditProof({ request, receipt, policy, load }) 
         !/^sha256:[a-f0-9]{64}$/.test(policy.imageDigest ?? "") || !/^[a-f0-9]{40}$/.test(policy.verifierRevision ?? ""))
         throw new Error("Trusted existing-test audit verifier policy required.");
 
-    if (!request?.testAudit || typeof load !== "function") throw new Error("Existing-test audit request and raw proof loader required.");
+    if (!request?.testAudit || !isFunction(load)) throw new Error("Existing-test audit request and raw proof loader required.");
     const audit = testAuditSchema.parse(request.testAudit);
 
     if (audit.proposal.purpose !== "existing-test-strengthening")
@@ -49,7 +50,7 @@ export function admitTestAuditSources(admitted, sources) {
     for (const file of [proposal.test, proposal.fault]) {
         const original = sources.get(file.path);
 
-        if (!original || original.mode !== "100644" || typeof original.content !== "string" || original.content.includes("\0") ||
+        if (!original || original.mode !== "100644" || !isString(original.content) || original.content.includes("\0") ||
             original.sha !== file.originalBlobSha || blob(original.content) !== file.originalBlobSha ||
             (file === proposal.test ? original.content !== file.originalContent : !original.content.includes(file.oldContentQuote)))
             throw new Error("Existing-test audit original Git source differs from private proof.");

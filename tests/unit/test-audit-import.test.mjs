@@ -1,3 +1,4 @@
+import { isString } from "effect/Predicate";
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
@@ -40,7 +41,7 @@ test("canonical backlog import preserves suite collisions and rejects changed re
             const file = path.join(directory, name);
             await writeFile(
                 file,
-                typeof data === "string" ? data : JSON.stringify(data),
+                isString(data) ? data : JSON.stringify(data),
             );
 
             return file;

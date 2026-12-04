@@ -1,3 +1,4 @@
+import { isBoolean, isObject, isString } from "effect/Predicate";
 import { planTestAuditContinuation,admitTestAuditParent,testAuditTarget,parentPublicationResult,dispatchTestAuditPlan,recoverTestAuditCampaign,findDuplicateTestAuditRecord } from "./test-audit-campaign.mjs";
 import { collectTestAuditPage,testAuditManifestDigest } from "./test-audit-inventory.mjs";
 import { runTestAuditPage, testAuditContinuation } from "./test-audit-flow.mjs";
@@ -228,7 +229,7 @@ export async function admitFormattingRun({
     const currentId = `cl-${currentRequest.runId}-${currentRequest.attempt}-${sha}`;
 
     const admit = async (receipt, expected, image) => {
-        if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt))
+        if (!isObject(receipt))
             throw new Error("Formatting evidence is unavailable.");
         const format = admitSourceFormatting(receipt, expected, image);
         await verifyLogs(`cl-${expected.runId}-${expected.attempt}-${expected.sha}`, format);
@@ -236,16 +237,21 @@ export async function admitFormattingRun({
         return format;
     };
 
-    const passed = (receipt, format) => ({
-        status: "passed",
-        runId: receipt.runId,
-        attempt: receipt.attempt,
-        sha,
-        ref: receipt.ref,
-        conclusion: receipt.conclusion,
-        sourceFormat: format,
-        ...(receipt.sourceBaseSha ? { sourceBaseSha: exactSha(receipt.sourceBaseSha) } : {}),
-    });
+    const passed = (receipt, format) => {
+        const result = {
+            status: "passed",
+            runId: receipt.runId,
+            attempt: receipt.attempt,
+            sha,
+            ref: receipt.ref,
+            conclusion: receipt.conclusion,
+            sourceFormat: format,
+        };
+
+        if (receipt.sourceBaseSha) result.sourceBaseSha = exactSha(receipt.sourceBaseSha);
+
+        return result;
+    };
 
     if (upstream !== undefined && upstream !== null) {
         const upstreamRequest = parseCloudCiRequest({
@@ -260,7 +266,7 @@ export async function admitFormattingRun({
             `cl-${upstreamRequest.runId}-${upstreamRequest.attempt}-${sha}`,
         );
 
-        if (prior === null || typeof prior !== "object" || Array.isArray(prior))
+        if (!isObject(prior))
             throw new Error("Formatting evidence is unavailable.");
 
         if (prior.imageDigest === imageDigest) {
@@ -391,7 +397,7 @@ export function reviewTarget(eventName, event) {
         if (![undefined, "changes", "source-audit", "runtime-events", "test-audit", "issue"].includes(input.scope)) throw new Error("Unknown review scope.");
 
         if (input.scope === "issue") {
-            if (typeof input.issue !== "string" || !/^[1-9][0-9]*$/.test(input.issue) || !Number.isSafeInteger(Number(input.issue)) ||
+            if (!isString(input.issue) || !/^[1-9][0-9]*$/.test(input.issue) || !Number.isSafeInteger(Number(input.issue)) ||
                 [input.audit_sha, input.audit_digest, input.audit_cursor, input.audit_parent, input.audit_manifest].some(Boolean) ||
                 ![undefined, false, "false", ""].includes(input.audit_resnapshot))
                 throw new Error("Issue repair requires one issue number and no audit inputs");
@@ -420,12 +426,18 @@ export function reviewTarget(eventName, event) {
                     !/^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/.test(input.audit_parent ?? "")))
                 throw new Error("Invalid source audit cursor or parent identity.");
 
-            return {
+            const target = {
                 branch: branchName(input.branch), sha: cursor ? exactSha(input.audit_sha) : null,
                 publish: input.publish === true || input.publish === "true",
-                range: { kind: "audit", cursor, ...(cursor ? { inventoryDigest: input.audit_digest } : {}) },
-                ...(cursor ? { auditParent: input.audit_parent } : {}),
+                range: { kind: "audit", cursor },
             };
+
+            if (cursor) {
+                target.range.inventoryDigest = input.audit_digest;
+                target.auditParent = input.audit_parent;
+            }
+
+            return target;
         }
 
         if (auditInputs.some(Boolean)) throw new Error("Audit inputs require source-audit scope.");
@@ -563,9 +575,9 @@ export async function runReviewFlow({ target, io }) {
     if (target.sha !== null && target.sha !== head) {
         if (!["audit", "test-audit"].includes(target.range?.kind) && !target.queuedTrigger) throw new Error("Review target is stale.");
 
-        return {
+        const stale = {
             repository: SOURCE_REPOSITORY, branch, sha: exactSha(target.sha), currentSha: head, baseSha: target.sha,
-            ...(target.range ? { sourceRange: { ...target.range, sha: target.sha } } : {}), status: "incomplete-stale",
+            status: "incomplete-stale",
             formatting: { status: "not-started", reason: "audit-snapshot-no-longer-current" },
             suppliedPaths: [], readPaths: [], unreviewedPaths: [], batches: [], publications: [], candidateOutcomes: [],
             publishRequested: target.publish,
@@ -573,6 +585,10 @@ export async function runReviewFlow({ target, io }) {
                 ? "The queued trigger snapshot is incomplete because current main changed before this run began."
                 : "The immutable audit snapshot is incomplete because current main changed before this page began.",
         };
+
+        if (target.range) stale.sourceRange = { ...target.range, sha: target.sha };
+
+        return stale;
     }
 
     const sha = head;
@@ -604,30 +620,30 @@ export async function runReviewFlow({ target, io }) {
             ? await io.format(sha, branch, target.upstream)
             : { status: "not-required", reason: "no-admitted-source" };
 
-        return {
+        const result = {
             repository: SOURCE_REPOSITORY, branch, sha, baseSha: precollected.baseSha,
             sourceRange: precollected.sourceRange,
             status: target.upstream && formatting.status !== "passed" ? "format-blocked" : "no-reviewable-source",
             formatting,
             suppliedPaths: [], readPaths: [], unreviewedPaths: precollected.unreviewedPaths,
             batches: [], publications: [], candidateOutcomes: [], publishRequested: target.publish,
-            ...(precollected.runtimeEvents ? { runtimeEvents: precollected.runtimeEvents } : {}),
             coverageMeaning: "No model inference or native verification was started because no source was admitted.",
         };
+
+        if (precollected.runtimeEvents) result.runtimeEvents = precollected.runtimeEvents;
+
+        return result;
     }
 
     const formatting = await io.format(sha, branch, target.upstream, target.range?.kind === "test-audit");
 
-    if (formatting.status !== "passed")
-        return {
+    if (formatting.status !== "passed") {
+        const result = {
             repository: SOURCE_REPOSITORY,
             branch,
             sha,
             baseSha: precollected?.baseSha ?? null,
-            ...(precollected ? { sourceRange: precollected.sourceRange } : {}),
             status: "format-blocked",
-            ...(precollected?.runtimeEvents ? { runtimeEvents: precollected.runtimeEvents,
-                modelInferencePerformed: false, nativeVerificationPerformed: false } : {}),
             formatting,
             suppliedPaths: [],
             readPaths: [],
@@ -642,6 +658,17 @@ export async function runReviewFlow({ target, io }) {
                     : "Source inventory and model review were not started because formatting evidence was not admitted.",
             publishRequested: target.publish,
         };
+
+        if (precollected) result.sourceRange = precollected.sourceRange;
+
+        if (precollected?.runtimeEvents) {
+            result.runtimeEvents = precollected.runtimeEvents;
+            result.modelInferencePerformed = false;
+            result.nativeVerificationPerformed = false;
+        }
+
+        return result;
+    }
 
     const range =
         target.range ??
@@ -696,8 +723,9 @@ export async function runReviewFlow({ target, io }) {
         publications: [],
         candidateOutcomes: [],
         publishRequested: target.publish,
-        ...(collected.runtimeEvents ? { runtimeEvents: collected.runtimeEvents } : {}),
     };
+
+    if (collected.runtimeEvents) result.runtimeEvents = collected.runtimeEvents;
 
     let candidateCount = 0;
     let mirrored = false;
@@ -755,11 +783,10 @@ export async function runReviewFlow({ target, io }) {
             const adapted = await io.adapt(evidence.sourceInput, proposal, index);
 
             if (!adapted||adapted.kind==="no-repair") {
-                result.candidateOutcomes.push({
-                    title: candidate.title,
-                    outcome: "coding-agent-produced-no-repair",
-                    ...(adapted?.kind==="no-repair"?{diagnostic:adapted.diagnostic}:{}),
-                });
+                const outcome = { title: candidate.title, outcome: "coding-agent-produced-no-repair" };
+
+                if (adapted?.kind === "no-repair") outcome.diagnostic = adapted.diagnostic;
+                result.candidateOutcomes.push(outcome);
                 continue;
             }
 
@@ -967,7 +994,7 @@ export async function collectAuditSources(sha, range, directory = root) {
         let reason;
 
         if (!["100644", "100755"].includes(mode) || type !== "blob") reason = "nonregular-source";
-        else if (file.includes("\\") || /[\x00-\x1f\x7f]/.test(file) || file.startsWith("/") ||
+        else if (file.includes("\\") || [...file].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) || file.startsWith("/") ||
             file.split("/").some((segment) => !segment || segment === "." || segment === "..")) reason = "invalid-source-path";
         else if (!isReviewSourcePath(file)) reason = "unsupported-source-type";
         else if (Number(sizeText) > REVIEW_SOURCE_BYTES) reason = "source-byte-budget-exceeded";
@@ -1115,16 +1142,16 @@ const transitionKeys = "branch cursor enabled imageDigest inventoryDigest kind m
 
 const formattingKeys = "attempt ref runId sha".split(" ");
 
-const exactKeys = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value) &&
+const exactKeys = (value, keys) => isObject(value) &&
     JSON.stringify(Object.keys(value).sort()) === JSON.stringify(keys);
 
-const sha40 = (value) => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+const sha40 = Schema.is(Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/)));
 
-const imageSha = (value) => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+const imageSha = Schema.is(Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/)));
 
-const hex64 = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const hex64 = Schema.is(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)));
 
-const runIdentity = (value) => typeof value === "string" && /^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/.test(value);
+const runIdentity = Schema.is(Schema.String.check(Schema.isPattern(/^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/)));
 
 const renewalKeys = "branch enabled imageDigest inventoryDigest kind manifestDigest parent parentController priorImageDigest publication publish repository source targetController verifierRevision".split(" ");
 
@@ -1143,7 +1170,7 @@ export async function loadTestAuditRenewal(context, readRecord = document, image
     if (!exactKeys(rawRecord, controllerOnly ? [...renewalKeys, "imageInputsSha256"].sort() : renewalKeys) ||
         !["test-audit-controller-renewal", "test-audit-controller-only-renewal"].includes(rawRecord.kind) ||
         rawRecord.repository !== SOURCE_REPOSITORY || rawRecord.branch !== "main" ||
-        typeof rawRecord.enabled !== "boolean" || typeof rawRecord.publish !== "boolean" ||
+        !isBoolean(rawRecord.enabled) || !isBoolean(rawRecord.publish) ||
         !sha40(rawRecord.source) || !sha40(rawRecord.parentController) || !sha40(rawRecord.targetController) ||
         !sha40(rawRecord.verifierRevision) || !runIdentity(rawRecord.parent) ||
         !hex64(rawRecord.manifestDigest) || !hex64(rawRecord.inventoryDigest) ||
@@ -1186,7 +1213,7 @@ export async function loadTestAuditTransition(context, readRecord = document) {
     if (!exactKeys(rawRecord, transitionKeys) ||
         rawRecord.kind !== "test-audit-controller-transition" ||
         rawRecord.repository !== SOURCE_REPOSITORY || rawRecord.branch !== "main" ||
-        typeof rawRecord.enabled !== "boolean" || typeof rawRecord.publish !== "boolean" ||
+        !isBoolean(rawRecord.enabled) || !isBoolean(rawRecord.publish) ||
         !sha40(rawRecord.source) || !sha40(rawRecord.parentController) || !sha40(rawRecord.verifierRevision) ||
         !runIdentity(rawRecord.parent) || !runIdentity(rawRecord.priorChild) || !runIdentity(rawRecord.run) ||
         !Number.isSafeInteger(rawRecord.cursor) || rawRecord.cursor < 0 ||
@@ -1196,9 +1223,9 @@ export async function loadTestAuditTransition(context, readRecord = document) {
         !hex64(rawRecord.manifestDigest) || !hex64(rawRecord.inventoryDigest) ||
         !imageSha(rawRecord.priorImageDigest) || !imageSha(rawRecord.imageDigest) ||
         !exactKeys(rawRecord.priorFormatting, formattingKeys) ||
-        typeof rawRecord.priorFormatting.runId !== "string" ||
+        !isString(rawRecord.priorFormatting.runId) ||
         !/^[1-9][0-9]{0,19}$/.test(rawRecord.priorFormatting.runId) ||
-        typeof rawRecord.priorFormatting.attempt !== "string" ||
+        !isString(rawRecord.priorFormatting.attempt) ||
         !/^[1-9][0-9]{0,5}$/.test(rawRecord.priorFormatting.attempt) ||
         !sha40(rawRecord.priorFormatting.sha) || rawRecord.priorFormatting.ref !== "refs/heads/main")
         throw new Error("Test audit transition record is malformed.");
@@ -1303,8 +1330,10 @@ export async function fetchJson(url, token, body, maximum = 256 * 1024) {
             if (!(cause instanceof SyntaxError)) throw cause;
         }
 
-        throw Object.assign(new Error(`Service request failed: HTTP ${response.status}${failureCode ? ` (${failureCode})` : ""}.`),
-            {status: response.status, ...(failureCode ? {code: failureCode} : {})});
+        const error = Object.assign(new Error(`Service request failed: HTTP ${response.status}${failureCode ? ` (${failureCode})` : ""}.`), { status: response.status });
+
+        if (failureCode) error.code = failureCode;
+        throw error;
     }
 
     return JSON.parse(text);
@@ -1338,16 +1367,18 @@ async function createController(github, controllerRevision, transition) {
     const code = async (input, review, candidateIndex, testAuditTask) => {
             const rustContext=testAuditTask?[]:await collectRustRepairContext({source:input,directory:root});
 
-            const request = parseCodingRequest({
+            const payload = {
                 repository: input.repository,
                 sha: input.sha,
                 branch: input.branch,
                 runId,
                 attempt,
                 source: input,
-                ...(rustContext.length?{rustContext}:{}),
                 ...(testAuditTask ? {testAuditTask} : {hypothesis:review,candidateIndex}),
-            });
+            };
+
+            if (rustContext.length) payload.rustContext = rustContext;
+            const request = parseCodingRequest(payload);
 
             const id = operationIdentity(request);
 
@@ -1490,8 +1521,17 @@ async function createController(github, controllerRevision, transition) {
                 const page=await collectTestAuditPage({sha,manifest,cursor:range.cursor,pageSize:1,inventoryDigest:range.inventoryDigest,manifestDigest:range.resnapshotOf?range.manifestDigest:undefined,directory:root});
                 const entries=page.rows.filter(row=>row.status==="selected").map(row=>({...row.request.source.sourceFiles[0],size:Buffer.byteLength(row.request.source.sourceFiles[0].content)}));
 
-                return {baseSha:sha,entries,rows:page.rows,unreviewedPaths:page.rows.filter(row=>row.status==="held").map(row=>({path:row.id,reason:row.reason})),
-                    sourceRange:{kind:"test-audit",sha,manifestDigest:testAuditManifestDigest(manifest),...(range.resnapshotOf?{resnapshotOf:range.resnapshotOf,qualification:range.qualification}:{}),inventoryDigest:page.inventoryDigest,cursor:page.cursor,nextCursor:page.nextCursor,totalPaths:page.total,pagePaths:page.rows.length,pageSize:1}};
+                const sourceRange = { kind: "test-audit", sha, manifestDigest: testAuditManifestDigest(manifest),
+                    inventoryDigest: page.inventoryDigest, cursor: page.cursor, nextCursor: page.nextCursor,
+                    totalPaths: page.total, pagePaths: page.rows.length, pageSize: 1 };
+
+                if (range.resnapshotOf) {
+                    sourceRange.resnapshotOf = range.resnapshotOf;
+                    sourceRange.qualification = range.qualification;
+                }
+
+                return { baseSha: sha, entries, rows: page.rows, sourceRange,
+                    unreviewedPaths: page.rows.filter(row => row.status === "held").map(row => ({ path: row.id, reason: row.reason })) };
             }
 
             if (range?.kind !== "runtime") return collectSources(github, sha, range);

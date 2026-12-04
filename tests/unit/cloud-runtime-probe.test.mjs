@@ -235,7 +235,7 @@ import {fileURLToPath} from "node:url";
 plugin({name:"isolated helper IO",setup(build){
 build.onResolve({filter:/^os$/,namespace:"node"},()=>({path:"os",namespace:"fixture-os"}));
 build.onLoad({filter:/.*/,namespace:"fixture-os"},()=>({contents:${JSON.stringify(`export const homedir=()=>${JSON.stringify(root)};export default {homedir};`)},loader:"js"}));
-build.onResolve({filter:/^\.\.\\/src\\/(request|runtime)\\.ts$/},args=>{if(args.importer!==${JSON.stringify(helper)})return;return{path:fileURLToPath(args.path.endsWith("/request.ts")?${JSON.stringify(requestPath)}:${JSON.stringify(runtimePath)})};});}});
+build.onResolve({filter:/^[.][.]\\/src\\/(request|runtime)\\.ts$/},args=>{if(args.importer!==${JSON.stringify(helper)})return;return{path:fileURLToPath(args.path.endsWith("/request.ts")?${JSON.stringify(requestPath)}:${JSON.stringify(runtimePath)})};});}});
 const original=globalThis.fetch;
 globalThis.fetch=(input,options)=>{const url=new URL(input);if(url.origin!=="https://omg-ci-coder.latham.workers.dev")throw new Error("Unexpected probe origin");return original(${JSON.stringify(server.url.origin)}+url.pathname,options);};
 `);
@@ -313,7 +313,7 @@ async function operatorCase(scenario = "valid", mode = "run") {
       assert.equal(request.headers.get("authorization"), `Bearer ${ghSecret}`);
       const held = activeHold();
       held.run.head_sha = sourceSha;
-      const age = scenario === "short-lease" ? 660_000 : scenario === "short-preflight" ? 480_000 : 60_000;
+      const age = new Map([["short-lease", 660_000], ["short-preflight", 480_000]]).get(scenario) ?? 60_000;
       held.jobs.jobs[0].steps[0].started_at = new Date(Date.now() - age).toISOString();
 
       if (route.endsWith("/runs/41")) {
@@ -389,9 +389,15 @@ async function operatorCase(scenario = "valid", mode = "run") {
     if (mode !== "preflight") for (const name of Object.keys(secrets)) {
       const tokenFile = path.join(configRoot, `${name}.token`);
       await writeFile(tokenFile, secrets[name], { mode: 0o600 });
-      await writeFile(path.join(configRoot, `${name}.json`), JSON.stringify({ endpoint: `https://${name}.latham.workers.dev/`, tokenFile,
-        ...(name === "omg-cloud-ci" ? { imageDigest: image, verifierRevision: verifier } : {}),
-        ...(name === "omg-ci-coder" ? { bundleSha256: bundle } : {}) }), { mode: 0o600 });
+      const config = { endpoint: `https://${name}.latham.workers.dev/`, tokenFile };
+
+      if (name === "omg-cloud-ci") {
+        config.imageDigest = image;
+        config.verifierRevision = verifier;
+      }
+
+      if (name === "omg-ci-coder") config.bundleSha256 = bundle;
+      await writeFile(path.join(configRoot, `${name}.json`), JSON.stringify(config), { mode: 0o600 });
     }
 
     const preload = path.join(root, "preload.mjs");

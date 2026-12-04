@@ -1,3 +1,4 @@
+import { codingPolicySha256 } from "../../services/ci-coder/src/instruction-profiles.ts";
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, existsSync, rmSync, statSync } from "node:fs";
@@ -362,7 +363,7 @@ for (const job of ["review", "continue"]) {
                 const env = { ...process.env, HOME: home, USERPROFILE: home, RENEWAL_TEST_HOME: home,
                     OMG_CI_API_TOKEN: "t".repeat(40), OMG_CI_INSPECTOR_TOKEN: "i".repeat(40), OMG_CI_CODER_TOKEN: "c".repeat(40),
                     OMG_CI_IMAGE_DIGEST: IMAGE, OMG_CI_VERIFIER_REVISION: VERIFIER,
-                    OMG_CI_CODER_SKILL_BUNDLE_SHA256: MANIFEST, OMG_CI_AUDIT_RENEWAL: raw };
+                    OMG_CI_CODER_SKILL_BUNDLE_SHA256: codingPolicySha256, OMG_CI_AUDIT_RENEWAL: raw };
 
                 const result = Bun.spawnSync([process.execPath, "-e", code], { env });
                 const file = path.join(home, "ci", "test-audit-renewal.json");

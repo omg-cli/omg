@@ -1,3 +1,4 @@
+import { isObjectOrArray, isString } from "effect/Predicate";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -35,7 +36,7 @@ const stableVersion = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$
 const comparator = /^(?:>=|<=|>|<|=)?\s*(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 
 function parseVersion(text) {
-    assert.equal(typeof text, "string", "Malformed advisory range version");
+    assert.ok(isString(text), "Malformed advisory range version");
     assert.match(text, stableVersion, "Malformed advisory range version");
 
     for (const part of text.split("."))
@@ -45,7 +46,7 @@ function parseVersion(text) {
 }
 
 function parseRange(text) {
-    assert.equal(typeof text, "string", "Malformed advisory range");
+    assert.ok(isString(text), "Malformed advisory range");
     assert.notEqual(text.trim(), "", "Empty advisory range");
     const parts = text.split(",").map((part) => part.trim());
 
@@ -59,7 +60,7 @@ function parseRange(text) {
 }
 
 function advisoryVersions(versions) {
-    assert.ok(versions && typeof versions === "object", "Malformed advisory versions");
+    assert.ok(isObjectOrArray(versions), "Malformed advisory versions");
     assert.ok(versions.patched == null || Array.isArray(versions.patched), "Malformed advisory versions");
     assert.ok(versions.unaffected == null || Array.isArray(versions.unaffected), "Malformed advisory versions");
     assert.ok(Array.isArray(versions.patched) || Array.isArray(versions.unaffected), "Malformed advisory versions");
@@ -76,7 +77,7 @@ export function advisorySafe(version, advisories) {
     const candidate = parseVersion(version);
 
     const checks = advisories.map((entry) => {
-        assert.ok(entry && typeof entry === "object", "Malformed advisory entry");
+        assert.ok(isObjectOrArray(entry), "Malformed advisory entry");
         const { patched, unaffected } = advisoryVersions(entry.versions);
 
         return {
@@ -99,7 +100,7 @@ export function selectCandidates(version, versions, advisories) {
 
     return versions
         .filter((item) => {
-            if (!item || typeof item !== "object" || !item.vers || !stableVersion.test(item.vers)) return false;
+            if (!isObjectOrArray(item) || !item.vers || !stableVersion.test(item.vers)) return false;
 
             if (item.yanked) return false;
             parseVersion(item.vers);
@@ -112,7 +113,7 @@ export function selectCandidates(version, versions, advisories) {
 }
 
 export function auditIgnores(config) {
-    assert.ok(config && typeof config === "object", "Malformed audit configuration");
+    assert.ok(isObjectOrArray(config), "Malformed audit configuration");
     const ignore = config.advisories?.ignore;
     assert.ok(Array.isArray(ignore), "Malformed audit ignore policy");
 
@@ -146,14 +147,14 @@ export function groupFindings(findings) {
 }
 
 function directDependencyNames(manifest) {
-    assert.equal(typeof manifest, "string", "Cargo.toml source missing");
+    assert.ok(isString(manifest), "Cargo.toml source missing");
     const parsed = Bun.TOML.parse(manifest), names = new Set();
     assert.equal(parsed.workspace, undefined, "Workspace dependency resolution is unsupported");
 
     const collect = (table) => {
-        if (!table || typeof table !== "object") return;
+        if (!isObjectOrArray(table)) return;
 
-        for (const [key, value] of Object.entries(table)) names.add(value && typeof value === "object" && typeof value.package === "string" ? value.package : key);
+        for (const [key, value] of Object.entries(table)) names.add(isObjectOrArray(value) && isString(value.package) ? value.package : key);
     };
 
     for (const section of dependencySections) collect(parsed[section]);
@@ -168,7 +169,7 @@ export function auditFindings(report, manifest, ignored = new Set()) {
     const direct = directDependencyNames(manifest), seen = new Set(), findings = [];
 
     const add = (advisory, pkg, versions, directOnly) => {
-        assert.ok(advisory && typeof advisory.id === "string" && pkg && typeof pkg.name === "string" && typeof pkg.version === "string", "Malformed audit finding");
+        assert.ok(advisory && isString(advisory.id) && pkg && isString(pkg.name) && isString(pkg.version), "Malformed audit finding");
         const normalized = advisoryVersions(versions);
 
         if (advisory.withdrawn != null || ignored.has(advisory.id)) return;
@@ -193,7 +194,7 @@ export function auditHeld(report, manifest, ignored = new Set()) {
     const warnings = report?.warnings;
 
     if (warnings == null) return [];
-    assert.ok(typeof warnings === "object", "Malformed audit warnings");
+    assert.ok(isObjectOrArray(warnings), "Malformed audit warnings");
     const direct = directDependencyNames(manifest), held = [];
 
     for (const kind of ["unmaintained", "yanked"]) {
@@ -434,7 +435,7 @@ function policy() {
 async function save(root, name, value) {
     await writeFile(
         path.join(root, name),
-        typeof value === "string" ? value : json(value),
+        isString(value) ? value : json(value),
         { mode: 0o600 },
     );
 }
@@ -520,7 +521,15 @@ async function verify(root) {
         const targets = [], index = {};
 
         for (const { name, version, advisories } of groups) {
-            const prefix = name.length === 1 ? `1/${name}` : name.length === 2 ? `2/${name}` : name.length === 3 ? `3/${name[0]}/${name}` : `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
+            let prefix;
+
+            switch (name.length) {
+                case 1:
+                case 2: prefix = `${name.length}/${name}`; break;
+                case 3: prefix = `3/${name[0]}/${name}`; break;
+                default: prefix = `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
+            }
+
             const response = await fetch(`https://index.crates.io/${prefix}`, { headers: { "User-Agent": "omg-cli cloud dependency CI" }, redirect: "error", signal: AbortSignal.timeout(30000) });
             assert.equal(response.status, 200, "Official registry index unavailable");
             const versions = (await response.text()).trim().split("\n").map(JSON.parse);
@@ -754,9 +763,9 @@ async function readmit(root) {
         await document(root, "registry.json"),
     );
     const manifest = request.source.sourceFiles.find((file) => file.path === "Cargo.toml")?.content;
-    assert.equal(typeof manifest, "string", "Cargo.toml source missing");
+    assert.ok(isString(manifest), "Cargo.toml source missing");
     const auditConfig = await github("GET", `/contents/.cargo/audit.toml?ref=${receipt.base}`);
-    assert.equal(typeof auditConfig?.content, "string", "Audit ignore policy source missing");
+    assert.ok(isString(auditConfig?.content), "Audit ignore policy source missing");
     assert.equal(auditConfig.encoding, "base64", "Audit ignore policy encoding unsupported");
     const auditSource = Buffer.from(auditConfig.content, "base64").toString("utf8");
     assert.equal(auditConfig.sha, blob(auditSource), "Audit ignore policy differs from pinned base");

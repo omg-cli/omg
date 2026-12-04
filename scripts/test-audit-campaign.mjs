@@ -1,3 +1,5 @@
+import { isFunction, isObject } from "effect/Predicate";
+
 const sha = /^[a-f0-9]{40}$/,
     digest = /^[a-f0-9]{64}$/,
     run = /^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$/;
@@ -113,8 +115,8 @@ export function planTestAuditContinuation(
     };
 }
 
-function shape(value, required, optional = []) {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+function hasExpectedKeys(value, required, optional = []) {
+    if (!isObject(value)) return false;
     const keys = Object.keys(value);
 
     return required.every((key) => Object.hasOwn(value, key)) &&
@@ -139,7 +141,7 @@ function renewalIntake(target, parent, revision, manifestDigest, publicationResu
 
     const controllerOnly = t?.kind === "test-audit-controller-only-renewal";
 
-    if (!shape(t, controllerOnly ? [...renewalRecordKeys, "imageInputsSha256"] : renewalRecordKeys))
+    if (!hasExpectedKeys(t, controllerOnly ? [...renewalRecordKeys, "imageInputsSha256"] : renewalRecordKeys))
         throw new Error("Campaign renewal record missing or inferred");
 
     if (!["test-audit-controller-renewal", "test-audit-controller-only-renewal"].includes(t.kind) || t.repository !== "omg-cli/omg" || t.enabled !== true)
@@ -184,7 +186,7 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         parentRef = `${parent.campaignRun?.runId}-${parent.campaignRun?.attempt}`,
         childRef = `${child?.campaignRun?.runId}-${child?.campaignRun?.attempt}`;
 
-    if (!shape(t, ["kind","repository","enabled","source","branch","publish","parent","parentController","priorChild","run","cursor","pageSize","pagePaths","totalPaths","manifestDigest","inventoryDigest","priorFormatting","priorImageDigest","imageDigest","verifierRevision","controllerRevision","recordSha256"]))
+    if (!hasExpectedKeys(t, ["kind","repository","enabled","source","branch","publish","parent","parentController","priorChild","run","cursor","pageSize","pagePaths","totalPaths","manifestDigest","inventoryDigest","priorFormatting","priorImageDigest","imageDigest","verifierRevision","controllerRevision","recordSha256"]))
         throw new Error("Campaign transition record missing or inferred");
 
     if (t.kind !== "test-audit-controller-transition" || t.repository !== "omg-cli/omg" || t.enabled !== true)
@@ -204,7 +206,7 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         childRef !== t.priorChild)
         throw new Error("Campaign transition parent or prior child lineage mismatch");
 
-    if (!shape(child, ["repository","sha","branch","baseSha","batches","campaignParent","campaignRun","candidateOutcomes","controllerRevision","coverageMeaning","formatting","publications","publishRequested","readPaths","sourceRange","status","suppliedPaths","triggerSha","unreviewedPaths"], ["testAudits","testAuditOutcomes"]) ||
+    if (!hasExpectedKeys(child, ["repository","sha","branch","baseSha","batches","campaignParent","campaignRun","candidateOutcomes","controllerRevision","coverageMeaning","formatting","publications","publishRequested","readPaths","sourceRange","status","suppliedPaths","triggerSha","unreviewedPaths"], ["testAudits","testAuditOutcomes"]) ||
         child.repository !== "omg-cli/omg" || child.branch !== "main" ||
         child.status !== "format-blocked" || child.sha !== t.source ||
         child.baseSha !== t.source || child.triggerSha !== t.source ||
@@ -238,7 +240,7 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         target.range?.resnapshot === true)
         throw new Error("Campaign transition page or inventory mismatch");
 
-    if (!shape(t.priorFormatting, ["runId","attempt","sha","ref"]) ||
+    if (!hasExpectedKeys(t.priorFormatting, ["runId","attempt","sha","ref"]) ||
         !/^[1-9][0-9]{0,19}$/.test(t.priorFormatting.runId ?? "") ||
         !/^[1-9][0-9]{0,5}$/.test(t.priorFormatting.attempt ?? "") ||
         t.priorFormatting.sha !== t.source || t.priorFormatting.ref !== "refs/heads/main" ||
@@ -254,7 +256,7 @@ function transitionIntake(target, parent, revision, manifestDigest, campaign) {
         throw new Error("Campaign transition runtime identity mismatch");
 
     if (!Array.isArray(child.unreviewedPaths) || child.unreviewedPaths.length !== 1 ||
-        !shape(child.unreviewedPaths[0], ["path","reason"]) ||
+        !hasExpectedKeys(child.unreviewedPaths[0], ["path","reason"]) ||
         child.unreviewedPaths[0].path !== "tests/debian_tests.rs" ||
         child.unreviewedPaths[0].reason !== "source-format-blocked")
         throw new Error("Campaign prior child blocked path mismatch");
@@ -290,11 +292,10 @@ export function admitTestAuditParent(target, parent, revision, manifestDigest, p
         Boolean(plan.resnapshot) !== Boolean(target.range.resnapshot))
         throw new Error("Campaign parent did not authorize this cursor or source");
 
-    if (plan.resnapshot)
-        return {
+    if (plan.resnapshot) {
+        const updated = {
             ...target,
             upstream: undefined,
-            ...(transition === null ? {} : { controllerTransition: transition }),
             range: {
                 ...target.range,
                 inventoryDigest: undefined,
@@ -302,6 +303,11 @@ export function admitTestAuditParent(target, parent, revision, manifestDigest, p
                 qualification: plan.qualification,
             },
         };
+
+        if (transition !== null) updated.controllerTransition = transition;
+
+        return updated;
+    }
 
     if (parent.sha !== target.sha || r.inventoryDigest !== target.range.inventoryDigest)
         throw new Error("Campaign immutable inventory mismatch");
@@ -407,23 +413,22 @@ export function testAuditTarget(input) {
             "Campaign continuation requires exact immutable parent identity",
         );
 
-    return {
+    const target = {
         branch: "main",
         sha: hasParent ? input.audit_sha : null,
         publish: input.publish === true || input.publish === "true",
-        range: {
-            kind: "test-audit",
-            cursor,
-            ...(input.audit_digest
-                ? { inventoryDigest: input.audit_digest }
-                : {}),
-            ...(input.audit_manifest
-                ? { manifestDigest: input.audit_manifest }
-                : {}),
-            ...(resnapshot ? { resnapshot: true } : {}),
-        },
-        ...(hasParent ? { auditParent: input.audit_parent } : {}),
+        range: { kind: "test-audit", cursor },
     };
+
+    if (input.audit_digest) target.range.inventoryDigest = input.audit_digest;
+
+    if (input.audit_manifest) target.range.manifestDigest = input.audit_manifest;
+
+    if (resnapshot) target.range.resnapshot = true;
+
+    if (hasParent) target.auditParent = input.audit_parent;
+
+    return target;
 }
 
 export async function parentPublicationResult(
@@ -618,7 +623,7 @@ export async function recoverMissingTestAuditRecord({
 }) {
     if (
         ![loadRecord, loadIntent, storeIntent, rerun].every(
-            (fn) => typeof fn === "function",
+            (fn) => isFunction(fn),
         )
     )
         throw new Error(

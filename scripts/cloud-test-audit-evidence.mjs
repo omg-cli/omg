@@ -1,3 +1,4 @@
+import { isObject } from "effect/Predicate";
 import { createHash } from "node:crypto";
 import {
     parseTestAuditEvidence,
@@ -124,7 +125,7 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
 
         const canonical = (value) =>
             JSON.stringify(value, (_, item) =>
-                item && typeof item === "object" && !Array.isArray(item)
+                isObject(item)
                     ? Object.fromEntries(
                           Object.entries(item).sort(([a], [b]) =>
                               a.localeCompare(b),

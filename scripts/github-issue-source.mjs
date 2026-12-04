@@ -1,3 +1,4 @@
+import { isString } from "effect/Predicate";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
@@ -12,7 +13,7 @@ function issueSnapshot(issue, number) {
     if (!Number.isSafeInteger(number) || number <= 0 || issue?.number !== number ||
         issue.state !== "open" || issue.pull_request ||
         issue.html_url !== `https://github.com/${SOURCE_REPOSITORY}/issues/${number}` ||
-        typeof issue.title !== "string" || !issue.title || typeof issue.body !== "string")
+        !isString(issue.title) || !issue.title || !isString(issue.body))
         throw new Error("Open OMG issue identity is required");
     const content = `${issue.title}\n\n${issue.body}`;
     const log = `Untrusted GitHub issue #${number}; independently verify the reported behavior.\n${content}`;

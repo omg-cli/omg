@@ -1,3 +1,4 @@
+import { isFunction } from "effect/Predicate";
 import { describe, expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import {
@@ -248,7 +249,7 @@ describe("Cloudflare CI proof admission", () => {
 import * as cloudEvidence from "../../scripts/cloud-ci-evidence.mjs";
 
 test("runtime plan preflight rejects a different or missing plan before CI starts", () => {
-    expect(typeof cloudEvidence.admitCloudCiRuntime).toBe("function");
+    expect(isFunction(cloudEvidence.admitCloudCiRuntime)).toBe(true);
     const runtime = { ok: true, engine: "@cloudflare/ci@0.2.0", planSha256: cloudEvidence.cloudCiPlanSha256 };
     expect(() => cloudEvidence.admitCloudCiRuntime(runtime)).not.toThrow();
 

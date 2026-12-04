@@ -1,3 +1,4 @@
+import { isFunction } from "effect/Predicate";
 import { test, expect } from "bun:test";
 import { createHash } from "node:crypto";
 import * as publication from "../../scripts/ai-review-publication.mjs";
@@ -27,7 +28,7 @@ const proposal = { purpose: "existing-test-strengthening", repository: "omg-cli/
     fault: { path: "src/value.rs", originalBlobSha: blob(intact), oldContentQuote: "2", newContent: fault, sha256: hash(fault) } };
 
 test("existing-test publication uses its separate proof adapter and cannot bypass raw admission", async () => {
-    expect(typeof publication.publishTestAuditReview).toBe("function");
+    expect(isFunction(publication.publishTestAuditReview)).toBe(true);
     const calls = [];
     const github = { request: async (method, route) => { calls.push({ method, route }); throw new Error("No source transport expected before invalid proof rejection"); } };
     let error;
