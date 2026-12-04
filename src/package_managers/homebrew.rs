@@ -271,6 +271,7 @@ fn classify_packages(
 #[derive(Debug, Clone)]
 struct LocalPackage {
     name: String,
+    kind: BrewKind,
     version: String,
     description: String,
     installed_on_request: bool,
@@ -707,6 +708,7 @@ impl HomebrewPackageManager {
                     };
                     packages.push(LocalPackage {
                         name,
+                        kind: BrewKind::Cask,
                         version,
                         description: String::new(),
                         installed_on_request,
@@ -822,7 +824,8 @@ impl HomebrewPackageManager {
 
         Ok(LocalPackage {
             name: name.to_string(),
-            version: version.clone(),
+            kind: BrewKind::Formula,
+            version,
             description,
             installed_on_request,
         })
@@ -1313,25 +1316,25 @@ impl PackageManager for HomebrewPackageManager {
             let mut updates = Vec::new();
 
             for pkg in installed {
-                let available_version = cache
-                    .formula_map
-                    .get(&pkg.name)
-                    .and_then(|&idx| cache.formulas[idx].versions.stable.clone())
-                    .or_else(|| {
-                        cache
-                            .cask_map
-                            .get(&pkg.name)
-                            .and_then(|&idx| cache.casks[idx].version.clone())
-                    });
+                let available_version = match pkg.kind {
+                    BrewKind::Formula => cache
+                        .formula_map
+                        .get(&pkg.name)
+                        .and_then(|&idx| cache.formulas[idx].versions.stable.as_deref()),
+                    BrewKind::Cask => cache
+                        .cask_map
+                        .get(&pkg.name)
+                        .and_then(|&idx| cache.casks[idx].version.as_deref()),
+                };
                 if let Some(available_version) = available_version {
-                    if Self::compare_homebrew_versions(&available_version, &pkg.version)
+                    if Self::compare_homebrew_versions(available_version, &pkg.version)
                         == std::cmp::Ordering::Greater
                     {
                         updates.push(UpdateInfo {
                             architecture: None,
-                            name: pkg.name.clone(),
-                            old_version: pkg.version.clone(),
-                            new_version: available_version,
+                            name: pkg.name,
+                            old_version: pkg.version,
+                            new_version: available_version.to_owned(),
                             repo: "homebrew".to_string(),
                         });
                     }
@@ -1731,6 +1734,36 @@ mod tests {
 
         assert_eq!(packages.len(), 1);
         assert!(packages[0].installed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn updates_compare_each_installed_kind_with_its_own_catalog() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cellar = root.path().join(CELLAR_DIR);
+        fs::create_dir_all(cellar.join("shared").join("9.0")).await?;
+        fs::create_dir_all(root.path().join(CASKROOM_DIR).join("shared").join("1.0")).await?;
+        let formula = serde_json::from_value(serde_json::json!({
+            "name": "shared", "versions": { "stable": "9.0" }
+        }))?;
+        let cask = serde_json::from_value(serde_json::json!({
+            "token": "shared", "version": "2.0"
+        }))?;
+        let manager = HomebrewPackageManager {
+            prefix: root.path().to_path_buf(),
+            cellar,
+            cache: Arc::new(RwLock::new(Some(HomebrewPackageManager::build_cache(
+                vec![formula],
+                vec![cask],
+            )))),
+            client: crate::core::http::download_client().clone(),
+        };
+
+        let updates = manager.list_updates().await?;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].name, "shared");
+        assert_eq!(updates[0].old_version, "1.0");
+        assert_eq!(updates[0].new_version, "2.0");
         Ok(())
     }
 

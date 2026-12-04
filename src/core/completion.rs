@@ -199,19 +199,17 @@ impl CompletionEngine {
                         }
                     }
                     "rust" => {
-                        let toolchain = path.join("rust-toolchain");
-                        if let Some(content) = read_optional_file(&toolchain)? {
-                            suggestions.push(content.trim().to_string());
-                        } else {
-                            let toolchain_toml = path.join("rust-toolchain.toml");
-                            if let Some(content) = read_optional_file(&toolchain_toml)?
-                                && content.contains("channel = \"")
-                                && let Some(v) = content
-                                    .split("channel = \"")
-                                    .nth(1)
-                                    .and_then(|s| s.split('"').next())
-                            {
-                                suggestions.push(v.to_string());
+                        use crate::runtimes::RustManager;
+
+                        for name in ["rust-toolchain", "rust-toolchain.toml"] {
+                            let pin = path.join(name);
+                            if let Some(content) = read_optional_file(&pin)? {
+                                let request = RustManager::parse_toolchain_content(&pin, &content)
+                                    .with_context(|| {
+                                        format!("Failed to parse {}", pin.display())
+                                    })?;
+                                suggestions.push(request.channel);
+                                break;
                             }
                         }
                     }
@@ -441,6 +439,18 @@ mod tests {
         let candidates = vec!["a".to_string(), "b".to_string()];
         let results = engine.fuzzy_match("", candidates.clone());
         assert_eq!(results, candidates);
+    }
+
+    #[test]
+    fn probe_context_reads_the_active_rust_toolchain_channel() {
+        let project = TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("rust-toolchain.toml"),
+            "[toolchain]\n# channel = \"nightly\"\nchannel='stable'\n",
+        )
+        .unwrap();
+        let suggestions = CompletionEngine::probe_context_from(project.path(), "rust").unwrap();
+        assert_eq!(suggestions, ["stable"]);
     }
 
     #[test]
