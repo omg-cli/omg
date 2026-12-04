@@ -61,6 +61,8 @@ def table(archive, name):
                 raise ValueError(f"{name}:{line}: missing classification")
             if category not in CLASSIFICATIONS:
                 raise ValueError(f"{name}:{line}: unknown classification {category!r}")
+            if name not in {"claims/baseline.tsv", "claims/resolutions.tsv"} and not row.get("frozen_file_sha256"):
+                raise ValueError(f"{name}:{line}: missing frozen_file_sha256")
     return rows
 
 
@@ -174,7 +176,8 @@ def main():
                     by_path[row["path"]].append(row)
 
     bundle = json.loads(git_source(BUNDLE))["files"]
-    verify_inventory_paths(inventory, frozen_paths(), bundle)
+    tracked = set(frozen_paths())
+    verify_inventory_paths(inventory, tracked, bundle)
     checked = 0
     unavailable = 0
     if by_path.keys() - inventory.keys():
@@ -190,6 +193,10 @@ def main():
             "tests/contracts/README.md",
         }
         origin = record["provenance"]
+        if path in tracked and origin != f"git:{REVISION}":
+            raise ValueError(f"{path}: provenance must identify the frozen Git revision")
+        if path.startswith(BUNDLE + "!") and origin != "virtual-member":
+            raise ValueError(f"{path}: provenance must identify a virtual bundle member")
         if origin == "virtual-member":
             container, member = path.split("!", 1)
             if container != BUNDLE:

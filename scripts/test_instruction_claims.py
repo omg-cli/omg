@@ -106,6 +106,9 @@ class ClaimEvidenceTests(unittest.TestCase):
                     CLAIMS.main()
                 (root / "note.md").write_bytes(b"old")
                 self.assertEqual(CLAIMS.main(), 0)
+                with patch.object(CLAIMS, "frozen_paths", return_value=["note.md"]), \
+                        self.assertRaisesRegex(ValueError, "note.md.*provenance"):
+                    CLAIMS.main()
 
     def test_partial_ledger_cannot_silently_become_inventory_only(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -152,11 +155,42 @@ class ClaimEvidenceTests(unittest.TestCase):
                 with self.subTest(column=column), self.assertRaisesRegex(ValueError, "missing classification"):
                     CLAIMS.table(archive, name)
 
+    def test_bundle_member_cannot_substitute_a_local_file_with_the_same_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive_path = root / "fixture.zip"
+            name = CLAIMS.BUNDLE + "!guide.md"
+            local = root / name
+            local.parent.mkdir(parents=True)
+            local.write_bytes(b"local")
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                header = "path\tprovenance\taudience\tbytes\tsha256\n"
+                archive.writestr("inventory/frozen.tsv", header + f"{name}\tignored-local\thuman-reference\t5\t"
+                                 f"{hashlib.sha256(b'local').hexdigest()}\n")
+                archive.writestr("inventory/supplemental-sources.tsv", header)
+                archive.writestr("inventory/classification-coverage.tsv", "\t".join(CLAIMS.COVERAGE_FIELDS)
+                                 + f"\n{name}\thuman-reference\t5\t0\tinventory only\t\n")
+                for ledger in ("baseline", "resolutions"):
+                    archive.writestr(f"claims/{ledger}.tsv", "path\tdecision\n")
+            bundle = b'{"files":{"guide.md":{"content":"original"}}}'
+            with patch.object(CLAIMS, "ROOT", root), patch.object(CLAIMS, "ARCHIVE", archive_path), \
+                    patch.object(sys, "argv", ["verify"]), patch.object(CLAIMS, "git_source", return_value=bundle), \
+                    self.assertRaisesRegex(ValueError, "guide.md.*provenance"):
+                CLAIMS.main()
+
     def test_section_label_cannot_substitute_for_classification(self):
         with zipfile.ZipFile(io.BytesIO(), "w") as archive:
             name = "claims/review.tsv"
             archive.writestr(name, "path\tclassification\nguide.md\tfirst-time checkout example\n")
             with self.assertRaisesRegex(ValueError, "unknown classification"):
+                CLAIMS.table(archive, name)
+
+    def test_supplement_requires_its_own_frozen_source_digest(self):
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            name = "claims/supplement.tsv"
+            archive.writestr(name, "path\tclassification\tsource_clause\n"
+                             "guide.md\trestates code or types\tsha256:" + "0" * 64 + "\n")
+            with self.assertRaisesRegex(ValueError, "frozen_file_sha256"):
                 CLAIMS.table(archive, name)
 
     def test_complete_sources_cannot_lose_first_middle_last_or_all_claims(self):
