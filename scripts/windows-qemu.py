@@ -35,6 +35,7 @@ def module(name, path):
 
 
 FEATURES = module('native_recipe', ROOT / 'scripts/native-build-artifact.py').FEATURES
+allocated = module('windows_storage', ROOT / 'scripts/windows_storage.py').allocated
 IMAGES = module('image_verifier', ROOT / 'scripts/verify-qemu-image.py')
 SMOKE_TESTS = {
     'arch': ['package_managers::pacman_db::db::tests::parse_sync_db_handles_gzip_and_zstd_after_magic_probe',
@@ -74,20 +75,6 @@ def owned(path, parent):
             require(not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400,
                     'reparse or symlink path is not admitted')
     return path
-
-
-def allocated(path):
-    if os.name != 'nt':
-        return path.stat().st_size
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    function = kernel.GetCompressedFileSizeW
-    function.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
-    function.restype = ctypes.c_uint32
-    high = ctypes.c_uint32()
-    ctypes.set_last_error(0)
-    low = function(str(path), ctypes.byref(high))
-    require(low != 0xffffffff or ctypes.get_last_error() == 0, 'cannot measure allocated disk space')
-    return (high.value << 32) + low
 
 
 def storage_guard(state, disk=None, projected=0):
