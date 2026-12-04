@@ -33,6 +33,9 @@ jobs:
           # events the default checkout otherwise selects the release tag.
           ref: main
 
+      - name: Verify changelog template and workflow
+        run: python3 -m unittest discover -s tests -p test_changelog_workflow_security.py
+
       - name: Install git-cliff
         uses: taiki-e/install-action@e67fa11c4b9316fa714ddf0abed07a0c3143b95b # v2.87.4
         with:
