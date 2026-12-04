@@ -17,6 +17,15 @@ test("frontmatter keeps YAML and JSON as data", () => {
     expect(ConfigMarkdown.parse("---\r\nname: audit\r\n---\r\nBody").content).toBe("Body");
 });
 
+test("frontmatter retains nested YAML values and rejects sequences at the root", () => {
+    const parsed = matter("---\noptions:\n  files: [README.md, Cargo.toml]\n  enabled: true\n  limit: .inf\n  ratio: .nan\n---\nBody");
+
+    expect(parsed.data).toEqual({
+        options: { files: ["README.md", "Cargo.toml"], enabled: true, limit: Infinity, ratio: NaN },
+    });
+    expect(() => matter("---\n- audit\n---\nBody")).toThrow("Frontmatter must contain a mapping");
+});
+
 test("frontmatter rejects executable formats even for a plain data literal", () => {
     const literal = '{"name":"audit"}';
 
