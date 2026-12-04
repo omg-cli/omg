@@ -383,13 +383,6 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
 - [ ] Queries shorter than three characters full-scan the catalog (`src/daemon/index.rs:461-463`),
       and the description fallback also iterates every item whenever `name_match_count < limit`
       (`index.rs:438-457`), so longer queries degrade too. No minimum query length. verified
-- [ ] QEMU summary gate never asserts the expected lane set. It checks job results, accepting
-      `success` or `skipped` (`.github/workflows/qemu-matrix.yml:551-557`), while lanes come from a
-      jq filter over inline JSON (`:186`) whose `select` yields `[]` on any mismatch, and nothing
-      compares lane count to `distros` (`:194`). Removing one distro row produces a passing run
-      covering fewer distros. Add the assertion and prove it fails when a lane is removed. This is
-      the most material omission in issue #611: that summary job is the only aggregator, and #611
-      lists honest reporting as an already-achieved property. reported
 - [ ] Storage-fault harness tests a different module than it appears to.
       `scripts/qemu-storage-faults.py` drives `omg privacy export`, which reaches
       `crate::core::safe_ops::atomic_write_file_sync` (`src/cli/telemetry.rs:146` ->
@@ -527,9 +520,6 @@ Verified against the crates.io API on 2026-09-29.
       fourteen call sites pass `$GITHUB_SHA` (`.github/workflows/ci.yml:1007-1015`,
       `release.yml:69-75`) and `scripts/test_release_workflow_boundaries.py:108` asserts that
       pattern. Harden the script anyway, but it is not a live bypass. verified
-- [ ] The QEMU matrix does block releases, transitively: `ci-success` needs `qemu`
-      (`ci.yml:885,903,904,925`) and `release.yml:69,83` gates every build on the resulting ci.yml
-      result. An earlier draft of this review claimed otherwise and was wrong. verified
 - [ ] Unsafe source inventory is not a soundness proof. Correction, 2026-09-30: the earlier
       dated inventory reported sixteen blocks, two in production, not compiler-proven safety.
       Cargo sets `unsafe_code = "warn"`, not deny or forbid. An unannotated block warns unless
