@@ -37,7 +37,7 @@ def repo_root() -> Path:
 def git_capture(root: Path) -> dict:
     def run(args: list[str]) -> str:
         try:
-            return subprocess.check_output(args, cwd=root, text=True).strip()
+            return subprocess.check_output(args, cwd=root, text=True).rstrip("\n")
         except (subprocess.CalledProcessError, FileNotFoundError):
             return ""
 
@@ -412,6 +412,23 @@ def main() -> int:
         print("Measurement validation passed (not a workload-equivalence assertion)")
         return 0
 
+    search = load_json(source / "search.json") or {}
+    daemon = daemon_result(search)
+    pacman = find_result(search.get("results", []), "pacman")
+    status = load_json(source / "status.json") or {}
+    status_daemon = daemon_result(status)
+    search_ms = round(ms(daemon), 1) if daemon else None
+    status_ms = round(ms(status_daemon), 1) if status_daemon else None
+    speedup = None
+    if daemon and pacman and ms(daemon) > 0:
+        speedup = f"{ms(pacman) / ms(daemon):.1f}x"
+    if args.update_gate and (search_ms is None or status_ms is None or not speedup):
+        print(
+            "Cannot update gate: missing daemon search, daemon status, or pacman result",
+            file=sys.stderr,
+        )
+        return 1
+
     git = git_capture(root)
     host = host_capture()
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -439,17 +456,6 @@ def main() -> int:
         payload = load_json(source / f"{name}.json")
         if payload:
             scenarios[name] = summarize_scenario(payload)
-
-    search = load_json(source / "search.json") or {}
-    daemon = daemon_result(search)
-    pacman = native_result(search)
-    status = load_json(source / "status.json") or {}
-    status_daemon = daemon_result(status)
-    search_ms = round(ms(daemon), 1) if daemon else None
-    status_ms = round(ms(status_daemon), 1) if status_daemon else None
-    speedup = None
-    if daemon and pacman and ms(daemon) > 0:
-        speedup = f"{ms(pacman) / ms(daemon):.1f}x"
 
     meta = {
         "id": record_id,
@@ -490,12 +496,6 @@ def main() -> int:
         )
 
     if args.update_gate:
-        if search_ms is None or status_ms is None or not speedup:
-            print(
-                "Cannot update gate: missing daemon search, daemon status, or pacman result",
-                file=sys.stderr,
-            )
-            return 1
         summary = {
             "timestamp": timestamp,
             "search_ms": search_ms,

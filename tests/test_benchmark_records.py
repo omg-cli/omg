@@ -18,6 +18,8 @@ from typing import Protocol, cast
 
 
 class Recorder(Protocol):
+    def git_capture(self, root: Path) -> dict[str, object]: ...
+
     def validate_results(self, source: Path) -> list[str]: ...
 
     def daemon_result(self, payload: dict[str, object]) -> dict[str, object] | None: ...
@@ -75,6 +77,20 @@ class BenchmarkAdmissionTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.source = Path(self.directory.name)
         self.recorder = load_recorder()
+
+    def test_git_metadata_preserves_first_unstaged_filename(self) -> None:
+        subprocess.run(["git", "init", "-q"], cwd=self.source, check=True)
+        workflow = self.source / ".workflow.yml"
+        workflow.write_text("first\n", encoding="utf-8")
+        subprocess.run(["git", "add", workflow.name], cwd=self.source, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+             "-c", "commit.gpgsign=false", "commit", "-qm", "baseline"],
+            cwd=self.source, check=True,
+        )
+        workflow.write_text("changed\n", encoding="utf-8")
+
+        self.assertEqual(self.recorder.git_capture(self.source)["dirty_files"], [workflow.name])
 
     def write_results(self, *results: dict[str, object]) -> None:
         (self.source / "search.json").write_text(
@@ -665,6 +681,27 @@ class HeadlineResolutionTests(unittest.TestCase):
         native = self.recorder.native_result(payload)
         self.assertIsNotNone(native)
         self.assertEqual(cast(dict[str, object], native)["command"], "dnf")
+
+    @unittest.skipUnless(os.name == "posix", "recording captures Unix host metadata")
+    def test_gate_updates_require_the_pacman_measurement(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        status = {"results": [measurement("OMG", 0.1)]}
+        (self.source / "status.json").write_text(json.dumps(status), encoding="utf-8")
+        search = [measurement("OMG", 0.2), measurement("dnf", 1.0)]
+        self.write_results(*search)
+        command = [sys.executable, str(script), "--source", ".", "--scenario", "search",
+                   "--update-gate", "--id", "fixture"]
+        refused = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("pacman", refused.stderr)
+        self.assertFalse((self.source / "benchmarks").exists())
+
+        self.write_results(*search, measurement("pacman", 0.4))
+        accepted = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        summary = json.loads((self.source / "benchmarks" / "summary.json").read_text())
+        self.assertEqual(summary["speedup"], "2.0x")
 
     def test_render_uses_current_label(self) -> None:
         self.write_results(measurement("OMG", 0.2), measurement("pacman", 0.4))

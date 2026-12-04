@@ -33,7 +33,7 @@ awk -v version="$VERSION_CLEAN" '
         if (in_version) {
             exit
         }
-        if ($0 ~ "\\[" version "\\]") {
+        if (index($0, "## [" version "]") == 1) {
             in_version = 1
             found = 1
             next
