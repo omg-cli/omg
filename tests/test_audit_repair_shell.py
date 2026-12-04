@@ -180,6 +180,31 @@ run_omg() { echo diagnostic >&2; printf '%s' "$PAYLOAD"; return "$CLI_STATUS"; }
         script = function(helper, "recipe") + '\ndrive() { exit 99; }\nrecipe nonexistent'
         self.assertEqual(self.run_bash(script, SCRIPT_DIR=str((ROOT / helper).parent)).returncode, 2)
 
+    def test_repeated_drive_retains_each_transcript_within_the_same_second(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+set -eu
+assert_read_only_command() { :; }
+prepare_run() { :; }
+require_fresh_binary() { :; }
+sandbox_dir() { echo "$FIXTURE"; }
+evidence_dir() { echo "$FIXTURE"; }
+source_digest() { echo fixture; }
+host_pacman_db_fingerprint() { echo fixture; }
+date() { echo 20261204T000000Z; }
+run_omg() { echo "$OBSERVATION"; }
+""" + function(helper, "drive") + """
+OBSERVATION=first drive sample -- status
+OBSERVATION=second drive sample -- status
+"""
+            result = self.run_bash(script, REPO_ROOT=str(ROOT), OMG_BIN="/bin/true", FIXTURE=directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipts = [p.read_text() for p in Path(directory).glob("*-sample.txt")]
+            self.assertEqual(len(receipts), 2)
+            for observation in ("first", "second"):
+                self.assertEqual(sum(f"\n{observation}\n" in receipt for receipt in receipts), 1)
+
     @unittest.skipUnless(os.name == "posix" and Path("/proc/self/uid_map").exists()
                          and os.geteuid() == 0, "requires Linux root")
     def test_verifier_refuses_host_root_before_executing_omg(self):

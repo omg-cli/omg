@@ -224,8 +224,8 @@ drive() {
   local -a validator=()
   evidence=$(evidence_dir)
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  transcript="$evidence/${stamp}-${feature}.txt"
-  raw="$(sandbox_dir)/drive.raw"
+  transcript=$(mktemp --suffix="-$feature.txt" "$evidence/$stamp-XXXXXXXX")
+  raw=$(mktemp "$(sandbox_dir)/drive-XXXXXXXX")
   db_before=$(host_pacman_db_fingerprint)
 
   if [[ $1 == outdated && " ${*:2} " == *" --json "* ]]; then
