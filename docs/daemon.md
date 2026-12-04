@@ -44,15 +44,7 @@ stops with a message naming that socket instead of starting a second instance:
 Daemon is already running and responding on /run/user/1000/omg.sock
 ```
 
-```bash
-# The order the socket path is resolved in (first match wins):
-#   1. $OMG_SOCKET_PATH
-#   2. $XDG_RUNTIME_DIR/omg.sock
-#   3. /run/user/<uid>/omg.sock
-#   4. /tmp/omg-<uid>/omg.sock
-#   5. a private <data-dir>/run/omg.sock when the /tmp fallback exists but is unsafe
-omg daemon-status
-```
+Use `omg daemon-status` to check the running instance. To locate its socket under your account, see [Where the socket lives](./ipc.md#where-the-socket-lives).
 
 The socket is bound mode `0600` and its parent directory mode `0700`; both ends revalidate
 that the parent is a real directory owned by you with no group or world bits. A stale socket
