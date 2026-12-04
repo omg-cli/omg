@@ -25,13 +25,11 @@ history and your installed runtimes separately.
 | Binary status snapshot | `omg.status`, beside the socket in the session runtime directory | Rewritten each refresh; accepted only when ≤ 5 minutes old | `omg ec`, `omg tc`, `omg oc`, `omg uc` | Yes — it is derived data |
 
 ```bash
-# The two files you can inspect directly, with the counters that read the binary one.
-omg daemon-status                                   # resolved socket and daemon state
-ls -l "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omg.status"
-omg ec                                              # explicitly installed packages
-omg tc                                              # total installed packages
-omg oc                                              # orphan candidates
-omg uc                                              # updates available
+omg config get socket   # omg.status is in the same directory
+omg ec                  # explicitly installed packages
+omg tc                  # total installed packages
+omg oc                  # orphan candidates
+omg uc                  # updates available
 ```
 
 Transaction history, the hash-chained audit log, and installed runtimes share the data
@@ -40,21 +38,9 @@ directory but are **not** caches: see [history](./history.md) and
 
 ## What the binary snapshot contains
 
-`omg.status` is a fixed 32-byte record. Shell hooks can read it without
-starting an OMG process or querying a package database:
+The daemon writes four package counts and a timestamp. The CLI checks the parent directory, file ownership and permissions, record size, format header and timestamp before using those counts. It rejects future timestamps as well as stale ones. The [binary record and reader](../src/core/fast_status.rs) define the layout and acceptance rules.
 
-```text
-offset  size  field
-0       4     magic 0x4F4D4753 ("OMGS")   ← identifies the file and its byte order
-4       4     format version              ← bumped when the layout changes
-8       16    four u32 counts: total, explicit, orphan, updates-available
-24      8     unix timestamp, seconds     ← the freshness check reads this
-```
-
-A counter accepts the file only when it is a regular file, owned by you, exactly the
-expected size, and no older than **five minutes** (`FAST_STATUS_FRESHNESS_SECS = 300` in
-`src/core/fast_status.rs`). Anything else silently falls back to the slower CLI path, which
-is why a counter value can change after a background refresh.
+The [shell hooks](../src/hooks/mod.rs) can read the snapshot without starting the CLI. Zsh also keeps counts in memory between prompt refreshes. The [shell tests](../tests/test_shell_hook_behavior.py) exercise fresh, stale and future-dated records with the emitted hooks.
 
 The JSON snapshot is published atomically: a same-directory temporary file, `fsync`, then a
 rename, with owner-only permissions. A reader therefore sees either the previous complete
@@ -72,10 +58,6 @@ snapshot or the new one, never a half-written file.
 omg search ripgrep --no-aur    # skip the network-backed AUR lane entirely
 omg status --fast              # counts only, skipping the slower dependency scan
 ```
-
-Real-world mirrors are also probed concurrently: the sync path races mirror `HEAD` requests
-with a bounded timeout (`MIRROR_RACE_TIMEOUT_MS` in `src/package_managers/parallel_sync.rs`)
-and uses the first that answers, rather than trying each mirror in turn.
 
 ## What is safe to remove
 

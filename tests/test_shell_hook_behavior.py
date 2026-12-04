@@ -292,6 +292,22 @@ omg-explicit-count
                              ["45", "123", "6", "7", "1", "0", "0", "0", "0", "73"])
             self.assertEqual((root / "events").read_text(), "cli-fallback\n")
 
+    def test_zsh_refreshes_after_clock_moves_behind_last_prompt_read(self):
+        self.shell("zsh")
+        with tempfile.TemporaryDirectory(prefix="omg-hook-clock-") as directory:
+            root = Path(directory)
+            for name, count in (("status", 123), ("updated", 456)):
+                (root / name).write_bytes(struct.pack("<IB3xIIIIQ", 1330464595, 1,
+                                                      count, 45, 6, 7, int(time.time())))
+            script = '''. "$HOOK"
+omg-tc
+_OMG_CACHE_TIME=$(( EPOCHSECONDS + 3600 ))
+/bin/cp "$HOME/updated" "$HOME/status"
+_omg_refresh_cache
+omg-tc
+'''
+            self.assertEqual(self.run_shell("zsh", script, root).splitlines(), ["123", "456"])
+
     def test_actual_cli_refuses_unreviewed_runtime_path(self):
         binary = os.environ.get("OMG_HOOK_TEST_BINARY")
         if not binary:

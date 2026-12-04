@@ -991,7 +991,7 @@ _omg_refresh_cache() {
   local f=__OMG_STATUS_FILE__
   local now=$EPOCHSECONDS
   # Only refresh every 60 seconds when we already have a cached reading
-  (( _OMG_CACHE_TIME > 0 && now - _OMG_CACHE_TIME < 60 )) && [[ -f "$f" ]] && return
+  (( _OMG_CACHE_TIME > 0 && now >= _OMG_CACHE_TIME && now - _OMG_CACHE_TIME < 60 )) && [[ -f "$f" ]] && return
   _omg_status_file_valid || {
     _OMG_TOTAL=0
     _OMG_EXPLICIT=0
