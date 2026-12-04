@@ -28,6 +28,23 @@ class ScorecardTests(unittest.TestCase):
     def test_original_scorecard(self):
         self.assertEqual(REPLAY.scorecard(self.results, self.judgments), ({"A": 10, "B": 10, "C": 10}, "C"))
 
+    def test_access_replay_binds_prompt_and_observations(self):
+        with zipfile.ZipFile(REPLAY.ARCHIVE) as archive:
+            raw = json.loads(archive.read("trial/round-evidence.json"))
+            counts = REPLAY.verify_access(archive, raw, self.results)
+            self.assertEqual(counts, {"A": 0, "B": 7, "C": 0})
+            for kind in ("root", "read", "native"):
+                changed = copy.deepcopy(raw)
+                turn = changed["units"]["unit-01"][0]
+                if kind == "root":
+                    changed["common"]["before_root"] += "extra guidance"
+                elif kind == "read":
+                    turn["exchange"]["observations"][0] = "a different read"
+                else:
+                    turn["native_item_types"].append("command_execution")
+                with self.subTest(kind=kind), self.assertRaises(ValueError):
+                    REPLAY.verify_access(archive, changed, self.results)
+
     def test_judged_diff_and_tested_artifact_have_the_same_baseline(self):
         REPLAY.verify_packet_diff(self.packet, self.entry_blob)
         for change in ({"installed_entry_point": "# changed\n" + self.packet["installed_entry_point"]},
