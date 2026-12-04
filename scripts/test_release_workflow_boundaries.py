@@ -23,6 +23,12 @@ def step_script(block, name):
     return textwrap.dedent(step.split('        run: |\n', 1)[1])
 
 
+def with_fixture_commands(script, *names):
+    # Git Bash prepends its own Git directory when it imports the Windows PATH.
+    checks = [f'[[ "$(command -v {name})" == "$PWD/{name}" ]] || exit 97' for name in names]
+    return '\n'.join(['export PATH="$PWD:$PATH"', *checks, script])
+
+
 class ReleaseWorkflowBoundaryTests(unittest.TestCase):
     def replay_r2_publication(self, failure='none', workflow=None):
         if workflow is None:
@@ -200,6 +206,7 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
     def test_release_dispatch_cannot_tag_without_exact_authorization_and_push_ci(self):
         workflow = (WORKFLOWS / 'authorize-release.yml').read_text()
         script = step_script(job_block(workflow, 'tag'), 'Verify and authorize the release candidate')
+        script = with_fixture_commands(script, 'git', 'gh', 'python3')
         sha = 'a' * 40
         approved = f'v0.1.225@{sha}'
         main = 'refs/heads/main'
@@ -266,7 +273,7 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
                     fixture = root / name
                     fixture.write_text('#!/bin/sh\n' + body, encoding='utf-8', newline='\n')
                     fixture.chmod(0o700)
-                env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
+                env = dict(os.environ,
                            GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REF=main, GITHUB_SHA=sha,
                            GITHUB_RUN_ATTEMPT='1', GITHUB_STEP_SUMMARY=str(root / 'summary'),
                            RUNNER_TEMP=str(root),
@@ -275,6 +282,7 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
                 env.update(overrides)
                 result = subprocess.run([BASH, '-e', '-o', 'pipefail', '-c', script], cwd=root,
                                         env=env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 97, 'Bash did not select the fixture commands')
                 lookups = root / 'lookups'
                 self.assertEqual(lookups.read_text().splitlines() if lookups.exists() else [],
                                  [f'{name} {sha}' for name in expected_lookups])
@@ -304,16 +312,16 @@ class ReleaseWorkflowBoundaryTests(unittest.TestCase):
         release = (WORKFLOWS / 'release.yml').read_text(encoding='utf-8')
         script = step_script(job_block(release, 'gate-on-ci'),
                              'Require successful CI and benchmark runs for this commit')
+        script = with_fixture_commands(script, 'python3')
         expected = [f'{EVIDENCE_SCRIPT} fixture-commit']
         for value in ('true', 'false', '$(touch injected)'):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 gate = root / 'python3'
-                gate.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> gate-calls\n')
+                gate.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> gate-calls\n', newline='\n')
                 gate.chmod(0o700)
                 env = dict(os.environ, GITHUB_EVENT_NAME='workflow_dispatch',
-                           GITHUB_SHA='fixture-commit', GITHUB_REF='refs/tags/v1.2.3', DRY_RUN=value,
-                           PATH=str(root) + os.pathsep + os.environ['PATH'])
+                           GITHUB_SHA='fixture-commit', GITHUB_REF='refs/tags/v1.2.3', DRY_RUN=value)
                 result = subprocess.run([BASH, '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', script],
                                         cwd=root, env=env, capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr)
