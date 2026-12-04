@@ -45,61 +45,7 @@ separate recovery decision before retrying publication.
 
 ## Pipeline overview
 
-```mermaid
-flowchart TD
-    A[Tag push v* or manual dispatch] --> B[gate-on-ci]
-    B --> C[Build Arch, Debian, Ubuntu, Fedora, and macOS archives]
-    C --> D[Smoke-test APT archives, generate SBOM, collect artifacts]
-    D --> E[Verify checksums and attestations]
-    E --> F[Publish GitHub Release]
-    F --> G[Upload archives and sidecars to R2]
-    G --> H[Round-trip verify every object]
-    H --> I[Publish latest-version marker]
-```
-
-```
-tag push (v*) or manual dispatch
-        │
-        ▼
-gate-on-ci ──▶ build-arch / build-debian (Bookworm + Trixie) / build-ubuntu / build-fedora / build-macos
-   (1)                  │  (digest-pinned distro containers, 1.95.0 toolchain)
-                        ▼
-                   smoke-apt (APT 6 and APT 7) → release
-                   (SBOM → checksum-verified collection → attest → GitHub Release)
-                        │
-                        ▼
-                   sync-r2  (environment: production)
-                         1. upload archives + .sha256 sidecars to R2
-                         2. round-trip verify every uploaded object
-                         3. publish `latest-version` marker (LAST)
-```
-
-Checks configured in `.github/workflows/release.yml`:
-
-- **No publish from a red commit.** `gate-on-ci` requires successful `CI` and
-  `Benchmark` runs for the exact release commit; in-progress runs are *watched
-  to completion* rather than raced. A nonpublishing dry run skips this gate.
-  Existing-tag R2 sync follows a separate published-release verification path.
-- **Reproducible dependency set.** Every build uses `--locked` against
-  `Cargo.lock`; the SBOM job fails if generation mutates the lockfile.
-- **Artifact allowlist.** `scripts/collect-release-artifacts.sh` refuses
-  anything that is not exactly the six platform archives, their `.sha256`
-  sidecars, and the CycloneDX SBOM. The sixth archive targets Debian Trixie
-  and other supported APT 7 hosts.
-- **Fail-closed publish.** If any uploaded R2 object cannot be re-downloaded
-  byte-identical, the job aborts *before* the `latest-version` marker moves.
-- **Cache policy matches mutability.** Version-addressed archives and `.sha256`
-  sidecars are uploaded with `Cache-Control: public, max-age=31536000,
-  immutable`. The mutable `install.sh` mirror and its sidecar use
-  `max-age=0, must-revalidate`. The `latest-version` marker uses `no-store`
-  in both `release.yml` and `scripts/r2-rollback.sh`.
-- **Remote R2 only.** Wrangler 4's `r2 object` commands default to local
-  Miniflare storage. `release.yml` and `scripts/r2-rollback.sh` pass `--remote`
-  so publishes hit the production `omg-releases` bucket.
-- **Pinned release tooling.** All actions are SHA-pinned (Renovate with a
-  7-day dwell time), containers are digest-pinned, and `wrangler` is installed
-  with `npm ci` from a committed lockfile (`.github/deps/release-tools`), so
-  downloaded npm packages are checked against their locked integrity hashes.
+The release workflow builds and verifies the platform archives, publishes them on GitHub, then syncs them to R2. The version marker moves only after the uploaded objects have passed round-trip verification. Use the workflow for the accepted events, prerequisite checks and recovery path, and the collector for the archive, checksum and SBOM allowlist. [Release workflow](../.github/workflows/release.yml) · [Artifact collector](../scripts/collect-release-artifacts.sh)
 
 Pinned `cargo-cyclonedx` generates a CycloneDX 1.5 dependency SBOM from all Cargo features and targets. GitHub Releases publishes the SBOM and attests it alongside the archives. R2 publishes the archives and checksum sidecars. Each archive contains a platform build, and the dependency SBOM describes the combined Cargo dependency graph. [Snyk Enterprise accepts CycloneDX 1.5 for Cargo dependency scans](https://docs.snyk.io/developer-tools/snyk-cli/commands/sbom-test).
 

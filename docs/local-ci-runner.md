@@ -13,12 +13,7 @@ OMG keeps its GitHub Actions workflows. A repository variable opts one trusted
 Fedora x86_64 QEMU guest into the local runner. The hosted label remains the
 default; clearing the variable restores it without changing workflow files.
 
-| Work | Runner |
-| --- | --- |
-| Fedora x86_64 QEMU guest on push, schedule, or dispatch from `main` | `OMG_CI_LINUX_RUNNER` when set; otherwise `ubuntu-24.04` |
-| Other Linux jobs, pull requests, merge queue, and dispatch from another branch | GitHub-hosted `ubuntu-24.04` |
-| Native ARM64 builds and QEMU guests | GitHub-hosted `ubuntu-24.04-arm`, or the explicitly configured native ARM runner |
-| macOS builds and smoke tests | GitHub-hosted `macos-14` |
+The reusable lane owns the trusted main-event selector and hosted fallback. Other architectures and platforms use their own job configurations. [QEMU lane](../.github/workflows/qemu-lane.yml) · [Routing checks](../scripts/test_local_ci_routing.py)
 
 This narrow pilot keeps the parallel native builds and the other three QEMU
 guests hosted. In the fully hosted #519 run, the native Linux jobs and four
@@ -44,9 +39,8 @@ the runner:
 omg-cli/omg/.github/workflows/qemu-lane.yml@refs/heads/main
 ```
 
-The configured group now allows only this workflow. Do not replace it with an
-unrestricted group or a repository runner. Review the group settings after any
-organization change. The runner's
+Confirm that the organization's group still allows only this workflow before
+enabling local routing and after any organization change. The runner's
 Docker access and passwordless `sudo` allow jobs to administer its WSL distro;
 keep personal files and credentials out of that distro. WSL is not a security
 boundary against malicious code.

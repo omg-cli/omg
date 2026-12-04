@@ -62,20 +62,7 @@ the host's actual resolution. Linux-only units are explicitly enforced.
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_resource_collector.py -v
 ```
 
-Nine real-process controls cover CPU load, touched 64 MiB memory, a following
-small child in the same fresh collector (detecting cumulative RSS contamination),
-the same pair while the test caller retains 96 MiB, direct loaded-caller raw
-RSS floor, nonzero exit, binary stdout
-and stderr hashes, timeout and reaping, sleep elapsed distinct from CPU, invalid
-timeouts, missing executable, and the CLI failure contract. The memory pair
-retains its 64 MiB allocation and strict 32 MiB separation assertion. Before
-the isolation repair, the retained loaded-caller regression failed that
-assertion; direct raw collection remains intentionally subject to the floor.
-The original seven missing-collector failures and subsequent positive-control
-passes are historical evidence, not proof that the isolation defect was absent.
-These controls validate
-the collector only; they are not an OMG performance baseline. Exact commands,
-hashes and run output should be retained with the measurement records.
+The real-process tests cover output identity, termination and resource accounting. The retained-memory case catches contamination from the caller or an earlier child. These controls validate the collector. A product baseline also needs workload-specific output checks and the exact command and source revision. [Collector regression tests](../scripts/test_resource_collector.py)
 
 ## Reproducible measurement preparation
 
