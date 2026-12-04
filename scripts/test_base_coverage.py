@@ -69,7 +69,7 @@ class BaseCoverageTests(unittest.TestCase):
         pending = dict(completed, status="in_progress", conclusion=None)
         with patch.object(coverage, "api", side_effect=[
                 {"workflow_runs": [pending]}, {"workflow_runs": [completed]}]) as request:
-            with patch.object(time, "monotonic", side_effect=[0, 260]), patch.object(time, "sleep") as sleep:
+            with patch.object(time, "monotonic", side_effect=[0, 260, 270]), patch.object(time, "sleep") as sleep:
                 self.assertEqual(coverage.successful_base_run(SHA, 123), completed)
         sleep.assert_called_once()
         endpoint = request.call_args.args[0]
@@ -95,6 +95,26 @@ class BaseCoverageTests(unittest.TestCase):
                 coverage.successful_base_run(SHA, 123)
             sleep.assert_not_called()
 
+    def test_baseline_wait_deadline_prevents_another_request(self):
+        completed = self.run_fixture()
+        pending = dict(completed, status="queued", conclusion=None)
+        with patch.object(coverage, "api", side_effect=[
+                {"workflow_runs": [pending]}, {"workflow_runs": [completed]}]) as request:
+            with patch.object(time, "monotonic", side_effect=[0, 299, 300]), \
+                    patch.object(time, "sleep") as sleep, self.assertRaises(TimeoutError):
+                coverage.successful_base_run(SHA, 123)
+        sleep.assert_called_once_with(1)
+        self.assertEqual(request.call_count, 1)
+
+    def test_baseline_request_timeout_respects_remaining_budget(self):
+        completed = self.run_fixture()
+        pending = dict(completed, status="queued", conclusion=None)
+        with patch.object(coverage, "api", side_effect=[
+                {"workflow_runs": [pending]}, {"workflow_runs": [completed]}]) as request:
+            with patch.object(time, "monotonic", side_effect=[0, 285, 295]), patch.object(time, "sleep"):
+                self.assertEqual(coverage.successful_base_run(SHA, 123), completed)
+        self.assertEqual(request.call_args.kwargs.get("timeout"), 5)
+
     def test_current_run_can_be_in_progress_while_its_result_job_executes(self):
         run = self.run_fixture()
         run.update(event="pull_request", head_branch="feature", status="in_progress", conclusion=None)
@@ -107,7 +127,7 @@ class BaseCoverageTests(unittest.TestCase):
             environment = {"GITHUB_REPOSITORY": coverage.REPOSITORY, "GITHUB_EVENT_NAME": "push",
                            "GITHUB_EVENT_PATH": str(event), "GITHUB_SHA": SHA,
                            "GITHUB_RUN_ID": "101", "GITHUB_RUN_ATTEMPT": "2"}
-            with patch.dict(os.environ, environment), patch.object(coverage, "ensure_source_commit"):
+            with patch.object(coverage.os, "environ", {**os.environ, **environment}), patch.object(coverage, "ensure_source_commit"):
                 with patch.object(coverage, "api", return_value={"id": 101, "run_attempt": 3}):
                     with self.assertRaisesRegex(ValueError, "Current coverage run attempt no longer matches"):
                         coverage.main()
@@ -210,15 +230,15 @@ class DownloadMemberBehaviorTests(unittest.TestCase):
             if not argv or argv[0] != "gh":
                 raise AssertionError("Undeclared transport command: " + repr(argv))
             return real_run([sys.executable, "-X", "utf8", "-I", "-B",
-                             str(fixture), *argv[1:]], **kwargs)
+                             str(fixture), *argv[1:]], env=fixture_env, **kwargs)
         scenario["extra"] = extra
-        with patch.dict(os.environ, {"COVERAGE_GH_SCENARIO": json.dumps(scenario)}):
-            with patch.object(coverage.subprocess, "run", side_effect=transport):
-                return coverage.download({"id": 101, "head_sha": "a" * 40,
-                                          "run_attempt": scenario.get("attempt", 2),
-                                          "run_started_at": (datetime(2026, 11, 10) + timedelta(
-                                              minutes=scenario.get("attempt", 2) * 10 - 1)).strftime("%Y-%m-%dT%H:%M:%SZ")},
-                                         "a" * 40, destination, kind)
+        fixture_env = {**os.environ, "COVERAGE_GH_SCENARIO": json.dumps(scenario)}
+        with patch.object(coverage.subprocess, "run", side_effect=transport):
+            return coverage.download({"id": 101, "head_sha": "a" * 40,
+                                      "run_attempt": scenario.get("attempt", 2),
+                                      "run_started_at": (datetime(2026, 11, 10) + timedelta(
+                                          minutes=scenario.get("attempt", 2) * 10 - 1)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                                     "a" * 40, destination, kind)
 
     def test_download_refuses_unexpected_artifact_member(self):
         with tempfile.TemporaryDirectory() as directory:

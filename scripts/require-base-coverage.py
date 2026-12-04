@@ -19,10 +19,12 @@ WORKFLOW = ".github/workflows/coverage.yml"
 MAX_REPORT = 128 * 1024 * 1024
 
 
-def api(endpoint, *, binary=False):
+def api(endpoint, *, binary=False, timeout=None):
+    if timeout is None:
+        timeout = 180 if binary else 60
     limit = MAX_REPORT if binary else 1024 * 1024
     with tempfile.TemporaryFile() as output:
-        subprocess.run(["gh", "api", endpoint], check=True, stdout=output, timeout=180 if binary else 60)
+        subprocess.run(["gh", "api", endpoint], check=True, stdout=output, timeout=timeout)
         if output.tell() > limit:
             raise ValueError("Coverage GitHub response exceeds limit")
         output.seek(0)
@@ -65,10 +67,11 @@ def validate_run(run, commit, event_name, workflow_id, base=False):
 def successful_base_run(commit, workflow_id):
     endpoint = (f"repos/{REPOSITORY}/actions/workflows/coverage.yml/runs"
                 f"?head_sha={commit}&branch=main&event=push&per_page=100")
-    deadline = time.monotonic() + 300
+    remaining = 300
+    deadline = time.monotonic() + remaining
     waiting = False
-    while True:
-        runs = api(endpoint)["workflow_runs"]
+    while remaining > 0:
+        runs = api(endpoint, timeout=min(60, remaining))["workflow_runs"]
         for run in runs:
             validate_run(run, commit, "push", workflow_id)
             if run.get("head_branch") != "main" or type(run.get("id")) is not int:
@@ -86,12 +89,14 @@ def successful_base_run(commit, workflow_id):
             raise ValueError("No successful main coverage run for the exact base commit")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"Main coverage for {commit} did not finish in time")
+            break
         if not waiting:
             run_ids = ", ".join(str(run["id"]) for run in pending)
             print(f"Waiting for exact main coverage at {commit} (runs {run_ids})", flush=True)
             waiting = True
         time.sleep(min(10, remaining))
+        remaining = deadline - time.monotonic()
+    raise TimeoutError(f"Main coverage for {commit} did not finish in time")
 
 
 def validate_artifact(artifacts, run_id, commit, name="coverage-lcov"):
