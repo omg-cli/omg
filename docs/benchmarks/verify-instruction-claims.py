@@ -17,6 +17,10 @@ ARCHIVE = Path(__file__).with_name("agent-instruction-ablation-2026-12-04-eviden
 REVISION = "96551830924cabbc65b023ed244963d12c6b6036"
 RECOVERY_REVISION = "6fda77ff3616037c6fbedc865261d52c786c4f73"
 ASCII_WHITESPACE = b" \t\r\n\v\f"
+CLASSIFICATIONS = {
+    "restates code or types", "mechanically enforceable", "irreducible judgment call",
+    "non-normative evidence or metadata", "outside current worker scope", "unresolved",
+}
 COVERAGE_FIELDS = ("path", "audience", "bytes", "spans", "status", "unclassified_nonwhitespace_bytes")
 BUNDLE = "vendor/ci-coder-skills/bundle.json"
 CURRENT_FIELDS = ("path", "current_role", "baseline_bytes", "current_bytes",
@@ -52,8 +56,11 @@ def table(archive, name):
     rows = list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8")), delimiter="\t"))
     if name.startswith("claims/"):
         for line, row in enumerate(rows, 2):
-            if not (row.get("decision") or row.get("classification") or "").strip():
+            category = row.get("decision") or row.get("classification") or ""
+            if not category.strip():
                 raise ValueError(f"{name}:{line}: missing classification")
+            if category not in CLASSIFICATIONS:
+                raise ValueError(f"{name}:{line}: unknown classification {category!r}")
     return rows
 
 
@@ -234,6 +241,9 @@ def main():
     print("Source coverage:", json.dumps(statuses, sort_keys=True))
     totals = Counter(decisions.get(claim_id(r), r["decision"]) for r in baseline)
     print("Baseline decisions:", json.dumps(totals, sort_keys=True))
+    for claims in by_path.values():
+        totals.update(row["classification"] for row in claims if "classification" in row and "decision" not in row)
+    print("All decisions:", json.dumps(totals, sort_keys=True))
     print(f"Verified {checked} claim spans. Unavailable local spans: {unavailable}.")
     return 1 if statuses["unavailable"] else 0
 

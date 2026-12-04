@@ -152,6 +152,13 @@ class ClaimEvidenceTests(unittest.TestCase):
                 with self.subTest(column=column), self.assertRaisesRegex(ValueError, "missing classification"):
                     CLAIMS.table(archive, name)
 
+    def test_section_label_cannot_substitute_for_classification(self):
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            name = "claims/review.tsv"
+            archive.writestr(name, "path\tclassification\nguide.md\tfirst-time checkout example\n")
+            with self.assertRaisesRegex(ValueError, "unknown classification"):
+                CLAIMS.table(archive, name)
+
     def test_complete_sources_cannot_lose_first_middle_last_or_all_claims(self):
         source = b"one\n two\t three\n"
         rows = [dict(byte_start=start, byte_end_exclusive=end, start_line=line, end_line=line,
