@@ -59,7 +59,7 @@ for name in "${expected_names[@]}"; do
 done
 
 sbom="$release_dir/omg-v${version}.cdx.json"
-if [[ ! -s "$sbom" ]] || ! grep -q '"bomFormat"[[:space:]]*:[[:space:]]*"CycloneDX"' "$sbom"; then
+if ! jq -e -s 'length == 1 and (.[0] | type == "object" and .bomFormat == "CycloneDX")' "$sbom" >/dev/null; then
   echo "release SBOM is empty or not CycloneDX JSON" >&2
   exit 65
 fi

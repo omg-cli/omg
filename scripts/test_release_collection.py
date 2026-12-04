@@ -141,7 +141,7 @@ class ReleaseCollection(unittest.TestCase):
 
     def test_complete_bundle_and_invalid_variants(self):
         for case in ('complete', 'missing-trixie', 'duplicate-trixie',
-                     'corrupt-trixie', 'unexpected'):
+                     'corrupt-trixie', 'unexpected', 'malformed-json', 'nested-format'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 artifacts = root / 'artifacts'
@@ -162,8 +162,10 @@ class ReleaseCollection(unittest.TestCase):
                     (artifacts / trixie).write_bytes(b'corrupted')
                 if case == 'unexpected':
                     (artifacts / 'unexpected.tar.gz').write_bytes(b'unexpected')
+                sbom = {'malformed-json': '{"bomFormat":"CycloneDX"',
+                        'nested-format': '{"metadata":{"bomFormat":"CycloneDX"}}'}
                 (artifacts / 'omg-v1.2.3.cdx.json').write_text(
-                    '{"bomFormat":"CycloneDX"}')
+                    sbom.get(case, '{"bomFormat":"CycloneDX"}'))
                 destination = root / 'release'
                 result = subprocess.run(
                     [BASH, str(ROOT / 'scripts/collect-release-artifacts.sh'),
@@ -178,6 +180,7 @@ class ReleaseCollection(unittest.TestCase):
                 else:
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     diagnostic = ('checksum mismatch' if case == 'corrupt-trixie'
+                                  else 'CycloneDX JSON' if case in sbom
                                   else 'exact platform allowlist')
                     self.assertIn(diagnostic, result.stderr)
 
