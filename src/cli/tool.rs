@@ -1064,7 +1064,7 @@ fn install_managed_blocking(
                     &staging_dir,
                     tools_dir,
                     runtime_security,
-                )?)
+                )?);
             }
             "cargo" | "go" | "pip" => {
                 let install = match manager {
