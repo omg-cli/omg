@@ -78,8 +78,10 @@ def main():
         failures.append("target is outside the distro root filesystem")
     if target["read_only"]:
         failures.append("target filesystem is read-only")
+    projected_used = used + measured["growth"]
     print(json.dumps(dict(distro=args.distro, vhd=str(vhd), volume=backing_volume, target=target, bytes=measured,
-                          investigate_usage=used >= 80 * GB, refusals=failures)))
+                          projected_guest_used_bytes=projected_used, above_usage_target=projected_used > 70 * GB,
+                          investigate_usage=projected_used >= 80 * GB, refusals=failures)))
     return int(bool(failures))
 
 

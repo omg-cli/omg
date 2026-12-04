@@ -6,7 +6,7 @@ Fix tests encountered during development. A repository-wide test audit needs a r
 
 ## Native WSL work
 
-Before a build, run `python scripts/wsl_storage.py DISTRO --target /absolute/guest/build/path --growth-gib N` on Windows with a realistic growth forecast. Monitor growth and stop if the forecast or reserve is exceeded. Aim for 70 GB used per distro. Investigate the guard's usage warning before expanding an oversized distro.
+Before building, run `python scripts/wsl_storage.py DISTRO --target /absolute/guest/build/path --growth-gib N` on Windows. Aim to stay within its usage target and investigate flagged forecasts. Monitor actual growth and stop if the forecast or reserve is exceeded.
 
 Assign temporary output an owner, budget and retirement condition. Record profile overrides. Coverage and release criteria require explicit changes.
 

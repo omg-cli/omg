@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -44,9 +45,9 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("--target", result.stderr)
 
-    def check_cli_refusal(self, device, read_only, reason):
+    def run_cli(self, device=10, read_only=False, guest_used=1):
         target = dict(root_device=10, target_device=device, read_only=read_only,
-                      guest_used=1, guest_free=4*GIB)
+                      guest_used=guest_used, guest_free=4*GIB)
         with (patch.object(sys, "argv", ["guard", "Distro", "--growth-gib", "1", "--target", "/mnt/data"]),
               patch.object(sys, "platform", "win32"),
               patch.object(wsl_storage, "registered_vhd", return_value=Path(__file__)),
@@ -55,8 +56,25 @@ class StorageAdmissionTests(unittest.TestCase):
               patch.object(wsl_storage.shutil, "disk_usage", return_value=SimpleNamespace(free=50*GIB)),
               patch.object(wsl_storage, "measure_target", return_value=target),
               redirect_stdout(StringIO()) as output):
-            self.assertEqual(wsl_storage.main(), 1)
-        self.assertIn(reason, output.getvalue())
+            status = wsl_storage.main()
+        return status, json.loads(output.getvalue())
+
+    def check_cli_refusal(self, device, read_only, reason):
+        status, receipt = self.run_cli(device, read_only)
+        self.assertEqual(status, 1)
+        self.assertIn(reason, receipt["refusals"])
+
+    def test_forecast_exposes_advisory_thresholds_before_a_build(self):
+        for projected, above_target, investigate in (
+            (70*GB, False, False), (70*GB+1, True, False),
+            (80*GB-1, True, False), (80*GB, True, True),
+        ):
+            with self.subTest(projected=projected):
+                status, receipt = self.run_cli(guest_used=projected-GIB)
+                self.assertEqual(status, 0)
+                self.assertEqual(receipt["investigate_usage"], investigate)
+                self.assertEqual(receipt["projected_guest_used_bytes"], projected)
+                self.assertEqual(receipt["above_usage_target"], above_target)
 
     def test_cli_refuses_nonroot_filesystem_even_when_all_budgets_fit(self):
         self.check_cli_refusal(20, False, "target is outside the distro root filesystem")

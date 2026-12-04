@@ -27,7 +27,7 @@ Two earlier cohorts were ineligible under their preregistrations. Three workers 
 ## Repository changes
 
 - Removed the Pi verification skill and six feature notes, totaling 20,913 bytes. The checkout retains all 18 command recipes under the existing executable. It validates update JSON, fresh history, and bounded, empty and community search outputs. Its evidence labels, namespace-root guard and same-second receipt handling have regression tests. A live AUR match remains unverified.
-- Reduced the root instructions from 3,484 to 1,409 bytes. The shipped root keeps operator requirements covering WSL builds and retirement of owner data. The 168-byte experimental root was a treatment for this task. The experiment did not establish that operator safeguards can safely be discarded.
+- Reduced the root instructions from 3,484 to 1,348 bytes. The WSL guard reports whether forecast guest usage exceeds the practical target or reaches the investigation threshold. Boundary tests cover both decisions. The root keeps operator requirements covering build monitoring and retirement of owner data. The 168-byte experimental root was a treatment for the verifier task.
 - Moved three JavaScript and TypeScript prohibitions into Oxlint and CI. The WSL admission tool now checks the actual guest build destination, backing C: volume, VHD size, allocated bytes and projected headroom.
 - Removed stale Workerd injection counts, obsolete branch and skill directives from three historical plans, and a copied daemon request list. Source review also corrected the public shutdown description and stale Node authentication guidance.
 
