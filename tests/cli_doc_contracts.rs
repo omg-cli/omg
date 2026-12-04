@@ -82,6 +82,42 @@ fn documented_cli_commands_match_compiled_help_and_version() -> anyhow::Result<(
 }
 
 #[test]
+fn documented_golden_path_creates_a_multi_package_template() -> anyhow::Result<()> {
+    let guide = std::fs::read_to_string(repo_root().join("docs/cli.md"))?;
+    let example = guide
+        .lines()
+        .find_map(|line| line.strip_prefix("omg team golden-path create "))
+        .ok_or_else(|| anyhow::anyhow!("missing golden-path create example"))?;
+    let (options, package_list) = example
+        .split_once(" --packages ")
+        .ok_or_else(|| anyhow::anyhow!("missing --packages in golden-path example"))?;
+    let mut args = vec!["team", "golden-path", "create"];
+    args.extend(options.split_ascii_whitespace());
+    let package_list = package_list
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(package_list);
+    args.extend(["--packages", package_list]);
+
+    let project = common::TestProject::new();
+    let config_dir = project.home_dir.path().join(".config/omg");
+    let config_path = config_dir.to_str().expect("UTF-8 fixture config path");
+    project
+        .run_with_env(&args, &[("OMG_CONFIG_DIR", config_path)])
+        .assert_success();
+    let saved = std::fs::read_to_string(config_dir.join("golden-paths.toml"))?;
+    let config: toml::Value = toml::from_str(&saved)?;
+    let packages = config["templates"][0]["packages"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing saved package list"))?;
+    assert!(
+        packages.len() >= 2,
+        "example must create a multi-package template"
+    );
+    Ok(())
+}
+
+#[test]
 fn service_api_contract_schema_is_valid_and_complete() -> anyhow::Result<()> {
     let raw = std::fs::read_to_string(repo_root().join("contracts/service-api-v1.json"))?;
     let contract: Value = serde_json::from_str(&raw)?;
