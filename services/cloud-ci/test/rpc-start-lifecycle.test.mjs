@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { expect, mock, test } from "bun:test";
 
 await Promise.resolve(
@@ -482,7 +483,7 @@ function tx(s) {
     const q = [];
     let w, e;
     s.addEventListener("message", (x) => {
-        if (typeof x.data !== "string") return;
+        if (!z.string().safeParse(x.data).success) return;
 
         if (w) {
             const r = w;

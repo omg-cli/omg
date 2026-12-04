@@ -92,8 +92,8 @@ const causeProbe = z.object({
     cause: z.unknown().optional(),
 });
 
-function classifyCause(error: unknown): InterruptionCause | undefined {
-    let current: unknown = error;
+function classifyCause(cause: unknown): InterruptionCause | undefined {
+    let current: unknown = cause;
 
     for (let depth = 0; depth < 8; depth++) {
         const probe = causeProbe.safeParse(current);
@@ -267,8 +267,8 @@ export class PhaseDiagnostics {
             truncated: this.truncated,
         });
     }
-    private describeFailure(error: unknown): PhaseEvent["error"] {
-        const parsed = failureSchema.safeParse(error);
+    private describeFailure(cause: unknown): PhaseEvent["error"] {
+        const parsed = failureSchema.safeParse(cause);
         const context = parsed.success ? parsed.data.context : undefined;
 
         const validated = diagnosticErrorSchema.safeParse({
@@ -283,7 +283,7 @@ export class PhaseDiagnostics {
             retryable: context?.retryable,
             containerExitCode: context?.containerExitCode,
             stopReason: context?.stopReason,
-            cause: classifyCause(error),
+            cause: classifyCause(cause),
         });
 
         return validated.success ? validated.data : { name: "Error" };

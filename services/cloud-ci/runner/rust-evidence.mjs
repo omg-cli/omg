@@ -80,7 +80,7 @@ export function parseRustExecution({ stdout, stderr, exitCode, testName, file, s
     )
         throw new Error("Invalid Rust execution identity or exit");
     const lines = stdout.split(/\r?\n/);
-    const summaries = lines.filter((line) => /^test result:/.test(line));
+    const summaries = lines.filter((line) => line.startsWith("test result:"));
     const expected = exitCode === 0 ? "ok. 1 passed; 0 failed" : "FAILED. 0 passed; 1 failed";
     const summaryPrefix = `test result: ${expected}; 0 ignored; 0 measured; ${catalog.filtered ?? 0} filtered out; finished in `;
     const summary = summaries[0] ?? "";

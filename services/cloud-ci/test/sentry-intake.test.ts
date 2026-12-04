@@ -1,6 +1,7 @@
+import type { z } from "zod";
 import { expect, test } from "bun:test";
 import { fetchCi } from "../src/http";
-import { runtimeEvidenceSchema, runtimeEvidencePageSchema } from "../../ci-inspector/src/runtime-evidence";
+import { runtimeEvidenceSchema, runtimeEvidencePageSchema, runtimeReviewRefSchema } from "../../ci-inspector/src/runtime-evidence";
 
 const secret = "fixture-sentry-webhook-secret-32-characters";
 
@@ -62,17 +63,17 @@ function fixture() {
         const truncated = selected.length < remaining.length;
 
         return { objects: selected.map((key) => ({ key })), truncated,
-          ...(truncated ? { cursor: selected.at(-1) } : {}) };
+          cursor: truncated ? selected.at(-1) : undefined };
       },
       async get(key: string) {
         const text = objects.get(key);
 
         return text === undefined ? null : { text: async () => text, body: text, etag: text };
       },
-      async put(key: string, value: string, options?: { onlyIf?: unknown }) {
+      async put(key: string, value: string, options?: R2PutOptions) {
         const condition = options?.onlyIf;
 
-        if (condition && typeof condition === "object") {
+        if (condition) {
           if ("etagDoesNotMatch" in condition && objects.has(key)) return null;
 
           if ("etagMatches" in condition && objects.get(key) !== condition.etagMatches) return null;
@@ -97,13 +98,13 @@ function fixture() {
         method: "POST", body: "{}", headers: { Authorization: `Bearer ${token}` },
       }), env);
     },
-    async reserve(value: unknown) {
+    async reserve(value: { bodySha256: string; activeReview: z.infer<typeof runtimeReviewRefSchema>; expectedActiveReview: z.infer<typeof runtimeReviewRefSchema> | null }) {
       return fetchCi(new Request(`https://ci.test/sentry/events/789/${eventId}/reserve`, {
         method: "POST", body: JSON.stringify(value),
         headers: { Authorization: `Bearer ${env.CI_API_TOKEN}` },
       }), env);
     },
-    async acknowledge(value: unknown, token = env.CI_API_TOKEN) {
+    async acknowledge(value: { bodySha256: string; reviewRunId: string; attempt: string }, token = env.CI_API_TOKEN) {
       return fetchCi(new Request(`https://ci.test/sentry/events/789/${eventId}/ack`, {
         method: "POST", body: JSON.stringify(value),
         headers: { Authorization: `Bearer ${token}` },

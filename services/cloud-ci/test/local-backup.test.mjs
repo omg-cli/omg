@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { expect, mock, test } from "bun:test";
 
 const evidence = new Map();
@@ -31,7 +32,7 @@ await Promise.resolve(
           async get(key) {
             const text = evidence.get(key);
 
-            return typeof text === "string" ? { text: async () => text } : null;
+            return z.string().safeParse(text).success ? { text: async () => text } : null;
           },
           async put(key, value) {
             evidence.set(key, value);

@@ -1,3 +1,5 @@
+import { isString } from "effect/Predicate";
+
 export function assertUnitExecution(document) {
   const summary = document.testsuites?.$;
   const cases = namedNodes(document, "testcase");
@@ -48,7 +50,7 @@ export function summarizeUnitFailures(document) {
       name: String(item.$?.name ?? "").slice(0, 300),
       classname: String(item.$?.classname ?? "").slice(0, 300),
       message: String(detail?.$?.message ?? "").slice(0, 1000),
-      output: String(typeof detail === "string" ? detail : detail?._ ?? "").slice(0, 1500),
+      output: String(isString(detail) ? detail : detail?._ ?? "").slice(0, 1500),
     };
   });
 

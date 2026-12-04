@@ -4,14 +4,11 @@ import { lstat, readFile, writeFile, mkdir, chmod, chown, realpath, open } from 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertRustSourceChange } from "../../../scripts/rust-source-policy.mjs";
-import { auditHash, validateTestAuditProposal, runTestAuditStates, testAuditPhaseSource } from "./test-audit.mjs";
+import { auditProposalDigest, validateTestAuditProposal, runTestAuditStates, testAuditPhaseSource } from "./test-audit.mjs";
 
 const verifierRelative = path.basename(path.dirname(fileURLToPath(import.meta.url))) === "runner" ? "../verifier.mjs" : "./verifier.mjs";
 
 const { executeRustRegression, git, confinedFile } = await import(new URL(verifierRelative, import.meta.url).href);
-
-const canonical = (value) => JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
 const blob = (value) => createHash("sha1").update(`blob ${Buffer.byteLength(value)}\0`).update(value).digest("hex");
 
@@ -146,7 +143,7 @@ export async function verifyTestAudit({ proposal, context }) {
     await verify("strongerIntact");
 
     return { purpose: proposal.purpose, repository: proposal.repository, branch: proposal.branch, baseSha: proposal.baseSha,
-        proposalSha256: auditHash(canonical(proposal)), verifierRevision: context.verifierRevision,
+        proposalSha256: auditProposalDigest(proposal), verifierRevision: context.verifierRevision,
         runId: context.runId, runAttempt: context.runAttempt, ...states, protectedPathsUnchanged: true, faultRestored: true,
         changedPaths: proposal.purpose === "existing-test-sensitivity" ? [] : [proposal.test.path],
         fileHashes: proposal.purpose === "existing-test-sensitivity" ? [] : [{ path: proposal.test.path, sha256: proposal.test.sha256 }] };

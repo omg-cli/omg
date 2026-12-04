@@ -2,8 +2,6 @@ import { expect, test } from "bun:test";
 import * as reporting from "../runner/unit-report.mjs";
 
 test("failed Rust diagnostics retain assertion messages after long test output", () => {
-    expect(typeof reporting.summarizeUnitFailures).toBe("function");
-
     const report = { testsuites: { testsuite: [{ testcase: [
         { $: { name: "passing" } },
         { $: { name: "relative_fixture", classname: "omg::lib" },
@@ -17,8 +15,6 @@ test("failed Rust diagnostics retain assertion messages after long test output",
 });
 
 test("Rust failure diagnostics stay bounded and report omitted cases", () => {
-    expect(typeof reporting.summarizeUnitFailures).toBe("function");
-
     const report = { testsuites: { testsuite: [{ testcase: Array.from({ length: 20 }, (_, index) => ({
         $: { name: `case_${index}` }, error: [{ _: "\u0001".repeat(10000) }],
     })) }] } };

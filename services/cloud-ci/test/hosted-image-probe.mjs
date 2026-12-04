@@ -1,9 +1,16 @@
+import { Schema } from "effect";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const nonemptyText = Schema.is(Schema.NonEmptyString);
+
+const jsonObject = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
+
+const registryLinks = Schema.is(Schema.Array(Schema.String));
 
 const REGISTRY_HOST = "registry.cloudflare.com";
 
@@ -31,10 +38,10 @@ export function parseCredentials(payload, expectedHost) {
     if (!result || result.registry_host !== expectedHost)
         throw new Error("Registry credential response registry host mismatch");
 
-    if (typeof result.username !== "string" || result.username.length === 0)
+    if (!nonemptyText(result.username))
         throw new Error("Registry credential response username missing");
 
-    if (typeof result.password !== "string" || result.password.length === 0)
+    if (!nonemptyText(result.password))
         throw new Error("Registry credential response password missing");
 
     return { username: result.username, password: result.password, registryHost: result.registry_host };
@@ -113,7 +120,7 @@ console.log(JSON.stringify({ source: ${JSON.stringify(source)}, count: files.len
 }
 
 function inspectFailure(label, result) {
-    const stderr = typeof result.stderr === "string" ? result.stderr : result.stderr?.toString("utf8") ?? "";
+    const stderr = result.stderr?.toString() ?? "";
 
     return new Error(`Image probe ${label} failed ${JSON.stringify({ status: result.status ?? null, code: result.error?.code ?? null, signal: result.signal ?? null, stderr: stderr.slice(0, 512) })}`);
 }
@@ -193,7 +200,7 @@ async function main() {
         console.log(`IMAGE_PROBE_IDENTITY=${JSON.stringify({ source: sha, localId,
             localDescriptor: image.Descriptor ?? null, localRepoDigests: image.RepoDigests,
             os: image.Os, architecture: image.Architecture,
-            remoteShape: Array.isArray(manifest) ? "array" : "object", remoteKeys: Object.keys(manifest),
+            "remoteShape": Array.isArray(manifest) ? "array" : "object", remoteKeys: Object.keys(manifest),
             configDigest: configDigest ?? null, manifestDigest: manifestDigest ?? null,
             rawDigest: createHash("sha256").update(Buffer.from(manifest.Raw ?? "", "base64")).digest("hex"),
             dockerVersion: version.status === 0 ? version.stdout.trim() : null,
@@ -218,18 +225,20 @@ async function main() {
 
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 
+const digestText = Schema.is(Schema.String.check(Schema.isPattern(DIGEST)));
+
 const SINGLE = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 
 const LEGACY = new Set(["overlay2", "aufs", "btrfs", "devicemapper", "vfs", "zfs"]);
 
 function digest(value, label) {
-    if (typeof value !== "string" || !DIGEST.test(value)) throw new Error("Image probe " + label + " was not exact");
+    if (!digestText(value)) throw new Error("Image probe " + label + " was not exact");
 
     return value;
 }
 
 function backendOf(driver) {
-    if (typeof driver !== "string") throw new Error("Image probe storage backend evidence missing");
+    if (!Schema.is(Schema.String)(driver)) throw new Error("Image probe storage backend evidence missing");
 
     if (driver.includes("io.containerd.snapshotter.v1")) return "containerd";
 
@@ -238,18 +247,18 @@ function backendOf(driver) {
 }
 
 export function validateImageIdentity({ localId, image, manifest, backend, registryReference, repoDigests }) {
-    if (!image || typeof image !== "object" || Array.isArray(image)) throw new Error("Image probe local image metadata missing");
+    if (!jsonObject(image)) throw new Error("Image probe local image metadata missing");
 
-    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw new Error("Image probe registry manifest was not a single object");
+    if (!jsonObject(manifest)) throw new Error("Image probe registry manifest was not a single object");
 
-    if (typeof registryReference !== "string" || !registryReference || registryReference.includes("@")) throw new Error("Image probe registry reference was not exact");
+    if (!nonemptyText(registryReference) || registryReference.includes("@")) throw new Error("Image probe registry reference was not exact");
     const storage = backendOf(backend);
     digest(localId, "local image id");
 
     if (image.Id !== localId) throw new Error("Image probe local image metadata id mismatch");
     const remote = manifest.Descriptor;
 
-    if (!remote || typeof remote !== "object" || Array.isArray(remote) || !SINGLE.has(remote.mediaType)) throw new Error("Image probe registry descriptor was not a single image manifest");
+    if (!jsonObject(remote) || !SINGLE.has(remote.mediaType)) throw new Error("Image probe registry descriptor was not a single image manifest");
     const manifestDigest = digest(remote.digest, "registry manifest digest");
     const configs = [manifest.SchemaV2Manifest?.config?.digest, manifest.OCIManifest?.config?.digest].filter((value) => value !== undefined);
 
@@ -258,13 +267,13 @@ export function validateImageIdentity({ localId, image, manifest, backend, regis
 
     if (configs.some((value) => digest(value, "registry config digest") !== configDigest)) throw new Error("Image probe registry config digest mismatch");
 
-    if (typeof manifest.Raw !== "string" || !manifest.Raw || manifest.Raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(manifest.Raw)) throw new Error("Image probe registry raw manifest was not base64");
+    if (!nonemptyText(manifest.Raw) || manifest.Raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(manifest.Raw)) throw new Error("Image probe registry raw manifest was not base64");
     const bytes = Buffer.from(manifest.Raw, "base64");
     let raw;
 
     try { raw = JSON.parse(bytes.toString("utf8")); } catch { throw new Error("Image probe raw manifest was not JSON"); }
 
-    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Array.isArray(raw.manifests) || !raw.config) throw new Error("Image probe raw manifest was not a single image manifest");
+    if (!jsonObject(raw) || Array.isArray(raw.manifests) || !raw.config) throw new Error("Image probe raw manifest was not a single image manifest");
 
     if ("sha256:" + createHash("sha256").update(bytes).digest("hex") !== manifestDigest) throw new Error("Image probe raw manifest digest mismatch");
     const rawConfig = digest(raw.config.digest, "raw manifest config digest");
@@ -273,7 +282,7 @@ export function validateImageIdentity({ localId, image, manifest, backend, regis
     const local = image.Descriptor;
 
     if (local !== undefined && local !== null) {
-        if (typeof local !== "object" || Array.isArray(local) || !SINGLE.has(local.mediaType)) throw new Error("Image probe local image descriptor was not a single image manifest");
+        if (!jsonObject(local) || !SINGLE.has(local.mediaType)) throw new Error("Image probe local image descriptor was not a single image manifest");
 
         if (digest(local.digest, "local image descriptor digest") !== manifestDigest) throw new Error("Image probe local image descriptor digest mismatch");
 
@@ -286,7 +295,7 @@ export function validateImageIdentity({ localId, image, manifest, backend, regis
         if (localId !== manifestDigest) throw new Error("Image probe containerd identity mismatch");
     } else if (localId !== configDigest) throw new Error("Image probe local image id config mismatch");
 
-    if (!Array.isArray(repoDigests) || !repoDigests.every((value) => typeof value === "string")) throw new Error("Image probe local registry linkage was malformed");
+    if (!registryLinks(repoDigests)) throw new Error("Image probe local registry linkage was malformed");
 
     if (!repoDigests.includes(registryReference + "@" + manifestDigest)) throw new Error("Image probe local registry linkage missing");
 

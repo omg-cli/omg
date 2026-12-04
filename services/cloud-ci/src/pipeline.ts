@@ -29,15 +29,10 @@ declare const Response: typeof import("@cloudflare/workers-types/index.ts").Resp
 
 type CheckResult = Pick<CiRunnerResult, "exitCode" | "logs">;
 
-function isEngineFailure(error: unknown) {
-    return (
-        isCiRunnerFailure(error) &&
-        ((error.cause instanceof Error &&
-            error.cause.name === "WorkflowInternalError") ||
-            (error.cause instanceof CiOperationInterruptedError &&
-                (error.cause.reason === "runtime_replaced" ||
-                    error.cause.reason === "transport_disposed")))
-    );
+function isEngineFailure(cause: unknown) {
+    return (cause instanceof Error && cause.name === "WorkflowInternalError") ||
+        (cause instanceof CiOperationInterruptedError &&
+            (cause.reason === "runtime_replaced" || cause.reason === "transport_disposed"));
 }
 
 const config = {
@@ -50,6 +45,8 @@ const config = {
 const rustConfig = { ...config, timeout: rustTimeouts.step, commandTimeoutMs: rustTimeouts.command };
 
 const scriptConfig = { ...config, timeout: scriptTimeouts.step, commandTimeoutMs: scriptTimeouts.command };
+
+const checkConfigs = new Map([["rust-portable-tests", rustConfig], ["script-contracts", scriptConfig]]);
 
 const reportSchema = z.strictObject({
     name: z.enum([
@@ -101,10 +98,9 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
         )
             throw new Error("Requested verifier differs from trusted deployed revision");
 
-        const executionEnv: Record<string, string> = {
-            ...(request.verification || request.testAudit ? encodeVerificationEnvironment(request) : {}),
-            OMG_DIAGNOSTIC_RUN_ID: event.instanceId,
-        };
+        const executionEnv = { OMG_DIAGNOSTIC_RUN_ID: event.instanceId };
+
+        if (request.verification || request.testAudit) Object.assign(executionEnv, encodeVerificationEnvironment(request));
 
         let regression: ReturnType<typeof parseVerificationEvidence> | null = null;
         let testAudit: ReturnType<typeof parseTestAuditEvidence> | null = null;
@@ -319,8 +315,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                         const result: CheckResult = await deps.runner({
                             name,
                             command: `node /opt/omg-ci/run.mjs ${name}`,
-                            config: name === "rust-portable-tests" ? rustConfig
-                                : name === "script-contracts" ? scriptConfig : config,
+                            config: checkConfigs.get(name) ?? config,
                             env,
                         });
 
@@ -381,10 +376,8 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                             ...request,
                             conclusion: "success",
                             verificationReceipt,
-                            ...(request.testAudit ? {
-                                testAuditReceipt,
-                                testAuditReports: records.find((record) => record.name === auditCheck)?.reports ?? [],
-                            } : {}),
+                            testAuditReceipt: request.testAudit ? testAuditReceipt : undefined,
+                            testAuditReports: request.testAudit ? records.find((record) => record.name === auditCheck)?.reports ?? [] : undefined,
                             verificationReports:
                                 records.find((record) => record.name === "regression-red-green")
                                     ?.reports ?? [],
@@ -407,13 +400,15 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                 },
             );
         } catch (error) {
-            const failure = isCiRunnerFailure(error)
-                ? error.output
+            const runnerFailure = isCiRunnerFailure(error) ? error : undefined;
+
+            const failure = runnerFailure
+                ? runnerFailure.output
                 : error instanceof Error
                   ? error.message
                   : "Unknown CI failure";
 
-            const failureCategory = isEngineFailure(error)
+            const failureCategory = runnerFailure && isEngineFailure(runnerFailure.cause)
                 ? "workflow-internal-error"
                 : undefined;
 
@@ -432,7 +427,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                             id: event.instanceId,
                             ...request,
                             conclusion: "failure",
-                            ...(failureCategory ? { failureCategory } : {}),
+                            failureCategory,
                             requiredChecks,
                             inapplicableChecks: inapplicableCloudChecks(request.ref),
                             checks: records,

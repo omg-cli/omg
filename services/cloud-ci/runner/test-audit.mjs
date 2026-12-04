@@ -1,3 +1,4 @@
+import { isObject, isString } from "effect/Predicate";
 import { createHash } from "node:crypto";
 
 export const testAuditPhases = ["oldIntact", "oldFault", "strongerFault", "strongerIntact"];
@@ -7,6 +8,16 @@ export const testAuditReportNames = testAuditPhases.map((phase) => `test-audit-$
 export const testAuditPhasesFor = (proposal) => proposal.purpose === "existing-test-sensitivity" ? testAuditPhases.slice(0, 2) : testAuditPhases;
 
 export const auditHash = (value) => createHash("sha256").update(value).digest("hex");
+
+export function auditProposalDigest(proposal) {
+    const canonical = JSON.stringify(proposal, (_, value) => {
+        if (!isObject(value)) return value;
+
+        return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
+    });
+
+    return auditHash(canonical);
+}
 
 const blob = (value) => createHash("sha1").update(`blob ${Buffer.byteLength(value)}\0`).update(value).digest("hex");
 
@@ -71,15 +82,15 @@ export function validateTestAuditProposal(proposal) {
         throw new Error("Invalid existing-test audit identity");
 
     for (const file of [test, fault])
-        if (typeof file.newContent !== "string" || !file.newContent || file.newContent.length > 256 * 1024 ||
+        if (!isString(file.newContent) || !file.newContent || file.newContent.length > 256 * 1024 ||
             Buffer.byteLength(file.newContent) > 256 * 1024 || file.newContent.includes("\0") || !/^[a-f0-9]{40}$/.test(file.originalBlobSha) ||
             auditHash(file.newContent) !== file.sha256)
             throw new Error("Invalid audit file bytes");
 
-    if (typeof test.originalContent !== "string" || !test.originalContent || test.originalContent.length > 256 * 1024 ||
+    if (!isString(test.originalContent) || !test.originalContent || test.originalContent.length > 256 * 1024 ||
         Buffer.byteLength(test.originalContent) > 256 * 1024 || test.originalContent.includes("\0") || blob(test.originalContent) !== test.originalBlobSha ||
         !Number.isSafeInteger(test.assertionLine) || test.assertionLine < 1 ||
-        typeof fault.oldContentQuote !== "string" || !fault.oldContentQuote || fault.oldContentQuote.length > 4000)
+        !isString(fault.oldContentQuote) || !fault.oldContentQuote || fault.oldContentQuote.length > 4000)
         throw new Error("Invalid original test identity or assertion");
     const before = test.originalContent;
     const after = test.newContent;

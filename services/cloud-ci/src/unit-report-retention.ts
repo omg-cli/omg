@@ -216,7 +216,10 @@ export async function releaseTerminalOwner(options: {
   release?: () => void;
   destroy: () => Promise<void>;
   delegate: () => Promise<void>;
-  warn: (event: Record<string, unknown>) => void;
+  warn: (event: { event: "sandbox_owner_missing" | "sandbox_owner_invalid" }
+    | { event: "sandbox_owner_mismatch"; owner: string; instanceId: string }
+    | { event: "sandbox_owner_changed"; owner: string; durableOwner: string | undefined }
+    | { event: "sandbox_evidence_retention_failed"; owner: string; failures: EvidenceFailure[] }) => void;
 }): Promise<TerminalOwnerResult> {
   const owner = await options.readOwner();
 

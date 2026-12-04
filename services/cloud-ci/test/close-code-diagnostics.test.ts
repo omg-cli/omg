@@ -7,7 +7,7 @@ const id = "d".repeat(64);
 test("owner schema rejects close codes outside the WebSocket range", async () => {
     const url = new Request(`https://fixture/diagnostics/sandboxes/${id}`);
 
-    const bucket = (closeCode: unknown) => ({
+    const bucket = (closeCode: string | number) => ({
         get: async () => ({
             text: async () =>
                 JSON.stringify({
@@ -77,17 +77,19 @@ test("structured socket metadata survives persistence and owner retrieval withou
 
         expect(response.status).toBe(200);
         const document = recordSchema.parse(await response.json());
-        expect(document.events.at(-1)?.error).toEqual({
+
+        const expected = {
             name: "OperationInterruptedError",
             code: "OPERATION_INTERRUPTED",
             kind: "peer_closed",
-            ...(closeCode === 1011 ? { closeCode: 1011 } : {}),
             reason: "transport_disposed",
             operation: "commands.execute",
             phase: "rpc_call",
             admitted: true,
             retryable: false,
-        });
+        } satisfies NonNullable<(typeof document.events)[number]["error"]>;
+
+        expect(document.events.at(-1)?.error).toEqual(closeCode === 1011 ? { ...expected, closeCode } : expected);
         expect(stored).not.toContain("private-fixture-secret");
         expect(JSON.stringify(document)).not.toContain("closeReason");
     }

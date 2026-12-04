@@ -140,9 +140,12 @@ test("adequate existing tests receive only two real sensitivity states and no st
     const auditRequest = { ...request, testAudit: { ...request.testAudit, proposal: adequate } };
     expect(parseTestAuditEvidence(auditRequest, receipt).purpose).toBe("existing-test-sensitivity");
 
-    for (const changed of [
+    const invalidChanges: Record<string, string | string[] | typeof common>[] = [
         { strongerIntact: common }, { oldFault: common }, { purpose: "existing-test-strengthening" }, { changedPaths: [adequate.test.path] },
-    ]) expect(() => parseTestAuditEvidence(auditRequest, { ...receipt, ...changed })).toThrow();
+    ];
+
+    for (const changed of invalidChanges)
+        expect(() => parseTestAuditEvidence(auditRequest, { ...receipt, ...changed })).toThrow();
 });
 
 for (const failedState of ["oldIntact", "oldFault", "strongerFault", "strongerIntact"]) {

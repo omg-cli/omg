@@ -7,6 +7,7 @@ for (const name of ["sandbox-execution-fence", "sandbox-lifecycle"]) {
     const child=spawnSync(process.execPath,["test",`./test/${name}.fixture.ts`],{
       cwd:fileURLToPath(new URL("../",import.meta.url)),encoding:"utf8",timeout:25000,windowsHide:true,
     });
+
     const output=(child.stdout??"")+(child.stderr??"");
     expect(child.status,output).toBe(0);
     expect(output).toContain("7 pass");

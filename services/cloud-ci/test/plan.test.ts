@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { expect, test } from "bun:test";
 import {
     rustProfiles,
@@ -54,9 +55,9 @@ test("only present trusted services run check/build/test in order", async () => 
 });
 
 test("each cloud Rust profile has the existing native surface policy for both binaries", async () => {
-    const manifest = await Bun.file(new URL("../../../tests/contracts/manifest.json", import.meta.url)).json() as {
-        surface_digests: { platform: string; features: string[]; binary: string }[];
-    };
+    const manifest = z.object({
+        surface_digests: z.array(z.object({ platform: z.string(), features: z.array(z.string()), binary: z.string() })),
+    }).parse(await Bun.file(new URL("../../../tests/contracts/manifest.json", import.meta.url)).json());
 
     for (const profile of rustProfiles) {
         const selected = manifest.surface_digests.filter((row) =>

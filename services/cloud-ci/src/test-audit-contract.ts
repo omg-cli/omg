@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { sha40, sha64, boundedText, sourcePath } from "./verification-schema";
-import { validateTestAuditProposal, testAuditPhaseSource } from "../runner/test-audit.mjs";
+import { validateTestAuditProposal, testAuditPhaseSource, auditProposalDigest, type TestAuditPhase } from "../runner/test-audit.mjs";
 
 const testPath = z.string().max(240).regex(/^tests\/[A-Za-z0-9_-]+\.rs$/);
 
@@ -27,12 +27,7 @@ export type TestAudit = z.infer<typeof testAuditSchema>;
 
 const hash = (content: string) => createHash("sha256").update(content).digest("hex");
 
-export const testAuditDigest = (proposal: TestAudit["proposal"]) => hash(JSON.stringify(proposal, (_, value: unknown) => {
-    if (value && typeof value === "object" && !Array.isArray(value))
-        return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
-
-    return value;
-}));
+export const testAuditDigest = auditProposalDigest;
 
 const result = z.strictObject({
     testName: exactName, exitCode: z.union([z.literal(0), z.literal(101)]), tests: z.literal(1),
@@ -66,13 +61,18 @@ export const testAuditReceiptSchema = z.discriminatedUnion("purpose", [strengthe
 export type TestAuditReceipt = z.infer<typeof testAuditReceiptSchema>;
 
 export function testAuditStateEntries(receipt: TestAuditReceipt) {
-    const old = [{ phase: "oldIntact", evidence: receipt.oldIntact }, { phase: "oldFault", evidence: receipt.oldFault }];
+    const states: { phase: TestAuditPhase; evidence: TestAuditReceipt["oldIntact"] }[] = [
+        { phase: "oldIntact", evidence: receipt.oldIntact },
+        { phase: "oldFault", evidence: receipt.oldFault },
+    ];
 
-    return receipt.purpose === "existing-test-sensitivity" ? old : [...old,
-        { phase: "strongerFault", evidence: receipt.strongerFault }, { phase: "strongerIntact", evidence: receipt.strongerIntact }];
+    if (receipt.purpose === "existing-test-strengthening")
+        states.push({ phase: "strongerFault", evidence: receipt.strongerFault }, { phase: "strongerIntact", evidence: receipt.strongerIntact });
+
+    return states;
 }
 
-export function parseTestAuditEvidence(request: { repository: string; sha: string; ref: string; runId: string; attempt: string; testAudit?: TestAudit }, input: unknown) {
+export function parseTestAuditEvidence(request: { repository: string; sha: string; ref: string; runId: string; attempt: string; testAudit?: TestAudit }, input: z.infer<ReturnType<typeof z.json>>) {
     const receipt = testAuditReceiptSchema.parse(input);
     const audit = request.testAudit;
 
@@ -87,7 +87,7 @@ export function parseTestAuditEvidence(request: { repository: string; sha: strin
 
         if (entry.exitCode !== (red ? 101 : 0) || entry.failures !== (red ? 1 : 0) ||
             entry.testName !== audit.proposal.test.testName || entry.recipeSha256 !== receipt.oldIntact.recipeSha256 ||
-            entry.sourceSha256 !== hash(testAuditPhaseSource(audit.proposal, phase as "oldIntact" | "oldFault" | "strongerFault" | "strongerIntact")))
+            entry.sourceSha256 !== hash(testAuditPhaseSource(audit.proposal, phase)))
             throw new Error("Existing-test audit state differs from the declared comparison");
     }
 

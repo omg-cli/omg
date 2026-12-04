@@ -1,3 +1,5 @@
+import { isString } from "effect/Predicate";
+
 const auditLimit = 1024 * 1024;
 
 const normalLimit = 64 * 1024;
@@ -39,7 +41,7 @@ export function decodeVerificationEnvironment(env) {
     for (let index = 0; index < Number(count); index++) {
         const part = env[`OMG_VERIFICATION_${index}`];
 
-        if (typeof part !== "string" || !part || part.length > chunkSize || !/^[A-Za-z0-9+/=]+$/.test(part))
+        if (!isString(part) || !part || part.length > chunkSize || !/^[A-Za-z0-9+/=]+$/.test(part))
             throw new Error("Invalid audit verification chunk");
         encoded += part;
     }

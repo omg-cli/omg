@@ -7,6 +7,7 @@ export const testAuditPhases: readonly ["oldIntact", "oldFault", "strongerFault"
 export const testAuditReportNames: readonly string[];
 
 export function testAuditPhasesFor(proposal: TestAudit["proposal"]): readonly TestAuditPhase[];
+export function auditProposalDigest(proposal: TestAudit["proposal"]): string;
 export function auditHash(value: string | Uint8Array): string;
 export function validateTestAuditProposal<T>(proposal: T): T;
 export function testAuditPhaseSource(proposal: TestAudit["proposal"], phase: TestAuditPhase): string;

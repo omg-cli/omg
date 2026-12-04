@@ -65,10 +65,11 @@ const portable =
                   .map((change) => change.path) ?? []),
           ]);
 
+const childTimeouts = new Map([["rust-portable-tests", rustTimeouts.child], ["script-contracts", scriptTimeouts.child]]);
+
 const run = async (command, args, env = {}) =>
     runPortable(portable, command, args, env, {
-        timeoutMs: process.argv[2] === "rust-portable-tests" ? rustTimeouts.child
-            : process.argv[2] === "script-contracts" ? scriptTimeouts.child : 1_170_000,
+        timeoutMs: childTimeouts.get(process.argv[2]) ?? 1_170_000,
         onOutput: (name, chunk) => process[name].write(chunk),
     });
 
