@@ -52,61 +52,15 @@ For published releases, ABI selection, case filters and evidence locations, run 
 
 ### Optional Sentry reporting
 
-`report-smoke-sentry.sh` runs after the coordinator has collected results and each
-case has completed cleanup. It reads `~/.config/omg-smoke/sentry.json`, the path
-in `OMG_SMOKE_SENTRY_CONFIG`, or `OMG_SMOKE_SENTRY_DSN` when no file is configured.
-A configuration file takes precedence over the environment value. The DSN is
-not written to the log. Missing configuration disables reporting.
-Reporting requires `jq` and `curl`; failures do not change the original test exit status.
+Configure a hosted Sentry project only when you intend to send smoke failure summaries. Keep the DSN configuration outside the checkout with mode `600`. Run `./scripts/report-smoke-sentry.sh --help` for configuration precedence.
 
-Keep the configuration outside the repository with permissions `600`. Its JSON
-object contains a `dsn` string for a hosted Sentry project. Do not put API tokens,
-passwords, or a production environment dump in this file.
-
-The reporter sends one failure-summary event per invocation containing only case
-IDs, distribution names, result categories, exit codes, elapsed seconds, release,
-and run ID. It does not upload stdout, stderr, guest disks, serial logs, credentials,
-or arbitrary input fields. `PRODUCT_FAIL`, `HARNESS_ERROR`, and inventory `FAIL`
-rows are sent. Other verdicts are not sent as errors. QEMU combines validated
-inventory observations with the final lifecycle result in `sentry-results.json`.
-Authoritative result files remain unchanged. Full diagnostics stay local.
-
-Input files are limited to 1 MiB. Sanitized failure metadata is limited to
-250,000 characters. Oversized reports fail explicitly rather than dropping rows.
-Only `release-smoke` and `qemu-matrix` are accepted environment labels.
-
-Transport is bounded to eight seconds, and the coordinator allows at most twelve
-seconds for reporting, followed by a two-second kill grace. It does not retry automatically. `reporting.log` records
-acceptance or failure without the DSN. HTTP acceptance is not proof that an event
-is visible in the project UI. The log records the attempted event ID before
-sending. Fingerprints include the release and sorted failure identities, so a
-changed failure set can create another issue. This follows Sentry's documented
-[grouping by fingerprint](https://docs.sentry.io/platforms/javascript/guides/node/enriching-events/fingerprinting/).
-Replay a saved failure report explicitly with:
+Inspect the run’s local evidence before replaying a report. A replay sends a new event. To replay a saved release failure, run:
 
 ```bash
 OMG_SMOKE_RELEASE=v0.1.223 ./scripts/report-smoke-sentry.sh /path/to/run/results.json
 ```
 
-Run the network-free coordinator fixtures with:
-
-```bash
-./scripts/test-release-smoke.sh
-```
-
-The fixture suite checks usage errors, missing and mismatched sidecars,
-cleanup after semantic failure, secret redaction, and the result schema. It
-uses a controlled fake engine and does not pull images or mutate packages.
-
-**Image provenance:** the digest pins for Arch (`archlinux`), Debian
-(`debian:bookworm`), and Fedora (`fedora`) mirror the build container images in
-`.github/workflows/release.yml` (`build-arch`, `build-debian`, `build-fedora`).
-The Ubuntu pin (`ubuntu:24.04`) mirrors `Dockerfile.ubuntu`.
-
-**Used in:** `.github/workflows/release-smoke.yml`. The workflow remains in
-shadow mode and uploads per-case evidence even on failure.
-
----
+The [reporter](./report-smoke-sentry.sh) defines the fields it sends. Its [offline tests](./test_report_smoke_sentry.py) inspect the envelope captured by a fake transport. An HTTP acceptance recorded in `reporting.log` confirms transport acceptance only.
 
 ## benchmark-qemu.sh
 
