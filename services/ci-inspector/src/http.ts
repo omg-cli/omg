@@ -34,9 +34,14 @@ export async function authorized(
 }
 
 export async function readBoundedJson(
-  request: Pick<InspectionRequest, "body">,
+  request: Pick<InspectionRequest, "body" | "headers">,
   maximumBytes: number,
 ): Promise<{ kind: "value"; value: unknown; byteLength: number } | { kind: "error"; status: number; error: string }> {
+  const mediaType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+
+  if (mediaType !== "application/json")
+    return { kind: "error", status: 415, error: "Expected application/json" };
+
   const reader = request.body?.getReader();
 
   if (!reader) return { kind: "error", status: 400, error: "Missing snapshot" };
@@ -102,8 +107,6 @@ export async function handleInspection(
   if (!(await authorized(request, env.CI_INSPECTOR_TOKEN)))
     return respond({ error: "Unauthorized" }, 401);
 
-  if (!request.headers.get("content-type")?.startsWith("application/json"))
-    return respond({ error: "Expected application/json" }, 415);
   const body = await readBoundedJson(request, MAX_BODY);
 
   if (body.kind === "error") return respond({ error: body.error }, body.status);

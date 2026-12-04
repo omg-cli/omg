@@ -11,7 +11,9 @@ test("returns 413 even when canceling an oversized body fails", async () => {
     },
   });
 
-  expect(await readBoundedJson({ body }, 4)).toEqual({
+  const headers = new Headers({ "content-type": "application/json" });
+
+  expect(await readBoundedJson({ body, headers }, 4)).toEqual({
     kind: "error",
     status: 413,
     error: "Snapshot too large",

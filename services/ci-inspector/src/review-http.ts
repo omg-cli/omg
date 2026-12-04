@@ -46,9 +46,6 @@ export async function handleSourceReview(
   if (!(await authorized(request, env.CI_INSPECTOR_TOKEN)))
     return respond({ error: "Unauthorized" }, 401);
 
-  if (!request.headers.get("content-type")?.startsWith("application/json"))
-    return respond({ error: "Expected application/json" }, 415);
-
   const body = await readBoundedJson(request, 512 * 1024);
 
   if (body.kind === "error") return respond({ error: body.error }, body.status);

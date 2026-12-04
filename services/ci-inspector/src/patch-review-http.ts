@@ -11,7 +11,6 @@ export async function handlePatchReview(request: InspectionRequest, env: { CI_IN
   if (new URL(request.url).pathname !== "/patch-review") return respond({ error: "Not found" }, 404);
   if (request.method !== "POST") return respond({ error: "Method not allowed" }, 405);
   if (!await authorized(request, env.CI_INSPECTOR_TOKEN)) return respond({ error: "Unauthorized" }, 401);
-  if (!request.headers.get("content-type")?.startsWith("application/json")) return respond({ error: "Expected application/json" }, 415);
   const body = await readBoundedJson(request, 1024 * 1024);
   if (body.kind === "error") return respond({ error: body.error }, body.status);
   const parsed = patchReviewInputSchema.safeParse(body.value);
