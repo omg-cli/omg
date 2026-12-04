@@ -212,6 +212,7 @@ def run_audit(repo=ROOT):
     return subprocess.run(
         [sys.executable, str(repo / "scripts/audit_docs.py")],
         cwd=repo,
+        check=False,
         capture_output=True,
         text=True,
         timeout=180,

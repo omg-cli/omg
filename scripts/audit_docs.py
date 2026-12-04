@@ -10,13 +10,13 @@ Checks:
 6. Value enum options (e.g. stack, severity, frameworks)
 7. All inline and block `omg ...` command invocations against src/cli/args.rs
 """
+import importlib.util
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
-import importlib.util
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -53,7 +53,7 @@ def check_script_examples(repo):
     executable = None
     if (repo / ".git").exists():
         listing = subprocess.run(["git", "ls-files", "--stage", "-z", "--", "scripts"],
-                                 cwd=repo, capture_output=True)
+                                 cwd=repo, capture_output=True, check=False)
         if listing.returncode:
             return ["scripts/README.md: cannot read Git executable modes"]
         executable = {os.fsdecode(entry.split(b"\t", 1)[1]) for entry in listing.stdout.split(b"\0")
@@ -179,13 +179,13 @@ def check_config_keys(repo):
         source = settings_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
         return [f"src/config/settings.rs: cannot read: {error}"]
-    fields = re.search(r"^pub struct AurBuildSettings\s*\{(.*?)^\}", source, re.M | re.S)
-    limit = re.search(r"^pub\(crate\) const MAX_BUILD_CONCURRENCY: usize = ([0-9_]+);", source, re.M)
+    fields = re.search(r"^pub struct AurBuildSettings\s*\{(.*?)^\}", source, re.MULTILINE | re.DOTALL)
+    limit = re.search(r"^pub\(crate\) const MAX_BUILD_CONCURRENCY: usize = ([0-9_]+);", source, re.MULTILINE)
     if not fields or not limit:
         return ["src/config/settings.rs: cannot identify AUR settings or concurrency limit"]
-    if re.search(r"^\s*#\[serde", fields[1], re.M):
+    if re.search(r"^\s*#\[serde", fields[1], re.MULTILINE):
         return ["src/config/settings.rs: review AUR field serialization for the documentation audit"]
-    aur_keys = set(re.findall(r"^\s*pub (\w+):", fields[1], re.M))
+    aur_keys = set(re.findall(r"^\s*pub (\w+):", fields[1], re.MULTILINE))
     max_concurrency = int(limit[1])
     example = repo / "examples" / "config.toml"
     files_to_check = get_md_files(repo) + [example]
