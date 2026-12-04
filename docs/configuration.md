@@ -13,26 +13,23 @@ description: Configure OMG without weakening safety defaults
 
 ## Locate and inspect
 
-```mermaid
-flowchart TD
-    H[Your home folder] --> C[~/.config/omg/config.toml]
-    H --> P[~/.config/omg/policy.toml]
-    H --> D[~/.local/share/omg]
-    R[XDG_RUNTIME_DIR] --> S[omg.sock]
-    R --> T[omg.status]
-```
+Run these commands under the account that will run OMG.
 
 ```bash
 omg config path
+omg config get data_dir
+omg config get socket
 omg config list
 omg config validate
 ```
 
-`omg config validate` prints problems it finds, but currently returns success
-even when it reports one or more issues. Read its output before using it in a
-script or CI job. If no file exists, OMG reports that it is using defaults.
+An unprivileged process uses an absolute `OMG_CONFIG_DIR` when set. The usual Linux default is `~/.config/omg`.
+The policy file `policy.toml` lives beside `config.toml`. Review resolved paths
+for private information before sharing them.
 
-The usual settings path is `~/.config/omg/config.toml`; policy normally lives at `~/.config/omg/policy.toml`. Environment and XDG path resolution can change locations. Use the resolved path, not an assumed home directory. Review output for private paths before sharing it.
+`omg config validate` exits unsuccessfully for invalid settings or loose Unix file
+permissions. A concurrency value above eight prints a warning and passes this
+check. A missing file uses defaults and validation leaves it absent.
 
 General settings are defined by `Settings` and `AurBuildSettings` in `src/config/settings.rs`. Paths for data and sockets are resolved at load time, not deserialized configuration fields. Do not invent `[network]`, daemon, or account-token keys.
 
@@ -40,25 +37,8 @@ Root uses `/var/lib/omg` for data and daemon state and `/var/cache/omg` for cach
 
 ## General and AUR settings
 
-This example shows the current defaults for the boolean and numeric settings:
-
-```toml
-telemetry_enabled = false
-
-[aur]
-security_profile = "standard"
-build_method = "bubblewrap"
-build_concurrency = 1
-review_pkgbuild = true
-secure_makepkg = true
-allow_unsafe_builds = false
-allow_network = false
-use_metadata_archive = true
-metadata_cache_ttl_secs = 300
-cache_builds = false
-enable_ccache = false
-enable_sccache = false
-```
+The [annotated configuration example](../examples/config.toml) shows common AUR
+build settings. Host networking defaults to off (`aur.allow_network = false`). Uncomment the settings you want to change.
 
 Optional AUR fields are `makeflags`, `pkgdest`, `srcdest`, `ccache_dir`, and `sccache_dir`. They are unset by default. Build methods are `bubblewrap`, `chroot`, and `native`; choosing one does not supply missing host tools. See [AUR support](./aur.md).
 
@@ -69,7 +49,7 @@ requires offline Bubblewrap, source review and secure makepkg settings; it
 rejects privileged package integration and requires a second matching build.
 See [hardened AUR admission](./aur.md#optional-hardened-profile) for its limits.
 
-`build_concurrency` defaults to one, not CPU count. Command-boundary validation rejects invalid values; do not rely on historical load-time clamping as a recommended configuration format. Prefer `omg config validate` and inspect warnings about unsupported keys.
+`build_concurrency` defaults to one, not CPU count. Command-boundary validation rejects invalid values; do not rely on historical load-time clamping as a recommended configuration format. Run `omg config validate` after editing the file.
 
 ## Get and change a setting
 

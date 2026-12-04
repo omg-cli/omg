@@ -21,8 +21,13 @@ history and your installed runtimes separately.
 | Tier | Where | Lifetime | Read by | Safe to delete? |
 | :--- | :--- | :--- | :--- | :--- |
 | In-memory cache | Inside the `omgd` process | Process lifetime, bounded eviction | Daemon-served queries | Yes — stopping the daemon discards it |
-| JSON status snapshot | `~/.local/share/omg/status-cache.json` (or `OMG_DAEMON_DATA_DIR`) | Rewritten by each background refresh | Tooling that needs structured status | Yes — it is derived data |
-| Binary status snapshot | `omg.status`, beside the socket in the session runtime directory | Rewritten each refresh; accepted only when ≤ 5 minutes old | `omg ec`, `omg tc`, `omg oc`, `omg uc` | Yes — it is derived data |
+| JSON status snapshot | `status-cache.json` in the daemon data directory | Rewritten by each background refresh | Tooling that needs structured status | Yes — it is derived data |
+| Binary status snapshot | `omg.status`, beside the resolved socket | Rewritten each refresh; accepted only when ≤ 5 minutes old | `omg ec`, `omg tc`, `omg oc`, `omg uc` | Yes — it is derived data |
+
+For an unprivileged daemon, `OMG_DAEMON_DATA_DIR` overrides the platform data
+directory’s `omg` subdirectory (usually `~/.local/share/omg` on Linux). If the
+platform data directory is unavailable, the fallback is `/var/lib/omg`. Root
+uses `/var/lib/omg`. Changing `OMG_DATA_DIR` alone does not move this snapshot.
 
 ```bash
 omg config get socket   # omg.status is in the same directory
