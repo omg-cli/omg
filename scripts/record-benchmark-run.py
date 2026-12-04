@@ -459,8 +459,9 @@ def publish_record(args: argparse.Namespace, root: Path, source: Path, git: dict
         return 1
 
     host = host_capture()
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    recorded_at = datetime.now(timezone.utc)
+    timestamp = recorded_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamp = recorded_at.strftime("%Y%m%d_%H%M%S")
     record_id = args.id or f"{stamp}-{git.get('commit_short') or 'nogit'}"
     if Path(record_id).name != record_id or record_id in (".", ".."):
         print("Record id must be one directory name.", file=sys.stderr)
@@ -555,7 +556,7 @@ def publish_record(args: argparse.Namespace, root: Path, source: Path, git: dict
         "|---|---|---:|---|---|",
     ]
     rows = []
-    for entry in sorted((root / "benchmarks" / "records").iterdir(), reverse=True):
+    for entry in index_path.parent.iterdir():
         meta_path = entry / "meta.json"
         if not meta_path.is_file():
             continue
@@ -563,15 +564,21 @@ def publish_record(args: argparse.Namespace, root: Path, source: Path, git: dict
         headline = item.get("headline") or {}
         git_info = item.get("git") or {}
         host_info = item.get("host") or {}
-        rows.append(
+        mean = headline.get("search_mean_ms")
+        search_display = "—" if mean is None else f"{mean} ms"
+        row = (
             f"| [`{entry.name}`]({entry.name}/) | `{git_info.get('commit_short', '')}` | "
-            f"{headline.get('search_mean_ms', '')} ms | {headline.get('speedup', '')} | "
+            f"{search_display} | {headline.get('speedup') or '—'} | "
             f"{(host_info.get('cpu') or '')[:40]} |"
         )
-    index_path.write_text("\n".join(index_lines + rows) + "\n")
+        rows.append((item.get("timestamp") or "", entry.name, row))
+    index_lines.extend(row for _, _, row in sorted(rows, reverse=True))
+    index_path.write_text("\n".join(index_lines) + "\n")
 
     print(f"Recorded {record_id}")
-    print(f"  search mean: {search_ms} ms  speedup: {speedup}")
+    if search_ms is not None:
+        comparison = f"  speedup: {speedup}" if speedup else ""
+        print(f"  search mean: {search_ms} ms{comparison}")
     print(f"  files: {records_dir}")
     return 0
 

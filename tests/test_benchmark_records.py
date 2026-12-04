@@ -763,6 +763,26 @@ class HeadlineResolutionTests(unittest.TestCase):
         self.assertEqual(meta["headline"]["search_mean_ms"], archived * 1000)
         self.assertEqual(meta["scenarios"]["search"][0]["mean_ms"], archived * 1000)
 
+    @unittest.skipUnless(os.name == "posix", "recording captures Unix host metadata")
+    def test_index_orders_custom_ids_by_run_time_and_marks_unmeasured_search(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        records = self.source / "benchmarks/records"
+        earlier = records / "z-archive"
+        earlier.mkdir(parents=True)
+        (earlier / "meta.json").write_text(json.dumps({
+            "timestamp": "2000-01-01T00:00:00Z", "headline": {"search_mean_ms": 0.0}
+        }))
+        (self.source / "update.json").write_text(json.dumps({"results": [measurement("OMG", 0.2)]}))
+        result = subprocess.run([sys.executable, str(script), "--source", ".", "--id", "a-update"],
+                                cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line for line in (records / "INDEX.md").read_text().splitlines() if line.startswith("| [")]
+        self.assertIn("a-update", rows[0])
+        self.assertIn("| — | — |", rows[0])
+        self.assertIn("0.0 ms", rows[1])
+        self.assertNotIn("None", result.stdout)
+
     def test_transaction_capture_preserves_exit_and_both_streams(self) -> None:
         if os.name != "posix":
             self.skipTest("QEMU guest transaction capture requires POSIX")
