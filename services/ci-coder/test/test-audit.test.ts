@@ -2,7 +2,7 @@ import type { TestAudit } from "../../cloud-ci/src/test-audit-contract";
 import { test, expect } from "bun:test";
 import { gitBlobSha } from "../../../scripts/ai-review-candidate.mjs";
 import { sha256 } from "../../../scripts/ai-review-publication.mjs";
-import { createTestAuditProposal } from "../src/test-audit";
+import { buildTestAuditProposal, createTestAuditProposal, testAuditToolSchema } from "../src/test-audit";
 import { parseCodingRequest, operationIdentity } from "../src/request";
 
 export function auditFixture() {
@@ -126,7 +126,18 @@ test("existing-test coder rejects substituted task, source, old bytes and mixed 
     ).toThrow();
 });
 
-import { buildTestAuditProposal } from "../src/test-audit";
+test("the model tool schema accepts only a single physical assertion line", () => {
+    const source = "    assert_eq!(value, 1);";
+    const field = testAuditToolSchema.shape.assertion.shape.source;
+
+    expect(field.safeParse(source).success).toBe(true);
+    expect(field.safeParse(undefined).success).toBe(true);
+
+    for (const separator of ["\n", "\r", "\r\n"]) {
+        expect(field.safeParse(source + separator).success).toBe(false);
+        expect(field.safeParse(source + separator + source).success).toBe(false);
+    }
+});
 
 test("compact model proposal reconstructs exact test/fault bytes and hashes without model file copies", () => {
     const { request, proposal } = auditFixture();

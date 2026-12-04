@@ -112,9 +112,7 @@ export const testAuditToolSchema = z.strictObject({
             .string()
             .min(1)
             .max(2000)
-            .describe(
-                "One physical assertion line, already rustfmt-stable; omit messages that would wrap; a rustfmt diff is setup failure, not proof",
-            )
+            .regex(/^[^\r\n]+$/, "One assertion source line required")
             .optional(),
     }),
     fault: z.strictObject({
@@ -156,7 +154,7 @@ export function buildTestAuditProposal(
         throw new Error("Audit assertion line outside supplied test");
 
     if (input.purpose === "existing-test-strengthening") {
-        if (!input.assertion.source || /[\r\n]/.test(input.assertion.source))
+        if (input.assertion.source === undefined)
             throw new Error("One assertion source line required");
         lines.splice(
             input.assertion.line - 1,
