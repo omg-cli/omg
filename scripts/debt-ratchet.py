@@ -238,30 +238,54 @@ RATCHETS = {
 }
 
 
-def candidate_files(root):
+def working_paths(root):
+    if any(os.path.lexists(parent / '.git') for parent in (root, *root.parents)):
+        listing = subprocess.run(
+            ['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others',
+             '--exclude-standard', '--', '.'],
+            check=True, capture_output=True, timeout=60,
+        )
+        for name in listing.stdout.split(b'\0'):
+            if name:
+                yield Path(os.fsdecode(name))
+        return
     for directory, children, files in os.walk(root):
         parent = Path(directory)
         children[:] = [name for name in children if name not in EXCLUDE_PARTS]
         if os.name == 'nt' and hasattr(Path, 'is_junction'):
             children[:] = [name for name in children if not (parent / name).is_junction()]
         for name in files:
-            path = parent / name
-            if path.suffix not in ALLOWED_SUFFIXES and name not in ALLOWED_NAMES:
-                continue
-            relative = path.relative_to(root)
-            if relative.as_posix() in EXCLUDE_FILES:
-                continue
+            yield (parent / name).relative_to(root)
+
+
+def candidate_files(root):
+    direct_parents = {}
+    for relative in working_paths(root):
+        if relative.anchor or '..' in relative.parts:
+            raise ValueError(f'unexpected path outside scan root: {relative}')
+        if EXCLUDE_PARTS.intersection(relative.parts) or relative.as_posix() in EXCLUDE_FILES:
+            continue
+        if relative.suffix not in ALLOWED_SUFFIXES and relative.name not in ALLOWED_NAMES:
+            continue
+        path = root / relative
+        if path.parent not in direct_parents:
             try:
-                info = path.lstat()
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FILE_BYTES:
-                yield relative
+                direct_parents[path.parent] = path.parent.resolve(strict=True) == path.parent
+            except (OSError, RuntimeError):
+                direct_parents[path.parent] = False
+        if not direct_parents[path.parent]:
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FILE_BYTES:
+            yield relative
 
 
-def count_matches(root, pattern):
+def count_matches(root, files, pattern):
     counts = {}
-    for relative in candidate_files(root):
+    for relative in files:
         if pattern is count_rust_lint_attributes and relative.suffix != '.rs':
             continue
         try:
@@ -439,8 +463,13 @@ def main(argv=None):
 
     failures = []
     summaries = []
+    try:
+        files = list(candidate_files(root))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'configuration error: cannot list debt scan files: {error}', file=sys.stderr)
+        return 4
     for name, pattern in RATCHETS.items():
-        counts = count_matches(root, pattern)
+        counts = count_matches(root, files, pattern)
         path = baseline_path(baseline_dir, name)
         baseline = read_baseline(path)
         seeding = baseline is None
