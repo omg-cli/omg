@@ -241,6 +241,17 @@ class EnvironmentVariableTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('OMG_INVENTED_FLAG', output)
 
+    def test_guides_and_compiled_caches_cannot_validate_a_variable(self):
+        repo = self.repo({}, {
+            'SECURITY.md': 'Use OMG_UNOWNED_SETTING.\n',
+            'scripts/README.md': 'Use OMG_UNOWNED_SETTING.\n',
+            'scripts/test_docs_alignment.py': 'invalid_example = "OMG_UNOWNED_SETTING"\n',
+            'scripts/__pycache__/old.pyc': 'OMG_UNOWNED_SETTING',
+        })
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        self.assertIn('SECURITY.md:1: unknown environment variable OMG_UNOWNED_SETTING', output)
+
     def test_skip_environment_leaves_variables_alone(self):
         repo = self.repo({'bad.md': 'Set `OMG_INVENTED_FLAG=1` first.\n'}, {})
         code, output = run(repo, '--skip-environment')

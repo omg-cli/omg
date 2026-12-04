@@ -33,7 +33,11 @@ SKIP_PARTS = frozenset({'.superpowers'})
 SKIP_FILES = frozenset({'changelog.md'})
 
 ENV_ROOTS = ('src', 'scripts', '.github', 'tests', 'benches', 'fuzz')
-ENV_FILES = ('install.sh', 'Makefile', 'Cargo.toml', 'SECURITY.md', 'CONTRIBUTING.md')
+ENV_FILES = ('install.sh', 'Makefile', 'Cargo.toml')
+ENV_SOURCE_SUFFIXES = frozenset({
+    '.rs', '.c', '.py', '.sh', '.ps1', '.zsh', '.fish', '.toml', '.yml', '.yaml',
+    '.service', '.conf',
+})
 
 
 def kebab(name):
@@ -223,15 +227,17 @@ def scan_docs(repo, enums):
 
 
 def repo_environment_variables(repo):
-    """Every OMG_* name that exists anywhere in the repository."""
+    """Collect names from implementation, test and automation sources."""
     found = set()
     for root in ENV_ROOTS:
         directory = repo / root
         if not directory.is_dir():
             continue
         for path in directory.rglob('*'):
-            if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+            if path.suffix not in ENV_SOURCE_SUFFIXES or not path.is_file():
                 continue
+            if path == repo / 'scripts/test_docs_alignment.py':
+                continue  # Negative fixtures contain deliberately invented names.
             found.update(re.findall(r'OMG_[A-Z0-9_]{2,}',
                                     path.read_text(encoding='utf-8', errors='ignore')))
     for name in ENV_FILES:

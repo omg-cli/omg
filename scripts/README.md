@@ -28,34 +28,9 @@ The [ratchet](./debt-ratchet.py) defines which occurrences count. The [inventory
 
 Run the [regression checker](./check-perf-regression.py) from the repository root after collecting a search benchmark. Set `OMG_PERF_REQUIRE_BASELINE=1` to require the baseline locally, as the [benchmark workflow](../.github/workflows/benchmark.yml) does. The [gate tests](./test_check_perf_regression.py) exercise the timing thresholds, control measurements and fallback behavior.
 
-## check-docs-alignment.py
+## Documentation checks
 
-**Purpose:** Keep documentation honest about the command surface
-
-**Usage:**
-
-```bash
-python3 scripts/check-docs-alignment.py .
-python3 scripts/check-docs-alignment.py --skip-environment .
-```
-
-`src/cli/args.rs` is the source of truth. The script resolves every `omg ...` line in
-the markdown files under `docs/` (plus `README.md`, `CONTRIBUTING.md`, `SECURITY.md`,
-`FEDORA-ENGINE.md`, and `GATE-TEST.md`) against the command definitions, including nested
-subcommands, aliases, and the global options. It also requires that any `OMG_*`
-environment variable named in the docs exists somewhere in the repository, because the
-installer and the CI scripts own several of them.
-
-Findings print one per line as `<file>:<line>: <problem>`. Exit status is 1 when
-anything fails to resolve, 2 when the repository root or parser cannot be read, and 0
-when every reference resolves. Generated and internal files are skipped:
-`docs/changelog.md`.
-
-**Tests:** `python3 scripts/test_docs_alignment.py`
-
-**Used in:** manual runs and documentation review, not yet wired into CI.
-
----
+Run `make audit-docs` to check links, settings, CLI examples and environment-variable names. The [alignment checker](./check-docs-alignment.py) and its [fixture tests](./test_docs_alignment.py) cover command and variable references. A matching variable name establishes a source reference only. Verify its behavior before documenting a guarantee.
 
 ## Benchmark charts
 
