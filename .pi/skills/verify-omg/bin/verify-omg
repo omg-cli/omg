@@ -295,7 +295,7 @@ recipe() {
       name=${arguments[0]}
       if [[ $1 == "$name" ]]; then
         case $name in
-          inspect-history|search-official|search-aur|search-empty) recipe_check=$name ;;
+          inspect-history|runtime-list-available|search-official|search-aur|search-empty) recipe_check=$name ;;
         esac
         drive "$name" -- "${arguments[@]:1}"
         return

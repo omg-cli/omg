@@ -35,7 +35,16 @@ def validate(recipe, output):
             raise ValueError("fresh verification history must be an empty JSON array")
         return
     output = re.sub(r"\x1b\[[0-9;:]*m", "", output)
-    if recipe == "search-empty":
+    if recipe == "runtime-list-available":
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        if (len(lines) < 2 or not re.fullmatch(r"(?:\[OMG\]|OMG)\s+node versions", lines[0])
+                or lines[1] != "→ Available remote versions:"):
+            raise ValueError("expected a remote Node version listing")
+        rows = lines[2:]
+        release = r"•\s+v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?(?:\s+\([^()]+\))?"
+        if not 1 <= len(rows) <= 20 or not all(re.fullmatch(release, row) for row in rows):
+            raise ValueError("expected 1 to 20 Node release rows")
+    elif recipe == "search-empty":
         if output.strip() != "No results found for 'omg-verification-no-such-package-9f67a4'":
             raise ValueError("expected only the no-results message for the fixture query")
     elif recipe == "search-official":

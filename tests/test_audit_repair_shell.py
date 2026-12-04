@@ -180,6 +180,16 @@ run_omg() { echo diagnostic >&2; printf '%s' "$PAYLOAD"; return "$CLI_STATUS"; }
         script = function(helper, "recipe") + '\ndrive() { exit 99; }\nrecipe nonexistent'
         self.assertEqual(self.run_bash(script, SCRIPT_DIR=str((ROOT / helper).parent)).returncode, 2)
 
+    def test_available_runtime_recipe_enables_its_output_check(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        script = function(helper, "recipe") + """
+drive() { printf '%s' "$recipe_check"; }
+recipe runtime-list-available
+"""
+        result = self.run_bash(script, SCRIPT_DIR=str((ROOT / helper).parent))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "runtime-list-available")
+
     def test_repeated_drive_retains_each_transcript_within_the_same_second(self):
         helper = ".pi/skills/verify-omg/bin/verify-omg"
         with tempfile.TemporaryDirectory() as directory:

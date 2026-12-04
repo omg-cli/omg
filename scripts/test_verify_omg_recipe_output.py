@@ -42,3 +42,14 @@ class RecipeOutputTests(unittest.TestCase):
         for value in ("{}", "[{}]", "[]\n[]", "not JSON"):
             with self.subTest(value=value):
                 self.assert_proof("inspect-history", value, 1)
+
+    def test_available_node_recipe_requires_remote_version_rows(self):
+        title = "[OMG] node versions\n"
+        remote = "→ Available remote versions:\n"
+        row = "  • v24.0.1  (Krypton)\n"
+        for header in (title, "\x1b[1m OMG \x1b[0m node versions\n"):
+            self.assert_proof("runtime-list-available", header + remote + row + "  • v25.0.0\n", 0)
+        for output in (title + remote, title + row, remote + row, title + remote + row * 21,
+                       title + remote + row + "  • latest\n", title.replace("node", "rust") + remote + row):
+            with self.subTest(output=output):
+                self.assert_proof("runtime-list-available", output, 1)
