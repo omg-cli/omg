@@ -16,6 +16,23 @@ SPEC.loader.exec_module(CLAIMS)
 
 
 class ClaimEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        listing = patch.object(CLAIMS, "frozen_paths", return_value=[])
+        listing.start()
+        self.addCleanup(listing.stop)
+
+    def test_doc_and_skill_members_cannot_disappear_from_both_inventory_and_coverage(self):
+        paths = ["guide.MD", ".cursor/rules/package.mdc", ".cursorrules", "notes.md.twig",
+                 ".pi/skills/check/bin/check", "docs/usage.rst", "src/main.rs"]
+        prefix = "vendor/ci-coder-skills/bundle.json!"
+        required = {"guide.MD", ".cursor/rules/package.mdc", ".cursorrules", ".pi/skills/check/bin/check",
+                    "docs/usage.rst", prefix + "workerd/ADAPTER.md", prefix + "rust/LICENSE"}
+        bundle = {"workerd/ADAPTER.md": {}, "rust/LICENSE": {}}
+        CLAIMS.verify_inventory_paths(required, paths, bundle)
+        for missing in required:
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "Missing frozen inventory"):
+                CLAIMS.verify_inventory_paths(required - {missing}, paths, bundle)
+
     def test_inventory_only_requires_original_bytes_even_without_claims(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

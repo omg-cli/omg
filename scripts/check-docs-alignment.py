@@ -159,22 +159,20 @@ def tokens_for(line):
     parts = body.split()
     if len(parts) < 2:
         return [], []
-    words, options, passthrough = [], [], False
+    words, options = [], []
+    in_command_path = True
     for token in parts[1:]:
-        if token == '--':
-            passthrough = True
-            continue
-        if passthrough:
-            continue
-        if token.startswith('#') and len(token) == 1:
+        if token == '--' or token.startswith(('#', '|', '&', ';')):
             break
         if token.startswith('-'):
-            options.append(token)
+            options.append(token.partition('=')[0])
             continue
-        if (re.match(r'^[A-Z]', token) or token.startswith('<')
-                or any(char in token for char in '|=<>()[]')):
+        if re.fullmatch(r'<[^<>\s]+>', token) or re.match(r'^[A-Z]', token):
+            in_command_path = False
+        elif any(char in token for char in '|;&=<>()[]'):
             break
-        words.append(token)
+        elif in_command_path:
+            words.append(token)
     return words, options
 
 

@@ -7,7 +7,7 @@ import csv
 from hashlib import sha256
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import zipfile
 
@@ -62,6 +62,24 @@ def git_source(path, revision=REVISION):
     return subprocess.check_output(["git", "cat-file", "blob", f"{revision}:{path}"], cwd=ROOT)
 
 
+def frozen_paths():
+    listing = subprocess.check_output(["git", "ls-tree", "-rz", "--name-only", REVISION], cwd=ROOT)
+    return listing.decode().split("\0")[:-1]
+
+
+def verify_inventory_paths(inventory, paths, bundle):
+    required = {"vendor/ci-coder-skills/bundle.json!" + member for member in bundle}
+    for name in paths:
+        path = PurePosixPath(name)
+        if (path.suffix.lower() in {".md", ".mdc", ".mdx", ".rst", ".adoc"}
+                or path.name in {".cursorrules", ".clinerules"}
+                or {"skills", ".cursor", ".clinerules"}.intersection(path.parts)):
+            required.add(name)
+    missing = required.difference(inventory)
+    if missing:
+        raise ValueError("Missing frozen inventory entries: " + ", ".join(sorted(missing)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coverage-tsv", type=Path, help="export source-by-source classification coverage")
@@ -91,6 +109,7 @@ def main():
                     by_path[row["path"]].append(row)
 
     bundle = json.loads(git_source("vendor/ci-coder-skills/bundle.json"))["files"]
+    verify_inventory_paths(inventory, frozen_paths(), bundle)
     checked = 0
     unavailable = 0
     if by_path.keys() - inventory.keys():

@@ -192,6 +192,19 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('unknown', output)
 
+    def test_checks_options_after_placeholder_up_to_shell_boundary(self):
+        repo = self.repo({'flags.md': '''
+            omg search <query> --limit=5 | sorter --foreign
+            omg search PACKAGE --limit=2 && sorter --foreign
+            omg search <query> -- --foreign
+            omg search <query> --invented
+        '''})
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        self.assertIn('--invented', output)
+        self.assertNotIn('--foreign', output)
+        self.assertNotIn('--limit', output)
+
     def test_trailing_shell_comment_is_ignored(self):
         repo = self.repo({
             'ok.md': '```bash\nomg search ripgrep --limit 5   # the best five\nomg --help  # what exists\n```\n'
