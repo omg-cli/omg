@@ -1,0 +1,30 @@
+# Agent instruction ablation, 4 December 2026
+
+Nine isolated workers added JSON output to the verifier's `paths` command on frozen source `96551830924cabbc65b023ed244963d12c6b6036`. All nine earned 10/10. The preregistered rule retained a larger instruction set only if its median beat the smaller set by at least two points. It selected the minimal root for this task.
+
+| Instructions available | Root bytes injected | Optional Markdown available | Optional files opened | Independent scores | Median reported input tokens |
+| --- | ---: | ---: | ---: | --- | ---: |
+| A · full checkout guidance | 3,484 | 167 | 0 | 10, 10, 10 | 51,469 |
+| B · domain guidance | 2,714 | 8 | 0 | 10, 10, 10 | 50,839 |
+| C · minimal root | 168 | 0 | 0 | 10, 10, 10 | 48,901 |
+
+The task named the target executable and confined edits to that file. Every worker opened it twice. Two B workers listed paths, which exposed filenames. The harness supplied the assigned root in each worker's input. Other guidance was available on demand. Input-token counts sum four model rounds per worker, including replayed context and cached input. A's median exceeded C's by 2,568 input tokens. Extra context produced no observed change in correctness. The ceiling score and explicit file path limit conclusions about open-ended diagnosis, skill discovery and individual documents.
+
+## Trial design
+
+Each worker saw a fresh Git repository. The 1,330 non-treatment files had identical Git modes and blob IDs across all nine baselines. Only root instructions and accessible Markdown varied. Each worker used gpt-6.1-sol through a bounded list/read/edit/verify interface. The harness recorded its exact messages, calls and observations. Product skill data was present in each baseline. No worker opened it. An independent review reconciled the 36 completed rounds, 18 file reads and all actions with the recorded observations.
+
+Eight points came from running the installed, syntax-checked Bash artifact in an unprivileged, offline Bubblewrap namespace. The probes covered plain output, JSON shape, Unicode and spaces, quoting and backslashes, per-run directories, cleanup isolation, invalid inputs and help. A separate gpt-6-astra judge awarded two points for preserving the existing path and initialization policy and serializing arbitrary paths without unrelated behavior. Each packet contained an anonymous diff, runnable artifact and probe observations. The judge received no treatment, branch, commit ID, worker notes or transcript.
+
+Two earlier cohorts were ineligible under their preregistrations. Three workers finished in the first and five in the second. Account discovery, transport timeouts and a misclassified transport diagnostic prevented three eligible replicates per arm. Their results did not enter the decision. The confirmatory protocol allowed retries for pre-answer transport failures. All confirmatory workers succeeded on their first attempts.
+
+## Repository changes
+
+- Removed the Pi verification skill and six feature notes, totaling 20,913 bytes. The checkout retains all 18 command recipes under the existing executable. It validates update JSON, fresh history, and bounded, empty and community search outputs. Its evidence labels, namespace-root guard and same-second receipt handling have regression tests. A live AUR match remains unverified.
+- Reduced the root instructions from 3,484 to 1,409 bytes. The shipped root keeps operator requirements covering WSL builds and retirement of owner data. The 168-byte experimental root was a treatment for this task. The experiment did not establish that operator safeguards can safely be discarded.
+- Moved three JavaScript and TypeScript prohibitions into Oxlint and CI. The WSL admission tool now checks the actual guest build destination, backing C: volume, VHD size, allocated bytes and projected headroom.
+- Removed stale Workerd injection counts, obsolete branch and skill directives from three historical plans, and a copied daemon request list. Source review also corrected the public shutdown description and stale Node authentication guidance.
+
+The baseline file inventory contains 247 tracked physical files, three authored untracked files, 13,057 ignored local files and 144 virtual skill members. It records byte counts and hashes. The claim ledger records 11,473 exact source spans alongside 13,215 scope records. The primary ledger and a source-checked architecture supplement cover 1,309 distinct individually reviewed spans. The other 10,164 have candidate classifications. A separate 29-row matrix maps the Pi feature notes to behavioral assertions and remaining gaps. Candidate rows alone did not authorize deletion.
+
+Reproduce the retained checks with the [verification executable](../../.pi/skills/verify-omg/bin/verify-omg), [shell regressions](../../tests/test_audit_repair_shell.py), [recipe assertions](../../scripts/test_verify_omg_recipe_output.py), [Oxlint rules](../../tools/oxlint/repository.ts) and [WSL storage check](../../scripts/wsl_storage.py).
