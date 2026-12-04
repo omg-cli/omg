@@ -2,7 +2,7 @@
 
 This Worker ports CodeLoud's `@cloudflare/ci` 0.2.0 pipeline with its reviewed Bun patches, Sandbox 0.12.14 runtime and an OMG Rust image. Trusted image commands run against an exact commit mirrored into the `omg-ci/omg` Artifacts repository. GitHub credentials stay in the trusted courier/publisher, outside candidate execution and model tools.
 
-The [coding request schema](../ci-coder/src/request.ts) and [verification request schema](src/contract.ts) define the current interfaces. The [adaptation research](../../docs/operations/cloudflare-ci-adaptation-research.md), [activation questions](../../docs/operations/cloudflare-ci-research-open-questions.md) and [October 2026 implementation plan](https://github.com/omg-cli/omg/blob/23f42cddbd5201d7734614a16542a79eef08163f/docs/plans/2026-10-20-opencode-pipeline.md) record the port decisions.
+The [coding request schema](../ci-coder/src/request.ts) and [verification request schema](src/contract.ts) define the current interfaces. The [adaptation research](https://github.com/omg-cli/omg/blob/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations/cloudflare-ci-adaptation-research.md), [activation questions](https://github.com/omg-cli/omg/blob/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations/cloudflare-ci-research-open-questions.md) and [October 2026 implementation plan](https://github.com/omg-cli/omg/blob/23f42cddbd5201d7734614a16542a79eef08163f/docs/plans/2026-10-20-opencode-pipeline.md) record the port decisions.
 
 ## Deployment and acceptance
 
@@ -90,7 +90,7 @@ The separate `testAudit` request is mutually exclusive with repair `verification
 - `existing-test-sensitivity` executes only original/intact GREEN and original/fault intended assertion 101. It records sensitivity to the selected fault, with no changed paths or publication authority.
 - `existing-test-strengthening` requires old/intact GREEN, old/fault GREEN, stronger/fault intended assertion 101 and stronger/intact GREEN. It preserves all original test bytes and adds one assertion inside the selected function.
 
-The controlled fault remains private and is restored. Normal portable checks receive intact production source and, for strengthening, only the stronger test. Receipts and raw reports use a distinct `-ta-` run identity. Consumers refetch the named reports and validate their actual compiler, catalog, execution and digest joins. A historical name or selected source file earns no current execution credit. Unsupported or native-only cases remain held. See [the queue and interpretation rules](../../docs/operations/cloudflare-autonomous-repair.md#existing-test-audit).
+The controlled fault remains private and is restored. Normal portable checks receive intact production source and, for strengthening, only the stronger test. Receipts and raw reports use a distinct `-ta-` run identity. Consumers refetch the named reports and validate their actual compiler, catalog, execution and digest joins. A historical name or selected source file earns no current execution credit. Unsupported or native-only cases remain held. See [the queue and interpretation rules](https://github.com/omg-cli/omg/blob/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations/cloudflare-autonomous-repair.md#existing-test-audit).
 
 Audit-only source files allow up to 256 KiB of UTF-8 bytes each, with a 1 MiB request envelope. Full bytes cross the trusted process boundary in at most 88 base64 chunks of 16,000 characters. Normal repair collection remains limited to 24,000-byte sources and 64 KiB CI requests. The coder's audit state cap is 1.5 MiB; private review records have a separate 2 MiB cap. Oversized input fails admission rather than being truncated.
 
@@ -110,7 +110,7 @@ Only the dependency phase is cached. Its key includes the image, trusted plan, s
 
 From this directory, run `bun install --frozen-lockfile --ignore-scripts`, `bun test`, `bun run check` and `bun run build`. Build is a Wrangler dry-run, not deployment. Image rebuilding requires the reviewed Docker/Sandbox toolchain. Resource creation, credentials, image rollout and hosted acceptance remain owner operations.
 
-A verification receipt alone does not authorize approval, merge, release or product deployment. The separate trusted publisher creates a regular fix PR only after exact-source and independent proof admission. The [independent approval workflow](../../docs/operations/cloudflare-autonomous-repair.md#publication-and-independent-approval) requires a fresh patch verdict and successful native, coverage and QEMU evidence for the exact PR head. It does not merge or release the PR.
+A verification receipt alone does not authorize approval, merge, release or product deployment. The separate trusted publisher creates a regular fix PR only after exact-source and independent proof admission. The [independent approval workflow](https://github.com/omg-cli/omg/blob/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations/cloudflare-autonomous-repair.md#publication-and-independent-approval) requires a fresh patch verdict and successful native, coverage and QEMU evidence for the exact PR head. It does not merge or release the PR.
 
 ## Sentry runtime evidence
 

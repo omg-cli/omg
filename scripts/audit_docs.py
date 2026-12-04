@@ -73,18 +73,32 @@ def check_script_examples(repo):
     return findings
 
 
+def outside_fences(content):
+    fence = ""
+    for lineno, line in enumerate(content.splitlines(), 1):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+        else:
+            yield lineno, line
+
+
 def check_broken_links(repo):
     broken = []
     pages = set(get_md_files(repo, include_plans=True))
     for pattern in ("*.md", "scripts/README.md", "examples/README.md", "tests/**/README.md",
                     "services/*/*.md", "services/*/patches/*.md", "services/*/skills/*/*.md"):
         pages.update(repo.glob(pattern))
-    documents = list(read_documents(repo, sorted(pages), broken))
+    documents = [(path, list(outside_fences(content)))
+                 for path, content in read_documents(repo, sorted(pages), broken)]
 
     file_headings = {}
-    for path, content in documents:
+    for path, lines in documents:
         headings = set()
-        for line in content.splitlines():
+        for _, line in lines:
             m = re.match(r"^#+\s+(.+)$", line)
             if m:
                 text = m.group(1).strip()
@@ -97,9 +111,9 @@ def check_broken_links(repo):
 
     link_regex = re.compile(r'\[([^\]]+)\]\(([^)]+)\)')
 
-    for path, content in documents:
+    for path, lines in documents:
         rel = path.relative_to(repo).as_posix()
-        for lineno, line in enumerate(content.splitlines(), 1):
+        for lineno, line in lines:
             for match in link_regex.finditer(line):
                 target = match.group(2).strip()
                 if target.startswith(("http://", "https://", "mailto:")):

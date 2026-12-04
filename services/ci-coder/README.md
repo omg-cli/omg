@@ -37,7 +37,7 @@ Publication separately re-fetches the coding result, Cloudflare verifier receipt
 
 An authenticated operation with `diagnosisTask: true` reads an immutable audit snapshot and actual failure logs, then returns the OpenCode final answer as `diagnosis`. It cannot propose, verify or export a repair, and cannot be combined with a coding task. This makes runner failures observable without treating a model's suggested edits as verified code. It uses the existing [OpenCode operation result](https://developers.cloudflare.com/agents/harnesses/opencode/) and unchanged skill, model and source-read gates.
 
-See the [adaptation research](../../docs/operations/cloudflare-ci-adaptation-research.md) and [activation questions](../../docs/operations/cloudflare-ci-research-open-questions.md) for the handoff basis and limits.
+See the [adaptation research](https://github.com/omg-cli/omg/blob/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations/cloudflare-ci-adaptation-research.md) and [activation questions](https://github.com/omg-cli/omg/blob/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations/cloudflare-ci-research-open-questions.md) for the handoff basis and limits.
 
 ## Reuse in another repository
 

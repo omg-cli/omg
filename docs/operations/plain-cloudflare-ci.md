@@ -4,6 +4,8 @@ OMG uses GitHub CI for builds, lint, coverage, native-host tests and QEMU accept
 
 ## Retired automation
 
+The [October repair framework archive](https://github.com/omg-cli/omg/tree/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations) preserves the original operator guide, CodeLoud handoff, adaptation research and activation questions.
+
 The GitHub workflows `ai-review.yml`, `ai-fix-review.yml`, `ci-orchestration.yml` and `cloud-ci.yml` are disabled. Public and preview endpoints are disabled for `omg-ci-inspector`, `omg-ci-coder`, `omg-cloud-ci`, `omg-artifacts-ci-pilot`, `omg-cloud-ci-capability-pilot` and `omg-cloud-ci-ubuntu-pilot`. All six had empty cron schedules and no custom domains when checked on November 10, 2026. The three former production service configurations also disable those URLs on future deployments.
 
 The dashboard confirms builds are disabled for the three Git-connected legacy Workers, with no deploy hooks. The experimental Workers and fresh runner have no Git connection. Their cron, queue and email trigger sections are empty.

@@ -58,6 +58,17 @@ class AuditDocumentReadTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("broken file link 'unrelated.md'", findings[0])
 
+    def test_fenced_examples_do_not_define_headings_or_live_links(self):
+        page = self.repo / "docs" / "guide.md"
+        for fence in ("````", "~~~~"):
+            with self.subTest(fence=fence):
+                page.write_text(
+                    f"  {fence}sh\n{fence[:3]}\n# Example only\n[example](absent.md)\n"
+                    f"{fence}\n# Actual heading\n[valid](#actual-heading)\n"
+                    "[invalid](#example-only)\n", encoding="utf-8")
+                self.assertEqual(AUDIT.check_broken_links(self.repo),
+                                 ["docs/guide.md:8: broken local anchor #example-only"])
+
     def test_script_guide_direct_invocations_require_executable_git_mode(self):
         scripts = self.repo / "scripts"
         scripts.mkdir()

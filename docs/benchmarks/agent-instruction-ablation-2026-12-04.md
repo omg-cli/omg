@@ -45,6 +45,8 @@ Subsequent source checks removed duplicate IPC and cache-layout descriptions and
 
 ## Claim classification
 
+Four retired Cloudflare repair guides accounted for 74,035 bytes. Their Git blobs matched the [archived revision](https://github.com/omg-cli/omg/tree/ce6ad19d0d99348099642b92522f4b07e86d15f4/docs/operations) before removal. Service references now point to the archived evidence and the November retirement record. A regression test also caught shell comments in Markdown examples incorrectly satisfying heading links.
+
 Run `python docs/benchmarks/verify-instruction-claims.py` from a checkout containing the frozen history to reproduce the ledger counts. The [claim verifier](./verify-instruction-claims.py) checks source sizes and hashes, byte ranges, line numbers, overlap and resolution keys. Baseline clause hashes use trimmed UTF-8 text. Supplemental hashes use the exact bytes. Two generated files cited by supplemental claims have separate entries in `inventory/supplemental-sources.tsv`.
 
 Of the 12,184 recorded spans, 12,176 can be checked from Git, including the advisory plan preserved in recovery commit `6fda77ff3616037c6fbedc865261d52c786c4f73`. Eight spans require the original ignored schedule file. The verifier reports those as unavailable on a checkout without that file and returns a nonzero status. All 12,184 matched in the originating workspace.

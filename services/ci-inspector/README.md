@@ -1,6 +1,6 @@
 # OMG CI inspector
 
-As of 2026-10-20, the owner has deployed all three OMG Workers. Full hosted repair-to-PR acceptance remains pending. See [adaptation research](../../docs/operations/cloudflare-ci-adaptation-research.md) and [activation questions](../../docs/operations/cloudflare-ci-research-open-questions.md) for the handoff basis and remaining gates.
+The [November retirement record](../../docs/operations/plain-cloudflare-ci.md#retired-automation) covers the inspector, coder and portable CI Workers.
 
 Owner-only, stateless inspection of caller-supplied CI evidence for `omg-cli/omg`. The Worker does not fetch GitHub, execute builds, rerun jobs, change source or store snapshots. The caller collects actual GitHub evidence and chooses what to send to Workers AI. Repository and commit fields describe that submitted evidence and do not independently attest its origin or freshness.
 
