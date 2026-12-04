@@ -741,6 +741,11 @@ fn audit_scan_cli_reports_findings_and_refuses_false_clean_daemon_results() {
                         socket.to_str().expect("UTF-8 fixture path"),
                     ),
                     ("OMG_COLORS", colors),
+                    // Force native HTTPS lookups offline even on a healthy Debian host.
+                    ("HTTPS_PROXY", "http://127.0.0.1:0"),
+                    ("https_proxy", "http://127.0.0.1:0"),
+                    ("NO_PROXY", ""),
+                    ("no_proxy", ""),
                     ("RUST_LOG", if colors == "always" { "warn" } else { "off" }),
                     (
                         "OMG_PACMAN_CONF",
