@@ -84,12 +84,21 @@ def outside_fences(content):
 
 def markdown_headings(lines):
     headings = set()
+    next_suffix = {}
     for _, line in lines:
-        match = re.match(r"^#+\s+(.+)$", line)
+        match = re.match(r"^ {0,3}#{1,6}[ \t]+(.+)$", line)
         if match:
             text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", match[1].strip())
             slug = re.sub(r"[^\w\s-]", "", text.lower())
-            headings.add(re.sub(r"[\s_]+", "-", slug).strip("-"))
+            base = re.sub(r"[\s_]+", "-", slug).strip("-")
+            anchor = base
+            if anchor in headings:
+                suffix = next_suffix.get(base, 1)
+                while f"{base}-{suffix}" in headings:
+                    suffix += 1
+                anchor = f"{base}-{suffix}"
+                next_suffix[base] = suffix + 1
+            headings.add(anchor)
     return headings
 
 

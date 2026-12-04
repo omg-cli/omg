@@ -84,6 +84,26 @@ class AuditDocumentReadTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("AGENTS.md:1:", findings[0])
 
+    def test_duplicate_heading_fragments_share_the_page_namespace(self):
+        guide = self.repo / "docs" / "guide.md"
+        guide.write_text(
+            "# Setup\n# Setup-1\n# Setup\n# Setup-1\n"
+            "[third](#setup-2) [fourth](#setup-1-1) [missing](#setup-3)\n",
+            encoding="utf-8")
+        self.assertEqual(AUDIT.check_broken_links(self.repo),
+                         ["docs/guide.md:5: broken local anchor #setup-3"])
+
+    def test_atx_heading_indent_and_level_boundaries(self):
+        guide = self.repo / "docs" / "guide.md"
+        guide.write_text(
+            "   ###### Real heading ######\n####### Plain text\n"
+            "    # Indented code\n[real](#real-heading) "
+            "[plain](#plain-text) [code](#indented-code)\n", encoding="utf-8")
+        self.assertEqual(AUDIT.check_broken_links(self.repo), [
+            "docs/guide.md:4: broken local anchor #plain-text",
+            "docs/guide.md:4: broken local anchor #indented-code",
+        ])
+
     def test_fenced_examples_do_not_define_headings_or_live_links(self):
         page = self.repo / "docs" / "guide.md"
         for fence in ("````", "~~~~"):

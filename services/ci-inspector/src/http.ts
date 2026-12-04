@@ -1,9 +1,11 @@
 import { snapshotSchema, type Snapshot } from "./snapshot";
 import type { ReadableStreamDefaultReader } from "@cloudflare/workers-types/index.ts";
 
+type BodyReader = Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock">;
+
 export type InspectionRequest = Pick<Request, "url" | "method"> & {
   headers: Pick<Headers, "get">;
-  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel"> } | null;
+  body: { getReader(): BodyReader } | null;
 };
 
 export type InspectorResult = { summary: string; model?: string; usage?: unknown };
@@ -42,14 +44,15 @@ export async function readBoundedJson(
   if (mediaType !== "application/json")
     return { kind: "error", status: 415, error: "Expected application/json" };
 
-  const reader = request.body?.getReader();
-
-  if (!reader) return { kind: "error", status: 400, error: "Missing snapshot" };
+  if (!request.body) return { kind: "error", status: 400, error: "Missing snapshot" };
 
   const chunks: Uint8Array[] = [];
   let size = 0;
+  let reader: BodyReader | undefined;
 
   try {
+    reader = request.body.getReader();
+
     for (;;) {
       const chunk = await reader.read();
 
@@ -67,6 +70,8 @@ export async function readBoundedJson(
     }
   } catch {
     return { kind: "error", status: 400, error: "Invalid body" };
+  } finally {
+    reader?.releaseLock();
   }
 
   const bytes = new Uint8Array(size);
