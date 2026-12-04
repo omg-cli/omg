@@ -715,6 +715,22 @@ class HeadlineResolutionTests(unittest.TestCase):
         self.assertIn("Daemon mean **200.0 ms**", rendered)
         self.assertIn("pacman **400.0 ms**", rendered)
 
+    @unittest.skipUnless(os.name == "posix", "recording captures Unix host metadata")
+    def test_duplicate_record_id_preserves_archive_and_publication(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        command = [sys.executable, str(script), "--source", ".", "--id", "reference"]
+        self.write_results(measurement("OMG", 0.2))
+        first = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        archive = self.source / "benchmarks"
+        original = {p: p.read_bytes() for p in archive.rglob("*") if p.is_file()}
+        self.write_results(measurement("OMG", 0.8))
+        second = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(second.returncode, 1, second.stderr)
+        self.assertIn("already exists", second.stderr)
+        self.assertEqual({p: p.read_bytes() for p in archive.rglob("*") if p.is_file()}, original)
+
     def test_report_only_publishes_measured_rows_and_supplied_preflight(self) -> None:
         self.write_results(measurement("OMG", 0.2))
         (self.source / "search.md").write_text("obsolete search winner")

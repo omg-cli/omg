@@ -12,6 +12,7 @@ That file is the reviewed regression baseline and automated runs must not move i
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -436,14 +438,14 @@ def main() -> int:
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     record_id = args.id or f"{stamp}-{git.get('commit_short') or 'nogit'}"
+    if Path(record_id).name != record_id or record_id in (".", ".."):
+        print("Record id must be one directory name.", file=sys.stderr)
+        return 1
     records_dir = root / "benchmarks" / "records" / record_id
-    records_dir.mkdir(parents=True, exist_ok=True)
-
-    copied = []
-    for path in sorted(source.glob("*")):
-        if path.suffix in {".json", ".md"} and path.is_file():
-            shutil.copy2(path, records_dir / path.name)
-            copied.append(path.name)
+    if os.path.lexists(records_dir):
+        print(f"Benchmark record already exists: {record_id}", file=sys.stderr)
+        return 1
+    exports = [path for path in sorted(source.iterdir()) if path.suffix in {".json", ".md"} and path.is_file()]
 
     preflight = load_json(source / "preflight.json") or {}
     try:
@@ -468,7 +470,7 @@ def main() -> int:
         "warmup": args.warmup,
         "min_runs": args.min_runs,
         "max_runs": args.max_runs,
-        "source_files": copied,
+        "source_files": [path.name for path in exports],
         "preflight": preflight,
         "scenarios": scenarios,
         "headline": {
@@ -479,10 +481,24 @@ def main() -> int:
             "speedup": speedup,
         },
     }
-    (records_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    latest_text = render_latest_md(meta, source)
+    records_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=records_dir.parent.parent) as scratch:
+        staged = Path(scratch) / "record"
+        staged.mkdir()
+        for path in exports:
+            shutil.copy2(path, staged / path.name)
+        (staged / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+        try:
+            staged.rename(records_dir)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            print(f"Benchmark record already exists: {record_id}", file=sys.stderr)
+            return 1
 
     latest = root / "benchmarks" / "latest.md"
-    latest.write_text(render_latest_md(meta, source))
+    latest.write_text(latest_text)
 
     if search_ms is not None:
         badge = {
