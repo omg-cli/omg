@@ -44,8 +44,9 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("--target", result.stderr)
 
-    def test_cli_refuses_nonroot_filesystem_even_when_all_budgets_fit(self):
-        target = dict(root_device=10, target_device=20, guest_used=1, guest_free=4*GIB)
+    def check_cli_refusal(self, device, read_only, reason):
+        target = dict(root_device=10, target_device=device, read_only=read_only,
+                      guest_used=1, guest_free=4*GIB)
         with (patch.object(sys, "argv", ["guard", "Distro", "--growth-gib", "1", "--target", "/mnt/data"]),
               patch.object(sys, "platform", "win32"),
               patch.object(wsl_storage, "registered_vhd", return_value=Path(__file__)),
@@ -55,7 +56,13 @@ class StorageAdmissionTests(unittest.TestCase):
               patch.object(wsl_storage, "measure_target", return_value=target),
               redirect_stdout(StringIO()) as output):
             self.assertEqual(wsl_storage.main(), 1)
-        self.assertIn("target is outside the distro root filesystem", output.getvalue())
+        self.assertIn(reason, output.getvalue())
+
+    def test_cli_refuses_nonroot_filesystem_even_when_all_budgets_fit(self):
+        self.check_cli_refusal(20, False, "target is outside the distro root filesystem")
+
+    def test_cli_refuses_read_only_mount_on_distro_root_device(self):
+        self.check_cli_refusal(10, True, "target filesystem is read-only")
 
     @unittest.skipUnless(sys.platform == "linux", "uses Linux filesystem measurements")
     def test_target_with_missing_components_uses_resolved_existing_directory(self):
@@ -67,6 +74,7 @@ class StorageAdmissionTests(unittest.TestCase):
             result = measure_target(str(target), [])
             self.assertEqual(result["resolved_target"], str(directory.resolve() / "new/target"))
             self.assertEqual(result["measured_at"], str(directory.resolve()))
+            self.assertFalse(result["read_only"])
             self.assertEqual(result["target_device"], os.stat(directory).st_dev)
             self.assertEqual(result["root_device"], os.stat("/").st_dev)
 

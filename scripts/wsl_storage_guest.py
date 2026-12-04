@@ -19,6 +19,7 @@ def snapshot(target):
         raise ValueError(f"target ancestor is not a directory: {ancestor}")
     usage = os.statvfs(ancestor)
     return dict(resolved_target=str(resolved), measured_at=str(ancestor),
+                read_only=bool(usage.f_flag & os.ST_RDONLY),
                 root_device=os.stat("/").st_dev, target_device=info.st_dev,
                 guest_used=(usage.f_blocks - usage.f_bfree) * usage.f_frsize,
                 guest_free=usage.f_bavail * usage.f_frsize)

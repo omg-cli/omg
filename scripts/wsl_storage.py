@@ -76,6 +76,8 @@ def main():
     failures = admit(**measured)
     if target["root_device"] != target["target_device"]:
         failures.append("target is outside the distro root filesystem")
+    if target["read_only"]:
+        failures.append("target filesystem is read-only")
     print(json.dumps(dict(distro=args.distro, vhd=str(vhd), volume=backing_volume, target=target, bytes=measured,
                           investigate_usage=used >= 80 * GB, refusals=failures)))
     return int(bool(failures))
