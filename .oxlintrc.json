@@ -51,5 +51,8 @@
     "anti-slop-effect/no-manual-tagged-construction": "error",
     "anti-slop-effect/no-service-constructor-imports": "error",
     "anti-slop-effect/prefer-effect-match": "error"
-  }
+  },
+  "extends": [
+    "./tools/oxlint/repository.json"
+  ]
 }

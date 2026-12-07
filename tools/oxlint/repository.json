@@ -1,0 +1,10 @@
+{
+  "jsPlugins": [{ "name": "omg", "specifier": "./repository.ts" }],
+  "rules": {
+    "omg/no-as-any": "error",
+    "omg/no-empty-catch": "error",
+    "omg/no-ts-ignore": "error",
+    "omg/no-lint-disable": "error",
+    "omg/no-skipped-tests": "error"
+  }
+}
