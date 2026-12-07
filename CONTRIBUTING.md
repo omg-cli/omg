@@ -59,7 +59,7 @@ Use a disposable container or virtual machine for backend integration work.
 | User documentation | [docs/index.md](docs/index.md) |
 
 [Architecture](docs/architecture.md) explains the CLI, daemon, and backend
-boundaries. [AGENTS.md](AGENTS.md) records the repository's working rules.
+boundaries.
 
 ## Make a change
 

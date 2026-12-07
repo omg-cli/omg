@@ -6,7 +6,7 @@ export const CODING_MODEL = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 
 const identitySchema = z.strictObject({
   bundleSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  profile: z.enum(["repair", "full"]),
+  profile: z.literal("repair"),
   instructionSha256: z.string().regex(/^[a-f0-9]{64}$/),
   imageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   verifierRevision: z.string().regex(/^[a-f0-9]{40}$/),

@@ -12,7 +12,7 @@ import { codingPolicySha256 as bundle, instructionManifest } from "../../service
 
 const sha = "a".repeat(40);
 
-const full = instructionManifest.full;
+const full = instructionManifest.repair;
 
 const image = `sha256:${"c".repeat(64)}`;
 
@@ -144,14 +144,14 @@ test("configured concurrency groups and a queued or expired step cannot imperson
 test("coder policy admission binds explicit safe scalars to protected runtime pins", () => {
   const receipt = { id: `cl-42-1-${sha}-s-${"e".repeat(64)}`, sha, freshAccepted: true, readOnly: true,
     runtime: { model, reasoningEffort: "low", imageDigest: image, verifierRevision: verifier, bundleSha256: bundle,
-      profile: "full", instructionSha256: full },
-    delivery: { sessionId: "ses_fixture", bundleSha256: full, profile: "full" }, calls: 1, reads: [{ path: "src/lib.rs", start: 1, end: 1 }],
+      profile: "repair", instructionSha256: full },
+    delivery: { sessionId: "ses_fixture", bundleSha256: full, profile: "repair" }, calls: 1, reads: [{ path: "src/lib.rs", start: 1, end: 1 }],
     inference: "real-worker", productAcceptance: false };
 
   assert.equal(admitCoder(receipt, identity, { imageDigest: image, verifierRevision: verifier }, { bundleSha256: bundle }).freshAccepted, true);
 
   for (const corrupt of [value => { value.freshAccepted = false; }, value => { value.runtime.bundleSha256 = "f".repeat(64); },
-    value => { value.runtime.profile = "repair"; }, value => { value.delivery.profile = "repair"; },
+    value => { value.runtime.profile = "full"; }, value => { value.delivery.profile = "full"; },
     value => { value.runtime.instructionSha256 = "f".repeat(64); }, value => { value.delivery.bundleSha256 = bundle; },
     value => { value.runtime.imageDigest = `sha256:${"f".repeat(64)}`; }, value => { value.reads[0].path = "../private.token"; }]) {
     const value = structuredClone(receipt);
@@ -211,9 +211,9 @@ async function helperCase(scenario = "valid", mutationField) {
       else if (mutationField) result[mutationField] = scenario === "null-mutation" ? null : { privateField: secret };
 
       return Response.json({ id: operationIdentity(submitted), sha: sourceSha, status: "done", result,
-        runtime: { model, reasoningEffort: "low", bundleSha256: actualBundle, profile: "full", instructionSha256: full,
+        runtime: { model, reasoningEffort: "low", bundleSha256: actualBundle, profile: "repair", instructionSha256: full,
           imageDigest: image, verifierRevision: verifier, privateField: secret },
-        skillsDelivery: { profile: "full", bundleSha256: full, sessionId: "ses_fixture", privateField: secret } });
+        skillsDelivery: { profile: "repair", bundleSha256: full, sessionId: "ses_fixture", privateField: secret } });
     }
 
     return new Response("fixture route rejected", { status: 404 });
@@ -268,7 +268,7 @@ test("actual helper child sends enforced read-only request and outputs only safe
   const output = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
   assert.equal(output.freshAccepted, true);
   assert.equal(output.readOnly, true);
-  assert.deepEqual(output.delivery, { sessionId: "ses_fixture", bundleSha256: full, profile: "full" });
+  assert.deepEqual(output.delivery, { sessionId: "ses_fixture", bundleSha256: full, profile: "repair" });
   assert.deepEqual(output.reads, [{ path: "src/lib.rs", start: 1, end: 1 }]);
   assert.equal(JSON.stringify(output).includes("privateField"), false);
 }, 30000);
@@ -365,8 +365,8 @@ async function operatorCase(scenario = "valid", mode = "run") {
         result: { calls: 1, reads: [{ path: "src/lib.rs", start: 1, end: 1 }], verifiedDigests: [],
           sessionId: "ses_fixture", skillBundleSha256: full },
         runtime: { model, reasoningEffort: "low", imageDigest: image, verifierRevision: verifier, bundleSha256: bundle,
-          profile: "full", instructionSha256: full },
-        skillsDelivery: { profile: "full", bundleSha256: full, sessionId: "ses_fixture" } });
+          profile: "repair", instructionSha256: full },
+        skillsDelivery: { profile: "repair", bundleSha256: full, sessionId: "ses_fixture" } });
     }
 
     if (service === "omg-ci-inspector" && route === "/inspect" && request.method === "POST") {

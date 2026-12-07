@@ -139,14 +139,14 @@ export function admitDependencyResult(
             }),
             runtime: z.unknown(),
             skillsDelivery: z.object({
-                profile: z.literal("full"),
-                bundleSha256: z.literal(instructionManifest.full),
+                profile: z.literal("repair"),
+                bundleSha256: z.literal(instructionManifest.repair),
                 sessionId: z.string().regex(/^ses_/),
             }),
             result: z.object({
                 calls: z.number().int().positive(),
                 sessionId: z.string(),
-                skillBundleSha256: z.literal(instructionManifest.full),
+                skillBundleSha256: z.literal(instructionManifest.repair),
                 reads: z.array(
                     z.object({
                         path: z.string(),
@@ -164,8 +164,8 @@ export function admitDependencyResult(
     if (
         policy.bundleSha256 !== codingPolicySha256 ||
         runtime.bundleSha256 !== policy.bundleSha256 ||
-        runtime.profile !== "full" ||
-        runtime.instructionSha256 !== instructionManifest.full ||
+        runtime.profile !== "repair" ||
+        runtime.instructionSha256 !== instructionManifest.repair ||
         runtime.imageDigest !== policy.imageDigest ||
         runtime.verifierRevision !== policy.verifierRevision ||
         state.skillsDelivery.sessionId !== state.result.sessionId

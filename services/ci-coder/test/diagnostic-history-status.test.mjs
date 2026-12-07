@@ -14,17 +14,15 @@ const { createRequiredSkillsPlugin } = await import("../src/skills.ts");
 
 const { createCodingTools } = await import("../src/tools.ts");
 
-test("the SDK tool transform exposes registry reads only for the full profile", async () => {
-  for (const profile of ["repair", "full"]) {
-    const skills = await createRequiredSkillsPlugin(undefined, profile);
-    const tools = [];
-    const plugin = createCodingTools({ skills });
-    await plugin.setup({ tool: { async transform(register) {
-      register({ list: () => [], add: entry => tools.push(entry.name) });
-    } } });
-    expect(tools.includes("read_skill")).toBe(profile === "full");
-    expect(tools).toContain("read_source");
-  }
+test("the SDK tool transform omits read_skill now that the skill registry is retired", async () => {
+  const skills = await createRequiredSkillsPlugin("repair");
+  const tools = [];
+  const plugin = createCodingTools({ skills });
+  await plugin.setup({ tool: { async transform(register) {
+    register({ list: () => [], add: entry => tools.push(entry.name) });
+  } } });
+  expect(tools.includes("read_skill")).toBe(false);
+  expect(tools).toContain("read_source");
 });
 
 function fixture() {
@@ -45,7 +43,7 @@ function fixture() {
     CI_SERVICE: { fetch() { throw new Error("unexpected verifier request"); } } };
 
   const calls = [];
-  const runtime = codingRuntimeIdentity(env, "full");
+  const runtime = codingRuntimeIdentity(env, "repair");
   const values = new Map([["request", request], ["runtime-identity", JSON.stringify(runtime)]]);
 
   const host = Object.assign(Object.create(Coder.prototype), {
@@ -119,7 +117,7 @@ test("start pins the runtime with the request before submission and rejects an i
   let submits = 0;
   host.harness.submit = async () => {
     expect(values.get("request")).toEqual(request);
-    expect(JSON.parse(values.get("runtime-identity")).profile).toBe("full");
+    expect(JSON.parse(values.get("runtime-identity")).profile).toBe("repair");
     submits++;
 
     return { accepted: true };

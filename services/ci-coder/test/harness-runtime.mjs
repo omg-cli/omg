@@ -144,12 +144,12 @@ async function main() {
       const delivery = state.skillsDelivery;
       const result = state.result;
       check(runtime?.model === CODING_MODEL && runtime.reasoningEffort === "low" &&
-        runtime.bundleSha256 === config.bundleSha256 && runtime.profile === "full" && runtime.instructionSha256 === instructionManifest.full &&
+        runtime.bundleSha256 === config.bundleSha256 && runtime.profile === "repair" && runtime.instructionSha256 === instructionManifest.repair &&
         /^sha256:[a-f0-9]{64}$/.test(runtime.imageDigest ?? "") &&
         /^[a-f0-9]{40}$/.test(runtime.verifierRevision ?? ""), "Coder probe runtime policy differs");
-      check(delivery?.profile === "full" && delivery.bundleSha256 === instructionManifest.full &&
+      check(delivery?.profile === "repair" && delivery.bundleSha256 === instructionManifest.repair &&
         z.string().regex(/^ses_[A-Za-z0-9_-]{1,200}$/).safeParse(delivery.sessionId).success && result?.sessionId === delivery.sessionId &&
-        result.skillBundleSha256 === instructionManifest.full, "Coder probe skill delivery differs");
+        result.skillBundleSha256 === instructionManifest.repair, "Coder probe skill delivery differs");
       check(["proposal", "dependencyPlan", "testAudit", "verificationJob", "verificationHandoff", "verification"]
         .every(field => result[field] === undefined) && Array.isArray(result.verifiedDigests) && result.verifiedDigests.length === 0,
         "Read-only coder probe contains mutation or verification state");

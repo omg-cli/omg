@@ -26,19 +26,19 @@ test("a durable coding operation cannot silently change verifier or mandatory sk
     CI_API_TOKEN: "x".repeat(32),
   };
 
-  const identity = codingRuntimeIdentity(configuration, "full");
+  const identity = codingRuntimeIdentity(configuration, "repair");
   expect(() => assertRuntimeIdentity(JSON.stringify(identity), identity)).not.toThrow();
 
   for (const previous of [
     "not-json",
     JSON.stringify({ ...identity, bundleSha256: "d".repeat(64) }),
+    JSON.stringify({ ...identity, profile: "full" }),
     JSON.stringify({ ...identity, imageDigest: `sha256:${"d".repeat(64)}` }),
     JSON.stringify({ ...identity, verifierRevision: "d".repeat(40) }),
     JSON.stringify({ ...identity, reasoningEffort: "high" }),
   ])
     expect(() => assertRuntimeIdentity(previous, identity)).toThrow();
   expect(() =>
-    codingRuntimeIdentity({ ...configuration, CI_API_TOKEN: "missing" }, "full"),
+    codingRuntimeIdentity({ ...configuration, CI_API_TOKEN: "missing" }, "repair"),
   ).toThrow();
-  expect(() => assertRuntimeIdentity(JSON.stringify(identity), codingRuntimeIdentity(configuration, "repair"))).toThrow();
 });

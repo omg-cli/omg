@@ -533,19 +533,6 @@ export function createCodingActions({ getRequest, env, skills, update }: Actions
         });
       },
     },
-    read_skill: {
-      input: z.strictObject({
-        path: z.string().min(1).max(400),
-        from: z.string().min(1).max(400).optional(),
-      }),
-      description:
-        "Read bundled Potato or Ponytail guidance, including referenced playbooks. Paths are virtual bundle paths.",
-      async execute(input: { path: string; from?: string }, context: ToolContext) {
-        await enter(context);
-
-        return { content: skills.read(input.path, input.from) };
-      },
-    },
     propose_fix: {
       input: sourceReviewProposalSchema,
       description:
@@ -745,9 +732,6 @@ export function createCodingTools(
         editor.add({ name: "read_context", ...actions.read_context });
         editor.add({ name: "read_source", ...actions.read_source });
         editor.add({ name: "find_source", ...actions.find_source });
-
-        if (options.skills.profile === "full")
-          editor.add({ name: "read_skill", ...actions.read_skill });
         editor.add({ name: "propose_fix", ...actions.propose_fix });
         editor.add({ name: "propose_dependency_updates", ...actions.propose_dependency_updates });
         editor.add({ name: "propose_test_strengthening", ...actions.propose_test_strengthening });

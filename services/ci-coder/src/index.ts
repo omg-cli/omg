@@ -10,7 +10,7 @@ export { ModelPacer } from "./model-pacer";
 export default {
   fetch(request: Request, env: Env) {
     return handleCoderRequest(request, env, async (input) => {
-      await createRequiredSkillsPlugin(undefined, instructionProfile(input));
+      await createRequiredSkillsPlugin(instructionProfile(input));
     });
   },
 };

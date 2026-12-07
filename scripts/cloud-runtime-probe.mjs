@@ -137,7 +137,7 @@ export function admitCoder(receipt, identity, ci, coder) {
   check(runtime?.model === model && runtime.reasoningEffort === "low" &&
     runtime.imageDigest === ci.imageDigest && runtime.verifierRevision === ci.verifierRevision &&
     coder.bundleSha256 === codingPolicySha256 && runtime.bundleSha256 === coder.bundleSha256 &&
-    runtime.profile === "full" && runtime.instructionSha256 === instructionManifest.full, "Coder probe runtime policy differs");
+    runtime.profile === "repair" && runtime.instructionSha256 === instructionManifest.repair, "Coder probe runtime policy differs");
   check(receipt.delivery?.profile === runtime.profile && receipt.delivery.bundleSha256 === runtime.instructionSha256 &&
     matchesText(receipt.delivery.sessionId, /^ses_[A-Za-z0-9_-]{1,200}$/),
     "Coder probe skill delivery differs");

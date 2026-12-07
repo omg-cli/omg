@@ -34,7 +34,7 @@ export class Coder extends DurableObject<Env> {
       const request = parseCodingRequest(await this.ctx.storage.get("request"));
 
       if (this.ctx.id.name !== operationIdentity(request)) throw new Error("Operation instruction policy changed");
-      const skills = await createRequiredSkillsPlugin(undefined, instructionProfile(request));
+      const skills = await createRequiredSkillsPlugin(instructionProfile(request));
       const maxTokens = request.diagnosisTask ? 24000 : 6000;
       const runtime = codingRuntimeIdentity(this.env, skills.profile);
       assertRuntimeIdentity(await this.ctx.storage.get<string>("runtime-identity"), runtime);

@@ -80,18 +80,18 @@ test("publisher independently admits cloud plan identity, runtime, skills and ac
         status: "done",
         initialOperation: { operationId: id, status: "done" },
         runtime: {
-            ...policy, profile: "full", instructionSha256: instructionManifest.full,
+            ...policy, profile: "repair", instructionSha256: instructionManifest.repair,
             model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
             reasoningEffort: "low",
         },
         skillsDelivery: {
-            profile: "full", bundleSha256: instructionManifest.full,
+            profile: "repair", bundleSha256: instructionManifest.repair,
             sessionId: "ses_fixture",
         },
         result: {
             calls: 4,
             sessionId: "ses_fixture",
-            skillBundleSha256: instructionManifest.full,
+            skillBundleSha256: instructionManifest.repair,
             reads: [
                 { path: "Cargo.toml", start: 1, end: 3 },
                 { path: "Cargo.lock", start: 3, end: 6 },

@@ -15,6 +15,7 @@
 | [record-benchmark-run.py](./record-benchmark-run.py) | Archive a hyperfine run into `benchmarks/records/` | `python3 scripts/record-benchmark-run.py` |
 | [release-smoke.sh](./release-smoke.sh) | Smoke-test published or staged archives in distro containers or a native macOS runner | `./scripts/release-smoke.sh --release latest --distro all` |
 | [debt-ratchet.py](./debt-ratchet.py) | Fail when per-file debt counts exceed the shrink-only baseline | `python3 scripts/debt-ratchet.py` |
+| [wsl_storage.py](./wsl_storage.py) | Check Windows WSL build storage forecast and headroom before native builds | `python scripts/wsl_storage.py <distro> --target <path> --growth-gib <n>` |
 
 ## Debt checks
 

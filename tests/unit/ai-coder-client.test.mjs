@@ -6,13 +6,13 @@ import { operationIdentity, parseCodingRequest } from "../../services/ci-coder/s
 import { testAuditProofFixture } from "./fixtures/test-audit-proof.mjs";
 import { codingPolicySha256, instructionManifest } from "../../services/ci-coder/src/instruction-profiles.ts";
 
-test("a full-profile receipt cannot admit an ordinary repair even with a common policy pin", () => {
+test("a legacy full-profile receipt cannot admit an ordinary repair even with a common policy pin", () => {
     const {request, policy, response} = fixture();
     response.runtime.profile = "full";
-    response.runtime.instructionSha256 = instructionManifest.full;
+    response.runtime.instructionSha256 = "f".repeat(64);
     response.skillsDelivery.profile = "full";
-    response.skillsDelivery.bundleSha256 = instructionManifest.full;
-    response.result.skillBundleSha256 = instructionManifest.full;
+    response.skillsDelivery.bundleSha256 = "f".repeat(64);
+    response.result.skillBundleSha256 = "f".repeat(64);
     assert.throws(() => admitCoderResult(response, request, policy), /delivery mismatch/);
 });
 
@@ -78,12 +78,12 @@ function auditFixture() {
     const response = {
         ...base.response,
         ...request,
-        runtime: { ...base.response.runtime, profile: "full", instructionSha256: instructionManifest.full },
-        skillsDelivery: { ...base.response.skillsDelivery, profile: "full", bundleSha256: instructionManifest.full },
+        runtime: { ...base.response.runtime, profile: "repair", instructionSha256: instructionManifest.repair },
+        skillsDelivery: { ...base.response.skillsDelivery, profile: "repair", bundleSha256: instructionManifest.repair },
         id: operationIdentity(request),
         result: {
             ...base.response.result,
-            skillBundleSha256: instructionManifest.full,
+            skillBundleSha256: instructionManifest.repair,
             reads: [{ path: proposal.test.path, start: 1, end: 1 }],
             testAudit: { proposal, proposalSha256: digest },
             verification: { proposalSha256: digest, id, receipt: {} },

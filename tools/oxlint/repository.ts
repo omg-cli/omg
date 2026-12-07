@@ -63,5 +63,57 @@ export default definePlugin({
         };
       },
     }),
+    "no-lint-disable": defineRule({
+      meta: {
+        type: "problem",
+        messages: {
+          disable: "Fix the lint or type issue instead of adding eslint-disable, oxlint-disable, or @ts-nocheck.",
+        },
+      },
+      createOnce(context) {
+        return {
+          Program() {
+            if (context.filename.endsWith(".d.ts")) return;
+
+            for (const comment of context.sourceCode.getAllComments()) {
+              const raw = context.sourceCode.getText(comment);
+              const directive = comment.type === "Line"
+                ? /^\/\/\/?\s*(?:(?:eslint|oxlint)-disable(?:-next-line|-line)?\b|@ts-nocheck\b)/.test(raw)
+                : /^\/\*[\s*]*(?:(?:eslint|oxlint)-disable(?:-next-line|-line)?\b|@ts-nocheck\b)/.test(raw);
+
+              if (directive) {
+                context.report({ node: comment, messageId: "disable" });
+              }
+            }
+          },
+        };
+      },
+    }),
+    "no-skipped-tests": defineRule({
+      meta: {
+        type: "problem",
+        messages: {
+          skip: "Do not unconditionally skip or todo tests; fix the test or use an explicit platform guard like test.skipIf.",
+        },
+      },
+      createOnce(context) {
+        return {
+          CallExpression(node) {
+            const callee = node.callee;
+
+            if (
+              callee.type === "MemberExpression" &&
+              !callee.computed &&
+              callee.object.type === "Identifier" &&
+              (callee.object.name === "test" || callee.object.name === "it" || callee.object.name === "describe") &&
+              callee.property.type === "Identifier" &&
+              (callee.property.name === "skip" || callee.property.name === "todo")
+            ) {
+              context.report({ node: callee, messageId: "skip" });
+            }
+          },
+        };
+      },
+    }),
   },
 });
