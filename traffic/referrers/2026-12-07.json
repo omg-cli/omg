@@ -1,0 +1,15 @@
+{
+  "data": [
+    {
+      "count": 2,
+      "referrer": "Google",
+      "uniques": 1
+    },
+    {
+      "count": 1,
+      "referrer": "github.com",
+      "uniques": 1
+    }
+  ],
+  "date": "2026-12-07"
+}
