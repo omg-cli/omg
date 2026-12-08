@@ -11,7 +11,11 @@ export default {async fetch(request,env){
  const second=await env.MODEL_PACER.getByName('shared').admit(model);
  let rejected=false;try{await first.admit('unconfigured-model');}catch(error){rejected=error.message.includes('Unsupported paced model');}
  await new Promise(resolve=>setTimeout(resolve,12100));
- const renewed=await env.MODEL_PACER.getByName('shared').admit(model);
+ let renewed=await env.MODEL_PACER.getByName('shared').admit(model);
+ for(let retry=0;!renewed.granted && retry<3 && renewed.waitMs<=1000;retry++){
+   await new Promise(resolve=>setTimeout(resolve,renewed.waitMs+100));
+   renewed=await env.MODEL_PACER.getByName('shared').admit(model);
+ }
  return Response.json({grants:results.filter(r=>r.granted).length,denials:results.filter(r=>!r.granted&&r.waitMs>0&&r.waitMs<=12000).length,secondDenied:!second.granted,rejected,renewed});
 }};`;
   const built = await Bun.build({

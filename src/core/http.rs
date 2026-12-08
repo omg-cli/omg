@@ -64,28 +64,7 @@ pub fn is_private_or_local_host(host: Option<&str>) -> bool {
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
         return false;
     };
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return mapped.is_loopback()
-                    || mapped.is_private()
-                    || mapped.is_link_local()
-                    || mapped.is_unspecified();
-            }
-            let first = u16::from_be_bytes([v6.octets()[0], v6.octets()[1]]);
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
-        }
-    }
+    !is_public_address(ip)
 }
 
 /// Require a globally routable address after DNS resolution, not just a
@@ -198,6 +177,19 @@ pub(crate) async fn fetch_public_download_with_range(
     .await
 }
 
+fn remaining_before_deadline(
+    deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<Option<Duration>> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    let remaining = deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| anyhow::anyhow!("Download exceeded overall timeout across redirects"))?;
+    Ok(Some(remaining))
+}
+
 async fn fetch_public_download_with_options(
     raw: &str,
     user_agent: &str,
@@ -206,8 +198,10 @@ async fn fetch_public_download_with_options(
     binary_transfer: bool,
     fresh: bool,
 ) -> anyhow::Result<reqwest::Response> {
+    let deadline = total_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let mut url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid download URL"))?;
     for hop in 0..=MAX_REDIRECTS {
+        let remaining = remaining_before_deadline(deadline)?;
         validate_download_url(url.as_str())?;
         anyhow::ensure!(
             url.username().is_empty() && url.password().is_none(),
@@ -220,8 +214,11 @@ async fn fetch_public_download_with_options(
         let port = url
             .port_or_known_default()
             .ok_or_else(|| anyhow::anyhow!("Download URL has no port"))?;
+        let lookup_timeout = remaining.map_or(DOWNLOAD_CONNECT_TIMEOUT, |budget| {
+            budget.min(DOWNLOAD_CONNECT_TIMEOUT)
+        });
         let addresses: Vec<_> = tokio::time::timeout(
-            DOWNLOAD_CONNECT_TIMEOUT,
+            lookup_timeout,
             tokio::net::lookup_host((host.as_str(), port)),
         )
         .await??
@@ -230,16 +227,23 @@ async fn fetch_public_download_with_options(
             && is_loopback_host(url.host_str())
             && crate::core::paths::test_mode();
         validate_resolved_addresses(&addresses, loopback_fixture)?;
+        let remaining = remaining_before_deadline(deadline)?;
+        let connect_timeout = remaining.map_or(DOWNLOAD_CONNECT_TIMEOUT, |budget| {
+            budget.min(DOWNLOAD_CONNECT_TIMEOUT)
+        });
+        let read_timeout = remaining.map_or(DOWNLOAD_READ_TIMEOUT, |budget| {
+            budget.min(DOWNLOAD_READ_TIMEOUT)
+        });
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(redirect::Policy::none())
-            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-            .read_timeout(DOWNLOAD_READ_TIMEOUT)
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
             .resolve_to_addrs(&host, &addresses);
         if binary_transfer {
             builder = builder.no_gzip().no_brotli().no_zstd();
         }
-        if let Some(timeout) = total_timeout {
+        if let Some(timeout) = remaining {
             builder = builder.timeout(timeout);
         }
         let client = builder.build()?;
@@ -257,7 +261,14 @@ async fn fetch_public_download_with_options(
                 .header(reqwest::header::RANGE, format!("bytes={offset}-"))
                 .header(reqwest::header::IF_RANGE, validator.clone());
         }
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let response = if let Some(timeout) = remaining {
+            tokio::time::timeout(timeout, request.send())
+                .await
+                .map_err(|_| anyhow::anyhow!("Download exceeded overall timeout across redirects"))?
+                .map_err(reqwest::Error::without_url)?
+        } else {
+            request.send().await.map_err(reqwest::Error::without_url)?
+        };
         if !response.status().is_redirection() {
             return Ok(response);
         }
@@ -711,10 +722,13 @@ mod tests {
             "172.31.255.255",
             "192.168.1.1",
             "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
             "0.0.0.0",
             "::1",
             "fe80::1",
             "fc00::1",
+            "ff02::1",
             "::ffff:192.168.1.1",
             "localhost",
             "foo.localhost",
@@ -868,7 +882,7 @@ pub(crate) async fn bounded_metadata_body(response: reqwest::Response) -> anyhow
     bounded_metadata_body_with_limit(response, DEFAULT_METADATA_BODY_LIMIT).await
 }
 
-async fn bounded_metadata_body_with_limit(
+pub(crate) async fn bounded_metadata_body_with_limit(
     mut response: reqwest::Response,
     limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
@@ -1444,5 +1458,75 @@ mod metadata_limit_tests {
     #[tokio::test]
     async fn actual_download_client_refuses_a_redirect_to_a_private_listener() {
         assert_private_redirect_is_refused(download_client()).await;
+    }
+
+    #[test]
+    #[expect(unsafe_code)] // Process-wide environment is changed only in the isolated child.
+    fn fetch_public_download_with_timeout_enforces_overall_deadline_across_redirects()
+    -> anyhow::Result<()> {
+        const NAME: &str = "core::http::metadata_limit_tests::fetch_public_download_with_timeout_enforces_overall_deadline_across_redirects";
+        if crate::core::testing::run_isolated_test(NAME) {
+            return Ok(());
+        }
+        // SAFETY: isolated single-test child process with no concurrent env readers.
+        unsafe {
+            std::env::set_var("OMG_TEST_MODE", "1");
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                use tokio::net::TcpListener;
+
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let address = listener.local_addr()?;
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+                let server = tokio::spawn(async move {
+                    let mut hop = 0_u32;
+                    loop {
+                        let mut stream = tokio::select! {
+                            _ = &mut done_rx => break,
+                            accepted = listener.accept() => accepted.expect("accept hop").0,
+                        };
+                        let mut buf = [0_u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        hop += 1;
+                        let body = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{address}/hop-{hop}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    }
+                });
+
+                let started = tokio::time::Instant::now();
+                let result = fetch_public_download_with_timeout(
+                    &format!("http://{address}/hop-0"),
+                    "omg-redirect-deadline-test",
+                    Some(Duration::from_millis(200)),
+                )
+                .await;
+                let elapsed = started.elapsed();
+                let _ = done_tx.send(());
+                let _ = server.await;
+
+                let error = result
+                    .expect_err("slow redirect chain must fail once overall deadline expires");
+                let is_deadline_error = error
+                    .to_string()
+                    .contains("overall timeout across redirects")
+                    || error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<reqwest::Error>()
+                            .is_some_and(reqwest::Error::is_timeout)
+                    });
+                assert!(is_deadline_error, "unexpected error: {error:#}");
+                assert!(
+                    elapsed < Duration::from_millis(450),
+                    "overall deadline should not reset per hop (elapsed={elapsed:?})"
+                );
+                Ok(())
+            })
     }
 }

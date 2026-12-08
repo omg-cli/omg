@@ -4,26 +4,42 @@
 //!
 //! Features:
 //! - Official Eclipse Adoptium builds
+//! - Publisher-authenticated JDK archives
 //! - LTS version detection
 //! - `JAVA_HOME` auto-configuration
 
 use crate::core::http::BoundedResponseExt;
 use std::collections::HashSet;
+#[cfg(any(feature = "pgp", test))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+#[cfg(test)]
+use super::common::extract_tar_gz;
+#[cfg(feature = "pgp")]
 use super::common::{
-    activate_version, begin_download, begin_staged_install, complete_staged_install,
-    download_with_progress, extract_tar_gz, normalize_version, parse_sha256_digest,
-    print_already_installed, print_installed, validate_download_filename,
+    GITHUB_USER_AGENT, begin_download, download_with_progress, parse_sha256_digest,
+    print_installed, validate_download_filename,
 };
+use super::common::{activate_version, normalize_version, print_already_installed};
+#[cfg(any(feature = "pgp", test))]
+use super::common::{begin_staged_install, complete_staged_install};
+#[cfg(feature = "pgp")]
+use crate::core::http::{bounded_metadata_body_with_limit, fetch_public_download};
+#[cfg(feature = "pgp")]
+use crate::core::security::pgp::PgpVerifier;
 use crate::{cli::style, core::http::download_client};
 
 const ADOPTIUM_API: &str = "https://api.adoptium.net/v3";
+#[cfg(feature = "pgp")]
+const ADOPTIUM_RELEASE_FINGERPRINT: &str = "3B04D753C9050D9A5D343F39843C48A565F8F04B";
+#[cfg(feature = "pgp")]
+const ADOPTIUM_SIGNATURE_LIMIT: usize = 16 * 1024;
 
+#[cfg(feature = "pgp")]
 #[derive(Debug, Deserialize)]
 struct AdoptiumAsset {
     binary: AdoptiumBinary,
@@ -31,21 +47,74 @@ struct AdoptiumAsset {
     release_name: String,
 }
 
+#[cfg(feature = "pgp")]
 #[derive(Debug, Deserialize)]
 struct AdoptiumReleaseVersion {
     semver: String,
 }
 
+#[cfg(feature = "pgp")]
 #[derive(Debug, Deserialize)]
 struct AdoptiumBinary {
     package: AdoptiumPackage,
 }
 
+#[cfg(feature = "pgp")]
 #[derive(Debug, Deserialize)]
 struct AdoptiumPackage {
     link: String,
     name: String,
     checksum: String,
+    signature_link: Option<String>,
+}
+
+#[cfg(feature = "pgp")]
+fn temurin_release_verifier() -> Result<PgpVerifier> {
+    PgpVerifier::from_public_key_bytes(
+        include_bytes!("keys/temurin-release-key.asc"),
+        &[ADOPTIUM_RELEASE_FINGERPRINT],
+    )
+    .context("Cannot load the pinned Adoptium release certificate")
+}
+
+#[cfg(feature = "pgp")]
+impl AdoptiumAsset {
+    fn signature_url(&self, feature: &str) -> Result<&str> {
+        let package = &self.binary.package;
+        let signature = package
+            .signature_link
+            .as_deref()
+            .filter(|link| !link.is_empty())
+            .with_context(|| {
+                format!(
+                    "Adoptium does not publish a detached signature for the selected Java {feature} archive"
+                )
+            })?;
+        crate::core::security::validate_runtime_version(&self.release_name)?;
+        crate::core::security::validate_runtime_version(&package.name)?;
+        let release_tag = self.release_name.replace('+', "%2B");
+        let archive = format!(
+            "https://github.com/adoptium/temurin{feature}-binaries/releases/download/{release_tag}/{}",
+            package.name
+        );
+        anyhow::ensure!(
+            package.link == archive && signature == format!("{archive}.sig"),
+            "Adoptium archive and signature must identify the same exact release asset"
+        );
+        Ok(signature)
+    }
+}
+
+#[cfg(feature = "pgp")]
+async fn fetch_temurin_signature(url: &str) -> Result<Vec<u8>> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let response = fetch_public_download(url, GITHUB_USER_AGENT)
+            .await?
+            .error_for_status()?;
+        bounded_metadata_body_with_limit(response, ADOPTIUM_SIGNATURE_LIMIT).await
+    })
+    .await
+    .context("Adoptium signature request exceeded its deadline")?
 }
 
 /// Java version info
@@ -111,6 +180,13 @@ impl JavaManager {
     ///
     /// Only Adoptium feature-number requests are accepted; anything else
     /// fails before any network request.
+    #[cfg_attr(
+        not(feature = "pgp"),
+        expect(
+            clippy::unused_async,
+            reason = "Runtime dispatch awaits Java installs in every feature build"
+        )
+    )]
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = java_feature_number(version)?;
         crate::core::security::validate_runtime_version(&version)?;
@@ -121,10 +197,21 @@ impl JavaManager {
             return self.use_version(&version);
         }
 
+        #[cfg(feature = "pgp")]
+        {
+            self.install_authenticated(&version, &temurin_release_verifier()?)
+                .await
+        }
+        #[cfg(not(feature = "pgp"))]
+        anyhow::bail!("Authenticated Java installation requires an OMG build with PGP support")
+    }
+
+    #[cfg(feature = "pgp")]
+    async fn install_authenticated(&self, version: &str, verifier: &PgpVerifier) -> Result<()> {
         println!(
             "{} Installing Java {} (Adoptium)...\n",
             style::runtime("OMG"),
-            style::caution(&version)
+            style::caution(version)
         );
 
         let (os, arch) = java_platform()?;
@@ -151,15 +238,21 @@ impl JavaManager {
             anyhow::anyhow!("No JDK {version} found for {arch}. Try: omg list java --available")
         })?;
 
-        let binary = &asset.binary;
+        let package = &asset.binary.package;
         crate::core::security::validate_runtime_version(&asset.version.semver)?;
         anyhow::ensure!(
-            asset.version.semver.split('.').next() == Some(version.as_str()),
+            asset.version.semver.split('.').next() == Some(version),
             "Adoptium exact release does not match requested Java feature"
         );
-        fs::create_dir_all(&self.versions_dir)?;
+        let signature_url = asset.signature_url(version)?;
+        let archive_name = validate_download_filename(&package.name)?;
+        let checksum = parse_sha256_digest(&package.checksum, "Adoptium")?;
+        let signature = fetch_temurin_signature(signature_url)
+            .await
+            .context("Failed to fetch the detached Adoptium release signature")?;
 
-        let archive_name = validate_download_filename(&binary.package.name)?;
+        let version_dir = self.versions_dir.join(version);
+        fs::create_dir_all(&self.versions_dir)?;
         println!(
             "{} Downloading {}...",
             style::informative("→"),
@@ -167,17 +260,20 @@ impl JavaManager {
         );
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(archive_name);
-        let checksum = parse_sha256_digest(&binary.package.checksum, "Adoptium")?;
-        download_with_progress(self.client, &binary.package.link, &download_path, &checksum)
-            .await?;
+        download_with_progress(self.client, &package.link, &download_path, &checksum).await?;
+        let signature_file = tempfile::NamedTempFile::new_in(download.path())?;
+        fs::write(signature_file.path(), signature)?;
+        verifier.verify_detached(&download_path, signature_file.path()).context(
+            "Java archive is not authenticated by the pinned Adoptium release key; update OMG if Adoptium rotated its signing key",
+        )?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         let publisher = super::security::record_download(
             "java",
-            &version,
+            version,
             &version_dir,
             &download_path,
-            &binary.package.link,
+            &package.link,
         )
         .context("Failed to record authenticated Java archive identity")?;
         super::security::record_exact_release(
@@ -188,14 +284,15 @@ impl JavaManager {
         )
         .context("Failed to record exact Adoptium release metadata")?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        extract_tar_gz(&download_path, staging.path(), 1).await?;
-        self.publish_install(&staging, &version)?;
+        let staging = super::common::extract_tar_gz_staged(&download_path, staging, 1).await?;
+        self.publish_install(&staging, version)?;
         publisher.commit();
 
-        print_installed("Java", &version);
-        self.use_version(&version)
+        print_installed("Java", version);
+        self.use_version(version)
     }
 
+    #[cfg(any(feature = "pgp", test))]
     fn publish_install(&self, staging: &tempfile::TempDir, version: &str) -> Result<()> {
         normalize_java_home(staging.path())?;
         super::common::require_regular_file(&staging.path().join("bin/java"))?;
@@ -247,6 +344,7 @@ impl JavaManager {
     }
 }
 
+#[cfg(any(feature = "pgp", test))]
 fn normalize_java_home(staging: &Path) -> Result<()> {
     let home = staging.join("Contents/Home");
     match fs::symlink_metadata(&home) {
@@ -328,6 +426,7 @@ pub(crate) fn java_feature_number(requested: &str) -> Result<String> {
 // Generate common runtime manager methods (list_installed, current_version)
 crate::runtimes::common::impl_runtime_common!(JavaManager);
 
+#[cfg(any(feature = "pgp", test))]
 fn java_platform() -> Result<(&'static str, &'static str)> {
     Ok((
         super::common::host_os_tag("Java", "linux", "mac")?,
@@ -341,7 +440,113 @@ mod tests {
     #[cfg(unix)]
     use crate::runtimes::security::fixture_bind_candidate as bind_candidate;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(feature = "pgp")]
+    #[test]
+    fn temurin_certificate_matches_published_fingerprint() -> Result<()> {
+        temurin_release_verifier()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "pgp")]
+    #[test]
+    fn temurin_signature_must_name_the_selected_archive() -> Result<()> {
+        let archive = "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz";
+        let mut asset = AdoptiumAsset {
+            binary: AdoptiumBinary {
+                package: AdoptiumPackage {
+                    link: archive.into(),
+                    name: "OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz".into(),
+                    checksum: String::new(),
+                    signature_link: Some(format!("{archive}.sig")),
+                },
+            },
+            release_name: "jdk-21.0.13.1+2".into(),
+            version: AdoptiumReleaseVersion {
+                semver: "21.0.13+100000002.0.LTS".into(),
+            },
+        };
+        assert_eq!(asset.signature_url("21")?, format!("{archive}.sig"));
+        assert!(asset.signature_url("17").is_err());
+        for signature in [
+            format!("{archive}.sha256.txt.sig"),
+            format!("{archive}.sig?download=1"),
+            format!("{archive}.sig").replace("/adoptium/", "/mirror/"),
+            format!("{archive}.sig").replace("linux_hotspot", "mac_hotspot"),
+        ] {
+            asset.binary.package.signature_link = Some(signature);
+            assert!(asset.signature_url("21").is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "pgp"))]
+    #[tokio::test]
+    async fn java_install_without_pgp_refuses_before_contacting_adoptium() -> Result<()> {
+        let fixture =
+            super::super::test_https::HttpsFixture::new("api.adoptium.net", vec![]).await?;
+        let directory = tempfile::tempdir()?;
+        let manager = JavaManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: directory.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+        let error = manager.install("21").await.unwrap_err();
+        assert!(format!("{error:#}").contains("requires an OMG build with PGP support"));
+        assert!(fixture.finish().await?.is_empty());
+        assert_eq!(fs::read_dir(directory.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pgp"))]
+    fn fixture_java_signer() -> Result<(PgpVerifier, sequoia_openpgp::crypto::KeyPair)> {
+        use sequoia_openpgp::{
+            cert::CertBuilder, policy::StandardPolicy, serialize::Serialize as _,
+        };
+
+        let (certificate, _) =
+            CertBuilder::general_purpose(Some("omg-java-test@example.invalid")).generate()?;
+        let signer = certificate
+            .keys()
+            .secret()
+            .with_policy(&StandardPolicy::new(), None)
+            .for_signing()
+            .next()
+            .context("Fixture certificate has no signing key")?
+            .key()
+            .clone()
+            .into_keypair()?;
+        let fingerprint = certificate.fingerprint().to_hex();
+        let mut public_key = Vec::new();
+        certificate
+            .strip_secret_key_material()
+            .serialize(&mut public_key)?;
+        Ok((
+            PgpVerifier::from_public_key_bytes(&public_key, &[&fingerprint])?,
+            signer,
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pgp"))]
+    fn sign_java_archive(
+        signer: &mut sequoia_openpgp::crypto::KeyPair,
+        archive: &[u8],
+    ) -> Result<Vec<u8>> {
+        use sequoia_openpgp::{
+            Packet,
+            packet::signature::SignatureBuilder,
+            serialize::Serialize as _,
+            types::{HashAlgorithm, SignatureType},
+        };
+
+        let signature = SignatureBuilder::new(SignatureType::Binary)
+            .set_hash_algo(HashAlgorithm::SHA256)
+            .sign_message(signer, archive)?;
+        let mut bytes = Vec::new();
+        Packet::from(signature).serialize(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pgp"))]
     #[tokio::test]
     #[ignore = "requires the isolated fixed-public TLS native fixture"]
     async fn native_public_install_preserves_authenticated_download_boundary() {
@@ -372,45 +577,120 @@ mod tests {
                 "/v3/assets/latest/{feature}/hotspot?architecture={arch}&image_type=jdk&os={os}&vendor=eclipse"
             )
         };
-        let package = |feature, version: &str, digest: String| {
-            serde_json::to_vec(&serde_json::json!([{
-                "binary":{"package":{
-                    "link":format!("https://github.com/adoptium/temurin{feature}-binaries/releases/download/jdk-{version}/jdk-{feature}.tar.gz"),
-                    "name":format!("jdk-{feature}.tar.gz"), "checksum":digest
-                }},
-                "version":{"semver":version}, "release_name":format!("jdk-{version}")
-            }])).unwrap()
+        let asset_path = |feature, tag: &str| {
+            format!(
+                "/adoptium/temurin{feature}-binaries/releases/download/{}/jdk-{feature}.tar.gz",
+                tag.replace('+', "%2B")
+            )
         };
-        let digest = hex::encode(Sha256::digest(&archive));
-        let success = package(21, "21.0.9+10", digest.clone());
-        let corrupt = package(
-            22,
-            "22.0.1+1",
-            hex::encode(Sha256::digest(b"different bytes")),
-        );
-        let wrong_feature = package(23, "24.0.1+1", digest);
-        let mismatch = package(24, "24.0.1+1", hex::encode(Sha256::digest(&wrong_release)));
-        super::super::test_https::fixed_public_routes(&[
-            ("api.adoptium.net", &api(21), &success),
+        let package = |feature, version: &str, tag: &str, body: &[u8], signature| {
+            let path = asset_path(feature, tag);
+            let mut package = serde_json::json!({
+                "link":format!("https://github.com{path}"),
+                "name":format!("jdk-{feature}.tar.gz"),
+                "checksum":hex::encode(Sha256::digest(body))
+            });
+            if signature {
+                package["signature_link"] =
+                    serde_json::json!(format!("https://github.com{path}.sig"));
+            }
+            serde_json::to_vec(&serde_json::json!([{
+                "binary":{"package":package},
+                "version":{"semver":version}, "release_name":tag
+            }]))
+            .unwrap()
+        };
+        let (verifier, mut signer) = fixture_java_signer().unwrap();
+        let (_, mut foreign_signer) = fixture_java_signer().unwrap();
+        let signed_archive = sign_java_archive(&mut signer, &archive).unwrap();
+        let signed_wrong_release = sign_java_archive(&mut signer, &wrong_release).unwrap();
+        let foreign_signature = sign_java_archive(&mut foreign_signer, &archive).unwrap();
+        let oversized_signature = vec![0; ADOPTIUM_SIGNATURE_LIMIT + 1];
+        let mut changed_archive = archive.clone();
+        changed_archive.push(0);
+        let cases = [
             (
-                "github.com",
-                "/adoptium/temurin21-binaries/releases/download/jdk-21.0.9+10/jdk-21.tar.gz",
-                &archive,
+                21,
+                "21.0.9+10",
+                "jdk-21.0.9+10",
+                archive.as_slice(),
+                archive.as_slice(),
+                Some(signed_archive.as_slice()),
             ),
-            ("api.adoptium.net", &api(22), &corrupt),
             (
-                "github.com",
-                "/adoptium/temurin22-binaries/releases/download/jdk-22.0.1+1/jdk-22.tar.gz",
-                &archive,
+                22,
+                "22.0.1+1",
+                "jdk-22.0.1+1",
+                archive.as_slice(),
+                b"different checksum".as_slice(),
+                Some(signed_archive.as_slice()),
             ),
-            ("api.adoptium.net", &api(23), &wrong_feature),
-            ("api.adoptium.net", &api(24), &mismatch),
             (
-                "github.com",
-                "/adoptium/temurin24-binaries/releases/download/jdk-24.0.1+1/jdk-24.tar.gz",
-                &wrong_release,
+                23,
+                "24.0.1+1",
+                "jdk-24.0.1+1",
+                archive.as_slice(),
+                archive.as_slice(),
+                None,
             ),
-        ]);
+            (
+                24,
+                "24.0.1+1",
+                "jdk-24.0.1+1",
+                wrong_release.as_slice(),
+                wrong_release.as_slice(),
+                Some(signed_wrong_release.as_slice()),
+            ),
+            (
+                25,
+                "25.0.1+1",
+                "jdk-25.0.1+1",
+                changed_archive.as_slice(),
+                changed_archive.as_slice(),
+                Some(signed_archive.as_slice()),
+            ),
+            (
+                26,
+                "26.0.1+1",
+                "jdk-26.0.1+1",
+                archive.as_slice(),
+                archive.as_slice(),
+                Some(foreign_signature.as_slice()),
+            ),
+            (
+                27,
+                "27.0.1+1",
+                "jdk-27.0.1+1",
+                archive.as_slice(),
+                archive.as_slice(),
+                Some(oversized_signature.as_slice()),
+            ),
+            (
+                16,
+                "16.0.2+7",
+                "jdk-16.0.2+7",
+                archive.as_slice(),
+                archive.as_slice(),
+                None,
+            ),
+        ];
+        let mut routes = Vec::new();
+        for (feature, version, tag, body, expected_body, signature) in cases {
+            let metadata = package(feature, version, tag, expected_body, signature.is_some());
+            routes.push(("api.adoptium.net", api(feature), metadata));
+            if let Some(signature) = signature {
+                let path = asset_path(feature, tag);
+                routes.push(("github.com", format!("{path}.sig"), signature.to_vec()));
+                if feature != 27 {
+                    routes.push(("github.com", path, body.to_vec()));
+                }
+            }
+        }
+        let routes = routes
+            .iter()
+            .map(|(host, path, body)| (*host, path.as_str(), body.as_slice()))
+            .collect::<Vec<_>>();
+        super::super::test_https::fixed_public_routes(&routes);
 
         let fixture = PublicationFixture::new("java", "bin/java");
         let manager = JavaManager {
@@ -419,7 +699,7 @@ mod tests {
             client: download_client(),
         };
         manager
-            .install("21")
+            .install_authenticated("21", &verifier)
             .await
             .expect("complete public Java installation");
         let installed = fixture.versions.join("21");
@@ -439,6 +719,14 @@ mod tests {
             fs::read(installed.join("lib/owned.data")).unwrap(),
             b"complete Java implementation"
         );
+        let publisher_identities = || {
+            fs::read_dir(fixture.versions.join(".security"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().ends_with(".identity.json"))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let installed_identities = publisher_identities();
         for (feature, message) in [
             ("22", "Checksum mismatch"),
             (
@@ -449,16 +737,23 @@ mod tests {
                 "24",
                 "Java archive release disagrees with exact publisher metadata",
             ),
+            ("25", "Java archive is not authenticated"),
+            ("26", "Java archive is not authenticated"),
+            ("27", "Metadata exceeds 16384-byte limit"),
+            ("16", "Adoptium does not publish a detached signature"),
         ] {
-            let error = manager
-                .install(feature)
-                .await
-                .expect_err("invalid publisher input cannot install Java");
+            let result = if feature == "16" {
+                manager.install(feature).await
+            } else {
+                manager.install_authenticated(feature, &verifier).await
+            };
+            let error = result.expect_err("invalid publisher input cannot install Java");
             assert!(
                 format!("{error:#}").contains(message),
                 "{feature}: {error:#}"
             );
             assert!(!fixture.versions.join(feature).exists());
+            assert_eq!(publisher_identities(), installed_identities);
             assert_eq!(
                 fs::read_link(fixture.versions.join("current")).unwrap(),
                 installed
@@ -477,6 +772,10 @@ mod tests {
             serde_json::from_str(&admission.identity_context().unwrap()).unwrap();
         assert_eq!(identity[0]["version"], "21.0.9+10");
         assert_eq!(identity[0]["vendor"], "temurin");
+        manager
+            .install("21")
+            .await
+            .expect("reuse admitted Java without hitting the publisher");
         fs::remove_file(fixture.versions.join("current")).unwrap();
         std::os::unix::fs::symlink("1.0.0", fixture.versions.join("current")).unwrap();
         fixture.assert_previous();

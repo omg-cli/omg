@@ -393,25 +393,15 @@ impl EventQueue {
     }
 
     fn load_from(path: &std::path::Path) -> Result<Self> {
-        let content = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to read telemetry queue: {}", path.display())
-                });
-            }
-        };
-        let persisted = serde_json::from_str::<PersistedEventQueue>(&content)
-            .with_context(|| format!("Malformed telemetry queue: {}", path.display()))?;
-        anyhow::ensure!(
-            persisted.format_version == QUEUE_FORMAT_VERSION,
-            "Unsupported telemetry queue format version {} (expected {})",
-            persisted.format_version,
-            QUEUE_FORMAT_VERSION
+        let loaded = load_versioned_json::<PersistedEventQueue>(
+            path,
+            "telemetry queue",
+            QUEUE_FORMAT_VERSION,
+            |queue| queue.format_version,
         );
+        let Some(persisted) = loaded? else {
+            return Ok(Self::default());
+        };
         let now = jiff::Timestamp::now().as_second();
         Ok(Self {
             events: persisted.events.into_iter().map(Arc::new).collect(),
@@ -447,6 +437,30 @@ impl EventQueue {
 
         Ok(())
     }
+}
+
+fn load_versioned_json<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    label: &str,
+    expected_version: u32,
+    format_version: impl FnOnce(&T) -> u32,
+) -> Result<Option<T>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to read {label}: {}", path.display()));
+        }
+    };
+    let parsed = serde_json::from_str::<T>(&content)
+        .with_context(|| format!("Malformed {label}: {}", path.display()))?;
+    let version = format_version(&parsed);
+    anyhow::ensure!(
+        version == expected_version,
+        "Unsupported {label} format version {version} (expected {expected_version})"
+    );
+    Ok(Some(parsed))
 }
 
 /// Session state for tracking CLI sessions
@@ -520,25 +534,15 @@ impl TelemetrySession {
     }
 
     fn load_from(path: &std::path::Path) -> Result<Self> {
-        let content = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to read telemetry session: {}", path.display())
-                });
-            }
-        };
-        let session = serde_json::from_str::<SerializableSession>(&content)
-            .with_context(|| format!("Malformed telemetry session: {}", path.display()))?;
-        anyhow::ensure!(
-            session.format_version == SESSION_FORMAT_VERSION,
-            "Unsupported telemetry session format version {} (expected {})",
-            session.format_version,
-            SESSION_FORMAT_VERSION
+        let loaded = load_versioned_json::<SerializableSession>(
+            path,
+            "telemetry session",
+            SESSION_FORMAT_VERSION,
+            |session| session.format_version,
         );
+        let Some(session) = loaded? else {
+            return Ok(Self::default());
+        };
         session
             .started_at
             .parse::<jiff::Timestamp>()
@@ -1202,6 +1206,11 @@ mod tests {
         assert_eq!(
             std::fs::read(&session_path).expect("read malformed session"),
             b"{bad-session"
+        );
+        assert!(EventQueue::load_from(directory.path()).is_err());
+        assert!(EventQueue::load_from(&directory.path().join("missing.json")).is_ok());
+        assert!(
+            TelemetrySession::load_from(&directory.path().join("missing-session.json")).is_ok()
         );
     }
 

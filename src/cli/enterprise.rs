@@ -94,10 +94,7 @@ pub fn audit_export(
     if let Err(error) =
         crate::cli::security::validate_compliance_export_inputs(format, period, output)
     {
-        execute_cmd(Cmd::error(format!(
-            "Invalid compliance export input: {error}"
-        )))?;
-        return Err(error);
+        anyhow::bail!("Invalid compliance export input: {error}");
     }
 
     execute_cmd(Components::loading(format!(
@@ -236,7 +233,6 @@ pub mod policy {
                 || s.chars()
                     .any(|c| !c.is_ascii_alphanumeric() && c != ':' && c != '-'))
         {
-            execute_cmd(Cmd::error("Invalid policy scope"))?;
             anyhow::bail!("Invalid policy scope");
         }
 
@@ -736,5 +732,18 @@ mod tests {
                 .any(|row| row.contains("Apache-2.0: 1 assignments (33%)"))
         );
         assert!(!rows.iter().any(|row| row.contains("NaN")));
+    }
+
+    #[tokio::test]
+    async fn invalid_compliance_export_and_policy_scope_fail_directly() {
+        let ctx = CliContext { json: false };
+        let export_err = audit_export("invalid", None, ".", &ctx).unwrap_err();
+        assert!(
+            export_err
+                .to_string()
+                .contains("Invalid compliance export input")
+        );
+        let scope_err = policy::show(Some("bad scope!"), &ctx).await.unwrap_err();
+        assert!(scope_err.to_string().contains("Invalid policy scope"));
     }
 }

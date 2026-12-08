@@ -1,6 +1,6 @@
 [package]
 name = "omg"
-version = "0.1.229"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.95.0"
 description = "The Fastest Unified Package Manager for Arch Linux + All Language Runtimes"
@@ -209,6 +209,7 @@ home = "0.5.12"
 sha2 = "=0.10.9"
 hex = "0.4.3"
 base64 = "0.23"
+minisign-verify = "0.3.0"
 # SLSA/Sigstore verification: RSA (PKCS#1 v1.5, SPKI keys) and P-256 ECDSA
 rsa = { version = "0.10", features = ["pkcs1v15"] } # RUSTSEC-2023-0071
 p256 = { version = "=0.14.0", features = ["ecdsa", "pkcs8"] }
@@ -255,7 +256,7 @@ rayon = "1.11.0"
 
 # Bundle the production crypto backend for portable package-signature verification.
 openssl-sys = { version = "=0.9.117", features = ["vendored", "vendored-4"], optional = true }
-sequoia-openpgp = { version = "2", default-features = false, features = [
+sequoia-openpgp = { version = "2.5", default-features = false, features = [
   "crypto-openssl",
 ], optional = true }
 nucleo-matcher = "0.3.1"

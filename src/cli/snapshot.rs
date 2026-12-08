@@ -239,7 +239,10 @@ pub fn list() -> Result<()> {
 /// Restore a snapshot
 pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
     // SECURITY: Validate snapshot ID
-    if id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+    if id.is_empty()
+        || id.starts_with('-')
+        || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')
+    {
         anyhow::bail!("Invalid snapshot ID: {id}");
     }
 
@@ -439,7 +442,10 @@ fn short_hash(hash: &str) -> String {
 /// Delete a snapshot
 pub fn delete(id: &str) -> Result<()> {
     // SECURITY: Validate snapshot ID
-    if id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+    if id.is_empty()
+        || id.starts_with('-')
+        || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')
+    {
         anyhow::bail!("Invalid snapshot ID: {id}");
     }
 
@@ -518,5 +524,13 @@ mod tests {
     fn timestamps_render_as_compact_strings_or_unknown() {
         assert_eq!(format_timestamp(0).len(), 16);
         assert_eq!(format_timestamp(i64::MAX), "unknown");
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_empty_and_option_like_snapshot_ids() {
+        assert!(restore("", true, false).await.is_err());
+        assert!(restore("-flag", true, false).await.is_err());
+        assert!(delete("").is_err());
+        assert!(delete("-flag").is_err());
     }
 }

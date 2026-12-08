@@ -124,7 +124,10 @@ async function retainFile(
 
       return "saved";
     } finally {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {
+        console.warn("unit-report-retention: failed to cancel report stream");
+      });
+      reader.releaseLock();
     }
   } catch {
     return "unavailable";

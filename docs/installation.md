@@ -12,7 +12,7 @@ into your home folder.
 
 **New to the terminal?** Read [Getting started](./getting-started.md) first. It explains the words on this page and shows you how to open a terminal. [The glossary](./glossary.md) explains any other term you meet.
 
-> **Warning:** OMG is approaching beta, so its makers still change how it behaves. Use a machine you can reinstall (or a virtual machine) when you change system packages, and keep your native package tool (`pacman`, `apt`, `dnf`, or Homebrew) available while you try things.
+> **Warning:** OMG is in public beta (`v0.2.0`), so command surfaces and configuration keys may still evolve. Use a machine you can reinstall (or a virtual machine) when you change system packages, and keep your native package tool (`pacman`, `apt`, `dnf`, or Homebrew) available while you try things.
 
 ## Which download do I need?
 
@@ -78,7 +78,7 @@ Before replacing an installed pair, the installer and self-updater verify that b
 > **Warning:** the installer changes your computer. It copies the OMG programs into your home folder and, unless you set `OMG_SKIP_SHELL=1`, it can also add lines to your shell start-up files. Read it before you run it.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
 less omg-install.sh
 ```
 

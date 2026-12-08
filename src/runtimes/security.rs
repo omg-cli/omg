@@ -206,8 +206,47 @@ impl RuntimeAdmission {
 
     fn verify_tree(&self, tree: &Path) -> Result<()> {
         self.verify_content(tree)?;
+        let policy_sha256 = policy_digest()?;
+        self.verify_policy_and_envelope(tree, &policy_sha256)
+    }
+
+    fn verify_content(&self, tree: &Path) -> Result<()> {
+        let canonical = canonical_destination(tree)?;
+        let content = tree_digest(tree)?;
+        let identity = read_identity(&self.record.destination)?;
+        let identity_sha256 = identity_digest(identity.as_ref())?;
+        self.verify_content_digests(&canonical, &content, &identity_sha256, principal())
+    }
+
+    fn verify_content_digests(
+        &self,
+        canonical: &Path,
+        content_sha256: &str,
+        identity_sha256: &str,
+        principal_ids: (u32, u32),
+    ) -> Result<()> {
         ensure!(
-            policy_digest()? == self.record.policy_sha256,
+            canonical == self.tree || canonical == self.record.destination,
+            "Runtime advisory execution names another tree"
+        );
+        ensure!(
+            principal_ids == (self.record.uid, self.record.euid),
+            "Runtime advisory principal changed"
+        );
+        ensure!(
+            content_sha256 == self.record.content_sha256,
+            "Runtime content changed after advisory review"
+        );
+        ensure!(
+            identity_sha256 == self.record.identity_sha256,
+            "Runtime identity or publisher changed after advisory review"
+        );
+        Ok(())
+    }
+
+    fn verify_policy_and_envelope(&self, tree: &Path, policy_sha256: &str) -> Result<()> {
+        ensure!(
+            policy_sha256 == self.record.policy_sha256,
             "Runtime advisory policy changed"
         );
         validate_envelope(
@@ -222,26 +261,17 @@ impl RuntimeAdmission {
         Ok(())
     }
 
-    fn verify_content(&self, tree: &Path) -> Result<()> {
-        let canonical = canonical_destination(tree)?;
-        ensure!(
-            canonical == self.tree || canonical == self.record.destination,
-            "Runtime advisory execution names another tree"
-        );
-        ensure!(
-            principal() == (self.record.uid, self.record.euid),
-            "Runtime advisory principal changed"
-        );
-        ensure!(
-            tree_digest(tree)? == self.record.content_sha256,
-            "Runtime content changed after advisory review"
-        );
-        let identity = read_identity(&self.record.destination)?;
-        ensure!(
-            identity_digest(identity.as_ref())? == self.record.identity_sha256,
-            "Runtime identity or publisher changed after advisory review"
-        );
-        Ok(())
+    fn verify_with_digests(
+        &self,
+        tree: &Path,
+        canonical: &Path,
+        content_sha256: &str,
+        identity_sha256: &str,
+        policy_sha256: &str,
+        principal_ids: (u32, u32),
+    ) -> Result<()> {
+        self.verify_content_digests(canonical, content_sha256, identity_sha256, principal_ids)?;
+        self.verify_policy_and_envelope(tree, policy_sha256)
     }
 }
 
@@ -446,12 +476,24 @@ fn admit_tree(
                         && record.policy_sha256 == policy_sha256,
                     "Runtime advisory evidence changed; run explicit omg use for a new review"
                 );
+                let canonical_tree = canonical_destination(tree)?;
+                ensure!(
+                    canonical_tree == record.destination,
+                    "Runtime advisory admission names another destination"
+                );
                 let admission = RuntimeAdmission {
                     record: record.clone(),
-                    tree: canonical_destination(tree)?,
+                    tree: canonical_tree.clone(),
                     _lease: None,
                 };
-                admission.verify(tree)?;
+                admission.verify_with_digests(
+                    tree,
+                    &canonical_tree,
+                    &content,
+                    &identity_sha256,
+                    &policy_sha256,
+                    (uid, euid),
+                )?;
                 Ok(admission)
             })
             .transpose();
@@ -1266,6 +1308,7 @@ pub(crate) fn record_exact_release(
     )
 }
 
+#[cfg(any(feature = "pgp", test))]
 pub(crate) fn validate_java_release(tree: &Path, destination: &Path) -> Result<()> {
     let Some(raw) = read_regular(&tree.join("release"), 1024 * 1024)? else {
         return Ok(());
@@ -1287,8 +1330,26 @@ pub(crate) fn validate_java_release(tree: &Path, destination: &Path) -> Result<(
         };
         let identity = read_identity(&canonical_destination(destination)?)?
             .context("Java publisher identity is missing")?;
+        let api_version = identity.version.split('+').next();
+        // Adoptium's API encodes the fourth version component in its semver
+        // build metadata. The exact release tag keeps the patch component.
+        let version = identity
+            .build
+            .strip_prefix("jdk-")
+            .and_then(|tag| tag.split_once('+'))
+            .filter(|(tag_version, build)| {
+                !build.is_empty()
+                    && build.bytes().all(|byte| byte.is_ascii_digit())
+                    && tag_version.rsplit_once('.').is_some_and(|(base, patch)| {
+                        Some(base) == api_version
+                            && !patch.is_empty()
+                            && patch.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+            .map(|(tag_version, _)| tag_version)
+            .or(api_version);
         ensure!(
-            identity.version.split('+').next() == Some(declared.as_str()),
+            version == Some(declared.as_str()),
             "Java archive release disagrees with exact publisher metadata"
         );
     }
@@ -2846,6 +2907,22 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         let invalid = owner.path().join("unresolved");
         fs::create_dir(&invalid)?;
         assert!(fixture_install_identity("node", &invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn java_security_patch_release_matches_exact_adoptium_tag() -> Result<()> {
+        let owner = tempfile::tempdir()?;
+        let root = owner.path().join("21");
+        fs::create_dir(&root)?;
+        fixture_install_identity("java", &root)?;
+        let version = "21.0.13+100000002.0.LTS";
+        let tag = "jdk-21.0.13.1+2";
+        record_exact_release(&root, version, tag, BTreeMap::new())?;
+        fs::write(root.join("release"), "JAVA_VERSION=\"21.0.13.1\"\n")?;
+        validate_java_release(&root, &root)?;
+        fs::write(root.join("release"), "JAVA_VERSION=\"21.0.13\"\n")?;
+        assert!(validate_java_release(&root, &root).is_err());
         Ok(())
     }
 

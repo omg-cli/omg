@@ -2413,6 +2413,7 @@ fn run_removal_maintainer_script(package_name: &str, kind: &str) -> Result<()> {
 }
 
 /// Remove package files from the filesystem
+#[cfg(test)]
 fn path_exists_without_following_symlinks(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -2424,12 +2425,39 @@ fn path_exists_without_following_symlinks(path: &Path) -> Result<bool> {
 fn remove_package_files(package_name: &str) -> Result<()> {
     let list_path = existing_dpkg_info_file(package_name, "list")
         .ok_or_else(|| anyhow::anyhow!("No .list file found for {package_name}"))?;
+    let conffiles_path = existing_dpkg_info_file(package_name, "conffiles");
+    let removed_count = remove_package_files_from_paths(&list_path, conffiles_path.as_deref())?;
+    tracing::debug!("Removed {removed_count} files from {package_name}");
+    Ok(())
+}
 
-    // Read file list
-    let list_content = fs::read_to_string(&list_path)
+/// Load a package's `.conffiles` entries once into a set so removal does not
+/// re-read the file from disk for every path in `.list`.
+fn load_conffiles(conffiles_path: Option<&Path>) -> Result<std::collections::HashSet<PathBuf>> {
+    let Some(path) = conffiles_path else {
+        return Ok(std::collections::HashSet::new());
+    };
+    let content =
+        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
+fn remove_package_files_from_paths(
+    list_path: &Path,
+    conffiles_path: Option<&Path>,
+) -> Result<usize> {
+    let list_content = fs::read_to_string(list_path)
         .with_context(|| format!("Failed to read {}", list_path.display()))?;
+    let conffiles = load_conffiles(conffiles_path)?;
 
-    // Parse file paths - collect files and directories separately
+    // Parse file paths - collect files and directories separately. Standard
+    // dpkg `.list` files omit trailing slashes on directories, so inspect
+    // symlink_metadata rather than relying solely on a trailing `/`.
     let mut files_to_remove = Vec::new();
     let mut dirs_to_remove = Vec::new();
 
@@ -2443,7 +2471,15 @@ fn remove_package_files(package_name: &str) -> Result<()> {
         if line.ends_with('/') {
             dirs_to_remove.push(path);
         } else {
-            files_to_remove.push(path);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_dir() => dirs_to_remove.push(path),
+                Ok(_) => files_to_remove.push(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to inspect {}", path.display()));
+                }
+            }
         }
     }
 
@@ -2452,11 +2488,7 @@ fn remove_package_files(package_name: &str) -> Result<()> {
     let mut removed_count = 0;
 
     for file_path in &files_to_remove {
-        if !path_exists_without_following_symlinks(file_path)? {
-            continue;
-        }
-
-        if is_conffile(package_name, file_path)? {
+        if conffiles.contains(file_path) {
             tracing::debug!("Skipping conffile: {}", file_path.display());
             continue;
         }
@@ -2480,21 +2512,7 @@ fn remove_package_files(package_name: &str) -> Result<()> {
         }
     }
 
-    tracing::debug!("Removed {removed_count} files from {package_name}");
-
-    Ok(())
-}
-
-/// Check if a file path is a conffile for the given package
-fn is_conffile(package_name: &str, file_path: &Path) -> Result<bool> {
-    let Some(conffiles_path) = existing_dpkg_info_file(package_name, "conffiles") else {
-        return Ok(false);
-    };
-    let content = fs::read_to_string(&conffiles_path)
-        .with_context(|| format!("Failed to read {}", conffiles_path.display()))?;
-    Ok(content
-        .lines()
-        .any(|line| Path::new(line.trim()) == file_path))
+    Ok(removed_count)
 }
 
 /// Update /var/lib/dpkg/status to mark package as removed (config-files state)
@@ -4196,5 +4214,56 @@ mod tests {
             remove_file_if_present(path).expect("reverse removal");
         }
         assert!(!n1.exists(), "implicit parent chain fully removed");
+    }
+
+    #[test]
+    fn remove_package_files_handles_unslashed_dirs_and_preserves_conffiles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app_dir = temp.path().join("usr").join("share").join("demo");
+        let sub_dir = app_dir.join("sub");
+        let etc_dir = temp.path().join("etc");
+        std::fs::create_dir_all(&sub_dir).expect("create app dirs");
+        std::fs::create_dir_all(&etc_dir).expect("create etc dir");
+
+        let bin_file = app_dir.join("data.txt");
+        let conf_file = etc_dir.join("demo.conf");
+        let missing_file = app_dir.join("already-gone.txt");
+        std::fs::write(&bin_file, b"payload").expect("write data");
+        std::fs::write(&conf_file, b"keep=1").expect("write conffile");
+
+        let list_path = temp.path().join("demo.list");
+        let conffiles_path = temp.path().join("demo.conffiles");
+        std::fs::write(
+            &list_path,
+            format!(
+                "\n{}\n{}/\n{}\n{}\n{}\n{}\n",
+                app_dir.display(),
+                sub_dir.display(),
+                bin_file.display(),
+                conf_file.display(),
+                missing_file.display(),
+                etc_dir.display(),
+            ),
+        )
+        .expect("write list");
+        std::fs::write(&conffiles_path, format!("{}\n", conf_file.display()))
+            .expect("write conffiles");
+
+        let removed = remove_package_files_from_paths(&list_path, Some(&conffiles_path))
+            .expect("removal must succeed for unslashed dirs");
+        assert_eq!(removed, 1);
+        assert!(!bin_file.exists());
+        assert!(!sub_dir.exists());
+        assert!(!app_dir.exists());
+        assert!(conf_file.exists(), "conffile must be preserved");
+        assert!(etc_dir.exists(), "non-empty dir must be preserved");
+
+        // Also exercise the no-conffiles path.
+        let empty_list = temp.path().join("empty.list");
+        std::fs::write(&empty_list, "").expect("write empty list");
+        assert_eq!(
+            remove_package_files_from_paths(&empty_list, None).expect("empty removal"),
+            0
+        );
     }
 }

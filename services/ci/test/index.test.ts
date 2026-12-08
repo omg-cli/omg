@@ -92,6 +92,21 @@ describe('native CI boundary', () => {
     expect(response.status).toBe(401);
   });
 
+  test('accepts only the configured bearer credential', async () => {
+    const env = { CI_TOKEN: 'test-credential', CI_IMAGE_DIGEST: imageDigest };
+
+    for (const authorization of ['test-credential', 'bearer test-credential', 'Bearer test-credentia1', 'Bearer  test-credential']) {
+      const response = await worker.fetch(new Request('https://ci/health', { headers: { authorization } }), env);
+      expect(response.status).toBe(401);
+    }
+
+    const request = new Request('https://ci/health', { headers: { authorization: 'Bearer test-credential' } });
+    const accepted = await worker.fetch(request, env);
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toEqual({ service: 'omg-native-ci', imageDigest });
+    expect((await worker.fetch(request, { ...env, CI_TOKEN: '' })).status).toBe(401);
+  });
+
   test('caps raw output across both concurrent streams', async () => {
     const stream = (...parts: string[]) => new ReadableStream({ start(controller) {
       for (const part of parts) controller.enqueue(new TextEncoder().encode(part));
@@ -101,6 +116,31 @@ describe('native CI boundary', () => {
       stdout: new TextEncoder().encode('ab'), stderr: new TextEncoder().encode('cd'),
     });
     await expect(readOutput({ stdout: stream('abc'), stderr: stream('de') }, 4)).rejects.toThrow('output limit');
+  });
+
+  test('cancels an oversized output stream and returns before provider cleanup finishes', async () => {
+    const cleanup = Promise.withResolvers<void>();
+    let canceled = false;
+
+    const stdout = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(6));
+      },
+      cancel() {
+        canceled = true;
+
+        return cleanup.promise;
+      },
+    });
+
+    try {
+      const result = readOutput({ stdout, stderr: stream('') }, 4);
+      await expect(Promise.race([result, Bun.sleep(100).then(() => null)])).rejects.toThrow('combined output limit exceeded');
+      expect(canceled).toBe(true);
+      expect(stdout.locked).toBe(false);
+    } finally {
+      cleanup.resolve();
+    }
   });
 
   test('drains stderr while stdout is waiting rather than serializing pipes', async () => {

@@ -106,7 +106,7 @@ An incremental Rust component or target addition must match the installed toolch
 
 ## Integrity and storage
 
-Provider verification differs. Native archive managers use their supported published checksum or release-digest paths. Pi installation uses the shared managed npm dependency, advisory and signature checks with lifecycle scripts disabled. It requires an admitted OMG-managed Node installation. Do not bypass a failed download or checksum check to make an installation succeed.
+Provider verification differs. Native archive managers use their supported published checksum or release-digest paths. Archive downloads and extraction run in bounded temporary staging directories with explicit network/extraction deadlines, async subprocess execution, and symlink-safe path checks before publishing the final version directory. Pi installation uses the shared managed npm dependency, advisory and signature checks with lifecycle scripts disabled. It requires an admitted OMG-managed Node installation. Do not bypass a failed download or checksum check to make an installation succeed.
 
 New Node.js downloads authenticate `SHASUMS256.txt.asc` with OMG's bundled,
 fingerprint-pinned active release certificates before selecting the exact archive
@@ -117,6 +117,19 @@ reviewed OMG key update; historical releases signed only by excluded authorities
 may also be refused. Builds without PGP support cannot authenticate new Node.js
 downloads. Selecting an existing installation does not reverify its provenance.
 Publisher authentication does not establish that a runtime is free of CVEs.
+
+New Zig downloads require the publisher's Minisign signature for the exact
+archive. OMG verifies the archive's bytes and the filename in the authenticated
+signature comment against its bundled Zig release key. The release-index
+SHA-256 check also applies. [Zig release signatures](https://ziglang.org/download/)
+
+New Eclipse Temurin downloads require the detached signature advertised for the
+same archive. OMG checks the SHA-256 and verifies the detached signature with
+its pinned Adoptium certificate before extraction. Some historical builds lack
+a signature in the publisher's metadata and cannot be freshly installed.
+New Java downloads require a build with PGP support. Existing Java and Zig
+installations still use their previously recorded installation evidence when
+selected. [Temurin verification guide](https://adoptium.net/installation/gpg-verification)
 
 Official runtime downloads use HTTPS with certificate validation. The shared
 HTTP client rejects an HTTPS-to-HTTP redirect. npm-managed installation

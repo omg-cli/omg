@@ -270,6 +270,14 @@ fn expand_dollar(value: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String
     output
 }
 
+fn opt_bool(table: &toml::Table, key: &str, context: &str) -> Result<bool> {
+    match table.get(key) {
+        None => Ok(false),
+        Some(toml::Value::Boolean(value)) => Ok(*value),
+        Some(other) => anyhow::bail!("Option `{key}` in {context} must be a boolean, got {other}"),
+    }
+}
+
 /// Parse one `[env]` variable spec into an [`EnvEntry`].
 ///
 /// `false` unsets; `{ default = … }` fills gaps; `{ required = true }`
@@ -291,14 +299,9 @@ fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
                     other => anyhow::bail!("Unknown option {other:?} in [env] {name}"),
                 }
             }
-            tools_phase = table
-                .get("tools")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
-            redact = table
-                .get("redact")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
+            let ctx = format!("[env] {name}");
+            tools_phase = opt_bool(table, "tools", &ctx)?;
+            redact = opt_bool(table, "redact", &ctx)?;
             if let Some(default) = table.get("default") {
                 let fallback = match default {
                     toml::Value::String(value) => value.clone(),
@@ -308,11 +311,7 @@ fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
                     ),
                 };
                 EnvAction::Default(fallback)
-            } else if table
-                .get("required")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false)
-            {
+            } else if opt_bool(table, "required", &ctx)? {
                 EnvAction::Required { redact }
             } else if let Some(value) = table.get("value") {
                 let assigned = match value {
@@ -362,10 +361,7 @@ pub(crate) fn directive_paths(spec: &toml::Value, directive: &str) -> Result<Vec
                         .collect::<Result<Vec<_>>>()?,
                     _ => anyhow::bail!("{directive} entry needs a `path` string"),
                 };
-                let tools_phase = table
-                    .get("tools")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false);
+                let tools_phase = opt_bool(table, "tools", &format!("{directive} entry"))?;
                 Ok(paths.into_iter().map(|path| (path, tools_phase)).collect())
             }
             other => anyhow::bail!("Unsupported {directive} entry: {other}"),
@@ -402,23 +398,18 @@ pub(crate) fn parse_file_directive(item: &toml::Value) -> Result<EnvFileDirectiv
                     other => anyhow::bail!("Unknown option {other:?} in _.file entry"),
                 }
             }
-            let tools_phase = table
-                .get("tools")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
+            let tools_phase = opt_bool(table, "tools", "_.file entry")?;
             (PathBuf::from(path), tools_phase)
         }
         other => anyhow::bail!("Unsupported _.file entry: {other}"),
     };
-    let table = item.as_table();
-    let redact = table
-        .and_then(|table| table.get("redact"))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
-    let expand = table
-        .and_then(|table| table.get("expand"))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
+    let (redact, expand) = match item.as_table() {
+        Some(table) => (
+            opt_bool(table, "redact", "_.file entry")?,
+            opt_bool(table, "expand", "_.file entry")?,
+        ),
+        None => (false, false),
+    };
     Ok(EnvFileDirective {
         path,
         redact,
@@ -555,10 +546,6 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<Option<String>> {
     Ok(Some(content))
 }
 
-fn read_env_file(path: &Path) -> Result<Option<String>> {
-    read_bounded_regular_file(path)
-}
-
 /// Parse dotenv content: `KEY=value`, optional `export` prefix, `#`
 /// comments, single/double quotes. Malformed lines are hard errors —
 /// silently skipping a line would set a partial environment that looks
@@ -617,7 +604,7 @@ fn flat_scalar(value: &serde_json::Value, key: &str, path: &Path) -> Result<Opti
 /// Load one `_.file` directive. Returns `Ok(None)` when the file is missing;
 /// strict callers turn that into an error, lenient callers warn and skip.
 pub(crate) fn load_env_file(directive: &EnvFileDirective) -> Result<Option<Vec<(String, String)>>> {
-    let Some(content) = read_env_file(&directive.path)? else {
+    let Some(content) = read_bounded_regular_file(&directive.path)? else {
         return Ok(None);
     };
     let extension = directive
@@ -1125,7 +1112,7 @@ mod tests {
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            tx.send(read_env_file(&path).is_err()).unwrap();
+            tx.send(read_bounded_regular_file(&path).is_err()).unwrap();
         });
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     }
@@ -1140,18 +1127,19 @@ mod tests {
         // Symlinks are rejected outright.
         std::os::unix::fs::symlink("/etc/passwd", dir.path().join("linked.env"))
             .expect("symlink fixture");
-        let error = read_env_file(&dir.path().join("linked.env"))
+        let error = read_bounded_regular_file(&dir.path().join("linked.env"))
             .expect_err("symlinked env files must be rejected");
         assert!(error.to_string().contains("not a regular file"), "{error}");
 
         // A directory passes open() but is not a regular file.
-        let error = read_env_file(dir.path()).expect_err("directory env files must be rejected");
+        let error = read_bounded_regular_file(dir.path())
+            .expect_err("directory env files must be rejected");
         assert!(error.to_string().contains("not a regular file"), "{error}");
 
         // Character devices (e.g. /dev/zero via an absolute directive)
         // stream forever; they are not regular files.
-        let error =
-            read_env_file(Path::new("/dev/zero")).expect_err("device files must be rejected");
+        let error = read_bounded_regular_file(Path::new("/dev/zero"))
+            .expect_err("device files must be rejected");
         assert!(error.to_string().contains("not a regular file"), "{error}");
     }
 
@@ -1164,17 +1152,18 @@ mod tests {
         let oversized = "KEY=0123456789\n".repeat(100_000); // ~1.3 MiB
         std::fs::write(&path, oversized).expect("oversized fixture");
 
-        let error = read_env_file(&path).expect_err("oversized env files must be rejected");
+        let error =
+            read_bounded_regular_file(&path).expect_err("oversized env files must be rejected");
         assert!(error.to_string().contains("refusing to load"), "{error}");
 
         // A normal file still loads.
         std::fs::write(&path, "A=1\n").expect("valid fixture");
-        let content = read_env_file(&path).expect("valid env file loads");
+        let content = read_bounded_regular_file(&path).expect("valid env file loads");
         assert_eq!(content.as_deref(), Some("A=1\n"));
 
         // Missing files stay `Ok(None)` for caller policy.
         assert_eq!(
-            read_env_file(&dir.path().join("missing.env")).expect("missing is None"),
+            read_bounded_regular_file(&dir.path().join("missing.env")).expect("missing is None"),
             None
         );
     }
@@ -1590,5 +1579,22 @@ mod tests {
         // can be asserted deterministically.
         let vars = eval_sourced_file(&script, &std::env::vars().collect()).expect("eval succeeds");
         assert_eq!(get(&vars, "OMG_FIXED_PROBE").as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn non_boolean_env_options_are_rejected() {
+        let mut table = toml::Table::new();
+        table.insert("value".into(), toml::Value::String("secret".into()));
+        table.insert("redact".into(), toml::Value::String("true".into()));
+        let err = parse_entry("API_KEY", &toml::Value::Table(table))
+            .expect_err("string redact option must fail instead of silently disabling redaction");
+        assert!(err.to_string().contains("must be a boolean"));
+
+        let mut file_table = toml::Table::new();
+        file_table.insert("path".into(), toml::Value::String(".env".into()));
+        file_table.insert("expand".into(), toml::Value::Integer(1));
+        let err = parse_file_directive(&toml::Value::Table(file_table))
+            .expect_err("non-boolean expand option must fail");
+        assert!(err.to_string().contains("must be a boolean"));
     }
 }

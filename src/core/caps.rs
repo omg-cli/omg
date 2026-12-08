@@ -31,7 +31,6 @@ pub fn maybe_show_turbo_hint() -> bool {
     }
 
     let hint_file = crate::core::paths::data_dir().join(".turbo_hint_shown");
-    #[cfg(unix)]
     match crate::core::safe_ops::create_private_marker(&hint_file, b"1") {
         Ok(true) => {}
         Ok(false) | Err(_) => return false,

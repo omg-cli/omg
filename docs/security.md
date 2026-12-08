@@ -73,11 +73,23 @@ The default scan reports findings without failing solely because it found them. 
 
 ## Install-time vulnerability review
 
-In v0.1.225, OMG checks proposed package versions and managed runtimes before installation or activation. Managed npm, Cargo, Go and Python tools include their resolved public-registry dependencies. Native transaction and provider coverage varies; Homebrew, unresolved sources and incomplete native mappings remain Unknown.
+OMG checks proposed package versions, developer tools, and managed runtimes before installation or activation. Managed npm, Cargo, Go, and Python tools include their resolved public-registry dependencies.
+
+For package and ecosystem screening, OMG queries the hosted OMG Advisories batch endpoint (`POST https://advisories.latham.cloud/v2/packages/assess/local`, up to 32 exact `{ ecosystem, name, version }` coordinates per batch, with `Cache-Control: no-cache` on admission checks) and falls back to OSV where needed. Each assessed coordinate receives a machine-readable `policy_verdict` enriched with documented zero-day exploitation evidence (`in_zero_day`), CISA KEV (`in_kev`), EUVD (`in_euvd`), and EPSS (`epss`):
+
+| Verdict | Meaning | OMG install behavior |
+| --- | --- | --- |
+| `reject_malware` | Confirmed unbounded malware package | Refused in unattended mode; requires explicit risk review |
+| `reject_exploited` | Confirmed documented zero-day or CISA KEV vulnerability | Refused in unattended mode; requires explicit risk review |
+| `warn_vulnerable` | Matched vulnerability below a fixed version | Prompts with advisory IDs and links for explicit `accept <review-id>` |
+| `warn_partial` | Incomplete version list or unresolved multi-branch range | Disclosed as Unknown/partial coverage; never silently treated as safe |
+| `allow` | No matching advisory in the current index | Permitted if source, signature, and license policies also pass |
+
+On Debian and Ubuntu, OMG simulates the APT transaction (`apt-get -s install`) before installation so both requested packages and their resolved transitive dependencies enter `PackageReview` (falling back to requested packages with an explicit coverage gap if simulation is unavailable). On macOS, Homebrew installs classify packages as `DistributionPackage` and pass through `PackageReview` with OSV fallback. Native transaction and provider coverage still varies; unresolved sources and incomplete native mappings remain Unknown.
 
 When a review finds a disclosed vulnerability, OMG displays the affected version and advisory links. To proceed, the terminal owner must type the exact `accept <review-id>` response shown by the prompt. Missing coverage also requires explicit risk acceptance. Blank input, generic `--yes` and unattended execution do not accept either risk. Consent is checked again against the reviewed versions, artifacts, policy and caller before installation; it cannot bypass signature or integrity failures.
 
-This covers operations performed through OMG. Public advisory feeds cannot establish the absence of undisclosed zero-days. EPSS scores help prioritize known CVEs; a low score does not prove safety. See the [v0.1.225 release notes](releases/v0.1.225.md) for backend-specific limits and upgrade requirements.
+This covers operations performed through OMG. Public advisory feeds cannot establish the absence of undisclosed zero-days. EPSS scores help prioritize known CVEs; a low score does not prove safety. See the [v0.1.225 release notes](releases/v0.1.225.md) for historical backend-specific limits and upgrade requirements.
 
 ## Security grades
 

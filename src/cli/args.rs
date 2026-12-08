@@ -858,9 +858,9 @@ pub enum EnvCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum ToolCommands {
-    /// Install a dev tool from any source (Pacman, Cargo, NPM, Pip, Go)
+    /// Install a dev tool from any source (Pacman, Cargo, NPM, Pip, Go, RubyGems)
     Install {
-        /// Tool name (e.g. ripgrep, jq, tldr)
+        /// Tool name or pinned RubyGem (e.g. ripgrep, gem:rake@13.3.1)
         name: String,
     },
     /// List installed tools

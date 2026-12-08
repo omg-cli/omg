@@ -255,7 +255,11 @@ fn inspect_wheel(path: &Path, wheel: &Wheel) -> Result<()> {
     );
     let mut name = None;
     let mut found_version = None;
+    let mut in_requires_dist = false;
     for line in metadata.lines().take_while(|line| !line.is_empty()) {
+        if !(line.starts_with(' ') || line.starts_with('\t')) {
+            in_requires_dist = line.starts_with("Requires-Dist:");
+        }
         if let Some(value) = line.strip_prefix("Name: ") {
             ensure!(
                 name.replace(normalized(value)?).is_none(),
@@ -269,10 +273,7 @@ fn inspect_wheel(path: &Path, wheel: &Wheel) -> Result<()> {
             );
         }
         ensure!(
-            !(line.starts_with("Requires-Dist:")
-                || line.starts_with(' ')
-                || line.starts_with('\t'))
-                || !line.contains('@'),
+            !in_requires_dist || !line.contains('@'),
             "Wheel declares a direct dependency source that is outside the reviewed registry graph"
         );
     }
@@ -520,8 +521,9 @@ pub(super) fn install_reviewed_with_downloader(
     if let Some(preflight) = &preflight {
         preflight.verify(source.as_ref())?;
     }
-    let (wheels, gaps) = report(&artifacts::read(&output, 16 * 1024 * 1024)?, Some(request))?;
-    let graph = serde_json::json!({"wheels":wheels,"report_sha256":artifacts::hash(&artifacts::read(&output,16*1024*1024)?),"installer_trees":installer_seals,"interpreter_sha256":interpreter_sha256,"venv_configuration_sha256":configuration_sha256,"bootstrap_distributions":bootstrap});
+    let report_bytes = artifacts::read(&output, 16 * 1024 * 1024)?;
+    let (wheels, gaps) = report(&report_bytes, Some(request))?;
+    let graph = serde_json::json!({"wheels":wheels,"report_sha256":artifacts::hash(&report_bytes),"installer_trees":installer_seals,"interpreter_sha256":interpreter_sha256,"venv_configuration_sha256":configuration_sha256,"bootstrap_distributions":bootstrap});
     let context = artifacts::context("pip", request, destination, &runtime, &graph, &gaps)?;
     let full_inventory = bootstrap_inventory
         .into_iter()
@@ -917,5 +919,49 @@ mod tests {
             "venv\nresolve\noffline-resolve\ninstall\n"
         );
         Ok(())
+    }
+
+    #[test]
+    fn inspect_wheel_allows_folded_author_email_but_rejects_folded_requires_dist_url() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let write_wheel = |filename: &str, metadata: &str| -> (std::path::PathBuf, Wheel) {
+            let path = dir.path().join(filename);
+            let mut archive = zip::ZipWriter::new(fs::File::create(&path).expect("create wheel"));
+            let opts = zip::write::SimpleFileOptions::default();
+            archive
+                .start_file("demo-1.0.0.dist-info/METADATA", opts)
+                .expect("start metadata");
+            archive
+                .write_all(metadata.as_bytes())
+                .expect("write metadata");
+            archive.finish().expect("finish wheel");
+            let digest = artifacts::hash(&fs::read(&path).expect("read wheel"));
+            (
+                path,
+                Wheel {
+                    name: "demo".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    filename: filename.to_owned(),
+                    url: "https://files.pythonhosted.org/packages/demo-1.0.0-py3-none-any.whl"
+                        .to_owned(),
+                    sha256: digest,
+                    public: true,
+                },
+            )
+        };
+
+        let (ok_path, ok_wheel) = write_wheel(
+            "demo-1.0.0-py3-none-any.whl",
+            "Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\nAuthor-email:\n Jane <jane@example.com>\nRequires-Dist: click>=8\n\n",
+        );
+        inspect_wheel(&ok_path, &ok_wheel).expect("folded author email should pass");
+
+        let (bad_path, bad_wheel) = write_wheel(
+            "demo-1.0.0-py3-none-any.bad.whl",
+            "Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\nRequires-Dist:\n dep @ https://evil.example/dep.whl\n\n",
+        );
+        assert!(inspect_wheel(&bad_path, &bad_wheel).is_err());
     }
 }

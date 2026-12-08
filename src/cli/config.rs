@@ -303,7 +303,7 @@ pub fn reset(yes: bool) -> Result<()> {
     .context("Failed to back up configuration")?;
     println!("  {} Created backup at {backup_path}", style::dim("•"));
 
-    crate::core::safe_ops::atomic_write_file_sync(
+    crate::core::safe_ops::atomic_write_file_sync_private(
         &config_file,
         toml::to_string_pretty(&Settings::default())?,
     )

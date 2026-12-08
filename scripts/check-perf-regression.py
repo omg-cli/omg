@@ -22,6 +22,17 @@ class Measurement:
 DAEMON_LABELS = ("OMG", "OMG (Daemon)")
 
 
+def milliseconds(value: object) -> float | None:
+    """Convert a nonnegative Hyperfine duration without overflowing."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        converted = float(value) * 1000
+    except OverflowError:
+        return None
+    return converted if math.isfinite(converted) and converted >= 0 else None
+
+
 def extract_command_measurement(json_path: str, command: str) -> Measurement | None:
     """Extract one command's timing distribution from Hyperfine JSON."""
     try:
@@ -36,24 +47,19 @@ def extract_command_measurement(json_path: str, command: str) -> Measurement | N
     for result in data["results"]:
         if not isinstance(result, dict) or result.get("command") != command:
             continue
-        mean = result.get("mean")
-        if isinstance(mean, bool) or not isinstance(mean, (int, float)):
-            return None
-        mean_ms = float(mean) * 1000
-        if not math.isfinite(mean_ms) or mean_ms <= 0:
+        mean_ms = milliseconds(result.get("mean"))
+        if mean_ms is None or mean_ms == 0:
             return None
 
-        stddev = result.get("stddev")
-        stddev_ms = (
-            float(stddev) * 1000
-            if not isinstance(stddev, bool)
-            and isinstance(stddev, (int, float))
-            and math.isfinite(float(stddev))
-            and stddev >= 0
+        stddev_ms = milliseconds(result.get("stddev"))
+        times = result.get("times")
+        samples = (
+            len(times)
+            if isinstance(times, list)
+            and len(times) > 1
+            and all(milliseconds(time) is not None for time in times)
             else None
         )
-        times = result.get("times")
-        samples = len(times) if isinstance(times, list) and len(times) > 1 else None
         return Measurement(mean_ms=mean_ms, stddev_ms=stddev_ms, samples=samples)
     return None
 
@@ -71,8 +77,11 @@ def confidence_bounds(measurement: Measurement) -> tuple[float, float]:
     """Return an approximate 95% confidence interval for the measured mean."""
     if measurement.stddev_ms is None or measurement.samples is None:
         return measurement.mean_ms, measurement.mean_ms
-    margin = 1.96 * measurement.stddev_ms / math.sqrt(measurement.samples)
-    return max(measurement.mean_ms - margin, sys.float_info.min), measurement.mean_ms + margin
+    margin = 1.96 * (measurement.stddev_ms / math.sqrt(measurement.samples))
+    upper = measurement.mean_ms + margin
+    if not math.isfinite(upper):
+        return measurement.mean_ms, measurement.mean_ms
+    return max(measurement.mean_ms - margin, sys.float_info.min), upper
 
 
 def parse_positive_number(value: object) -> float | None:
@@ -83,7 +92,7 @@ def parse_positive_number(value: object) -> float | None:
         value = value.removesuffix("x").strip()
     try:
         parsed = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) and parsed > 0 else None
 
@@ -147,7 +156,7 @@ def check_regression() -> int:
         if markdown_search_ms is not None:
             current_search = Measurement(markdown_search_ms, None, None)
     if current_search is None:
-        print("❌ Could not extract current search time from any source.")
+        print("Could not extract current search time from any source.")
         return 1
     status_path = "benchmark_results/status.json"
     current_status = (
@@ -229,7 +238,7 @@ def check_regression() -> int:
     )
     if credible_absolute_regression and pacman_confirms and status_confirms:
         difference = ((current_search.mean_ms / baseline_search_ms) - 1) * 100
-        print("❌ PERFORMANCE REGRESSION DETECTED!")
+        print("PERFORMANCE REGRESSION DETECTED")
         print(f"Search time increased by {difference:.2f}% (exceeds configured threshold)")
         return 1
 
@@ -244,7 +253,7 @@ def check_regression() -> int:
         print("Point estimates cross all limits, but measurement uncertainty overlaps a control limit.")
     elif absolute_regression:
         print("Absolute time moved with the in-run pacman control; treating it as runner noise.")
-    print("✅ Performance check passed.")
+    print("Performance check passed.")
     return 0
 
 

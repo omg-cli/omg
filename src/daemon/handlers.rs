@@ -1042,11 +1042,10 @@ async fn handle_debian_search(
     GLOBAL_METRICS.inc_search_requests();
 
     if query.len() > MAX_QUERY_LENGTH {
-        return Response::Error {
+        return validation_error(
             id,
-            code: error_codes::INVALID_PARAMS,
-            message: format!("Query too long (max {MAX_QUERY_LENGTH} characters)"),
-        };
+            format!("Query too long (max {MAX_QUERY_LENGTH} characters)"),
+        );
     }
 
     let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
@@ -1154,15 +1153,6 @@ async fn handle_suggest(
     query: String,
     limit: Option<usize>,
 ) -> Response {
-    // SECURITY: Validate query length
-    if query.len() > MAX_QUERY_LENGTH {
-        return Response::Error {
-            id,
-            code: error_codes::INVALID_PARAMS,
-            message: "Query too long".to_string(),
-        };
-    }
-
     let limit = limit
         .unwrap_or(DEFAULT_SUGGEST_LIMIT)
         .min(MAX_SUGGEST_LIMIT);
@@ -1531,12 +1521,14 @@ async fn handle_status_metadata(state: &DaemonState, id: RequestId) -> Response 
     let rpm_advisories = if state.uses_rpm_catalog()
         && let Some((cached, observation)) = state.cache.observed_status()
         && let Some((findings, unknown_packages)) = cached.scanned_vulnerability_summary()
+        && let Some(inventory_fingerprint) = observation.rpm_inventory_fingerprint()
         && state
             .observed_rpm_status_is_current(&cached, observation)
             .await
     {
         Some(StatusAdvisorySummary {
             installed_packages: cached.total_packages,
+            inventory_fingerprint,
             findings,
             unknown_packages,
         })
@@ -2026,6 +2018,13 @@ pub(super) mod tests {
             );
             Ok(self.revision.load(Ordering::Acquire) == self.observed)
         }
+
+        #[cfg(feature = "fedora")]
+        fn rpm_inventory_fingerprint(&self) -> Option<[u8; 32]> {
+            let mut fingerprint = [0; 32];
+            fingerprint[..8].copy_from_slice(&self.observed.to_be_bytes());
+            Some(fingerprint)
+        }
     }
 
     impl PackageManager for InfoSelectionBackend {
@@ -2328,6 +2327,10 @@ pub(super) mod tests {
             .await?
             .rpm_advisories
             .context("current inventory should carry its advisory summary")?;
+        assert_eq!(
+            Some(advisory.inventory_fingerprint),
+            observation.rpm_inventory_fingerprint()
+        );
         assert_eq!(
             (
                 advisory.installed_packages,
@@ -4467,6 +4470,54 @@ pub(super) mod tests {
             assert_eq!(result.packages[0].source, WirePackageSource::Official);
             assert_eq!(state.cache.get("tree").unwrap().len(), MAX_SEARCH_LIMIT);
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_suggest_and_debian_search_record_validation_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager: Arc<dyn PackageManager> = Arc::new(
+            crate::package_managers::mock::MockPackageManager::new_in("debian", directory.path()),
+        );
+        let state = Arc::new(
+            DaemonState::new_isolated(directory.path(), PackageIndex::empty(), manager).unwrap(),
+        );
+        let oversized = "x".repeat(MAX_QUERY_LENGTH + 1);
+        let before = GLOBAL_METRICS.snapshot().validation_failures;
+
+        let suggest_resp = handle_request(
+            Arc::clone(&state),
+            Request::Suggest {
+                id: 10,
+                query: oversized.clone(),
+                limit: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            suggest_resp,
+            Response::Error {
+                code: error_codes::INVALID_PARAMS,
+                ..
+            }
+        ));
+
+        let debian_resp = handle_request(
+            state,
+            Request::DebianSearch {
+                id: 11,
+                query: oversized,
+                limit: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            debian_resp,
+            Response::Error {
+                code: error_codes::INVALID_PARAMS,
+                ..
+            }
+        ));
+        assert!(GLOBAL_METRICS.snapshot().validation_failures >= before + 2);
     }
 }
 

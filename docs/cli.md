@@ -489,6 +489,11 @@ omg why openssl --reverse
 
 Show packages with available updates.
 
+On Fedora, this includes replacement candidates listed by DNF. JSON rows
+identify outgoing builds in `replaces`. For a replacement without a same-name
+update, `current_version` is the first outgoing build's version. Use
+`omg update --check` to see the transaction DNF resolves.
+
 ```bash
 omg outdated [OPTIONS]
 ```
@@ -1169,6 +1174,9 @@ omg tool install ripgrep
 # Install jq
 omg tool install jq
 
+# Install an exact published RubyGems version using the selected OMG Ruby or system Ruby
+omg tool install gem:rake@13.3.1
+
 # List installed tools
 omg tool list
 
@@ -1218,6 +1226,8 @@ and keeps the previous working tool until the replacement passes its checks. npm
 lifecycle scripts are disabled and registry signatures/provenance are audited;
 pip accepts wheels only; Cargo requires the published lockfile; and Go uses the
 public module proxy and checksum database.
+
+Pinned RubyGems installs require an explicit clean decision from the live OMG API for the requested version and all resolved dependencies. OMG verifies each archive against the SHA-256 published by RubyGems and installs the reviewed files into a private gem home. Gems with native build extensions or RubyGems plugins are currently rejected.
 
 Registry-backed managers accept registry package names only. npm GitHub
 shorthands, Git URLs, tarball URLs, and local package paths are rejected so a

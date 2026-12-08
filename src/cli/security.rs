@@ -1464,6 +1464,14 @@ pub async fn export_compliance(
 ) -> Result<()> {
     validate_compliance_export_inputs(framework, period.as_deref(), output)?;
 
+    if !framework.eq_ignore_ascii_case("soc2") {
+        anyhow::bail!(
+            "{} compliance evidence export is not implemented in this build; \
+             only 'soc2' generates evidence files",
+            framework.to_uppercase()
+        );
+    }
+
     println!(
         "{} Generating {} compliance evidence...\n",
         style::runtime("OMG"),
@@ -1586,9 +1594,15 @@ fn parse_eol_timestamp(eol_date: &str) -> Result<jiff::Timestamp> {
 
 /// Check end-of-life status for installed runtimes
 pub fn check_eol(_ctx: &CliContext) -> Result<()> {
+    check_eol_at(jiff::Timestamp::now(), crate::runtimes::probe_version).map(|_| ())
+}
+
+fn check_eol_at(
+    now: jiff::Timestamp,
+    probe_version: impl Fn(&str) -> Option<String>,
+) -> Result<usize> {
     println!("{} Checking runtime EOL status...\n", style::runtime("OMG"));
 
-    let now = jiff::Timestamp::now();
     // Loop-invariant warning window: a runtime within six calendar months of
     // its EOL date counts as "Ending Soon".
     let warning_ts = eol_warning_cutoff(now).context("Failed to compute EOL warning window")?;
@@ -1596,86 +1610,72 @@ pub fn check_eol(_ctx: &CliContext) -> Result<()> {
         "node", "python", "rust", "go", "ruby", "java", "bun", "deno",
     ];
     let mut issues = 0;
+    let mut detected = 0;
+    let mut unknown = 0;
 
     for runtime in &runtimes {
-        if let Some(version) = crate::runtimes::probe_version(runtime) {
+        if let Some(version) = probe_version(runtime) {
+            detected += 1;
             let installed_components = version_components(&version);
-            let mut status = "Active";
-            let mut eol_date_str = "Unknown";
-            let mut is_eol = false;
-            let mut is_warning = false;
+            let Some(entry) = crate::runtimes::eol::find_eol_entry(runtime, &installed_components)
+            else {
+                println!(
+                    "  {} {} v{} - {}",
+                    style::warning("?"),
+                    style::runtime(runtime),
+                    style::version(&version),
+                    style::dim("Support data unavailable"),
+                );
+                unknown += 1;
+                continue;
+            };
+            let eol_date = entry.eol_date;
+            let eol_timestamp = parse_eol_timestamp(eol_date)
+                .with_context(|| format!("Invalid EOL date for {runtime} {version}"))?;
 
-            // Check EOL status using the shared component-prefix matcher.
-            if let Some(entry) =
-                crate::runtimes::eol::find_eol_entry(runtime, &installed_components)
-            {
-                let eol_date = entry.eol_date;
-                eol_date_str = eol_date;
-                let eol_timestamp = parse_eol_timestamp(eol_date).with_context(|| {
-                    format!(
-                        "Invalid EOL date '{eol_date}' for {runtime} {}",
-                        entry
-                            .version_prefix
-                            .iter()
-                            .map(std::string::ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(".")
-                    )
-                })?;
-
-                if now > eol_timestamp {
-                    status = "EOL";
-                    is_eol = true;
-                    issues += 1;
-                } else if warning_ts > eol_timestamp {
-                    status = "Ending Soon";
-                    is_warning = true;
-                    issues += 1;
-                }
-            }
-
-            let status_display = if is_eol {
-                style::error(status)
-            } else if is_warning {
-                style::warning(status)
+            let (marker, status) = if now > eol_timestamp {
+                issues += 1;
+                (style::error("✗"), style::error("EOL"))
+            } else if warning_ts > eol_timestamp {
+                issues += 1;
+                (style::warning("⚠"), style::warning("Ending Soon"))
             } else {
-                style::success(status)
+                (style::success("✓"), style::success("Active"))
             };
 
             println!(
-                "  {} {} v{} - {} (EOL: {})",
-                if is_eol {
-                    style::error("✗")
-                } else if is_warning {
-                    style::warning("⚠")
-                } else {
-                    style::success("✓")
-                },
+                "  {marker} {} v{} - {status} (EOL: {eol_date})",
                 style::runtime(runtime),
                 style::version(&version),
-                status_display,
-                eol_date_str
             );
         }
     }
 
     println!();
-    if issues == 0 {
+    if detected == 0 {
+        println!("{}", style::dim("No managed runtimes were detected."));
+    } else if issues == 0 && unknown == 0 {
         println!(
             "{} All runtimes are within support period.",
             style::success("✓")
         );
-    } else {
+    } else if issues > 0 {
         println!(
             "{} {} runtime(s) need attention. Consider upgrading to supported versions.",
             style::warning("⚠"),
             issues
         );
     }
+    if unknown > 0 {
+        println!(
+            "{} Support data unavailable for {unknown} runtime(s).",
+            style::warning("?")
+        );
+    }
 
     println!("\n{} Data source: endoflife.date", style::dim("ℹ"));
 
-    Ok(())
+    Ok(issues)
 }
 
 fn print_vulnerability_summary(total: usize, high: usize) {
@@ -2535,6 +2535,16 @@ mod tests {
     }
 
     #[test]
+    fn check_eol_counts_runtimes_ending_within_the_warning_window() -> Result<()> {
+        let node = |runtime: &str| (runtime == "node").then(|| "16.1.0".to_owned());
+
+        assert_eq!(check_eol_at("2022-11-01T00:00:00Z".parse()?, node)?, 0);
+        assert_eq!(check_eol_at("2023-06-01T00:00:00Z".parse()?, node)?, 1);
+        assert_eq!(check_eol_at("2023-10-01T00:00:00Z".parse()?, node)?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn parse_eol_timestamp_accepts_iso_dates() {
         let ts = parse_eol_timestamp("2025-04-30").expect("valid EOL date");
         assert!(ts.as_second() > 0);
@@ -2695,6 +2705,20 @@ mod tests {
                     assert!(!format_finding_severity(sev).is_empty());
                 }
             },
+        );
+    }
+
+    #[tokio::test]
+    async fn export_compliance_rejects_unimplemented_framework_without_creating_dir() {
+        let rel = format!("target/tmp-compliance-test-{}", std::process::id());
+        let ctx = crate::cli::CliContext { json: false };
+        let err = export_compliance("iso27001", None, &rel, &ctx)
+            .await
+            .expect_err("unimplemented framework must fail");
+        assert!(err.to_string().contains("not implemented"));
+        assert!(
+            !std::path::Path::new(&rel).exists(),
+            "output directory must not be created for unimplemented frameworks"
         );
     }
 }

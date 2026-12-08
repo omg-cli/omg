@@ -47,7 +47,6 @@ if [ "$BRANCH_CHECKOUT" = "1" ]; then
             echo ""
             echo "📦 OMG: Environment changed on branch switch"
             echo "   Run 'omg env check' to see differences"
-            echo "   Run 'omg env sync' to synchronize"
             echo ""
         fi
     fi
@@ -65,7 +64,6 @@ if git diff-tree -r --name-only --no-commit-id ORIG_HEAD HEAD 2>/dev/null | grep
     echo ""
     echo "📦 OMG: Environment changed after merge"
     echo "   Run 'omg env check' to see differences"
-    echo "   Run 'omg env sync' to synchronize"
     echo ""
 fi
 
@@ -554,5 +552,11 @@ mod tests {
                 .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied)),
             "production must retain the permission denial: {error:#}"
         );
+    }
+
+    #[test]
+    fn generated_hooks_do_not_suggest_broken_env_sync() {
+        assert!(!POST_CHECKOUT_HOOK.contains("omg env sync"));
+        assert!(!POST_MERGE_HOOK.contains("omg env sync"));
     }
 }

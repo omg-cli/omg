@@ -13,15 +13,22 @@ using it on a new system.
 
 **New to the terminal?** Start with [Getting started](./getting-started.md). It explains the words and shows what you should see after each step. Look up anything unfamiliar in [the glossary](./glossary.md).
 
-**OMG is approaching beta.** Its makers still change how it behaves. Keep your native package tools available, and use a machine you can reinstall while you try out package changes.
+**OMG is in public beta (`v0.2.0`).** Command surfaces, configuration keys, and on-disk formats may still evolve as beta feedback arrives. Keep your native package tools available, and use a machine you can reinstall while you try out package changes.
 
-## Start here
+## Start here (entry-level)
 
 1. [Getting started](./getting-started.md) — a first walkthrough that assumes nothing.
 2. [Installation](./installation.md) — pick the right download and install OMG.
 3. [Quickstart](./quickstart.md) — choose a runtime and run a task in a project you already have. It does not change system packages.
 4. [Cheat sheet](./cheatsheet.md) — the everyday commands on one page.
 5. [FAQ](./faq.md) — short, plain answers to common questions.
+
+## For AI assistants and automated tools
+
+- [Repository `llms.txt`](../llms.txt) — concise structured index of this repository.
+- [Public `llms.txt`](https://getomg.dev/llms.txt) and [`llms-full.txt`](https://getomg.dev/llms-full.txt) — structured index and complete plain-text handbook.
+- [Documentation manifest](https://getomg.dev/docs/manifest.json) and [JSON search](https://getomg.dev/docs/search.json?q=security) — machine-readable section links.
+- [Documentation MCP server](https://getomg.dev/mcp) — Streamable HTTP MCP endpoint for searching and reading OMG docs directly.
 
 ## Find the right guide
 

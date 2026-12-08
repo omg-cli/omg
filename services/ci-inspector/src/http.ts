@@ -3,7 +3,7 @@ import type { ReadableStreamDefaultReader } from "@cloudflare/workers-types/inde
 
 export type InspectionRequest = Pick<Request, "url" | "method"> & {
   headers: Pick<Headers, "get">;
-  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel"> } | null;
+  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> } | null;
 };
 
 export type InspectorResult = { summary: string; model?: string; usage?: unknown };
@@ -53,7 +53,7 @@ export async function readBoundedJson(
       size += chunk.value.byteLength;
 
       if (size > maximumBytes) {
-        await reader.cancel();
+        void reader.cancel().catch(() => undefined);
 
         return { kind: "error", status: 413, error: "Snapshot too large" };
       }
@@ -62,6 +62,8 @@ export async function readBoundedJson(
     }
   } catch {
     return { kind: "error", status: 400, error: "Invalid body" };
+  } finally {
+    reader.releaseLock();
   }
 
   const bytes = new Uint8Array(size);

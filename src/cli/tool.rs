@@ -1,3 +1,5 @@
+mod gem;
+
 use crate::cli::{CliContext, LocalCommandRunner, ToolCommands};
 use anyhow::{Context, Result};
 use console::user_attended;
@@ -81,6 +83,7 @@ fn validate_managed_package(manager: &str, package: &str) -> Result<()> {
     };
     let valid = match manager {
         "npm" => crate::core::security::npm::NpmSpec::parse(package).is_ok(),
+        "gem" => gem::parse_request(package).is_ok(),
         "cargo" => crate::runtimes::cargo_tool::validate_request(package).is_ok(),
         "pip" => crate::runtimes::pip_tool::validate_request(package).is_ok(),
         "pacman" => !package.contains('/') && !package.contains('@') && registry_name(package),
@@ -757,7 +760,7 @@ fn installed_tool_names_in(tools_dir: &Path) -> Result<Vec<String>> {
         }
     }
 
-    for manager in ["cargo", "npm", "pip", "go"] {
+    for manager in ["cargo", "npm", "pip", "go", "gem"] {
         let manager_dir = tools_dir.join(manager);
         let entries = match fs::read_dir(&manager_dir) {
             Ok(entries) => entries,
@@ -842,6 +845,16 @@ pub async fn install(name: &str) -> Result<()> {
         Npm,
         Pip,
         Go,
+    }
+
+    if let Some(request) = name.strip_prefix("gem:") {
+        return gem::install_request(
+            request,
+            get_dirs(),
+            std::sync::Arc::new(crate::core::security::vulnerability::VulnerabilityScanner::new()),
+            crate::runtimes::security::RuntimeSecurity::default(),
+        )
+        .await;
     }
 
     // SECURITY: Validate tool name
@@ -1047,6 +1060,15 @@ fn install_managed_blocking(
                     runtime_security,
                 )?);
             }
+            "gem" => {
+                tool_admission = Some(gem::install(
+                    pkg,
+                    &staging_dir,
+                    tools_dir,
+                    runtime_security,
+                    advisories.as_ref(),
+                )?);
+            }
             "cargo" | "go" | "pip" => {
                 let install = match manager {
                     "cargo" => crate::runtimes::cargo_tool::install_reviewed,
@@ -1063,7 +1085,7 @@ fn install_managed_blocking(
                 )?);
             }
             _ => anyhow::bail!(
-                "Unknown package manager '{manager}'. Supported: npm, cargo, pip, go, pacman"
+                "Unknown package manager '{manager}'. Supported: npm, cargo, pip, go, gem, pacman"
             ),
         }
         if let Some(admission) = &npm_admission {
@@ -1360,10 +1382,13 @@ pub async fn remove(name: &str) -> Result<()> {
         }
     } else {
         candidates.extend(
-            ["cargo", "npm", "pip", "go"]
+            ["cargo", "npm", "pip", "go", "gem"]
                 .into_iter()
                 .map(|manager| (manager, tools_dir.join(manager).join(name))),
         );
+        if name.contains('/') {
+            candidates.push(("npm", tools_dir.join("npm").join(name.replace('/', "__"))));
+        }
     }
 
     let mut found = false;
@@ -1921,7 +1946,11 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     }
 
     #[cfg(unix)]
-    fn prepare_managed_registry_fixture(tools: &Path, runtime: &str, programs: &[(&str, &Path)]) {
+    pub(super) fn prepare_managed_registry_fixture(
+        tools: &Path,
+        runtime: &str,
+        programs: &[(&str, &Path)],
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
         let versions = tools.parent().unwrap().join("versions").join(runtime);
         let version = versions.join("1.78.0");
@@ -1981,6 +2010,17 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
             serde_json::to_vec(&lock).unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sources_without_gem_coverage_cannot_authorize_gems() {
+        use crate::core::security::vulnerability::VulnerabilitySource as _;
+        assert!(
+            TestNpmAdvisories::default()
+                .require_clean_gems(&[("fixture".into(), "1".into())])
+                .await
+                .is_err()
+        );
     }
 
     #[derive(Default)]
@@ -3396,5 +3436,30 @@ esac
                 output.stdout
             );
         }
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn remove_handles_scoped_npm_package_storage_dir() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scoped_dir = dir.path().join("tools/npm/@acme__cli");
+        fs::create_dir_all(&scoped_dir).expect("create scoped npm dir");
+        let data_dir = dir.path().to_path_buf();
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(data_dir.as_os_str())),
+            ],
+            || {
+                tokio::runtime::Runtime::new()
+                    .expect("tokio runtime")
+                    .block_on(remove("@acme/cli"))
+                    .expect("scoped npm tool stored as @acme__cli must be removable");
+            },
+        );
+        assert!(
+            !scoped_dir.exists(),
+            "scoped npm install directory must be deleted"
+        );
     }
 }

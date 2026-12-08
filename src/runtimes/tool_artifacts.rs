@@ -114,6 +114,18 @@ pub(crate) fn run_with_timeout(
     )
 }
 
+/// Async wrapper around [`run_with_timeout`] so blocking subprocess waits never
+/// stall a Tokio runtime worker thread.
+pub(crate) async fn run_with_timeout_async(
+    command: Command,
+    phase: &'static str,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || run_with_timeout(command, phase, timeout))
+        .await
+        .with_context(|| format!("{phase} task failed"))?
+}
+
 fn run_owned(
     mut command: Command,
     phase: &str,
@@ -240,7 +252,6 @@ fn run_owned(
             !exceeded.load(Ordering::Acquire),
             "{phase} exceeded the bounded output allowance"
         );
-        ensure!(Instant::now() < deadline, "{phase} exceeded its deadline");
         ensure!(
             status?.success(),
             "{phase} failed: {}",
@@ -1550,6 +1561,44 @@ esac
                 b"previous reviewed tool"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_with_timeout_async_does_not_block_tokio_worker() -> Result<()> {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 0.15; printf ok"]);
+
+        let tick_before_exit = std::sync::Arc::new(AtomicBool::new(false));
+        let completed = std::sync::Arc::new(AtomicBool::new(false));
+        let tick_flag = std::sync::Arc::clone(&tick_before_exit);
+        let done_flag = std::sync::Arc::clone(&completed);
+
+        let (output, ()) = tokio::join!(
+            async {
+                let out = run_with_timeout_async(
+                    command,
+                    "async subprocess probe",
+                    Duration::from_secs(5),
+                )
+                .await;
+                done_flag.store(true, Ordering::Release);
+                out
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if !completed.load(Ordering::Acquire) {
+                    tick_flag.store(true, Ordering::Release);
+                }
+            }
+        );
+
+        assert_eq!(output?, b"ok");
+        assert!(
+            tick_before_exit.load(Ordering::Acquire),
+            "sibling Tokio task must make progress while subprocess runs"
+        );
         Ok(())
     }
 }
