@@ -8,12 +8,12 @@
     "build": "wrangler deploy --dry-run --outdir dist"
   },
   "dependencies": {
-    "@ai-sdk/provider": "4.0.35",
-    "@opencode/plugin": "2.2.5",
+    "@ai-sdk/provider": "4.0.36",
+    "@opencode/plugin": "2.2.6",
     "@opencode/schema": "2.2.6",
-    "@opencode/sdk": "2.2.5",
-    "agents": "0.32.0",
-    "effect": "4.0.6",
+    "@opencode/sdk": "2.2.6",
+    "agents": "0.33.0",
+    "effect": "4.1.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
