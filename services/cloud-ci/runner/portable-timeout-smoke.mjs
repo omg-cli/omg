@@ -8,7 +8,9 @@ if (process.platform !== "linux" || process.getuid() !== 0)
     throw new Error("Portable timeout smoke requires the disposable Linux root sandbox");
 
 const root = mkdtempSync(path.join(os.tmpdir(), "omg-portable-timeout-smoke-"));
+
 const workspace = path.join(root, "workspace");
+
 const home = path.join(root, "home");
 
 try {
@@ -20,6 +22,7 @@ try {
     chownSync(path.join(home, "tmp"), 10001, 10001);
 
     let sourceChecks = 0;
+
     const context = {
         workspace,
         home,
@@ -29,9 +32,11 @@ try {
     };
 
     const slash = String.fromCharCode(92);
+
     const octal = Array.from({ length: 32 }, (_, index) =>
         `${slash}${index.toString(8).padStart(3, "0")}`,
     ).join("");
+
     const controls = `printf '${octal}${slash}177'; `;
     const script = `${controls}printf '%s' 'Unicode-é-😀-𝄞-終'; printf 'OMG_STDOUT_MARKER${slash}n'; printf 'OMG_STDERR_MARKER${slash}n' >&2; sleep 30`;
     const longLabel = `timeout-smoke-${'é'.repeat(2000)}`;
@@ -73,6 +78,7 @@ try {
         timeoutMs: 10000,
         label: "cleanup-smoke",
     });
+
     assert.equal(cleanup.exitCode, 0, "candidate process group survived the timeout");
     assert.equal(sourceChecks, 2, "assertSource must run on every exit");
     console.log("Portable timeout diagnostics and candidate cleanup verified");

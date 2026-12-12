@@ -141,7 +141,8 @@ TODO-mise-removal.md
 piolium/
 
 # ---- Audit run artifacts ----
-# Dated CI export directories carry guest serial logs, controller logs and
-# host runner paths. Ignore only the run directories so the first-class audit
+# Keep generated workflow evidence out of commits. The reviewed
 # record (.audit/deep-audit.tsv) stays committable.
 /.audit/run-*/
+/.audit/ai-review/
+/.audit/dependency-proof/

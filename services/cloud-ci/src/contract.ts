@@ -35,6 +35,7 @@ const startSchema = z
 
         if (request.testAudit) return !verification && Number.isSafeInteger(Number(request.runId)) &&
             request.testAudit.proposal.baseSha === request.sha && request.ref === "refs/heads/main";
+
         if (!verification) return true;
 
         return (
@@ -84,6 +85,7 @@ export const receiptKey = (request: StartRequest) =>
     `receipts/${request.runId}-${request.attempt}/${request.sha}${verificationSuffix(request)}.json`;
 
 export const requestKey = (id: string) => `runs/${id}/request.json`;
+
 export const terminalSuccess = (status: string) => status === "complete";
 
 const regressionEvidence = {
@@ -162,7 +164,9 @@ export function parseVerificationEvidence(
     const testChange = verification.proposal.changes.find(
         (change) => change.path === verification.regression.path,
     );
+
     const sourceLine = testChange?.newContent.split(/\r?\n/)[evidence.baseline.assertionLine - 1];
+
     if (
         !testChange ||
         !sourceLine ||

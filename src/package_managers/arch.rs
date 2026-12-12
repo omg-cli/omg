@@ -636,16 +636,12 @@ impl PackageManager for ArchPackageManager {
                 crate::core::paths::pacman_conf_path(),
             )
             .map_or(0, |config| config.repos.len());
-            let sync_elapsed = sync_start.elapsed();
             let detail = if repo_count > 0 {
-                format!(
-                    "{repo_count} repositories in {:.2}s",
-                    sync_elapsed.as_secs_f64()
-                )
+                format!("{repo_count} repositories")
             } else {
-                format!("in {:.2}s", sync_elapsed.as_secs_f64())
+                "package catalogs".to_string()
             };
-            crate::cli::modern_ui::print_finished_step("Synced", &detail);
+            crate::cli::modern_ui::print_timed_step("Synced", &detail, sync_start.elapsed());
             Ok(())
         })
     }

@@ -8,6 +8,7 @@ use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
 use super::protocol::{DetailedPackageInfo, PackageInfo, StatusResult};
+use super::status_policy::ReportedScan;
 #[cfg(feature = "fedora")]
 use crate::package_managers::InstalledCatalogObservation;
 
@@ -94,6 +95,8 @@ fn build_detailed_cache(max_bytes: u64, ttl: Duration) -> Cache<String, Arc<Deta
 #[derive(Clone)]
 struct CachedStatus {
     result: Arc<StatusResult>,
+    published_at: tokio::time::Instant,
+    scan: Option<Arc<ReportedScan>>,
     #[cfg(feature = "fedora")]
     rpm_observation: Option<Arc<dyn InstalledCatalogObservation>>,
 }
@@ -146,7 +149,9 @@ impl PackageCache {
             info_miss_cache: build_cache(capacity, ttl),
             max_size,
             status_ttl,
-            system_status: build_cache(1, status_ttl),
+            // Counts expire independently. Keep the scan until its next
+            // scheduled refresh without extending the lifetime of the counts.
+            system_status: build_cache(1, status_ttl.max(super::server::STATUS_REFRESH_INTERVAL)),
             explicit_packages: build_cache(1, status_ttl),
             explicit_count: build_cache(1, status_ttl),
         }
@@ -161,14 +166,26 @@ impl PackageCache {
     #[inline]
     #[must_use]
     pub fn get_status(&self) -> Option<Arc<StatusResult>> {
-        self.system_status.get(KEY_STATUS).map(|entry| entry.result)
+        let entry = self.system_status.get(KEY_STATUS)?;
+        (entry.published_at.elapsed() < self.status_ttl).then_some(entry.result)
+    }
+
+    fn scan_entry(&self) -> Option<CachedStatus> {
+        let entry = self.system_status.get(KEY_STATUS)?;
+        (!self.status_ttl.is_zero()
+            && entry.published_at.elapsed() < super::server::STATUS_REFRESH_INTERVAL)
+            .then_some(entry)
+    }
+
+    pub(super) fn recent_scan(&self) -> Option<Arc<ReportedScan>> {
+        self.scan_entry()?.scan
     }
 
     #[cfg(feature = "fedora")]
     pub(super) fn observed_status(
         &self,
     ) -> Option<(Arc<StatusResult>, Arc<dyn InstalledCatalogObservation>)> {
-        let entry = self.system_status.get(KEY_STATUS)?;
+        let entry = self.scan_entry()?;
         Some((entry.result, entry.rpm_observation?))
     }
 
@@ -177,8 +194,18 @@ impl PackageCache {
     /// Also refreshes the explicit-count cache: both values belong to the
     /// same status-refresh epoch and are published together by the worker.
     pub fn update_status(&self, result: Arc<StatusResult>) {
+        self.update_status_with_scan(result, None);
+    }
+
+    pub(super) fn update_status_with_scan(
+        &self,
+        result: Arc<StatusResult>,
+        scan: Option<ReportedScan>,
+    ) {
         self.store_status(CachedStatus {
             result,
+            published_at: tokio::time::Instant::now(),
+            scan: scan.map(Arc::new),
             #[cfg(feature = "fedora")]
             rpm_observation: None,
         });
@@ -192,11 +219,16 @@ impl PackageCache {
     ) {
         self.store_status(CachedStatus {
             result,
+            published_at: tokio::time::Instant::now(),
+            scan: None,
             rpm_observation: Some(rpm_observation),
         });
     }
 
     fn store_status(&self, entry: CachedStatus) {
+        if self.status_ttl.is_zero() {
+            return;
+        }
         // A status refresh and an explicit-list refresh are separate backend
         // reads. Invalidate the old list before publishing the new count so
         // callers cannot observe values from different refresh epochs.
@@ -285,8 +317,15 @@ impl PackageCache {
         }
     }
 
-    /// Clear the entire cache
+    /// Clear every sub-cache and finish pending maintenance before returning.
     pub fn clear(&self) {
+        self.invalidate_all();
+        self.sync();
+    }
+
+    /// Moka immediately hides all entries at or before its invalidation time.
+    /// Reclamation can wait for regular maintenance or the next stats request.
+    pub(super) fn invalidate_all(&self) {
         self.cache.invalidate_all();
         self.debian_cache.invalidate_all();
         self.detailed_cache.invalidate_all();
@@ -294,7 +333,6 @@ impl PackageCache {
         self.system_status.invalidate_all();
         self.explicit_packages.invalidate_all();
         self.explicit_count.invalidate_all();
-        self.sync();
     }
 
     /// Sync pending cache operations

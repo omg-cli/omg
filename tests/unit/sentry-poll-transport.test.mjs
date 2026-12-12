@@ -5,8 +5,11 @@ import { collectRuntimeSources } from "../../scripts/sentry-review-input.mjs";
 import { runReviewFlow } from "../../scripts/ai-review-flow.mjs";
 
 const sha = "a".repeat(40);
+
 const reviewRef = { runId: "123", attempt: "1", sha, controllerRevision: "e".repeat(40) };
+
 const content = "pub fn value() -> u8 { 1 }\n";
+
 const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0`).update(content).digest("hex");
 
 function eventPayload(eventId) {
@@ -24,15 +27,20 @@ function githubSource(onRequest = () => {}, activeReview, onMetadata = () => {})
   return { async request(_method, route) {
     if (activeReview && route === `/repos/omg-cli/omg/actions/runs/${activeReview.runId}/attempts/${activeReview.attempt}`) {
       onMetadata();
+
       return { id: Number(activeReview.runId), run_attempt: Number(activeReview.attempt), status: "in_progress",
         repository: { full_name: "omg-cli/omg" }, path: ".github/workflows/ai-review.yml",
         head_branch: "main", head_sha: activeReview.sha };
     }
+
     onRequest();
+
     if (route.endsWith(`/git/commits/${sha}`)) return { tree: { sha: "f".repeat(40) } };
+
     if (route.includes("/git/trees/")) return { truncated: false, tree: [{
       path: "src/value.rs", mode: "100644", type: "blob", sha: blobSha, size: Buffer.byteLength(content),
     }] };
+
     if (route.endsWith(`/git/blobs/${blobSha}`)) return { encoding: "base64", content: Buffer.from(content).toString("base64") };
     throw new Error("Unexpected GitHub source route");
   } };
@@ -50,8 +58,10 @@ test("actual signed intake, durable poll and helper reservation move past stale 
   expect((await server.signedSend(eventPayload(secondId))).status).toBe(202);
   let sourceCalls = 0;
   let metadataCalls = 0;
+
   const options = { ...server, sha, reviewRef,
     github: githubSource(() => { sourceCalls++; }, activeReview, () => { metadataCalls++; }) };
+
   const held = await collectRuntimeSources(options);
   expect(held.replayRef).toEqual(activeReview);
   expect(sourceCalls).toBe(0);
@@ -92,11 +102,13 @@ test("an exact completed pre-inference format block can be reclaimed without del
   const server = runtimeServer();
   const eventId = "b".repeat(32);
   await server.signedSend(eventPayload(eventId));
+
   const blocked = await runReviewFlow({ target: { branch: "main", sha, publish: true, range: { kind: "runtime" } }, io: {
     head: async () => sha,
     collect: (_sha, _branch, _range, options) => collectRuntimeSources({ ...server, github: githubSource(), sha, reviewRef, ...options }),
     format: async () => ({ status: "blocked", reason: "formatting unavailable" }),
   } });
+
   expect(blocked.runtimeEvents).toHaveLength(1);
   expect(blocked.modelInferencePerformed).toBe(false);
   blocked.controllerRevision = reviewRef.controllerRevision;
@@ -105,14 +117,18 @@ test("an exact completed pre-inference format block can be reclaimed without del
   const originalRecord = server.objects.get("reviews/123-1/review.json");
   const source = githubSource();
   let metadataCalls = 0;
+
   const github = { request: (method, route) => {
     if (route === "/repos/omg-cli/omg/actions/runs/123/attempts/1") {
       metadataCalls++;
+
       return Promise.resolve({ id: 123, run_attempt: 1, status: "completed", conclusion: "success",
         repository: { full_name: "omg-cli/omg" }, path: ".github/workflows/ai-review.yml", head_branch: "main", head_sha: sha });
     }
+
     return source.request(method, route);
   } };
+
   const nextRef = { ...reviewRef, runId: "124" };
   const recovered = await collectRuntimeSources({ ...server, github, sha, reviewRef: nextRef });
   expect(metadataCalls).toBe(1);
@@ -133,10 +149,12 @@ test("a source-provider crash leaves a real reservation that another run cannot 
   const nextOwner = { ...reviewRef, runId: "124" };
   let metadataCalls = 0;
   let sourceCalls = 0;
+
   const retry = await collectRuntimeSources({ ...options, reviewRef: nextOwner,
     github: githubSource(() => { sourceCalls++; throw new Error("Must not re-infer or read source for another active owner"); },
       reviewRef, () => { metadataCalls++; }),
   });
+
   expect(metadataCalls).toBe(1);
   expect(sourceCalls).toBe(0);
   expect(retry.replayRef).toEqual(reviewRef);

@@ -7,6 +7,7 @@ Utility scripts for development, testing, and CI of the OMG project.
 | Script | Purpose | Usage |
 | -------- | --------- | ------- |
 | `check-perf-regression.py` | Verify no performance regressions | `python3 scripts/check-perf-regression.py` |
+| `check-cli-service.py` | Check live signed-out team API responses, same-site login and installer parity without following redirects or sending credentials | `python3 scripts/check-cli-service.py` |
 | `check-docs-alignment.py` | Fail when docs name a command or option the parser does not have | `python3 scripts/check-docs-alignment.py .` |
 | `generate-benchmark-chart.py` | Create benchmark visualizations | `python3 scripts/generate-benchmark-chart.py` |
 | `extract-release-notes.sh` | Extract release notes for GitHub releases | `./scripts/extract-release-notes.sh` |
@@ -269,7 +270,10 @@ shadow mode and uploads per-case evidence even on failure.
 
 Run all five supported x86_64 guest baselines sequentially. The profiles use Arch
 20260901, Debian 12 Bookworm, Debian 13 Trixie, Ubuntu 24.04, and Fedora 44. Each
-image has a pinned checksum. Pass the image policy to require publisher verification.
+image must match the pinned digest and pass the publisher policy in
+`tests/qemu-image-provenance/manifest.json` before QEMU parses it.
+Use `--image-policy` to select another reviewed manifest. The policy records
+which Debian images use the unsigned checksum exception.
 Fedora also requires the checked SQLite supply described in `docs/qemu-local.md`.
 
 ```bash
@@ -285,8 +289,8 @@ artifact-specific evidence before treating a five-guest result as a release
 qualification.
 
 Requirements are local Docker access, `/dev/kvm` available to the controller,
-`jq`, and GNU coreutils. Benchmarks also require host Python 3 for bounded sample
-validation. Published downloads also require `gh`. Docker validates
+`jq`, GNU coreutils, Python 3 and `gpgv` for signed images.
+Published downloads also require `gh`. Docker validates
 device access. The script does not compile software or install host packages. Prebuilt
 QEMU and SSH tools run inside disposable Debian controllers. Each controller has
 two CPUs and a 3 GiB memory limit. Each guest has two vCPUs and 1536 MiB RAM.

@@ -50,6 +50,15 @@ pub struct PackageChange {
 impl PackageChange {
     #[must_use]
     pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        // Only APT's restore_with_history records an architecture on a
+        // rollback install. Arch and older rollback records omit it.
+        let apt_restore =
+            self.source == "rollback" && self.old_version.is_none() && self.new_version.is_some();
+        if let Some(arch) = self.architecture.as_deref()
+            && (matches!(self.source.as_str(), "apt" | "apt-pure") || apt_restore)
+        {
+            return std::borrow::Cow::Owned(format!("{}:{arch}", self.name));
+        }
         crate::package_managers::types::qualified_package_name(
             &self.name,
             self.architecture.as_deref(),
@@ -1138,6 +1147,50 @@ mod tests {
                 entry.is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
             }));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn history_display_uses_native_architecture_without_changing_json() -> Result<()> {
+        for (source, arch, expected) in [
+            ("apt", "i386", "lib.example:i386"),
+            ("apt", "amd64", "lib.example:amd64"),
+            ("apt", "all", "lib.example:all"),
+            ("apt-pure", "amd64", "lib.example:amd64"),
+            ("dnf", "i386", "lib.example.i386"),
+            ("dnf", "x86_64", "lib.example.x86_64"),
+            ("other", "amd64", "lib.example.amd64"),
+        ] {
+            let stored = serde_json::json!({
+                "name": "lib.example",
+                "architecture": arch,
+                "old_version": "2:1.0-1",
+                "new_version": null,
+                "source": source,
+            });
+            let change: PackageChange = serde_json::from_value(stored.clone())?;
+            assert_eq!(change.display_name(), expected, "{source}");
+            assert_eq!(serde_json::to_value(&change)?, stored);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_architecture_qualified_rollback_installs_use_apt_display() -> Result<()> {
+        let legacy = serde_json::json!({
+            "name": "library",
+            "old_version": null,
+            "new_version": "1.0-1",
+            "source": "rollback",
+        });
+        let mut change: PackageChange = serde_json::from_value(legacy.clone())?;
+        assert_eq!(change.display_name(), "library");
+        assert_eq!(serde_json::to_value(&change)?, legacy);
+
+        change.architecture = Some("i386".into());
+        assert_eq!(change.display_name(), "library:i386");
+        change.old_version = Some("2.0-1".into());
+        assert_eq!(change.display_name(), "library.i386");
         Ok(())
     }
 

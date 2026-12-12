@@ -5,19 +5,21 @@
 # Canonical source: this file. The omg-web production copy must remain byte-identical.
 #
 # Usage:
-#   curl -fsSL https://getomg.xyz/install.sh | bash
+#   curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
+#   less omg-install.sh
+#   bash omg-install.sh
 #
-# Options (set before piping to bash):
+# Options (set before running the script):
 #   OMG_NO_TELEMETRY=1  - Disable anonymous telemetry (no prompt)
 #   OMG_SKIP_SHELL=1    - Skip shell integration
 #   OMG_VERSION=v0.1.224 - Install specific version
 #
 # Uninstall:
-#   curl -fsSL https://... | bash -s -- --uninstall
+#   bash omg-install.sh --uninstall
 # (removes binaries and shell integration; rc files are backed up first)
 #
 # Example with no telemetry:
-#   curl -fsSL https://... | OMG_NO_TELEMETRY=1 bash
+#   OMG_NO_TELEMETRY=1 bash omg-install.sh
 #
 
 set -uo pipefail

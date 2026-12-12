@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 
 export const unitReportPath = "/tmp/omg-ci-unit-evidence/report.xml";
+
 export const unitReportLimit = 20_000_000;
 
 export function candidateReportStatus(info) {
@@ -36,6 +37,7 @@ export function cleanupUnitReportEvidence(
                 );
             }
         }
+
     if (removeReport) {
         try {
             remove(unitReportPath, { force: true });

@@ -171,8 +171,8 @@ pub async fn use_version(runtime: &str, version: Option<&str>) -> Result<()> {
     select_version(runtime, version, false).await
 }
 
-/// Restore saved state without refreshing an already-installed PHP channel.
-/// Explicit `use` retains PHP's documented rolling-channel refresh behavior.
+/// Restore saved state without refreshing an installed PHP or Rust channel.
+/// Explicit `use` still refreshes rolling channels.
 pub(crate) async fn restore_version(runtime: &str, version: &str) -> Result<()> {
     select_version(runtime, Some(version), true).await
 }
@@ -209,8 +209,12 @@ async fn select_version(runtime: &str, version: Option<&str>, restoring: bool) -
             install_or_use(&PythonManager::new(), strip_version_prefix(&version)).await?;
         }
         "rust" => {
-            // Rust manager handles toolchains internally; always delegates to install
-            RustManager::new().install(&version).await?;
+            let manager = RustManager::new();
+            if restoring {
+                manager.restore(&version).await?;
+            } else {
+                manager.install(&version).await?;
+            }
         }
         "go" => {
             install_or_use(&GoManager::new(), strip_version_prefix(&version)).await?;

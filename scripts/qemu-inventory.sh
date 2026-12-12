@@ -850,7 +850,15 @@ native_installed_version() {
 native_installed_identity() {
   local distro=$1 package=$2 output
   case "$distro" in
-    arch|debian|debian-trixie|ubuntu) printf '%s\n' "$package" ;;
+    arch) printf '%s\n' "$package" ;;
+    debian|debian-trixie|ubuntu)
+      output=$(dpkg-query -W '-f=${Status}\t${Package}\t${Architecture}\n' "$package") || return $?
+      printf '%s\n' "$output" | awk -F '\t' -v name="$package" '
+        NR != 1 || NF != 3 || $1 != "install ok installed" ||
+          ($2 != name && ($2 ":" $3) != name) || $3 !~ /^[a-z0-9][a-z0-9-]*$/ { invalid = 1 }
+        { identity = $2 ":" $3 }
+        END { if (NR != 1 || invalid) exit 1; print identity }
+      ' ;;
     fedora)
       output=$(rpm -q --qf '%{NAME}\t%{ARCH}\n' "$package") || return $?
       printf '%s\n' "$output" | awk -F '\t' -v name="$package" '
@@ -871,7 +879,7 @@ check_native_remove_preview() {
       else if (in_list && $1 "." $2 == identity) {
         found++;
         sub(/^0:/, "", $3);
-        if (NF < 5 || $3 != version) invalid = 1;
+        if (NF < 5 || ($3 "") != (version "")) invalid = 1;
       }
       next;
     }
@@ -879,7 +887,7 @@ check_native_remove_preview() {
     /No changes made \(dry run\)/ { in_list = 0 }
     in_list && $1 == "✗" && $2 == identity {
       found++;
-      if ($3 != version) invalid = 1;
+      if (($3 "") != (version "")) invalid = 1;
       if (distro == "arch") {
         if (NF != 5 || $4 !~ /^\([0-9]+\.[0-9][0-9]$/ || $5 != "MB)") invalid = 1;
       } else if (NF != 3) invalid = 1;

@@ -14,6 +14,7 @@ export default {async fetch(request,env){
  },new AbortController().signal);
  return Response.json({result});
 }};`;
+
   const built = await Bun.build({
     entrypoints: ["fixture:entry"],
     plugins: [{ name: "service binding fixture", setup(build) {
@@ -22,11 +23,14 @@ export default {async fetch(request,env){
     } }],
     target: "browser", external: ["node:*", "cloudflare:*"],
   });
+
   expect(built.success, built.logs.join("\n")).toBe(true);
+
   const backend = `export default {fetch(request){
  if(request.headers.get('authorization')==='Bearer fixture-redirect')return new Response(null,{status:302,headers:{location:'https://must-not-follow.invalid/'}});
  return Response.json({id:'cl-123-1-'+'a'.repeat(40),sha:'a'.repeat(40),status:'running'});
 }};`;
+
   const program = `import {createRequire} from 'node:module';
 const require=createRequire(${JSON.stringify(new URL("../node_modules/wrangler/package.json", import.meta.url).href)});
 const {Miniflare,convertV4MiniflareOptions}=require('miniflare');
@@ -35,12 +39,15 @@ const mf=new Miniflare(convertV4MiniflareOptions({workers:[
  {name:'backend',modules:true,compatibilityDate:'2026-10-20',script:${JSON.stringify(backend)}}
 ]}));
 try{const results=[];for(const mode of ['ok','redirect']){const response=await mf.dispatchFetch('https://fixture.invalid/'+mode);if(!response.ok)throw new Error('Fixture request failed: '+response.status);results.push(await response.json());}console.log(JSON.stringify(results));}finally{await mf.dispose();}`;
+
   const child = Bun.spawn(["node", "--input-type=module", "-"], {
     stdin: new TextEncoder().encode(program), stdout: "pipe", stderr: "pipe", timeout: 25000, killSignal: "SIGKILL",
   });
+
   const [code, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ]);
+
   expect(code, stderr).toBe(0);
   const [normal, redirect] = JSON.parse(stdout);
   expect(normal.result.status, JSON.stringify(normal)).toBe("pending");

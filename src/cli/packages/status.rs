@@ -22,6 +22,8 @@ struct StatusJson {
     explicit_packages: usize,
     orphan_packages: usize,
     updates_available: usize,
+    updates_checked: bool,
+    orphans_checked: bool,
     updates_and_orphans_checked: bool,
     query_time_ms: f64,
 }
@@ -72,23 +74,32 @@ async fn status_json(fast: bool) -> Result<()> {
         Some(counts) => counts,
         None => get_package_manager()?.get_status_details(fast).await?,
     };
-    let updates_and_orphans_checked = counts.maintenance.is_some();
-    let (total, explicit, orphans, updates) = counts.into_counts();
-
-    let status = StatusJson {
-        total_packages: total,
-        explicit_packages: explicit,
-        orphan_packages: orphans,
-        updates_available: updates,
-        updates_and_orphans_checked,
-        query_time_ms: start.elapsed().as_secs_f64() * 1000.0,
-    };
+    let status = StatusJson::from_counts(counts, start.elapsed());
 
     let json_str =
         serde_json::to_string_pretty(&status).context("Failed to serialize status as JSON")?;
     println!("{json_str}");
 
     Ok(())
+}
+
+impl StatusJson {
+    fn from_counts(counts: PackageStatus, elapsed: std::time::Duration) -> Self {
+        let updates_checked = counts.updates.is_some();
+        let orphans_checked = counts.orphans.is_some();
+        let (total_packages, explicit_packages, orphan_packages, updates_available) =
+            counts.into_counts();
+        Self {
+            total_packages,
+            explicit_packages,
+            orphan_packages,
+            updates_available,
+            updates_checked,
+            orphans_checked,
+            updates_and_orphans_checked: updates_checked && orphans_checked,
+            query_time_ms: elapsed.as_secs_f64() * 1000.0,
+        }
+    }
 }
 
 #[cfg(all(unix, feature = "fedora"))]
@@ -101,6 +112,15 @@ pub(crate) fn uses_fedora_status() -> bool {
 
 #[cfg(unix)]
 async fn query_daemon_status() -> Option<StatusResult> {
+    // Daemon status carries only numeric counts. Homebrew cannot certify
+    // an orphan count from its installed-package inventory.
+    #[cfg(target_os = "macos")]
+    if matches!(
+        crate::package_managers::resolve_backend(),
+        Ok(crate::package_managers::Backend::MacOS)
+    ) {
+        return None;
+    }
     #[cfg(feature = "fedora")]
     if uses_fedora_status() {
         return None;
@@ -249,4 +269,32 @@ fn write_status_report(report: &StatusData) -> Result<()> {
 
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_json_distinguishes_partial_checks_from_measured_zero() -> Result<()> {
+        for (orphans, updates) in [(None, Some(0)), (Some(0), Some(0)), (None, None)] {
+            let counts = PackageStatus {
+                total: 4,
+                explicit: 2,
+                orphans,
+                updates,
+            };
+            let json =
+                serde_json::to_value(StatusJson::from_counts(counts, std::time::Duration::ZERO))?;
+            assert_eq!(json["orphan_packages"], 0);
+            assert_eq!(json["updates_available"], 0);
+            assert_eq!(json["orphans_checked"], orphans.is_some());
+            assert_eq!(json["updates_checked"], updates.is_some());
+            assert_eq!(
+                json["updates_and_orphans_checked"],
+                orphans.is_some() && updates.is_some()
+            );
+        }
+        Ok(())
+    }
 }

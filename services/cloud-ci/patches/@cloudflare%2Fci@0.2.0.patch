@@ -1,32 +1,87 @@
 diff --git a/package.json b/package.json
+index 09a0ddc..b03c0e7 100644
 --- a/package.json
 +++ b/package.json
-@@ -42,0 +43,4 @@
+@@ -38,10 +38,14 @@
+       "import": "./src/worker.ts"
+     },
+     "./worker/source-control": {
+       "types": "./src/worker-source-control.ts",
+       "import": "./src/worker-source-control.ts"
 +    },
 +    "./runner-id": {
 +      "types": "./src/ci/runners/runner-id.ts",
 +      "import": "./src/ci/runners/runner-id.ts"
+     }
+   },
+   "scripts": {
+     "build": "tsc --noEmit",
+     "lint": "oxlint",
 diff --git a/src/artifacts/source-control.ts b/src/artifacts/source-control.ts
+index 481724b..fa36190 100644
 --- a/src/artifacts/source-control.ts
 +++ b/src/artifacts/source-control.ts
-@@ -3,0 +4 @@
+@@ -1,8 +1,9 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
 +import { rpcData } from '../shared/rpc-data';
-@@ -34 +35 @@
+ import type { CloudflareArtifacts } from '../pipeline';
+ import type { SourceControlRepositoryFilter } from '../source-control-adapter';
+ import type { Bindings } from '../env';
+ import {
+   matchSourceControlTreeBlobs,
+@@ -29,11 +30,11 @@ type ArtifactsTreeEntry = {
+   mode: string;
+   hash: string;
+   type: 'blob' | 'tree' | 'commit';
+ };
+ type ArtifactsCommit = { treeHash: string };
 -type ArtifactsRepoReader = {
 +type ArtifactsRepoReader = Disposable & {
-@@ -89,4 +90 @@
+   readCommit(hash: string): Promise<ArtifactsCommit | null>;
+   readTree(hash: string): Promise<ArtifactsTreeEntry[] | null>;
+ };
+
+ export class CloudflareArtifactsSourceControlProvider extends SourceControlProvider<CloudflareArtifacts> {
+@@ -84,16 +85,13 @@ export class CloudflareArtifactsSourceControlProvider extends SourceControlProvi
+   async listTreeBlobs(
+     source: SourceControlSource,
+     paths: string[]
+   ): Promise<SourceControlTreeBlob[] | null> {
+     const namespace = this.assertNamespace(source);
 -    const repo = (await this.getRepo(
 -      namespace,
 -      source.repo
 -    )) as unknown as ArtifactsRepoReader;
 +    using repo = (await this.getRepo(namespace, source.repo)) as unknown as ArtifactsRepoReader;
-@@ -94 +92 @@
+     try {
 -      const commit = await repo.readCommit(source.sha);
 +      const commit = rpcData(await repo.readCommit(source.sha));
-@@ -112 +110 @@
+       if (!commit) {
+         throw new Error(`Artifacts commit not found: ${source.sha}`);
+       }
+       const tree = await this.walkTree(repo, commit.treeHash, '');
+       return matchSourceControlTreeBlobs(tree, paths);
+@@ -107,11 +105,11 @@ export class CloudflareArtifactsSourceControlProvider extends SourceControlProvi
+   private async walkTree(
+     repo: ArtifactsRepoReader,
+     treeHash: string,
+     prefix: string
+   ): Promise<SourceControlTreeBlob[]> {
 -    const entries = await repo.readTree(treeHash);
 +    const entries = rpcData(await repo.readTree(treeHash));
-@@ -147,5 +145,9 @@
+     if (!entries) {
+       throw new Error(
+         `Artifacts tree not found: ${treeHash} at ${prefix || '/'}`
+       );
+     }
+@@ -142,15 +140,19 @@ export class CloudflareArtifactsSourceControlProvider extends SourceControlProvi
+     source: SourceControlSource,
+     scope: 'read' | 'write' = 'read'
+   ) {
+     const namespace = this.assertNamespace(source);
+     const repo = await this.getRepo(namespace, source.repo);
 -    const token = await repo.createToken(scope, SOURCE_TOKEN_TTL_SECONDS);
 -    return {
 -      remote: this.repoRemote(namespace, source.repo),
@@ -41,31 +96,92 @@ diff --git a/src/artifacts/source-control.ts b/src/artifacts/source-control.ts
 +        if (typeof dispose === 'function') dispose.call(repo);
 +      }
 +    }
+   }
+
+   private assertNamespace(source: SourceControlSource) {
+     const namespace = parseProviderData(source.providerData).namespace;
+     if (namespace !== source.owner) {
 diff --git a/src/ci/cache.ts b/src/ci/cache.ts
+index 433f19c..a87b992 100644
 --- a/src/ci/cache.ts
 +++ b/src/ci/cache.ts
-@@ -227,0 +228 @@
+@@ -223,17 +223,19 @@ async function readBackupMetadata(
+   backupId: string
+ ): Promise<{ createdAt: string; sizeBytes: number } | null> {
+   const meta = await env.BACKUP_BUCKET.get(
+     `${BACKUP_PREFIX}/${backupId}/${BACKUP_META}`
+   );
 +  console.log('[cache] metadata get acknowledged', { backupId, present: meta !== null });
-@@ -234,0 +236 @@
+   if (!meta) {
+     console.log('[cache] backup meta.json missing', { backupId });
+     return null;
+   }
+   let value: unknown;
+   try {
+     value = await meta.json<unknown>();
 +    console.log('[cache] metadata body acknowledged', { backupId });
-@@ -266,0 +269 @@
+   } catch (error) {
+     console.log('[cache] backup metadata unreadable', {
+       backupId,
+       error: error instanceof Error ? error.message : String(error),
+     });
+@@ -262,10 +264,11 @@ async function readBackupMetadata(
+     return null;
+   }
+   const archive = await env.BACKUP_BUCKET.head(
+     `${BACKUP_PREFIX}/${backupId}/${BACKUP_ARCHIVE}`
+   );
 +  console.log('[cache] archive head acknowledged', { backupId, present: archive !== null });
+   if (!archive) {
+     console.log('[cache] backup archive (data.sqsh) missing', { backupId });
+     return null;
+   }
+   return { createdAt, sizeBytes: archive.size };
 diff --git a/src/ci/capabilities.ts b/src/ci/capabilities.ts
+index 9603fd2..dd9ceaf 100644
 --- a/src/ci/capabilities.ts
 +++ b/src/ci/capabilities.ts
-@@ -4,0 +5 @@
+@@ -1,21 +1,22 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+ import { z } from 'zod';
 +import type { StoredOutput } from '../pipeline/persisted-logs';
-@@ -7 +7,0 @@
+ import type {
+   CiRunStepInput,
 -  CiRunStepOutput,
-@@ -16,0 +17 @@
+   SourceControlProviderDefinition,
+ } from '../pipeline';
+ import {
+   lookupSnapshotCache,
+   publishSnapshotCache,
+   resolveCacheKey,
+ } from './cache';
+ import type { Bindings } from '../env';
+ import { SandboxRunner } from './runners/sandbox';
 +import { persistCompletion, beginExecution, recordStartedProcess, claimProcessRecovery, discardProcessAdmission, type RunningProcess } from '../pipeline/completion';
-@@ -59,2 +60,3 @@
+ import type {
+   SourceControlCheckout,
+   SourceControlProvider,
+   SourceControlSource,
+ } from '../source-control';
+@@ -54,36 +55,69 @@ type PreparedStep = {
+ export async function runCiStep<
+   TProvider extends SourceControlProviderDefinition,
+ >(
+   env: Bindings,
+   sourceControl: SourceControlAdapter<TProvider>,
 -  input: CiRunStepInput
 -): Promise<CiRunStepOutput> {
 +  input: CiRunStepInput,
 +  process?: RunningProcess
 +): Promise<StoredOutput> {
-@@ -67 +69,23 @@
+   sourceControl.assertSource({
+     provider: input.provider,
+     owner: input.source.owner,
+     repo: input.source.repo,
+   });
+   const sourceControlProvider = sourceControl.create(env);
 -  const prepared = await prepareStep(env, sourceControlProvider, input);
 +  assertPreparationBudget(input);
 +  if (!process) {
@@ -90,13 +206,25 @@ diff --git a/src/ci/capabilities.ts b/src/ci/capabilities.ts
 +    prepared = await prepareStep(env, sourceControlProvider, input);
 +  }
 +  assertPreparationBudget(input);
-@@ -75 +99 @@
+   const handle = await sourceControlProvider.startStepNotification({
+     source: prepared.source,
+     instanceId: input.instanceId,
+     label: input.label,
+     command: input.command,
+   });
+
 -  return withStepNotification(
 +  const output = await withStepNotification(
-@@ -82 +106 @@
+     {
+       handle,
+       label: input.label,
+       command: input.command,
+       sensitiveValues: Object.values(prepared.extraEnv),
+     },
 -    () => executeStep(env, input, prepared),
 +    () => executeStep(env, input, prepared, process),
-@@ -84,0 +109,10 @@
+     (execution) => finalizeStep(env, input, prepared, execution)
+   );
 +  if (!output.cachePointer) await persistCompletion(env.BACKUP_BUCKET, input, output);
 +  await discardProcessAdmission(env.BACKUP_BUCKET, input);
 +  return output;
@@ -107,33 +235,78 @@ diff --git a/src/ci/capabilities.ts b/src/ci/capabilities.ts
 +    throw new Error('CI source preparation deadline must be finite');
 +  if (input.deadlineMs !== undefined && Date.now() >= input.deadlineMs)
 +    throw new Error('CI source preparation budget exhausted before process launch');
-@@ -153 +187,2 @@
+ }
+
+ /**
+  * Gathers everything a step needs before running: fetches the checkout and
+  * cache key from the provider (network), and builds the command env by merging
+@@ -148,24 +182,31 @@ async function prepareStep(
+  * snapshot) and returns its real output. No persistent writes.
+  */
+ async function executeStep(
+   env: Bindings,
+   input: CiRunStepInput,
 -  prepared: PreparedStep
 +  prepared: PreparedStep,
 +  process?: RunningProcess
-@@ -155 +190,4 @@
+ ): Promise<StepExecution> {
 -  const runner = new SandboxRunner(env);
 +  const runner = new SandboxRunner(env, {
 +    started: (process) => recordStartedProcess(env.BACKUP_BUCKET, input, process),
 +    claimRecovery: () => claimProcessRecovery(env.BACKUP_BUCKET, input),
 +  });
-@@ -156,0 +195,2 @@
+   const runInput = {
 +    instanceId: input.instanceId,
 +    attempt: input.attempt,
-@@ -160,0 +201 @@
+     label: input.label,
+     command: input.command,
+     cwd: input.cwd,
+     timeoutMs: input.commandTimeoutMs,
 +    deadlineMs: input.deadlineMs,
-@@ -166 +207 @@
+     source: prepared.checkout,
+     ttlSeconds: input.snapshotTtlSeconds ?? DEFAULT_SNAPSHOT_TTL_SECONDS,
+     extraEnv: prepared.extraEnv,
+   };
+
 -  const cache = prepared.cacheKey
 +  const cache = prepared.cacheKey && !process
-@@ -190 +231 @@
+     ? await lookupSnapshotCache(env, {
+         key: prepared.cacheKey,
+         label: input.label,
+       })
+     : { status: 'miss' as const };
+@@ -185,14 +226,15 @@ async function executeStep(
+       cacheHit: true,
+     } satisfies StepExecution;
+     return execution;
+   }
+
 -  const result = await runner.run({ ...runInput, restore: input.snapshot });
 +  const result = await runner.run({ ...runInput, restore: input.snapshot }, process);
-@@ -193,0 +235 @@
+   return {
+     exitCode: result.exitCode,
+     logs: result.logs,
 +    logSizes: result.logSizes,
-@@ -218,0 +261 @@
+     preview: result.preview,
+     snapshot: result.snapshot,
+     cacheHit: false,
+   };
+ }
+@@ -214,10 +256,11 @@ async function finalizeStep(
+     return execution;
+   }
+   // Write the small JSON pointer at the deterministic cache key. It records the
+   // randomly generated id of the sandbox workspace backup so a future run can
+   // rediscover it; the backup already exists, we only add the indirection.
 +  console.log('[cache] publish started', { label: input.label, cacheKey: prepared.cacheKey, backupId: execution.snapshot.id });
+   const cachePointer = await publishSnapshotCache(env, {
+     key: prepared.cacheKey,
+     label: input.label,
+     snapshot: execution.snapshot,
+     producedBySha: input.source.sha,
 diff --git a/src/ci/runner-failure-evidence.ts b/src/ci/runner-failure-evidence.ts
 new file mode 100644
+index 0000000..fbb1940
 --- /dev/null
 +++ b/src/ci/runner-failure-evidence.ts
 @@ -0,0 +1,205 @@
@@ -344,6 +517,7 @@ new file mode 100644
 +}
 diff --git a/src/ci/runners/runner-id.ts b/src/ci/runners/runner-id.ts
 new file mode 100644
+index 0000000..90fc398
 --- /dev/null
 +++ b/src/ci/runners/runner-id.ts
 @@ -0,0 +1,24 @@
@@ -372,66 +546,115 @@ new file mode 100644
 +  return `ci1-${kind === 'format' ? 'f' : 'c'}-${hex.slice(0, 56)}`;
 +}
 diff --git a/src/ci/runners/runner.ts b/src/ci/runners/runner.ts
+index aa6068d..24858a4 100644
 --- a/src/ci/runners/runner.ts
 +++ b/src/ci/runners/runner.ts
-@@ -0,0 +1 @@
+@@ -1,28 +1,32 @@
 +import type { ReadableStream } from "@cloudflare/workers-types/index.ts";
-@@ -6,0 +8,2 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+ import type { SourceControlCheckout } from '../../source-control';
+
+ export type RunStepInput = {
 +  instanceId: string;
 +  attempt?: number;
-@@ -10,0 +14 @@
+   label: string;
+   command: string;
+   cwd?: string;
+   timeoutMs?: number;
 +  deadlineMs?: number;
-@@ -16,0 +21,2 @@
+   source: SourceControlCheckout;
+   extraEnv?: Record<string, string>;
+   // Snapshot TTL in seconds. Omitted falls back to the sandbox default (3 days).
+   ttlSeconds?: number;
+ };
+
 +import type { StoredOutput } from "../../pipeline/persisted-logs";
 +
-@@ -19,4 +25 @@
+ export type RunOutput = {
+   exitCode: number;
 -  logs: {
 -    stdout: string | ReadableStream<Uint8Array>;
 -    stderr: string | ReadableStream<Uint8Array>;
 -  };
 +  logs: StoredOutput["logs"];
-@@ -23,0 +27 @@
+   preview: { stdout: string; stderr: string };
 +  logSizes?: { stdout: number; stderr: number };
+ };
+
+ export type RunStepResult<S> = RunOutput & {
+   snapshot?: S;
+ };
 diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
+index 4fb4a42..97994cf 100644
 --- a/src/ci/runners/sandbox.ts
 +++ b/src/ci/runners/sandbox.ts
-@@ -4 +4,4 @@
+@@ -1,16 +1,19 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
 -import { getSandbox, type DirectoryBackup } from '@cloudflare/sandbox';
 +import { captureRunnerFailure } from '../runner-failure-evidence';
 +import { rpcData } from '../../shared/rpc-data';
 +import { executionHash, type ProcessJournal, type RunningProcess } from '../../pipeline/completion';
 +import { getSandbox, OperationInterruptedError, type DirectoryBackup } from '@cloudflare/sandbox';
-@@ -11 +14 @@
+ import { posix } from 'node:path';
+ import type { Bindings } from '../../env';
+ import {
+   checkoutSourceEnv,
+   checkoutSourceScript,
+ } from '../../shared/source-checkout';
 -import { slugify } from '../../shared/slugify';
 +import { createRunnerId } from './runner-id';
-@@ -25,2 +28 @@
+ import type { RunStepInput, RunStepResult, Runner } from './runner';
+
+ // Sandbox implementation limits. Pipeline-facing command and Snapshot
+ // retention settings are supplied through RunnerConfig.
+ const WORKSPACE_DIR = '/workspace';
+@@ -20,166 +23,378 @@ const COMMAND_TIMEOUT_MS = 11 * 60 * 1000;
+ const SOURCE_TIMEOUT_MS = 5 * 60 * 1000;
+ const PORT_READY_TIMEOUT_MS = 60_000;
+ // Keep notification and failure previews bounded by slicing each stream to its
+ // tail in the sandbox, where command failures usually surface.
+ const TAIL_BYTES = 28_000;
 -// Two inline logs plus result metadata must remain below Workflows' 1 MiB limit.
 -const INLINE_LOG_BYTES = 300_000;
 +class ProcessTimeoutError extends Error {}
-@@ -31 +33 @@
+
+ export class SandboxRunner implements Runner<DirectoryBackup> {
+   readonly name = 'sandbox';
+
 -  constructor(private readonly env: Bindings) {}
 +  constructor(private readonly env: Bindings, private readonly journal?: ProcessJournal) {}
-@@ -36 +38 @@
+
+   /**
+    * Copies source, runs the command, and snapshots `/workspace` after a
+    * successful exit. A restored Snapshot is overlaid with the current source.
 -   * Large log streams keep the Sandbox alive until they are read or cancelled.
 +   * Logs are committed to R2 before the Sandbox is destroyed.
-@@ -39 +41,2 @@
+    */
+   async run(
 -    input: RunStepInput & { restore?: DirectoryBackup }
 +    input: RunStepInput & { restore?: DirectoryBackup },
 +    resume?: RunningProcess
-@@ -42 +45,3 @@
+   ): Promise<RunStepResult<DirectoryBackup>> {
+     // create the sandbox handle
 -    const sandbox = getSandbox(this.env.SANDBOX, createRunnerId(input.label), {
 +    const runnerId = await createRunnerId(input);
 +    let physicalRunnerId = resume?.physicalRunnerId ?? runnerId;
 +    const connect = () => getSandbox(this.env.SANDBOX, physicalRunnerId, {
-@@ -47,2 +52,5 @@
--
--    let cleanupTransferredToStreams = false;
+       transport: 'rpc',
+       enableDefaultSession: false,
+       containerTimeouts: { portReadyTimeoutMS: PORT_READY_TIMEOUT_MS },
+     });
 +    let sandbox = connect();
 +    const recovery = { used: Boolean(resume), claim: this.journal?.claimRecovery };
 +    let cleanupDeadline = input.deadlineMs ?? Date.now() + SOURCE_TIMEOUT_MS;
 +    let outcome: { kind: 'incomplete' | 'success' } | { kind: 'failed-result'; exitCode: number } | { kind: 'failed-error'; error: unknown } = { kind: 'incomplete' };
-+
-@@ -50,14 +58,64 @@
+
+-    let cleanupTransferredToStreams = false;
+     try {
 -      // Containers without FUSE must restore through the local R2 binding and
 -      // unsquashfs. RPC streams those archives instead of base64-encoding them
 -      // into a single request, which can exceed the local dev request limit.
@@ -510,7 +733,7 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +        }
 +        const proc = await sandbox.startProcess(
 +          `(${input.command}) > ${STDOUT_FILE} 2> ${STDERR_FILE}`,
-@@ -65,3 +123,6 @@
+           {
 -            cwd: '/',
 -            timeout: SOURCE_TIMEOUT_MS,
 -            env: checkoutSourceEnv(input.source),
@@ -520,30 +743,14 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +              ...input.extraEnv,
 +            },
 +            autoCleanup: false,
-@@ -70,23 +131,60 @@
+           }
+         );
 -      } else {
 -        await sandbox.exec(checkoutSourceScript(input.source, WORKSPACE_DIR), {
 -          cwd: '/',
 -          timeout: SOURCE_TIMEOUT_MS,
 -          env: checkoutSourceEnv(input.source),
 -        });
--      }
--
--      const proc = await sandbox.startProcess(
--        `(${input.command}) > ${STDOUT_FILE} 2> ${STDERR_FILE}`,
--        {
--          cwd: resolveCwd(input.cwd),
--          env: {
--            CI: 'true',
--            ...input.extraEnv,
--          },
--          autoCleanup: false,
--        }
--      );
--      const { exitCode } = await proc.waitForExit(
--        input.timeoutMs ?? COMMAND_TIMEOUT_MS
--      );
--      const preview = await readPreviews(sandbox);
 +        let command: string;
 +        try {
 +          processId = proc.id;
@@ -574,7 +781,17 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +            commandSha256: await executionHash(command), deadlineMs: deadline, localBucket,
 +          });
 +        }
-+      }
+       }
+-
+-      const proc = await sandbox.startProcess(
+-        `(${input.command}) > ${STDOUT_FILE} 2> ${STDERR_FILE}`,
+-        {
+-          cwd: resolveCwd(input.cwd),
+-          env: {
+-            CI: 'true',
+-            ...input.extraEnv,
+-          },
+-          autoCleanup: false,
 +      let exitCode: number;
 +      try {
 +        exitCode = await waitForProcessExit(sandbox, processId, deadline, recovery, () => {
@@ -601,15 +818,27 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +            if (observedExit === undefined || observedExit !== exitCode)
 +              throw new Error('CI process completion changed during finalization');
 +          }
-+        }
+         }
+-      );
+-      const { exitCode } = await proc.waitForExit(
+-        input.timeoutMs ?? COMMAND_TIMEOUT_MS
+-      );
+-      const preview = await readPreviews(sandbox);
 +      };
 +      const preview = await finalize(() => readPreviews(sandbox), ['sandbox.exec']);
-@@ -94,0 +193 @@
+
+       if (exitCode !== 0) {
 +        outcome = { kind: 'failed-result', exitCode };
-@@ -98 +197 @@
+         return { exitCode, logs: preview, preview };
+       }
+
 -      const snapshot = await sandbox.createBackup({
 +      const snapshot = await finalize(async () => rpcData(await sandbox.createBackup({
-@@ -103,0 +203,14 @@
+         dir: WORKSPACE_DIR,
+         name: input.label,
+         multipart: true,
+         ttl: input.ttlSeconds,
+         localBucket,
 +      })), ['sandbox.createBackup']);
 +      const logs = await finalize(async () => rpcData(await sandbox.persistCiLogs(
 +        `logs/${input.instanceId}/native/${runnerId}`
@@ -624,7 +853,7 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +        label: input.label,
 +        diagnosticRunId: input.extraEnv?.OMG_DIAGNOSTIC_RUN_ID,
 +        leaf: input.extraEnv?.OMG_CI_LEAF_STEP,
-@@ -105,32 +217,0 @@
+       });
 -      const rawLogs = await readLogs(sandbox);
 -      const streams = [rawLogs.stdout, rawLogs.stderr].filter(
 -        (value): value is ReadableStream<Uint8Array> =>
@@ -657,7 +886,7 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 -        preview,
 -        snapshot,
 -      };
-@@ -138,2 +219,18 @@
+     } finally {
 -      if (!cleanupTransferredToStreams) {
 -        await destroySandbox(sandbox);
 +      try {
@@ -678,7 +907,11 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +          }
 +        }
 +        console.error('CI sandbox cleanup acknowledgement failed');
-@@ -145,12 +242,40 @@
+       }
+     }
+   }
+ }
+
 -async function readLogs(sandbox: ReturnType<typeof getSandbox>) {
 -  const listing = await sandbox.listFiles('/tmp');
 -  const sizes = new Map(
@@ -688,9 +921,6 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 -    stdout: await readLog(sandbox, STDOUT_FILE, sizes.get(STDOUT_FILE) ?? 0),
 -    stderr: await readLog(sandbox, STDERR_FILE, sizes.get(STDERR_FILE) ?? 0),
 -  };
--}
--
--async function readLog(
 +
 +async function beforeDeadline<T>(operation: () => Promise<T>, deadline: number): Promise<T> {
 +  const expired = () => new Error('CI sandbox deadline expired');
@@ -728,20 +958,16 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +  recovery.used = true;
 +  await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, deadline - Date.now()))));
 +  return Date.now() < deadline;
-+}
-+
+ }
+
+-async function readLog(
 +async function waitForProcessExit(
-@@ -158,10 +283,86 @@
+   sandbox: ReturnType<typeof getSandbox>,
 -  file: string,
 -  size: number
 -): Promise<string | ReadableStream<Uint8Array>> {
 -  if (size > INLINE_LOG_BYTES) {
 -    return sandbox.readFileStream(file);
--  }
--  return (await sandbox.readFile(file, { encoding: 'utf-8' })).content;
--}
--
--async function readPreviews(sandbox: ReturnType<typeof getSandbox>) {
 +  id: string,
 +  deadline: number,
 +  recovery: { used: boolean; claim?: () => Promise<boolean> },
@@ -797,9 +1023,11 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +      return exitCode;
 +    }
 +    await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, deadline - Date.now()))));
-+  }
-+}
-+
+   }
+-  return (await sandbox.readFile(file, { encoding: 'utf-8' })).content;
+ }
+
+-async function readPreviews(sandbox: ReturnType<typeof getSandbox>) {
 +async function readProcess(sandbox: ReturnType<typeof getSandbox>, id: string, expected?: RunningProcess) {
 +  const process = await sandbox.getProcess(id);
 +  try {
@@ -828,12 +1056,15 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +
 +async function readPreviews(sandbox: ReturnType<typeof getSandbox>, timedOut = false) {
 +  const read = timedOut ? readTimeoutTail : readTail;
-@@ -169,2 +370,2 @@
+   const [stdout, stderr] = await Promise.all([
 -    readTail(sandbox, STDOUT_FILE),
 -    readTail(sandbox, STDERR_FILE),
 +    read(sandbox, STDOUT_FILE),
 +    read(sandbox, STDERR_FILE),
-@@ -175 +376,15 @@
+   ]);
+   return { stdout, stderr };
+ }
+
 -async function readTail(sandbox: ReturnType<typeof getSandbox>, file: string) {
 +async function readTimeoutTail(sandbox: ReturnType<typeof getSandbox>, file: string) {
 +  let timer: ReturnType<typeof setTimeout> | undefined;
@@ -850,23 +1081,29 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 +}
 +
 +async function readTail(sandbox: ReturnType<typeof getSandbox>, file: string, timeout = 30_000) {
-@@ -177 +392 @@
+   return (
 -    await sandbox.exec(`tail -c ${TAIL_BYTES} ${file} 2>/dev/null`, {
 +    rpcData(await sandbox.exec(`tail -c ${TAIL_BYTES} ${file} 2>/dev/null`, {
-@@ -179,2 +394,2 @@
+       cwd: '/',
 -      timeout: 30_000,
 -    })
 +      timeout,
 +    }))
-@@ -201,3 +416,4 @@
+   ).stdout;
+ }
+
+ function resolveCwd(cwd: string | undefined) {
+   if (!cwd || cwd === '.' || cwd === './') {
+@@ -196,53 +411,17 @@ function resolveCwd(cwd: string | undefined) {
+     throw new Error(`cwd must be inside ${WORKSPACE_DIR}: ${cwd}`);
+   }
+   return posix.join(WORKSPACE_DIR, normalized);
+ }
+
 -function withCleanup(
 -  stream: ReadableStream<Uint8Array>,
 -  release: () => Promise<void>
-+
-+function runnerActorId(
-+  namespace: Bindings['SANDBOX'] | undefined,
-+  runnerId: string
-@@ -205,38 +420,0 @@
+-) {
 -  const reader = stream.getReader();
 -  let released = false;
 -  const releaseOnce = async () => {
@@ -903,26 +1140,34 @@ diff --git a/src/ci/runners/sandbox.ts b/src/ci/runners/sandbox.ts
 -function createRunnerId(label: string) {
 -  return `${slugify(label).slice(0, 16)}-${crypto.randomUUID()}`;
 -}
--
+
 -async function destroySandbox(sandbox: ReturnType<typeof getSandbox>) {
-@@ -244,5 +422,6 @@
++function runnerActorId(
++  namespace: Bindings['SANDBOX'] | undefined,
++  runnerId: string
++) {
+   try {
 -    await sandbox.destroy();
 -  } catch (error) {
 -    console.error('Failed to destroy CI sandbox', { error });
--  }
--}
 +    return namespace ? namespace.idFromName(runnerId).toString() : 'unavailable';
 +  } catch {
 +    return 'unavailable';
-+  }
-+}
+   }
+ }
 +
 diff --git a/src/ci/sandbox.ts b/src/ci/sandbox.ts
+index c8071ff..970f67c 100644
 --- a/src/ci/sandbox.ts
 +++ b/src/ci/sandbox.ts
-@@ -5,0 +6 @@
+@@ -1,7 +1,27 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+ import { Sandbox } from '@cloudflare/sandbox';
+ import type { Bindings } from '../env';
 +import { persistLogs } from '../pipeline/persisted-logs';
-@@ -7 +8,20 @@
+
 -export class CiSandbox extends Sandbox<Bindings> {}
 +export class CiSandbox extends Sandbox<Bindings> {
 +  async persistCiLogs(prefix: string) {
@@ -945,12 +1190,20 @@ diff --git a/src/ci/sandbox.ts b/src/ci/sandbox.ts
 +  }
 +}
 diff --git a/src/ci/step-notification.ts b/src/ci/step-notification.ts
+index 2d70c69..cd3a01e 100644
 --- a/src/ci/step-notification.ts
 +++ b/src/ci/step-notification.ts
-@@ -6,2 +5,0 @@
+@@ -1,20 +1,26 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+ import type {
+   CacheSnapshotPointer,
 -  CiRunStepOutput,
 -  CiRunnerLogs,
-@@ -10,0 +9,7 @@
+   DirectoryBackup,
+ } from '../pipeline';
+ import type { StepNotificationHandle } from '../source-control';
 +import { operationInterruptedFrom } from '../pipeline/operation-interrupted';
 +import {
 +  boundedCause,
@@ -958,17 +1211,42 @@ diff --git a/src/ci/step-notification.ts b/src/ci/step-notification.ts
 +  type RunnerFailureEvidence,
 +} from './runner-failure-evidence';
 +import type { StoredOutput } from '../pipeline/persisted-logs';
-@@ -14 +19 @@
+
+ export type StepExecution = {
+   exitCode: number;
 -  logs: CiRunnerLogs;
 +  logs: StoredOutput["logs"];
-@@ -15,0 +21 @@
+   preview: { stdout: string; stderr: string };
 +  logSizes?: { stdout: number; stderr: number };
-@@ -44 +50 @@
+   // The restorable workspace backup (always produced on success), kept separate
+   // from the cache pointer below: `snapshot` is the thing you restore,
+   // `cachePointer` is only bookkeeping for the deterministic cache indirection.
+   snapshot?: DirectoryBackup;
+   cachePointer?: CacheSnapshotPointer;
+@@ -39,11 +45,11 @@ export async function withStepNotification(
+   },
+   execute: () => Promise<StepExecution>,
+   finalize: (
+     execution: CompletedStepExecution
+   ) => Promise<CompletedStepExecution>
 -): Promise<CiRunStepOutput> {
 +): Promise<StoredOutput> {
-@@ -77,0 +84 @@
+   const startedAt = Date.now();
+   let execution: StepExecution | undefined;
+
+   try {
+     execution = await execute();
+@@ -73,20 +79,18 @@ export async function withStepNotification(
+     });
+
+     return {
+       exitCode: completed.exitCode,
+       logs: completed.logs,
 +      logSizes: completed.logSizes,
-@@ -82,6 +89,3 @@
+       snapshot: completed.snapshot,
+       cachePointer: completed.cachePointer,
+     };
+   } catch (error) {
 -    const safeError = sanitizeError(error, input.sensitiveValues);
 -    try {
 -      await cancelLogs(execution?.logs);
@@ -978,16 +1256,27 @@ diff --git a/src/ci/step-notification.ts b/src/ci/step-notification.ts
 +    const safeError =
 +      operationInterruptedFrom(error) ??
 +      sanitizeError(error, input.sensitiveValues);
-@@ -123 +127,5 @@
+     try {
+       await input.handle?.fail({
+         cacheHit: execution?.cacheHit ?? false,
+         command: input.command,
+         durationMs: Date.now() - startedAt,
+@@ -118,15 +122,71 @@ function redactPreview(
+ function sanitizeError(error: unknown, sensitiveValues: string[]) {
+   const message = redact(
+     error instanceof Error ? error.message : String(error),
+     sensitiveValues
+   );
 -  const safe = new Error(message);
 +  const evidence = runnerFailureOf(error);
 +  const detail = evidence?.interruption
 +    ? failureDetail(evidence, sensitiveValues)
 +    : '';
 +  const safe = new Error(detail ? `${message}\n${detail}` : message);
-@@ -125,0 +134,52 @@
-+}
-+
+   safe.name = error instanceof Error ? error.name : 'Error';
+   return safe;
+ }
+
 +function failureDetail(
 +  evidence: RunnerFailureEvidence,
 +  sensitiveValues: string[]
@@ -1038,7 +1327,19 @@ diff --git a/src/ci/step-notification.ts b/src/ci/step-notification.ts
 +    fields.push(`retryable=${evidence.retryable}`);
 +  }
 +  return fields.join('\n');
-@@ -139,10 +198,0 @@
++}
++
+ function redact(value: string, sensitiveValues: string[]) {
+   let redacted = value;
+   const values = [...new Set(sensitiveValues.filter(Boolean))].sort(
+     (left, right) => right.length - left.length
+   );
+@@ -134,15 +194,5 @@ function redact(value: string, sensitiveValues: string[]) {
+     redacted = redacted.split(sensitive).join('[REDACTED]');
+   }
+   return redacted;
+ }
+
 -async function cancelLogs(logs: CiRunnerLogs | undefined) {
 -  if (!logs) {
 -    return;
@@ -1050,24 +1351,61 @@ diff --git a/src/ci/step-notification.ts b/src/ci/step-notification.ts
 -  );
 -}
 diff --git a/src/env.ts b/src/env.ts
+index bf35048..63400a1 100644
 --- a/src/env.ts
 +++ b/src/env.ts
-@@ -25 +25 @@
+@@ -20,11 +20,11 @@ type Secrets = {
+ export type Bindings = Secrets & {
+   ARTIFACTS: Artifacts;
+   BACKUP_BUCKET: R2Bucket;
+   BACKUP_BUCKET_NAME: string;
+   CLOUDFLARE_ACCOUNT_ID: string;
 -  SANDBOX: DurableObjectNamespace<import('./ci/sandbox').CiSandbox>;
 +  SANDBOX: DurableObjectNamespace<import('./ci/sandbox').CiSandbox & { cancel(): Promise<void> }>;
+   CI_WORKFLOW: Workflow<
+     import('./pipeline/types').CiParams<
+       import('./pipeline/types').CloudflareArtifacts
+     >
+   >;
 diff --git a/src/index.ts b/src/index.ts
+index 0895643..c21894e 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -4,0 +5 @@
+@@ -1,9 +1,10 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+ export { CIWorkflow, cloudflareArtifacts, isCiRunnerFailure } from './pipeline';
 +export { CiOperationInterruptedError } from './pipeline/operation-interrupted';
+ export type {
+   CiContext,
+   CiParams,
+   CiRunnerFailureDiagnostics,
+   CiRunnerResult,
 diff --git a/src/pipeline/ci-workflow.ts b/src/pipeline/ci-workflow.ts
+index a0ac164..37ed5d0 100644
 --- a/src/pipeline/ci-workflow.ts
 +++ b/src/pipeline/ci-workflow.ts
-@@ -27,0 +28,3 @@
+@@ -23,10 +23,13 @@ import {
+   type SourceControlAdapter,
+ } from '../source-control-adapter';
+ import type { Bindings } from '../env';
+ import { runCiStep } from '../ci/capabilities';
+ import { RunnerGroup } from './runner-group';
 +import { decodeOperationInterrupted, encodeOperationInterrupted, isOperationInterruptedSignal } from './operation-interrupted';
 +import { recoverCompletion, CompletionUnavailableError, readProcessAdmission, claimProcessRecovery } from './completion';
 +import { decodeStoredOutput, restoreLogs } from './persisted-logs';
-@@ -146,0 +150,15 @@
+
+ const DEFAULT_STEP_TIMEOUT_MS = 12 * 60 * 1000;
+ const DEFAULT_STEP_CONFIG = {
+   retries: { limit: 2, delay: 30_000, backoff: 'linear' },
+   timeout: DEFAULT_STEP_TIMEOUT_MS,
+@@ -142,35 +145,89 @@ export abstract class CIWorkflow<
+       options: RunnerOptions,
+       inherited: DirectoryBackup | undefined
+     ): Promise<CiRunnerResult> =>
+       runners.run(options, inherited, () => {
+         const config = resolveRunnerConfig(options);
 +        const input = {
 +          ...runContext,
 +          label: options.name,
@@ -1083,7 +1421,7 @@ diff --git a/src/pipeline/ci-workflow.ts b/src/pipeline/ci-workflow.ts
 +          secrets: options.secrets,
 +        };
 +        let invocation: CiRunStepInput | undefined;
-@@ -148,4 +166,3 @@
+         return step
 -          .do(options.name, config.workflow, (ctx) =>
 -            runCiStep(this.env, provider, {
 -              ...runContext,
@@ -1091,7 +1429,7 @@ diff --git a/src/pipeline/ci-workflow.ts b/src/pipeline/ci-workflow.ts
 +          .do(options.name, config.workflow, async (ctx) => {
 +            invocation = {
 +              ...input,
-@@ -153,14 +170,54 @@
+               attempt: ctx.attempt,
 -              command: options.command,
 -              cwd: options.cwd,
 -              commandTimeoutMs: config.commandTimeoutMs,
@@ -1160,12 +1498,24 @@ diff --git a/src/pipeline/ci-workflow.ts b/src/pipeline/ci-workflow.ts
 +          .then(async (stored) => {
 +            const output = await restoreLogs(this.env.BACKUP_BUCKET, stored);
 +            return Object.freeze({
-@@ -170,2 +227,2 @@
+               ...output,
+               runner: (nextOptions: RunnerOptions) =>
+                 invoke(nextOptions, output.snapshot),
 -            })
 -          );
 +            });
 +          });
-@@ -220,0 +278,8 @@
+       });
+
+     // CI ctx object
+     return Object.freeze({
+       runner: (options) => invoke(options, undefined),
+@@ -216,5 +273,13 @@ function assertPositiveFinite(
+ ): void {
+   if (!Number.isFinite(value) || value <= 0) {
+     throw new Error(`runner(${runner}): config.${field} must be positive`);
+   }
+ }
 +
 +function decodeCheckpoint(value: unknown) {
 +  if (typeof value === 'string') {
@@ -1176,6 +1526,7 @@ diff --git a/src/pipeline/ci-workflow.ts b/src/pipeline/ci-workflow.ts
 +}
 diff --git a/src/pipeline/completion.ts b/src/pipeline/completion.ts
 new file mode 100644
+index 0000000..20a381e
 --- /dev/null
 +++ b/src/pipeline/completion.ts
 @@ -0,0 +1,238 @@
@@ -1419,6 +1770,7 @@ new file mode 100644
 +}
 diff --git a/src/pipeline/operation-interrupted.ts b/src/pipeline/operation-interrupted.ts
 new file mode 100644
+index 0000000..77306f4
 --- /dev/null
 +++ b/src/pipeline/operation-interrupted.ts
 @@ -0,0 +1,82 @@
@@ -1506,6 +1858,7 @@ new file mode 100644
 +}
 diff --git a/src/pipeline/persisted-logs.ts b/src/pipeline/persisted-logs.ts
 new file mode 100644
+index 0000000..f3d110c
 --- /dev/null
 +++ b/src/pipeline/persisted-logs.ts
 @@ -0,0 +1,161 @@
@@ -1671,16 +2024,43 @@ new file mode 100644
 +  return object.body;
 +}
 diff --git a/src/pipeline/types.ts b/src/pipeline/types.ts
+index a1f5ff3..cfb8fe0 100644
 --- a/src/pipeline/types.ts
 +++ b/src/pipeline/types.ts
-@@ -0,0 +1 @@
+@@ -1,5 +1,6 @@
 +import type { ReadableStream } from "@cloudflare/workers-types/index.ts";
-@@ -110,0 +112 @@
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+ // Shared contract between the static CI workflow and its sandbox runner.
+
+@@ -106,10 +107,11 @@ export type RunnerConfig = StepConfig & {
+   // How long the workspace Snapshot remains restorable, in seconds.
+   snapshotRetentionSeconds?: number;
+ };
+
+ export type CiRunStepInput = {
 +  deadlineMs?: number;
-@@ -138,0 +141 @@
+   label: string;
+   command: string;
+   cwd?: string;
+   commandTimeoutMs?: number;
+   provider: string;
+@@ -134,10 +136,11 @@ export type CiRunStepInput = {
+   // Names of Worker secrets/vars resolved and injected into the command.
+   secrets?: string[];
+ };
+
+ export type CiRunStepOutput = {
 +  logSizes?: { stdout: number; stderr: number };
+   exitCode: number;
+   logs: CiRunnerLogs;
+   // The workspace backup the sandbox writes after every successful runner. The
+   // sandbox SDK stores it under a randomly generated id, so this handle is the
+   // only way to find it again; the next chained runner restores from it.
 diff --git a/src/shared/rpc-data.ts b/src/shared/rpc-data.ts
 new file mode 100644
+index 0000000..9313c9a
 --- /dev/null
 +++ b/src/shared/rpc-data.ts
 @@ -0,0 +1,13 @@
@@ -1698,25 +2078,37 @@ new file mode 100644
 +  }
 +}
 diff --git a/src/shared/source-checkout.ts b/src/shared/source-checkout.ts
+index f83770c..518e99b 100644
 --- a/src/shared/source-checkout.ts
 +++ b/src/shared/source-checkout.ts
-@@ -18 +18,2 @@
+@@ -13,23 +13,52 @@ const CLONE_DIR = '/tmp/ci-source';
+  * `SOURCE_CONTROL_TOKEN`.
+  */
+ export function checkoutSourceScript(
+   source: SourceControlCheckout,
+   workspace: string,
 -  overlay = false
 +  overlay = false,
 +  deadlineMs?: number
-@@ -19,0 +21,4 @@
+ ) {
 +  if (deadlineMs !== undefined && !Number.isFinite(deadlineMs))
 +    throw new Error('CI source checkout deadline must be finite');
 +  const budget = deadlineMs === undefined ? ':' :
 +    `if [ "$(date +%s%3N)" -lt ${deadlineMs} ]; then :; else printf '%s\n' 'CI source checkout deadline expired' >&2; exit 124; fi`;
-@@ -24 +29 @@
+   const prepare = overlay
+     ? `mkdir -p ${shellQuote(workspace)}`
+     : `rm -rf ${shellQuote(workspace)} && mkdir -p ${shellQuote(workspace)}`;
+   if (source.kind === 'archive') {
 -    return `${prepare} && curl --connect-timeout 10 --max-time 300 --fail --silent --show-error --location ${shellQuote(source.url)} | tar -xz --strip-components=1 -C ${shellQuote(workspace)}`;
 +    return `${budget} && ${prepare} && curl --connect-timeout 10 --max-time 300 --fail --silent --show-error --location ${shellQuote(source.url)} | tar -xz --strip-components=1 -C ${shellQuote(workspace)}`;
-@@ -25,0 +31 @@
+   }
 +  const fetch = `LC_ALL=C git -c http.extraHeader="Authorization: Bearer $SOURCE_CONTROL_TOKEN" -C ${shellQuote(CLONE_DIR)} fetch --depth=1 origin ${shellQuote(source.sha)}`;
-@@ -26,0 +33 @@
+   return [
 +    budget,
-@@ -31 +38,23 @@
+     prepare,
+     `rm -rf ${shellQuote(CLONE_DIR)}`,
+     `git init -q ${shellQuote(CLONE_DIR)}`,
+     `git -C ${shellQuote(CLONE_DIR)} remote add origin ${shellQuote(source.remote)}`,
 -    `git -c http.extraHeader="Authorization: Bearer $SOURCE_CONTROL_TOKEN" -C ${shellQuote(CLONE_DIR)} fetch --depth=1 origin ${shellQuote(source.sha)}`,
 +    budget,
 +    `(
@@ -1741,3 +2133,7 @@ diff --git a/src/shared/source-checkout.ts b/src/shared/source-checkout.ts
 +      fi
 +    )`,
 +    `test "$(git -C ${shellQuote(CLONE_DIR)} rev-parse --verify FETCH_HEAD)" = ${shellQuote(source.sha)}`,
+     `git -C ${shellQuote(CLONE_DIR)} checkout --detach FETCH_HEAD`,
+     `tar --exclude=.git -C ${shellQuote(CLONE_DIR)} -cf - . | tar -C ${shellQuote(workspace)} -xf -`,
+   ].join(' && ');
+ }

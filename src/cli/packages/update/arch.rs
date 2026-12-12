@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 
 use crate::cli::packages::common::try_daemon_list_updates;
 use crate::cli::{modern_ui, style, ui};
+use crate::core::history::{PackageChange, TransactionType};
 use crate::core::security::{PolicyError, SecurityPolicy};
 use crate::package_managers::{
     get_package_manager,
@@ -226,6 +229,77 @@ fn history_changes(updates: &[UpdateInfo]) -> Vec<crate::core::history::PackageC
             source: update.repo.clone(),
         })
         .collect()
+}
+
+async fn installed_versions(
+    manager: &dyn crate::package_managers::PackageManager,
+) -> Result<HashMap<String, String>> {
+    // The privileged updater may have committed in another process.
+    crate::package_managers::clear_alpm_cache();
+    Ok(manager
+        .security_inventory()
+        .await?
+        .into_iter()
+        .map(|package| (package.name, package.version))
+        .collect())
+}
+
+fn finish_observed_update(
+    planned: Vec<PackageChange>,
+    before: &HashMap<String, String>,
+    after: Result<HashMap<String, String>>,
+    operation: Result<()>,
+    mut record: impl FnMut(Vec<PackageChange>, Result<()>) -> Result<()>,
+) -> Result<usize> {
+    let after = match after {
+        Ok(after) => after,
+        Err(error) => {
+            let failure = match operation {
+                Err(update) => update.context(format!("Cannot verify updates: {error:#}")),
+                Ok(()) => error.context("Cannot verify installed versions after update"),
+            };
+            return record(planned, Err(failure)).map(|()| 0);
+        }
+    };
+    let mut committed = Vec::new();
+    let mut unconfirmed = Vec::new();
+    let mut unchanged = 0;
+    for mut change in planned {
+        match (before.get(&change.name), after.get(&change.name)) {
+            (Some(old), Some(new)) if old != new => {
+                change.old_version = Some(old.clone());
+                change.new_version = Some(new.clone());
+                committed.push(change);
+            }
+            (Some(_), Some(_)) => {
+                unchanged += 1;
+                unconfirmed.push(change);
+            }
+            _ => unconfirmed.push(change),
+        }
+    }
+    let confirmed = committed.len();
+    let operation = operation.and_then(|()| {
+        anyhow::ensure!(
+            unconfirmed.is_empty(),
+            "Could not verify all planned Arch upgrades: {confirmed} changed, {unchanged} unchanged, {} missing from the installed inventories",
+            unconfirmed.len() - unchanged
+        );
+        Ok(())
+    });
+    // A later AUR failure cannot undo an official upgrade. Give the
+    // confirmed changes their own rollback ID and keep the command failed.
+    if let Err(mut failure) = operation {
+        if !committed.is_empty()
+            && let Err(error) = record(committed, Ok(()))
+        {
+            failure = failure.context(format!("Failed to record committed updates: {error:#}"));
+        }
+        record(unconfirmed, Err(failure))?;
+    } else {
+        record(committed, Ok(()))?;
+    }
+    Ok(confirmed)
 }
 
 fn enforce_selected_update_scope(
@@ -480,7 +554,9 @@ async fn update_packages(
     // The elevated child's store is separate; retain every change for the
     // invoking user's history and rollback, including delegated official work.
     let changes = history_changes(&all_updates);
-    let mut installed_count = 0;
+    let before = installed_versions(pm.as_ref())
+        .await
+        .context("Cannot read installed versions before update")?;
     let mut failed_count = 0;
 
     let operation_result: Result<()> = async {
@@ -505,10 +581,10 @@ async fn update_packages(
                     "Upgrading",
                     &format!("{official_count} official packages"),
                 );
-                pm.update().await?;
-                modern_ui::finish_success(&pb, "Upgraded", &format!("{official_count} packages"));
+                let result = pm.update().await;
+                modern_ui::finish_clear(&pb);
+                result?;
             }
-            installed_count += official_count;
         }
 
         if !aur_packages.is_empty() {
@@ -543,7 +619,6 @@ async fn update_packages(
             let builder = ParallelBuilder::new(client, max_concurrent);
 
             let build_summary = builder.build_packages(jobs).await?;
-            installed_count += build_summary.succeeded_output_count();
             failed_count +=
                 build_summary.failed_output_count() + build_summary.skipped_output_count();
             for (package_base, error) in build_summary.failures() {
@@ -564,26 +639,30 @@ async fn update_packages(
         }
 
         if failed_count > 0 {
-            modern_ui::print_warning(&format!(
-                "Upgraded {installed_count} packages, {failed_count} failed"
-            ));
             anyhow::bail!("{failed_count} package(s) failed to update");
-        }
-        if installed_count > 0 {
-            modern_ui::print_success(&format!("Upgraded {installed_count} packages"));
-        } else {
-            modern_ui::print_up_to_date();
         }
         Ok(())
     }
     .await;
 
-    crate::core::usage::track_update_result(installed_count, operation_result.is_ok());
-    history.finish_operation(
-        crate::core::history::TransactionType::Update,
+    let observed = finish_observed_update(
         changes,
+        &before,
+        installed_versions(pm.as_ref()).await,
         operation_result,
-    )
+        |changes, result| history.finish_operation(TransactionType::Update, changes, result),
+    );
+    crate::core::usage::track_update_result(
+        observed.as_ref().copied().unwrap_or_default(),
+        observed.is_ok(),
+    );
+    let installed_count = observed?;
+    if installed_count > 0 {
+        modern_ui::print_success(&format!("Upgraded {installed_count} packages"));
+    } else {
+        modern_ui::print_up_to_date();
+    }
+    Ok(())
 }
 
 fn update_dry_run(updates: &[UpdateInfo]) {
@@ -604,6 +683,156 @@ mod tests {
             new_version: "2.0".to_string(),
             repo: repo.to_string(),
         }
+    }
+
+    #[test]
+    fn partial_arch_upgrade_keeps_observed_official_rollback_and_failed_aur_exit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let history =
+            crate::core::history::HistoryManager::new_in(directory.path().join("history.json"))?;
+        let planned = history_changes(&[update_info("linux", "core"), update_info("paru", "AUR")]);
+        let before = HashMap::from([
+            ("linux".into(), "1.1".into()),
+            ("paru".into(), "1.0".into()),
+        ]);
+        let after = HashMap::from([
+            ("linux".into(), "2.1".into()),
+            ("paru".into(), "1.0".into()),
+        ]);
+        let failure = finish_observed_update(
+            planned,
+            &before,
+            Ok(after),
+            Err(anyhow::anyhow!("AUR build failed")),
+            |changes, result| {
+                history.add_transaction(TransactionType::Update, changes, result.is_ok())?;
+                result
+            },
+        )
+        .expect_err("partial upgrade must return the original failure");
+        assert!(failure.to_string().contains("AUR build failed"));
+        let entries = history.load()?;
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].success);
+        assert_eq!(entries[0].changes.len(), 1);
+        let official = &entries[0].changes[0];
+        assert_eq!(official.name, "linux");
+        assert_eq!(official.old_version.as_deref(), Some("1.1"));
+        assert_eq!(official.new_version.as_deref(), Some("2.1"));
+        assert!(!entries[1].success);
+        assert_eq!(entries[1].changes.len(), 1);
+        assert_eq!(entries[1].changes[0].name, "paru");
+        assert_eq!(
+            history.rollback_referenced_versions(30)?,
+            [("linux".into(), "1.1".into())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn arch_upgrade_rejects_an_unchanged_or_missing_package_after_backend_success() {
+        let before = HashMap::from([("linux".into(), "1.0".into())]);
+        for (after, reason) in [
+            (before.clone(), "1 unchanged"),
+            (HashMap::new(), "1 missing"),
+        ] {
+            let mut records = Vec::new();
+            let error = finish_observed_update(
+                history_changes(&[update_info("linux", "core")]),
+                &before,
+                Ok(after),
+                Ok(()),
+                |changes, result| {
+                    records.push((changes.len(), result.is_ok()));
+                    result
+                },
+            )
+            .expect_err("a successful exit alone does not prove an upgrade");
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(records, [(1, false)]);
+        }
+    }
+
+    #[test]
+    fn arch_upgrade_counts_only_observed_changes_and_retains_them_on_partial_success() {
+        let before = HashMap::from([
+            ("linux".into(), "1.0".into()),
+            ("paru".into(), "1.0".into()),
+        ]);
+        let after = HashMap::from([
+            ("linux".into(), "2.0".into()),
+            ("paru".into(), "1.0".into()),
+        ]);
+        let mut records = Vec::new();
+        let mut record = |changes: Vec<PackageChange>, result: Result<()>| {
+            records.push((changes[0].name.clone(), changes.len(), result.is_ok()));
+            result
+        };
+        let observed = finish_observed_update(
+            history_changes(&[update_info("linux", "core")]),
+            &before,
+            Ok(after.clone()),
+            Ok(()),
+            &mut record,
+        )
+        .unwrap();
+        assert_eq!(observed, 1);
+        let partial = finish_observed_update(
+            history_changes(&[update_info("linux", "core"), update_info("paru", "AUR")]),
+            &before,
+            Ok(after),
+            Ok(()),
+            record,
+        );
+        assert!(partial.is_err());
+        assert_eq!(
+            records,
+            [
+                ("linux".into(), 1, true),
+                ("linux".into(), 1, true),
+                ("paru".into(), 1, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_arch_upgrade_rejects_missing_evidence_and_retains_the_backend_error() {
+        let plans = history_changes(&[update_info("linux", "core"), update_info("paru", "AUR")]);
+        let mut records = Vec::new();
+        let error = finish_observed_update(
+            plans,
+            &HashMap::new(),
+            Err(anyhow::anyhow!("ALPM unavailable")),
+            Err(anyhow::anyhow!("build failed")),
+            |changes, result| {
+                records.push((changes.len(), result.is_ok()));
+                result
+            },
+        )
+        .unwrap_err();
+        assert_eq!(records, [(2, false)]);
+        let message = format!("{error:#}");
+        assert!(message.contains("ALPM unavailable") && message.contains("build failed"));
+    }
+
+    #[test]
+    fn partial_arch_upgrade_history_error_does_not_mask_the_build_failure() {
+        let plans = history_changes(&[update_info("linux", "core"), update_info("paru", "AUR")]);
+        let before = HashMap::from([("linux".into(), "1".into())]);
+        let after = HashMap::from([("linux".into(), "2".into())]);
+        let error = finish_observed_update(
+            plans,
+            &before,
+            Ok(after),
+            Err(anyhow::anyhow!("build failed")),
+            |_, result| {
+                result?;
+                anyhow::bail!("cannot save history")
+            },
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("cannot save history") && message.contains("build failed"));
     }
 
     #[test]

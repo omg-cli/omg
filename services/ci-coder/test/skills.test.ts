@@ -19,6 +19,7 @@ test("Rust async guidance is mandatory in each SDK context hook and its referenc
     const context: Parameters<typeof skills.contextHook>[0] = { sessionID: Session.ID.create(), system: [] };
     inject(context);
     assert(context.system.some((part) => part.text.includes("# Rust Async Patterns")));
+
     return { async dispose() {} };
   }, skills.contextHook);
   assert(skills.read("references/details.md", "rust-async/SKILL.md").includes("### Pattern 1: Concurrent Task Execution"));
@@ -27,6 +28,7 @@ test("Rust async guidance is mandatory in each SDK context hook and its referenc
 test("the actual SDK skill transform registers Rust async guidance for automatic invocation", async () => {
   const skills = await createRequiredSkillsPlugin();
   const entries: Skill.Info[] = [];
+
   const skill: Pick<Plugin.Context["skill"], "transform"> = {
     async transform(callback) {
       callback({
@@ -36,16 +38,19 @@ test("the actual SDK skill transform registers Rust async guidance for automatic
         update() { throw new Error("Unexpected skill update"); },
         remove() { throw new Error("Unexpected skill removal"); },
       });
+
       return { async dispose() {} };
     },
   };
+
   const context = { skill, session: { async hook() { return { async dispose() {} }; } } };
-  const cleanup = await Reflect.apply(skills.plugin.setup, undefined, [context]);
+  const cleanup = await skills.plugin.setup(context);
   const entry = entries.find((entry) => entry.name === "rust-async-patterns");
   assert(entry, "Rust async skill must be registered under its actual name");
   assert.equal(entry.autoinvoke, true);
   assert.equal(entry.content, sourceBundle.files["rust-async/SKILL.md"].content);
-  if (cleanup) await cleanup();
+
+  await cleanup();
 });
 
 test("missing or modified Rust async primary and reference files fail hash admission", async () => {
@@ -158,10 +163,13 @@ test("virtual skill references resolve inside the registry and reject escapes", 
 
 test("OMG always delivers the pinned Rust and TDD primary guidance", async () => {
   const skills = await createRequiredSkillsPlugin();
+
   const context: Parameters<typeof skills.contextHook>[0] = {
     sessionID: Session.ID.create(), system: [],
   };
+
   skills.contextHook(context);
+
   for (const id of ["rust/SKILL.md", "tdd/SKILL.md"]) {
     assert(sourceBundle.required.includes(id), `Missing mandatory skill: ${id}`);
     assert(context.system.some((part) => part.text.includes(skills.read(id))));

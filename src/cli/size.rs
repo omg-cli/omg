@@ -289,7 +289,7 @@ fn show_top_packages_debian(limit: usize) -> Result<Cmd<()>> {
 
     packages.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
 
-    let total: i64 = packages.iter().map(|(_, s)| s).sum();
+    let total = debian_size_total(0, &packages)?;
 
     Ok(Cmd::batch(vec![
         Cmd::header("Disk Usage Analysis", "by installed size"),
@@ -314,20 +314,10 @@ fn show_package_tree_debian(package: &str) -> Result<Cmd<()>> {
     use crate::cli::components::Components;
     use crate::package_managers::debian_db;
 
-    let size = debian_db::get_package_size(package)?
-        .ok_or_else(|| anyhow::anyhow!("Package '{package}' is not installed"))?;
-
-    let (dependencies, _) = debian_db::get_package_dependencies(package)?;
-
-    let mut dep_sizes: Vec<(String, i64)> = Vec::new();
-    for dep_name in dependencies {
-        if let Some(dep_size) = debian_db::get_package_size(&dep_name)? {
-            dep_sizes.push((dep_name, dep_size));
-        }
-    }
-
+    let (size, mut dep_sizes) = debian_db::package_size_tree(package)?;
     dep_sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-    let total_deps: i64 = dep_sizes.iter().map(|(_, s)| s).sum();
+    let total = debian_size_total(size, &dep_sizes)?;
+    let total_deps = total - size;
 
     let mut commands = vec![
         Cmd::header("Package Size Tree", package),
@@ -355,7 +345,6 @@ fn show_package_tree_debian(package: &str) -> Result<Cmd<()>> {
         ));
     }
 
-    let total = size + total_deps;
     commands.push(Cmd::spacer());
     commands.push(Components::kv_list(
         Some("Total Footprint"),
@@ -367,6 +356,15 @@ fn show_package_tree_debian(package: &str) -> Result<Cmd<()>> {
     ));
 
     Ok(Cmd::batch(commands))
+}
+
+#[cfg(any(feature = "debian", feature = "debian-pure"))]
+fn debian_size_total(initial: i64, packages: &[(String, i64)]) -> Result<i64> {
+    packages.iter().try_fold(initial, |total, (_, size)| {
+        total
+            .checked_add(*size)
+            .ok_or_else(|| anyhow::anyhow!("Installed package size total overflow"))
+    })
 }
 
 #[cfg(any(
@@ -433,6 +431,17 @@ fn get_cache_size() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "debian", feature = "debian-pure"))]
+    #[test]
+    fn debian_size_total_checks_the_root_and_dependencies() -> Result<()> {
+        let large = i64::MAX - 1023;
+        let dep = ("lib".to_owned(), 1024);
+        assert_eq!(debian_size_total(2048, std::slice::from_ref(&dep))?, 3072);
+        assert!(debian_size_total(large, std::slice::from_ref(&dep)).is_err());
+        assert!(debian_size_total(0, &[("root".to_owned(), large), dep]).is_err());
+        Ok(())
+    }
 
     #[cfg(not(any(
         feature = "arch",

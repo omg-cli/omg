@@ -59,8 +59,6 @@ pub(crate) enum Outcome {
     Failed,
 }
 
-const TICKS_UNICODE: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
-const TICKS_ASCII: &str = "-\\|/";
 const BAR_CHARS_UNICODE: &str = "█▓▒░ ";
 const BAR_CHARS_ASCII: &str = "=>- ";
 const BYTES_FIGURES: &str = "{bytes}/{total_bytes} {eta}";
@@ -125,11 +123,8 @@ fn meter_style(accent: Accent, figures: &str) -> ProgressStyle {
     let style = ProgressStyle::default_bar()
         .template(&meter_template(accent, figures, style::colors_enabled()))
         .expect("static lane template")
-        .progress_chars(if style::use_unicode() {
-            BAR_CHARS_UNICODE
-        } else {
-            BAR_CHARS_ASCII
-        });
+        .tick_chars(style::spinner_ticks())
+        .progress_chars(style::icon(BAR_CHARS_UNICODE, BAR_CHARS_ASCII));
     style
 }
 
@@ -138,11 +133,7 @@ fn spinner_base(template: &str) -> ProgressStyle {
     ProgressStyle::default_spinner()
         .template(template)
         .expect("static lane template")
-        .tick_chars(if style::use_unicode() {
-            TICKS_UNICODE
-        } else {
-            TICKS_ASCII
-        })
+        .tick_chars(style::spinner_ticks())
 }
 
 #[derive(Debug)]
@@ -289,8 +280,8 @@ impl ProgressTask {
             return;
         }
         let label = self.lock_label().clone();
-        let elapsed = modern_ui::format_duration(self.inner.started.elapsed());
-        modern_ui::emit_or_defer(result_line(outcome, &label, &elapsed));
+        let elapsed = visible(self.inner.mode).then(|| self.inner.started.elapsed());
+        modern_ui::emit_or_defer(result_line(outcome, &label, elapsed));
     }
 
     fn lock_label(&self) -> MutexGuard<'_, String> {
@@ -315,32 +306,25 @@ impl Drop for ProgressTask {
     }
 }
 
-fn result_line(outcome: Outcome, label: &str, elapsed: &str) -> String {
-    if style::colors_enabled() {
-        match outcome {
-            Outcome::Done => {
-                format!(
-                    "  {} {} {}",
-                    "✓".green().bold(),
-                    label,
-                    format!("· {elapsed}").dimmed()
-                )
-            }
-            Outcome::Failed => {
-                format!(
-                    "  {} {} {}",
-                    "✗".red().bold(),
-                    label,
-                    format!("· {elapsed}").dimmed()
-                )
-            }
+fn result_line(outcome: Outcome, label: &str, elapsed: Option<Duration>) -> String {
+    let marker = match outcome {
+        Outcome::Done => {
+            style::maybe_color(style::icon("✓", "OK"), |s| s.green().bold().to_string())
         }
-    } else {
-        match outcome {
-            Outcome::Done => format!("  ✓ {label} · {elapsed}"),
-            Outcome::Failed => format!("  ✗ {label} · {elapsed}"),
+        Outcome::Failed => {
+            style::maybe_color(style::icon("✗", "X"), |s| s.red().bold().to_string())
         }
+    };
+    let mut line = format!("  {marker} {label}");
+    if let Some(elapsed) = elapsed {
+        let timing = format!(
+            " {} {}",
+            style::icon("·", "-"),
+            modern_ui::format_duration(elapsed)
+        );
+        line.push_str(&style::maybe_color(&timing, |s| s.dimmed().to_string()));
     }
+    line
 }
 
 #[cfg(test)]
@@ -423,7 +407,7 @@ mod tests {
         let clone = task.clone();
         let bar = lock_bar(&task.inner).clone().expect("lane exists");
 
-        task.finish(Outcome::Done);
+        temp_env::with_var("OMG_UNICODE", Some("1"), || task.finish(Outcome::Done));
         assert!(lock_bar(&task.inner).is_none());
         assert!(bar.is_finished());
 
@@ -448,6 +432,25 @@ mod tests {
             "completion includes an elapsed duration"
         );
         modern_ui::configure_output(0, false);
+    }
+
+    #[test]
+    #[serial]
+    fn ascii_progress_keeps_interactive_timing_with_or_without_color() {
+        for colors in ["always", "never"] {
+            temp_env::with_vars(
+                [
+                    ("NO_COLOR", None),
+                    ("OMG_COLORS", Some(colors)),
+                    ("OMG_UNICODE", Some("0")),
+                ],
+                || {
+                    let line = result_line(Outcome::Failed, "db", Some(Duration::from_secs(3)));
+                    assert_eq!(console::strip_ansi_codes(&line), "  X db - 3s");
+                    assert!(style::spinner_ticks().is_ascii());
+                },
+            );
+        }
     }
 
     #[test]

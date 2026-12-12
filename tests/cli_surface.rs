@@ -8,6 +8,40 @@ use clap::{Arg, ArgAction, ArgGroup, Command, CommandFactory, Parser, error::Err
 use omg_lib::cli::{Cli, Commands};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+#[test]
+fn invalid_argument_bytes_never_reach_dispatch_or_diagnostics() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir()?;
+    let invalid = std::ffi::OsStr::from_bytes(b"private-argument-sentinel-\xff");
+    let result = std::process::Command::new(common::fixture_cli_path())
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .arg("--version")
+        .arg(invalid)
+        .output()?;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&result.stderr)?.trim(),
+        "Error: Argument 2 is not valid UTF-8"
+    );
+    Ok(())
+}
+
+#[test]
+fn extra_dash_on_info_is_a_usage_error() {
+    let project = common::TestProject::new();
+    for args in [["info", "-", "fd"], ["info", "fd", "-"]] {
+        let result = project.run(&args);
+        assert_eq!(result.exit_code, 2, "{}", result.combined_output());
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.contains("unexpected argument"));
+    }
+    project.close_checked();
+}
+
 #[test]
 fn status_failure_keeps_error_for_reporter_without_rendering_it() {
     use omg_lib::cli::tea::{Cmd, Model, StatusModel, StatusMsg, View};
@@ -345,6 +379,67 @@ fn team_auto_push_commits_only_the_lockfile_in_a_git_workspace() -> anyhow::Resu
     );
     assert_eq!(git(&["ls-files", "--stage", "--", "unrelated"])?, staged);
     assert_eq!(std::fs::read(root.join("unrelated"))?, b"keep staged");
+    project.close_checked();
+    Ok(())
+}
+
+#[cfg(feature = "license")]
+#[test]
+fn account_corruption_is_reported_without_disclosing_or_modifying_credentials() -> anyhow::Result<()>
+{
+    let project = common::TestProject::new();
+    let path = project.data_dir.path().join("license.json");
+    let bytes =
+        br#"{"key":"fixture","tier":"free","validated_at":"private-token-fixture","features":[]}"#;
+    std::fs::write(&path, bytes)?;
+    let export = project.path().join("account-export.json");
+    std::fs::write(&export, b"keep")?;
+    for args in [
+        &["account", "status"][..],
+        &["privacy", "export", "--output", "account-export.json"],
+    ] {
+        let result = project.run_with_env(args, &[("NO_COLOR", "1"), ("RUST_LOG", "warn")]);
+        let output = result.combined_output();
+        assert!(!result.success, "{output}");
+        assert!(
+            output.contains("Malformed dashboard account file"),
+            "{output}"
+        );
+        assert!(!output.contains("private-token-fixture"));
+        assert!(!output.contains("Not linked"));
+        assert_eq!(std::fs::read(&path)?, bytes);
+        assert_eq!(std::fs::read(&export)?, b"keep");
+    }
+    project.close_checked();
+    Ok(())
+}
+
+#[cfg(all(feature = "license", unix))]
+#[test]
+fn account_rejects_symlinks_and_unlinks_dangling_entries() -> anyhow::Result<()> {
+    let project = common::TestProject::new();
+    let path = project.data_dir.path().join("license.json");
+    let target = project.path().join("outside");
+    std::fs::write(&target, b"keep")?;
+    std::os::unix::fs::symlink(&target, &path)?;
+    let result = project.run(&["account", "status"]);
+    assert!(!result.success);
+    assert!(result.combined_output().contains("not a regular file"));
+    assert_eq!(std::fs::read(&target)?, b"keep");
+    std::fs::remove_file(&target)?;
+    for _ in 0..2 {
+        let result = project.run(&["account", "unlink"]);
+        assert!(result.success, "{}", result.combined_output());
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .expect_err("removed")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    let result = project.run(&["account", "status"]);
+    assert!(result.success, "{}", result.combined_output());
+    assert!(result.stdout.contains("Not linked"));
     project.close_checked();
     Ok(())
 }

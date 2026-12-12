@@ -121,9 +121,12 @@ export async function createRequiredSkillsPlugin(bundle: SkillBundle = bundledSk
     delivered.add(context.sessionID);
   };
 
-  const plugin: Plugin.Plugin = {
+  const plugin = {
     id: "omg-required-skills",
-    async setup(context) {
+    async setup(context: {
+      skill: Pick<Plugin.Context["skill"], "transform">;
+      session: Pick<Plugin.Context["session"], "hook">;
+    }) {
       const registrations = [
         await context.skill.transform((editor) => {
           for (const [index, id] of required.filter((id) => id !== "workerd/ADAPTER.md").entries())
@@ -146,7 +149,7 @@ export async function createRequiredSkillsPlugin(bundle: SkillBundle = bundledSk
         delivered.clear();
       };
     },
-  };
+  } satisfies Plugin.Plugin;
 
   return {
     plugin,

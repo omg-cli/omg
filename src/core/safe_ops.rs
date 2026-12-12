@@ -5,9 +5,64 @@
 //! throughout the codebase while maintaining performance and ergonomics.
 
 use anyhow::{Context, Result};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+
+/// Upper bound for individual private state files, including privacy exports.
+pub(crate) const MAX_PRIVATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read optional private state without following links or waiting on a FIFO.
+/// Check the open file and cap the read in case it changed after inspection.
+pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
+        }
+    };
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "Private state file is not a regular file: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        metadata.len() <= MAX_PRIVATE_FILE_BYTES,
+        "Private state file exceeds the {} byte limit: {}",
+        MAX_PRIVATE_FILE_BYTES,
+        path.display()
+    );
+
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_options
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
+    let file = open_options
+        .open(path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Private state file is not a regular file: {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_PRIVATE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_PRIVATE_FILE_BYTES,
+        "Private state file exceeds the {} byte limit: {}",
+        MAX_PRIVATE_FILE_BYTES,
+        path.display()
+    );
+    Ok(Some(bytes))
+}
+
 /// Create a `NonZeroU32` with a default fallback value.
 ///
 /// If both `value` and `default` are zero, falls back to `NonZeroU32::MIN` (1).

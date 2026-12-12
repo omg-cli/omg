@@ -448,15 +448,13 @@ impl UsageStats {
     }
 
     pub async fn sync(&mut self) -> Result<()> {
-        let payload = self.sync_payload();
-        let client = crate::core::http::shared_client();
-        client
-            .post(super::service_api::REPORT_USAGE)
-            .json(&payload)
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()
+        self.sync_to(super::service_api::REPORT_USAGE, &Self::path()?)
+            .await
+    }
+
+    async fn sync_to(&mut self, endpoint: &str, path: &Path) -> Result<()> {
+        super::telemetry_client::post(endpoint, &self.sync_payload())
+            .await
             .context("Usage sync server rejected the update")?;
 
         self.last_sync = jiff::Timestamp::now().as_second();
@@ -465,7 +463,7 @@ impl UsageStats {
         // counters recorded by concurrent invocations while the network
         // request was in flight.
         let synced_at = self.last_sync;
-        update_locked(&Self::path()?, |stats| stats.last_sync = synced_at)?;
+        update_locked(path, |stats| stats.last_sync = synced_at)?;
 
         Ok(())
     }
@@ -1271,6 +1269,43 @@ mod tests {
         assert_eq!(stats.commands.get("search"), Some(&2));
         assert_eq!(stats.commands.get("info"), Some(&1));
         assert_eq!(stats.time_saved_ms, 127 + 127 + 132);
+    }
+
+    #[tokio::test]
+    async fn usage_sync_requires_direct_success() -> Result<()> {
+        use crate::core::telemetry_client::with_upload_response;
+
+        let directory = lock_fixture_tempdir();
+        let path = directory.path().join("usage.json");
+        let mut stats = UsageStats {
+            last_sync: 42,
+            ..UsageStats::default()
+        };
+        stats.save_to(&path)?;
+        for (response, code) in [
+            ("302 Found", 302),
+            ("303 See Other\r\nLocation: /success", 303),
+            ("403 Forbidden", 403),
+        ] {
+            let error = with_upload_response(response, async |endpoint| {
+                stats.sync_to(endpoint, &path).await
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&format!("HTTP {code}")),
+                "{error:#}"
+            );
+            assert_eq!(stats.last_sync, 42);
+            assert_eq!(UsageStats::load_from(&path)?.last_sync, 42);
+        }
+        with_upload_response("204 No Content", async |endpoint| {
+            stats.sync_to(endpoint, &path).await
+        })
+        .await?;
+        assert!(stats.last_sync > 42);
+        assert_eq!(UsageStats::load_from(&path)?.last_sync, stats.last_sync);
+        Ok(())
     }
 
     #[test]

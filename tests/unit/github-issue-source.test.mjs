@@ -11,19 +11,25 @@ import { ciImageInputsSha256 } from "../../scripts/ci-image-inputs.mjs";
 const issue = { number: 1011, state: "open", title: "config validate reports success on invalid configuration",
     body: "`src/cli/config.rs:1` returns success after finding issues. Preserve assertions.",
     html_url: "https://github.com/omg-cli/omg/issues/1011" };
+
 const source = "pub fn validate() -> bool { true }\n";
+
 function api(value = issue) {
     return { request: async (method, route) => {
         assert.equal(method, "GET");
         assert.equal(route, "/repos/omg-cli/omg/issues/1011");
+
         return value;
     } };
 }
+
 async function fixture(run) {
     const directory = await mkdtemp(path.join(tmpdir(), "omg-issue-source-"));
+
     const git = (...args) => execFileSync("git", ["-c", "maintenance.auto=false", "-c", "gc.auto=0", ...args], {
-        cwd: directory, encoding: "utf8", windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+        cwd: directory, encoding: "utf8", windowsHide: true, timeout: 5000, stdio: ["pipe", "pipe", "pipe"],
     }).trim();
+
     try {
         git("init");
         await mkdir(path.join(directory, "src/cli"), { recursive: true });
@@ -38,9 +44,11 @@ test("manual issue repair selects one exact OMG issue without audit inputs", () 
     const event = { repository: { full_name: "omg-cli/omg" }, inputs: {
         branch: "main", scope: "issue", issue: "1011", publish: "true",
     } };
+
     assert.deepEqual(reviewTarget("workflow_dispatch", event), {
         branch: "main", sha: null, publish: true, range: { kind: "issue", issue: 1011 },
     });
+
     for (const issue of ["", "0", "-1", "1,2", "1011x", "9007199254740992"])
         assert.throws(() => reviewTarget("workflow_dispatch", {
             ...event, inputs: { ...event.inputs, issue },
@@ -51,8 +59,10 @@ test("manual issue repair selects one exact OMG issue without audit inputs", () 
     assert.throws(() => reviewTarget("workflow_dispatch", {
         ...event, inputs: { ...event.inputs, scope: "changes" },
     }), /issue/i);
+
     const campaign = reviewTarget("workflow_dispatch", { repository: event.repository,
         inputs: { branch: "main", scope: "test-audit", issue: "", publish: "true" } });
+
     assert.equal(campaign.range.kind, "test-audit");
     assert.equal(campaign.range.cursor, 0);
 });
@@ -93,6 +103,7 @@ test("issue preflight refuses oversized and symlink Git objects without partial 
 
 test("issue intake delivers complete untrusted evidence through the existing source review", async () => fixture(async ({ directory, sha }) => {
     const calls = [];
+
     const result = await runReviewFlow({
         target: { branch: "main", sha, publish: false, range: { kind: "issue", issue: 1011 } },
         io: {
@@ -100,9 +111,14 @@ test("issue intake delivers complete untrusted evidence through the existing sou
             collect: async (_sha, _branch, range) => {
                 calls.push("collect");
                 assert.deepEqual(range, { kind: "issue", issue: 1011 });
+
                 return collectIssueSources({ github: api(), sha, number: 1011, directory });
             },
-            format: async () => { calls.push("format"); return { status: "passed" }; },
+            format: async () => {
+                calls.push("format");
+
+                return { status: "passed" };
+            },
             review: async input => {
                 calls.push("review");
                 assert.equal(input.sourceFiles[0].content, "pub fn validate() -> bool { true }\n");
@@ -110,12 +126,14 @@ test("issue intake delivers complete untrusted evidence through the existing sou
                 assert.equal(input.ciFailures[0].log.endsWith(issue.body), true);
                 assert.deepEqual(input.changedPaths, []);
                 assert.equal(input.diff, "");
+
                 return { repository: "omg-cli/omg", sha, branch: "main", model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
                     publication: "requires-verifier", suppliedPaths: ["src/cli/config.rs"], readPaths: ["src/cli/config.rs"],
                     readDiff: false, readCiFailures: [0], codeExecutions: 1, sourceToolCalls: 1, kind: "no-findings", summary: "Fixture makes no repair claim." };
             },
         },
     });
+
     assert.deepEqual(calls, ["collect", "format", "review"]);
     assert.equal(result.status, "reviewed");
     assert.equal(result.sourceRange.issue.number, 1011);
@@ -138,16 +156,20 @@ test("image identity follows committed content and modes, excludes unrelated cod
     const files = ["services/cloud-ci/Dockerfile", "services/cloud-ci/verifier.mjs", "services/cloud-ci/runner/run.mjs",
         "scripts/rust-source-policy.mjs", "scripts/prepare-node-test-fixture.py", "scripts/test_qemu_boot_diagnostics.py",
         "scripts/qemu-boot-diagnostics.sh", "scripts/benchmark-qemu.sh", "scripts/test_qemu_cloud_init_ready.py", "scripts/check-qemu-cloud-init.sh"];
+
     for (const file of files) {
         await mkdir(path.dirname(path.join(directory, file)), { recursive: true });
         await writeFile(path.join(directory, file), file.endsWith("Dockerfile")
             ? "FROM pinned-base\nCOPY services/cloud-ci/runner/ /runtime/\n" : "image input\n");
     }
+
     const commit = message => {
         git("add", ".");
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", message);
+
         return git("rev-parse", "HEAD");
     };
+
     const fingerprint = revision => ciImageInputsSha256(revision, async args => git(...args));
     const first = await fingerprint(commit("image"));
     git("update-index", "--chmod=+x", "services/cloud-ci/runner/run.mjs");
@@ -166,4 +188,4 @@ test("image identity follows committed content and modes, excludes unrelated cod
     await writeFile(path.join(directory, "services/cloud-ci/Dockerfile"), "FROM pinned-base\nCOPY services/cloud-ci/runner/ /runtime/\n");
     await rm(path.join(directory, "scripts/check-qemu-cloud-init.sh"));
     await assert.rejects(fingerprint(commit("missing image input")), /missing/);
-}));
+}), 30000);

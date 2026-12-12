@@ -144,11 +144,13 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
 
             if (url.pathname === "/runs") {
                 input = parseStart(document);
+
                 if (size > (input.testAudit ? 1024 * 1024 : 65536)) return json({ error: "CI request too large" }, 413);
             }
             else z.strictObject({}).parse(document);
         } catch {
             if (size > 65536) return json({ error: "CI request too large" }, 413);
+
             return json({ error: "Invalid CI request" }, 400);
         }
 
@@ -276,28 +278,17 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
     const state = await (await env.CI_WORKFLOW.get(id)).status();
 
     if (!suffix) return json({ id, ...input, status: state.status });
+    const failed = state.status === "errored" || state.status === "terminated";
+
+    if (!failed && !terminalSuccess(state.status))
+        return json({ id, status: state.status, error: "Workflow is not terminal" }, 202);
+
+    if (failed && suffix === "receipt")
+        return json({ id, status: state.status, error: "Workflow has not completed successfully" }, 422);
+
     const receipt = await env.BACKUP_BUCKET.get(receiptKey(input));
 
-    if (!receipt)
-        return json(
-            { id, status: state.status, error: "Receipt unavailable" },
-            terminalSuccess(state.status) ? 502 : 202,
-        );
-
-    if (suffix === "evidence") {
-        if (!["complete", "errored", "terminated"].includes(state.status))
-            return json({ id, status: state.status, error: "Workflow is not terminal" }, 202);
-
-        return new Response(receipt.body, {
-            headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-        });
-    }
-
-    if (!terminalSuccess(state.status))
-        return json(
-            { id, status: state.status, error: "Workflow has not completed successfully" },
-            ["errored", "terminated"].includes(state.status) ? 422 : 202,
-        );
+    if (!receipt) return json({ id, status: state.status, error: "Receipt unavailable" }, 502);
 
     return new Response(receipt.body, {
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },

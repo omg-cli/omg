@@ -4,10 +4,15 @@ import { decideAiFixReview } from "../../scripts/ai-fix-review.mjs";
 import { admitPublishedTree, gitBlobSha } from "../../scripts/ai-fix-review.mjs";
 
 const head = "a".repeat(40);
+
 const base = "b".repeat(40);
+
 const key = "c".repeat(64);
+
 const repository = { full_name: "omg-cli/omg" };
+
 const names = ["CI Success", "Instrumented coverage tests", "Generate Coverage Report", "Orchestration tests, types and dry builds", "QEMU behavioral verification / QEMU matrix result"];
+
 function fixture() {
     return {
         expectedHead: head,
@@ -63,6 +68,7 @@ function treeFixture() {
     const content = "pub const VALUE: u8 = 2;\n";
     const original = { path: "src/value.rs", mode: "100644", type: "blob", sha: base };
     const untouched = { path: "tests/value.rs", mode: "100644", type: "blob", sha: "1".repeat(40) };
+
     return {
         proposal: { changes: [{ path: original.path, originalBlobSha: base, newContent: content }] },
         baseTree: { truncated: false, tree: [original, untouched] },

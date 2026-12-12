@@ -100,12 +100,12 @@ pub fn maybe_color(text: &str, f: impl Fn(&str) -> String) -> String {
 /// Get an icon (unicode or ASCII fallback)
 #[inline]
 #[must_use]
-fn icon(unicode: &str, ascii: &str) -> String {
-    if use_unicode() {
-        unicode.to_string()
-    } else {
-        ascii.to_string()
-    }
+pub(super) fn icon(unicode: &'static str, ascii: &'static str) -> &'static str {
+    if use_unicode() { unicode } else { ascii }
+}
+
+pub(super) fn spinner_ticks() -> &'static str {
+    icon("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", "-\\|/")
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -372,14 +372,7 @@ pub fn size(bytes: u64) -> String {
 #[must_use]
 #[expect(clippy::expect_used, clippy::literal_string_with_formatting_args)] // Static indicatif templates are always valid; braces are template syntax not Rust format args
 pub fn spinner(msg: &str) -> ProgressBar {
-    let pb = ProgressBar::new_spinner();
-
-    // Use appropriate spinner style based on terminal capabilities
-    let tick_chars = if use_unicode() {
-        "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    } else {
-        "-\\|/"
-    };
+    let pb = super::modern_ui::register_spinner(ProgressBar::new_spinner());
 
     let template = if colors_enabled() {
         "{spinner:.cyan} {msg}"
@@ -391,10 +384,12 @@ pub fn spinner(msg: &str) -> ProgressBar {
         ProgressStyle::default_spinner()
             .template(template)
             .expect("static template")
-            .tick_chars(tick_chars),
+            .tick_chars(spinner_ticks()),
     );
     pb.set_message(msg.to_string());
-    pb.enable_steady_tick(std::time::Duration::from_millis(80));
+    if super::modern_ui::output_mode() == super::modern_ui::OutputMode::Interactive {
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+    }
     pb
 }
 

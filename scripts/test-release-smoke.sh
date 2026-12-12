@@ -94,6 +94,7 @@ case "${1:-}" in
   info) exit "${FAKE_INFO_EXIT:-0}" ;;
   pull) exit 0 ;;
   build)
+    if [[ -n "${FAKE_BUILD_LOG:-}" ]]; then printf '%s\n' "$FAKE_BUILD_LOG" >&2; fi
     [[ "${FAKE_BUILD_EXIT:-0}" == 0 ]] || exit "$FAKE_BUILD_EXIT"
     iidfile=""
     while (($#)); do
@@ -388,6 +389,19 @@ export FAKE_BUILD_EXIT=7
 assert_rc 3 "$runner" "${fedora_family_args[@]}" --evidence-dir "$scratch/fedora-seed-error"
 unset FAKE_BUILD_EXIT
 [[ "$(grep -c '"result":"HARNESS_ERROR"' "$(results_file "$scratch/fedora-seed-error")")" -eq 3 ]] || fail 'Fedora metadata seed failure was blamed on the product or skipped cases'
+seed_result="$(dirname "$(results_file "$scratch/fedora-seed-error")")/fedora-cache-seed-build.txt"
+grep -Fxq 'outcome=build_failed' "$seed_result" || fail 'ordinary seed failure misclassified'
+grep -Fxq 'observed_exit=7' "$seed_result" || fail 'seed failure exit was lost'
+for scenario in '124 timeout' '130 interrupted' '137 killed' '1 builder_canceled'; do
+  read -r status outcome <<< "$scenario"
+  evidence="$scratch/fedora-$outcome"
+  FAKE_BUILD_EXIT="$status" FAKE_BUILD_LOG='context canceled' FAKE_ENGINE_ARGS="$evidence.engine" \
+    assert_rc 3 "$runner" "${fedora_family_args[@]}" --evidence-dir "$evidence"
+  seed_result="$(dirname "$(results_file "$evidence")")/fedora-cache-seed-build.txt"
+  grep -Fxq "outcome=$outcome" "$seed_result" || fail "$outcome missing from seed evidence"
+  grep -Fxq "observed_exit=$status" "$seed_result" || fail "$outcome lost observed exit"
+  if grep -qx run "$evidence.engine"; then fail 'seed failure executed a product case'; fi
+done
 export FAKE_INSPECT_EXIT=7
 assert_rc 3 "$runner" "${fedora_family_args[@]}" --evidence-dir "$scratch/fedora-image-missing"
 unset FAKE_INSPECT_EXIT

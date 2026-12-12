@@ -58,9 +58,9 @@ on:
         default: false
 
 concurrency:
-  # Matrix values belong to job-level groups. Separate interactive runs
-  # from nightly evidence at both workflow and job scope.
-  group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'interactive' }}-${{ inputs.partition || 'all' }}
+  # Manual runs may cover different architectures, distros or releases on the
+  # same ref. Keep each dispatch independent at workflow and ARM job scope.
+  group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}-${{ inputs.partition || 'all' }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
@@ -265,7 +265,7 @@ jobs:
   build-staged-arm:
     name: "Staged build arm64 (${{ matrix.distro }})"
     concurrency:
-      group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'interactive' }}-build-staged-arm-${{ matrix.distro }}
+      group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}-build-staged-arm-${{ matrix.distro }}
       cancel-in-progress: ${{ github.event_name != 'schedule' }}
     needs: [prepare, arm-runner-health]
     if: needs.prepare.outputs.staged == 'true' && needs.prepare.outputs.arm64 == 'true' && needs.prepare.outputs.build-arm64 != '[]'
@@ -435,7 +435,7 @@ jobs:
   guest-arm:
     name: "QEMU guest arm64 (${{ matrix.distro }})"
     concurrency:
-      group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'interactive' }}-guest-arm-${{ matrix.distro }}
+      group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}-guest-arm-${{ matrix.distro }}
       cancel-in-progress: ${{ github.event_name != 'schedule' }}
     needs: [prepare, arm-runner-health, build-staged-arm, build-staged-ubuntu-arm, fedora-sqlite-arm]
     if: >-
@@ -606,7 +606,21 @@ jobs:
           printf '| Job | Result |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
           jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<< "$JOB_RESULTS" >> "$GITHUB_STEP_SUMMARY"
           jq -e '
+            def selected_lanes_match:
+              .prepare.outputs as $plan |
+              ($plan.distros | fromjson) as $distros |
+              ([$plan.x64, $plan.arm64] | all(. == "true" or . == "false") and any(. == "true")) and
+              ($distros | type == "array" and length > 0 and sort == unique) and
+              ($distros - ["arch", "debian", "debian-trixie", "ubuntu", "fedora"] == []) and
+              (if $plan.x64 == "true" then
+                 ($plan.lanes | fromjson | type == "array" and (map(.distro) | sort) == ($distros | sort))
+               else true end) and
+              (if $plan.arm64 == "true" then
+                 ($plan["arm-distros"] | fromjson |
+                   type == "array" and length > 0 and sort == (($distros - ["arch", "debian-trixie"]) | sort))
+               else true end);
             .prepare.result == "success" and
+            selected_lanes_match and
             (all(.[]; .result == "success" or .result == "skipped")) and
             (if .prepare.outputs.arm64 == "true" then .["arm-runner-health"].result == "success" else .["arm-runner-health"].result == "skipped" end) and
             (if .prepare.outputs.x64 == "true" then .guest.result == "success" else .guest.result == "skipped" end) and

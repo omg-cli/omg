@@ -1,7 +1,9 @@
 import { z } from "zod";
 
 export const boundedText = (maximum: number) => z.string().min(1).max(maximum);
+
 export const sha40 = z.string().regex(/^[a-f0-9]{40}$/);
+
 export const sha64 = z.string().regex(/^[a-f0-9]{64}$/);
 
 export const regressionPath = z.string().regex(/^tests\/ai-review-[a-f0-9]{16}-[a-f0-9]{12}\.rs$/);

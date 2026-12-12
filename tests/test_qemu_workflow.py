@@ -589,6 +589,18 @@ exit "$rc"
         return self.run_script('gh() { printf "v9.8.7\\n"; }\n' + literal(block, 'run', 8), env, directory)
 
 
+    def run_success_summary(self, directory, outputs):
+        script = literal(step('Summarize and require selected guest jobs'), 'run', 8)
+        arm = 'success' if outputs['arm64'] == 'true' else 'skipped'
+        jobs = {
+            'prepare': {'result': 'success', 'outputs': outputs},
+            'guest': {'result': 'success' if outputs['x64'] == 'true' else 'skipped'},
+            'arm-runner-health': {'result': arm},
+            'guest-arm': {'result': arm},
+        }
+        result, _ = self.run_script(script, {'JOB_RESULTS': json.dumps(jobs)}, directory)
+        return result
+
     def test_automatic_partitions_are_disjoint_and_complete(self):
         for event in ('push', 'pull_request', 'merge_group'):
             selected = {}
@@ -605,6 +617,8 @@ exit "$rc"
                     self.assertEqual((values['x64'], values['arm64']), ('true', 'false'))
                     self.assertEqual({row['distro'] for row in json.loads(values['build-x64'])},
                                      set(distros) - {'ubuntu'})
+                    summary = self.run_success_summary(Path(tmp), values)
+                    self.assertEqual(summary.returncode, 0, summary.stderr)
                     selected[partition] = set(distros)
             self.assertEqual(selected['fedora'], {'fedora'})
             self.assertEqual(selected['non-fedora'], {'arch', 'debian', 'debian-trixie', 'ubuntu'})
@@ -638,6 +652,8 @@ exit "$rc"
                 self.assertEqual(result.returncode != 0, invalid, result.stderr)
                 if invalid:
                     continue
+                summary = self.run_success_summary(Path(tmp), values)
+                self.assertEqual(summary.returncode, 0, summary.stderr)
                 self.assertEqual(values['x64'], str(arch != 'arm64').lower())
                 self.assertEqual(values['arm64'], str(staged and arch != 'x64' and distro not in ('arch', 'debian-trixie')).lower())
                 self.assertEqual(json.loads(values['distros']), ['arch', 'debian', 'debian-trixie', 'ubuntu', 'fedora'] if distro == 'all' else [distro])
@@ -756,15 +772,46 @@ exit "$rc"
             self.assertEqual(values['x64'], 'true')
             self.assertEqual(values['arm64'], 'false')
 
+    def test_summary_requires_exact_selected_lanes_even_when_jobs_succeed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result, plan = self.selection(root, True, 'all', 'all')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lanes = json.loads(plan['lanes'])
+            arm = json.loads(plan['arm-distros'])
+            distros = json.loads(plan['distros'])
+            arch = next(lane for lane in lanes if lane['distro'] == 'arch')
+            for changes, expected in (
+                ({'lanes': lanes[::-1]}, True),
+                ({'lanes': lanes[1:]}, False),
+                ({'lanes': lanes[:-1] + [lanes[0]]}, False),
+                ({'lanes': []}, False),
+                ({'lanes': None}, False),
+                ({'arm-distros': arm[::-1]}, True),
+                ({'arm-distros': arm[1:]}, False),
+                ({'arm-distros': arm + [arm[0]]}, False),
+                ({'distros': distros + ['arch'], 'lanes': lanes + [arch]}, False),
+                ({'distros': [], 'lanes': []}, False),
+                ({'x64': 'invalid'}, False),
+            ):
+                with self.subTest(changes=changes):
+                    outputs = {**plan, **{key: value if isinstance(value, str) else json.dumps(value)
+                                          for key, value in changes.items()}}
+                    outcome = self.run_success_summary(root, outputs)
+                    self.assertEqual(outcome.returncode == 0, expected, outcome.stderr)
+
     def test_summary_rejects_failed_cancelled_and_missing_selected_jobs(self):
         script = literal(step('Summarize and require selected guest jobs'), 'run', 8)
         for x64, arm in itertools.product([False, True], repeat=2):
-            good = {'prepare': {'result': 'success', 'outputs': {'x64': str(x64).lower(), 'arm64': str(arm).lower()}},
+            plan = {'x64': str(x64).lower(), 'arm64': str(arm).lower(),
+                    'distros': '["debian"]', 'lanes': '[{"distro":"debian"}]',
+                    'arm-distros': '["debian"]'}
+            good = {'prepare': {'result': 'success', 'outputs': plan},
                     'build-staged': {'result': 'skipped'},
                     'arm-runner-health': {'result': 'success' if arm else 'skipped'},
                     'guest': {'result': 'success' if x64 else 'skipped'},
                     'guest-arm': {'result': 'success' if arm else 'skipped'}}
-            variants = [(good, True)]
+            variants = [(good, x64 or arm)]
             for job in good:
                 for status in ['failure', 'cancelled'] + (['skipped'] if job == 'prepare' or job == 'guest' and x64 or job in ('guest-arm', 'arm-runner-health') and arm else []):
                     changed = json.loads(json.dumps(good))

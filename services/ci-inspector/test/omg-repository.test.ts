@@ -52,6 +52,7 @@ test("Rust review accepts a production repair and a new standalone regression", 
             },
         ],
     };
+
     expect(validateReviewProposal(sourceReviewInputSchema.parse(source), proposal)).toEqual(
         proposal,
     );

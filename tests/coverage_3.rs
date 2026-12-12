@@ -19,8 +19,7 @@
 //!   malformed IDs are rejected before any lookup.
 //! - Destructive-operation gate: rollback of an existing transaction without
 //!   --yes in non-interactive mode must fail and name the remedy command.
-//! - Install rollback end-to-end (mock backend): prints removal work, exits 0,
-//!   records a Remove transaction sourced "rollback" into history.json.
+//! - Install rollback refuses an unproven removal and leaves history unchanged.
 //! - `env sync` input validation exit codes: >255-char or control-character
 //!   arguments fail with exit != 0 and the exact message
 //!   "Invalid Gist URL or ID", before any network activity.
@@ -200,6 +199,39 @@ fn rollback_sync_transaction_reports_nothing_to_do() {
         "sync rollback must not attempt package operations:\n{}",
         result.stdout
     );
+}
+
+#[test]
+fn rollback_compact_prefix_resolves_hyphenated_history_and_still_refuses_ambiguity() {
+    let project = TestProject::for_distro("arch");
+    let first = txn_json("11111111-aaaa-2222-bbbb-3333cccc4444", "Sync", true, "");
+    let second = txn_json("11111111-aaaa-2222-bbbb-3333cccc4445", "Sync", true, "");
+    seed_history(&project, std::slice::from_ref(&first));
+    for id in ["11111111AAAA2", SYNC_TXN_ID] {
+        let result = project.run(&["rollback", id, "--yes"]);
+        result.assert_success();
+        result.assert_stdout_contains("Nothing to roll back");
+    }
+    seed_history(&project, &[first, second]);
+    let result = project.run(&["rollback", "11111111aaaa2", "--yes"]);
+    result.assert_failure();
+    result.assert_stderr_contains("ambiguous");
+    project.close_checked();
+}
+
+#[test]
+fn rollback_with_local_source_refuses_before_package_work() -> anyhow::Result<()> {
+    let project = TestProject::for_distro("arch");
+    let change = change_json("local-fixture", Some("1.0.0"), "local");
+    seed_history(&project, &[txn_json(SYNC_TXN_ID, "Update", true, &change)]);
+    let history = project.data_dir.path().join("history.json");
+    let previous = std::fs::read(&history)?;
+    let result = project.run(&["rollback", SYNC_TXN_ID, "--yes"]);
+    result.assert_failure();
+    result.assert_stderr_contains("Cannot automatically restore local package 'local-fixture'");
+    assert_eq!(std::fs::read(history)?, previous);
+    project.close_checked();
+    Ok(())
 }
 
 #[test]

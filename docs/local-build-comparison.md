@@ -4,18 +4,22 @@ Run these commands from the existing OMG checkout in Windows PowerShell. The loc
 
 ## Run the local measurement
 
-Use the prepared Ubuntu 24.04 template and its existing tools and backing image. Keep the paths under `.git` on C:.
+Use an Ubuntu 24.04 template, tools and backing image prepared under this checkout's Git administration directory on C:. In a linked worktree, `.git` is a file. Resolve the directory with `git rev-parse --absolute-git-dir`. The paths and commit below reproduce the layout of the recorded experiment. For a new run, supply the paths of the prepared artifacts and the commit to compare.
 
 ```powershell
+$gitDir = git rev-parse --absolute-git-dir
+if ($LASTEXITCODE -ne 0) { throw "Cannot locate checkout metadata" }
 python scripts/windows-build-comparison.py `
-    --tools .git/local-consolidation-20261109/dependency-repair/windows-whpx-pilot/tools/msys64 `
-    --image .git/local-consolidation-20261109/dependency-repair/windows-whpx-pilot/images/ubuntu-noble-20260926-amd64.qcow2 `
-    --template .git/native-whpx-20261110/state/templates/ubuntu-8d07577e85afa903d68d6dcb886b93ae2928e3b169d2ae12f7232090a91367cd.qcow2 `
+    --tools "$gitDir/local-consolidation-20261109/dependency-repair/windows-whpx-pilot/tools/msys64" `
+    --image "$gitDir/local-consolidation-20261109/dependency-repair/windows-whpx-pilot/images/ubuntu-noble-20260926-amd64.qcow2" `
+    --template "$gitDir/native-whpx-20261110/state/templates/ubuntu-8d07577e85afa903d68d6dcb886b93ae2928e3b169d2ae12f7232090a91367cd.qcow2" `
     --memory-mib 8192 `
     --source-sha 329ed5b7a2d01ce40cbe0b0b70f42d66cfebd0ee
 ```
 
-The runner prints the path to its host receipt under `.git/native-whpx-20261110/state/comparison-*`. Read `guest-receipt.json` for individual measurements and `evidence.tar.gz` for logs. Accept a run only when both host and guest receipts report `complete`.
+The runner prints the path to its host receipt under `$gitDir/native-whpx-20261110/state/comparison-*`. Read `guest-receipt.json` for individual measurements and `evidence.tar.gz` for logs. Accept a run only when both host and guest receipts report `complete`.
+
+For `scripts/windows-qemu.py`, the guest recipe is part of the template key. Run `prepare` again after changing that recipe. Keep the previous template until you have verified the replacement.
 
 The current tool streams JSON phase starts and ends with labels. The published experiment used driver `12a972` and script SHA-256 `8547944aa09b09acf467abc4c3f4763bc221df89043e4c412e2771ed6161c11b`, before these progress records were added.
 

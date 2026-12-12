@@ -130,7 +130,7 @@ futures = "0.3.32"
 
 # Serialization
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 toml = { version = "1.0.3", features = ["preserve_order"] }
 # Comment- and key-preserving config rewrites in settings.rs save().
 toml_edit = "0.25"
@@ -164,6 +164,7 @@ zip = { version = "9.0.5", default-features = false, features = [
 lzma-rust2 = { version = "0.21.0", default-features = false, features = ["std", "xz"] }
 regex = "1.12.2"
 shell-words = { version = "1.1.1", optional = true }
+rpm-version = { version = "=0.5.2", optional = true }
 ruzstd = "0.9.0" # Pure Rust zstd decoder (replaces zstd)
 
 # Git operations - using command-line git (always available on Arch)
@@ -256,7 +257,7 @@ rayon = "1.11.0"
 
 # Bundle the production crypto backend for portable package-signature verification.
 openssl-sys = { version = "=0.9.117", features = ["vendored", "vendored-4"], optional = true }
-sequoia-openpgp = { version = "2.5", default-features = false, features = [
+sequoia-openpgp = { version = "2.6", default-features = false, features = [
   "crypto-openssl",
 ], optional = true }
 nucleo-matcher = "0.3.1"
@@ -410,11 +411,11 @@ pgp = ["sequoia-openpgp", "dep:openssl-sys"]
 # Requires libapt-pkg-dev: `apt install libapt-pkg-dev`
 debian = ["ar", "rust-apt"]
 
-# Pure Rust Debian support (no FFI, no system dependencies) - for testing/indexing
+# Rust Debian indexer and tests, without libapt. Live transactions require debian.
 debian-pure = ["ar"]
 
-# Fedora/RHEL support (DNF/RPM) with bundled SQLite.
-fedora = ["rusqlite", "serde_json/raw_value", "dep:shell-words"]
+# Rust RPM version ordering and bundled SQLite. Keep RPM and DNF for system operations.
+fedora = ["dep:rpm-version", "rusqlite", "serde_json/raw_value", "dep:shell-words"]
 
 # macOS/Homebrew support.
 macos = []

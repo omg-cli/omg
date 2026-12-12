@@ -70,6 +70,12 @@ pub(crate) struct RustToolchainStatus {
     pub(crate) missing_targets: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelPolicy {
+    Refresh,
+    RestoreInstalled,
+}
+
 #[derive(Clone, Copy)]
 enum ToolchainPublication {
     Create,
@@ -143,24 +149,31 @@ impl RustManager {
         Ok(versions)
     }
 
-    /// Install Rust - PURE RUST, NO SUBPROCESS
+    /// An explicit selection must verify a rolling channel before activation.
     pub async fn install(&self, version: &str) -> Result<()> {
+        self.select_toolchain(version, ChannelPolicy::Refresh).await
+    }
+
+    /// Restore the installed selection without advancing a saved rolling channel.
+    pub(crate) async fn restore(&self, version: &str) -> Result<()> {
+        self.select_toolchain(version, ChannelPolicy::RestoreInstalled)
+            .await
+    }
+
+    async fn select_toolchain(&self, version: &str, policy: ChannelPolicy) -> Result<()> {
         let toolchain = RustToolchainSpec::parse(version)?;
         let mutation_lock = self.lock_mutations()?;
         let version_dir = self.toolchain_dir(&toolchain);
 
         Self::reject_invalid_toolchain_path(&version_dir)?;
         if is_valid_version_dir(&version_dir) {
-            match self
-                .refresh_rolling_toolchain(&toolchain, &mutation_lock)
-                .await
+            if policy == ChannelPolicy::RestoreInstalled
+                || !self
+                    .refresh_rolling_toolchain(&toolchain, &mutation_lock)
+                    .await
+                    .with_context(|| format!("Failed to refresh Rust {}", toolchain.name()))?
             {
-                Ok(true) => {}
-                Ok(false) => print_already_installed("Rust", &toolchain.name()),
-                Err(error) => {
-                    tracing::warn!("Could not refresh Rust {}: {error}", toolchain.name());
-                    print_already_installed("Rust", &toolchain.name());
-                }
+                print_already_installed("Rust", &toolchain.name());
             }
             return self.activate_toolchain(&toolchain, &mutation_lock);
         }
@@ -987,6 +1000,77 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rolling_install_keeps_current_until_the_channel_can_be_verified() -> Result<()> {
+        let path = "/dist/channel-rust-nightly.toml";
+        let release = "1.94.0-nightly (owned fixture)";
+        let server = super::super::test_https::HttpsFixture::new(
+            "static.rust-lang.org",
+            vec![
+                (path.into(), b"manifest-version = '2'\n".to_vec()),
+                (
+                    path.into(),
+                    format!("[pkg.rustc]\nversion = '{release}'\n").into_bytes(),
+                ),
+            ],
+        )
+        .await?;
+        let fixture = super::super::test_archive::PublicationFixture::new("rust", "bin/rustc");
+        let manager = RustManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: fixture.versions.clone(),
+            client: Box::leak(Box::new(server.client(true)?)),
+        };
+        let toolchain = RustToolchainSpec::parse("nightly")?;
+        let candidate = manager.toolchain_dir(&toolchain);
+        fs::create_dir_all(candidate.join("bin"))?;
+        let compiler = candidate.join("bin/rustc");
+        fs::write(&compiler, b"existing nightly")?;
+        RustManager::write_metadata(
+            &candidate,
+            &RustToolchainMetadata {
+                release: Some(release.into()),
+                components: BTreeSet::from(["rustc".into()]),
+                targets: BTreeSet::new(),
+            },
+        )?;
+        let admission = crate::runtimes::security::fixture_prepare(
+            "rust",
+            &toolchain.name(),
+            &candidate,
+            &candidate,
+        )?;
+
+        let error = manager
+            .install("nightly")
+            .await
+            .expect_err("incomplete manifest");
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to refresh Rust {}", toolchain.name())
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "Rust channel manifest is missing a rustc version"
+        );
+        fixture.assert_previous();
+        admission.verify(&candidate)?;
+
+        // Restoring the recorded host-qualified name cannot consume either
+        // manifest. Only the two explicit installs contact the channel.
+        manager.restore(&toolchain.name()).await?;
+        let current = fixture.versions.join("current");
+        assert_eq!(fs::canonicalize(&current)?, fs::canonicalize(&candidate)?);
+        manager.install("nightly").await?;
+        assert_eq!(fs::canonicalize(current)?, fs::canonicalize(candidate)?);
+        assert_eq!(
+            server.finish().await?,
+            vec![format!("GET {path} HTTP/1.1"); 2]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn pinned_install_refuses_invalid_publisher_identity_without_changing_current() {
         let fixture = super::super::test_archive::PublicationFixture::new("rust", "bin/rustc");
         let manager = RustManager {
@@ -1034,6 +1118,11 @@ mod tests {
         );
         assert!(format!("{error:#}").contains("Invalid runtime publisher identity"));
         assert!(error.downcast_ref::<serde_json::Error>().is_some());
+        let restore_error = manager
+            .restore(&toolchain.name())
+            .await
+            .expect_err("restore must also review the installed toolchain");
+        assert!(restore_error.downcast_ref::<serde_json::Error>().is_some());
         assert_eq!(
             fs::read(candidate.join("bin/rustc")).expect("candidate unchanged"),
             binary

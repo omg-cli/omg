@@ -38,7 +38,7 @@ FEATURES = module('native_recipe', ROOT / 'scripts/native-build-artifact.py').FE
 IMAGES = module('image_verifier', ROOT / 'scripts/verify-qemu-image.py')
 SMOKE_TESTS = {
     'arch': ['package_managers::pacman_db::db::tests::parse_sync_db_handles_gzip_and_zstd_after_magic_probe',
-             'package_managers::pacman_db::db::tests::malformed_sync_package_does_not_hide_valid_repository_entries'],
+             'package_managers::pacman_db::db::tests::malformed_sync_package_rejects_incomplete_repository'],
     'debian': ['package_managers::debian_db::db::tests::parse_packages_file_sync_reads_valid_packages',
                'package_managers::debian_db::db::tests::installed_status_accepts_held_packages_but_not_partial_states'],
     'fedora': ['package_managers::dnf::tests::installed_details_preserve_canonical_names_and_native_versions',
@@ -69,11 +69,27 @@ def owned(path, parent):
     path, parent = Path(path).absolute(), Path(parent).resolve()
     require(path.resolve().is_relative_to(parent) and path.resolve() != parent, 'path escapes its owner')
     for item in [path, *path.parents]:
-        if item.exists():
+        try:
             info = item.lstat()
-            require(not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400,
-                    'reparse or symlink path is not admitted')
+        except FileNotFoundError:
+            continue
+        require(not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400,
+                'reparse or symlink path is not admitted')
     return path
+
+
+def guest_storage_root(root):
+    """Keep each checkout's guest files inside its own Git administration directory."""
+    marker = owned(root / '.git', root)
+    if marker.is_dir():
+        return marker
+    require(marker.is_file(), 'missing worktree Git metadata')
+    # Pass the marker explicitly so an inherited GIT_DIR cannot redirect storage.
+    admin = Path(command(['git', '--git-dir=' + str(marker), 'rev-parse', '--absolute-git-dir']))
+    backlink = owned(admin / 'gitdir', admin)
+    require(backlink.is_file() and (admin / backlink.read_text(encoding='utf-8').rstrip('\r\n')).resolve() == marker,
+            'worktree Git directory has no matching backlink')
+    return admin
 
 
 def allocated(path):
@@ -390,9 +406,10 @@ PY
 
 def execute(args):
     require(os.name == 'nt', 'this runner requires native Windows')
-    args.state = owned(args.state, ROOT / '.git')
-    args.state.mkdir(parents=True, exist_ok=True)
+    owner = guest_storage_root(ROOT)
+    args.state = owned(args.state or owner / 'omg-whpx', owner)
     require(args.state.drive.upper() == 'C:', 'guest data must stay on C:')
+    args.state.mkdir(parents=True, exist_ok=True)
     args.tools = args.tools.resolve()
     run = args.state / ('run-' + uuid.uuid4().hex)
     run.mkdir()
@@ -406,14 +423,13 @@ def execute(args):
         receipt['source'] = source
         entry = json.loads(MANIFEST.read_text())['images'][args.distro + '-x86_64']
         image = args.image.resolve()
-        env = os.environ.copy()
-        os.environ['PATH'] = str(args.tools / 'usr/bin') + os.pathsep + env['PATH']
+        original_path = os.environ['PATH']
+        os.environ['PATH'] = str(args.tools / 'usr/bin') + os.pathsep + original_path
         try:
             receipt['image'] = IMAGES.verify(MANIFEST, args.distro + '-x86_64', entry['url'], entry['digest'], image,
                                              str(args.tools / 'usr/bin/gpgv.exe'))
         finally:
-            os.environ.clear()
-            os.environ.update(env)
+            os.environ['PATH'] = original_path
         key = template_key(source, args.distro, entry['digest'])
         templates = args.state / 'templates'
         templates.mkdir(exist_ok=True)
@@ -497,7 +513,7 @@ def main():
     parser.add_argument('--distro', required=True, choices=tuple(FEATURES))
     parser.add_argument('--tools', required=True, type=Path, help='MSYS2 root containing ucrt64/bin and usr/bin')
     parser.add_argument('--image', required=True, type=Path, help='reviewed publisher QCOW2 image')
-    parser.add_argument('--state', type=Path, default=ROOT / '.git/omg-whpx')
+    parser.add_argument('--state', type=Path, help='Guest directory under this checkout\'s Git metadata')
     parser.add_argument('--memory-mib', type=int, default=4096, choices=(4096, 6144, 8192))
     parser.add_argument('--jobs', type=int, default=2, choices=(1, 2, 3, 4))
     args = parser.parse_args()

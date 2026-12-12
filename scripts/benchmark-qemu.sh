@@ -75,6 +75,8 @@ is required by default. --allow-tcg explicitly enables a slower local
 correctness audit, including cross-architecture ARM emulation. TCG timing is
 not valid benchmark evidence. --print-pins lists images without booting guests.
 
+Images must pass tests/qemu-image-provenance/manifest.json before parsing.
+--image-policy selects another reviewed manifest. Signed images need gpgv.
 --staged-dir uses locally built archives and the current source inventory.
 --release-dir uses downloaded published archives without a GitHub token in the
 harness. Published --inventory-tiers requires --inventory-file from the release
@@ -517,10 +519,10 @@ if [[ -n "$cache_file" && "$cache_hit" == false ]]; then
     *) exit "$cache_write_status" ;;
   esac
 fi
-if [[ -n "$image_policy" ]]; then
-  timeout 90 python3 "$here/verify-qemu-image.py" --manifest "$image_policy" --identity "$distro-$arch" \
-    --url "$image_url" --digest "$image_hash" --image "$work/guest/base.qcow2" > "$work/image-provenance.json"
-fi
+# A digest match alone does not satisfy the publisher policy.
+image_policy=${image_policy:-"$here/../tests/qemu-image-provenance/manifest.json"}
+timeout 90 python3 "$here/verify-qemu-image.py" --manifest "$image_policy" --identity "$distro-$arch" \
+  --url "$image_url" --digest "$image_hash" --image "$work/guest/base.qcow2" > "$work/image-provenance.json"
 timeout 30 docker exec -w /work/guest "$controller" bash -c '"$1" --version; qemu-img info base.qcow2' _ "$qemu_bin" >> "$work/image-setup.log" 2>&1
 cp "$here/qemu-boot-budget.sh" "$work/qemu-boot-budget.sh"
 cp "$here/qemu-boot-diagnostics.sh" "$work/qemu-boot-diagnostics.sh"
@@ -1123,7 +1125,7 @@ cat > "$work/guest-check.sh" <<'GUEST'
 set -euo pipefail
 export LC_ALL=C NO_COLOR=1
 cd "$HOME"
-distro=$1; tag=$2; digest=$3; benchmark=$4; guest_arch=$5; expected_uname=$6; inventory_tiers=$7; accel=$8
+distro=$1; tag=$2; digest=$3; benchmark=$4; guest_arch=$5; expected_uname=$6; inventory_tiers=$7; accel=$8; storage_faults=$9
 case "$accel" in kvm) daemon_timeout=240 ;; tcg) daemon_timeout=900 ;; *) exit 120 ;; esac
 actual_id=$(awk -F= '$1 == "ID" {gsub(/"/, "", $2); print $2}' /etc/os-release)
 if [[ "$distro" == debian-trixie ]]; then
@@ -1313,6 +1315,8 @@ esac
 [[ "$distro" != fedora ]] || guest_tools+=(createrepo_c gnupg2)
 if [[ "$distro" == arch ]]; then guest_tools+=(python); else guest_tools+=(python3); fi
 [[ "$benchmark" != true ]] || guest_tools+=(hyperfine)
+# The inventory setup below already installs strace for combined runs.
+if [[ "$storage_faults" == true && -z "$inventory_tiers" ]]; then guest_tools+=(strace); fi
 case "$distro" in
   arch) sudo -n pacman -S --noconfirm --needed "${guest_tools[@]}" || exit 120 ;;
   debian|debian-trixie|ubuntu) sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends "${guest_tools[@]}" || exit 120 ;;
@@ -1492,7 +1496,7 @@ if [[ "$benchmark" == true ]]; then
   timeout 60 docker exec -w /work/guest "$controller" scp "${opts[@]}" -P 2222 /work/attend-unknown-fixture.py bench@127.0.0.1:attend-unknown-fixture.py
 fi
 rc=0
-timeout "$guest_timeout" docker exec -w /work/guest "$controller" ssh "${opts[@]}" -p 2222 bench@127.0.0.1 "bash guest-check.sh '$distro' '$tag' '$digest' '$benchmark' '$arch' '$guest_uname' '$inventory_tiers' '$qemu_accel'" > "$work/guest-check.log" 2>&1 || rc=$?
+timeout "$guest_timeout" docker exec -w /work/guest "$controller" ssh "${opts[@]}" -p 2222 bench@127.0.0.1 "bash guest-check.sh '$distro' '$tag' '$digest' '$benchmark' '$arch' '$guest_uname' '$inventory_tiers' '$qemu_accel' '$storage_faults'" > "$work/guest-check.log" 2>&1 || rc=$?
 if [[ "$distro" == fedora && "$rc" == 0 ]]; then
   timeout --kill-after=5s 30s docker exec -w /work/guest "$controller" ssh "${opts[@]}" -p 2222 bench@127.0.0.1 \
     "sudo -n python3 fedora-sqlite.py installed fedora-sqlite-bundle --policy fedora-sqlite-policy.json --arch '$arch' --revision '$fedora_sqlite_revision' $fedora_sqlite_remote_binding --output evidence/fedora-sqlite-after.json" \

@@ -37,7 +37,7 @@ fn test_privacy_status_default() {
     );
     assert!(
         output.contains("Account export and deletion require an authenticated session")
-            && output.contains("https://getomg.xyz/privacy/"),
+            && output.contains("https://getomg.dev/privacy/"),
         "Output should direct account-level rights to the authenticated web surface: {output}"
     );
 }
@@ -359,6 +359,125 @@ fn test_privacy_toggle_opt_out_then_opt_in() {
 }
 
 #[test]
+fn disabling_telemetry_purges_the_queue_through_every_cli_path() {
+    for args in [
+        &["privacy", "opt-out"][..],
+        &["config", "set", "telemetry.enabled", "false"],
+        &["config", "reset", "--yes"],
+    ] {
+        let project = TestProject::new();
+        project.run(&["privacy", "opt-in"]).assert_success();
+        let queue = project.data_dir.path().join("telemetry_queue.json");
+        fs::write(&queue, b"queued").unwrap();
+        project.run(args).assert_success();
+        assert!(!queue.exists(), "{args:?} left the old queue on disk");
+        assert!(!project.data_dir.path().join(".installed").exists());
+    }
+}
+
+#[test]
+fn opting_in_clears_only_events_from_a_previous_consent() {
+    for enable in [
+        &["privacy", "opt-in"][..],
+        &["config", "set", "telemetry.enabled", "true"],
+    ] {
+        let project = TestProject::new();
+        let path = project.data_dir.path().join("telemetry_queue.json");
+        let lock = path.with_extension("lock");
+        let config = project.config_dir.path().join("config.toml");
+        // An interrupted opt-out saved the setting but left its queue and
+        // a writer holding the old generation.
+        fs::write(&config, "telemetry_enabled = false\n").unwrap();
+        fs::write(&path, b"previous consent").unwrap();
+        fs::write(&lock, [1; 16]).unwrap();
+        project.run(enable).assert_success();
+        assert!(!path.exists());
+        assert_ne!(fs::read(&lock).unwrap(), [1; 16]);
+
+        fs::write(&path, b"current consent").unwrap();
+        fs::write(&lock, [2; 16]).unwrap();
+        project.run(enable).assert_success();
+        assert_eq!(fs::read(&path).unwrap(), b"current consent");
+        assert_eq!(fs::read(&lock).unwrap(), [2; 16]);
+    }
+}
+
+#[test]
+fn opt_in_refuses_to_enable_when_old_events_cannot_be_purged() {
+    let project = TestProject::new();
+    let config = project.config_dir.path().join("config.toml");
+    fs::write(&config, "telemetry_enabled = false\n").unwrap();
+    let path = project.data_dir.path().join("telemetry_queue.json");
+    fs::create_dir(&path).unwrap();
+    project.run(&["privacy", "opt-in"]).assert_failure();
+    assert_eq!(
+        fs::read_to_string(config).unwrap(),
+        "telemetry_enabled = false\n"
+    );
+    assert!(path.is_dir());
+}
+
+#[test]
+fn reset_without_a_settings_file_removes_orphaned_events() {
+    let project = TestProject::new();
+    let queue = project.data_dir.path().join("telemetry_queue.json");
+    fs::write(&queue, b"orphaned").unwrap();
+    project.run(&["config", "reset", "--yes"]).assert_success();
+    assert!(!queue.exists());
+}
+
+#[test]
+fn privacy_commands_never_open_a_connection_during_an_opt_in_opt_out_cycle() {
+    // Exercise real consent checks, independent of the harness's normal
+    // test-mode and telemetry overrides. Any HTTP attempt stays local.
+    let project = TestProject::new();
+    let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let env = [
+        ("OMG_TEST_MODE", "0"),
+        ("OMG_NATIVE_TEST_DATA_DIR", "1"),
+        ("OMG_DISABLE_TELEMETRY", "0"),
+        ("OMG_TELEMETRY", "1"),
+        ("HTTP_PROXY", url.as_str()),
+        ("HTTPS_PROXY", url.as_str()),
+        ("ALL_PROXY", url.as_str()),
+        ("http_proxy", url.as_str()),
+        ("https_proxy", url.as_str()),
+        ("all_proxy", url.as_str()),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+    ];
+    for args in [
+        &["privacy", "opt-in"][..],
+        #[cfg(feature = "license")]
+        &["account", "status"],
+        #[cfg(feature = "license")]
+        &["account", "unlink"],
+        &["privacy", "status"],
+        &["privacy", "opt-out"],
+        &["config", "set", "telemetry.enabled", "true"],
+        &["config", "reset", "--yes"],
+    ] {
+        project.run_with_env(args, &env).assert_success();
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for name in [
+            ".installed",
+            "telemetry_session.json",
+            "telemetry_queue.json",
+        ] {
+            assert!(
+                !project.data_dir.path().join(name).exists(),
+                "{args:?} created {name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_privacy_toggle_opt_in_then_opt_out() {
     // ===== ARRANGE =====
     let project = TestProject::new();
@@ -568,7 +687,7 @@ fn test_privacy_commands_work_offline() {
     result.assert_success();
     let output = result.combined_output();
     assert!(
-        output.contains("privacy export") && output.contains("https://getomg.xyz/privacy/"),
+        output.contains("privacy export") && output.contains("https://getomg.dev/privacy/"),
         "Status must render local commands and the authenticated account surface: {output}"
     );
 

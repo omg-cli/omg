@@ -101,18 +101,23 @@ export function isReviewSourcePath(file) {
 }
 
 export function createSourceAuditEvidence({ sha, branch, sourceFiles, runtimeEvidence, ciFailures = [] }) {
-    const sourceInput = sourceReviewInputSchema.parse({
+    const input = {
         repository: SOURCE_REPOSITORY, sha, branch, changedPaths: [], diff: "",
         auditPaths: sourceFiles.map((file) => file.path), sourceFiles,
         ciFailures,
-        ...(runtimeEvidence ? { runtimeEvidence } : {}),
-    });
+    };
+
+    if (runtimeEvidence) input.runtimeEvidence = runtimeEvidence;
+    const sourceInput = sourceReviewInputSchema.parse(input);
+
     for (const file of sourceInput.sourceFiles) {
         const bytes = Buffer.from(file.content);
+
         if (bytes.length > REVIEW_SOURCE_BYTES || bytes.includes(0) || createHash("sha1")
             .update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== file.blobSha)
             throw new Error("Audit source differs from exact bounded Git blob.");
     }
+
     return {
         repository: SOURCE_REPOSITORY, sha, baseSha: sha, branch, sourceInput,
         suppliedPaths: sourceInput.auditPaths, reviewedPaths: [], readDiff: false,

@@ -28,6 +28,7 @@ export async function runTestAuditPage({
         coverageMeaning:
             "Historical backlog names were reconciled to exact current file candidates. Only independently admitted exact test/fault execution earns bounded sensitivity credit. Held rows remain unresolved.",
     };
+
     for (const row of collected.rows) {
         if (row.status !== "selected") {
             report.unreviewedPaths.push({ path: row.id, reason: row.reason });
@@ -38,10 +39,12 @@ export async function runTestAuditPage({
             });
             continue;
         }
+
         try {
             await io.portableTest(row, formatting);
             report.suppliedPaths.push(row.task.path);
             const audit = await io.audit(row);
+
             if (audit) {
                 report.readPaths.push(...(audit.readPaths ?? []));
                 report.testAudits.push(audit);
@@ -61,10 +64,12 @@ export async function runTestAuditPage({
                 });
         } catch (error) {
             if (error instanceof CloudCiEngineFailure) throw error;
+
             const reason =
                 error instanceof Error
                     ? error.message
                     : "audit-operation-failed";
+
             report.unreviewedPaths.push({ path: row.task.path, reason });
             report.testAuditOutcomes.push({
                 id: row.id,
@@ -73,12 +78,16 @@ export async function runTestAuditPage({
             });
         }
     }
+
     return report;
 }
+
 export function testAuditContinuation(report, currentSha, runId, attempt) {
     const range = report.sourceRange;
     const pageSize = range?.pageSize ?? 2;
+
     if (range?.kind !== "test-audit") return { status: "not-a-test-audit" };
+
     if (
         ![1, 2].includes(pageSize) ||
         report.repository !== "omg-cli/omg" ||
@@ -101,15 +110,20 @@ export function testAuditContinuation(report, currentSha, runId, attempt) {
                 : null)
     )
         throw new Error("Test audit continuation inventory differs");
+
     if (!["reviewed", "no-reviewable-source"].includes(report.status))
         return { status: "incomplete-review-blocked" };
+
     if (currentSha !== report.sha) return { status: "incomplete-stale" };
+
     if (range.nextCursor === null) return { status: "inventory-exhausted" };
+
     if (
         !/^[1-9][0-9]{0,19}$/.test(runId ?? "") ||
         !/^[1-9][0-9]{0,5}$/.test(attempt ?? "")
     )
         throw new Error("Invalid test audit run identity");
+
     return {
         status: "continue",
         inputs: {

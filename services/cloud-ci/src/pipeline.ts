@@ -11,7 +11,7 @@ import {
 import type { RunnerOptions } from "@cloudflare/ci/worker";
 import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
 import type { Env } from "./env";
-import { parseStart, parseVerificationEvidence, receiptKey, requestKey, source } from "./contract";
+import { parseStart, parseVerificationEvidence, receiptKey, requestKey, runIdentity, source } from "./contract";
 import {
     expectedCloudChecks,
     inapplicableCloudChecks,
@@ -29,15 +29,10 @@ declare const Response: typeof import("@cloudflare/workers-types/index.ts").Resp
 
 type CheckResult = Pick<CiRunnerResult, "exitCode" | "logs">;
 
-function isEngineFailure(error: unknown) {
-    return (
-        isCiRunnerFailure(error) &&
-        ((error.cause instanceof Error &&
-            error.cause.name === "WorkflowInternalError") ||
-            (error.cause instanceof CiOperationInterruptedError &&
-                (error.cause.reason === "runtime_replaced" ||
-                    error.cause.reason === "transport_disposed")))
-    );
+function isEngineFailure(cause: unknown) {
+    return (cause instanceof Error && cause.name === "WorkflowInternalError") ||
+        (cause instanceof CiOperationInterruptedError &&
+            (cause.reason === "runtime_replaced" || cause.reason === "transport_disposed"));
 }
 
 const config = {
@@ -46,8 +41,12 @@ const config = {
     commandTimeoutMs: 1_170_000,
     snapshotRetentionSeconds: 86_400,
 };
+
 const rustConfig = { ...config, timeout: rustTimeouts.step, commandTimeoutMs: rustTimeouts.command };
+
 const scriptConfig = { ...config, timeout: scriptTimeouts.step, commandTimeoutMs: scriptTimeouts.command };
+
+const checkConfigs = new Map([["rust-portable-tests", rustConfig], ["script-contracts", scriptConfig]]);
 
 const reportSchema = z.strictObject({
     name: z.enum([
@@ -74,35 +73,37 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
         return cloudflareArtifacts({ owner: source.namespace, repo: source.repo });
     }
 
+    private async trustedRequest(id: string, step: WorkflowStep) {
+        try {
+            const stored = await this.env.BACKUP_BUCKET.get(requestKey(id));
+
+            if (!stored) throw new Error("Trusted GitHub request missing");
+            const request = parseStart(await stored.json());
+
+            if (runIdentity(request) !== id) throw new Error("Trusted GitHub request identity mismatch");
+
+            return request;
+        } catch (error) {
+            // Without a validated request, only the Workflow's own log key is trustworthy.
+            await step.do(
+                "preserve-request-failure",
+                { retries: { limit: 2, delay: 1000 }, timeout: "1 minute" },
+                async () => {
+                    await this.env.BACKUP_BUCKET.put(`logs/${id}/failure.txt`, "Trusted GitHub request unavailable or invalid");
+                },
+            );
+            throw error;
+        }
+    }
+
     protected async pipeline(
         event: WorkflowEvent<CiParams<CloudflareArtifacts>>,
         step: WorkflowStep,
         ci: CiContext,
     ): Promise<void> {
-        const stored = await this.env.BACKUP_BUCKET.get(requestKey(event.instanceId));
-
-        if (!stored) throw new Error("Trusted GitHub request missing");
-        const request = parseStart(await stored.json());
-
-        if (request.sha !== event.payload.sha || request.ref !== event.payload.ref)
-            throw new Error("Requested source differs from Workflow source");
-
-        if (!/^sha256:[a-f0-9]{64}$/.test(this.env.CI_IMAGE_DIGEST ?? ""))
-            throw new Error("Trusted image digest must be configured before CI admission");
+        const request = await this.trustedRequest(event.instanceId, step);
         const planSha256 = await digest(planIdentity);
         const requiredChecks = expectedCloudChecks(request.ref);
-
-        if (
-            (request.verification || request.testAudit) &&
-            (!/^[a-f0-9]{40}$/.test(this.env.CI_VERIFIER_REVISION ?? "") ||
-                (request.testAudit ?? request.verification)?.verifierRevision !== this.env.CI_VERIFIER_REVISION)
-        )
-            throw new Error("Requested verifier differs from trusted deployed revision");
-
-        const executionEnv: Record<string, string> = {
-            ...(request.verification || request.testAudit ? encodeVerificationEnvironment(request) : {}),
-            OMG_DIAGNOSTIC_RUN_ID: event.instanceId,
-        };
 
         let regression: ReturnType<typeof parseVerificationEvidence> | null = null;
         let testAudit: ReturnType<typeof parseTestAuditEvidence> | null = null;
@@ -140,6 +141,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                                 throw new Error("Unexpected or duplicate existing-test audit evidence");
                             audit = parseTestAuditEvidence(request, JSON.parse(line.slice("OMG_TEST_AUDIT=".length)));
                         }
+
                         if (line.startsWith("OMG_VERIFICATION=")) {
                             if (name !== "regression-red-green" || verification)
                                 throw new Error("Unexpected or duplicate regression evidence");
@@ -150,6 +152,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                         }
 
                         if (!line.startsWith("OMG_REPORT=")) continue;
+
                         const report = reportSchema.parse(
                             JSON.parse(line.slice("OMG_REPORT=".length)),
                         );
@@ -177,6 +180,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                                 "Regression reports are missing or differ from verified evidence",
                             );
                     }
+
                     if (name === auditCheck) {
                         if (!audit || reports.length !== testAuditStateEntries(audit).length || testAuditStateEntries(audit).some(({ phase, evidence }) =>
                             reports.find((report) => report.name === `test-audit-${phase}.json`)?.sha256 !==
@@ -203,10 +207,29 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
             });
 
             if (name === "regression-red-green") regression = evidence.verification;
+
             if (name === auditCheck) testAudit = evidence.audit;
         };
 
         try {
+            if (request.sha !== event.payload.sha || request.ref !== event.payload.ref)
+                throw new Error("Requested source differs from Workflow source");
+
+            if (!/^sha256:[a-f0-9]{64}$/.test(this.env.CI_IMAGE_DIGEST ?? ""))
+                throw new Error("Trusted image digest must be configured before CI admission");
+
+            if (
+                (request.verification || request.testAudit) &&
+                (!/^[a-f0-9]{40}$/.test(this.env.CI_VERIFIER_REVISION ?? "") ||
+                    (request.testAudit ?? request.verification)?.verifierRevision !== this.env.CI_VERIFIER_REVISION)
+            )
+                throw new Error("Requested verifier differs from trusted deployed revision");
+
+            const executionEnv = { OMG_DIAGNOSTIC_RUN_ID: event.instanceId };
+
+            if (request.verification || request.testAudit)
+                Object.assign(executionEnv, encodeVerificationEnvironment(request));
+
             const deps = await ci.runner({
                 name: "frozen-dependencies",
                 command: "node /opt/omg-ci/run.mjs install",
@@ -282,12 +305,14 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                     throw new Error("Regression runner returned a nonzero exit");
                 await save("regression-red-green", result);
             }
+
             if (request.testAudit) {
                 const result: CheckResult = await deps.runner({
                     name: auditCheck, command: `node /opt/omg-ci/run.mjs ${auditCheck}`,
                     config: { ...config, timeout: 4_000_000, commandTimeoutMs: 3_970_000 },
                     env: { OMG_CI_LEAF_STEP: auditCheck, OMG_EXPECTED_SHA: request.sha, OMG_RUN_ID: request.runId, OMG_RUN_ATTEMPT: request.attempt, ...executionEnv },
                 });
+
                 if (result.exitCode !== 0) throw new Error("Existing-test audit runner returned a nonzero exit");
                 await save(auditCheck, result);
             }
@@ -311,8 +336,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                         const result: CheckResult = await deps.runner({
                             name,
                             command: `node /opt/omg-ci/run.mjs ${name}`,
-                            config: name === "rust-portable-tests" ? rustConfig
-                                : name === "script-contracts" ? scriptConfig : config,
+                            config: checkConfigs.get(name) ?? config,
                             env,
                         });
 
@@ -321,6 +345,7 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                         await save(name, result);
                     }),
                 );
+
                 for (const outcome of outcomes)
                     if (outcome.status === "rejected") throw outcome.reason;
             }
@@ -372,10 +397,8 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                             ...request,
                             conclusion: "success",
                             verificationReceipt,
-                            ...(request.testAudit ? {
-                                testAuditReceipt,
-                                testAuditReports: records.find((record) => record.name === auditCheck)?.reports ?? [],
-                            } : {}),
+                            testAuditReceipt: request.testAudit ? testAuditReceipt : undefined,
+                            testAuditReports: request.testAudit ? records.find((record) => record.name === auditCheck)?.reports ?? [] : undefined,
                             verificationReports:
                                 records.find((record) => record.name === "regression-red-green")
                                     ?.reports ?? [],
@@ -398,12 +421,15 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                 },
             );
         } catch (error) {
-            const failure = isCiRunnerFailure(error)
-                ? error.output
+            const runnerFailure = isCiRunnerFailure(error) ? error : undefined;
+
+            const failure = runnerFailure
+                ? runnerFailure.output
                 : error instanceof Error
                   ? error.message
                   : "Unknown CI failure";
-            const failureCategory = isEngineFailure(error)
+
+            const failureCategory = runnerFailure && isEngineFailure(runnerFailure.cause)
                 ? "workflow-internal-error"
                 : undefined;
 
@@ -422,11 +448,13 @@ export class CI extends CIWorkflow<CloudflareArtifacts, Env> {
                             id: event.instanceId,
                             ...request,
                             conclusion: "failure",
-                            ...(failureCategory ? { failureCategory } : {}),
+                            failureCategory,
                             requiredChecks,
                             inapplicableChecks: inapplicableCloudChecks(request.ref),
                             checks: records,
-                            imageDigest: this.env.CI_IMAGE_DIGEST,
+                            imageDigest: /^sha256:[a-f0-9]{64}$/.test(this.env.CI_IMAGE_DIGEST ?? "")
+                                ? this.env.CI_IMAGE_DIGEST
+                                : undefined,
                             planSha256,
                             failureKey: `logs/${event.instanceId}/failure.txt`,
                         }),

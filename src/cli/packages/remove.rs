@@ -32,6 +32,15 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
         return remove_fedora(packages, yes, dry_run).await;
     }
 
+    #[cfg(feature = "debian")]
+    if crate::package_managers::resolve_backend()
+        .is_ok_and(|backend| backend == crate::package_managers::Backend::Debian)
+    {
+        crate::package_managers::AptPackageManager::validate_removal_selectors(packages)?;
+        validate_removal_mode(recursive)?;
+        return remove_debian(packages, yes, dry_run).await;
+    }
+
     for pkg in packages {
         if let Err(e) = crate::core::security::validate_package_name(pkg) {
             anyhow::bail!("Invalid package name '{pkg}': {e}");
@@ -56,6 +65,29 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
     }
 
     remove_packages(packages, recursive).await
+}
+
+#[cfg(feature = "debian")]
+async fn remove_debian(packages: &[String], yes: bool, dry_run: bool) -> Result<()> {
+    use crate::package_managers::{AptPackageManager, PackageManager};
+
+    let manager = AptPackageManager::new();
+    let reviewed = manager.removal_plan(packages).await?;
+    generic::report_preview(&reviewed, true, dry_run);
+    if dry_run {
+        return Ok(());
+    }
+    if !super::common::confirm_package_mutation("removal", reviewed.len(), yes).await? {
+        crate::cli::modern_ui::print_warning("Removal cancelled");
+        return Ok(());
+    }
+    crate::core::security::SecurityPolicy::load_default()?;
+    let history = crate::core::history::HistoryManager::new()?;
+    super::common::report_removal(
+        packages,
+        manager.remove_with_history(packages, Some(&reviewed), &history),
+    )
+    .await
 }
 
 #[cfg(feature = "fedora")]

@@ -136,7 +136,7 @@ fn assert_uuid_v4(value: &str) {
 /// config/data isolated into fresh temp directories.
 struct HermeticEnv {
     vars: Vec<(&'static str, Option<String>)>,
-    _config_dir: TempDir,
+    config_dir: TempDir,
 }
 
 impl HermeticEnv {
@@ -163,10 +163,7 @@ impl HermeticEnv {
             ("ALL_PROXY", Some(proxy)),
             ("NO_PROXY", Some(String::new())),
         ];
-        Self {
-            vars,
-            _config_dir: config_dir,
-        }
+        Self { vars, config_dir }
     }
 
     fn run<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -342,14 +339,26 @@ fn install_marker_round_trips_id_through_ping_even_when_endpoint_unreachable() {
     let data_dir = TempDir::new().expect("temp data dir");
     let marker_path = data_dir.path().join(".installed");
 
-    HermeticEnv::offline(&data_dir).run(|| {
+    let env = HermeticEnv::offline(&data_dir);
+    env.run(|| {
         // Fresh data dir ⇒ this counts as the first run.
         assert!(marker_does_not_exist(&marker_path));
         assert!(is_first_run(), "empty data dir must look like a first run");
 
-        // ping_install must succeed (its network leg fails silently) and
-        // persist the install marker regardless of endpoint reachability.
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let config = env.config_dir.path().join("config.toml");
+        fs::write(&config, "telemetry_enabled = true\n").unwrap();
+        assert!(!is_telemetry_opt_out());
+        let scheduled = ping_install();
+        fs::write(&config, "telemetry_enabled = false\n").unwrap();
+        rt.block_on(scheduled).expect("skip ping after opt-out");
+        assert!(
+            !marker_path.exists(),
+            "opt-out must leave no install marker"
+        );
+
+        // With consent, even an unreachable endpoint records the one-shot attempt.
+        fs::write(&config, "telemetry_enabled = true\n").unwrap();
         rt.block_on(ping_install())
             .expect("ping_install must persist the marker even when offline");
 

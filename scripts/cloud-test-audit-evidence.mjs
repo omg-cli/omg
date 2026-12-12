@@ -1,3 +1,4 @@
+import { isObject } from "effect/Predicate";
 import { createHash } from "node:crypto";
 import {
     parseTestAuditEvidence,
@@ -14,12 +15,14 @@ import {
     rustProfile,
 } from "../services/cloud-ci/runner/rust-evidence.mjs";
 import {
+    evidenceChunks,
     verifyCloudCiReceipt,
     verifyCloudCiObjects,
 } from "./cloud-ci-evidence.mjs";
 
 export async function verifyCloudTestAudit(receipt, request, policy, load) {
     const audit = request.testAudit;
+
     if (
         !audit ||
         audit.verifierRevision !== policy.verifierRevision ||
@@ -29,6 +32,7 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
             "Existing-test audit requires its separate trusted verifier contract.",
         );
     const digest = testAuditDigest(audit.proposal);
+
     if (
         !receipt.testAudit ||
         receipt.testAudit.verifierRevision !== policy.verifierRevision ||
@@ -45,53 +49,67 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
     const id = `cl-${request.runId}-${request.attempt}-${request.sha}-ta-${digest.slice(0, 16)}`;
     const phases = testAuditPhasesFor(audit.proposal);
     const refs = receipt.testAuditReports;
+
     if (
         !Array.isArray(refs) ||
         refs.length !== phases.length ||
         new Set(refs.map((ref) => ref.name)).size !== phases.length
     )
         throw new Error("Exact existing-test audit phase reports required.");
+
     for (const phase of phases) {
         const name = `test-audit-${phase}.json`;
         const ref = refs.find((entry) => entry.name === name);
+        const { reportSha256, ...summary } = evidence[phase];
+
         if (
             !ref ||
             ref.key !== `reports/${id}/${name}` ||
-            ref.sha256 !== evidence[phase].reportSha256
+            ref.sha256 !== reportSha256
         )
             throw new Error("Existing-test audit report identity differs.");
         const response = await load(ref.key);
+
         if (!response.ok)
             throw new Error("Existing-test raw report unavailable.");
         const chunks = [];
         let total = 0;
-        for await (const chunk of response.body) {
+
+        for await (const chunk of evidenceChunks(response.body)) {
             total += chunk.byteLength;
+
             if (total > 20_000_000)
                 throw new Error(
                     "Existing-test raw report exceeds byte budget.",
                 );
             chunks.push(chunk);
         }
+
         const bytes = Buffer.concat(chunks);
+
         if (createHash("sha256").update(bytes).digest("hex") !== ref.sha256)
             throw new Error("Existing-test raw report hash differs.");
+
         const raw = JSON.parse(
             new TextDecoder("utf-8", { fatal: true }).decode(bytes),
         );
-        const { reportSha256, ...summary } = evidence[phase];
+
         const source = testAuditPhaseSource(audit.proposal, phase);
+
         if (raw.compiler?.exitCode !== 0 || raw.listing?.exitCode !== 0)
             throw new Error("Existing-test compiler or catalog did not pass.");
+
         const catalog = parseRustCatalog(
             raw.listing.stdout,
             audit.proposal.test.testName,
             { existingTest: true },
         );
+
         if (JSON.stringify(catalog) !== JSON.stringify(raw.catalog))
             throw new Error(
                 "Existing-test raw catalog differs from its parsed listing.",
             );
+
         const parsed = parseRustExecution({
             ...raw.execution,
             testName: audit.proposal.test.testName,
@@ -99,14 +117,16 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
             source,
             catalog,
         });
+
         const artifact = discoverRustTestArtifact(
             raw.compiler.stdout,
             audit.proposal.test.path,
             { existingTest: true, target: audit.proposal.test.target },
         );
+
         const canonical = (value) =>
             JSON.stringify(value, (_, item) =>
-                item && typeof item === "object" && !Array.isArray(item)
+                isObject(item)
                     ? Object.fromEntries(
                           Object.entries(item).sort(([a], [b]) =>
                               a.localeCompare(b),
@@ -114,6 +134,7 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
                       )
                     : item,
             );
+
         if (
             Object.entries(parsed).some(
                 ([key, value]) =>
@@ -152,6 +173,7 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
             throw new Error(
                 "Existing-test raw execution differs from the declared source or recipe.",
             );
+
         if (
             JSON.stringify(
                 Object.keys(raw.result)
@@ -168,6 +190,8 @@ export async function verifyCloudTestAudit(receipt, request, policy, load) {
                 "Existing-test raw report differs from admitted summary.",
             );
     }
+
     await verifyCloudCiObjects({ ...receipt, testAuditReports: [] }, load);
+
     return evidence;
 }

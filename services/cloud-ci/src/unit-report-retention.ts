@@ -5,6 +5,7 @@ import { cloudCiChecks } from "../runner/plan.mjs";
 type EvidenceSource = Pick<CiSandbox, "listFiles"> & {
   readReport(): Promise<Workers.ReadableStream<Uint8Array>>;
 };
+
 export type RetentionStatus =
   | "saved"
   | "invalid-identity"
@@ -12,9 +13,11 @@ export type RetentionStatus =
   | "unsafe"
   | "oversized"
   | "unavailable";
+
 export const runIdPattern = /^cl-[1-9][0-9]{0,19}-[1-9][0-9]{0,5}-[a-f0-9]{40}(?:-(?:v|ta)-[a-f0-9]{16})?$/;
 
 const baseRunId = (runId: string) => runId.replace(/-(?:v|ta)-[a-f0-9]{16}$/, "");
+
 export const runIdMatchesOwner = (runId: string, owner: string) => baseRunId(runId) === baseRunId(owner);
 
 export async function retainUnitReport(
@@ -67,6 +70,7 @@ export async function retainRunnerLog(
     ![...cloudCiChecks, "regression-red-green", "test-audit-four-state", "test-audit-sensitivity"].includes(step) ||
     (stream !== "stdout" && stream !== "stderr")
   ) return "invalid-identity";
+
   return retainFile({
     directory: "/tmp",
     file: `/tmp/ci-step.${stream === "stdout" ? "out" : "err"}`,
@@ -96,8 +100,8 @@ async function retainFile(
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 20_000_000)
       return "oversized";
     const source = await sandbox.readReport();
-    const reader = source.getReader();
     const body = new Uint8Array(file.size);
+    const reader = source.getReader();
     let bytes = 0;
 
     try {
@@ -215,7 +219,10 @@ export async function releaseTerminalOwner(options: {
   release?: () => void;
   destroy: () => Promise<void>;
   delegate: () => Promise<void>;
-  warn: (event: Record<string, unknown>) => void;
+  warn: (event: { event: "sandbox_owner_missing" | "sandbox_owner_invalid" }
+    | { event: "sandbox_owner_mismatch"; owner: string; instanceId: string }
+    | { event: "sandbox_owner_changed"; owner: string; durableOwner: string | undefined }
+    | { event: "sandbox_evidence_retention_failed"; owner: string; failures: EvidenceFailure[] }) => void;
 }): Promise<TerminalOwnerResult> {
   const owner = await options.readOwner();
 

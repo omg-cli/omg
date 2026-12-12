@@ -6,6 +6,7 @@ const reference = z.strictObject({
   eventId: z.string().regex(/^[a-f0-9]{32}$/),
   bodySha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
+
 const empty = z.array(z.unknown()).length(0);
 
 export const runtimePreInferenceReportSchema = z.object({
@@ -20,12 +21,14 @@ export const runtimePreInferenceReportSchema = z.object({
   runtimeEvents: z.array(reference).length(1), runtimeUnresolved: z.literal(false).optional(),
 });
 
-export function canRecoverRuntimeBeforeInference(raw: unknown,
+export function canRecoverRuntimeBeforeInference(raw: z.input<typeof runtimePreInferenceReportSchema>,
   activeReview: z.infer<typeof runtimeReviewRefSchema>, event: z.infer<typeof reference>) {
   const parsed = runtimePreInferenceReportSchema.safeParse(raw);
+
   if (!parsed.success) return false;
   const report = parsed.data;
   const stored = report.runtimeEvents[0];
+
   return report.sha === activeReview.sha && report.controllerRevision === activeReview.controllerRevision &&
     stored.projectId === event.projectId && stored.eventId === event.eventId && stored.bodySha256 === event.bodySha256;
 }

@@ -21,6 +21,13 @@ from test_ci_gates import job_block
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / '.github/workflows'
 BASH = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else (shutil.which('bash') or 'bash')
+TEST_PYTHON_LAUNCHER = 'python3() { "$TEST_PYTHON" "$@"; };\n'
+
+
+def copy_coverage_gate(destination):
+    scripts = ROOT / 'scripts'
+    for path in (scripts / 'check-line-coverage.py', *scripts.glob('omg_coverage_*.py')):
+        shutil.copyfile(path, destination / path.name)
 
 
 def step_script(workflow, name):
@@ -751,7 +758,7 @@ git() { printf '%040d\\n' 1; }
                         self.assertEqual(json.load(handle)['data'][0]['functions'][0]['regions'][0][4], 10)
 
     def test_coverage_summary_reuses_the_region_export(self):
-        coverage = job_block((WORKFLOWS / 'coverage.yml').read_text(), 'coverage')
+        coverage = job_block((WORKFLOWS / 'coverage.yml').read_text(encoding='utf-8'), 'coverage')
         block = coverage.split('      - name: Coverage summary\n', 1)[1]
         self.assertIn("steps.coverage_sanity.outcome == 'success'", block)
         script = textwrap.dedent(block.split('        run: |\n', 1)[1])
@@ -765,9 +772,10 @@ git() { printf '%040d\\n' 1; }
             root = Path(directory)
             scripts = root / 'scripts'
             scripts.mkdir()
-            shutil.copyfile(ROOT / 'scripts/check-line-coverage.py', scripts / 'check-line-coverage.py')
+            copy_coverage_gate(scripts)
             summary = root / 'summary'
-            env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), PYTHONOPTIMIZE='1')
+            env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), PYTHONOPTIMIZE='1',
+                       TEST_PYTHON=sys.executable)
             for name, lines in [('valid', totals['lines']),
                                 ('inconsistent counts', {'count': 3, 'covered': 4}),
                                 ('boolean counter', {'count': 3, 'covered': True})]:
@@ -777,8 +785,9 @@ git() { printf '%040d\\n' 1; }
                               'data': [{'totals': dict(totals, lines=lines)}]}
                     with gzip.open(root / 'coverage-regions.json.gz', 'wt', encoding='utf-8') as stream:
                         json.dump(export, stream)
-                    result = subprocess.run([BASH, '-e', '-c', 'cargo() { return 99; }\n' + script],
-                                            cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                    result = subprocess.run(
+                        [BASH, '-e', '-c', TEST_PYTHON_LAUNCHER + 'cargo() { return 99; }\n' + script],
+                        cwd=root, env=env, capture_output=True, text=True, timeout=10)
                     if name == 'valid':
                         self.assertEqual(result.returncode, 0, result.stderr)
                         report = summary.read_text(encoding='utf-8')
@@ -1192,8 +1201,7 @@ class CoverageProducerDiagnosticsTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
         (self.directory / 'scripts').mkdir()
-        (self.directory / 'scripts/check-line-coverage.py').write_bytes(
-            (ROOT / 'scripts/check-line-coverage.py').read_bytes())
+        copy_coverage_gate(self.directory / 'scripts')
         (self.directory / '.github/workflows').mkdir(parents=True)
         (self.directory / '.github/workflows/coverage.yml').write_bytes(
             (WORKFLOWS / 'coverage.yml').read_bytes())
@@ -1219,8 +1227,7 @@ class CoverageProducerDiagnosticsTests(unittest.TestCase):
         (self.directory / 'export.json').write_text(json.dumps(document))
 
     def run_shell(self, script, environment=None):
-        launcher = 'python3() { "$TEST_PYTHON" "$@"; };\n'
-        return subprocess.run([BASH, '-e', '-c', launcher + script], cwd=self.directory,
+        return subprocess.run([BASH, '-e', '-c', TEST_PYTHON_LAUNCHER + script], cwd=self.directory,
                               env=environment or self.environment, text=True,
                               capture_output=True, timeout=30)
 

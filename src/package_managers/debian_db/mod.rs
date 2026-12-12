@@ -34,7 +34,7 @@ pub use db::{
     get_detailed_packages, get_info_fast, get_installed_info_fast, get_package_dependencies,
     get_package_size, get_package_version, get_updates_from_mmap, is_installed_fast,
     is_mmap_available, is_package_auto_installed, list_explicit_fast, list_installed_fast,
-    list_orphans_fast, search_fast,
+    list_orphans_fast, package_size_tree, search_fast,
 };
 
 pub use resolver::{DependencyResolver, ResolutionResult, compare_versions};
@@ -59,7 +59,8 @@ where
         return Ok(PackageStatus {
             total: *total,
             explicit: *explicit,
-            maintenance: None,
+            orphans: None,
+            updates: None,
         });
     }
     accurate().map(PackageStatus::from)
@@ -76,7 +77,7 @@ mod tests {
                 panic!("accurate status must not run on a successful fast path")
             });
         let status = result.unwrap();
-        assert_eq!(status.maintenance, None);
+        assert_eq!((status.orphans, status.updates), (None, None));
         assert_eq!(status.into_counts(), (10, 4, 0, 0));
     }
 
@@ -91,7 +92,7 @@ mod tests {
     fn fast_path_failure_falls_through_to_accurate_status() {
         let result = resolve_status_counts(true, &Err("no dpkg cache"), || Ok((8, 3, 1, 2)));
         let status = result.unwrap();
-        assert_eq!(status.maintenance, Some((1, 2)));
+        assert_eq!((status.orphans, status.updates), (Some(1), Some(2)));
         assert_eq!(status.into_counts(), (8, 3, 1, 2));
     }
 }

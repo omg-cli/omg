@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -6,9 +5,8 @@ use owo_colors::OwoColorize;
 
 use crate::cli::style;
 use crate::config::Settings;
+use crate::core::safe_ops::read_bounded_regular_file;
 use crate::core::telemetry::{is_telemetry_opt_out, purge_persisted_queue};
-
-const MAX_PRIVACY_EXPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 // =============================================================================
 // Privacy Rights (GDPR/CCPA - Available Globally)
@@ -36,7 +34,7 @@ pub fn privacy_status() -> Result<()> {
     println!("  omg privacy opt-in   Re-enable telemetry");
     println!();
     println!("  Account export and deletion require an authenticated session:");
-    println!("  https://getomg.xyz/privacy/");
+    println!("  https://getomg.dev/privacy/");
     Ok(())
 }
 
@@ -135,50 +133,6 @@ fn write_private_export(path: &Path, contents: &[u8]) -> Result<()> {
     crate::core::safe_ops::atomic_write_file_sync_private(path, contents)
 }
 
-fn read_bounded_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
-        }
-    };
-    anyhow::ensure!(
-        metadata.file_type().is_file(),
-        "Privacy export source is not a regular file: {}",
-        path.display()
-    );
-    anyhow::ensure!(
-        metadata.len() <= MAX_PRIVACY_EXPORT_FILE_BYTES,
-        "Privacy export source exceeds the {} byte limit: {}",
-        MAX_PRIVACY_EXPORT_FILE_BYTES,
-        path.display()
-    );
-
-    let mut open_options = std::fs::OpenOptions::new();
-    open_options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_options
-            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
-    }
-    let mut bytes = Vec::new();
-    open_options
-        .open(path)
-        .with_context(|| format!("Failed to open {}", path.display()))?
-        .take(MAX_PRIVACY_EXPORT_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_PRIVACY_EXPORT_FILE_BYTES,
-        "Privacy export source exceeds the {} byte limit: {}",
-        MAX_PRIVACY_EXPORT_FILE_BYTES,
-        path.display()
-    );
-    Ok(Some(bytes))
-}
-
 fn read_json_file(path: &Path) -> Result<Option<serde_json::Value>> {
     read_bounded_regular_file(path)?
         .map(|bytes| {
@@ -189,11 +143,9 @@ fn read_json_file(path: &Path) -> Result<Option<serde_json::Value>> {
 }
 
 fn read_license_export(path: &Path) -> Result<Option<serde_json::Value>> {
-    let Some(bytes) = read_bounded_regular_file(path)? else {
+    let Some(license) = crate::core::license::read_stored_license(path)? else {
         return Ok(None);
     };
-    let license: crate::core::license::StoredLicense = serde_json::from_slice(&bytes)
-        .with_context(|| format!("Failed to parse {}", path.display()))?;
     Ok(Some(serde_json::json!({
         "tier": license.tier,
         "features": license.features,
@@ -279,13 +231,26 @@ fn collect_text_directory(
     Ok(Some(serde_json::Value::Object(files)))
 }
 
-/// Disable telemetry on this machine.
-pub fn opt_out_api() -> Result<()> {
+/// Serialize consent transitions across privacy, config and setup. If an
+/// earlier opt-out exited after saving but before deleting the queue, finish
+/// that cleanup before allowing a new consent period to start.
+pub(super) fn set_enabled(enabled: bool) -> Result<()> {
     let _write_lock = Settings::write_lock()?;
     let mut settings = Settings::load().context("Failed to load OMG settings")?;
-    settings.telemetry_enabled = false;
+    if enabled && !settings.telemetry_enabled {
+        purge_persisted_queue().context("Failed to clear previous telemetry before opting in")?;
+    }
+    settings.telemetry_enabled = enabled;
     settings.save()?;
-    purge_persisted_queue().context("Failed to purge queued telemetry after opting out")?;
+    if !enabled {
+        purge_persisted_queue().context("Failed to purge queued telemetry after opting out")?;
+    }
+    Ok(())
+}
+
+/// Disable telemetry on this machine.
+pub fn opt_out_api() -> Result<()> {
+    set_enabled(false)?;
     println!(
         "  {} Telemetry disabled locally",
         style::maybe_color("✓", |t| t.green().to_string())
@@ -295,10 +260,7 @@ pub fn opt_out_api() -> Result<()> {
 
 /// Enable telemetry on this machine.
 pub fn opt_in_api() -> Result<()> {
-    let _write_lock = Settings::write_lock()?;
-    let mut settings = Settings::load().context("Failed to load OMG settings")?;
-    settings.telemetry_enabled = true;
-    settings.save()?;
+    set_enabled(true)?;
     println!(
         "  {} Telemetry enabled locally",
         style::maybe_color("✓", |t| t.green().to_string())
@@ -451,7 +413,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("SBOM parent"))
             .expect("create SBOM directory");
         let file = std::fs::File::create(&path).expect("create oversized fixture");
-        file.set_len(MAX_PRIVACY_EXPORT_FILE_BYTES + 1)
+        file.set_len(crate::core::safe_ops::MAX_PRIVATE_FILE_BYTES + 1)
             .expect("size oversized fixture");
 
         let error = collect_local_privacy_data_from(&data_dir, &config_dir)

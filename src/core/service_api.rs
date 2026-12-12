@@ -1,5 +1,7 @@
 //! Canonical OMG service endpoints shared by licensing and telemetry clients.
 
+use anyhow::Context;
+
 /// Version of the language-neutral CLI service contract.
 pub const CONTRACT_VERSION: u64 = 1;
 /// Production API origin for the OMG licensing and telemetry service.
@@ -18,6 +20,17 @@ pub const TEAM_MEMBERS: &str = "https://omg-api.latham.cloud/api/license/members
 pub const TEAM_POLICIES: &str = "https://omg-api.latham.cloud/api/license/policies";
 /// Read the customer audit trail for a team license.
 pub const TEAM_AUDIT_LOG: &str = "https://omg-api.latham.cloud/api/license/audit";
+
+// Never replay the token, machine identity or optional contact details on a redirect.
+pub(super) fn client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("omg-package-manager")
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("Failed to initialize the OMG service client")
+}
 
 #[cfg(test)]
 mod tests {

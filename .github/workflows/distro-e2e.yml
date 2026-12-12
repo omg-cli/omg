@@ -11,6 +11,7 @@ on:
     paths:
       - "src/package_managers/**"
       - "src/cli/doctor.rs"
+      - "src/cli/doctor/**"
       - "src/daemon/**"
       - "Cargo.toml"
       - "Cargo.lock"

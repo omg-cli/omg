@@ -5,17 +5,27 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { admitTestAuditParent, recoverTestAuditCampaign, testAuditTarget } from "../../scripts/test-audit-campaign.mjs";
 import * as reviewFlow from "../../scripts/ai-review-flow.mjs";
+
 const loadTestAuditRenewal = (...args) => reviewFlow.loadTestAuditRenewal(...args);
 
 const OLD = "1".repeat(40);
+
 const CURRENT = "2".repeat(40);
+
 const OLD_CONTROLLER = "3".repeat(40);
+
 const CONTROLLER = "4".repeat(40);
+
 const MANIFEST = "5".repeat(64);
+
 const INVENTORY = "6".repeat(64);
+
 const PRIOR_IMAGE = `sha256:${"7".repeat(64)}`;
+
 const IMAGE = `sha256:${"8".repeat(64)}`;
+
 const VERIFIER = "9".repeat(40);
+
 const RECORD = "a".repeat(64);
 
 const parent = (overrides = {}) => ({
@@ -32,6 +42,7 @@ const parent = (overrides = {}) => ({
     testAuditOutcomes: [],
     ...overrides,
 });
+
 const renewal = (overrides = {}) => ({
     kind: "test-audit-controller-renewal",
     repository: "omg-cli/omg",
@@ -50,11 +61,13 @@ const renewal = (overrides = {}) => ({
     verifierRevision: VERIFIER,
     ...overrides,
 });
+
 const loadedRenewal = (overrides = {}) => ({
     ...renewal(overrides),
     controllerRevision: CONTROLLER,
     recordSha256: RECORD,
 });
+
 const target = (overrides = {}) => ({
     branch: "main",
     sha: CURRENT,
@@ -63,6 +76,7 @@ const target = (overrides = {}) => ({
     range: { kind: "test-audit", sha: CURRENT, cursor: 110, manifestDigest: MANIFEST, resnapshot: true },
     ...overrides,
 });
+
 const campaign = (overrides = {}) => ({
     renewal: loadedRenewal(),
     mainSha: CURRENT,
@@ -70,48 +84,66 @@ const campaign = (overrides = {}) => ({
     verifierRevision: VERIFIER,
     ...overrides,
 });
+
 const admit = (targetOverrides = {}, publicationResult = "skipped", campaignOverrides = {}) =>
     admitTestAuditParent(target(targetOverrides), parent(), CONTROLLER, MANIFEST, publicationResult, campaign(campaignOverrides));
 
-const recoveryApi = ({ report, item, publication = "skipped", children = [] }) => {
+const recoveryApi = ({ item, publication = "skipped", children = [] }) => {
     const workflow = { id: 391232924, name: "AI source review", path: ".github/workflows/ai-review.yml" };
+
     const direct = {
         id: item.id, run_attempt: item.run_attempt, status: "completed",
         display_title: item.display_title, head_sha: item.head_sha, head_branch: "main",
         path: workflow.path, name: "AI source review", workflow_id: workflow.id,
         repository: { full_name: "omg-cli/omg" }, event: "workflow_dispatch",
     };
+
     const jobs = { jobs: [
         { name: "review", status: "completed", conclusion: "success" },
         { name: "publish", status: "completed", conclusion: publication },
     ] };
+
     const github = {
         async request(method, route) {
             assert.equal(method, "GET");
+
             if (route === `/repos/omg-cli/omg/actions/runs/${item.id}`) return direct;
+
             if (route === "/repos/omg-cli/omg/actions/workflows/ai-review.yml") return workflow;
+
             if (route === `/repos/omg-cli/omg/actions/runs/${item.id}/attempts/${item.run_attempt}`) return direct;
+
             if (route === `/repos/omg-cli/omg/actions/runs/${item.id}/attempts/${item.run_attempt}/jobs?per_page=100`) return jobs;
+
             if (route.includes("/runs?event=workflow_dispatch&head_sha=")) return { workflow_runs: children };
+
             if (route.includes("/runs?event=workflow_dispatch&branch=main")) return { workflow_runs: [item] };
             assert.fail(`Unexpected route ${route}`);
         },
     };
+
     return { github };
 };
+
 const runRecovery = async ({ report, item, renewalRecord, publication = "skipped", children = [], imageDigest = IMAGE, verifierRevision = VERIFIER, manifestDigest = MANIFEST }) => {
     const dispatched = [], reruns = [];
+
     const result = await recoverTestAuditCampaign({
-        ...recoveryApi({ report, item, publication, children }),
+        ...recoveryApi({ item, publication, children }),
         currentSha: CURRENT, revision: CONTROLLER, renewal: renewalRecord,
         imageDigest, verifierRevision, manifestDigest,
         currentRunId: "200", currentRunAttempt: "1",
-        loadRecord: async (ref) => { assert.equal(ref, `${item.id}-${item.run_attempt}`); return report; },
+        loadRecord: async (ref) => {
+            assert.equal(ref, `${item.id}-${item.run_attempt}`);
+
+            return report;
+        },
         dispatch: async (inputs) => dispatched.push(inputs),
         rerun: async (id) => reruns.push(id),
         loadIntent: async () => { throw Object.assign(new Error("missing"), { status: 404 }); },
         storeIntent: async () => ({ stored: true, created: true }),
     });
+
     return { result, dispatched, reruns };
 };
 
@@ -126,6 +158,7 @@ test("controller-only renewal requires identical verified image inputs and retai
     assert.equal(admitted.range.resnapshot, true);
     assert.equal(admitted.upstream, undefined);
     assert.equal(loaded.imageInputsSha256, imageInputsSha256);
+
     for (const changed of [OLD, CONTROLLER, VERIFIER])
         await assert.rejects(loadTestAuditRenewal(context, async () => raw,
             async revision => revision === changed ? "e".repeat(64) : imageInputsSha256), /image inputs/);
@@ -133,7 +166,9 @@ test("controller-only renewal requires identical verified image inputs and retai
         async () => imageInputsSha256), /runtime or controller/);
     await assert.rejects(loadTestAuditRenewal(context, async () => renewal({ priorImageDigest: IMAGE })), /runtime or controller/);
 });
+
 const ordinaryItem = { id: 200, run_attempt: 1, display_title: `Test audit initial ${CURRENT} 109`, head_sha: CURRENT, head_branch: "main", path: ".github/workflows/ai-review.yml", repository: { full_name: "omg-cli/omg" } };
+
 const ordinaryReport = () => parent({ campaignRun: { runId: "200", attempt: "1" }, sha: CURRENT, sourceRange: { ...parent().sourceRange, sha: CURRENT }, controllerRevision: CONTROLLER, formatting: { status: "passed", sha: CURRENT, ref: "refs/heads/main", runId: "200", attempt: "1" } });
 
 test("renewal admits an exact old parent onto fresh main without transferring source proof", () => {
@@ -153,6 +188,7 @@ test("ordinary current-controller intake ignores an enabled renewal record", () 
         target({ auditParent: "200-1", range: { kind: "test-audit", sha: CURRENT, cursor: 110, manifestDigest: MANIFEST, inventoryDigest: INVENTORY, resnapshot: false } }),
         ordinaryReport(), CONTROLLER, MANIFEST, "skipped", campaign(),
     );
+
     assert.equal(admitted.controllerTransition, undefined);
     assert.equal(admitted.range.resnapshot, false);
 });
@@ -185,6 +221,7 @@ test("missing and disabled renewal records leave the old parent held with zero d
         assert.equal(result.status, "campaign-controller-or-manifest-held");
         assert.equal(dispatched.length, 0);
     }
+
     const context = { runId: "200", attempt: "1", controllerRevision: CONTROLLER, imageDigest: IMAGE, verifierRevision: VERIFIER };
     assert.equal(await loadTestAuditRenewal(context, async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); }), undefined);
     assert.equal(await loadTestAuditRenewal(context, async () => renewal({ enabled: false })), undefined);
@@ -242,6 +279,7 @@ test("renewal recovery holds publication drift and runtime drift with zero dispa
         { renewalRecord: loadedRenewal({ inventoryDigest: "b".repeat(64) }) },
         { renewalRecord: loadedRenewal({ manifestDigest: "b".repeat(64) }) },
     ];
+
     for (const entry of cases) {
         const { result, dispatched } = await runRecovery({ report: parent(), item: oldItem, ...entry });
         assert.equal(result.status, "campaign-controller-or-manifest-held");
@@ -256,6 +294,7 @@ test("renewal recovery preserves duplicate child ownership and performs no secon
         path: ".github/workflows/ai-review.yml",
         repository: { full_name: "omg-cli/omg" },
     };
+
     const { result, dispatched } = await runRecovery({ report: parent(), item: oldItem, renewalRecord: loadedRenewal(), children: [child] });
     assert.equal(result.status, "existing-child");
     assert.deepEqual(result.runIds, ["300"]);
@@ -269,20 +308,27 @@ const missingChild = (overrides = {}) => ({
     event: "workflow_dispatch", workflow_id: 391232924,
     ...overrides,
 });
+
 test("missing-record recovery is not authorized by a renewal record for a different parent", async () => {
     const child = missingChild();
     const dispatched = [], reruns = [], intents = [];
     const workflow = { id: 391232924, name: "AI source review", path: ".github/workflows/ai-review.yml" };
+
     const github = {
         async request(method, route) {
             assert.equal(method, "GET");
+
             if (route === "/repos/omg-cli/omg/actions/workflows/ai-review.yml") return workflow;
+
             if (route === `/repos/omg-cli/omg/actions/runs/${child.id}`) return child;
+
             if (route.includes("/runs?event=workflow_dispatch&branch=main")) return { workflow_runs: [child] };
+
             if (route.includes("head_sha=")) return { workflow_runs: [] };
             assert.fail(`Unexpected route ${route}`);
         },
     };
+
     const result = await recoverTestAuditCampaign({
         github, currentSha: CURRENT, revision: CONTROLLER, renewal: loadedRenewal(),
         imageDigest: IMAGE, verifierRevision: VERIFIER, manifestDigest: MANIFEST,
@@ -293,12 +339,14 @@ test("missing-record recovery is not authorized by a renewal record for a differ
         rerun: async (id) => reruns.push(id),
         dispatch: async (inputs) => dispatched.push(inputs),
     });
+
     assert.equal(result.status, "campaign-recovery-held");
     assert.equal(result.reason, "title-named-parent-lineage-mismatch");
     assert.equal(dispatched.length, 0);
     assert.equal(reruns.length, 0);
     assert.deepEqual(intents, ["400-1"]);
 });
+
 for (const job of ["review", "continue"]) {
     test(`${job} workflow materializes only bounded owner policy in protected configuration`, () => {
         const workflow = Bun.YAML.parse(readFileSync(new URL("../../.github/workflows/ai-review.yml", import.meta.url), "utf8"));
@@ -306,16 +354,21 @@ for (const job of ["review", "continue"]) {
         assert.equal(step.env.OMG_CI_AUDIT_RENEWAL, "${{ vars.OMG_CI_AUDIT_RENEWAL }}");
         const match = step.run.match(/^bun run - <<'JS'\n([\s\S]*)\nJS\s*$/);
         assert.ok(match);
+
         for (const raw of ["", JSON.stringify(renewal()), "🦀".repeat(2050)]) {
             const home = mkdtempSync(path.join(tmpdir(), "omg-renewal-writer-"));
+
             try {
                 const code = `import { homedir as checkedHome } from "node:os"; if (checkedHome() !== process.env.RENEWAL_TEST_HOME) throw new Error("Test home isolation failed");\n${match[1]}`;
+
                 const env = { ...process.env, HOME: home, USERPROFILE: home, RENEWAL_TEST_HOME: home,
                     OMG_CI_API_TOKEN: "t".repeat(40), OMG_CI_INSPECTOR_TOKEN: "i".repeat(40), OMG_CI_CODER_TOKEN: "c".repeat(40),
                     OMG_CI_IMAGE_DIGEST: IMAGE, OMG_CI_VERIFIER_REVISION: VERIFIER,
                     OMG_CI_CODER_SKILL_BUNDLE_SHA256: MANIFEST, OMG_CI_AUDIT_RENEWAL: raw };
+
                 const result = Bun.spawnSync([process.execPath, "-e", code], { env });
                 const file = path.join(home, "ci", "test-audit-renewal.json");
+
                 if (Buffer.byteLength(raw, "utf8") > 8192) {
                     assert.notEqual(result.exitCode, 0);
                     assert.match(result.stderr.toString(), /policy budget/);
@@ -323,14 +376,17 @@ for (const job of ["review", "continue"]) {
                 } else {
                     assert.equal(result.exitCode, 0, result.stderr.toString());
                     assert.equal(existsSync(file), raw !== "");
+
                     if (raw) {
                         assert.equal(readFileSync(file, "utf8"), raw);
+
                         if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
                         const repeated = Bun.spawnSync([process.execPath, "-e", code], { env });
                         assert.notEqual(repeated.exitCode, 0);
                         assert.equal(readFileSync(file, "utf8"), raw);
                     }
                 }
+
                 assert.equal(workflow.env?.OMG_CI_AUDIT_RENEWAL, undefined);
                 assert.ok(workflow.jobs[job].steps.some((item) => item.if === "always()" && item.run?.includes('$HOME/ci/test-audit-renewal.json')));
             } finally {

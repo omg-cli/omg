@@ -7,6 +7,7 @@ const identity = { runnerId: "script-contracts-00000000-0000-4000-8000-000000000
 function interruptionError(message, cause, context = { reason: 'runtime_replaced', operation: 'sandbox.exec', phase: 'execute', admitted: false, retryable: false }) {
   const error = new Error(message, cause ? { cause } : undefined);
   Object.defineProperty(error, 'errorResponse', { value: { code: 'OPERATION_INTERRUPTED', context } });
+
   return error;
 }
 
@@ -14,9 +15,11 @@ async function reportFor(error, sensitiveValues) {
   const reports = [];
   const handle = { async fail(value) { reports.push(value); }, async succeed() { throw new Error("failure fixture cannot succeed"); } };
   let thrown;
+
   try {
     await withStepNotification({ handle, label: "script-contracts", command: "fixture-main", sensitiveValues }, async () => { captureRunnerFailure(error, identity); throw error; }, async (execution) => execution);
   } catch (caught) { thrown = caught; }
+
   return { reports, thrown };
 }
 
@@ -156,6 +159,7 @@ test('the fail report carries every closed SDK interruption field', async () => 
     admitted: 'unknown',
     retryable: false,
   });
+
   const { reports } = await reportFor(error, []);
   const reported = reports[0].error;
   expect(reported).toContain('reason=runtime_replaced');
@@ -169,6 +173,7 @@ test('the fail report carries every closed SDK interruption field', async () => 
 test('oversized sensitive SDK phase and operation are discarded before report truncation', async () => {
   const sensitivePhase = 'phase-'.repeat(20);
   const sensitiveOperation = 'operation-'.repeat(12);
+
   const error = interruptionError('outer failure', new Error('reset detail'), {
     reason: 'runtime_replaced',
     operation: sensitiveOperation,
@@ -176,6 +181,7 @@ test('oversized sensitive SDK phase and operation are discarded before report tr
     admitted: false,
     retryable: false,
   });
+
   captureRunnerFailure(error, identity);
   expect(runnerFailureOf(error).interruption).toBe(false);
   const { reports, thrown } = await reportFor(error, [sensitivePhase, sensitiveOperation]);
@@ -192,9 +198,11 @@ test('an unavailable actor is explicit and never the runner id', async () => {
   const reports = [];
   const handle = { async fail(value) { reports.push(value); }, async succeed() { throw new Error('failure fixture cannot succeed'); } };
   let thrown;
+
   try {
     await withStepNotification({ handle, label: 'script-contracts', command: 'fixture-main', sensitiveValues: [] }, async () => { captureRunnerFailure(error, { ...identity, actor: 'unavailable' }); throw error; }, async (execution) => execution);
   } catch (caught) { thrown = caught; }
+
   const reported = reports[0].error;
   expect(reported).toContain('actor=unavailable');
   expect(reported).not.toContain(`actor=${identity.runnerId}`);

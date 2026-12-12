@@ -58,6 +58,7 @@ export const stableInterruptionCauses = [
 ] as const;
 
 export const diagnosticByteLimit = 32000;
+
 export const stableInterruptionPhases = [
   "durable_object_call", "rpc_call", "connection", "validating",
   "runtime_ready", "archive_ready", "interrupted",

@@ -217,10 +217,7 @@ pub(crate) async fn update_official_only(
     } else {
         let sync_start = std::time::Instant::now();
         pm.sync().await?;
-        crate::cli::modern_ui::print_finished_step(
-            "Synced",
-            &format!("in {:.2}s", sync_start.elapsed().as_secs_f64()),
-        );
+        crate::cli::modern_ui::print_timed_step("Synced", "package catalogs", sync_start.elapsed());
         official_updates_after_sync(
             pm.as_ref(),
             refresh_daemon_index_after_sync(),

@@ -37,6 +37,7 @@ test("source audit metadata reports audited paths and an empty real diff", async
   const audit = sourceReviewInputSchema.parse({
     ...input, changedPaths: [], diff: "", auditPaths: ["src/value.mjs"],
   });
+
   const tools = sourceReviewTools(audit);
   expect(await tools.listChangedFiles.execute({})).toMatchObject({
     changedPaths: [], auditPaths: ["src/value.mjs"],

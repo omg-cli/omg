@@ -280,7 +280,7 @@ class ImageCacheBudgetTests(unittest.TestCase):
 
 
 class ImageCacheDriverTests(unittest.TestCase):
-    def run_block(self, root, *, corrupt=False, status=None):
+    def run_block(self, root, *, corrupt=False, status=None, default_policy=False):
         driver = Path(__file__).with_name('benchmark-qemu.sh').read_text(encoding='utf-8')
         block = driver[driver.index('# A cache hit is only a transport optimization:'):
                        driver.index('timeout 30 docker exec -w /work/guest')]
@@ -295,6 +295,11 @@ class ImageCacheDriverTests(unittest.TestCase):
         verifier.write_text(
             'import hashlib, pathlib, sys\n'
             'a = sys.argv\n'
+            'policy = pathlib.Path(a[a.index("--manifest") + 1]).resolve()\n'
+            'if policy.name == "manifest.json":\n'
+            '    print(policy)\n'
+            '    sys.exit(2)\n'
+            'assert policy.read_text() == "pinned"\n'
             'p = pathlib.Path(a[a.index("--image") + 1])\n'
             'assert hashlib.sha256(p.read_bytes()).hexdigest() == a[a.index("--digest") + 1]\n'
             'print("policy verified")\n', encoding='utf-8')
@@ -317,9 +322,19 @@ docker() {
             env=dict(os.environ, work=str(root), here=str(root), image_cache=str(root / 'cache'),
                      image_cache_budget_bytes='0', hash_tool='sha256sum',
                      image_hash=hashlib.sha256(data).hexdigest(), image_url='https://invalid.local/image',
-                     controller='fixture', distro='fedora', arch='x86_64', image_policy=str(policy)),
+                     controller='fixture', distro='fedora', arch='x86_64',
+                     image_policy='' if default_policy else str(policy)),
             capture_output=True, text=True, timeout=15)
         return result, private / 'base.qcow2'
+
+    def test_omitted_policy_invokes_repository_verifier_and_propagates_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'scripts'
+            root.mkdir()
+            result, _ = self.run_block(root, default_policy=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            receipt = (root / 'image-provenance.json').read_text().strip()
+            self.assertEqual(Path(receipt), root.resolve().parent / 'tests/qemu-image-provenance/manifest.json')
 
     def test_quota_only_bypasses_optional_write_after_private_digest_and_before_policy(self):
         with tempfile.TemporaryDirectory() as directory:

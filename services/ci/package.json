@@ -15,5 +15,8 @@
   },
   "overrides": {
     "miniflare@5.20261110.0-beta>undici": "7.30.2"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }

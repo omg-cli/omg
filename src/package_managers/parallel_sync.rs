@@ -867,6 +867,12 @@ mod tests {
 
     #[test]
     fn database_publication_preserves_unexpected_directories() {
+        // libalpm temporarily changes the process umask while taking its database lock.
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::database_publication_preserves_unexpected_directories",
+        ) {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let mut staging = tempfile::tempdir_in(root.path()).unwrap();
         let destination = root.path().join("core.db");
@@ -891,6 +897,11 @@ mod tests {
 
     #[test]
     fn database_publication_replaces_symlinks_without_changing_their_targets() {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::database_publication_replaces_symlinks_without_changing_their_targets",
+        ) {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let mut staging = tempfile::tempdir_in(root.path()).unwrap();
         let destination = root.path().join("core.db");
@@ -909,6 +920,11 @@ mod tests {
 
     #[test]
     fn rollback_removes_new_database_without_a_predecessor() {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::rollback_removes_new_database_without_a_predecessor",
+        ) {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let mut staging = tempfile::tempdir_in(root.path()).unwrap();
         let destination = root.path().join("core.db");
@@ -937,6 +953,11 @@ mod tests {
 
     #[test]
     fn failed_publication_restores_symlink_identity() {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::failed_publication_restores_symlink_identity",
+        ) {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let mut staging = tempfile::tempdir_in(root.path()).unwrap();
         let destination = root.path().join("core.db");
@@ -1003,6 +1024,11 @@ mod tests {
 
     #[test]
     fn database_publication_respects_an_existing_alpm_lease() {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::database_publication_respects_an_existing_alpm_lease",
+        ) {
+            return;
+        }
         let mut directory = tempfile::tempdir().expect("database root");
         let live = directory.path().join("core.db");
         let staged = directory.path().join("core.staged");
@@ -1099,6 +1125,11 @@ mod tests {
 
     #[test]
     fn missing_optional_signature_preserves_live_signature() {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::missing_optional_signature_preserves_live_signature",
+        ) {
+            return;
+        }
         let mut directory = tempfile::tempdir().expect("database directory");
         let database_root = directory.path().to_path_buf();
         let live_database = directory.path().join("core.db");
@@ -1141,6 +1172,11 @@ mod tests {
 
     #[test]
     fn publication_failure_restores_every_live_database() {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::publication_failure_restores_every_live_database",
+        ) {
+            return;
+        }
         let mut directory = tempfile::tempdir().expect("database directory");
         let directory_path = directory.path().to_path_buf();
         let core_live = directory.path().join("core.db");
@@ -1176,6 +1212,11 @@ mod tests {
     #[test]
     fn published_database_is_world_readable_like_pacman() {
         use std::os::unix::fs::PermissionsExt;
+        if crate::core::testing::run_isolated_test(
+            "package_managers::parallel_sync::tests::published_database_is_world_readable_like_pacman",
+        ) {
+            return;
+        }
 
         let mut directory = tempfile::tempdir().expect("database directory");
         let live = directory.path().join("core.db");

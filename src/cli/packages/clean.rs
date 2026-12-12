@@ -22,6 +22,29 @@ fn apt_cleanup_requests_unsupported_work(cache: bool, aur: bool, all: bool) -> b
     cache || aur || all
 }
 
+#[cfg(feature = "debian")]
+async fn remove_apt_orphans(yes: bool, remove: impl AsyncFnOnce() -> Result<()>) -> Result<()> {
+    if !super::common::confirm_cleanup(yes).await? {
+        crate::cli::modern_ui::print_warning("Cleanup cancelled");
+        return Ok(());
+    }
+    remove().await
+}
+
+#[cfg(feature = "debian")]
+async fn apply_apt_orphan_removal() -> Result<()> {
+    if !crate::core::is_root() {
+        // Consent is established before authenticating. The child only
+        // executes this supported, explicitly confirmed operation.
+        return crate::core::privilege::run_privileged_child(&["clean", "--orphans", "--yes"])
+            .await;
+    }
+    let removed = crate::package_managers::apt_remove_orphans().await?;
+    let noun = if removed == 1 { "package" } else { "packages" };
+    println!("  {} Removed {removed} orphan {noun}", style::positive("✓"));
+    Ok(())
+}
+
 /// Clean up orphans and caches.
 #[allow(
     clippy::needless_return,
@@ -38,6 +61,16 @@ pub async fn clean(
     let backend = crate::package_managers::resolve_backend()?;
     if backend == crate::package_managers::Backend::Mock {
         return clean_mock(orphans, cache, aur, all, dry_run);
+    }
+    #[cfg(feature = "arch")]
+    if backend == crate::package_managers::Backend::Arch
+        && crate::core::privilege::parent_owns_history()
+    {
+        anyhow::ensure!(
+            crate::core::is_root() && cache && yes && !dry_run && !orphans && !all && !aur,
+            "Invalid delegated cache cleanup"
+        );
+        return clean_arch_cache().await;
     }
     anyhow::ensure!(
         backend != crate::package_managers::Backend::MacOS,
@@ -116,14 +149,7 @@ pub async fn clean(
                 println!("  {} No changes made (dry run)", style::info("ℹ"));
                 return Ok(());
             }
-            // APT cleanup runs noninteractively. The QEMU native orphan case
-            // verifies the resulting package state and removal report.
-            // `--yes` remains accepted for CLI parity.
-            let _ = yes;
-            let removed = crate::package_managers::apt_remove_orphans().await?;
-            let noun = if removed == 1 { "package" } else { "packages" };
-            println!("  {} Removed {removed} orphan {noun}", style::positive("✓"));
-            return Ok(());
+            return remove_apt_orphans(yes, apply_apt_orphan_removal).await;
         }
     }
 
@@ -256,45 +282,7 @@ pub async fn clean(
                         }
                     }
                 } else {
-                    crate::cli::modern_ui::print_info("Clearing package cache...");
-                    // Warn (do not block): cleaning can delete exactly the
-                    // cached versions that update/removal rollback plans from
-                    // the last 30 days depend on.
-                    let rollback_versions: Result<Vec<(String, String)>> =
-                        crate::core::history::HistoryManager::new()
-                            .and_then(|history| history.rollback_referenced_versions(30));
-                    match rollback_versions {
-                        Ok(referenced) if !referenced.is_empty() => {
-                            println!(
-                                "  {} Cleaning will remove cached versions referenced by recent rollback plans:",
-                                style::caution("⚠")
-                            );
-                            for (name, version) in &referenced {
-                                println!("    - {name} {version}");
-                            }
-                            println!("  After this, 'omg rollback' cannot restore those versions.");
-                        }
-                        Ok(_) => {}
-                        Err(history_error) => {
-                            tracing::debug!(
-                                "Could not check history for rollback-referenced versions: {history_error}"
-                            );
-                        }
-                    }
-                    match clean_cache(1) {
-                        // Keep 1 version by default
-                        Ok((removed, freed)) => {
-                            println!(
-                                "  {} Removed {} files, freed {:.2} MB",
-                                style::positive("✓"),
-                                removed,
-                                freed as f64 / 1024.0 / 1024.0
-                            );
-                        }
-                        Err(e) => {
-                            return Err(e).context("Failed to clear package cache");
-                        }
-                    }
+                    clean_arch_cache().await?;
                 }
             }
             #[cfg(all(feature = "debian", not(feature = "arch")))]
@@ -337,6 +325,61 @@ pub async fn clean(
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "arch")]
+const ARCH_CACHE_CHILD: &[&str] = &[
+    "clean",
+    "--cache",
+    "--yes",
+    crate::core::privilege::FLOW_PARENT_RECORDS,
+];
+
+#[cfg(feature = "arch")]
+fn arch_rollback_versions(
+    delegated: bool,
+    history: impl FnOnce() -> Result<crate::core::history::HistoryManager>,
+) -> Result<Vec<(String, String)>> {
+    if delegated {
+        return Ok(Vec::new());
+    }
+    history()?.rollback_referenced_versions(30)
+}
+
+#[cfg(feature = "arch")]
+async fn clean_arch_cache() -> Result<()> {
+    let rollback_versions = tokio::task::spawn_blocking(|| {
+        arch_rollback_versions(
+            crate::core::privilege::parent_owns_history(),
+            crate::core::history::HistoryManager::new,
+        )
+    })
+    .await
+    .context("Cache history check failed")?;
+    match rollback_versions {
+        Ok(referenced) if !referenced.is_empty() => {
+            println!(
+                "  {} Cleaning may remove cached versions referenced by recent rollback plans:",
+                style::caution("⚠")
+            );
+            for (name, version) in &referenced {
+                println!("    - {name} {version}");
+            }
+            println!("  Rollback requires the corresponding cached archives.");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::debug!("Could not check rollback history: {error}"),
+    }
+    if !crate::core::is_root() {
+        // Only the fixed system-cache step may cross the privilege boundary.
+        // The parent continues with the user's AUR build tree on success.
+        return crate::core::privilege::run_privileged_child(ARCH_CACHE_CHILD).await;
+    }
+    crate::cli::modern_ui::print_info("Clearing package cache...");
+    let result = tokio::task::spawn_blocking(|| clean_cache(1))
+        .await
+        .context("Cache cleanup task failed")?;
+    report_cache_clean(result).context("Failed to clear package cache")
 }
 
 fn clean_mock(orphans: bool, cache: bool, aur: bool, all: bool, dry_run: bool) -> Result<()> {
@@ -547,7 +590,11 @@ async fn handle_debian_pure_clean(
     Ok(())
 }
 
-#[cfg(any(test, all(feature = "debian-pure", not(feature = "debian"))))]
+#[cfg(any(
+    test,
+    feature = "arch",
+    all(feature = "debian-pure", not(feature = "debian"))
+))]
 fn report_cache_clean(result: Result<(usize, u64)>) -> Result<()> {
     match result {
         Ok((removed, freed)) => {
@@ -597,6 +644,65 @@ mod tests {
         assert!(apt_cleanup_requests_unsupported_work(false, true, false));
         assert!(!apt_cleanup_requests_unsupported_work(false, false, false));
         assert!(apt_cleanup_requests_unsupported_work(true, true, false));
+    }
+
+    #[cfg(feature = "debian")]
+    #[tokio::test]
+    async fn apt_orphan_cleanup_requires_noninteractive_consent() {
+        if crate::core::testing::run_isolated_test(
+            "cli::packages::clean::tests::apt_orphan_cleanup_requires_noninteractive_consent",
+        ) {
+            return;
+        }
+        assert!(
+            !console::user_attended(),
+            "isolated stdout must be redirected"
+        );
+        let mut calls = 0;
+        let mut remove = async || {
+            calls += 1;
+            Ok(())
+        };
+        let error = remove_apt_orphans(false, &mut remove).await.unwrap_err();
+        assert!(error.to_string().contains("--yes"), "{error}");
+        remove_apt_orphans(true, remove).await.unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "arch")]
+    fn arch_cache_delegation_preserves_invoking_history_and_excludes_aur() -> Result<()> {
+        use crate::core::history::{HistoryManager, PackageChange, TransactionType};
+        let root = tempfile::tempdir()?;
+        let user = HistoryManager::new_in(root.path().join("user/history.json"))?;
+        let system = root.path().join("system/history.json");
+        user.add_transaction(
+            TransactionType::Update,
+            vec![PackageChange {
+                name: "linux".into(),
+                old_version: Some("1".into()),
+                new_version: Some("2".into()),
+                architecture: None,
+                source: "core".into(),
+            }],
+            true,
+        )?;
+        assert_eq!(
+            arch_rollback_versions(false, || Ok(user))?,
+            [("linux".into(), "1".into())]
+        );
+        assert!(arch_rollback_versions(true, || HistoryManager::new_in(&system))?.is_empty());
+        assert!(!system.parent().unwrap().exists());
+        assert_eq!(
+            ARCH_CACHE_CHILD,
+            [
+                "clean",
+                "--cache",
+                "--yes",
+                crate::core::privilege::FLOW_PARENT_RECORDS
+            ]
+        );
+        Ok(())
     }
 
     #[test]

@@ -51,6 +51,16 @@ class GitignoreAuditArtifacts(unittest.TestCase):
         self.assertEqual(source, '.gitignore')
         self.assertEqual(pattern, '/.audit/run-*/')
 
+    def test_workflow_evidence_rules_are_scoped_to_root_directories(self):
+        for folder in ('ai-review', 'dependency-proof'):
+            with self.subTest(folder=folder):
+                path = f'.audit/{folder}/report.json'
+                result = self.ignored(path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f':/.audit/{folder}/\t', result.stdout)
+                for other in (f'src/{path}', f'.audit/{folder}.md'):
+                    self.assertEqual(self.ignored(other).returncode, 1, other)
+
     def test_audit_record_is_not_ignored(self):
         result = git('check-ignore', '--no-index', AUDIT_RECORD, root=self.repo)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

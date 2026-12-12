@@ -24,7 +24,7 @@ use crate::core::security::{AuditEventType, AuditSeverity, audit_log_nonblocking
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Status refresh interval (5 minutes)
-const STATUS_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
+pub(super) const STATUS_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Memory cleanup interval (30 minutes) - matches mmap TTL
 const MEMORY_CLEANUP_INTERVAL: Duration = Duration::from_mins(30);
@@ -117,16 +117,12 @@ async fn write_fast_status_async(
     state: Arc<DaemonState>,
     index: Arc<super::index::PackageIndex>,
 ) -> Result<bool> {
-    let published = tokio::task::spawn_blocking(move || {
-        let mut result = Ok(());
-        let published = state.with_current_index(&index, || {
-            result = status.write_to_file(state.remember_fast_status_path(path));
-        });
-        result.map(|()| published)
-    })
-    .await
-    .context("Fast-status writer panicked")??;
-    Ok(published)
+    state
+        .write_current_status(index, move |state| {
+            status.write_to_file(state.remember_fast_status_path(path))?;
+            Ok(())
+        })
+        .await
 }
 
 fn validate_signal_result(result: std::io::Result<()>, signal: &str) -> Result<()> {
@@ -295,23 +291,43 @@ async fn run_with_status_path(
             if !state.background_security_scans || shutdown.is_cancelled() {
                 return;
             }
-            let previous_vulns = state
+            let mut previous_vulns = state
                 .cache
                 .get_status()
-                .and_then(|status| status.scanned_vulnerability_summary());
+                .and_then(|status| status.scanned_vulnerability_summary())
+                .or_else(|| state.cache.recent_scan().map(|scan| scan.counts));
             let scan = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
                     tracing::debug!("Cancelled background security refresh during shutdown");
                     return;
                 }
-                result = state.scan_security() => result.and_then(super::status_policy::reported_vulnerability_counts),
+                result = state.scan_security() => result.and_then(super::status_policy::reported_scan),
             };
             if let Err(error) = &scan {
                 tracing::warn!("Vulnerability scan failed during status refresh: {error}");
+                if previous_vulns.is_none() && !rpm_catalog {
+                    // On a rapid restart only disk may have prior findings.
+                    // Keep their number but withdraw the coverage claim.
+                    let owner = Arc::clone(state);
+                    previous_vulns = match tokio::task::spawn_blocking(move || {
+                        owner.persistent.get_status(Duration::MAX)
+                    }).await {
+                        Ok(Ok(previous)) => previous.and_then(|status| status.scanned_vulnerability_summary()),
+                        Ok(Err(error)) => {
+                            tracing::warn!("Could not read prior scan: {error}");
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!("Prior scan reader failed: {error}");
+                            None
+                        }
+                    };
+                }
             }
+            let counts = scan.as_ref().map(|report| report.counts);
             let Some(vuln_count) =
-                super::status_policy::vulnerability_count_from_scan(&scan, previous_vulns)
+                super::status_policy::vulnerability_count_from_scan(&counts, previous_vulns)
             else {
                 tracing::warn!("No prior vulnerability count; not publishing a zero-vuln status");
                 return;
@@ -336,13 +352,19 @@ async fn run_with_status_path(
                     .await;
                 return;
             }
-            // The in-memory cache is authoritative, so persistence is best-effort.
-            state.with_current_index(&index, || {
-                if let Err(error) = state.persistent.set_status(&res_arc) {
-                    tracing::warn!("Failed to persist status cache: {error}");
-                }
-                state.cache.update_status(res_arc);
-            });
+            if let Err(error) = state
+                .write_current_status(index, move |state| {
+                    // Keep memory authoritative even when persistence fails.
+                    if let Err(error) = state.persistent.set_status(&res_arc) {
+                        tracing::warn!("Failed to persist status cache: {error}");
+                    }
+                    state.cache.update_status_with_scan(res_arc, scan.ok());
+                    Ok(())
+                })
+                .await
+            {
+                tracing::warn!("Failed to publish status cache: {error:#}");
+            }
         }
 
         async fn maintain(
@@ -1060,6 +1082,49 @@ mod tests {
         assert_eq!(status.security_vulnerabilities, 3);
         assert_eq!(status.scanned_vulnerability_summary(), None);
         assert_eq!(status.security_unknown_packages, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_startup_scan_marks_disk_coverage_stale_without_redating_it() -> Result<()> {
+        let (directory, state, source, _socket, server) = daemon_with_paused_scan(None).await?;
+        let previous =
+            crate::daemon::status_policy::status_snapshot(1, 1, 0, 0, vec![], Some((4, 1))).0;
+        state.persistent.set_status(&previous)?;
+        let snapshot = directory.path().join("status-cache.json");
+        let before: serde_json::Value = serde_json::from_slice(&std::fs::read(&snapshot)?)?;
+        assert!(state.cache.get_status().is_none());
+        source
+            .fail_scan
+            .store(true, std::sync::atomic::Ordering::Release);
+        source.resume.notify_one();
+        let complete = tokio::time::timeout(Duration::from_secs(5), async {
+            while state.cache.get("git").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        server.abort();
+        complete.context("initial maintenance did not finish")?;
+        let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&snapshot)?)?;
+        assert_eq!(before["published_at"], after["published_at"]);
+        let disk = state
+            .persistent
+            .get_status(Duration::from_mins(2))?
+            .context("retain the prior count after a failed scan")?;
+        let Response::Success {
+            result: ResponseResult::Status(status),
+            ..
+        } = handle_request(state, Request::Status { id: 71 }).await
+        else {
+            anyhow::bail!("expected a status response after scan failure");
+        };
+        for result in [disk, status] {
+            assert_eq!(result.security_vulnerabilities, 4);
+            assert!(!result.vulnerabilities_scanned);
+            assert_eq!(result.security_unknown_packages, None);
+        }
         Ok(())
     }
 

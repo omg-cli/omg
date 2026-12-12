@@ -147,7 +147,7 @@ PY
 timeout -k 15s 90m cargo build --bins --no-default-features --features "$features" --locked --offline --message-format=json > /home/bench/build.log 2> /home/bench/build.stderr.log
 stage=tests
 case "$distro" in
-    arch) methods=$'package_managers::pacman_db::db::tests::parse_sync_db_handles_gzip_and_zstd_after_magic_probe\npackage_managers::pacman_db::db::tests::malformed_sync_package_does_not_hide_valid_repository_entries' ;;
+    arch) methods=$'package_managers::pacman_db::db::tests::parse_sync_db_handles_gzip_and_zstd_after_magic_probe\npackage_managers::pacman_db::db::tests::malformed_sync_package_rejects_incomplete_repository' ;;
     fedora) methods=$'package_managers::dnf::tests::installed_details_preserve_canonical_names_and_native_versions\npackage_managers::dnf::tests::installed_details_preserve_order_and_distinct_native_reasons' ;;
     *) methods=$'package_managers::debian_db::db::tests::parse_packages_file_sync_reads_valid_packages\npackage_managers::debian_db::db::tests::installed_status_accepts_held_packages_but_not_partial_states' ;;
 esac

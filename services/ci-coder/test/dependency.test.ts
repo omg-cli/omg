@@ -9,7 +9,9 @@ import { admitDependencyResult } from "../src/dependency";
 
 const lock =
     'version = 4\n\n[[package]]\nname = "example"\nversion = "0.3.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n';
+
 const manifest = '[package]\nname = "fixture"\nversion = "1.0.0"\n';
+
 const input = {
     repository: "omg-cli/omg",
     sha: "a".repeat(40),
@@ -50,6 +52,7 @@ const input = {
         ],
     },
 };
+
 const plan = {
     summary:
         "Update the reported dependency without changing manifest requirements.",
@@ -59,11 +62,13 @@ const plan = {
 test("publisher independently admits cloud plan identity, runtime, skills and actual reads", () => {
     const request = parseCodingRequest(input),
         id = operationIdentity(request);
+
     const policy = {
         bundleSha256: "b".repeat(64),
         imageDigest: `sha256:${"c".repeat(64)}`,
         verifierRevision: "d".repeat(40),
     };
+
     const state = {
         id,
         repository: request.repository,
@@ -93,7 +98,9 @@ test("publisher independently admits cloud plan identity, runtime, skills and ac
             dependencyPlan: plan,
         },
     };
+
     assert.deepEqual(admitDependencyResult(state, request, id, policy), plan);
+
     for (const bad of [
         { ...state, sha: "e".repeat(40) },
         { ...state, status: "running" },
@@ -126,6 +133,7 @@ test("publisher independently admits cloud plan identity, runtime, skills and ac
 test("dependency repair is a separate exact-source task and changes operation identity", () => {
     const request = parseCodingRequest(input);
     assert.deepEqual(request.dependencyTask, input.dependencyTask);
+
     const other = parseCodingRequest({
         ...input,
         dependencyTask: {
@@ -137,7 +145,9 @@ test("dependency repair is a separate exact-source task and changes operation id
             ],
         },
     });
+
     assert.notEqual(operationIdentity(request), operationIdentity(other));
+
     for (const value of [
         {
             ...input,
@@ -183,6 +193,7 @@ test("cloud dependency proposal requires skills and actual lockfile reads and ex
     const sessionID = Session.ID.create();
     const context = { sessionID, signal: new AbortController().signal };
     let state: CodingState = { calls: 0, reads: [], verifiedDigests: [] };
+
     const actions = createCodingActions({
         getRequest: async () => request,
         skills,
@@ -200,6 +211,7 @@ test("cloud dependency proposal requires skills and actual lockfile reads and ex
             },
         },
     });
+
     await assert.rejects(
         actions.propose_dependency_updates.execute(plan, context),
     );
@@ -216,6 +228,7 @@ test("cloud dependency proposal requires skills and actual lockfile reads and ex
         { path: "Cargo.toml", start: 1, lines: 3 },
         context,
     );
+
     for (const updates of [
         [],
         [...plan.updates, ...plan.updates],
@@ -230,10 +243,12 @@ test("cloud dependency proposal requires skills and actual lockfile reads and ex
                 context,
             ),
         );
+
     const result = JSON.parse(
         (await actions.propose_dependency_updates.execute(plan, context))
             .content,
     );
+
     assert.deepEqual(result.plan, plan);
     assert.equal(result.verified, false);
     assert.deepEqual(state.dependencyPlan, plan);

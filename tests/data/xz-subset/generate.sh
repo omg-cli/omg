@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate the XZ variants used by
-# `src/runtimes/common.rs::xz_stream_variants_decode_through_the_extraction_path`.
+# `xz_stream_variants_decode_through_the_extraction_path` in `src/runtimes/common/tests.rs`.
 # The fixtures pin single/multi-block decoding and integrity checks with the
 # system XZ encoder; SHA-256 streams must now decode and verify successfully.
 #

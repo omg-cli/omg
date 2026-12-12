@@ -6,15 +6,25 @@ import test from "node:test";
 import { assertRustSourceChange } from "../../../scripts/rust-source-policy.mjs";
 
 const read = (path) => readFileSync(new URL(`../../../${path}`, import.meta.url), "utf8");
+
 const explicitPath = "src/cli/packages/explicit.rs";
+
 const cleanPath = "src/cli/packages/clean.rs";
+
 const explicitFixturePath = "services/cloud-ci/test/fixtures/rust-source-policy/explicit.rs";
+
 const cleanFixturePath = "services/cloud-ci/test/fixtures/rust-source-policy/clean.rs";
+
 const explicitSource = read(explicitPath);
+
 const cleanSource = read(cleanPath);
+
 const explicitFixtureBytes = readFileSync(new URL(`../../../${explicitFixturePath}`, import.meta.url));
+
 const explicitFixtureSource = explicitFixtureBytes.toString("utf8");
+
 const cleanFixtureBytes = readFileSync(new URL(`../../../${cleanFixturePath}`, import.meta.url));
+
 const cleanFixtureSource = cleanFixtureBytes.toString("utf8");
 
 const editExplicit = (source) =>
@@ -23,6 +33,7 @@ const editExplicit = (source) =>
         `    // audited production edit
     packages.sort();`,
     );
+
 const editClean = (source) =>
     source.replace(
         "    let distro = detect_distro();",
@@ -48,6 +59,7 @@ test("unknown explicit.rs snapshot rejects a production edit", () => {
         "//! Explicit package listing functionality",
         "//! Explicit package listing functionality (unreviewed)",
     );
+
     const updated = editExplicit(unknown);
     assert.notEqual(unknown, explicitFixtureSource);
     assert.notEqual(updated, unknown);
@@ -75,6 +87,7 @@ test("pinned clean.rs fixture rejects test-body mutation", () => {
         "assert!(apt_cleanup_requests_unsupported_work(false, false, true));",
         "assert!(!apt_cleanup_requests_unsupported_work(false, false, true));",
     );
+
     assert.notEqual(updated, cleanFixtureSource);
     assert.throws(
         () => assertRustSourceChange(cleanPath, cleanFixtureSource, updated),
@@ -87,6 +100,7 @@ test("unknown clean.rs snapshot rejects a production edit", () => {
         "//! Clean/orphan functionality for packages",
         "//! Clean/orphan functionality for packages (unreviewed)",
     );
+
     const updated = editClean(unknown);
     assert.notEqual(unknown, cleanFixtureSource);
     assert.notEqual(updated, unknown);
@@ -110,6 +124,7 @@ test("pinned clean.rs rejects test-body mutation", () => {
         "assert!(apt_cleanup_requests_unsupported_work(false, false, true));",
         "assert!(!apt_cleanup_requests_unsupported_work(false, false, true));",
     );
+
     assert.notEqual(updated, cleanSource);
     assert.throws(
         () => assertRustSourceChange(cleanPath, cleanSource, updated),
@@ -122,6 +137,7 @@ test("pinned explicit.rs rejects lint attribute changes", () => {
         '#[allow(clippy::unused_async, reason = "preserves the async command interface")]',
         "#[allow(clippy::unused_async)]",
     );
+
     assert.notEqual(updated, explicitFixtureSource);
     assert.throws(
         () => assertRustSourceChange(explicitPath, explicitFixtureSource, updated),
@@ -134,6 +150,7 @@ test("pinned clean.rs rejects reviewed helper cfg changes", () => {
         '#[cfg(any(test, feature = "debian"))]',
         '#[cfg(any(test, feature = "debian", feature = "extra"))]',
     );
+
     assert.notEqual(updated, cleanSource);
     assert.throws(
         () => assertRustSourceChange(cleanPath, cleanSource, updated),
@@ -149,6 +166,7 @@ fn apt_cleanup_requests_unsupported_work`,
 #[cfg(any(test, feature = "debian"))]
 fn apt_cleanup_requests_unsupported_work`,
     );
+
     assert.notEqual(stacked, cleanSource);
     assert.throws(
         () => assertRustSourceChange(cleanPath, stacked, editClean(stacked)),
@@ -167,6 +185,7 @@ test("nested cfg variant fails closed", () => {
     all(test)
 ))]`,
     );
+
     assert.notEqual(nested, explicitSource);
     assert.throws(
         () => assertRustSourceChange(explicitPath, nested, editExplicit(nested)),
@@ -179,6 +198,7 @@ test("raw cfg variant fails closed", () => {
         '#[cfg(any(test, feature = "debian"))]',
         '#[cfg(any(test, feature = r#"debian"#))]',
     );
+
     assert.notEqual(raw, cleanSource);
     assert.throws(
         () => assertRustSourceChange(cleanPath, raw, editClean(raw)),
@@ -191,6 +211,7 @@ test("drifted snapshot fails closed without refreshing the pin", () => {
         "//! Explicit package listing functionality",
         "//! Explicit package listing functionality (drifted)",
     );
+
     assert.notEqual(drifted, explicitSource);
     assert.throws(
         () => assertRustSourceChange(explicitPath, drifted, editExplicit(drifted)),

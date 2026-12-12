@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -96,18 +97,25 @@ async function main() {
     const reader = response.body.getReader();
     const chunks = [];
     let size = 0;
+
     try {
       for (;;) {
         const chunk = await reader.read();
+
         if (chunk.done) break;
         size += chunk.value.byteLength;
+
         if (size > 2 * 1024 * 1024) { await reader.cancel(); throw new Error("Coder probe response exceeds its budget"); }
+
         chunks.push(chunk.value);
       }
     } finally { reader.releaseLock(); }
+
     const bytes = new Uint8Array(size);
     let offset = 0;
+
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   }
 
@@ -137,8 +145,7 @@ async function main() {
       check(runtime?.model === CODING_MODEL && runtime.reasoningEffort === "low" &&
         runtime.bundleSha256 === config.bundleSha256 && /^sha256:[a-f0-9]{64}$/.test(runtime.imageDigest ?? "") &&
         /^[a-f0-9]{40}$/.test(runtime.verifierRevision ?? ""), "Coder probe runtime policy differs");
-      check(delivery?.bundleSha256 === config.bundleSha256 && typeof delivery.sessionId === "string" &&
-        /^ses_[A-Za-z0-9_-]{1,200}$/.test(delivery.sessionId) && result?.sessionId === delivery.sessionId &&
+      check(delivery?.bundleSha256 === config.bundleSha256 && z.string().regex(/^ses_[A-Za-z0-9_-]{1,200}$/).safeParse(delivery.sessionId).success && result?.sessionId === delivery.sessionId &&
         result.skillBundleSha256 === config.bundleSha256, "Coder probe skill delivery differs");
       check(["proposal", "dependencyPlan", "testAudit", "verificationJob", "verificationHandoff", "verification"]
         .every(field => result[field] === undefined) && Array.isArray(result.verifiedDigests) && result.verifiedDigests.length === 0,
@@ -146,12 +153,15 @@ async function main() {
       check(Number.isInteger(result.calls) && result.calls > 0 && result.calls <= 96 && Array.isArray(result.reads) &&
         result.reads.length > 0 && result.reads.length <= result.calls, "Actual bounded source-tool reads are required");
       const lineCount = content.split("\n").length;
+
       const reads = result.reads.map(read => {
         check(read.path === sourcePath && Number.isSafeInteger(read.start) && read.start > 0 &&
           Number.isSafeInteger(read.end) && read.end >= read.start && read.end <= lineCount && read.end - read.start < 80,
           "Coder probe source read metadata differs");
+
         return { path: sourcePath, start: read.start, end: read.end };
       });
+
       console.log(
         JSON.stringify({
           id,

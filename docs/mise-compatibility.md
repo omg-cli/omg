@@ -64,7 +64,7 @@ path = "bin"
 
 Relative directive paths use the declaring configuration root. Environment files may use dotenv, JSON, or TOML. YAML files fail with a conversion message. JSON and TOML values must be flat scalar values. Missing required values and required files fail during explicit task execution.
 
-`_.source` runs a project script when an explicit task environment is resolved. Review it before running a task. Automatic shell hooks read runtime pins but do not load `[env]`, read environment files, or run source scripts.
+`_.source` runs a project script when an explicit task environment is resolved. Review it before running a task. Use `return 0` to finish a sourced script early. An `exit 0` ends the shell before it can capture the environment, so OMG stops the task. Automatic shell hooks read runtime pins but do not load `[env]`, read environment files, or run source scripts.
 
 ## Project tasks
 
@@ -82,7 +82,7 @@ omg run build --using mise
 
 Dependencies run once, in declared order, before the requested task. OMG checks for missing dependencies and cycles before it starts. Arguments after `--` go only to the requested task. Task-local environment values do not flow into dependencies. A task runs from its declaring configuration root by default; a literal `dir` changes that directory relative to the root.
 
-Task names requested through `omg run` may contain only ASCII letters, digits, `-`, `_`, and `.`. The file parser may accept a dependency name that you cannot request directly because it contains a colon. Use a supported top-level name or the native mise command for that task.
+Task names requested through `omg run` may contain ASCII letters, digits, `-`, `_`, `.` and `:`. A name cannot start with `-`. For example, a task declared as `[tasks."build:prod"]` can be run with `omg run build:prod --using mise`.
 
 OMG rejects unsupported execution properties instead of ignoring them. These include `task_config`, post-dependencies, conditional controls, custom shells, file tasks, dependency arguments or patterns, and templates in `run` or `dir`. Tasks run sequentially; the supported subset does not claim identical mise scheduling or visibility behavior.
 

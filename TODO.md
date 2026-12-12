@@ -337,7 +337,7 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
       flagged. MPL, CDDL, EPL, SSPL, BUSL and Elastic genuinely are not, which is a
       defensible policy choice (weak/strong copyleft versus network copyleft) rather than a
       bug. The real defect is the unknown-license fail-open above, not this set.
-- [ ] Version ordering: pre-release sorts above final release for NON-semver versions only, and
+- [x] Version ordering: pre-release sorts above final release for NON-semver versions only, and
       distinct versions can compare EQUAL. The `semver::parse` fast path
       (`src/runtimes/common.rs:1813-1818`) handles semver-parseable pairs correctly, so the realistic
       case is fine - an earlier draft of this review claimed the opposite and was wrong. Verified by
@@ -352,11 +352,17 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
       (`:1899`) - so list order, not version, decides. Fix: in the fallback only, treat a pre-release
       suffix as less than its final release, and break ties on the raw version string. verified by
       execution
-- [ ] self-update smoke probe runs a non-executable. `extract_update_binary` stages the candidate
+      **2026-12-12** Vendor prereleases now sort below final releases. Equal precedence remains
+      intentional for zero padding and build metadata. Partial selection breaks ties by raw string.
+      An exact three-part pin cannot select a fourth component. See
+      `src/runtimes/common/versions.rs`.
+- [x] self-update smoke probe runs a non-executable. `extract_update_binary` stages the candidate
       with `fs::write`, so the file is 0644 (`src/cli/self_update.rs:652`), and the probe spawns it at
       `:264`. The only production `set_permissions(0o755)` is `:214`, in the install path, which runs
       after the probe. Order of trust is otherwise correct (digest, attestation, extract, probe,
       install). Confirm with a live `omg self-update` before changing anything. verified
+      **2026-12-12** Unix extraction sets 0755 before the probe. The extraction-to-install fixture
+      covers both binaries and their final modes. No live self-update was performed.
 - [ ] Audit chain is truncatable and has no external anchor. `expected_prev_hash` is reset to the
       literal `genesis` at the start of every verification and after every rotation
       (`src/core/security/audit.rs:507,490`), so deleting the tail yields a valid chain. Partially
@@ -372,24 +378,32 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
       it (`audit.rs:340,355-357`) but the log macros emit the original parameter
       (`audit.rs:384,393,402,411,421`), so newlines or ANSI escapes forge log records. Fix: use
       `entry.description`. verified
-- [ ] Daemon health latches `unhealthy` permanently. `metrics.requests_failed` is cumulative,
+- [x] Daemon health latches `unhealthy` permanently. `metrics.requests_failed` is cumulative,
       incremented at eleven sites across `server.rs` and `handlers.rs` with no reset anywhere, and
       compared `> 1000` (`src/daemon/handlers.rs:653,1140`). Rate-limit hits and protocol version
       mismatches also increment it, so benign traffic turns a health gate permanently red. verified
-- [ ] Blocking cache maintenance runs on async runtime threads. `Request::CacheStats` calls
+      **2026-12-12** Health uses failures in the current five-minute bucket. Lifetime totals remain
+      available for metrics. The recovery test covers bucket expiry.
+- [x] Blocking cache maintenance runs on async runtime threads. `Request::CacheStats` calls
       `state.cache.stats()` directly inside `async fn handle_request`
       (`src/daemon/handlers.rs:478-479`); only three `spawn_blocking` sites exist (`:577,705,956`).
       `handle_health` also reads `/proc/self/status` synchronously (`:1124-1137`). verified
+      **2026-12-12** Stats, clear and health run on tracked blocking workers with a separate permit.
+      Catalog publication and explicit clear serialize invalidations. Maintenance runs outside the
+      index lock.
 - [ ] Queries shorter than three characters full-scan the catalog (`src/daemon/index.rs:461-463`),
       and the description fallback also iterates every item whenever `name_match_count < limit`
       (`index.rs:438-457`), so longer queries degrade too. No minimum query length. verified
-- [ ] QEMU summary gate never asserts the expected lane set. It checks job results, accepting
+- [x] QEMU summary gate never asserts the expected lane set. It checks job results, accepting
       `success` or `skipped` (`.github/workflows/qemu-matrix.yml:551-557`), while lanes come from a
       jq filter over inline JSON (`:186`) whose `select` yields `[]` on any mismatch, and nothing
       compares lane count to `distros` (`:194`). Removing one distro row produces a passing run
       covering fewer distros. Add the assertion and prove it fails when a lane is removed. This is
       the most material omission in issue #611: that summary job is the only aggregator, and #611
       lists honest reporting as an already-achieved property. reported
+      **2026-12-12** The summary checks the selected distros against prepared x64 and ARM matrices
+      and requires at least one enabled architecture. Regression cases remove and duplicate lanes
+      with every job reporting success. Actual guest execution still needs per-guest evidence.
 - [ ] Storage-fault harness tests a different module than it appears to.
       `scripts/qemu-storage-faults.py` drives `omg privacy export`, which reaches
       `crate::core::safe_ops::atomic_write_file_sync` (`src/cli/telemetry.rs:146` ->
@@ -399,13 +413,18 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
       symlink-swap race are exercised. `qemu-storage-faults.py:129` states its scope literally as
       `privacy-export-atomic-write`, and issue #611 lists storage faults under already-world-class,
       so the gap is currently on record as a strength. verified
-- [ ] Image provenance verification is opt-in. `if [[ -n "$image_policy" ]]` guards the whole
+- [x] Image provenance verification is opt-in. `if [[ -n "$image_policy" ]]` guards the whole
       `verify-qemu-image.py` call (`scripts/benchmark-qemu.sh:417`), so omitting `--image-policy`
       leaves only the digest check at `:410`. Callers pass it today, but nothing enforces that. verified
-- [ ] `.audit/` is not gitignored. `.gitignore` has no audit entries, `git check-ignore` exits 1, and
+      **2026-12-12** The driver defaults to the repository manifest and requires the policy check
+      before QEMU parses the image. Explicit policy overrides remain supported, along with documented
+      Debian checksum exceptions.
+- [x] `.audit/` is not gitignored. `.gitignore` has no audit entries, `git check-ignore` exits 1, and
       `.audit/deep-audit.tsv` is already tracked. A QEMU run artifact containing guest logs, host
       paths under `/home/runner/work/_temp/...`, and a skip-list naming `guest/known_hosts` and
       `guest/client-key.pub` is one `git add -A` from being committed. Add an ignore rule. verified
+      **2026-12-12** The root ignore rules cover QEMU run directories, AI review artifacts and
+      dependency proofs. The reviewed `.audit/deep-audit.tsv` stays tracked.
 - [ ] `fst` is unmaintained and sits on the hot path. crates.io reports 0.4.7 with
       `updated_at` 2021-06-06, and the lockfile pins 0.4.7. It backs the O(1) lookup behind the
       recorded 19.2 ms `omg search`. No newer release exists, so this is an accept-or-replace decision
@@ -418,12 +437,15 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
       computed `expired` flag (`:22`) is consumed by nothing, so CI breaks on a calendar date via
       `verify-qemu-image.py` raising rather than on human review. The manifest lives under `tests/`,
       so a single PR can move a pin and its own review evidence together. verified
-- [ ] `pacman_db` on-disk cache has no format version. `bitcode::serialize` at
+- [x] `pacman_db` on-disk cache has no format version. `bitcode::serialize` at
       (`src/package_managers/pacman_db/db.rs:708`) and raw `deserialize` (`:762`) carry no version
       prefix, unlike `PROTOCOL_VERSION` in `src/daemon/protocol.rs:13` and
       `STATUS_FORMAT_VERSION` in `src/daemon/db.rs:18`. bitcode's own README lists stable format
       across major versions as a non-goal, so a 0.6 to 0.7 bump breaks this cache with no graceful
       path. verified
+      **2026-12-12** The sync v6 and local v7 files carry a magic value and format version. The
+      reader rejects unframed or unknown data. A cold-read test checks regeneration from package
+      metadata.
 - [ ] Two of seven pinned base images are unsigned. `tests/qemu-image-provenance/manifest.json:23,32`
       set `publisher-unsigned-cloud-checksums` for the Debian x86_64 and aarch64 images, leaving
       digest plus TLS as the only trust basis. verified
@@ -431,9 +453,12 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
       `scripts/qemu-transactions.sh:209-293` is a successful transaction; there is no interrupted
       install, no failed transaction, and no partial-state assertion. Rollback is the most likely
       thing to be broken in a package manager and it is never exercised. reported
-- [ ] QEMU issue closure is dead code. `scripts/qa-file-issue.sh:59` filters to failure classes
+- [x] QEMU issue closure is dead code. `scripts/qa-file-issue.sh:59` filters to failure classes
       only, so the closure logic can never run and the `closed` counter initialized at `:95` is never
       incremented. Issues accumulate for the whole beta with no automated closure. reported
+      **2026-12-12** The QA policy in `docs/qa-loop.md` requires a verified fixing PR to close an
+      issue. The reporter deliberately leaves issues open after a passing retry, as covered in
+      `scripts/test-qa-file-issue.sh`.
 - [ ] Keyserver trusts 16-hex-digit KeyIDs rather than fingerprints, and imports on trust
       (`src/core/security/keyserver.rs:113,184,381`). The pinning primitive already exists,
       `from_keyring_with_allowed_fingerprints` (`src/core/security/pgp.rs:170`), and is not applied on
@@ -451,10 +476,12 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
       (`src/runtimes/common.rs:1519-1534`), so the loop returns true without inspecting any ancestor
       (`:1492`). A repo pin under a group-writable `/opt` is prepended to `PATH` with no check.
       reported
-- [ ] Foreign-architecture assets can be installed. The scored pass requires a host arch token, but
+- [x] Foreign-architecture assets can be installed. The scored pass requires a host arch token, but
       the fallback pass only rejects names in a list whose `ALL_ARCH` omits `x86`, `arm`, `armv7l`,
       `arm64v8`, `x32` and `wasm` (`src/runtimes/github_tool.rs:264-276,331-335`), so a 32-bit build
       passes every filter on an x86_64 host. reported
+      **2026-12-12** Both GitHub asset selection passes now reject conflicting and known foreign labels.
+      Regression tests cover mixed, compact, host-specific and neutral names.
 
 ### Medium
 
@@ -472,34 +499,48 @@ No issue or PR on omg-cli/omg tracks any of these as of 2026-09-29.
 - [ ] Detached signatures are transported but never verified in the attestation path
       (`src/core/security/artifact.rs:114-124`); the only `verify_sha256` at `:139` re-hashes the
       archive, not the signature. reported
-- [ ] `finally` can abort before cleanup in the storage-fault harness: `umount` runs with
+- [x] `finally` can abort before cleanup in the storage-fault harness: `umount` runs with
       `check=True` (`:21-22`) inside `finally`, so a failed umount skips `shutil.rmtree`
       (`scripts/qemu-storage-faults.py:132-136`) and leaves a stale tmpfs mount that makes later runs
       order-dependent. verified
-- [ ] `--receipt` mode validates and returns without printing anything
+      **2026-12-12** The harness checks that the original empty directory is visible before removal.
+      It reports failed unmounts and retains live or replaced volumes. Covered by mocked tests.
+- [x] `--receipt` mode validates and returns without printing anything
       (`scripts/qemu-storage-faults.py:145-149`), so a CI step gating on receipt output sees an empty
       string and passes silently. reported
-- [ ] Elapsed wall time is printed to stdout in non-interactive mode
+      **2026-12-12** Successful validation now prints the four verified cases as JSON. Invalid input
+      returns a harness failure. The benchmark gates on exit status.
+- [x] Elapsed wall time is printed to stdout in non-interactive mode
       (`src/cli/modern_ui.rs:384-420`, `src/cli/progress.rs:292`), which breaks the byte-comparison
       contracts the QEMU inventory and hyperfine harness depend on. reported
-- [ ] Hardcoded Unicode glyphs ignore `use_unicode()`, so `OMG_UNICODE=0` is dead for those lines
+      **2026-12-12** Redirected progress, AUR completion and sync status omit elapsed times. The
+      pseudo-terminal regression compares output for zero and 123 seconds.
+- [x] Hardcoded Unicode glyphs ignore `use_unicode()`, so `OMG_UNICODE=0` is dead for those lines
       (`src/cli/progress.rs:325-337`, `src/cli/style.rs:76-81`) even though an ASCII tick table ships
       at `progress.rs:63`. reported
-- [ ] ANSI and TTY detection disagree: interactivity is decided from stderr
+      **2026-12-12** Progress markers and spinner ticks now honor the Unicode setting. The ASCII
+      regression exercises both colored and plain output.
+- [x] ANSI and TTY detection disagree: interactivity is decided from stderr
       (`src/cli/modern_ui.rs:166`) while durable lines are written to stdout (`:144`), so
       `omg update > out.txt` still colorizes. reported
+      **2026-12-12** Interactive progress requires terminals on both streams. A pseudo-terminal test
+      covers piped stdout with attended stderr.
 - [ ] Debian transaction journal is removed by its guard's `Drop` on a partial configure failure
       (`src/package_managers/debian_db/transaction.rs:285-294,495-509`), leaving a half-configured
       system that the next run's staleness check cannot see. reported
-- [ ] Rolling-channel refresh failure is downgraded to a warning, so a user requesting a new nightly
+- [x] Rolling-channel refresh failure is downgraded to a warning, so a user requesting a new nightly
       gets the previously installed toolchain with a success-shaped message
       (`src/runtimes/rust.rs:163-166`). reported
+      **2026-12-12** Explicit Rust selection now fails before activation on a failed refresh. Restore
+      can reuse an installed toolchain after review without refreshing the channel.
 - [ ] `dynamic_version` self-disables the version pin for any recipe defining `pkgver()`
       (`src/package_managers/aur/client.rs:2717-2727`), which is exactly the set of recipes whose
       contents are least predictable. recorded
-- [ ] The QEMU concurrency group is keyed on `ref` alone
+- [x] The QEMU concurrency group is keyed on `ref` alone
       (`.github/workflows/qemu-matrix.yml:56-57`), so a push to main can cancel a manual ARM run and
       vice versa. reported
+      **2026-12-12** The workflow already separated callers and partitions. Manual runs now have
+      independent groups at workflow and ARM job scope, even on the same ref.
 
 ### Dependency currency
 
