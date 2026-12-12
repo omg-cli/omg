@@ -242,16 +242,17 @@ impl DnfPackageManager {
             std::time::Duration::from_mins(1),
         )?;
 
-        let stdout = String::from_utf8_lossy(&output);
+        Self::parse_rpm_qa_output(&output)
+    }
+
+    fn parse_rpm_qa_output(output: &[u8]) -> Result<Vec<InstalledPackage>> {
         let mut packages = Vec::with_capacity(2048);
-
-        for line in stdout.lines() {
-            if line.is_empty() {
-                continue;
+        for line in output.split(|&byte| byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if !line.is_empty() {
+                packages.push(Self::parse_rpm_qa_line(line)?);
             }
-            packages.push(Self::parse_rpm_qa_line(line)?);
         }
-
         Ok(packages)
     }
 
@@ -274,38 +275,73 @@ impl DnfPackageManager {
         ))?
     }
 
-    pub(super) fn parse_rpm_qa_line(line: &str) -> Result<InstalledPackage> {
-        // The free-form summary can contain tabs, so keep the final field intact.
-        let fields: Vec<&str> = line.splitn(6, '\t').collect();
-        if fields.len() != 6 {
-            anyhow::bail!(
-                "malformed rpm -qa output: expected 6 fields, got {}",
-                fields.len()
-            );
-        }
-
-        let epoch: u32 = fields[3].parse().context("Malformed RPM epoch")?;
-        let missing = |value: &str| value.is_empty() || value == "(none)";
-        anyhow::ensure!(
-            ![fields[0], fields[1], fields[2]].into_iter().any(missing),
-            "Incomplete package identity in rpm -qa output"
-        );
-        let architecture = if missing(fields[4]) {
-            anyhow::ensure!(fields[0] == "gpg-pubkey", "RPM architecture is missing");
-            String::new()
+    pub(super) fn validate_rpm_identity(
+        name: &str,
+        version: &str,
+        release: &str,
+        arch: &str,
+    ) -> Result<()> {
+        let fields = [name, version, release, arch];
+        // Legacy RPM databases keep imported keys without an architecture.
+        let fields = if name == "gpg-pubkey" && arch.is_empty() {
+            &fields[..3]
         } else {
-            fields[4].to_owned()
+            &fields[..]
         };
+        anyhow::ensure!(
+            !fields.contains(&"(none)"),
+            "Incomplete RPM package identity"
+        );
+        anyhow::ensure!(
+            !version.contains(':'),
+            "Unexpected epoch in RPM VERSION tag"
+        );
+        Self::validate_versioned_fields(fields)
+    }
+
+    pub(super) fn rpm_epoch(value: &str) -> Result<u32> {
+        anyhow::ensure!(
+            value.as_bytes().first().is_some_and(u8::is_ascii_digit),
+            "Invalid RPM epoch"
+        );
+        value.parse().context("Malformed RPM epoch")
+    }
+
+    pub(super) fn parse_rpm_qa_line(line: &[u8]) -> Result<InstalledPackage> {
+        // Only the free-form summary can include tabs or non-UTF-8 bytes.
+        let mut fields = line.splitn(6, |&byte| byte == b'\t');
+        let [
+            Some(name),
+            Some(version),
+            Some(release),
+            Some(epoch),
+            Some(arch),
+            Some(summary),
+        ] = std::array::from_fn(|_| fields.next())
+        else {
+            anyhow::bail!("malformed rpm -qa output: expected 6 fields");
+        };
+        let name = std::str::from_utf8(name)?;
+        let version = std::str::from_utf8(version)?;
+        let release = std::str::from_utf8(release)?;
+        let epoch = Self::rpm_epoch(std::str::from_utf8(epoch)?)?;
+        let arch = std::str::from_utf8(arch)?;
+        let arch = if name == "gpg-pubkey" && arch == "(none)" {
+            ""
+        } else {
+            arch
+        };
+        Self::validate_rpm_identity(name, version, release, arch)?;
         Ok(InstalledPackage {
-            name: fields[0].to_string(),
+            name: name.to_owned(),
             version: if epoch == 0 {
-                fields[1].to_owned()
+                version.to_owned()
             } else {
-                format!("{epoch}:{}", fields[1])
+                format!("{epoch}:{version}")
             },
-            release: fields[2].to_string(),
-            architecture,
-            summary: fields[5].to_owned(),
+            release: release.to_owned(),
+            architecture: arch.to_owned(),
+            summary: String::from_utf8_lossy(summary).into_owned(),
         })
     }
 
@@ -481,9 +517,6 @@ impl DnfPackageManager {
                 .to_owned())
         };
         let name = identity(rpm_tags::NAME)?;
-        if name.is_empty() {
-            anyhow::bail!("RPM header missing NAME tag");
-        }
 
         let epoch = tags
             .get(&rpm_tags::EPOCH)
@@ -496,17 +529,7 @@ impl DnfPackageManager {
         let version = identity(rpm_tags::VERSION)?;
         let release = identity(rpm_tags::RELEASE)?;
         let architecture = identity(rpm_tags::ARCH)?;
-        anyhow::ensure!(!version.is_empty(), "RPM header missing VERSION tag");
-        anyhow::ensure!(
-            !version.contains(':'),
-            "Unexpected epoch in RPM VERSION tag"
-        );
-        anyhow::ensure!(!release.is_empty(), "RPM header missing RELEASE tag");
-        // Legacy RPM databases store imported keys as architecture-less records.
-        anyhow::ensure!(
-            !architecture.is_empty() || name == "gpg-pubkey",
-            "RPM header missing ARCH tag"
-        );
+        Self::validate_rpm_identity(&name, &version, &release, &architecture)?;
         Ok(InstalledPackage {
             name,
             version: if epoch == 0 {

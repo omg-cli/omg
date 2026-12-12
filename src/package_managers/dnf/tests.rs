@@ -3017,7 +3017,7 @@ fn installed_cache_publication_replaces_the_previous_snapshot() {
 #[test]
 fn test_parse_rpm_qa_line_reads_installed_package() {
     let pkg = DnfPackageManager::parse_rpm_qa_line(
-        "bash\t5.2.15\t1.fc39\t0\tx86_64\tThe GNU Bourne Again shell\twith completion",
+        b"bash\t5.2.15\t1.fc39\t0\tx86_64\tThe GNU Bourne Again shell\twith completion",
     )
     .expect("valid rpm -qa line");
     assert_eq!(pkg.name, "bash");
@@ -3111,7 +3111,7 @@ fn sqlite_string_values_exclude_rpm_terminators() {
 
 #[test]
 fn test_parse_rpm_qa_line_rejects_truncated_row() {
-    let error = DnfPackageManager::parse_rpm_qa_line("bash\t5.2.15")
+    let error = DnfPackageManager::parse_rpm_qa_line(b"bash\t5.2.15")
         .expect_err("truncated rpm -qa line must not skip the package");
     assert!(
         error.to_string().contains("malformed rpm -qa output"),
@@ -3127,7 +3127,7 @@ fn rpm_query_rejects_incomplete_installed_identity() {
             let mut fields = complete;
             fields[field] = missing;
             assert!(
-                DnfPackageManager::parse_rpm_qa_line(&fields.join("\t")).is_err(),
+                DnfPackageManager::parse_rpm_qa_line(fields.join("\t").as_bytes()).is_err(),
                 "incomplete installed RPM identity accepted: {fields:?}"
             );
         }
@@ -3161,7 +3161,7 @@ fn rpm_keeps_legacy_architectureless_trust_records() -> Result<()> {
     ]);
     let stored_key = DnfPackageManager::parse_package_from_blob(&header)?;
     let queried_key = DnfPackageManager::parse_rpm_qa_line(
-        "gpg-pubkey\t3b94a80e\t6665a2fc\t0\t(none)\tOpenPGP key",
+        b"gpg-pubkey\t3b94a80e\t6665a2fc\t0\t(none)\tOpenPGP key",
     )?;
     for key in [stored_key, queried_key] {
         assert_eq!(key.identity(), "gpg-pubkey");

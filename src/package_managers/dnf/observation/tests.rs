@@ -136,7 +136,7 @@ fn malformed_observed_header_falls_back_for_the_whole_inventory_without_caching(
     let packages = manager
         .read_observed_packages(&observed, || {
             Ok(vec![DnfPackageManager::parse_rpm_qa_line(
-                "fallback\t1\t2\t0\tnoarch\tfixture",
+                b"fallback\t1\t2\t0\tnoarch\tfixture",
             )?])
         })?
         .expect("native fallback");

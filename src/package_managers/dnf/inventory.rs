@@ -88,11 +88,8 @@ impl DnfPackageManager {
             if name == "gpg-pubkey" && architecture.is_empty() {
                 continue;
             }
-            Self::validate_versioned_fields(&[name, architecture, epoch, version, release])?;
-            anyhow::ensure!(
-                epoch.bytes().all(|byte| byte.is_ascii_digit()),
-                "Invalid RPM epoch"
-            );
+            Self::validate_rpm_identity(name, version, release, architecture)?;
+            let epoch = Self::rpm_epoch(epoch)?;
             inventory.push(SbomPackage {
                 package: SecurityPackage {
                     origin: SecurityOrigin::DistributionPackage,
