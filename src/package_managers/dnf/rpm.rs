@@ -574,3 +574,6 @@ impl DnfPackageManager {
         Ok(packages)
     }
 }
+
+#[cfg(test)]
+mod identity_tests;

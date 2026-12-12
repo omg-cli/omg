@@ -206,3 +206,20 @@ async fn reports_read_native_metadata_and_discard_a_partial_result() -> Result<(
     assert!(empty.is_empty());
     Ok(())
 }
+
+#[test]
+fn sbom_rejects_inconsistent_package_identities() -> Result<()> {
+    for row in [
+        "widget noarch 0 2:1 1 vendor license",
+        "widget noarch 4294967296 1 1 vendor license",
+        "widget '(none)' 0 1 1 vendor license",
+    ] {
+        assert!(
+            DnfPackageManager::parse_rpm_sbom_inventory(row.as_bytes()).is_err(),
+            "{row:?}"
+        );
+    }
+    let row = DnfPackageManager::parse_rpm_sbom_inventory(b"widget noarch 3 1 2 vendor license")?;
+    assert_eq!(row[0].package.version, "3:1-2");
+    Ok(())
+}
