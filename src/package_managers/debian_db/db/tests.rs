@@ -1719,3 +1719,29 @@ fn extract_suite_from_lists_filename() {
     assert_eq!(extract_suite_from_path(flat), "");
     assert_eq!(extract_source_key_from_path(flat), "");
 }
+
+#[test]
+fn deb822_queries_agree_on_identity_and_compact_constraints() {
+    let data = concat!(
+        "Package:app\nStatus: install ok installed\nVersion:\t1.2\n",
+        "Depends: lib:any(>= 2) | other, virtual(= 3)\n\n",
+        "Package:lib\nStatus: install ok installed\nDepends: app(>= 1)\n",
+    );
+    assert_eq!(
+        installed_version_from_status(data, "app").as_deref(),
+        Some("1.2")
+    );
+    let (forward, reverse) = dependencies_from_status(data, "app");
+    assert_eq!(forward, ["lib", "other", "virtual"]);
+    assert_eq!(reverse, ["lib"]);
+}
+
+#[test]
+fn virtual_providers_survive_continuations_and_compact_versions() {
+    let graph = dependency_map_from_status(concat!(
+        "Package: app\nStatus: install ok installed\nDepends: virtual-two\n\n",
+        "Package: provider\nStatus: hold ok installed\nProvides: virtual-one,\n virtual-two(= 1)\n\n",
+        "Package: gone\nStatus: deinstall ok config-files\nProvides: virtual-two\n"
+    ));
+    assert_eq!(graph["app"], ["virtual-two", "provider"]);
+}

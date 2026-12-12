@@ -197,4 +197,39 @@ mod tests {
             assert!(packages_with_sizes_from_status(&status).is_err());
         }
     }
+
+    #[test]
+    fn mixed_blank_lines_keep_ownership_of_installed_bytes() -> Result<()> {
+        for separator in ["\n\n", "\n\r\n", "\r\n\n", "\r\n\r\n"] {
+            let status = format!(
+                "Package: apt\nStatus: install ok installed\nInstalled-Size: 4{separator}Package: gone\nStatus: deinstall ok config-files\nInstalled-Size: 9"
+            );
+            assert_eq!(
+                packages_with_sizes_from_status(&status)?,
+                [("apt".into(), 4096)],
+                "{separator:?}"
+            );
+            assert_eq!(package_size_from_status(&status, "gone")?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_use_deb822_field_boundaries_in_every_query() -> Result<()> {
+        let data = concat!(
+            "Installed-Size:\t12\nPackage:apt\nStatus: install ok installed\n",
+            "Description: unrelated\n Installed-Size: 66\nDepends: libc6(>= 2.0)\n\n",
+            "package: libc6\nstatus:\thold ok installed\ninstalled-size:4"
+        );
+        assert_eq!(package_size_from_status(data, "apt")?, Some(12 * 1024));
+        assert_eq!(
+            packages_with_sizes_from_status(data)?,
+            [("apt".into(), 12 * 1024), ("libc6".into(), 4096)]
+        );
+        assert_eq!(
+            package_size_tree_from_status(data, "apt")?,
+            (12 * 1024, vec![("libc6".into(), 4096)])
+        );
+        Ok(())
+    }
 }
