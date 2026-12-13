@@ -1537,13 +1537,14 @@ mod tests {
         let script = dir.path().join("env.sh");
         let mut env: HashMap<String, String> = std::env::vars().collect();
         env.insert("KEEP".into(), "retained".into());
-        for stop in ["exit 0", "exec /bin/true"] {
+        for stop in ["exit 0", "exec /bin/sh -c 'exit 0'"] {
             std::fs::write(&script, format!("export PARTIAL=yes\n{stop}\n"))?;
             let error = eval_sourced_file(&script, &env).expect_err("missing env capture");
             assert!(
                 error
                     .to_string()
-                    .contains("Incomplete environment snapshot")
+                    .contains("Incomplete environment snapshot"),
+                "{stop} produced an unexpected error: {error:#}"
             );
             assert_eq!(env["KEEP"], "retained");
         }

@@ -91,7 +91,6 @@ jobs:
       arm-distros: ${{ steps.selection.outputs.arm-distros }}
       lanes: ${{ steps.selection.outputs.lanes }}
       build-x64: ${{ steps.selection.outputs.build-x64 }}
-      build-arm64: ${{ steps.selection.outputs.build-arm64 }}
       tag: ${{ steps.selection.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,21 +132,6 @@ jobs:
               {
                 "distro": "fedora",
                 "image": "fedora:latest@sha256:6c75d5bf57cb0fa5aa4b92c6a83c86c791644496d9ac230de7711f5b8ec3b898",
-                "features": "fedora,pgp,license",
-                "setup": "timeout -k 10s 12m dnf \\\n  --setopt='*.skip_if_unavailable=False' --disable-repo=fedora-cisco-openh264 \\\n  install -y --setopt=install_weak_deps=False \\\n  git clang cmake make perl-core openssl-devel pkgconfig findutils curl procps-ng python3 fish \\\n  rpm dnf sqlite yum-utils fedora-release\nrpm --initdb\n"
-              }
-            ]
-          BUILD_ARM64: |
-            [
-              {
-                "distro": "debian",
-                "image": "debian:bookworm@sha256:5eac3978974cfa26a880057766c683e55c5763355d30a8beecbd263e0e1621d9",
-                "features": "debian,pgp,license",
-                "setup": "apt-get update\nDEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\\n  ca-certificates curl git build-essential pkg-config sudo python3 python3-venv fish \\\n  libssl-dev libapt-pkg-dev clang cmake zlib1g-dev liblzma-dev libbz2-dev\n"
-              },
-              {
-                "distro": "fedora",
-                "image": "fedora:latest@sha256:e402cca673711fee025f9ce21c6c08b1bd25ee26b3c482119c8675fbaaedbc85",
                 "features": "fedora,pgp,license",
                 "setup": "timeout -k 10s 12m dnf \\\n  --setopt='*.skip_if_unavailable=False' --disable-repo=fedora-cisco-openh264 \\\n  install -y --setopt=install_weak_deps=False \\\n  git clang cmake make perl-core openssl-devel pkgconfig findutils curl procps-ng python3 fish \\\n  rpm dnf sqlite yum-utils fedora-release\nrpm --initdb\n"
               }
@@ -194,7 +178,6 @@ jobs:
             arm_distros='[]'
           fi
           printf 'build-x64=%s\n' "$(jq -c --argjson distros "$distros" 'map(select(.distro as $distro | $distros | index($distro)))' <<< "$BUILD_X64")" >> "$GITHUB_OUTPUT"
-          printf 'build-arm64=%s\n' "$(jq -c --argjson distros "$arm_distros" 'map(select(.distro as $distro | $distros | index($distro)))' <<< "$BUILD_ARM64")" >> "$GITHUB_OUTPUT"
           printf 'lanes=%s\n' "$(jq -c --argjson distros "$distros" '. + [{distro:"ubuntu",image:"unused",features:"debian,pgp,license",setup:"true"}] | map(select(.distro as $distro | $distros | index($distro)))' <<< "$BUILD_X64")" >> "$GITHUB_OUTPUT"
           if [[ "$STAGED" == true ]]; then
             VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
@@ -262,22 +245,26 @@ jobs:
           PY
           printf 'ARM runner architecture and KVM API verified.\n' >> "$GITHUB_STEP_SUMMARY"
 
+  # Keep the selected container digests visible to workflow audits before setup runs.
   build-staged-arm:
     name: "Staged build arm64 (${{ matrix.distro }})"
-    concurrency:
+    concurrency: &arm-build-concurrency
       group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}-build-staged-arm-${{ matrix.distro }}
       cancel-in-progress: ${{ github.event_name != 'schedule' }}
     needs: [prepare, arm-runner-health]
-    if: needs.prepare.outputs.staged == 'true' && needs.prepare.outputs.arm64 == 'true' && needs.prepare.outputs.build-arm64 != '[]'
+    if: needs.prepare.outputs.staged == 'true' && needs.prepare.outputs.arm64 == 'true' && contains(fromJSON(needs.prepare.outputs.arm-distros), 'debian')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.prepare.outputs.build-arm64) }}
+        include:
+          - distro: debian
+            features: "debian,pgp,license"
+            "setup": "apt-get update\nDEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\\n  ca-certificates curl git build-essential pkg-config sudo python3 python3-venv fish \\\n  libssl-dev libapt-pkg-dev clang cmake zlib1g-dev liblzma-dev libbz2-dev\n"
     container:
-      image: ${{ matrix.image }}
-    steps:
+      image: debian:bookworm@sha256:5eac3978974cfa26a880057766c683e55c5763355d30a8beecbd263e0e1621d9
+    steps: &arm-build-steps
       - name: Setup environment
         run: ${{ matrix.setup }}
 
@@ -345,10 +332,28 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  build-staged-fedora-arm:
+    name: "Staged build arm64 (${{ matrix.distro }})"
+    concurrency: *arm-build-concurrency
+    needs: [prepare, arm-runner-health]
+    if: needs.prepare.outputs.staged == 'true' && needs.prepare.outputs.arm64 == 'true' && contains(fromJSON(needs.prepare.outputs.arm-distros), 'fedora')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: fedora
+            features: "fedora,pgp,license"
+            "setup": "timeout -k 10s 12m dnf \\\n  --setopt='*.skip_if_unavailable=False' --disable-repo=fedora-cisco-openh264 \\\n  install -y --setopt=install_weak_deps=False \\\n  git clang cmake make perl-core openssl-devel pkgconfig findutils curl procps-ng python3 fish \\\n  rpm dnf sqlite yum-utils fedora-release\nrpm --initdb\n"
+    container:
+      image: fedora:latest@sha256:e402cca673711fee025f9ce21c6c08b1bd25ee26b3c482119c8675fbaaedbc85
+    steps: *arm-build-steps
+
   build-staged-ubuntu-arm:
     name: "Staged build arm64 (ubuntu)"
     needs: [prepare, arm-runner-health]
-    if: needs.prepare.outputs.staged == 'true' && needs.prepare.outputs.arm64 == 'true' && (github.event_name != 'workflow_dispatch' || inputs.distro == 'all' || inputs.distro == 'ubuntu')
+    if: needs.prepare.outputs.staged == 'true' && needs.prepare.outputs.arm64 == 'true' && contains(fromJSON(needs.prepare.outputs.arm-distros), 'ubuntu')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -419,8 +424,8 @@ jobs:
   #########################################################################
   #########################################################################
   # STAGE 2b: disposable ARM64 KVM guests (staged builds only).
-  # No published aarch64-linux archives exist, so these legs only run on
-  # PRs (or dispatch + staged=true) once the arm64 builds above succeed.
+  # No published aarch64-linux archives exist. Only a staged manual
+  # dispatch selects ARM guests after the requested builds succeed.
   # No arch row: upstream publishes no aarch64 cloud image.
   #########################################################################
   fedora-sqlite-arm:
@@ -437,12 +442,13 @@ jobs:
     concurrency:
       group: qemu-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}-guest-arm-${{ matrix.distro }}
       cancel-in-progress: ${{ github.event_name != 'schedule' }}
-    needs: [prepare, arm-runner-health, build-staged-arm, build-staged-ubuntu-arm, fedora-sqlite-arm]
+    needs: [prepare, arm-runner-health, build-staged-arm, build-staged-fedora-arm, build-staged-ubuntu-arm, fedora-sqlite-arm]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.arm64 == 'true' &&
       needs.arm-runner-health.result == 'success' &&
       (needs.fedora-sqlite-arm.result == 'success' || needs.fedora-sqlite-arm.result == 'skipped') &&
       (needs.build-staged-arm.result == 'success' || needs.build-staged-arm.result == 'skipped') &&
+      (needs.build-staged-fedora-arm.result == 'success' || needs.build-staged-fedora-arm.result == 'skipped') &&
       (needs.build-staged-ubuntu-arm.result == 'success' || needs.build-staged-ubuntu-arm.result == 'skipped')
     runs-on: ${{ vars.OMG_QEMU_ARM_RUNNER || 'ubuntu-24.04-arm' }}
     timeout-minutes: 90
@@ -583,7 +589,7 @@ jobs:
   # code. Guest execution never receives issue-write permission.
   summary:
     name: "QEMU matrix result"
-    needs: [prepare, arm-runner-health, build-staged-arm, build-staged-ubuntu-arm, fedora-sqlite-arm, guest, guest-arm]
+    needs: [prepare, arm-runner-health, build-staged-arm, build-staged-fedora-arm, build-staged-ubuntu-arm, fedora-sqlite-arm, guest, guest-arm]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -619,9 +625,17 @@ jobs:
                  ($plan["arm-distros"] | fromjson |
                    type == "array" and length > 0 and sort == (($distros - ["arch", "debian-trixie"]) | sort))
                else true end);
+            def arm_result($distro):
+              if .prepare.outputs.arm64 == "true" and
+                 (.prepare.outputs["arm-distros"] | fromjson | index($distro) != null)
+              then "success" else "skipped" end;
             .prepare.result == "success" and
             selected_lanes_match and
             (all(.[]; .result == "success" or .result == "skipped")) and
+            (.["build-staged-arm"].result == arm_result("debian")) and
+            (.["build-staged-fedora-arm"].result == arm_result("fedora")) and
+            (.["fedora-sqlite-arm"].result == arm_result("fedora")) and
+            (.["build-staged-ubuntu-arm"].result == arm_result("ubuntu")) and
             (if .prepare.outputs.arm64 == "true" then .["arm-runner-health"].result == "success" else .["arm-runner-health"].result == "skipped" end) and
             (if .prepare.outputs.x64 == "true" then .guest.result == "success" else .guest.result == "skipped" end) and
             (if .prepare.outputs.arm64 == "true" then .["guest-arm"].result == "success" else .["guest-arm"].result == "skipped" end)

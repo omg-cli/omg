@@ -1,6 +1,7 @@
 """Require per-distro readiness before allocating guest runners."""
 from pathlib import Path
 import itertools
+import json
 import os
 import re
 import subprocess
@@ -188,6 +189,45 @@ class QemuProducerDependency(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch'", expression)
         self.assertIn("inputs['run-qemu'] == true", expression)
         self.assertNotIn("github.event_name == 'pull_request'", expression)
+
+    def test_arm_summary_requires_each_selected_build(self):
+        workflow = (ROOT / '.github/workflows/qemu-matrix.yml').read_text(encoding='utf-8')
+        script = step_script(job_block(workflow, 'summary'), 'Summarize and require selected guest jobs')
+        producers = {
+            'build-staged-arm': 'debian',
+            'build-staged-fedora-arm': 'fedora',
+            'fedora-sqlite-arm': 'fedora',
+            'build-staged-ubuntu-arm': 'ubuntu',
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            def check(selected, skipped=None):
+                distros = json.dumps(selected)
+                results = {
+                    'prepare': {'result': 'success', 'outputs': {
+                        'x64': 'false', 'arm64': 'true', 'staged': 'true',
+                        'distros': distros, 'arm-distros': distros,
+                    }},
+                    'guest': {'result': 'skipped'},
+                    'guest-arm': {'result': 'success'},
+                    'arm-runner-health': {'result': 'success'},
+                }
+                for job, distro in producers.items():
+                    required = distro in selected and job != skipped
+                    results[job] = {'result': 'success' if required else 'skipped'}
+                result = subprocess.run(
+                    [BASH, '-eu', '-o', 'pipefail', '-c', script],
+                    env=dict(os.environ, JOB_RESULTS=json.dumps(results),
+                             GITHUB_STEP_SUMMARY=str(Path(directory) / 'summary')),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0 if skipped is None else 1,
+                                 (selected, skipped, result.stdout, result.stderr))
+
+            for selection in (['debian'], ['fedora'], ['ubuntu'], ['debian', 'fedora', 'ubuntu']):
+                check(selection)
+                for job, distro in producers.items():
+                    if distro in selection:
+                        check(selection, skipped=job)
 
     def test_reusable_guests_do_not_start_a_second_automatic_workflow(self):
         matrix = (ROOT / '.github/workflows/qemu-matrix.yml').read_text(encoding='utf-8')
