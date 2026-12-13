@@ -66,20 +66,12 @@ pub(super) async fn check_daemon() -> DaemonStatus {
                 // Check if it's a permission issue (common under sudo)
                 if let Ok(meta) = std::fs::metadata(&socket_path) {
                     use std::os::unix::fs::MetadataExt;
-                    let socket_uid = meta.uid();
-                    let current_uid = rustix::process::getuid().as_raw();
-
-                    if socket_uid != current_uid {
+                    if meta.uid() != rustix::process::getuid().as_raw() {
                         println!(
-                            "    {} Socket exists at {}, but belongs to UID {} (you are UID {})",
-                            style::error("✗"),
-                            socket_path.display(),
-                            socket_uid,
-                            current_uid
+                            "    {} The daemon socket belongs to another user.",
+                            style::error("✗")
                         );
-                        println!(
-                            "      Hint: The daemon was likely started by a different user. Try restarting it."
-                        );
+                        println!("      Restart the daemon as the current user.");
                         return DaemonStatus::SocketStale;
                     }
                 }
