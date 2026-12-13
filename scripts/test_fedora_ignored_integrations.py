@@ -12,6 +12,30 @@ SPEC.loader.exec_module(SUBJECT)
 
 
 class FedoraIgnoredIntegrationTests(unittest.TestCase):
+    def test_receipt_covers_nested_dnf_sources_and_advisory_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in SUBJECT.RECEIPT_SOURCES:
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b'original')
+            nested = root / 'src/package_managers/dnf/catalog/query.rs'
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b'first')
+            nested.with_suffix('.log').write_bytes(b'unrelated')
+            sources = SUBJECT.source_hashes(root)
+            name = 'src/package_managers/dnf/catalog/query.rs'
+            self.assertIn('src/package_managers/dnf_advisory_lookup.py', sources)
+            self.assertEqual(sources[name], SUBJECT.digest(nested))
+            self.assertNotIn(name.replace('.rs', '.log'), sources)
+            nested.write_bytes(b'second')
+            self.assertNotEqual(SUBJECT.source_hashes(root), sources)
+            nested.unlink()
+            self.assertNotEqual(SUBJECT.source_hashes(root), sources)
+            nested.write_bytes(b'first')
+            nested.with_name('added.rs').write_bytes(b'new')
+            self.assertNotEqual(SUBJECT.source_hashes(root), sources)
+
     def test_libtest_admission_uses_the_selected_cargo_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory).resolve() / 'target'
