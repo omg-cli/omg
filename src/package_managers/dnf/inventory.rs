@@ -152,7 +152,11 @@ async fn query_dnf() -> Result<Vec<SecurityPackage>> {
         "%{name}\t%{arch}\t%{epoch}:%{version}-%{release}\t%{repoid}\\n",
     ]);
     let output = DnfPackageManager::query_output(command).await?;
-    Ok(DnfPackageManager::parse_versioned_packages(&output)?
+    parse_dnf_inventory(&output)
+}
+
+fn parse_dnf_inventory(output: &[u8]) -> Result<Vec<SecurityPackage>> {
+    Ok(DnfPackageManager::parse_versioned_packages(output)?
         .into_iter()
         .map(|package| identity(package.name, package.architecture, package.version))
         .collect())

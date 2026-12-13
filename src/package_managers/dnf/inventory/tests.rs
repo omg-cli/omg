@@ -223,3 +223,33 @@ fn sbom_rejects_inconsistent_package_identities() -> Result<()> {
     assert_eq!(row[0].package.version, "3:1-2");
     Ok(())
 }
+
+#[test]
+fn dnf_inventory_requires_complete_identities_without_losing_installed_builds() -> Result<()> {
+    let valid = concat!(
+        "lib\tx86_64\t0:1~rc1-1.fc44\t@System\n",
+        "lib\tx86_64\t1:1^git-1.fc44\t@System\n",
+        "lib\ti686\t1:1^git-1.fc44\t@System\n",
+        "gpg-pubkey\tnoarch\t4294967295:1-2\t@System\n",
+    );
+    let packages = parse_dnf_inventory(valid.as_bytes())?;
+    assert_eq!(packages.len(), 4);
+    assert_eq!(packages[0].version, "0:1~rc1-1.fc44");
+    assert_eq!(packages[1].version, "1:1^git-1.fc44");
+    assert_eq!(packages[2].architecture.as_deref(), Some("i686"));
+    assert_eq!(packages[3].name, "gpg-pubkey");
+    for bad in [
+        "lib\t(none)\t0:1-1",
+        "lib\tnoarch\t1-1",
+        "lib\tnoarch\t+1:1-1",
+        "lib\tnoarch\t4294967296:1-1",
+        "lib\tnoarch\t0:1:2-1",
+        "lib\tnoarch\t0:-1",
+        "lib\tnoarch\t0:1-",
+        "lib\tnoarch\t0:1",
+    ] {
+        let output = format!("{valid}{bad}\t@System\n");
+        assert!(parse_dnf_inventory(output.as_bytes()).is_err(), "{bad:?}");
+    }
+    Ok(())
+}
