@@ -151,7 +151,7 @@ assert denied
 print('OMG_CI_RESULT='+json.dumps({'accepted':True,'ubuntu':'24.04','uid':os.getuid(),'gid':os.getgid(),'rootWriteDenied':denied,'effectiveCapabilities':0}))`;
 
 export class NativeRunner extends DurableObject<Env> {
-  private executing = false;
+  private executing: string | undefined;
   private destruction: Promise<void> | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -183,17 +183,46 @@ export class NativeRunner extends DurableObject<Env> {
     return this.destruction;
   }
 
-  private async interrupt(id: string, error: string): Promise<void> {
-    const state = await this.ctx.storage.get<State>(id);
+  private async interrupt(id: string, reason?: string): Promise<void> {
+    const state = await this.ctx.storage.transaction(async transaction => {
+      if (await transaction.get('active') !== id) return;
+      const current = await transaction.get<State>(id);
 
-    if (!state || state.kind === 'terminal') return;
+      if (!current || current.kind === 'terminal') return;
+      const now = Date.now();
 
-    if (state.kind === 'publishing') return this.resumePublication(id, state);
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
-    await this.ctx.storage.put(id, { ...state, kind: 'closing', error } satisfies State);
+      if (!reason && current.kind === 'running' && this.executing === id && now < current.deadline) {
+        await transaction.setAlarm(current.deadline);
+
+        return;
+      }
+
+      // An alarm in progress has consumed the previous wakeup. Keep recovery
+      // armed even when the executing request still owns the result.
+      await transaction.setAlarm(now + 1000);
+
+      if (current.kind === 'publishing') return current;
+
+      if (current.kind === 'closing' && (!reason || current.error)) return current;
+      const error = reason ?? (now >= current.deadline ? 'absolute deadline exceeded' : 'invocation interrupted');
+      const closing = { ...current, kind: 'closing', error } satisfies State;
+      await transaction.put(id, closing);
+
+      return closing;
+    });
+
+    if (!state) return;
+
+    if (state.kind === 'publishing') {
+      if (this.executing !== id) await this.resumePublication(id, state);
+
+      return;
+    }
+
+    if (!reason && this.executing === id && this.destruction) return;
     await this.destroy();
 
-    if (!this.executing) await this.finish(id, state.job, null, null, new Uint8Array(), new Uint8Array(), error);
+    if (this.executing !== id) await this.finish(id, state.job, null, null, new Uint8Array(), new Uint8Array());
   }
 
   async cancel(id: string): Promise<void> {
@@ -217,22 +246,7 @@ export class NativeRunner extends DurableObject<Env> {
       return;
     }
 
-    const state = await this.ctx.storage.get<State>(id);
-
-    if (state?.kind === 'publishing') return this.resumePublication(id, state);
-
-    if (state?.kind === 'closing') {
-      await this.destroy();
-
-      if (!this.executing) {
-        const current = await this.ctx.storage.get<State>(id);
-
-        if (current?.kind === 'closing') await this.finish(id, current.job, null, null, new Uint8Array(), new Uint8Array(), current.error);
-      }
-    } else if (state?.kind === 'running') {
-      if (Date.now() < state.deadline) await this.ctx.storage.setAlarm(state.deadline);
-      else await this.interrupt(id, 'absolute deadline exceeded');
-    }
+    await this.interrupt(id);
   }
 
   private async assertRunning(id: string): Promise<void> {
@@ -270,7 +284,12 @@ export class NativeRunner extends DurableObject<Env> {
     return { ...output, exitCode };
   }
 
-  private async finish(id: string, job: Job, exitCode: number | null, report: JsonValue, stdout: Uint8Array, stderr: Uint8Array, error: string | null) {
+  private async finish(id: string, job: Job, exitCode: number | null, report: JsonValue, stdout: Uint8Array, stderr: Uint8Array) {
+    const closing = await this.ctx.storage.get<State>(id);
+
+    if (closing?.kind !== 'closing' || await this.ctx.storage.get('active') !== id) return;
+    const error = closing.error;
+
     const save = async (name: string, data: Uint8Array): Promise<Log> => {
       const key = `${id}/${name}`;
       await this.env.CI_BUCKET.put(key, data);
@@ -285,10 +304,24 @@ export class NativeRunner extends DurableObject<Env> {
       exitCode, containerDestroyed: true, accepted, logs: { stdout: out, stderr: err }, error };
 
     const body = JSON.stringify({ ...metadata, report });
+
     // Fence the exact result before publishing it. A restart can only finish this publication.
-    await this.ctx.storage.put(id, {
+    const publication = {
       kind: 'publishing', metadata, hasReport: report !== null, sha256: await hash(encoder.encode(body)),
-    } satisfies Publication);
+    } satisfies Publication;
+
+    const committed = await this.ctx.storage.transaction(async transaction => {
+      if (await transaction.get('active') !== id) return false;
+      const state = await transaction.get<State>(id);
+
+      if (state?.kind !== 'closing' || state.error !== error) return false;
+      await transaction.put(id, publication);
+      await transaction.setAlarm(Date.now() + 1000);
+
+      return true;
+    });
+
+    if (!committed) return;
 
     const key = `${id}/evidence.json`;
     await this.env.CI_BUCKET.put(key, body, { httpMetadata: { contentType: 'application/json' } });
@@ -298,8 +331,6 @@ export class NativeRunner extends DurableObject<Env> {
   }
 
   private async resumePublication(id: string, state: Publication): Promise<void> {
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
-
     if (this.container.running) await this.destroy();
     const key = `${id}/evidence.json`;
     const existing = await this.env.CI_BUCKET.get(key);
@@ -331,7 +362,7 @@ export class NativeRunner extends DurableObject<Env> {
 
   private async release(id: string, accepted: boolean) {
     await this.ctx.storage.transaction(async transaction => {
-      if (await transaction.get('active') !== id) throw new Error('job reservation changed');
+      if (await transaction.get('active') !== id) return;
       await transaction.put(id, { kind: 'terminal', accepted } satisfies State);
       await transaction.delete('active');
       await transaction.deleteAlarm();
@@ -359,7 +390,7 @@ export class NativeRunner extends DurableObject<Env> {
         return null;
       });
 
-      if (reason === null) this.executing = true;
+      if (reason === null) this.executing = id;
 
       return reason;
     });
@@ -383,23 +414,31 @@ export class NativeRunner extends DurableObject<Env> {
     finally { if (timer !== undefined) clearTimeout(timer); }
 
     try {
-      const state = await this.ctx.storage.get<State>(id);
+      const closed = await this.ctx.storage.transaction(async transaction => {
+        if (await transaction.get('active') !== id) return false;
+        const state = await transaction.get<State>(id);
 
-      if (state?.kind === 'closing') error = state.error;
+        if (state?.kind !== 'running' && state?.kind !== 'closing') return false;
 
-      if (state?.kind === 'running' && Date.now() >= state.deadline) error = 'absolute deadline exceeded';
-      await this.ctx.storage.put(id, { kind: 'closing', job, deadline: 0, error } satisfies State);
-      await this.ctx.storage.setAlarm(Date.now() + 1000);
-      await this.destroy();
+        const failure = state.kind === 'closing' ? state.error :
+          Date.now() >= state.deadline ? 'absolute deadline exceeded' : error;
 
-      return await this.ctx.blockConcurrencyWhile(async () => {
-        const closing = await this.ctx.storage.get<State>(id);
+        await transaction.put(id, { kind: 'closing', job, deadline: 0, error: failure } satisfies State);
+        await transaction.setAlarm(Date.now() + 1000);
 
-        if (closing?.kind === 'closing' && closing.error) error = closing.error;
-
-        return await this.finish(id, job, exitCode, report, stdout, stderr, error);
+        return true;
       });
-    } finally { this.executing = false; }
+
+      if (!closed) throw new Error('job reservation changed');
+      await this.destroy();
+      const result = await this.ctx.blockConcurrencyWhile(() => this.finish(id, job, exitCode, report, stdout, stderr));
+
+      if (!result) throw new Error('job reservation changed');
+
+      return result;
+    } finally {
+      if (this.executing === id) this.executing = undefined;
+    }
   }
 }
 

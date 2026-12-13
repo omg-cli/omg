@@ -117,7 +117,11 @@ class ScopeTests(unittest.TestCase):
             (root / 'README.md').write_text('Updated docs\n')
             service_head = commit('advisory service and docs')
             event = {'before': base, 'after': service_head}
-            self.assertFalse(scope.distro_e2e_required('push', event, root))
+            # An old service path no longer exempts arbitrary files from native CI.
+            self.assertTrue(scope.distro_e2e_required('push', event, root))
+            (root / 'README.md').write_text('Only docs\n')
+            docs_only = commit('docs only')
+            self.assertFalse(scope.distro_e2e_required('push', {'before': service_head, 'after': docs_only}, root))
             self.assertTrue(scope.requires_build('push', event, root))
             for name in ('pull_request', 'merge_group', 'schedule', 'workflow_dispatch'):
                 with self.subTest(event=name):

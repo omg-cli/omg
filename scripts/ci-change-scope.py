@@ -115,12 +115,7 @@ def distro_e2e_required(event_name, event, cwd=None):
     except (KeyError, ValueError, subprocess.SubprocessError):
         # A shallow checkout can be missing the old commit during a batched push.
         return True
-    return not paths or not all(
-        documentation_only([path]) or (
-            path.startswith('services/advisories/') and '..' not in PurePosixPath(path).parts
-        )
-        for path in paths
-    )
+    return not documentation_only(paths)
 
 
 if __name__ == '__main__':
