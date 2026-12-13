@@ -223,7 +223,37 @@ fn native_solver_admission_includes_dependencies_source_versions_and_archive_has
 
 #[test]
 #[serial_test::serial]
-fn concurrent_native_status_queries_preserve_consistent_counts() {
+fn concurrent_native_status_queries_preserve_consistent_counts() -> anyhow::Result<()> {
+    if crate::core::testing::run_isolated_test_with_timeout(
+        "package_managers::apt::tests::concurrent_native_status_queries_preserve_consistent_counts",
+        std::time::Duration::from_mins(2),
+    ) {
+        return Ok(());
+    }
+
+    // libapt configuration is process-global. Keep all 32 reads on the same
+    // real inventory even when another process refreshes the host database.
+    let directory = tempfile::tempdir()?;
+    let config = rust_apt::config::Config::new();
+    let source = config.file("Dir::State::status", "/var/lib/dpkg/status");
+    let status = directory.path().join("status");
+    std::fs::copy(source, &status)?;
+    config.set("Dir::State::status", status.to_str().unwrap());
+    let states = directory.path().join("extended_states");
+    let source = config.file(
+        "Dir::State::extended_states",
+        "/var/lib/apt/extended_states",
+    );
+    match std::fs::copy(source, &states) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::write(&states, "")?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    config.set("Dir::State::extended_states", states.to_str().unwrap());
+    let cache = directory.path().join("pkgcache.bin");
+    config.set("Dir::Cache::pkgcache", cache.to_str().unwrap());
     let expected = super::get_system_status().expect("baseline native APT status");
     assert!(
         expected.0 > 0,
@@ -249,6 +279,7 @@ fn concurrent_native_status_queries_preserve_consistent_counts() {
             handle.join().expect("native APT query worker");
         }
     });
+    Ok(())
 }
 
 #[test]
@@ -398,6 +429,17 @@ fn explicit_list_preserves_multiarch_siblings() -> anyhow::Result<()> {
     let original = std::fs::read(&status)?;
     let native = "libomg-fixture";
     let foreign = "libomg-fixture:i386";
+    let pending = directory.path().join("updates/0000");
+    std::fs::write(
+        &pending,
+        b"Package: libomg-fixture\nStatus: install ok unpacked\n",
+    )?;
+    let error = super::list_explicit().expect_err("libapt must not read a stale status file");
+    assert!(
+        error.to_string().contains("Pending dpkg database update"),
+        "{error}"
+    );
+    std::fs::remove_file(pending)?;
     for (automatic, expected) in [
         (None, vec![native, foreign]),
         (Some("amd64"), vec![foreign]),

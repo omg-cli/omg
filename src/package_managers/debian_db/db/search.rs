@@ -285,6 +285,16 @@ pub(super) fn simd_search_fallback(
     exact_matches
 }
 
+// Unqualified queries retain name-only semantics. For an explicit selector
+// check the resolved architecture, even when the index fell back by component.
+fn info_installed(query: &str, name: &str, architecture: &str) -> Result<bool> {
+    if query.contains(':') {
+        is_installed_fast(&format!("{name}:{architecture}"))
+    } else {
+        is_installed_fast(name)
+    }
+}
+
 pub fn get_info_fast(name: &str) -> Result<Option<Package>> {
     if crate::core::paths::test_mode() {
         return Ok(Some(Package {
@@ -304,7 +314,7 @@ pub fn get_info_fast(name: &str) -> Result<Option<Package>> {
             if let Ok(Some(pkg)) = mmap.get(name) {
                 return Ok(Some(archived_package_to_package(
                     pkg,
-                    is_installed_fast(pkg.name.as_str())?,
+                    info_installed(name, pkg.name.as_str(), pkg.architecture.as_str())?,
                 )));
             }
             // Package not in mmap - still return None without loading full index
@@ -320,13 +330,14 @@ pub fn get_info_fast(name: &str) -> Result<Option<Package>> {
     }
 
     ensure_index_loaded()?;
-    let installed_set = installed_names()?;
     let guard = crate::core::sync::read_cache(&DEBIAN_INDEX_CACHE);
     let index = guard.index.as_ref().context(
         "Debian package index not loaded. Run 'omg sync' to refresh the package database",
     )?;
     if let Some(pkg) = index.get_query(name) {
-        Ok(Some(package_with_installed_state(pkg, &installed_set)))
+        let mut result = pkg.to_package();
+        result.installed = info_installed(name, &pkg.name, &pkg.architecture)?;
+        Ok(Some(result))
     } else {
         Ok(None)
     }

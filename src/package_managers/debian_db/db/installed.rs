@@ -207,16 +207,30 @@ pub fn get_installed_info_fast(name: &str) -> Result<Option<DpkgPackageEntry>> {
         }));
     }
 
-    Ok(installed_packages()?
-        .iter()
-        .find(|p| p.name == name)
-        .cloned())
+    Ok(installed_entry(&installed_packages()?, name).cloned())
+}
+
+fn installed_entry<'a>(
+    packages: &'a [DpkgPackageEntry],
+    selector: &str,
+) -> Option<&'a DpkgPackageEntry> {
+    let Some((name, arch)) = selector.split_once(':') else {
+        return packages.iter().find(|p| p.name == selector);
+    };
+    packages.iter().find(|p| {
+        p.name == name
+            && (p.architecture == arch || (p.architecture == "all" && arch == debian_arch()))
+    })
 }
 
 #[inline]
 pub fn is_installed_fast(name: &str) -> Result<bool> {
     if crate::core::paths::test_mode() {
         return Ok(matches!(name, "apt" | "git"));
+    }
+
+    if name.contains(':') {
+        return Ok(installed_entry(&installed_packages()?, name).is_some());
     }
 
     // `installed_names` validates dpkg/status and extended_states mtimes plus
@@ -348,6 +362,16 @@ mod tests {
             explicit_names(&both),
             ["libexample", qualified.as_str(), "example-doc"]
         );
+        assert_eq!(
+            installed_entry(&both, &qualified)
+                .context("foreign package")?
+                .architecture,
+            foreign
+        );
+        assert!(installed_entry(&both[..1], &qualified).is_none());
+        assert!(installed_entry(&both, "libexample:missing").is_none());
+        assert!(installed_entry(&both, &format!("example-doc:{native}")).is_some());
+        assert!(installed_entry(&both, &format!("example-doc:{foreign}")).is_none());
         for (automatic, manual) in [(native, qualified.as_str()), (foreign, "libexample")] {
             std::fs::write(
                 &states,
