@@ -291,7 +291,26 @@ exit "$rc"
                           ('debian-trixie', 'debian,pgp,license'), ('fedora', 'fedora,pgp,license')],
             'BUILD_ARM64': [('debian', 'debian,pgp,license'), ('fedora', 'fedora,pgp,license')],
         }
-        recipes = json.loads(literal(PARENT, architecture, 10))
+        if architecture == 'BUILD_X64':
+            recipes = json.loads(literal(PARENT, architecture, 10))
+        else:
+            recipes = []
+            for job in ('build-staged-arm', 'build-staged-fedora-arm'):
+                block = PARENT.split(f'\n  {job}:\n', 1)[1]
+                block = re.split(r'^  [\w-]+:', block, maxsplit=1, flags=re.M)[0]
+                def field(pattern):
+                    match = re.search(pattern, block, re.M)
+                    self.assertIsNotNone(match, f'{job} lacks {pattern}')
+                    return match[1]
+                distro = field(r'^          - distro: (\S+)$')
+                self.assertIn(f"contains(fromJSON(needs.prepare.outputs.arm-distros), '{distro}')", block)
+                self.assertIn("needs.prepare.outputs.arm64 == 'true'", block)
+                recipes.append({
+                    'distro': distro,
+                    'image': field(r'^      image: (\S+@sha256:[a-f0-9]{64})$'),
+                    'features': json.loads(field(r'^            features: (.+)$')),
+                    'setup': json.loads(field(r'^            "setup": (.+)$')),
+                })
         self.assertEqual(sorted((row['distro'], row['features']) for row in recipes),
                          sorted(expected[architecture]), 'Required native build recipe identities changed')
         return recipes
@@ -584,10 +603,18 @@ exit "$rc"
         block = step('Resolve selection')
         env = dict(STAGED=str(staged).lower(), REQUESTED_DISTRO=distro,
                    REQUESTED_ARCH=arch, REQUESTED_RELEASE_TAG=tag, EVENT_NAME=event_name, PARTITION=partition,
-                   BUILD_X64=literal(block, 'BUILD_X64', 10), BUILD_ARM64=literal(block, 'BUILD_ARM64', 10))
+                   BUILD_X64=literal(block, 'BUILD_X64', 10))
         # A local shell function replaces the only release API call.
         return self.run_script('gh() { printf "v9.8.7\\n"; }\n' + literal(block, 'run', 8), env, directory)
 
+
+    def arm_jobs(self, outputs):
+        selected = json.loads(outputs['arm-distros']) if outputs['arm64'] == 'true' else []
+        return {job: {'result': 'success' if distro in selected else 'skipped'}
+                for job, distro in [('build-staged-arm', 'debian'),
+                                    ('build-staged-fedora-arm', 'fedora'),
+                                    ('fedora-sqlite-arm', 'fedora'),
+                                    ('build-staged-ubuntu-arm', 'ubuntu')]}
 
     def run_success_summary(self, directory, outputs):
         script = literal(step('Summarize and require selected guest jobs'), 'run', 8)
@@ -597,6 +624,7 @@ exit "$rc"
             'guest': {'result': 'success' if outputs['x64'] == 'true' else 'skipped'},
             'arm-runner-health': {'result': arm},
             'guest-arm': {'result': arm},
+            **self.arm_jobs(outputs),
         }
         result, _ = self.run_script(script, {'JOB_RESULTS': json.dumps(jobs)}, directory)
         return result
@@ -659,8 +687,15 @@ exit "$rc"
                 self.assertEqual(json.loads(values['distros']), ['arch', 'debian', 'debian-trixie', 'ubuntu', 'fedora'] if distro == 'all' else [distro])
                 self.assertEqual(sorted(row['distro'] for row in json.loads(values['lanes'])),
                                  sorted(json.loads(values['distros'])))
-                for key, allowed in [('build-x64', ['arch', 'debian', 'debian-trixie', 'fedora']), ('build-arm64', ['debian', 'fedora'])]:
-                    self.assertEqual([row['distro'] for row in json.loads(values[key])], allowed if distro == 'all' else [distro] if distro in allowed else [])
+                x64 = ['arch', 'debian', 'debian-trixie', 'fedora']
+                self.assertEqual([row['distro'] for row in json.loads(values['build-x64'])],
+                                 x64 if distro == 'all' else [distro] if distro in x64 else [])
+                self.assertEqual(json.loads(values['arm-distros']),
+                                 ['debian', 'ubuntu', 'fedora'] if distro == 'all' else [distro])
+                selected = [row['distro'] for row in self.build_recipes('BUILD_ARM64')
+                            if row['distro'] in json.loads(values['arm-distros'])]
+                self.assertEqual(selected, ['debian', 'fedora'] if distro == 'all'
+                                 else [distro] if distro in ('debian', 'fedora') else [])
                 self.assertEqual(values['tag'], 'v' + re.search(r'^version = "([^"]+)"', (WORKFLOW.parents[2] / 'Cargo.toml').read_text(), re.M)[1] if staged else 'v9.8.7')
 
     def test_staged_tag_conflict_and_bad_release_fail(self):
@@ -807,7 +842,7 @@ exit "$rc"
                     'distros': '["debian"]', 'lanes': '[{"distro":"debian"}]',
                     'arm-distros': '["debian"]'}
             good = {'prepare': {'result': 'success', 'outputs': plan},
-                    'build-staged': {'result': 'skipped'},
+                    **self.arm_jobs(plan),
                     'arm-runner-health': {'result': 'success' if arm else 'skipped'},
                     'guest': {'result': 'success' if x64 else 'skipped'},
                     'guest-arm': {'result': 'success' if arm else 'skipped'}}
