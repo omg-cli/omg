@@ -537,3 +537,6 @@ pub(super) fn load_native_mise_tasks(
     let documents = crate::config::mise_config::load(directory, &selection)?;
     crate::config::mise_tasks::parse(&documents)
 }
+
+#[cfg(test)]
+mod tests;

@@ -404,3 +404,39 @@ pub(super) fn complete_runtime_versions(
     suggestions.retain(|suggestion| seen.insert(suggestion.clone()));
     Ok(engine.fuzzy_match(current, suggestions))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{complete_fallback, complete_package_names, package_completion_command};
+    use crate::core::completion::CompletionEngine;
+
+    #[test]
+    fn package_arguments_named_like_commands_keep_the_root_operation() {
+        for (root, last) in [("remove", "install"), ("r", "tool"), ("info", "node")] {
+            assert_eq!(package_completion_command(Some(root), last), root);
+        }
+        assert_eq!(package_completion_command(Some("tool"), "remove"), "remove");
+        assert_eq!(package_completion_command(None, "info"), "info");
+    }
+
+    #[test]
+    fn fallback_filters_the_current_word_within_the_active_command() -> anyhow::Result<()> {
+        let engine = CompletionEngine::new();
+        let mut env = complete_fallback(&engine, "RE", "--quiet", false, true)?;
+        env.sort_unstable();
+        assert_eq!(env, ["capture", "share"]);
+        let tools = complete_fallback(&engine, "RE", "--quiet", true, false)?;
+        assert_eq!(tools, ["remove", "registry"]);
+        assert!(complete_fallback(&engine, "RE", "--quiet", false, false)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_install_ranks_the_alias_before_its_fuzzy_match() -> anyhow::Result<()> {
+        let engine = CompletionEngine::new();
+        let names = complete_package_names(&engine, "rg", "install", true).await?;
+        assert_eq!(names.first().map(String::as_str), Some("rg"));
+        assert!(names.iter().any(|name| name == "ripgrep"));
+        Ok(())
+    }
+}
