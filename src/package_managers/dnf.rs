@@ -647,7 +647,7 @@ impl PackageManager for DnfPackageManager {
 #[test]
 fn ordinary_rpm_inventory_preserves_epoch() {
     let package =
-        DnfPackageManager::parse_rpm_qa_line("example\t1.0\t1.fc44\t2\tx86_64\tsummary").unwrap();
+        DnfPackageManager::parse_rpm_qa_line(b"example\t1.0\t1.fc44\t2\tx86_64\tsummary").unwrap();
     assert_eq!(package.version, "2:1.0");
 }
 
