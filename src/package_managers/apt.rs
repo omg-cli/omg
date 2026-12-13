@@ -1413,22 +1413,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn native_orphan_removal_preserves_foreign_architecture() -> anyhow::Result<()> {
-        // libapt's multiarch configuration is process-global. Keep the two
-        // architectures and the simulated dpkg state inside a fixture process.
-        if crate::core::testing::run_isolated_test(
-            "package_managers::apt::tests::native_orphan_removal_preserves_foreign_architecture",
-        ) {
-            return Ok(());
-        }
+    fn multiarch_fixture() -> anyhow::Result<tempfile::TempDir> {
         let directory = tempfile::tempdir()?;
         let status = directory.path().join("status");
         let states = directory.path().join("extended_states");
         let sources = directory.path().join("sources.list");
         let record = |arch: &str| {
             format!(
-                "Package: libomg-fixture\nStatus: install ok installed\nArchitecture: {arch}\nMulti-Arch: same\nVersion: 1\nDescription: multiarch fixture\n\n"
+                "Package: libomg-fixture\nStatus: install ok installed\nArchitecture: {arch}\nMulti-Arch: same\nVersion: 1\nDescription: multiarch fixture {arch}\n\n"
             )
         };
         let original = record("amd64") + &record("i386");
@@ -1449,8 +1441,68 @@ mod tests {
         config.set("Dir::Cache::pkgcache", "");
         config.set("Dir::Cache::srcpkgcache", "");
 
+        std::fs::create_dir(directory.path().join("updates"))?;
+        Ok(directory)
+    }
+
+    #[test]
+    fn native_search_preserves_selected_architecture() -> anyhow::Result<()> {
+        use crate::package_managers::PackageManager as _;
+
+        if crate::core::testing::run_isolated_test(
+            "package_managers::apt::tests::native_search_preserves_selected_architecture",
+        ) {
+            return Ok(());
+        }
+        let directory = multiarch_fixture()?;
+        let status = directory.path().join("status");
+        let original = std::fs::read(&status)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let manager = super::AptPackageManager::new();
+        let catalog = super::candidate_index_packages()?;
+        for (arch, name) in [("i386", "libomg-fixture:i386"), ("amd64", "libomg-fixture")] {
+            let query = format!("libomg-fixture:{arch}");
+            let summary = format!("multiarch fixture {arch}");
+            let rows = super::search_sync(&query)?;
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].name, name);
+            assert_eq!(rows[0].description, summary);
+            assert!(rows[0].installed);
+            let matches = runtime.block_on(manager.search(&query))?;
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].name, name);
+            assert_eq!(matches[0].description, summary);
+            let info = runtime
+                .block_on(manager.info(&query))?
+                .expect("qualified package");
+            assert_eq!(info.name, name);
+            assert_eq!(info.description, summary);
+            assert!(info.installed);
+            let entries: Vec<_> = catalog.iter().filter(|entry| entry.name == name).collect();
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(entries[0].description, summary);
+        }
+        let missing = "libomg-fixture:arm64";
+        assert!(super::search_sync(missing)?.is_empty());
+        assert!(runtime.block_on(manager.search(missing))?.is_empty());
+        assert!(runtime.block_on(manager.info(missing))?.is_none());
+        assert_eq!(std::fs::read(status)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn native_orphan_removal_preserves_foreign_architecture() -> anyhow::Result<()> {
+        // libapt's multiarch configuration is process-global. Keep the two
+        // architectures and the simulated dpkg state inside a fixture process.
+        if crate::core::testing::run_isolated_test(
+            "package_managers::apt::tests::native_orphan_removal_preserves_foreign_architecture",
+        ) {
+            return Ok(());
+        }
+        let directory = multiarch_fixture()?;
+        let status = directory.path().join("status");
+        let original = std::fs::read_to_string(&status)?;
         let updates = directory.path().join("updates");
-        std::fs::create_dir(&updates)?;
         let pending = updates.join("0000");
         std::fs::write(
             &pending,
