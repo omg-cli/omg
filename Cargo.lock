@@ -3601,6 +3601,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rkyv",
+ "rpm-version",
  "rsa",
  "rusqlite",
  "rust-apt",
@@ -4640,6 +4641,12 @@ name = "roff"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "323c417e1d9665a65b263ec744ba09030cfb277e9daa0b018a4ab62e57bc8189"
+
+[[package]]
+name = "rpm-version"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "986fe31ac10f996887f6d41df5ab1a952537eb8b170808a02cd9690f8f9f1393"
 
 [[package]]
 name = "rsa"
