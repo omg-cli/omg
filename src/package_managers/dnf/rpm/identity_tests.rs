@@ -24,10 +24,10 @@ fn query_rejects_ambiguous_versions_and_invalid_fields() -> Result<()> {
 #[test]
 fn header_rejects_query_placeholders_and_invalid_fields() -> Result<()> {
     let mut fields: HashMap<u32, &[u8]> = HashMap::from([
-        (rpm_tags::NAME, "widget".as_bytes()),
-        (rpm_tags::VERSION, "1".as_bytes()),
-        (rpm_tags::RELEASE, "2".as_bytes()),
-        (rpm_tags::ARCH, "noarch".as_bytes()),
+        (rpm_tags::NAME, b"widget".as_slice()),
+        (rpm_tags::VERSION, b"1".as_slice()),
+        (rpm_tags::RELEASE, b"2".as_slice()),
+        (rpm_tags::ARCH, b"noarch".as_slice()),
     ]);
     for tag in [
         rpm_tags::NAME,
