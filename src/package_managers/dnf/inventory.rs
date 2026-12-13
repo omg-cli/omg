@@ -156,10 +156,30 @@ async fn query_dnf() -> Result<Vec<SecurityPackage>> {
 }
 
 fn parse_dnf_inventory(output: &[u8]) -> Result<Vec<SecurityPackage>> {
-    Ok(DnfPackageManager::parse_versioned_packages(output)?
+    // Only this query requires an explicit epoch. Other DNF listings use
+    // %{evr}, which can omit zero epochs.
+    DnfPackageManager::parse_versioned_packages(output)?
         .into_iter()
-        .map(|package| identity(package.name, package.architecture, package.version))
-        .collect())
+        .map(|package| {
+            let (epoch, rest) = package
+                .version
+                .split_once(':')
+                .context("Missing DNF epoch")?;
+            let (version, release) = rest.rsplit_once('-').context("Missing DNF release")?;
+            DnfPackageManager::rpm_epoch(epoch)?;
+            DnfPackageManager::validate_rpm_identity(
+                &package.name,
+                version,
+                release,
+                &package.architecture,
+            )?;
+            Ok(identity(
+                package.name,
+                package.architecture,
+                package.version,
+            ))
+        })
+        .collect()
 }
 
 const fn identity(name: String, architecture: String, version: String) -> SecurityPackage {
