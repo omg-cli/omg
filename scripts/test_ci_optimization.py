@@ -203,7 +203,8 @@ class OptimizationContracts(unittest.TestCase):
 
             expected = ['--revision', 'install --cwd services/cloud-ci --frozen-lockfile --ignore-scripts',
                 'install --cwd services/ci-inspector --frozen-lockfile --ignore-scripts',
-                'run --cwd services/ci-inspector check', 'run --cwd services/ci-inspector test']
+                'run --cwd services/ci-inspector check', 'run --cwd services/ci-inspector test',
+                'run --cwd services/ci-inspector build']
             for kind, checkout, payload, receipt in (
                 ('pull_request', merge, pr_event(), f'base={base} head={head} tested={merge} tree={tree}'),
                 ('push', head, {'after': head}, f'base={head} head={head} tested={head} tree={tree}'),
