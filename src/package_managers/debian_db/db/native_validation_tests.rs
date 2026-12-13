@@ -1,9 +1,10 @@
 use super::apt_lists::{parse_packages_file_sync, validate_native_packages_with_limit};
+use super::installed::list_installed_from_paths;
 use super::native::{
     decode_complete_lz4, read_decoded_bytes, read_native_bytes, read_native_text,
     read_packages_file_content, read_packages_file_content_with_limit, validate_deb822_fields,
 };
-use super::status::{list_installed_from_paths, parse_security_inventory};
+use super::status::parse_security_inventory;
 use super::*;
 use std::io::Write;
 

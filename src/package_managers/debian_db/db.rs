@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
 
 use ahash::AHashSet;
 use anyhow::{Context, Result};
@@ -30,6 +30,7 @@ use crate::core::paths;
 use crate::core::{Package, PackageSource};
 
 mod apt_lists;
+mod installed;
 mod native;
 mod search;
 mod sizes;
@@ -42,12 +43,16 @@ use apt_lists::{
 use native::{read_packages_file_snapshot, status_paragraphs};
 
 pub(crate) use apt_lists::validate_native_packages;
+use installed::installed_names;
+pub use installed::{
+    DpkgPackageEntry, get_counts_fast, get_installed_info_fast, is_installed_fast,
+    list_explicit_fast, list_installed_fast,
+};
 pub use search::{get_info_fast, search_fast};
 pub use sizes::{get_all_packages_with_sizes, get_package_size, package_size_tree};
 pub use status::{
-    DpkgPackageEntry, get_counts_fast, get_installed_info_fast, get_package_dependencies,
-    get_package_version, is_installed_fast, is_package_auto_installed, list_explicit_fast,
-    list_installed_fast, list_orphans_fast, security_inventory,
+    get_package_dependencies, get_package_version, is_package_auto_installed, list_orphans_fast,
+    security_inventory,
 };
 pub(crate) use status::{installed_version_for_arch, validate_native_status};
 
@@ -108,10 +113,6 @@ fn is_access_expired(last_accessed: u64) -> bool {
 static DEBIAN_INDEX_CACHE: LazyLock<RwLock<DebianIndexCache>> =
     LazyLock::new(|| RwLock::new(DebianIndexCache::default()));
 
-/// Global cache for dpkg/status to avoid reparsing on every call
-static DPKG_STATUS_CACHE: LazyLock<RwLock<DpkgStatusCache>> =
-    LazyLock::new(|| RwLock::new(DpkgStatusCache::default()));
-
 #[derive(Default)]
 struct DebianIndexCache {
     index: Option<DebianPackageIndex>,
@@ -154,37 +155,6 @@ impl DebianIndexCache {
             IndexRefresh::Disk
         } else {
             IndexRefresh::Rebuild
-        }
-    }
-}
-
-/// Cache for /var/lib/dpkg/status to avoid expensive reparsing
-struct DpkgStatusCache {
-    packages: Vec<DpkgPackageEntry>,
-    /// Shared installed-name set. `Arc` lets hot readers (`search_fast`,
-    /// `is_installed_fast`) take a reference per query without cloning N
-    /// strings or holding the writer lock.
-    installed_set: Arc<AHashSet<String>>,
-    status_mtime: std::time::SystemTime,
-    extended_states_mtime: Option<std::time::SystemTime>,
-    status_identity: Option<DpkgFileIdentity>,
-    extended_states_identity: Option<DpkgFileIdentity>,
-    loaded_at: Option<std::time::Instant>,
-    /// Publication time for TTL eviction; cache hits do not extend its age.
-    last_accessed: AtomicU64,
-}
-
-impl Default for DpkgStatusCache {
-    fn default() -> Self {
-        Self {
-            packages: Vec::new(),
-            installed_set: Arc::new(AHashSet::new()),
-            status_mtime: std::time::UNIX_EPOCH,
-            extended_states_mtime: None,
-            status_identity: None,
-            extended_states_identity: None,
-            loaded_at: None,
-            last_accessed: AtomicU64::new(0),
         }
     }
 }
@@ -250,56 +220,6 @@ pub(crate) fn with_stable_dpkg_status<T>(
         "dpkg status changed while reading the installed inventory"
     );
     Ok(result)
-}
-
-fn installed_cache_is_current(
-    cache: &DpkgStatusCache,
-    status_mtime: std::time::SystemTime,
-    extended_states_mtime: Option<std::time::SystemTime>,
-) -> bool {
-    !cache.packages.is_empty()
-        && cache.status_mtime == status_mtime
-        && cache.extended_states_mtime == extended_states_mtime
-        && cache
-            .loaded_at
-            .is_some_and(|loaded| loaded.elapsed().as_secs() <= CACHE_TTL_SECS)
-}
-
-fn installed_cache_matches_sources(
-    cache: &DpkgStatusCache,
-    status: DpkgFileIdentity,
-    extended_states: Option<DpkgFileIdentity>,
-) -> bool {
-    installed_cache_is_current(
-        cache,
-        status.modified,
-        extended_states.map(|file| file.modified),
-    ) && cache.status_identity == Some(status)
-        && cache.extended_states_identity == extended_states
-}
-
-/// Names of all installed packages from the dpkg-status cache.
-///
-/// Hot path for `search_fast`: returns a shared `Arc` of the cached set after
-/// checking the dpkg journal and both source identities. This avoids
-/// deep-cloning every installed entry and re-hashing N names.
-fn installed_names() -> Result<Arc<AHashSet<String>>> {
-    let status_path = Path::new("/var/lib/dpkg/status");
-    let status = DpkgFileIdentity::read_status(status_path)?;
-    let extended_states = DpkgFileIdentity::read(Path::new("/var/lib/apt/extended_states"))?;
-
-    {
-        let cache = crate::core::sync::read_cache(&DPKG_STATUS_CACHE);
-        if installed_cache_matches_sources(&cache, status, extended_states) {
-            return Ok(Arc::clone(&cache.installed_set));
-        }
-    }
-
-    // Cold or stale: refresh through the standard path, which rebuilds and
-    // swaps in the complete set under one writer acquisition.
-    list_installed_fast()?;
-    let cache = crate::core::sync::read_cache(&DPKG_STATUS_CACHE);
-    Ok(Arc::clone(&cache.installed_set))
 }
 
 /// Global owned snapshot of the on-disk mmap-format index.
