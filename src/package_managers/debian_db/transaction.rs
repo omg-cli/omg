@@ -98,7 +98,7 @@ impl Drop for DpkgLockGuard {
     }
 }
 
-fn ensure_no_pending_dpkg_updates_at(updates_path: &Path) -> Result<()> {
+pub(super) fn ensure_no_pending_dpkg_updates_at(updates_path: &Path) -> Result<()> {
     let entries = match fs::read_dir(updates_path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -120,7 +120,7 @@ fn ensure_no_pending_dpkg_updates_at(updates_path: &Path) -> Result<()> {
     })?;
     if let Some(entry) = pending {
         anyhow::bail!(
-            "Pending dpkg database update {} must be recovered before this transaction; run 'sudo dpkg --configure -a' and retry",
+            "Pending dpkg database update {}. Wait for dpkg to finish. If interrupted, review the package state before using 'sudo dpkg --configure -a'.",
             entry.path().display()
         );
     }
