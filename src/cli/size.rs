@@ -432,6 +432,44 @@ fn get_cache_size() -> Result<i64> {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
+    #[test]
+    fn tree_limits_rows_without_changing_unique_package_totals() -> Result<()> {
+        use crate::cli::tea::View;
+        let deps = [
+            ("small".to_string(), 2048),
+            ("big".to_string(), 4096),
+            ("big".to_string(), 4096),
+            ("app".to_string(), 12_288),
+        ];
+        for (limit, expected) in [
+            (0, &[][..]),
+            (1, &["├─ big 4 KB"][..]),
+            (20, &["├─ big 4 KB", "├─ small 2 KB"][..]),
+        ] {
+            let Cmd::Batch(commands) = package_tree_report("app", 12_288, &deps, limit)? else {
+                panic!("expected a size report");
+            };
+            let card = |label: &str| {
+                commands.iter().find_map(|cmd| match cmd {
+                    Cmd::View(View::Card(title, rows)) if title == label => Some(rows.as_slice()),
+                    _ => None,
+                })
+            };
+            assert_eq!(card("Dependencies (2 total)").unwrap(), expected);
+            assert_eq!(
+                card("Total Footprint").unwrap(),
+                [
+                    "Combined Total: 18 KB",
+                    "Package Size: 12 KB",
+                    "Dependencies: 6 KB",
+                ]
+            );
+        }
+        assert!(package_tree_report("app", i64::MAX, &deps, 0).is_err());
+        Ok(())
+    }
+
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
     #[test]
     fn debian_size_total_checks_the_root_and_dependencies() -> Result<()> {

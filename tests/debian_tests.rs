@@ -730,6 +730,24 @@ mod apt_integration {
                 .any(|line| line.contains(&format!("apt: {expected}"))),
             "size --tree apt differs from native Installed-Size ({kib} KiB): {stdout}"
         );
+        let total = stdout
+            .lines()
+            .find(|line| line.contains("Combined Total:"))
+            .expect("full footprint");
+        assert!(
+            stdout.matches("├─ ").count() > 1,
+            "apt needs multiple dependencies"
+        );
+        for limit in [0, 1] {
+            let limited = native_info(&["size", "--tree", "apt", "--limit", &limit.to_string()]);
+            let text = String::from_utf8(limited.stdout).expect("size text is UTF-8");
+            assert_eq!(text.matches("├─ ").count(), limit, "{text}");
+            assert!(
+                text.lines().any(|line| line.trim().trim_matches('│').trim()
+                    == total.trim().trim_matches('│').trim()),
+                "{text}"
+            );
+        }
     }
 
     #[cfg(all(feature = "debian-pure", not(feature = "debian")))]
