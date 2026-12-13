@@ -13,6 +13,10 @@
 
 pub mod common;
 
+#[cfg(all(unix, feature = "debian"))]
+#[path = "support/apt_daemon.rs"]
+mod apt_daemon;
+
 #[path = "common/runtime_available.rs"]
 pub mod runtime_available;
 
