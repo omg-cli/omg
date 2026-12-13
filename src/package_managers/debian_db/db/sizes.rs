@@ -5,7 +5,7 @@ use std::path::Path;
 use ahash::AHashMap;
 use anyhow::{Context, Result};
 
-use super::native::status_paragraphs;
+use super::native::{control_field, status_paragraphs};
 use super::status::{read_dpkg_status, status_dependency_names, status_paragraph_is_installed};
 
 fn read_size_status() -> Result<String> {
@@ -30,47 +30,33 @@ fn status_size_bytes(size_str: &str, package_name: &str) -> Result<i64> {
         .with_context(|| format!("Installed-Size overflow for {package_name}: {size_str}"))
 }
 
-pub(super) fn package_size_from_status(content: &str, package_name: &str) -> Result<Option<i64>> {
-    for paragraph in status_paragraphs(content) {
+fn installed_sizes(content: &str) -> impl Iterator<Item = (&str, Option<&str>, &str)> {
+    status_paragraphs(content).filter_map(|paragraph| {
         if !status_paragraph_is_installed(paragraph) {
-            continue;
+            return None;
         }
-        let mut in_package = false;
-        for line in paragraph.lines() {
-            if let Some(pkg) = line.strip_prefix("Package: ") {
-                in_package = pkg.trim() == package_name;
-            } else if in_package && let Some(size_str) = line.strip_prefix("Installed-Size: ") {
-                return Ok(Some(status_size_bytes(size_str, package_name)?));
-            }
-        }
-    }
+        let name = control_field(paragraph, "Package").filter(|name| !name.is_empty())?;
+        Some((name, control_field(paragraph, "Installed-Size"), paragraph))
+    })
+}
 
-    Ok(None)
+pub(super) fn package_size_from_status(content: &str, package_name: &str) -> Result<Option<i64>> {
+    installed_sizes(content)
+        .find_map(|(name, size, _)| size.filter(|_| name == package_name))
+        .map(|raw| status_size_bytes(raw, package_name))
+        .transpose()
 }
 
 pub(super) fn packages_with_sizes_from_status(content: &str) -> Result<Vec<(String, i64)>> {
     let mut results = Vec::new();
-
-    for paragraph in status_paragraphs(content) {
-        if !status_paragraph_is_installed(paragraph) {
-            continue;
-        }
-        let mut current_pkg = String::new();
-        let mut current_size: i64 = 0;
-
-        for line in paragraph.lines() {
-            if let Some(pkg) = line.strip_prefix("Package: ") {
-                current_pkg = pkg.trim().to_string();
-            } else if let Some(size_str) = line.strip_prefix("Installed-Size: ") {
-                current_size = status_size_bytes(size_str, &current_pkg)?;
+    for (name, size, _) in installed_sizes(content) {
+        if let Some(raw) = size {
+            let bytes = status_size_bytes(raw, name)?;
+            if bytes > 0 {
+                results.push((name.to_owned(), bytes));
             }
         }
-
-        if !current_pkg.is_empty() && current_size > 0 {
-            results.push((current_pkg, current_size));
-        }
     }
-
     Ok(results)
 }
 
@@ -113,22 +99,12 @@ fn package_size_tree_from_status(content: &str, name: &str) -> Result<(i64, Vec<
     // record supplies the size and the last installed record supplies the deps.
     let mut sizes = AHashMap::new();
     let mut root = None;
-    for paragraph in status_paragraphs(content) {
-        if !status_paragraph_is_installed(paragraph) {
-            continue;
+    for (pkg, size, paragraph) in installed_sizes(content) {
+        if let Some(raw) = size {
+            // An unrelated malformed size must not fail this query.
+            sizes.entry(pkg).or_insert(raw);
         }
-        let mut current = None;
-        for line in paragraph.lines() {
-            if let Some(pkg) = line.strip_prefix("Package: ") {
-                current = Some(pkg.trim());
-            } else if let Some(pkg) = current
-                && let Some(raw) = line.strip_prefix("Installed-Size: ")
-            {
-                // Defer validation so unrelated malformed sizes cannot fail this query.
-                sizes.entry(pkg).or_insert(raw);
-            }
-        }
-        if current == Some(name) {
+        if pkg == name {
             root = Some(paragraph);
         }
     }

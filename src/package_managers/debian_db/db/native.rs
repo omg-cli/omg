@@ -204,20 +204,17 @@ pub(super) fn status_paragraphs(mut content: &str) -> impl Iterator<Item = &str>
         }
         let bytes = content.as_bytes();
         let separator = memchr::memchr_iter(b'\n', bytes).find_map(|position| {
-            if bytes.get(position + 1) == Some(&b'\n') {
-                Some((position, 2))
-            } else if position > 0
-                && bytes[position - 1] == b'\r'
-                && bytes.get(position + 1..position + 3) == Some(b"\r\n")
-            {
-                Some((position - 1, 4))
-            } else {
-                None
-            }
+            let next = &bytes[position + 1..];
+            let blank = match next {
+                [b'\n', ..] => 1,
+                [b'\r', b'\n', ..] => 2,
+                _ => return None,
+            };
+            Some((position, position + 1 + blank))
         });
-        if let Some((position, length)) = separator {
-            let paragraph = &content[..position];
-            content = &content[position + length..];
+        if let Some((end, next)) = separator {
+            let paragraph = content[..end].trim_end_matches('\r');
+            content = &content[next..];
             Some(paragraph)
         } else {
             Some(std::mem::take(&mut content))

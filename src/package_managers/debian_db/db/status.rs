@@ -375,10 +375,7 @@ pub fn get_counts_fast() -> Result<(usize, usize, usize, usize)> {
 }
 
 pub(super) fn status_paragraph_is_installed(paragraph: &str) -> bool {
-    let Some(status) = paragraph
-        .lines()
-        .find_map(|line| line.strip_prefix("Status:"))
-    else {
+    let Some(status) = control_field(paragraph, "Status") else {
         return false;
     };
     let mut fields = status.split_whitespace();
@@ -419,19 +416,15 @@ pub(super) fn dependencies_from_status(
             continue;
         }
 
-        let mut current_pkg = String::new();
+        let Some(current_pkg) = control_field(paragraph, "Package").filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         let current_deps = status_dependency_names(paragraph, &["Depends", "Pre-Depends"]);
-
-        for line in paragraph.lines() {
-            if let Some(pkg) = line.strip_prefix("Package: ") {
-                current_pkg = pkg.trim().to_string();
-            }
-        }
-
         if current_pkg == package_name {
             dependencies = current_deps;
-        } else if !current_pkg.is_empty() && current_deps.iter().any(|dep| dep == package_name) {
-            reverse_deps.push(current_pkg);
+        } else if current_deps.iter().any(|dep| dep == package_name) {
+            reverse_deps.push(current_pkg.to_owned());
         }
     }
 
@@ -477,7 +470,7 @@ fn append_dependency_names(value: &str, out: &mut Vec<String>) {
     for dep in value.split(',') {
         for alternative in dep.split('|') {
             if let Some(dep_name) = alternative.split_whitespace().next() {
-                let dep_name = dep_name.split(':').next().unwrap_or(dep_name);
+                let dep_name = dep_name.split([':', '(']).next().unwrap_or(dep_name);
                 if !dep_name.is_empty() {
                     out.push(dep_name.to_string());
                 }
@@ -525,17 +518,10 @@ pub(super) fn installed_version_from_status(content: &str, package_name: &str) -
     status_paragraphs(content)
         .filter(|paragraph| status_paragraph_is_installed(paragraph))
         .find_map(|paragraph| {
-            let name = paragraph
-                .lines()
-                .find_map(|line| line.strip_prefix("Package: "))?
-                .trim();
-            (name == package_name).then(|| {
-                paragraph
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Version: "))
-                    .map(str::trim)
-                    .map(str::to_string)
-            })?
+            if control_field(paragraph, "Package")? != package_name {
+                return None;
+            }
+            control_field(paragraph, "Version").map(str::to_owned)
         })
 }
 
@@ -689,52 +675,25 @@ pub(super) fn build_dependency_map() -> Result<HashMap<String, Vec<String>>> {
 pub(super) fn dependency_map_from_status(content: &str) -> HashMap<String, Vec<String>> {
     let mut dep_map = HashMap::new();
     let mut providers: HashMap<String, Vec<String>> = HashMap::new();
-    for paragraph in
-        status_paragraphs(content).filter(|paragraph| status_paragraph_is_installed(paragraph))
-    {
-        let Some(name) = paragraph
-            .lines()
-            .find_map(|line| line.strip_prefix("Package: "))
-            .map(str::trim)
-        else {
+    for paragraph in status_paragraphs(content).filter(|p| status_paragraph_is_installed(p)) {
+        let Some(name) = control_field(paragraph, "Package").filter(|s| !s.is_empty()) else {
             continue;
         };
-        for line in paragraph
-            .lines()
-            .filter_map(|line| line.strip_prefix("Provides: "))
-        {
-            let mut names = Vec::new();
-            append_dependency_names(line, &mut names);
-            for provided in names {
-                providers.entry(provided).or_default().push(name.to_owned());
+        for provided in status_dependency_names(paragraph, &["Provides"]) {
+            providers.entry(provided).or_default().push(name.to_owned());
+        }
+        let deps = status_dependency_names(paragraph, &["Depends", "Pre-Depends", "Recommends"]);
+        if !deps.is_empty() {
+            dep_map.insert(name.to_owned(), deps);
+        }
+    }
+    for deps in dep_map.values_mut() {
+        // Providers can appear after their consumers in the status file.
+        for index in 0..deps.len() {
+            if let Some(concrete) = providers.get(&deps[index]) {
+                deps.extend_from_slice(concrete);
             }
         }
     }
-
-    for paragraph in status_paragraphs(content) {
-        let mut current_pkg = String::new();
-        let mut current_deps =
-            status_dependency_names(paragraph, &["Depends", "Pre-Depends", "Recommends"]);
-        for line in paragraph.lines() {
-            if let Some(pkg) = line.strip_prefix("Package: ") {
-                current_pkg = pkg.trim().to_string();
-            }
-        }
-
-        if status_paragraph_is_installed(paragraph)
-            && !current_pkg.is_empty()
-            && !current_deps.is_empty()
-        {
-            let concrete: Vec<_> = current_deps
-                .iter()
-                .filter_map(|name| providers.get(name))
-                .flatten()
-                .cloned()
-                .collect();
-            current_deps.extend(concrete);
-            dep_map.insert(current_pkg, current_deps);
-        }
-    }
-
     dep_map
 }
