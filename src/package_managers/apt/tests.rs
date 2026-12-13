@@ -386,6 +386,35 @@ fn qualified_queries_accept_only_concrete_debian_names() {
 }
 
 #[test]
+fn explicit_list_preserves_multiarch_siblings() -> anyhow::Result<()> {
+    if crate::core::testing::run_isolated_test(
+        "package_managers::apt::tests::explicit_list_preserves_multiarch_siblings",
+    ) {
+        return Ok(());
+    }
+    let directory = multiarch_fixture()?;
+    let status = directory.path().join("status");
+    let extended = directory.path().join("extended_states");
+    let original = std::fs::read(&status)?;
+    let native = "libomg-fixture";
+    let foreign = "libomg-fixture:i386";
+    for (automatic, expected) in [
+        (None, vec![native, foreign]),
+        (Some("amd64"), vec![foreign]),
+        (Some("i386"), vec![native]),
+    ] {
+        let state = automatic.map_or_else(String::new, |arch| {
+            format!("Package: {native}\nArchitecture: {arch}\nAuto-Installed: 1\n\n")
+        });
+        std::fs::write(&extended, &state)?;
+        assert_eq!(super::list_explicit()?, expected, "{automatic:?}");
+        assert_eq!(std::fs::read_to_string(&extended)?, state);
+        assert_eq!(std::fs::read(&status)?, original);
+    }
+    Ok(())
+}
+
+#[test]
 fn foreign_install_does_not_imply_native_install() -> anyhow::Result<()> {
     use crate::package_managers::PackageManager as _;
     if crate::core::testing::run_isolated_test(

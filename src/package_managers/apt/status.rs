@@ -28,12 +28,12 @@ pub fn list_installed_fast() -> Result<Vec<LocalPackage>> {
 
 /// Explicitly installed (non-auto) packages, sorted alphabetically.
 pub fn list_explicit() -> Result<Vec<String>> {
-    let (_apt_guard, cache) = open_cache(&[])?;
+    let (_apt_guard, cache) = open_cache_inner(&[], false)?;
     let mut explicit = Vec::with_capacity(256);
 
     for pkg in real_packages(&cache) {
         if pkg.is_installed() && !pkg.is_auto_installed() {
-            explicit.push(pkg.name().to_string());
+            explicit.push(pkg.fullname(true));
         }
     }
 

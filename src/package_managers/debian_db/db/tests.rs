@@ -1,11 +1,12 @@
 use super::apt_lists::{parse_packages_file_sync, parse_paragraph_str};
+use super::installed::list_installed_from_paths;
 use super::native::read_packages_file_content;
 use super::search::{fst_mmap_search, fst_search, simd_search_fallback};
 use super::sizes::{package_size_from_status, packages_with_sizes_from_status};
 use super::status::{
     auto_installed_names_from_extended_states, build_dependency_map, dependencies_from_status,
-    dependency_map_from_status, installed_version_from_status, list_installed_from_paths,
-    parse_status_paragraph, read_auto_installed_names, status_paragraph_is_installed,
+    dependency_map_from_status, installed_version_from_status, parse_status_paragraph,
+    read_auto_installed_names, status_paragraph_is_installed,
 };
 use super::*;
 use std::fs::File;
@@ -1653,59 +1654,6 @@ fn search_results_follow_status_without_rebuilding_repository() -> Result<()> {
         );
     }
     Ok(())
-}
-
-#[test]
-fn installed_cache_rejects_changed_dpkg_source_mtimes() {
-    let cached_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
-    let current_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(11);
-    let cache = DpkgStatusCache {
-        packages: vec![DpkgPackageEntry {
-            name: "curl".to_string(),
-            version: "1.0".to_string(),
-            description: String::new(),
-            architecture: "amd64".to_string(),
-            is_explicit: true,
-        }],
-        status_mtime: cached_mtime,
-        last_accessed: AtomicU64::new(unix_now_secs()),
-        loaded_at: Some(std::time::Instant::now()),
-        ..DpkgStatusCache::default()
-    };
-
-    assert!(installed_cache_is_current(&cache, cached_mtime, None));
-    assert!(!installed_cache_is_current(&cache, current_mtime, None));
-}
-
-#[test]
-fn installed_snapshot_lifetime_cannot_be_extended_by_hot_accesses() {
-    let mut cache = DpkgStatusCache {
-        packages: vec![DpkgPackageEntry {
-            name: "fixture".into(),
-            version: "1".into(),
-            description: String::new(),
-            architecture: "amd64".into(),
-            is_explicit: true,
-        }],
-        loaded_at: Some(
-            std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(CACHE_TTL_SECS + 1))
-                .expect("fixture snapshot age must be representable"),
-        ),
-        ..DpkgStatusCache::default()
-    };
-    for _ in 0..20 {
-        cache
-            .last_accessed
-            .store(unix_now_secs(), Ordering::Relaxed);
-        assert!(!installed_cache_is_current(
-            &cache,
-            cache.status_mtime,
-            None
-        ));
-    }
-    cache.loaded_at = Some(std::time::Instant::now());
-    assert!(installed_cache_is_current(&cache, cache.status_mtime, None));
 }
 
 #[test]

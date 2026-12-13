@@ -3,8 +3,6 @@
 #[cfg(any(test, not(feature = "debian")))]
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use ahash::AHashSet;
 use anyhow::{Context, Result};
@@ -13,11 +11,7 @@ use super::native::{
     control_field, read_native_text, required_control_field, status_paragraphs,
     validate_deb822_fields,
 };
-use super::{
-    DPKG_STATUS_CACHE, DpkgFileIdentity, DpkgStatusCache, debian_arch,
-    installed_cache_matches_sources, installed_names, is_access_expired, unix_now_secs,
-    with_stable_dpkg_status,
-};
+use super::{debian_arch, with_stable_dpkg_status};
 
 pub(super) fn read_dpkg_status(path: &Path) -> Result<String> {
     with_stable_dpkg_status(path, || read_native_text(path))
@@ -28,19 +22,6 @@ pub(crate) fn validate_native_status(path: &Path) -> Result<()> {
     anyhow::ensure!(!contents.trim().is_empty(), "dpkg status database is empty");
     parse_security_inventory(&contents)?;
     Ok(())
-}
-
-/// One installed-package entry parsed from `/var/lib/dpkg/status`.
-///
-/// Distinct from [`crate::package_managers::types::LocalPackage`], which is
-/// the normalized cross-backend view (parsed `Version`, install size).
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
-pub struct DpkgPackageEntry {
-    pub name: String,
-    pub version: String,
-    pub description: String,
-    pub architecture: String,
-    pub is_explicit: bool,
 }
 
 /// Parse a dpkg status paragraph into `DpkgPackageEntry` fields
@@ -215,163 +196,6 @@ pub(super) fn parse_security_inventory(
         });
     }
     Ok(packages)
-}
-
-pub fn list_installed_fast() -> Result<Vec<DpkgPackageEntry>> {
-    if crate::core::paths::test_mode() {
-        return Ok(vec![DpkgPackageEntry {
-            name: "apt".to_string(),
-            version: "2.6.1".to_string(),
-            description: "Debian package manager".to_string(),
-            architecture: "amd64".to_string(),
-            is_explicit: true,
-        }]);
-    }
-
-    list_installed_from_paths(
-        Path::new("/var/lib/dpkg/status"),
-        Path::new("/var/lib/apt/extended_states"),
-    )
-}
-
-pub(super) fn list_installed_from_paths(
-    status_path: &Path,
-    extended_states_path: &Path,
-) -> Result<Vec<DpkgPackageEntry>> {
-    if !status_path.exists() {
-        anyhow::bail!("dpkg status file not found: {}", status_path.display());
-    }
-
-    let status_identity = DpkgFileIdentity::read_status(status_path)?;
-    let extended_states_identity = DpkgFileIdentity::read(extended_states_path)?;
-    let status_mtime = status_identity.modified;
-    let extended_states_mtime = extended_states_identity.map(|file| file.modified);
-
-    // Hits take only the read lock and never extend the snapshot's lifetime.
-    {
-        let cache = crate::core::sync::read_cache(&DPKG_STATUS_CACHE);
-        if installed_cache_matches_sources(&cache, status_identity, extended_states_identity) {
-            return Ok(cache.packages.clone());
-        }
-    }
-
-    // Cache miss - parse from disk
-    let status_content = read_native_text(status_path)?;
-
-    // Fast parse of extended_states using memchr for line iteration
-    let auto_installed = read_auto_installed_names(extended_states_path)?;
-
-    // Pre-allocate for estimated package count
-    let mut packages = Vec::with_capacity(status_content.len() / 300);
-    let mut installed_set = AHashSet::new();
-
-    for package in parse_security_inventory(&status_content)? {
-        let architecture = package
-            .architecture
-            .context("Validated dpkg entry lacks architecture")?;
-        let is_explicit = !(auto_installed.contains(&format!("{}:{architecture}", package.name))
-            || auto_installed.contains(&package.name)
-            || (architecture == "all"
-                && auto_installed.contains(&format!("{}:{}", package.name, debian_arch()))));
-        installed_set.insert(package.name.clone());
-        packages.push(DpkgPackageEntry {
-            name: package.name,
-            version: package.version,
-            description: package.description,
-            architecture,
-            is_explicit,
-        });
-    }
-
-    // Update cache
-    anyhow::ensure!(
-        DpkgFileIdentity::read_status(status_path)? == status_identity
-            && DpkgFileIdentity::read(extended_states_path)? == extended_states_identity,
-        "dpkg status or APT extended_states changed while reading the installed inventory"
-    );
-    {
-        let mut cache = crate::core::sync::write_cache(&DPKG_STATUS_CACHE);
-        // Clear stale entries when the TTL safety net has lapsed so the
-        // unbounded-growth protection still applies on refresh paths.
-        if is_access_expired(cache.last_accessed.load(Ordering::Relaxed)) {
-            *cache = DpkgStatusCache::default();
-        }
-        cache.packages.clone_from(&packages);
-        cache.installed_set = Arc::new(installed_set);
-        cache.status_mtime = status_mtime;
-        cache.extended_states_mtime = extended_states_mtime;
-        cache.status_identity = Some(status_identity);
-        cache.extended_states_identity = extended_states_identity;
-        cache.loaded_at = Some(std::time::Instant::now());
-        cache
-            .last_accessed
-            .store(unix_now_secs(), Ordering::Relaxed);
-    }
-
-    Ok(packages)
-}
-
-/// Get info about an installed package from dpkg/status
-#[inline]
-pub fn get_installed_info_fast(name: &str) -> Result<Option<DpkgPackageEntry>> {
-    if crate::core::paths::test_mode() {
-        return Ok(Some(DpkgPackageEntry {
-            name: name.to_string(),
-            version: "1.0.0".to_string(),
-            description: "Mock package".to_string(),
-            architecture: "amd64".to_string(),
-            is_explicit: true,
-        }));
-    }
-
-    // Ensure cache is populated
-    list_installed_fast()?;
-
-    let cache = crate::core::sync::read_cache(&DPKG_STATUS_CACHE);
-    Ok(cache.packages.iter().find(|p| p.name == name).cloned())
-}
-
-#[inline]
-pub fn is_installed_fast(name: &str) -> Result<bool> {
-    if crate::core::paths::test_mode() {
-        return Ok(matches!(name, "apt" | "git"));
-    }
-
-    // `installed_names` validates dpkg/status and extended_states mtimes plus
-    // the cache TTL before answering. A hot lookup must not outlive a package
-    // transaction performed by another process.
-    installed_names()
-        .map(|installed| installed.contains(name))
-        .with_context(|| format!("failed to determine whether '{name}' is installed"))
-}
-
-pub fn list_explicit_fast() -> Result<Vec<String>> {
-    if crate::core::paths::test_mode() {
-        return Ok(vec!["apt".to_string(), "git".to_string()]);
-    }
-    let installed = list_installed_fast()?;
-    Ok(installed
-        .into_iter()
-        .filter(|p| p.is_explicit)
-        .map(|p| p.name)
-        .collect())
-}
-
-/// Fast installed/explicit counts from the dpkg-status cache.
-///
-/// The orphan and update counts are **always `0`**: computing them requires
-/// the full index and a reverse-dependency walk. Callers that must not
-/// present zeros as real values should route through
-/// [`crate::package_managers::debian_db::resolve_status_counts`] with an
-/// accurate fallback (see `apt.rs::get_system_status`).
-pub fn get_counts_fast() -> Result<(usize, usize, usize, usize)> {
-    let installed = list_installed_fast()?;
-
-    let total = installed.len();
-
-    let explicit = installed.iter().filter(|p| p.is_explicit).count();
-
-    Ok((total, explicit, 0, 0))
 }
 
 pub(super) fn status_paragraph_is_installed(paragraph: &str) -> bool {
@@ -612,7 +436,7 @@ pub fn list_orphans_fast() -> Result<Vec<String>> {
 #[cfg(not(feature = "debian"))]
 fn list_orphans_from_status() -> Result<Vec<String>> {
     // Get all installed packages with their auto-install status
-    let installed = list_installed_fast()?;
+    let installed = super::list_installed_fast()?;
 
     // Split into auto-installed and manually-installed
     let auto_installed: AHashSet<String> = installed
