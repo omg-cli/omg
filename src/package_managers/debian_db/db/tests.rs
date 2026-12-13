@@ -1,5 +1,6 @@
 use super::apt_lists::{parse_packages_file_sync, parse_paragraph_str};
 use super::native::read_packages_file_content;
+use super::search::{fst_mmap_search, fst_search, simd_search_fallback};
 use super::sizes::{package_size_from_status, packages_with_sizes_from_status};
 use super::status::{
     auto_installed_names_from_extended_states, build_dependency_map, dependencies_from_status,
