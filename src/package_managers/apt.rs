@@ -1529,7 +1529,7 @@ mod tests {
     fn concurrent_native_status_queries_preserve_consistent_counts() -> anyhow::Result<()> {
         if crate::core::testing::run_isolated_test_with_timeout(
             "package_managers::apt::tests::concurrent_native_status_queries_preserve_consistent_counts",
-            std::time::Duration::from_secs(120),
+            std::time::Duration::from_mins(2),
         ) {
             return Ok(());
         }
@@ -1550,7 +1550,7 @@ mod tests {
         match std::fs::copy(source, &states) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::write(&states, "")?
+                std::fs::write(&states, "")?;
             }
             Err(error) => return Err(error.into()),
         }
