@@ -5,7 +5,7 @@ use std::path::Path;
 use ahash::AHashMap;
 use anyhow::{Context, Result};
 
-use super::native::{control_field, status_paragraphs};
+use super::native::status_paragraphs;
 use super::status::{read_dpkg_status, status_dependency_names, status_paragraph_is_installed};
 
 fn read_size_status() -> Result<String> {
@@ -16,8 +16,17 @@ fn read_size_status() -> Result<String> {
     read_dpkg_status(status_path)
 }
 
+#[derive(Clone, Copy)]
+enum SizeField<'a> {
+    Value(&'a str),
+    Duplicate,
+}
+
 /// Installed-Size is recorded in KiB; convert to bytes with overflow checks.
-fn status_size_bytes(size_str: &str, package_name: &str) -> Result<i64> {
+fn status_size_bytes(field: SizeField<'_>, package_name: &str) -> Result<i64> {
+    let SizeField::Value(size_str) = field else {
+        anyhow::bail!("duplicate Installed-Size for {package_name}");
+    };
     let kib = size_str
         .trim()
         .parse::<i64>()
@@ -30,13 +39,28 @@ fn status_size_bytes(size_str: &str, package_name: &str) -> Result<i64> {
         .with_context(|| format!("Installed-Size overflow for {package_name}: {size_str}"))
 }
 
-fn installed_sizes(content: &str) -> impl Iterator<Item = (&str, Option<&str>, &str)> {
+fn installed_sizes(content: &str) -> impl Iterator<Item = (&str, Option<SizeField<'_>>, &str)> {
     status_paragraphs(content).filter_map(|paragraph| {
         if !status_paragraph_is_installed(paragraph) {
             return None;
         }
-        let name = control_field(paragraph, "Package").filter(|name| !name.is_empty())?;
-        Some((name, control_field(paragraph, "Installed-Size"), paragraph))
+        let mut name = None;
+        let mut size = None;
+        for line in paragraph.lines() {
+            let Some((field, value)) = line.split_once(':') else {
+                continue;
+            };
+            if field.eq_ignore_ascii_case("Package") {
+                name = Some(value.trim());
+            } else if field.eq_ignore_ascii_case("Installed-Size") {
+                size = Some(if size.is_some() {
+                    SizeField::Duplicate
+                } else {
+                    SizeField::Value(value)
+                });
+            }
+        }
+        Some((name.filter(|name| !name.is_empty())?, size, paragraph))
     })
 }
 
@@ -112,12 +136,12 @@ fn package_size_tree_from_status(content: &str, name: &str) -> Result<(i64, Vec<
     let raw = sizes
         .get(name)
         .with_context(|| format!("Package '{name}' is not installed"))?;
-    let size = status_size_bytes(raw, name)?;
+    let size = status_size_bytes(*raw, name)?;
     let mut dependencies = Vec::new();
     if let Some(paragraph) = root {
         for dep in status_dependency_names(paragraph, &["Depends", "Pre-Depends"]) {
             if let Some(raw) = sizes.get(dep.as_str()) {
-                let bytes = status_size_bytes(raw, &dep)?;
+                let bytes = status_size_bytes(*raw, &dep)?;
                 dependencies.push((dep, bytes));
             }
         }
