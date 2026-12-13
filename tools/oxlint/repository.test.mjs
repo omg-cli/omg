@@ -2,11 +2,20 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
 
 const oxlint = fileURLToPath(new URL("../../node_modules/oxlint/bin/oxlint", import.meta.url));
+
+function diagnosticName(filename) {
+  return win32.basename(filename);
+}
+
+test("lint diagnostic names are stable on Windows and POSIX", () => {
+  assert.equal(diagnosticName("C:\\project\\sample.ts"), "sample.ts");
+  assert.equal(diagnosticName("/project/sample.ts"), "sample.ts");
+});
 
 test("project lint rejects any assertions, ignore directives and empty catches", () => {
   const directory = mkdtempSync(join(tmpdir(), "omg-lint-"));
@@ -55,7 +64,7 @@ test("project lint rejects any assertions, ignore directives and empty catches",
 
       for (const { code, filename, labels } of JSON.parse(result.stdout).diagnostics) {
         if (code.startsWith("omg(")) {
-          diagnostics.push(`${filename.split("/").pop()}:${labels[0].span.line} ${code}`);
+          diagnostics.push(`${diagnosticName(filename)}:${labels[0].span.line} ${code}`);
         }
       }
 

@@ -104,6 +104,11 @@ function fixture(options: { image?: string; output?: string; destructionFailures
 
   return { runner, ctx, env, data, objects, container, calls, startOptions, ready: () => initialization,
     counts: () => ({ starts, destroys, alarm }), resets: () => resets,
+    fireAlarm() {
+      alarm = null;
+
+      return runner.alarm();
+    },
     failRelease: () => { releaseFailure = true; },
     evidence: () => JSON.parse(String([...objects].find(([key]) => key.endsWith('/evidence.json'))?.[1])),
   };
@@ -245,11 +250,104 @@ describe('native CI lifecycle', () => {
     await expect(f.runner.run(job)).rejects.toThrow('alarm registration failed');
     expect(f.counts().alarm).not.toBeNull();
     expect(f.data.get('active')).toBe(`run-123-1-${input.sourceSha}`);
+    expect(f.data.get(`run-123-1-${input.sourceSha}`)).toMatchObject({ kind: 'running' });
 
-    await f.runner.alarm();
+    await f.fireAlarm();
     expect(f.evidence()).toMatchObject({ accepted: false, containerDestroyed: true });
     expect(f.data.has('active')).toBe(false);
     expect(f.counts()).toEqual({ starts: 1, destroys: 1, alarm: null });
+  });
+
+  test('publishing and its recovery alarm commit together before evidence is visible', async () => {
+    const f = fixture({ alarmFailureAt: 3 });
+    await f.ready();
+    const id = `run-123-1-${input.sourceSha}`;
+    await expect(f.runner.run({ input, mode: 'run' })).rejects.toThrow('alarm registration failed');
+    expect(f.data.get(id)).toMatchObject({ kind: 'closing' });
+    expect(f.data.get('active')).toBe(id);
+    expect(f.objects.has(`${id}/evidence.json`)).toBe(false);
+    expect(f.counts().alarm).not.toBeNull();
+    await f.fireAlarm();
+    expect(f.evidence()).toMatchObject({ accepted: false, containerDestroyed: true });
+    expect(f.data.has('active')).toBe(false);
+    expect(f.counts().starts).toBe(1);
+  });
+
+  test('a consumed cleanup alarm survives a later log failure while the run owns its result', async () => {
+    const f = fixture();
+    await f.ready();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const destroy = f.container.destroy.bind(f.container);
+    f.container.destroy = async () => {
+      entered.resolve();
+      await release.promise;
+      await destroy();
+    };
+
+    const put = f.env.CI_BUCKET.put;
+    f.env.CI_BUCKET.put = async () => { throw new Error('log upload interrupted'); };
+
+    const pending = f.runner.run({ input, mode: 'run' });
+    await entered.promise;
+    // The owner can still be waiting on container I/O when the alarm fires.
+    let returned = false;
+    const alarm = f.fireAlarm().then(() => { returned = true; });
+    await Bun.sleep(0);
+    const returnedBeforeCleanup = returned;
+    release.resolve();
+    await expect(pending).rejects.toThrow('log upload interrupted');
+    await alarm;
+    expect(returnedBeforeCleanup).toBe(true);
+    expect(f.counts().alarm).not.toBeNull();
+    expect(f.objects.size).toBe(0);
+    f.env.CI_BUCKET.put = put;
+    await f.fireAlarm();
+    expect(f.evidence()).toMatchObject({ accepted: false, containerDestroyed: true });
+    expect(f.data.has('active')).toBe(false);
+    expect(f.counts().alarm).toBeNull();
+  });
+
+  test('a stale execution cannot destroy a newer job or overwrite recovered evidence', async () => {
+    const f = fixture();
+    await f.ready();
+    const old = Promise.withResolvers<void>();
+    const next = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const exec = f.container.exec.bind(f.container);
+    f.container.exec = async (argv, options) => {
+      if (f.counts().starts === 1) {
+        entered.resolve();
+        await old.promise;
+      } else {
+        second.resolve();
+        await next.promise;
+      }
+
+      return exec(argv, options);
+    };
+
+    const pending = f.runner.run({ input, mode: 'run' });
+    await entered.promise;
+    const restarted = new NativeRunner(f.ctx, f.env);
+    await f.ready();
+    const evidence = structuredClone(f.objects);
+    const newer = restarted.run({ input: { ...input, attempt: 2 }, mode: 'run' });
+    await second.promise;
+    const before = f.counts();
+
+    try {
+      old.resolve();
+      await expect(pending).rejects.toThrow('reservation changed');
+      expect(f.counts()).toEqual(before);
+      expect(f.container.running).toBe(true);
+      expect(f.objects).toEqual(evidence);
+      expect(f.data.get(`run-123-1-${input.sourceSha}`)).toEqual({ kind: 'terminal', accepted: false });
+    } finally {
+      next.resolve();
+      expect((await newer).accepted).toBe(true);
+    }
   });
 
   for (const output of [undefined, 'missing report']) test(`cleanup alarm preserves the ${output ? 'failed' : 'successful'} result while destruction is delayed`, async () => {
