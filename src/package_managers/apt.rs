@@ -532,7 +532,7 @@ pub fn list_explicit() -> Result<Vec<String>> {
 
     for pkg in cache.packages(&PackageSort::default()) {
         if pkg.is_installed() && !pkg.is_auto_installed() {
-            explicit.push(pkg.name().to_string());
+            explicit.push(pkg.fullname(true));
         }
     }
 
@@ -669,6 +669,14 @@ fn open_cache(local_files: &[String]) -> Result<(MutexGuard<'static, ()>, Cache)
     open_cache_inner(local_files, true)
 }
 
+// Both callers hold APT_CACHE_LOCK. Native transactions also hold apt_lock.
+fn load_apt_cache(files: &[&str]) -> Result<Cache> {
+    let status = rust_apt::config::Config::new().file("Dir::State::status", "/var/lib/dpkg/status");
+    super::debian_db::db::with_stable_dpkg_status(std::path::Path::new(&status), || {
+        Cache::new(files).map_err(|error| anyhow!("APT cache error: {error:?}"))
+    })
+}
+
 fn open_cache_inner(
     local_files: &[String],
     repair_fetch_dirs: bool,
@@ -680,7 +688,7 @@ fn open_cache_inner(
         ensure_apt_fetch_dirs();
     }
     let files: Vec<&str> = local_files.iter().map(String::as_str).collect();
-    let cache = Cache::new(&files).map_err(|e| anyhow!("APT cache error: {e:?}"))?;
+    let cache = load_apt_cache(&files)?;
     // Callers bind the guard first and cache second: reverse local drop order
     // destroys the cache before releasing the process-wide lease.
     Ok((guard, cache))
@@ -978,7 +986,7 @@ fn open_transaction_cache() -> Result<(MutexGuard<'static, ()>, NativeAptLock, C
     rust_apt::util::apt_lock().map_err(|error| anyhow!("APT transaction lock: {error:?}"))?;
     let native_lock = NativeAptLock;
     ensure_apt_fetch_dirs();
-    let cache = Cache::new::<&str>(&[]).map_err(|error| anyhow!("APT cache error: {error:?}"))?;
+    let cache = load_apt_cache(&[])?;
     Ok((guard, native_lock, cache))
 }
 
@@ -1232,6 +1240,78 @@ fn local_to_packages(local_pkgs: Vec<LocalPackage>) -> Vec<Package> {
 mod tests {
     use super::{APT_FETCH_DIRS, apt_install_error, ensure_fetch_dirs};
 
+    fn multiarch_fixture() -> anyhow::Result<tempfile::TempDir> {
+        let directory = tempfile::tempdir()?;
+        let status = directory.path().join("status");
+        let states = directory.path().join("extended_states");
+        let sources = directory.path().join("sources.list");
+        let record = |arch: &str| {
+            format!(
+                "Package: libomg-fixture\nStatus: install ok installed\nArchitecture: {arch}\nMulti-Arch: same\nVersion: 1\nDescription: multiarch fixture {arch}\n\n"
+            )
+        };
+        let original = record("amd64") + &record("i386");
+        std::fs::write(&status, &original)?;
+        std::fs::write(
+            &states,
+            "Package: libomg-fixture\nArchitecture: i386\nAuto-Installed: 1\n\n",
+        )?;
+        std::fs::write(&sources, "")?;
+        let config = rust_apt::config::Config::new();
+        config.set("APT::Architecture", "amd64");
+        config.set("APT::Architectures::", "amd64");
+        config.set("APT::Architectures::", "i386");
+        config.set("Dir::State::status", status.to_str().unwrap());
+        config.set("Dir::State::extended_states", states.to_str().unwrap());
+        config.set("Dir::Etc::sourcelist", sources.to_str().unwrap());
+        config.set("Dir::Etc::sourceparts", directory.path().to_str().unwrap());
+        config.set("Dir::Cache::pkgcache", "");
+        config.set("Dir::Cache::srcpkgcache", "");
+
+        std::fs::create_dir(directory.path().join("updates"))?;
+        Ok(directory)
+    }
+
+    #[test]
+    fn explicit_list_preserves_multiarch_siblings() -> anyhow::Result<()> {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::apt::tests::explicit_list_preserves_multiarch_siblings",
+        ) {
+            return Ok(());
+        }
+        let directory = multiarch_fixture()?;
+        let status = directory.path().join("status");
+        let extended = directory.path().join("extended_states");
+        let original = std::fs::read(&status)?;
+        let native = "libomg-fixture";
+        let foreign = "libomg-fixture:i386";
+        let pending = directory.path().join("updates/0000");
+        std::fs::write(
+            &pending,
+            b"Package: libomg-fixture\nStatus: install ok unpacked\n",
+        )?;
+        let error = super::list_explicit().expect_err("libapt must not read a stale status file");
+        assert!(
+            error.to_string().contains("Pending dpkg database update"),
+            "{error}"
+        );
+        std::fs::remove_file(pending)?;
+        for (automatic, expected) in [
+            (None, vec![native, foreign]),
+            (Some("amd64"), vec![foreign]),
+            (Some("i386"), vec![native]),
+        ] {
+            let state = automatic.map_or_else(String::new, |arch| {
+                format!("Package: {native}\nArchitecture: {arch}\nAuto-Installed: 1\n\n")
+            });
+            std::fs::write(&extended, &state)?;
+            assert_eq!(super::list_explicit()?, expected, "{automatic:?}");
+            assert_eq!(std::fs::read_to_string(&extended)?, state);
+            assert_eq!(std::fs::read(&status)?, original);
+        }
+        Ok(())
+    }
+
     #[test]
     fn spoofed_release_origin_or_configured_trust_never_establish_vendor_mapping() {
         let official = super::AptRepositoryEvidence {
@@ -1446,7 +1526,37 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn concurrent_native_status_queries_preserve_consistent_counts() {
+    fn concurrent_native_status_queries_preserve_consistent_counts() -> anyhow::Result<()> {
+        if crate::core::testing::run_isolated_test_with_timeout(
+            "package_managers::apt::tests::concurrent_native_status_queries_preserve_consistent_counts",
+            std::time::Duration::from_mins(2),
+        ) {
+            return Ok(());
+        }
+
+        // libapt configuration is process-global. Keep all 32 reads on the same
+        // real inventory even when another process refreshes the host database.
+        let directory = tempfile::tempdir()?;
+        let config = rust_apt::config::Config::new();
+        let source = config.file("Dir::State::status", "/var/lib/dpkg/status");
+        let status = directory.path().join("status");
+        std::fs::copy(source, &status)?;
+        config.set("Dir::State::status", status.to_str().unwrap());
+        let states = directory.path().join("extended_states");
+        let source = config.file(
+            "Dir::State::extended_states",
+            "/var/lib/apt/extended_states",
+        );
+        match std::fs::copy(source, &states) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(&states, "")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        config.set("Dir::State::extended_states", states.to_str().unwrap());
+        let cache = directory.path().join("pkgcache.bin");
+        config.set("Dir::Cache::pkgcache", cache.to_str().unwrap());
         let expected = super::get_system_status().expect("baseline native APT status");
         assert!(
             expected.0 > 0,
@@ -1472,6 +1582,7 @@ mod tests {
                 handle.join().expect("native APT query worker");
             }
         });
+        Ok(())
     }
 
     #[test]
