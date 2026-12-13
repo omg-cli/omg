@@ -208,4 +208,23 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn duplicate_sizes_fail_only_when_the_package_is_used() -> Result<()> {
+        for repeated in ["Installed-Size: bad", "installed-size:\t88"] {
+            let status = format!(
+                "Package: good\nStatus: install ok installed\nInstalled-Size: 1\n\n\
+                 Package: bad\nStatus: install ok installed\nInstalled-Size: 4\n{repeated}\n\n\
+                 Package: consumer\nStatus: install ok installed\nInstalled-Size: 2\nDepends: bad"
+            );
+            assert!(packages_with_sizes_from_status(&status).is_err());
+            assert!(package_size_from_status(&status, "bad").is_err());
+            assert!(package_size_tree_from_status(&status, "consumer").is_err());
+            assert_eq!(
+                package_size_tree_from_status(&status, "good")?,
+                (1024, vec![])
+            );
+        }
+        Ok(())
+    }
 }
