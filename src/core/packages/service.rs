@@ -236,6 +236,11 @@ impl PackageService {
                 continue;
             }
 
+            // This generic transaction records no architecture. Keep APT's
+            // qualified read selectors out of its bare-name install path.
+            if self.backend.name() == "apt" {
+                crate::core::security::validate_package_name(pkg)?;
+            }
             let Some(info) = self.backend.info(pkg).await? else {
                 anyhow::bail!("Package not found: {pkg}");
             };
@@ -1047,6 +1052,40 @@ mod tests {
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].name, "banned-official");
         assert_eq!(installed[0].version.version_string(), "2.0.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apt_read_selectors_do_not_expand_generic_install_admission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let backend = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "debian",
+            directory.path(),
+        ));
+        let selector = "distribution-fixture:i386";
+        backend
+            .db
+            .add_package(selector, "2.0.0", "Foreign candidate", "main");
+        let service = PackageService::builder(backend.clone())
+            .policy(SecurityPolicy::default())
+            .without_history()
+            .build()?;
+        let error = service
+            .install(&[selector.into()], true)
+            .await
+            .expect_err("generic installation must preserve its bare-name contract");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::core::security::ValidationError>(),
+                Some(
+                    crate::core::security::ValidationError::PackageNameInvalidChar {
+                        character: ':'
+                    }
+                )
+            ),
+            "{error}"
+        );
+        assert!(backend.list_installed().await?.is_empty());
         Ok(())
     }
 

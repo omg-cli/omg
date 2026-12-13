@@ -339,7 +339,7 @@ pub(super) const fn command_supports_json(command: &Commands) -> bool {
 pub(super) async fn dispatch_command(
     command: &Commands,
     ctx: &omg_lib::cli::CliContext,
-    info_fast_missed: bool,
+    fast_missed: bool,
 ) -> Result<()> {
     // Global --json contract: reject unsupported combinations explicitly instead
     // of silently emitting human-readable output.
@@ -382,7 +382,11 @@ pub(super) async fn dispatch_command(
             no_aur,
             limit,
         } => {
-            packages::search_with_json(query, *detailed, ctx.json, *no_aur, *limit).await?;
+            if fast_missed {
+                packages::search_after_fast_miss(query, *limit).await?;
+            } else {
+                packages::search_with_json(query, *detailed, ctx.json, *no_aur, *limit).await?;
+            }
         }
         Commands::Install {
             packages: pkgs,
@@ -420,7 +424,7 @@ pub(super) async fn dispatch_command(
             handle_update_command(*check, *yes, *dry_run, *no_sync, *aur_only, *fast, *turbo)
                 .await?;
         }
-        Commands::Info { package } if info_fast_missed => {
+        Commands::Info { package } if fast_missed => {
             packages::info_after_fast_miss(package).await?;
         }
         Commands::Info { package } => packages::info_with_json(package, ctx.json).await?,

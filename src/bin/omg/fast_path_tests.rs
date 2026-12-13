@@ -324,6 +324,23 @@ fn private_install_plan_rejects_missing_or_invalid_descriptors() {
 }
 
 #[test]
+fn fast_search_defers_non_simple_requests_to_clap() {
+    for tail in [
+        &["--json"][..],
+        &["--detailed"],
+        &["--limit"],
+        &["--limit", "invalid"],
+        &["--limit=2", "--limit", "1"],
+        &["extra"],
+        &["--help"],
+    ] {
+        let mut argv = args(&["omg", "search", "apt"]);
+        argv.extend(args(tail));
+        assert_eq!(super::fast::try_fast_search(&argv), None, "{argv:?}");
+    }
+}
+
+#[test]
 fn malformed_fast_path_tails_defer_to_clap() {
     assert!(!try_fast_explicit_count(&args(&[
         "omg", "explicit", "extra", "--count",

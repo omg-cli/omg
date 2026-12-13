@@ -26,16 +26,13 @@ pub(super) async fn handle_info(
     GLOBAL_METRICS.inc_info_requests();
 
     // SECURITY: Validate package name to prevent command injection
-    let validate_generic =
-        || crate::core::security::validate_package_name(&package).map_err(anyhow::Error::from);
-    #[cfg(feature = "fedora")]
-    let validation = if state.package_manager.name() == "dnf" {
-        crate::package_managers::DnfPackageManager::validate_query_selector(&package)
-    } else {
-        validate_generic()
+    let validation = match state.package_manager.name() {
+        #[cfg(feature = "debian")]
+        "apt" => crate::package_managers::AptPackageManager::validate_query_selector(&package),
+        #[cfg(feature = "fedora")]
+        "dnf" => crate::package_managers::DnfPackageManager::validate_query_selector(&package),
+        _ => crate::core::security::validate_package_name(&package).map_err(anyhow::Error::from),
     };
-    #[cfg(not(feature = "fedora"))]
-    let validation = validate_generic();
     if let Err(e) = validation {
         return validation_error(id, format!("Invalid package name: {e}"));
     }
@@ -103,7 +100,9 @@ pub(super) async fn handle_info(
                 licenses: Vec::new(),
                 source: WirePackageSource::Official,
             });
-            if cache_info {
+            // A native :arch alias resolves to a bare name. Its reduced backend
+            // response must not replace the full repository record under that key.
+            if cache_info && (state.package_manager.name() != "apt" || detailed.name == package) {
                 state.with_current_index(&index, || {
                     state.cache.insert_info_arc(Arc::clone(&detailed));
                 });

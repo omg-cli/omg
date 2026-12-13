@@ -1393,6 +1393,35 @@ async fn dnf_info_preserves_native_errors_and_misses_over_index() -> anyhow::Res
     Ok(())
 }
 
+#[cfg(feature = "debian")]
+#[tokio::test]
+async fn apt_architecture_alias_keeps_the_full_repository_record() -> anyhow::Result<()> {
+    let native = crate::core::Package {
+        description: "Backend summary".into(),
+        ..installed_info("bash", "5.3")
+    };
+    let (_directory, state) = info_selection_state(
+        "apt",
+        &[("bash", "5.3", "Repository metadata")],
+        [("bash:amd64", InfoReply::Found(native))],
+    )?;
+    for (query, expected) in [
+        ("bash:amd64", "Backend summary"),
+        ("bash", "Repository metadata"),
+    ] {
+        let Response::Success {
+            result: ResponseResult::Info(info),
+            ..
+        } = handle_info(Arc::clone(&state), 1, query.into()).await
+        else {
+            panic!("expected APT metadata for {query}");
+        };
+        assert_eq!(info.name, "bash");
+        assert_eq!(info.description, expected);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn non_dnf_info_retains_index_and_cache_fast_paths() -> anyhow::Result<()> {
     for backend_name in ["pacman", "apt", "brew"] {

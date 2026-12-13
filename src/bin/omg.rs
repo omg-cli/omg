@@ -178,8 +178,9 @@ fn main() {
         Err(error) => finish(Err(error)),
     }
 
-    let info_fast_result = fast::try_fast_info(&args);
-    if info_fast_result == Some(true) {
+    // None delegates to clap. Some(false) selects the direct backend fallback.
+    let fast_result = fast::try_fast_search(&args).or_else(|| fast::try_fast_info(&args));
+    if fast_result == Some(true) {
         finish(Ok(()));
     }
 
@@ -187,7 +188,7 @@ fn main() {
         .enable_all()
         .build();
     let result = match runtime {
-        Ok(runtime) => runtime.block_on(async_main(args, info_fast_result == Some(false))),
+        Ok(runtime) => runtime.block_on(async_main(args, fast_result == Some(false))),
         Err(error) => Err(anyhow::Error::new(error).context("Failed to initialize async runtime")),
     };
 
@@ -233,7 +234,7 @@ fn complete_audit(operation: Result<()>, audit: Result<()>) -> Result<()> {
     }
 }
 
-async fn async_main(args: Vec<String>, info_fast_missed: bool) -> Result<()> {
+async fn async_main(args: Vec<String>, fast_missed: bool) -> Result<()> {
     // Record startup time for telemetry
     omg_lib::core::telemetry::record_startup_time();
 
@@ -319,7 +320,7 @@ async fn async_main(args: Vec<String>, info_fast_missed: bool) -> Result<()> {
 
     let ctx = omg_lib::cli::CliContext { json: cli.json };
 
-    let result = dispatch::dispatch_command(&cli.command, &ctx, info_fast_missed).await;
+    let result = dispatch::dispatch_command(&cli.command, &ctx, fast_missed).await;
     if allow_telemetry {
         finish_command_telemetry(cmd_start, command_name(&cli.command), result.is_ok()).await;
     }
@@ -408,9 +409,8 @@ fn validate_package_security(command: &Commands) -> Result<()> {
             }
             omg_lib::core::security::validate_package_names(packages)?;
         }
-        Commands::Info { package }
-        | Commands::Why { package, .. }
-        | Commands::Blame { package } => {
+        Commands::Info { package } => omg_lib::cli::packages::validate_info_selector(package)?,
+        Commands::Why { package, .. } | Commands::Blame { package } => {
             #[cfg(feature = "fedora")]
             if omg_lib::package_managers::resolve_backend()?
                 == omg_lib::package_managers::Backend::Fedora

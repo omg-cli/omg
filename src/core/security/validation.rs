@@ -131,7 +131,7 @@ pub fn validate_debian_package_specs(specs: &[String]) -> Result<(), ValidationE
     Ok(())
 }
 
-fn validate_debian_package_selector(name: &str) -> Result<(), ValidationError> {
+pub(crate) fn validate_debian_package_selector(name: &str) -> Result<(), ValidationError> {
     if name.len() > MAX_PACKAGE_NAME_LENGTH {
         return Err(ValidationError::PackageNameTooLong {
             max: MAX_PACKAGE_NAME_LENGTH,

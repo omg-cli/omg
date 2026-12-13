@@ -307,19 +307,19 @@ pub(super) fn try_fast_explicit_count(args: &[String]) -> bool {
 ///
 /// Handles: `omg search <query>`, `omg s <query>`, `omg search <query> --no-aur`
 /// Falls through to the async path for `--detailed` or `--json`.
-fn try_fast_search(args: &[String]) -> bool {
+pub(super) fn try_fast_search(args: &[String]) -> Option<bool> {
     if has_help_flag(args) {
-        return false;
+        return None;
     }
 
     // Need at least: ["omg", "search", "<query>"]
     if args.len() < 3 {
-        return false;
+        return None;
     }
 
     let cmd = &args[1];
     if cmd != "search" && cmd != "s" {
-        return false;
+        return None;
     }
 
     // Find query (first non-flag arg after the command) and parse flags
@@ -335,27 +335,18 @@ fn try_fast_search(args: &[String]) -> bool {
             "--limit" if !saw_limit => {
                 saw_limit = true;
                 i += 1;
-                if i >= args.len() {
-                    return false;
-                }
-                let Some(parsed) = parse_fast_limit(&args[i]) else {
-                    return false;
-                };
-                limit = parsed;
+                limit = parse_fast_limit(args.get(i)?)?;
             }
             s if s.starts_with("--limit=") && !saw_limit => {
                 saw_limit = true;
-                let Some(parsed) = parse_fast_limit(&s["--limit=".len()..]) else {
-                    return false;
-                };
-                limit = parsed;
+                limit = parse_fast_limit(&s["--limit=".len()..])?;
             }
             // Any other flag means this search needs the full async path
-            s if s.starts_with('-') => return false,
+            s if s.starts_with('-') => return None,
             s => {
                 if query.is_some() {
                     // Multiple positional args — not a simple search
-                    return false;
+                    return None;
                 }
                 query = Some(s);
             }
@@ -363,17 +354,11 @@ fn try_fast_search(args: &[String]) -> bool {
         i += 1;
     }
 
-    let Some(query) = query else {
-        return false;
-    };
-
-    match packages::search_sync_cli_with_limit(query, false, no_aur, limit) {
-        Ok(handled) => handled,
-        Err(error) => {
-            tracing::debug!("Fast search path failed, deferring to async path: {error}");
-            false
-        }
-    }
+    packages::search_sync_cli_with_limit(query?, false, no_aur, limit)
+        .inspect_err(|error| {
+            tracing::debug!("Fast search failed, deferring to async path: {error}");
+        })
+        .ok()
 }
 
 /// Ultra-fast path for simple info
@@ -568,7 +553,6 @@ pub(super) fn try_fast_paths(args: &[String]) -> Result<bool> {
 
     if try_fast_counter(args)?
         || try_fast_explicit_count(args)
-        || try_fast_search(args)
         || try_fast_which(args)
         || try_fast_list(args)?
         || try_fast_status(args)

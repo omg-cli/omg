@@ -13,6 +13,20 @@ use anyhow::Result;
 
 pub(crate) use crate::core::packages::search::validate_search_query;
 
+// Name-only daemon catalogs cannot distinguish native aliases from missing siblings.
+pub(super) fn requires_apt_lookup(backend: crate::package_managers::Backend, query: &str) -> bool {
+    #[cfg(feature = "debian")]
+    {
+        backend == crate::package_managers::Backend::Debian
+            && crate::package_managers::apt::is_qualified_query(query)
+    }
+    #[cfg(not(feature = "debian"))]
+    {
+        let _ = (backend, query);
+        false
+    }
+}
+
 pub(crate) const fn dnf_search_label(
     backend: crate::package_managers::Backend,
 ) -> Option<&'static str> {

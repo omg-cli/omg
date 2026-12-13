@@ -65,6 +65,13 @@ pub fn wait_for_daemon_ready(
     false
 }
 
+pub(crate) fn retryable_connect_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
+    )
+}
+
 /// Create a new sync connection to the daemon at a specific socket path.
 fn connect_sync_stream_at(
     socket_path: &std::path::Path,
@@ -169,11 +176,7 @@ impl DaemonClient {
                     });
                 }
                 Err(e) => {
-                    let retryable = matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
-                    );
-                    if !retryable || attempt >= MAX_CONNECT_RETRIES {
+                    if !retryable_connect_error(&e) || attempt >= MAX_CONNECT_RETRIES {
                         let suffix = if attempt >= MAX_CONNECT_RETRIES {
                             " after retries"
                         } else {

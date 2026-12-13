@@ -219,7 +219,7 @@ mod apt_integration {
     }
 
     #[cfg(feature = "debian")]
-    pub(super) fn native_info(args: &[&str]) -> std::process::Output {
+    pub(super) fn native_cli() -> &'static std::path::Path {
         let executable = assert_cmd::cargo::cargo_bin!("omg");
         if let Some(expected) = std::env::var_os("OMG_CONTRACT_EXPECTED_CLI") {
             assert_eq!(
@@ -228,11 +228,17 @@ mod apt_integration {
                 "native info executable differs from admitted receipt subject"
             );
         }
-        let output = std::process::Command::new(executable)
+        executable
+    }
+
+    #[cfg(feature = "debian")]
+    pub(super) fn native_info(args: &[&str]) -> std::process::Output {
+        let output = std::process::Command::new(native_cli())
             .args(args)
             .env_remove("OMG_TEST_MODE")
             .env_remove("OMG_TEST_DISTRO")
             .env("OMG_DISABLE_DAEMON", "1")
+            .env("OMG_NO_UPDATE_CHECK", "1")
             .env("OMG_DISABLE_TELEMETRY", "1")
             .env("NO_COLOR", "1")
             .output()
@@ -381,6 +387,29 @@ mod apt_integration {
     #[test]
     fn test_info_package_details() {
         assert_indexing_only_refusal(&["info", "dpkg"]);
+    }
+
+    #[cfg(feature = "debian")]
+    pub(super) fn native_apt_selector() -> String {
+        let arch = std::process::Command::new("dpkg")
+            .arg("--print-architecture")
+            .output()
+            .expect("query dpkg architecture");
+        assert!(arch.status.success());
+        format!("apt:{}", String::from_utf8(arch.stdout).unwrap().trim())
+    }
+
+    #[cfg(feature = "debian")]
+    #[test]
+    fn test_native_architecture_selectors() {
+        let output = native_info(&["search", "apt:absentarch", "--json"]);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        let output = native_info(&["info", &native_apt_selector(), "--json"]);
+        let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(row["name"], "apt");
+        assert_eq!(row["installed"], true);
+        assert_eq!(row["version"], native_candidate("apt"));
     }
 
     #[cfg(feature = "debian")]

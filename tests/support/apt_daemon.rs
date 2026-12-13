@@ -8,6 +8,15 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
+// The CLI deliberately ignores socket path overrides when elevated.
+fn private_socket_available() -> bool {
+    if omg_lib::core::is_root() {
+        eprintln!("skipping private daemon fixture as root, run as an ordinary user");
+        return false;
+    }
+    true
+}
+
 async fn invoke(
     args: &[&str],
     reply: fn(&Request) -> ResponseResult,
@@ -17,7 +26,7 @@ async fn invoke(
         .tempdir_in("/tmp")?;
     let socket = dir.path().join("daemon.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
-    let mut command = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("omg"));
+    let mut command = tokio::process::Command::new(super::apt_integration::native_cli());
     command
         .args(args)
         .kill_on_drop(true)
@@ -26,6 +35,7 @@ async fn invoke(
         .env_remove("OMG_DISABLE_DAEMON")
         .env("OMG_SOCKET_PATH", &socket)
         .env("OMG_DISABLE_TELEMETRY", "1")
+        .env("OMG_NO_UPDATE_CHECK", "1")
         .env("NO_COLOR", "1");
     let output = command.output();
     tokio::pin!(output);
@@ -57,6 +67,9 @@ async fn invoke(
 
 #[tokio::test]
 async fn explicit_rejects_a_count_in_place_of_a_list() -> Result<()> {
+    if !private_socket_available() {
+        return Ok(());
+    }
     let args = ["explicit", "--json"];
     let (output, requests) = invoke(&args, |_| ResponseResult::ExplicitCount(usize::MAX)).await?;
     assert!(matches!(requests.as_slice(), [Request::Explicit { .. }]));
@@ -69,6 +82,9 @@ async fn explicit_rejects_a_count_in_place_of_a_list() -> Result<()> {
 
 #[tokio::test]
 async fn explicit_count_rejects_a_list_in_place_of_a_count() -> Result<()> {
+    if !private_socket_available() {
+        return Ok(());
+    }
     let args = ["explicit", "--count", "--json"];
     let (output, requests) = invoke(&args, |_| {
         ResponseResult::Explicit(ExplicitResult {
@@ -89,6 +105,9 @@ async fn explicit_count_rejects_a_list_in_place_of_a_count() -> Result<()> {
 
 #[tokio::test]
 async fn failed_fast_search_goes_directly_to_the_package_manager() -> Result<()> {
+    if !private_socket_available() {
+        return Ok(());
+    }
     let args = ["search", "apt", "--no-aur", "--limit", "1"];
     let (output, requests) = invoke(&args, |_| ResponseResult::ExplicitCount(0)).await?;
     assert_eq!(requests.len(), 1, "{requests:?}");
@@ -104,6 +123,9 @@ async fn failed_fast_search_goes_directly_to_the_package_manager() -> Result<()>
 
 #[tokio::test]
 async fn json_search_still_contacts_the_daemon_once() -> Result<()> {
+    if !private_socket_available() {
+        return Ok(());
+    }
     let (output, requests) = invoke(&["search", "apt", "--json"], |_| {
         ResponseResult::Search(SearchResult {
             packages: vec![],
@@ -118,11 +140,10 @@ async fn json_search_still_contacts_the_daemon_once() -> Result<()> {
 
 #[tokio::test]
 async fn qualified_search_does_not_depend_on_a_bare_name_catalog() -> Result<()> {
-    let arch = std::process::Command::new("dpkg")
-        .arg("--print-architecture")
-        .output()?;
-    assert!(arch.status.success());
-    let query = format!("apt:{}", String::from_utf8(arch.stdout)?.trim());
+    if !private_socket_available() {
+        return Ok(());
+    }
+    let query = super::apt_integration::native_apt_selector();
     for mode in ["--json", "--no-aur"] {
         let (output, requests) = invoke(&["search", &query, mode], |_| {
             ResponseResult::Search(SearchResult {
@@ -145,5 +166,13 @@ async fn qualified_search_does_not_depend_on_a_bare_name_catalog() -> Result<()>
             );
         }
     }
+    let (output, requests) = invoke(&["info", &query, "--json"], |_| {
+        ResponseResult::ExplicitCount(0)
+    })
+    .await?;
+    assert!(requests.is_empty(), "{requests:?}");
+    let row: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(row["installed"], true);
+    assert_eq!(row["name"], "apt");
     Ok(())
 }
