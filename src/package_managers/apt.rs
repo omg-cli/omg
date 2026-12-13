@@ -1526,7 +1526,37 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn concurrent_native_status_queries_preserve_consistent_counts() {
+    fn concurrent_native_status_queries_preserve_consistent_counts() -> anyhow::Result<()> {
+        if crate::core::testing::run_isolated_test_with_timeout(
+            "package_managers::apt::tests::concurrent_native_status_queries_preserve_consistent_counts",
+            std::time::Duration::from_secs(120),
+        ) {
+            return Ok(());
+        }
+
+        // libapt configuration is process-global. Keep all 32 reads on the same
+        // real inventory even when another process refreshes the host database.
+        let directory = tempfile::tempdir()?;
+        let config = rust_apt::config::Config::new();
+        let source = config.file("Dir::State::status", "/var/lib/dpkg/status");
+        let status = directory.path().join("status");
+        std::fs::copy(source, &status)?;
+        config.set("Dir::State::status", status.to_str().unwrap());
+        let states = directory.path().join("extended_states");
+        let source = config.file(
+            "Dir::State::extended_states",
+            "/var/lib/apt/extended_states",
+        );
+        match std::fs::copy(source, &states) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(&states, "")?
+            }
+            Err(error) => return Err(error.into()),
+        }
+        config.set("Dir::State::extended_states", states.to_str().unwrap());
+        let cache = directory.path().join("pkgcache.bin");
+        config.set("Dir::Cache::pkgcache", cache.to_str().unwrap());
         let expected = super::get_system_status().expect("baseline native APT status");
         assert!(
             expected.0 > 0,
@@ -1552,6 +1582,7 @@ mod tests {
                 handle.join().expect("native APT query worker");
             }
         });
+        Ok(())
     }
 
     #[test]
