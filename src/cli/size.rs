@@ -44,7 +44,7 @@ pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
     if crate::core::env::distro::is_debian_like() {
         let cmd = if let Some(package) = tree {
-            show_package_tree_debian(package)?
+            show_package_tree_debian(package, limit)?
         } else {
             show_top_packages_debian(limit)?
         };
@@ -55,7 +55,7 @@ pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
     #[cfg(feature = "arch")]
     {
         let cmd = if let Some(package) = tree {
-            show_package_tree(package)?
+            show_package_tree(package, limit)?
         } else {
             show_top_packages(limit)?
         };
@@ -98,11 +98,7 @@ async fn show_sizes_fedora(tree: Option<&str>, limit: usize) -> Result<Cmd<()>> 
         )
     };
     packages.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    let total = packages.iter().try_fold(0_i64, |total, (_, size)| {
-        total
-            .checked_add(*size)
-            .ok_or_else(|| anyhow::anyhow!("Installed package size total overflow"))
-    })?;
+    let total = size_total(0, &packages)?;
     let mut commands = if let Some(description) = root_description {
         vec![
             Cmd::header("Installed Requirement Providers", description),
@@ -143,7 +139,7 @@ fn show_top_packages(limit: usize) -> Result<Cmd<()>> {
 
     packages.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
 
-    let total: i64 = packages.iter().map(|(_, s)| s).sum();
+    let total = size_total(0, &packages)?;
 
     let mut commands = vec![
         Cmd::header("Disk Usage Analysis", "by installed size"),
@@ -175,87 +171,80 @@ fn show_top_packages(limit: usize) -> Result<Cmd<()>> {
 }
 
 #[cfg(feature = "arch")]
-fn show_package_tree(package: &str) -> Result<Cmd<()>> {
-    use crate::cli::components::Components;
-    use std::collections::HashSet;
-
+fn show_package_tree(package: &str, limit: usize) -> Result<Cmd<()>> {
     let handle = crate::cli::open_local_alpm()?;
-
     let localdb = handle.localdb();
-
     let pkg = localdb
         .pkg(package)
         .map_err(|_| anyhow::anyhow!("Package '{package}' not installed"))?;
-
-    let pkg_size = pkg.isize();
-
-    // Get dependencies and their sizes
-    let mut visited = HashSet::new();
-    visited.insert(package.to_string());
-
-    let mut dep_sizes: Vec<(String, i64)> = Vec::new();
-    let mut total_dep_size: i64 = 0;
-
-    for dep in pkg.depends() {
-        let Some(dep_pkg) = localdb.pkgs().find_satisfier(dep.to_string()) else {
-            continue;
-        };
-        if !visited.insert(dep_pkg.name().to_string()) {
-            continue;
+    let mut dependencies = Vec::new();
+    for dependency in pkg.depends() {
+        if let Some(provider) = localdb.pkgs().find_satisfier(dependency.to_string()) {
+            dependencies.push((provider.name().to_string(), provider.isize()));
         }
-        let size = dep_pkg.isize();
-        dep_sizes.push((dep_pkg.name().to_string(), size));
-        total_dep_size += size;
     }
+    package_tree_report(package, pkg.isize(), &dependencies, limit)
+}
 
-    dep_sizes.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
+fn package_tree_report(
+    package: &str,
+    size: i64,
+    dependencies: &[(String, i64)],
+    limit: usize,
+) -> Result<Cmd<()>> {
+    use crate::cli::components::Components;
+    use crate::cli::tea::{StyledTextConfig, TextStyle};
+    use std::collections::HashSet;
 
-    let mut commands = vec![Cmd::header("Package Size Tree", package), Cmd::spacer()];
-
-    // Package info
-    commands.push(Components::kv_list(
-        Some("Package Size"),
-        vec![
-            (package, format_size(pkg_size)),
-            ("Type", "installed package".to_string()),
-        ],
-    ));
-
-    // Dependencies
-    if !dep_sizes.is_empty() {
-        let dep_content: Vec<String> = dep_sizes
+    // Multiple requirements can resolve to the same installed package.
+    let mut seen = HashSet::from([package]);
+    let mut unique = Vec::new();
+    for (name, bytes) in dependencies {
+        if seen.insert(name.as_str()) {
+            unique.push((name.as_str(), *bytes));
+        }
+    }
+    let total = size_total(size, &unique)?;
+    unique.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    let mut commands = vec![
+        Cmd::header("Package Size Tree", package),
+        Cmd::spacer(),
+        Components::kv_list(
+            Some("Package Size"),
+            vec![
+                (package, format_size(size)),
+                ("Type", "installed package".to_string()),
+            ],
+        ),
+    ];
+    if !unique.is_empty() {
+        let rows = unique
             .iter()
-            .take(10)
-            .map(|(name, size)| format!("├─ {} {}", name, format_size(*size)))
+            .take(limit)
+            .map(|(name, bytes)| format!("├─ {name} {}", format_size(*bytes)))
             .collect();
-
         commands.push(Cmd::spacer());
         commands.push(Cmd::card(
-            format!("Dependencies ({} total)", dep_sizes.len()),
-            dep_content,
+            format!("Dependencies ({} total)", unique.len()),
+            rows,
         ));
-
-        if dep_sizes.len() > 10 {
-            use crate::cli::tea::{StyledTextConfig, TextStyle};
+        if unique.len() > limit {
             commands.push(Cmd::styled_text(StyledTextConfig {
-                text: format!("... and {} more dependencies", dep_sizes.len() - 10),
+                text: format!("... and {} more dependencies", unique.len() - limit),
                 style: TextStyle::Muted,
             }));
         }
     }
-
-    // Total footprint
-    let total = pkg_size + total_dep_size;
     commands.push(Cmd::spacer());
     commands.push(Components::kv_list(
         Some("Total Footprint"),
         vec![
-            ("Combined Total", &format_size(total)),
-            ("Package Size", &format_size(pkg_size)),
-            ("Dependencies", &format_size(total_dep_size)),
+            ("Combined Total", format_size(total)),
+            ("Package Size", format_size(size)),
+            ("Dependencies", format_size(total - size)),
         ],
     ));
-
     Ok(Cmd::batch(commands))
 }
 
@@ -289,7 +278,7 @@ fn show_top_packages_debian(limit: usize) -> Result<Cmd<()>> {
 
     packages.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
 
-    let total = debian_size_total(0, &packages)?;
+    let total = size_total(0, &packages)?;
 
     Ok(Cmd::batch(vec![
         Cmd::header("Disk Usage Analysis", "by installed size"),
@@ -310,56 +299,18 @@ fn show_top_packages_debian(limit: usize) -> Result<Cmd<()>> {
 }
 
 #[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn show_package_tree_debian(package: &str) -> Result<Cmd<()>> {
-    use crate::cli::components::Components;
-    use crate::package_managers::debian_db;
-
-    let (size, mut dep_sizes) = debian_db::package_size_tree(package)?;
-    dep_sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-    let total = debian_size_total(size, &dep_sizes)?;
-    let total_deps = total - size;
-
-    let mut commands = vec![
-        Cmd::header("Package Size Tree", package),
-        Cmd::spacer(),
-        Components::kv_list(
-            Some("Package Size"),
-            vec![
-                (package, format_size(size)),
-                ("Type", "installed package".to_string()),
-            ],
-        ),
-    ];
-
-    if !dep_sizes.is_empty() {
-        let dep_content: Vec<String> = dep_sizes
-            .iter()
-            .take(10)
-            .map(|(name, dep_size)| format!("├─ {} {}", name, format_size(*dep_size)))
-            .collect();
-
-        commands.push(Cmd::spacer());
-        commands.push(Cmd::card(
-            format!("Dependencies ({} total)", dep_sizes.len()),
-            dep_content,
-        ));
-    }
-
-    commands.push(Cmd::spacer());
-    commands.push(Components::kv_list(
-        Some("Total Footprint"),
-        vec![
-            ("Combined Total", &format_size(total)),
-            ("Package Size", &format_size(size)),
-            ("Dependencies", &format_size(total_deps)),
-        ],
-    ));
-
-    Ok(Cmd::batch(commands))
+fn show_package_tree_debian(package: &str, limit: usize) -> Result<Cmd<()>> {
+    let (size, dependencies) = crate::package_managers::debian_db::package_size_tree(package)?;
+    package_tree_report(package, size, &dependencies, limit)
 }
 
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn debian_size_total(initial: i64, packages: &[(String, i64)]) -> Result<i64> {
+#[cfg(any(
+    feature = "arch",
+    feature = "debian",
+    feature = "debian-pure",
+    feature = "fedora"
+))]
+fn size_total<T>(initial: i64, packages: &[(T, i64)]) -> Result<i64> {
     packages.iter().try_fold(initial, |total, (_, size)| {
         total
             .checked_add(*size)
@@ -434,6 +385,23 @@ mod tests {
 
     #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
     #[test]
+    fn tree_can_show_more_than_ten_dependencies() -> Result<()> {
+        use crate::cli::tea::View;
+
+        let deps: Vec<_> = (1..=11).map(|i| (format!("lib{i}"), i * 1024)).collect();
+        let Cmd::Batch(commands) = package_tree_report("app", 1024, &deps, 20)? else {
+            panic!("expected a size report");
+        };
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            Cmd::View(View::Card(title, rows))
+                if title == "Dependencies (11 total)" && rows.len() == 11 && rows[10] == "├─ lib1 1 KB"
+        )));
+        Ok(())
+    }
+
+    #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
+    #[test]
     fn tree_limits_rows_without_changing_unique_package_totals() -> Result<()> {
         use crate::cli::tea::View;
         let deps = [
@@ -475,9 +443,9 @@ mod tests {
     fn debian_size_total_checks_the_root_and_dependencies() -> Result<()> {
         let large = i64::MAX - 1023;
         let dep = ("lib".to_owned(), 1024);
-        assert_eq!(debian_size_total(2048, std::slice::from_ref(&dep))?, 3072);
-        assert!(debian_size_total(large, std::slice::from_ref(&dep)).is_err());
-        assert!(debian_size_total(0, &[("root".to_owned(), large), dep]).is_err());
+        assert_eq!(size_total(2048, std::slice::from_ref(&dep))?, 3072);
+        assert!(size_total(large, std::slice::from_ref(&dep)).is_err());
+        assert!(size_total(0, &[("root".to_owned(), large), dep]).is_err());
         Ok(())
     }
 
