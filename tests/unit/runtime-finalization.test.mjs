@@ -4,6 +4,7 @@ import { acknowledgeRuntimeSources } from "../../scripts/sentry-review-input.mjs
 import { runtimeServer } from "./fixtures/runtime-server.mjs";
 
 const sha = "a".repeat(40);
+
 const eventId = "b".repeat(32);
 
 async function fixture(change = {}, persist = true) {
@@ -14,6 +15,7 @@ async function fixture(change = {}, persist = true) {
         exception: { values: [{ type: "RuntimeError", stacktrace: { frames: [{ filename: "src/value.rs", lineno: 1 }] } }] },
     } } })).status).toBe(202);
     const event = await server.request(new URL(`/sentry/events/789/${eventId}`, server.endpoint), server.token);
+
     const report = { repository: "omg-cli/omg", branch: "main", sha, status: "reviewed", publishRequested: true,
         sourceRange: { kind: "audit", intake: "sentry-runtime" }, formatting: { status: "passed" },
         runtimeEvents: [{ projectId: event.projectId, eventId, bodySha256: event.bodySha256 }],
@@ -23,12 +25,15 @@ async function fixture(change = {}, persist = true) {
                 model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017", publication: "requires-verifier", codeExecutions: 1,
                 sourceToolCalls: 1, readDiff: false, suppliedPaths: ["src/value.rs"], readPaths: ["src/value.rs"] } }],
         candidateOutcomes: [], publications: [], ...change };
+
     if (persist) {
         expect(await server.request(new URL("/review-records/123-1", server.endpoint), server.token,
             JSON.stringify({ repository: "omg-cli/omg", runId: "123", attempt: "1", report }))).toEqual({ stored: true });
         expect(await server.request(new URL("/review-records/123-1", server.endpoint), server.token)).toEqual(report);
     }
+
     const acknowledge = () => acknowledgeRuntimeSources({ ...server, report, runId: "123", attempt: "1" });
+
     return { server, report, acknowledge };
 }
 
@@ -68,6 +73,7 @@ for (const status of ["reviewed", "publication-replay"])
 test("failed publication preserves completed review evidence for replay", async () => {
     const { server, report, acknowledge } = await fixture({ publications: [{ proposal: {} }],
         candidateOutcomes: [{ outcome: "verified-for-publication" }] });
+
     for (const publicationResult of ["failure", "cancelled", "skipped", undefined])
         await expect(reviewFlow.finalizeRuntimeReview({ report, publicationResult, acknowledge })).rejects.toThrow();
     expect(server.requests.filter(({ path }) => path.endsWith("/ack"))).toHaveLength(0);

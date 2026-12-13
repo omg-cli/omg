@@ -12,6 +12,10 @@ import subprocess
 import sys
 import tempfile
 
+FAULT_IDS = ("enospc", "readonly", "fsync-eio", "fsync-kill")
+RECEIPT_LIMIT = 65536
+EXPORT_LIMIT = 1024 * 1024  # The entire guest test volume is 1 MiB.
+
 
 class ProductFailure(Exception):
     """A proven fault exposed a failed integrity or recovery assertion."""
@@ -22,17 +26,104 @@ def command(argv, **kwargs):
 
 
 def validate_receipt(data):
-    expected = {"enospc", "readonly", "fsync-eio", "fsync-kill"}
     if not isinstance(data, dict):
         raise ValueError("invalid storage fault receipt")
+    version = data.get("schema_version")
     rows = data.get("cases", [])
-    if (data.get("schema_version") != 1 or data.get("scope") != "privacy-export-atomic-write"
-            or data.get("complete") is not True or not isinstance(rows, list)
-            or len(rows) != len(expected) or not all(isinstance(row, dict) for row in rows)
-            or {row.get("id") for row in rows} != expected
-            or any(row.get("fault_observed") is not True or row.get("prior_preserved") is not True
-                   or row.get("recovered") is not True for row in rows)):
+    if (type(version) is not int or version != 1 or data.get("scope") != "privacy-export-atomic-write"
+            or data.get("complete") is not True or not isinstance(rows, list) or len(rows) != len(FAULT_IDS)):
         raise ValueError("incomplete storage fault coverage")
+    required = set(FAULT_IDS)
+    cases = []
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] not in required
+                or row.get("fault_observed") is not True or row.get("prior_preserved") is not True
+                or row.get("recovered") is not True):
+            raise ValueError("incomplete storage fault coverage")
+        required.remove(row["id"])
+        cases.append({key: row[key] for key in ("id", "fault_observed", "prior_preserved", "recovered")})
+    return dict(schema_version=version, scope=data["scope"], complete=True, cases=cases)
+
+
+def unique_object(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def reject_constant(value):
+    raise ValueError("invalid JSON constant")
+
+
+def read_regular(path, limit):
+    # Do not block on a FIFO before the descriptor type can be checked.
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    original = path.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise ValueError("storage evidence must be a regular file")
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not os.path.samestat(original, info) or not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("invalid storage evidence")
+        content = stream.read(limit + 1)
+    if len(content) != info.st_size:
+        raise ValueError("storage evidence size changed during read")
+    return content, info
+
+
+def parse_json(content):
+    try:
+        return json.loads(content.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
+    except RecursionError as error:
+        raise ValueError("JSON nesting too deep") from error
+
+
+def read_receipt(path):
+    content, _ = read_regular(path, RECEIPT_LIMIT)
+    return validate_receipt(parse_json(content))
+
+
+def read_export(path, phase):
+    # Missing or invalid output violates the product contract. Other I/O
+    # failures still indicate that the harness could not inspect the result.
+    try:
+        content, info = read_regular(path, EXPORT_LIMIT)
+        data = parse_json(content)
+    except (FileNotFoundError, ValueError) as error:
+        raise ProductFailure(f"{phase}: missing or invalid export") from error
+    if (not isinstance(data, dict) or data.get("scope") != "local"
+            or not isinstance(data.get("local"), dict) or data.get("remote") is not None
+            or not isinstance(data.get("exported_at"), str) or not data["exported_at"]):
+        raise ProductFailure(f"{phase}: invalid local export")
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        raise ProductFailure(f"{phase}: export is not private")
+    return content
+
+
+def cleanup_volume(target, bare, mounted):
+    failure = None
+    if mounted is not None:
+        if not os.path.samestat(target.lstat(), mounted):
+            raise ValueError("refusing to unmount a replaced storage volume")
+        try:
+            command(["umount", str(target)])
+        except (OSError, subprocess.SubprocessError) as error:
+            # A helper can fail or time out after the kernel detached the mount.
+            failure = error
+
+    # A failed mount command can also leave a live mount. Only remove the
+    # original empty directory. rmdir refuses a mount even if the check raced.
+    if not os.path.samestat(target.lstat(), bare):
+        if failure is not None:
+            raise failure
+        raise ValueError("storage volume still mounted or replaced; retaining workspace")
+    target.rmdir()
+    shutil.rmtree(target.parent)
+    if failure is not None:
+        raise failure
 
 
 def run(binary, token):
@@ -52,13 +143,17 @@ def run(binary, token):
     os.chown(root, account.pw_uid, account.pw_gid)
     target = root / "volume"
     target.mkdir()
-    mounted = False
+    bare = target.lstat()
+    mounted = None
     rows = []
     try:
         command(["mount", "-t", "tmpfs", "-o",
                  f"size=1m,mode=0700,uid={account.pw_uid},gid={account.pw_gid},nodev,nosuid,noexec",
                  "omg-storage-faults", str(target)])
-        mounted = True
+        mounted = target.lstat()
+        if os.path.samestat(mounted, bare) or not stat.S_ISDIR(mounted.st_mode):
+            mounted = None
+            raise ValueError("storage volume mount not established")
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "USER": "bench", "LOGNAME": "bench",
                "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
                "XDG_CACHE_HOME": str(root / "cache"), "OMG_DATA_DIR": str(root / "data"),
@@ -75,13 +170,10 @@ def run(binary, token):
         def recovered():
             if export().returncode != 0:
                 raise ProductFailure("export did not recover after fault removal")
-            json.loads(output.read_text())
-            if stat.S_IMODE(output.stat().st_mode) != 0o600:
-                raise ProductFailure("recovered export is not private")
+            return read_export(output, "recovery")
 
-        recovered()
-        for fault in ("enospc", "readonly", "fsync-eio", "fsync-kill"):
-            before = output.read_bytes()
+        before = recovered()
+        for fault in FAULT_IDS:
             trace = root / "sync.trace"
             observed = False
             if fault == "enospc":
@@ -122,18 +214,14 @@ def run(binary, token):
                     observed = observed and "killed by SIGKILL" in text and result.returncode in (-9, 137)
             if not observed:
                 raise ValueError(f"{fault}: fault activation not proven")
-            if result.returncode == 0 or output.read_bytes() != before:
+            if result.returncode == 0 or read_export(output, fault) != before:
                 raise ProductFailure(f"{fault}: fault was active but refusal or prior export integrity failed")
-            recovered()
+            before = recovered()
             rows.append(dict(id=fault, fault_observed=True, prior_preserved=True, recovered=True))
         receipt = dict(schema_version=1, scope="privacy-export-atomic-write", complete=True, cases=rows)
-        validate_receipt(receipt)
-        return receipt
+        return validate_receipt(receipt)
     finally:
-        if mounted:
-            command(["umount", str(target)])
-        # Only this invocation's guest-owned temporary directory is removed.
-        shutil.rmtree(root)
+        cleanup_volume(target, bare, mounted)
 
 
 def main():
@@ -143,9 +231,7 @@ def main():
     parser.add_argument("--receipt", type=Path)
     args = parser.parse_args()
     if args.receipt:
-        if args.receipt.is_symlink() or args.receipt.stat().st_size > 65536:
-            raise ValueError("invalid storage evidence")
-        validate_receipt(json.loads(args.receipt.read_text()))
+        print(json.dumps(read_receipt(args.receipt)))
         return
     if not args.binary or not args.token:
         parser.error("--binary and --token are required inside the guest")

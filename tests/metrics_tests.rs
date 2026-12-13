@@ -85,10 +85,8 @@ async fn test_metrics_collection() {
         panic!("Expected Metrics response, got: {response:?}");
     };
 
-    // handle_request increments requests_total before dispatching
-    // (src/daemon/handlers.rs:259), so the snapshot inside the response MUST
-    // already include the Metrics request itself — exactly one more than the
-    // post-invalid-requests baseline.
+    // handle_request increments requests_total before dispatch. The snapshot
+    // must include the Metrics request itself in addition to the invalid ones.
     assert_eq!(
         snapshot.requests_total,
         after_invalid.requests_total + 1,

@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::core::license::get_machine_id;
+use crate::core::license::{StoredLicense, get_machine_id, load_license};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -125,24 +125,58 @@ pub struct BatchPayload {
     pub machine_id: String,
 }
 
+fn account_fingerprint(account: Option<&StoredLicense>) -> Option<String> {
+    use sha2::Digest as _;
+    let account = account.filter(|stored| stored.is_token_valid())?;
+    Some(hex::encode(sha2::Sha256::digest(account.key.as_bytes()))[..16].to_string())
+}
+
 impl TelemetryPayload {
     /// Create a new telemetry payload
     #[must_use]
     pub fn new(event: TelemetryEvent) -> Self {
-        let license = crate::core::license::load_license();
+        Self::with_identity(
+            event,
+            get_machine_id(),
+            account_fingerprint(load_license().as_ref()),
+        )
+    }
 
+    fn with_identity(
+        event: TelemetryEvent,
+        machine_id: String,
+        license_key: Option<String>,
+    ) -> Self {
         Self {
             event,
             timestamp: jiff::Timestamp::now()
                 .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
                 .to_string(),
-            machine_id: get_machine_id(),
+            machine_id,
             version: env!("CARGO_PKG_VERSION").to_string(),
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-            license_key: license.map(|l| {
-                use sha2::Digest as _;
-                hex::encode(sha2::Sha256::digest(l.key.as_bytes()))[..16].to_string()
-            }),
+            license_key,
+        }
+    }
+}
+
+impl BatchPayload {
+    // Verify the signed account once. An unlink during construction must not
+    // assign different fingerprints to events in the same batch.
+    fn from_events(events: Vec<TelemetryEvent>, account: Option<&StoredLicense>) -> Self {
+        let machine_id = get_machine_id();
+        let fingerprint = account_fingerprint(account);
+        Self {
+            events: events
+                .into_iter()
+                .map(|event| {
+                    TelemetryPayload::with_identity(event, machine_id.clone(), fingerprint.clone())
+                })
+                .collect(),
+            batch_timestamp: jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
+            machine_id,
         }
     }
 }
@@ -262,6 +296,23 @@ fn record_failure() {
     }
 }
 
+// A redirect target can return 200 without accepting the original POST.
+// Only acknowledge the upload on a direct 2xx from the service.
+pub(super) async fn post(endpoint: &str, payload: &(impl Serialize + Sync)) -> Result<()> {
+    let status = super::service_api::client()?
+        .post(endpoint)
+        .json(payload)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await?
+        .status();
+    anyhow::ensure!(
+        status.is_success(),
+        "Telemetry upload rejected (HTTP {status})"
+    );
+    Ok(())
+}
+
 /// Send batched telemetry events with circuit breaker support
 pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
     if !crate::core::telemetry::is_enhanced_telemetry_enabled() || events.is_empty() {
@@ -279,27 +330,14 @@ pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
     // the single-flight slot if this future is cancelled at the await point.
     let _probe_guard = probe_guard;
 
-    let payloads: Vec<TelemetryPayload> = events.into_iter().map(TelemetryPayload::new).collect();
+    // Signature checks may access the persisted clock watermark and its lock.
+    let batch = tokio::task::spawn_blocking(move || {
+        BatchPayload::from_events(events, load_license().as_ref())
+    })
+    .await?;
 
-    let batch = BatchPayload {
-        events: payloads,
-        batch_timestamp: jiff::Timestamp::now()
-            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string(),
-        machine_id: get_machine_id(),
-    };
-
-    let client = crate::core::http::shared_client();
-
-    let response = client
-        .post(super::service_api::CLI_BATCH)
-        .json(&batch)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await;
-
-    match response {
-        Ok(resp) if resp.status().is_success() => {
+    match post(super::service_api::CLI_BATCH, &batch).await {
+        Ok(()) => {
             tracing::debug!(
                 "Telemetry batch sent successfully ({} events)",
                 batch.events.len()
@@ -307,17 +345,54 @@ pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
             record_success();
             Ok(())
         }
-        Ok(resp) => {
-            let status = resp.status();
-            tracing::debug!("Telemetry batch failed with status: {status}");
-            record_failure();
-            anyhow::bail!("Telemetry batch rejected with status {status}")
-        }
         Err(error) => {
             tracing::debug!("Telemetry batch send error: {error}");
             record_failure();
-            Err(error.into())
+            Err(error)
         }
+    }
+}
+
+/// Answer one local POST. A client that follows a redirect would reach a
+/// successful page despite the failed upload.
+#[cfg(test)]
+pub(super) async fn with_upload_response<T>(reply: &str, send: impl AsyncFnOnce(&str) -> T) -> T {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
+    let server = async {
+        for response in [reply, "200 OK"] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+            }
+            if response == reply {
+                assert!(headers.starts_with("POST /upload "));
+            }
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or_default();
+            reader.read_exact(&mut vec![0; length]).await.unwrap();
+            let message =
+                format!("HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            reader
+                .get_mut()
+                .write_all(message.as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    tokio::select! {
+        result = send(&endpoint) => result,
+        () = server => panic!("an upload followed the redirect"),
     }
 }
 
@@ -339,6 +414,35 @@ mod tests {
         assert!(!payload.machine_id.is_empty());
         assert!(!payload.version.is_empty());
         assert!(!payload.platform.is_empty());
+    }
+
+    #[test]
+    fn batch_omits_fingerprints_for_unverified_accounts() {
+        let account = StoredLicense {
+            key: "private-fixture-key".into(),
+            tier: "free".into(),
+            features: Vec::new(),
+            customer: None,
+            expires_at: None,
+            validated_at: 0,
+            token: None,
+            machine_id: None,
+        };
+        let event = TelemetryEvent::Performance(PerformanceEvent {
+            metric_type: "startup".into(),
+            duration_ms: 1,
+        });
+        for stored in [None, Some(&account)] {
+            let batch = BatchPayload::from_events(vec![event.clone(), event.clone()], stored);
+            assert_eq!(batch.events.len(), 2);
+            for payload in &batch.events {
+                assert_eq!(payload.machine_id, batch.machine_id);
+                assert!(payload.license_key.is_none());
+            }
+            let encoded = serde_json::to_string(&batch).unwrap();
+            assert!(!encoded.contains("license_key"));
+            assert!(!encoded.contains(&account.key));
+        }
     }
 
     #[test]

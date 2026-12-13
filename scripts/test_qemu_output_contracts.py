@@ -191,10 +191,36 @@ class NativeRemovalContracts(unittest.TestCase):
                     env=dict(os.environ, QUERY_OUT=record), capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected)
-        identity = subprocess.run(['bash', '-c', self.functions() +
-            '\nnative_installed_identity debian-trixie tree'], capture_output=True, text=True, timeout=10)
+        identity = subprocess.run(['bash', '-c', provider + self.functions() +
+            '\nnative_installed_identity debian-trixie tree'], capture_output=True, text=True,
+            env=dict(os.environ, QUERY_OUT='install ok installed\ttree\tarm64\n'), timeout=10)
         self.assertEqual(identity.returncode, 0, identity.stderr)
-        self.assertEqual(identity.stdout.strip(), 'tree')
+        self.assertEqual(identity.stdout.strip(), 'tree:arm64')
+
+    def test_apt_preview_uses_only_the_exact_installed_build(self):
+        provider = 'dpkg-query() { printf "%s" "$QUERY_OUT"; return "$EXIT_CODE"; }\n'
+        native = 'install ok installed\tjq\tamd64\n'
+        for distro in ('debian', 'debian-trixie', 'ubuntu'):
+            for requested, output, code, expected in (
+                ('jq:amd64', native, 0, 'jq:amd64'),
+                ('jq:i386', native, 0, None),
+                ('jq', native, 0, 'jq:amd64'),
+                ('jq', native.replace('amd64', 'all'), 0, 'jq:all'),
+                ('jq', native.replace('amd64', 'i386'), 0, 'jq:i386'),
+                ('jq', native, 17, None),
+                ('jq', '', 0, None),
+                ('jq', native.replace('jq', 'libjq1'), 0, None),
+                ('jq', native.replace('amd64', 'amd64 '), 0, None),
+                ('jq', native.replace('install ok installed', 'deinstall ok config-files'), 0, None),
+                ('jq', native + native.replace('amd64', 'i386'), 0, None),
+            ):
+                with self.subTest(distro=distro, requested=requested, row=output, code=code):
+                    result = subprocess.run(['bash', '-c', provider + self.functions() +
+                        '\nnative_installed_identity "$1" "$2"', '_', distro, requested],
+                        env=dict(os.environ, QUERY_OUT=output, EXIT_CODE=str(code)),
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected or '')
 
     def test_trixie_transaction_invokes_exact_native_apt_operations(self):
         source = (ROOT / 'scripts/qemu-transactions.sh').read_text(encoding='utf-8')
@@ -219,6 +245,10 @@ class NativeRemovalContracts(unittest.TestCase):
         header = 'The following packages would be removed:\n'
         footer = 'No changes made (dry run)\n'
         cases = [
+            ('jq:amd64', '1.0', '  \u2717 jq:amd64 1.00\n', False),
+            ('jq:amd64', '1.8.1-4', '  \u2717 jq:amd64 1.8.1-4\n', True),
+            ('jq:amd64', '1.8.1-4', '  \u2717 jq:i386 1.8.1-4\n', False),
+            ('jq:amd64', '1.8.1-4', '  \u2717 jq 1.8.1-4\n', False),
             ('bash', '5.3.9-3.fc44', '  ✗ bash 5.3.9-3.fc44\n', True),
             ('bash.x86_64', '5.3.9-3.fc44', '  ✗ bash.x86_64 5.3.9-3.fc44\n', True),
             ('bash.x86_64', '2:5.3.9-3.fc44', '  ✗ bash.x86_64 2:5.3.9-3.fc44\n', True),
@@ -273,8 +303,7 @@ rpm() { printf '%s' "$IDENTITY_OUT"; return "$RPM_EXIT"; }
 """
         cases = [('fedora', 'jq\tx86_64\n', 0, 0, 'jq.x86_64'),
                  ('fedora', 'jq\tnoarch\n', 0, 0, 'jq.noarch'),
-                 ('arch', '', 0, 0, 'jq'), ('debian', '', 0, 0, 'jq'),
-                 ('ubuntu', '', 0, 0, 'jq'),
+                 ('arch', '', 0, 0, 'jq'),
                  ('fedora', '', 0, 1, ''),
                  ('fedora', 'jq\tx86_64\njq\ti686\n', 0, 1, ''),
                  ('fedora', 'bash\tx86_64\n', 0, 1, ''),

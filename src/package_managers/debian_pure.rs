@@ -1,7 +1,8 @@
-//! Pure Rust Debian/Ubuntu package manager backend
+//! Rust indexer for Debian and Ubuntu package data.
 //!
-//! Uses `debian_db` for ultra-fast searches and info, and spawns `apt`
-//! command for transactions. This allows Debian support without C dependencies.
+//! Reads use `debian_db` without linking libapt. List refreshes still use
+//! `apt-get update` to authenticate repositories. The live CLI requires
+//! the `debian` feature for transactions. Mutation code here is test-only.
 
 use std::future::Future;
 use std::pin::Pin;

@@ -77,11 +77,11 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
 
         match client.call(&request) {
             Ok(res) => match res {
-                ResponseResult::ExplicitCount(c) => {
+                ResponseResult::ExplicitCount(c) if count => {
                     print_count(c, json)?;
                     return Ok(());
                 }
-                ResponseResult::Explicit(res) => {
+                ResponseResult::Explicit(res) if !count => {
                     display_explicit_list(res.packages, json)?;
                     return Ok(());
                 }
@@ -89,7 +89,9 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
                 // to the direct backends instead of failing. Enumerated rather
                 // than `_` so a newly added response variant forces this
                 // decision point to be revisited.
-                ResponseResult::Search(_)
+                ResponseResult::ExplicitCount(_)
+                | ResponseResult::Explicit(_)
+                | ResponseResult::Search(_)
                 | ResponseResult::Info(_)
                 | ResponseResult::Status(_)
                 | ResponseResult::SecurityAudit(_)

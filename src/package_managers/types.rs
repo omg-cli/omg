@@ -6,16 +6,21 @@ use std::borrow::Cow;
 pub struct PackageStatus {
     pub total: usize,
     pub explicit: usize,
-    /// The orphan and update counts, in that order, when both were checked.
-    pub maintenance: Option<(usize, usize)>,
+    /// A skipped or unsupported check is distinct from a measured zero.
+    pub orphans: Option<usize>,
+    pub updates: Option<usize>,
 }
 
 impl PackageStatus {
     /// Preserve the zero placeholders for callers of the original count API.
     #[must_use]
     pub fn into_counts(self) -> (usize, usize, usize, usize) {
-        let (orphans, updates) = self.maintenance.unwrap_or_default();
-        (self.total, self.explicit, orphans, updates)
+        (
+            self.total,
+            self.explicit,
+            self.orphans.unwrap_or_default(),
+            self.updates.unwrap_or_default(),
+        )
     }
 }
 
@@ -24,7 +29,8 @@ impl From<(usize, usize, usize, usize)> for PackageStatus {
         Self {
             total,
             explicit,
-            maintenance: Some((orphans, updates)),
+            orphans: Some(orphans),
+            updates: Some(updates),
         }
     }
 }

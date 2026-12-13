@@ -2,34 +2,45 @@ import { describe, expect, test } from "bun:test";
 import { validateImageIdentity } from "./hosted-image-probe.mjs";
 
 const CONFIG = "sha256:1272b61d648725d46531d6c6b49c1610cec3fa2168430ebb2b2487b266c4ea2b";
+
 const MANIFEST = "sha256:95c9a1dcbc052716443f382b4f23766a6af1301d1f41dddc640c0ddbdf597a16";
+
 const OTHER = "sha256:" + "f".repeat(64);
+
 const REFERENCE = "registry.cloudflare.com/f1e95b3e1b502cf366dfc81a863695fa/omg-cloud-ci";
+
 const REPO_DIGESTS = [REFERENCE + "@" + MANIFEST];
+
 const CONTAINERD = 'overlayfs/[["driver-type","io.containerd.snapshotter.v1"]]';
+
 const LEGACY = 'overlay2/[["Backing Filesystem","extfs"]]';
+
 const RAW_JSON = JSON.stringify({
     schemaVersion: 2,
     mediaType: "application/vnd.oci.image.manifest.v1+json",
     config: { mediaType: "application/vnd.oci.image.config.v1+json", digest: CONFIG, size: 123 },
     layers: [],
 });
+
 const RAW = Buffer.from(RAW_JSON, "utf8").toString("base64");
 
 function fixture(backend) {
     const containerd = backend === "containerd";
+
     const image = {
         Id: containerd ? MANIFEST : CONFIG,
         RepoDigests: [...REPO_DIGESTS],
         Os: "linux",
         Architecture: "amd64",
     };
+
     if (containerd) image.Descriptor = {
         mediaType: "application/vnd.oci.image.manifest.v1+json",
         digest: MANIFEST,
         size: 9792,
         annotations: { "config.digest": CONFIG },
     };
+
     return {
         localId: image.Id,
         image,
@@ -47,6 +58,7 @@ function fixture(backend) {
 function changed(backend, mutate) {
     const value = fixture(backend);
     mutate(value);
+
     return value;
 }
 

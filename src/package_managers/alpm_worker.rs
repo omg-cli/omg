@@ -294,7 +294,9 @@ mod tests {
             |version: &str| format!("%NAME%\nwidget\n\n%VERSION%\n{version}\n\n%REASON%\n0\n\n");
         std::fs::write(local.join("widget-1-1/desc"), local_desc("1-1"))?;
         let write_sync = |version: &str| -> anyhow::Result<()> {
-            let content = format!("%NAME%\nwidget\n\n%VERSION%\n{version}\n\n%ARCH%\nx86_64\n\n");
+            let content = format!(
+                "%NAME%\nwidget\n\n%VERSION%\n{version}\n\n%GROUPS%\nfixture-group\n\n%ARCH%\nx86_64\n\n"
+            );
             let encoder = flate2::write::GzEncoder::new(
                 std::fs::File::create(sync.join("core.db.next"))?,
                 flate2::Compression::fast(),
@@ -365,14 +367,22 @@ mod tests {
                 write_sync("3-1")?;
                 assert_update("1-1", "3-1")?;
 
-                std::fs::write(
-                    &config,
-                    "[options]\nSigLevel = Never\nArchitecture = x86_64\nIgnorePkg = widget\n[core]\n",
-                )
-                .expect("private ignore-package configuration is writable");
-                assert!(futures::executor::block_on(worker.list_updates())?.is_empty());
-                std::fs::write(&config, configuration)?;
-                assert_update("1-1", "3-1")?;
+                for filter in [
+                    "IgnorePkg = widget",
+                    "IgnorePkg = wid*",
+                    "IgnoreGroup = fixture-group",
+                ] {
+                    std::fs::write(
+                        &config,
+                        configuration.replace("[core]", &format!("{filter}\n[core]")),
+                    )?;
+                    assert!(
+                        futures::executor::block_on(worker.list_updates())?.is_empty(),
+                        "worker must honor {filter} on reload"
+                    );
+                    std::fs::write(&config, configuration)?;
+                    assert_update("1-1", "3-1")?;
+                }
 
                 std::fs::rename(local.join("widget-1-1"), local.join("widget-2-1"))?;
                 std::fs::write(local.join("widget-2-1/desc"), local_desc("2-1"))?;

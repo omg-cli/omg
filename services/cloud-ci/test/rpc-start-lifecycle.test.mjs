@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { expect, mock, test } from "bun:test";
 
 await Promise.resolve(
@@ -350,12 +351,14 @@ function executionFixture({ pause = false } = {}) {
       commands: {
         async execute(command) {
           submissions.push(`execute:${command}`);
+
           return { exitCode: 0, success: true, stdout: "", stderr: "" };
         },
       },
       processes: {
         async startProcess(command) {
           submissions.push(`startProcess:${command}`);
+
           return { processId: "fixture-process", pid: 1, command };
         },
       },
@@ -369,6 +372,7 @@ function executionFixture({ pause = false } = {}) {
     createProcessFromDTO: (data) => data,
     async executeWithStreaming(command) {
       submissions.push(`executeWithStreaming:${command}`);
+
       return { exitCode: 0, success: true, stdout: "", stderr: "" };
     },
     async resolveExecution() {
@@ -381,6 +385,7 @@ function executionFixture({ pause = false } = {}) {
     },
     assertExecutionAllowed() {
       guardCalls += 1;
+
       if (fenced) throw new Error(sentinel);
     },
   });
@@ -430,6 +435,7 @@ test("actual SDK startProcess released after fencing rejects before process subm
 
 const { RpcSession } =
     await import("../node_modules/capnweb/dist/index-bun.js");
+
 function pair() {
     const mk = () => {
         const l = new Map(),
@@ -460,19 +466,25 @@ function pair() {
                     });
                 },
             };
+
         return s;
     };
+
     const a = mk(),
         b = mk();
+
     a.peer = b;
     b.peer = a;
+
     return [a, b];
 }
+
 function tx(s) {
     const q = [];
     let w, e;
     s.addEventListener("message", (x) => {
-        if (typeof x.data !== "string") return;
+        if (!z.string().safeParse(x.data).success) return;
+
         if (w) {
             const r = w;
             w = null;
@@ -485,19 +497,23 @@ function tx(s) {
     s.addEventListener("error", () => {
         e ??= new Error("WebSocket connection failed.");
     });
+
     return {
         send(m) {
             s.send(m);
         },
         receive() {
             if (q.length) return Promise.resolve(q.shift());
+
             if (e) return Promise.reject(e);
+
             return new Promise((r) => {
                 w = r;
             });
         },
     };
 }
+
 async function open() {
     const h = {
         logger: { debug() {}, info() {}, warn() {}, error() {} },
@@ -517,15 +533,19 @@ async function open() {
         createSandboxClient: () => ({ disconnect() {} }),
         async startContainerForRPC() {},
     };
+
     const c = Sandbox.prototype.createClientForTransport.call(h, "rpc");
     h.client = c;
+
     const [a, b] = pair(),
         started = [];
+
     c.connOptions.stub = {
         async fetch() {
             return { status: 101, webSocket: a };
         },
     };
+
     const session = new RpcSession(tx(b), {
         commands: {
             async execute(cmd) {
@@ -534,17 +554,22 @@ async function open() {
             },
         },
     });
+
     c.stopBusyPoll();
     await c.connect();
+
     return { c, b, started, session };
 }
+
 async function wait(s, n = 1) {
     for (let i = 0; i < 200 && s.length < n; i++)
         await new Promise((r) => setTimeout(r, 5));
     expect(s.length).toBeGreaterThanOrEqual(n);
 }
+
 async function settle(p) {
     let t;
+
     try {
         return await Promise.race([
             p,
@@ -556,19 +581,24 @@ async function settle(p) {
         clearTimeout(t);
     }
 }
+
 async function close(c, b, s) {
     c.stopBusyPoll();
     c.conn?.disconnect();
     s[Symbol.dispose]?.();
     b.close(1000, "cleanup");
 }
+
 test("cause-less close preserves peer metadata on both in-flight calls", async () => {
     const { c, b, started, session } = await open();
+
     try {
         const x = c.commands.execute("tail -c 64 /tmp/ci-step.out"),
             y = c.commands.execute("tail -c 64 /tmp/ci-step.out");
+
         await wait(started, 2);
         b.close(4001, "probe-close");
+
         const [p, q] = await Promise.all([
             settle(
                 x.then(
@@ -583,6 +613,7 @@ test("cause-less close preserves peer metadata on both in-flight calls", async (
                 ),
             ),
         ]);
+
         expect(p.name).toBe("OperationInterruptedError");
         expect(p.code).toBe("OPERATION_INTERRUPTED");
         expect(p.context).toEqual({
@@ -600,18 +631,22 @@ test("cause-less close preserves peer metadata on both in-flight calls", async (
         await close(c, b, session);
     }
 });
+
 test("invalid close code is dropped while peer kind survives", async () => {
     const { c, b, started, session } = await open();
+
     try {
         const p = c.commands.execute("tail -c 64 /tmp/ci-step.out");
         await wait(started);
         b.close(6000, "probe-close");
+
         const e = await settle(
             p.then(
                 () => null,
                 (v) => v,
             ),
         );
+
         expect(e.context.kind).toBe("peer_closed");
         expect(e.context.reason).toBe("transport_disposed");
         expect(e.context.retryable).toBe(false);
@@ -623,15 +658,18 @@ test("invalid close code is dropped while peer kind survives", async () => {
 
 test("socket errors preserve structured identity on both pending calls", async () => {
   const { c, b, started, session } = await open();
+
   try {
     const first = c.commands.execute("tail -c 64 /tmp/ci-step.out");
     const second = c.commands.execute("tail -c 64 /tmp/ci-step.err");
     await wait(started, 2);
     b.peer.deliver("error", {});
+
     const failures = await Promise.all([
       settle(first.then(() => null, (error) => error)),
       settle(second.then(() => null, (error) => error)),
     ]);
+
     for (const failure of failures) {
       expect(failure.code).toBe("OPERATION_INTERRUPTED");
       expect(failure.context).toEqual({
@@ -639,6 +677,7 @@ test("socket errors preserve structured identity on both pending calls", async (
         admitted: true, retryable: false, kind: "connection_failed",
       });
     }
+
     expect(c.conn).toBeNull();
   } finally {
     await close(c, b, session);

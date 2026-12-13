@@ -14,8 +14,10 @@ export function coderNoRepairDiagnostic(response,request) {
         id:Schema.Literal(operationIdentity(request)),status:Schema.Literal("done"),
         diagnosisHistory:Schema.Array(Schema.Struct({id:Schema.String,text:Schema.Array(Schema.String)})),
     }))({id:response.id,status:response.status,diagnosisHistory:response.diagnosisHistory});
+
     const conclusion=history.diagnosisHistory.map(message=>message.text.join("\n")).filter(text=>text.trim()).at(-1);
     const omitted=conclusion!==undefined&&Buffer.byteLength(conclusion,"utf8")>8000;
+
     return {operationId:history.id,scope:"Unverified agent conclusion, not test or repair proof",
         agentConclusion:omitted?null:conclusion??null,
         omissionReason:omitted?"Complete message exceeds the 8000-byte diagnostic summary budget; opt-in history retains it":null};
@@ -81,6 +83,7 @@ export function admitCoderResult(response, request, policy) {
         const digest = audit.proposalSha256;
         const id = `cl-${request.runId}-${request.attempt}-${request.sha}-ta-${digest.slice(0,16)}`;
         const continuationId = `cv-${request.runId}-${request.attempt}-${request.sha}-${digest.slice(0,16)}`;
+
         if (state.testAudit.proposalSha256 !== digest ||
             response.initialOperation?.operationId !== response.id || !["done","unanswered"].includes(response.initialOperation?.status) ||
             response.continuation?.operationId !== continuationId || response.continuation.parentOperationId !== response.id ||
@@ -90,13 +93,18 @@ export function admitCoderResult(response, request, policy) {
             state.verificationJob?.id !== id || state.verificationJob.proposalSha256 !== digest ||
             state.verificationJob.sessionId !== state.sessionId || state.verificationJob.continuationId !== continuationId)
             throw new Error("Existing-test audit lacks its exact completed verification continuation.");
+
         if (state.verificationJob.status === "failed")
             throw new Error(`Existing-test audit verification failed for the exact proposal: ${state.verificationJob.reason}`);
+
         if (state.verificationJob.status !== "verified" || state.verification?.proposalSha256 !== digest || state.verification.id !== id)
             throw new Error("Existing-test audit lacks its exact completed verification continuation.");
+
         return {...audit,readPaths:[...new Set(state.reads.map(read=>read.path))]};
     }
+
     if (request.testAuditTask && state.proposal) throw new Error("Existing-test task cannot export a production repair.");
+
     if (!state.proposal) return null;
     const adapted = state.proposal;
     const digest = proposalDigest(adapted.proposal);
@@ -113,6 +121,7 @@ export function admitCoderResult(response, request, policy) {
     const continuation = response.continuation;
     const job = state.verificationJob;
     const verificationId = `cl-${request.runId}-${request.attempt}-${request.sha}-v-${digest.slice(0, 16)}`;
+
     if (
         response.initialOperation?.operationId !== response.id ||
         !["done", "unanswered"].includes(response.initialOperation?.status) ||
@@ -130,8 +139,10 @@ export function admitCoderResult(response, request, policy) {
         throw new Error(
             "Coding verification continuation was not completed for the original session.",
         );
+
     if (job.status === "failed")
         throw new Error(`Coding verification failed for the exact proposal: ${job.reason}`);
+
     if (
         job.status !== "verified" ||
         state.verification?.proposalSha256 !== digest ||

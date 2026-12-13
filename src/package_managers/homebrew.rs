@@ -32,7 +32,7 @@ use tokio::fs;
 use crate::core::{Package, PackageSource};
 use crate::package_managers::{
     PackageManager,
-    types::{UpdateInfo, parse_version_or_zero},
+    types::{PackageStatus, UpdateInfo, parse_version_or_zero},
 };
 
 /// Homebrew installation prefix (ARM Macs)
@@ -1273,17 +1273,33 @@ impl PackageManager for HomebrewPackageManager {
 
     fn get_status(
         &self,
-        _fast: bool,
+        fast: bool,
     ) -> Pin<Box<dyn Future<Output = Result<(usize, usize, usize, usize)>> + Send + '_>> {
         Box::pin(async move {
-            let (total, explicit, orphans) = self.inventory_counts().await?;
+            self.get_status_details(fast)
+                .await
+                .map(PackageStatus::into_counts)
+        })
+    }
+
+    fn get_status_details(
+        &self,
+        _fast: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<PackageStatus>> + Send + '_>> {
+        Box::pin(async move {
+            let (total, explicit, _) = self.inventory_counts().await?;
             let updates = self
                 .list_updates()
                 .await
                 .context("Homebrew update count unavailable")?
                 .len();
 
-            Ok((total, explicit, orphans, updates))
+            Ok(PackageStatus {
+                total,
+                explicit,
+                orphans: None,
+                updates: Some(updates),
+            })
         })
     }
 
@@ -1323,18 +1339,17 @@ impl PackageManager for HomebrewPackageManager {
                             .get(&pkg.name)
                             .and_then(|&idx| cache.casks[idx].version.clone())
                     });
-                if let Some(available_version) = available_version {
-                    if Self::compare_homebrew_versions(&available_version, &pkg.version)
+                if let Some(available_version) = available_version
+                    && Self::compare_homebrew_versions(&available_version, &pkg.version)
                         == std::cmp::Ordering::Greater
-                    {
-                        updates.push(UpdateInfo {
-                            architecture: None,
-                            name: pkg.name.clone(),
-                            old_version: pkg.version.clone(),
-                            new_version: available_version,
-                            repo: "homebrew".to_string(),
-                        });
-                    }
+                {
+                    updates.push(UpdateInfo {
+                        architecture: None,
+                        name: pkg.name.clone(),
+                        old_version: pkg.version.clone(),
+                        new_version: available_version,
+                        repo: "homebrew".to_string(),
+                    });
                 }
             }
 
@@ -1359,7 +1374,6 @@ mod tests {
     #[tokio::test]
     async fn upgrade_requires_advisory_admission_before_native_mutation() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::process::CommandExt;
         let root = tempfile::tempdir()?;
         if std::env::var_os("OMG_BREW_ADMISSION_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
@@ -1376,7 +1390,6 @@ mod tests {
                 .env("XDG_DATA_HOME", root.path().join("data"))
                 .env_remove("SUDO_USER")
                 .env_remove("DOAS_USER")
-                .process_group(0)
                 .stdin(std::process::Stdio::null())
                 .output()?;
             assert!(
@@ -1387,6 +1400,9 @@ mod tests {
             );
             return Ok(());
         }
+        // Null stdin does not detach /dev/tty. The isolated child must have
+        // no controlling terminal even when Cargo runs from a terminal.
+        nix::unistd::setsid()?;
         std::fs::create_dir_all(root.path().join("bin"))?;
         let executable = root.path().join("bin/brew");
         let marker = root.path().join("mutation-started");
@@ -1815,6 +1831,9 @@ mod tests {
         *crate::core::sync::write_cache(&manager.cache) =
             Some(HomebrewPackageManager::build_cache(Vec::new(), Vec::new()));
         assert_eq!(manager.get_status(false).await?, (0, 0, 0, 0));
+        let details = manager.get_status_details(false).await?;
+        assert_eq!(details.orphans, None);
+        assert_eq!(details.updates, Some(0));
         Ok(())
     }
 

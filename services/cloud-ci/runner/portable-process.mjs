@@ -184,6 +184,7 @@ export function preparePortable(
             for (const entry of readdirSync(workspace))
                 if (!rootEntries.has(entry) && !lstatSync(path.join(workspace, entry)).isDirectory())
                     throw new Error("Portable command added an unexpected root file");
+
             for (const [file, hash] of source)
                 if (fingerprint(file) !== hash)
                     throw new Error("Portable command changed tracked source");
@@ -260,6 +261,7 @@ export async function runPortable(
     let bytes = 0;
     const started = Date.now();
     const output = { stdout: [], stderr: [] };
+
     const diagnose = (reason) => {
         const tail = (chunks) =>
             boundedDiagnosticText(

@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
+
 export async function importTestAuditBacklog({
     remainingPath,
     globalPath,
@@ -9,8 +10,10 @@ export async function importTestAuditBacklog({
 }) {
     const read = async (file) => {
         const bytes = await readFile(file);
+
         if (bytes.length > 4 * 1024 * 1024)
             throw new Error("Backlog import exceeds byte budget");
+
         return {
             data: JSON.parse(bytes),
             provenance: {
@@ -19,9 +22,11 @@ export async function importTestAuditBacklog({
             },
         };
     };
+
     const remaining = await read(remainingPath),
         global = await read(globalPath),
         accepted = await read(acceptedPath);
+
     if (
         remaining.data.ids?.length !== remaining.data.active_unclaimed ||
         global.data.unjoined_ids?.length !== global.data.unjoined_names ||
@@ -29,6 +34,7 @@ export async function importTestAuditBacklog({
     )
         throw new Error("Canonical backlog counts differ");
     const rows = new Map();
+
     for (const [cohort, ids] of [
         ["retained-active", remaining.data.ids],
         ["global-unjoined", global.data.unjoined_ids],
@@ -41,24 +47,30 @@ export async function importTestAuditBacklog({
             )
                 throw new Error("Invalid canonical logical test name");
             const prior = rows.get(id);
+
             if (prior) prior.cohorts.push(cohort);
             else rows.set(id, { id, cohorts: [cohort], state: "pending" });
         }
+
     let importedRows = [...rows.values()],
         catalogProvenance = [];
+
     if (catalogReceiptsPath) {
         const receipts = JSON.parse(
             await readFile(catalogReceiptsPath, "utf8"),
         );
+
         if (
             !Array.isArray(receipts) ||
             receipts.length !== global.data.groups.length
         )
             throw new Error("Exact pinned compiler catalog set required");
         const suites = new Map();
+
         for (const receipt of receipts) {
             const raw = await readFile(receipt.path.replace(/\\+/g, "/"));
             const digest = createHash("sha256").update(raw).digest("hex");
+
             if (
                 raw.length > 4 * 1024 * 1024 ||
                 digest !== receipt.catalogSha256 ||
@@ -73,6 +85,7 @@ export async function importTestAuditBacklog({
                     "Recovered compiler catalog differs from pinned historical inventory",
                 );
             const catalog = JSON.parse(raw);
+
             for (const suite of Object.values(catalog["rust-suites"] ?? {})) {
                 if (
                     suite["package-name"] !== "omg" ||
@@ -80,12 +93,14 @@ export async function importTestAuditBacklog({
                     !/^[A-Za-z0-9_-]+$/.test(suite["binary-name"])
                 )
                     continue;
+
                 for (const [name, entry] of Object.entries(
                     suite.testcases ?? {},
                 )) {
                     if (!rows.has(name) || entry.kind !== "test") continue;
                     const key = `${suite.kind}:${suite["binary-name"]}#${name}`;
                     const prior = suites.get(key);
+
                     if (prior) {
                         prior.catalogs.push(digest);
                         prior.ignoredEverywhere &&= entry.ignored === true;
@@ -103,6 +118,7 @@ export async function importTestAuditBacklog({
                         });
                 }
             }
+
             catalogProvenance.push({
                 artifactId: receipt.artifactId,
                 archiveSha256: receipt.archiveSha256,
@@ -110,21 +126,26 @@ export async function importTestAuditBacklog({
                 headSha: receipt.run.head_sha,
             });
         }
+
         importedRows = [];
+
         const retired = new Set([
             ...(remaining.data.retired_alias_names ?? []),
             ...(remaining.data.retired_alias_ids ?? []),
         ]);
+
         for (const row of rows.values()) {
             const matches = [...suites.values()].filter(
                 (suite) => suite.testName === row.id,
             );
+
             if (!matches.length)
                 importedRows.push({
                     ...row,
                     state: "held",
                     holdReason: "historical-compiler-suite-not-found",
                 });
+
             for (const suite of matches) {
                 if (suite.suite.kind === "bin") {
                     suite.state = "held";
@@ -136,11 +157,13 @@ export async function importTestAuditBacklog({
                     suite.state = "held";
                     suite.holdReason = "historically-ignored-or-helper-case";
                 }
+
                 suite.catalogs = [...new Set(suite.catalogs)].sort();
                 importedRows.push(suite);
             }
         }
     }
+
     return {
         version: 1,
         qualification:
@@ -174,6 +197,7 @@ export async function importTestAuditBacklog({
         rows: importedRows,
     };
 }
+
 if (import.meta.main) {
     const [
         remainingPath,
@@ -182,6 +206,7 @@ if (import.meta.main) {
         output,
         catalogReceiptsPath,
     ] = process.argv.slice(2);
+
     if (!output)
         throw new Error(
             "Usage: import-test-audit-backlog remaining global accepted output",

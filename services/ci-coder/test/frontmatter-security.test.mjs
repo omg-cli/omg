@@ -19,6 +19,7 @@ test("frontmatter keeps YAML and JSON as data", () => {
 
 test("frontmatter rejects executable formats even for a plain data literal", () => {
     const literal = '{"name":"audit"}';
+
     for (const language of ["js", "javascript"]) {
         expect(ConfigMarkdown.parseOption(`---${language}\n${literal}\n---\nBody`)).toBeUndefined();
         expect(() => matter(`---\n${literal}\n---`, { language }))

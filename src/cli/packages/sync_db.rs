@@ -25,12 +25,16 @@ pub async fn sync_databases() -> Result<()> {
                 .await
                 {
                     tracing::warn!("Failed to sync AUR metadata: {error}");
-                } else {
+                } else if settings.aur.use_metadata_archive {
                     let aur_elapsed = aur_start.elapsed();
-                    if aur_elapsed >= std::time::Duration::from_millis(200) {
-                        crate::cli::modern_ui::print_finished_step(
+                    if crate::cli::modern_ui::output_mode()
+                        != crate::cli::modern_ui::OutputMode::Interactive
+                        || aur_elapsed >= std::time::Duration::from_millis(200)
+                    {
+                        crate::cli::modern_ui::print_timed_step(
+                            "Checked",
                             "AUR index",
-                            &format!("in {:.2}s", aur_elapsed.as_secs_f64()),
+                            aur_elapsed,
                         );
                     }
                 }

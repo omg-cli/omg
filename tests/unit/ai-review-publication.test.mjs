@@ -21,9 +21,13 @@ const canonical = (value) =>
     );
 
 const baseSha = "a".repeat(40);
+
 const originalBlobSha = "b".repeat(40);
+
 const verifierRevision = "c".repeat(40);
+
 const source = "pub const value: usize = 1;\n";
+
 const key = sha(`src/value.rs\0${source.trim()}`);
 
 function fixture() {
@@ -321,6 +325,7 @@ test("deduplication respects closed bot records and ignores human marker spoofin
 
 function githubFixture() {
     const writes = [];
+
     const state = {
         head: baseSha,
         issues: [],
@@ -564,6 +569,7 @@ test("a closed repair on an earlier base is respected instead of opening another
 test("publication preserves existing inline Rust tests and conditional attributes", () => {
     const original =
         "pub const value: usize = 1;\n#[cfg(test)]\nmod tests { #[test] fn existing() { assert_eq!(super::value, 1); } }\n";
+
     for (const replacement of [
         original.replace("assert_eq!(super::value, 1)", "assert!(true)"),
         original.split("#[cfg(test)]")[0],
@@ -577,6 +583,7 @@ test("publication preserves existing inline Rust tests and conditional attribute
         input.receipt.proposalSha256 = sha(canonical(input.proposal));
         assert.throws(() => admitPublication(input), /existing Rust tests|conditional attributes/);
     }
+
     const input = fixture();
     input.sources.get("src/value.rs").content = original;
     input.receipt.baseline.assertionSourceSha256 = sha(original.split("\n")[0]);
@@ -589,10 +596,12 @@ test("publication preserves existing inline Rust tests and conditional attribute
 async function withPublisherIdentity(login, id, operation) {
     const keys = ["OMG_CI_PUBLISHER_LOGIN", "OMG_CI_PUBLISHER_ID"];
     const previous = keys.map((key) => process.env[key]);
+
     for (const [index, value] of [login, id].entries()) {
         if (value === undefined) delete process.env[keys[index]];
         else process.env[keys[index]] = value;
     }
+
     try {
         return await operation();
     } finally {
@@ -714,6 +723,7 @@ test("only the trusted publisher job supplies the explicit actor policy", () => 
     const workflow = Bun.YAML.parse(
         readFileSync(new URL("../../.github/workflows/ai-review.yml", import.meta.url), "utf8"),
     );
+
     assert.deepEqual(workflow.jobs.publish.env, {
         OMG_CI_PUBLISHER_LOGIN: "${{ vars.OMG_CI_PUBLISHER_LOGIN }}",
         OMG_CI_PUBLISHER_ID: "${{ vars.OMG_CI_PUBLISHER_ID }}",

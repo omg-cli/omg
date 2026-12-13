@@ -5,7 +5,7 @@ import unittest
 
 
 SOURCE = (
-    Path(__file__).parents[1] / "src" / "cli" / "commands.rs"
+    Path(__file__).parents[1] / "src" / "cli" / "commands" / "daemon.rs"
 ).read_text(encoding="utf-8")
 
 

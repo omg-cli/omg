@@ -2338,7 +2338,7 @@ for stage in cli-elevation-denied cli-authorization-denied; do
   if test "$refused" = authentication; then
     grep -F 'Privilege elevation failed (--yes flag prevents password prompt)' "/evidence/cli/$stage.log"
   else
-    grep -F "nobody is not allowed to execute '/omg-extra-bin/cli __omg_elevated clean --cache --yes' as root" "/evidence/cli/$stage.log"
+    grep -F "nobody is not allowed to execute '/omg-extra-bin/cli __omg_elevated __omg_parent_records clean --cache --yes' as root" "/evidence/cli/$stage.log"
   fi
   printf '%s\n' "$elevation_status" > "/evidence/cli/$stage-exit.txt"
   ordinary bash -c 'printf "actual_uid=%s operation=clean-cache %s=denied\n" "$(id -u)" "$1"' bash "$refused" \
@@ -2525,7 +2525,7 @@ def validate_evidence(evidence, profiles, artifacts, commit):
     require((evidence / f'{authorization}-identity.txt').read_text()
             == 'actual_uid=65534 operation=clean-cache authorization=denied\n',
             'CLI authorization refusal did not run as the ordinary fixture user')
-    require("nobody is not allowed to execute '/omg-extra-bin/cli __omg_elevated clean --cache --yes' as root"
+    require("nobody is not allowed to execute '/omg-extra-bin/cli __omg_elevated __omg_parent_records clean --cache --yes' as root"
             in (evidence / f'{authorization}.log').read_text(),
             'CLI authorization refusal lacks the real command denial')
     require({PROFILE.fullmatch(p.name)[3] for p in grouped[authorization]} == cli_modules,

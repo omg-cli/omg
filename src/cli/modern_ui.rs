@@ -4,6 +4,7 @@
 //! current Omarchy `colors.toml` when present. Phase words are gradients, not
 //! a Charm pink bar.
 
+use crate::cli::style;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use owo_colors::OwoColorize;
 use std::io::IsTerminal;
@@ -32,25 +33,31 @@ static OUTPUT_MODE: AtomicU8 = AtomicU8::new(1);
 /// whole family at once when an interactive prompt such as a PKGBUILD review
 /// or an ALPM dialog must own the terminal.
 static PROGRESS_REGISTRY: OnceLock<MultiProgress> = OnceLock::new();
-/// Refcount of active [`TerminalQuiesceGuard`]s; transitions run under the
-/// lock so the draw target flips exactly once per 0->1 and N->0 boundary.
-static QUIESCE_COUNT: Mutex<usize> = Mutex::new(0);
-/// Final lines rendered while quiesced, replayed in FIFO order when the last
-/// guard drops.
-static DEFERRED_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn lock_quiesce_count() -> MutexGuard<'static, usize> {
-    QUIESCE_COUNT.lock().unwrap_or_else(PoisonError::into_inner)
+/// A final guard must never drain the queue between the check for an
+/// active prompt and the insertion of a line.
+struct QuiesceState {
+    guards: usize,
+    deferred: Vec<String>,
 }
 
-fn lock_deferred_lines() -> MutexGuard<'static, Vec<String>> {
-    DEFERRED_LINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+static QUIESCE: Mutex<QuiesceState> = Mutex::new(QuiesceState {
+    guards: 0,
+    deferred: Vec::new(),
+});
+
+fn lock_quiesce() -> MutexGuard<'static, QuiesceState> {
+    QUIESCE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn quiesce_active() -> bool {
-    *lock_quiesce_count() > 0
+/// Serialize writes with prompt transitions. Otherwise a prompt could hide
+/// the progress target between the visibility check and the actual write.
+fn write_or_defer(line: String, display: impl FnOnce(&str)) {
+    let mut state = lock_quiesce();
+    if state.guards == 0 {
+        display(&line);
+    } else {
+        state.deferred.push(line);
+    }
 }
 
 fn hide_progress(progress: &MultiProgress) {
@@ -62,9 +69,10 @@ fn hide_progress(progress: &MultiProgress) {
 /// stderr drawing in interactive mode so later Checking spinners can attach.
 #[cfg_attr(not(feature = "arch"), allow(dead_code))]
 pub(crate) fn clear_live_progress() {
+    let state = lock_quiesce();
     let progress = progress_registry();
     hide_progress(progress);
-    if output_mode() == OutputMode::Interactive {
+    if state.guards == 0 && output_mode() == OutputMode::Interactive {
         progress.set_draw_target(ProgressDrawTarget::stderr());
     }
 }
@@ -77,9 +85,9 @@ pub(crate) fn clear_live_progress() {
 /// redrawn spinner.
 #[must_use]
 pub fn quiesce_terminal() -> TerminalQuiesceGuard {
-    let mut count = lock_quiesce_count();
-    *count += 1;
-    if *count == 1 {
+    let mut state = lock_quiesce();
+    state.guards += 1;
+    if state.guards == 1 {
         hide_progress(progress_registry());
     }
     TerminalQuiesceGuard { _private: () }
@@ -93,14 +101,13 @@ pub struct TerminalQuiesceGuard {
 
 impl Drop for TerminalQuiesceGuard {
     fn drop(&mut self) {
-        let mut count = lock_quiesce_count();
-        *count -= 1;
-        if *count == 0 {
+        let mut state = lock_quiesce();
+        state.guards -= 1;
+        if state.guards == 0 {
             if output_mode() == OutputMode::Interactive {
                 progress_registry().set_draw_target(ProgressDrawTarget::stderr());
             }
-            let mut deferred = lock_deferred_lines();
-            for line in deferred.drain(..) {
+            for line in state.deferred.drain(..) {
                 println!("{line}");
             }
         }
@@ -134,20 +141,13 @@ pub(crate) fn register_spinner(bar: ProgressBar) -> ProgressBar {
 /// Visible interactive progress suspends live spinners for the write;
 /// hidden draw targets use plain output so messages remain visible.
 pub(crate) fn emit_or_defer(line: String) {
-    if quiesce_active() {
-        lock_deferred_lines().push(line);
-        return;
-    }
-    if output_mode() == OutputMode::Interactive && !progress_registry().is_hidden() {
-        let _ = progress_registry().println(&line);
-    } else {
-        println!("{line}");
-    }
-}
-
-/// Buffer `line` for replay when the terminal quiesce ends.
-fn defer_line(line: String) {
-    lock_deferred_lines().push(line);
+    write_or_defer(line, |message| {
+        if output_mode() == OutputMode::Interactive && !progress_registry().is_hidden() {
+            let _ = progress_registry().println(message);
+        } else {
+            println!("{message}");
+        }
+    });
 }
 
 const fn output_mode_for(verbose: u8, quiet: bool, terminal: bool) -> OutputMode {
@@ -164,7 +164,9 @@ const fn output_mode_for(verbose: u8, quiet: bool, terminal: bool) -> OutputMode
 
 /// Configure process-wide rendering before command dispatch.
 pub fn configure_output(verbose: u8, quiet: bool) {
-    let mode = output_mode_for(verbose, quiet, std::io::stderr().is_terminal());
+    // Animations use stderr, while redirected results must stay stable on stdout.
+    let terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    let mode = output_mode_for(verbose, quiet, terminal);
     OUTPUT_MODE.store(mode as u8, Ordering::Relaxed);
 
     let colors_enabled = crate::cli::style::colors_enabled();
@@ -202,28 +204,28 @@ impl AurBuildProgress {
             return;
         }
 
-        let elapsed = format_duration(self.started.elapsed());
-        let line = if success {
-            if crate::cli::style::colors_enabled() {
-                format!(
-                    "  {} {} {}",
-                    "◆".green().bold(),
-                    format!("Built {}", self.package).cyan().bold(),
-                    format!("in {elapsed}").dimmed()
-                )
-            } else {
-                format!("  OK Built {} in {elapsed}", self.package)
-            }
-        } else if crate::cli::style::colors_enabled() {
-            format!(
-                "  {} {} {}",
-                "◆".red().bold(),
-                format!("Build failed {}", self.package).red(),
-                format!("after {elapsed}").dimmed()
+        let (marker, message, preposition) = if success {
+            (
+                style::maybe_color(style::icon("◆", "OK"), |s| s.green().bold().to_string()),
+                style::maybe_color(&format!("Built {}", self.package), |s| {
+                    s.cyan().bold().to_string()
+                }),
+                "in",
             )
         } else {
-            format!("  X Build failed {} after {elapsed}", self.package)
+            (
+                style::maybe_color(style::icon("◆", "X"), |s| s.red().bold().to_string()),
+                style::maybe_color(&format!("Build failed {}", self.package), |s| {
+                    s.red().to_string()
+                }),
+                "after",
+            )
         };
+        let mut line = format!("  {marker} {message}");
+        if self.mode == OutputMode::Interactive {
+            let timing = format!(" {preposition} {}", format_duration(self.started.elapsed()));
+            line.push_str(&style::maybe_color(&timing, |s| s.dimmed().to_string()));
+        }
         emit_or_defer(line);
     }
 }
@@ -256,7 +258,7 @@ pub fn aur_build_progress(package: &str, log_path: &Path) -> AurBuildProgress {
                 ProgressStyle::default_spinner()
                     .template(template)
                     .expect("static AUR build template")
-                    .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
+                    .tick_chars(style::spinner_ticks()),
             );
             progress.set_prefix(package.to_string());
             progress.set_message("compiling source package");
@@ -309,7 +311,7 @@ pub(crate) fn format_duration(duration: Duration) -> String {
 #[must_use]
 #[expect(clippy::expect_used, clippy::literal_string_with_formatting_args)]
 pub fn modern_spinner(phase: &str, action: &str) -> ProgressBar {
-    if output_mode() == OutputMode::Quiet {
+    if output_mode() != OutputMode::Interactive {
         return ProgressBar::hidden();
     }
 
@@ -326,7 +328,7 @@ pub fn modern_spinner(phase: &str, action: &str) -> ProgressBar {
         ProgressStyle::default_spinner()
             .template(template)
             .expect("static template")
-            .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
+            .tick_chars(style::spinner_ticks()),
     );
 
     let msg = if crate::cli::style::colors_enabled() {
@@ -355,20 +357,31 @@ pub fn print_finished_step(phase: &str, result: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
-    let message = if crate::cli::style::colors_enabled() {
-        format!("{} {} {}", "✓".green().bold(), phase.dimmed(), result)
+    let marker = style::icon("✓", "OK");
+    let message = if style::colors_enabled() {
+        format!("{} {} {}", marker.green().bold(), phase.dimmed(), result)
     } else {
-        format!("✓ {phase} {result}")
+        format!("{marker} {phase} {result}")
     };
     emit_or_defer(message);
 }
 
+/// Keep clock-dependent details out of redirected command output.
+pub(crate) fn print_timed_step(phase: &str, detail: &str, elapsed: Duration) {
+    if output_mode() == OutputMode::Interactive {
+        print_finished_step(phase, &format!("{detail} in {:.2}s", elapsed.as_secs_f64()));
+    } else {
+        print_finished_step(phase, detail);
+    }
+}
+
 /// Finish spinner with info message
 pub fn finish_info(pb: &ProgressBar, msg: &str) {
-    let message = if crate::cli::style::colors_enabled() {
-        format!("{} {}", "·".blue(), msg.dimmed())
+    let marker = style::icon("·", "-");
+    let message = if style::colors_enabled() {
+        format!("{} {}", marker.blue(), msg.dimmed())
     } else {
-        format!("· {msg}")
+        format!("{marker} {msg}")
     };
     pb.finish_and_clear();
     if output_mode() != OutputMode::Quiet {
@@ -386,38 +399,42 @@ pub fn print_source_lane(lane: &str, count: usize, elapsed: std::time::Duration)
     if output_mode() == OutputMode::Quiet {
         return;
     }
-    let elapsed_text = format!("{:.2}s", elapsed.as_secs_f64());
-    let line = if crate::cli::style::colors_enabled() {
+    let count = (count != 0).then(|| count.to_string());
+    let mut line = if style::colors_enabled() {
         let palette = crate::cli::chrome::palette();
         let lane_rgb = if lane.eq_ignore_ascii_case("aur") {
             palette.magenta
         } else {
             palette.cyan
         };
-        let detail = if count == 0 {
-            "up to date"
+        let detail = match &count {
+            Some(number) => number
+                .truecolor(lane_rgb.r, lane_rgb.g, lane_rgb.b)
+                .bold()
+                .to_string(),
+            None => "up to date"
                 .truecolor(palette.muted.r, palette.muted.g, palette.muted.b)
-                .to_string()
+                .to_string(),
+        };
+        let rail = if style::use_unicode() {
+            crate::cli::chrome::rail()
         } else {
-            format!(
-                "{}  {}",
-                count
-                    .to_string()
-                    .truecolor(lane_rgb.r, lane_rgb.g, lane_rgb.b)
-                    .bold(),
-                elapsed_text.dimmed()
-            )
+            "|".to_string()
         };
         format!(
-            "  {}  {:<10}  {detail}",
-            crate::cli::chrome::rail(),
+            "  {rail}  {:<10}  {detail}",
             lane.truecolor(lane_rgb.r, lane_rgb.g, lane_rgb.b)
         )
-    } else if count == 0 {
-        format!("  |  {lane:<10}  up to date")
     } else {
-        format!("  |  {lane:<10}  {count}  {elapsed_text}")
+        format!(
+            "  |  {lane:<10}  {}",
+            count.as_deref().unwrap_or("up to date")
+        )
     };
+    if count.is_some() && output_mode() == OutputMode::Interactive {
+        let timing = format!("  {:.2}s", elapsed.as_secs_f64());
+        line.push_str(&style::maybe_color(&timing, |s| s.dimmed().to_string()));
+    }
     emit_or_defer(line);
 }
 
@@ -483,18 +500,13 @@ pub fn print_success(msg: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
-    let line = if crate::cli::style::colors_enabled() {
-        format!("  {} {}", "✓".green().bold(), msg.bold())
+    let marker = style::icon("✓", "OK");
+    let line = if style::colors_enabled() {
+        format!("  {} {}", marker.green().bold(), msg.bold())
     } else {
-        format!("  ✓ {msg}")
+        format!("  {marker} {msg}")
     };
-    if quiesce_active() {
-        defer_line(line);
-        return;
-    }
-    println!();
-    println!("{line}");
-    println!();
+    write_or_defer(line, |message| println!("\n{message}\n"));
 }
 
 /// Success with package list
@@ -503,19 +515,21 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
         return;
     }
     println!();
-    if crate::cli::style::colors_enabled() {
-        println!("  {} {}", "✓".green().bold(), msg.bold());
+    let marker = style::icon("✓", "OK");
+    if style::colors_enabled() {
+        println!("  {} {}", marker.green().bold(), msg.bold());
     } else {
-        println!("  ✓ {msg}");
+        println!("  {marker} {msg}");
     }
 
     // Show up to 10 packages, then summarize
     let show_limit = 10;
+    let bullet = style::icon("·", "-");
     for pkg in packages.iter().take(show_limit) {
         if crate::cli::style::colors_enabled() {
-            println!("    {} {}", "·".dimmed(), pkg.cyan());
+            println!("    {} {}", bullet.dimmed(), pkg.cyan());
         } else {
-            println!("    · {pkg}");
+            println!("    {bullet} {pkg}");
         }
     }
 
@@ -523,11 +537,11 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
         if crate::cli::style::colors_enabled() {
             println!(
                 "    {} {} more packages",
-                "·".dimmed(),
+                bullet.dimmed(),
                 (packages.len() - show_limit).to_string().dimmed()
             );
         } else {
-            println!("    · {} more packages", packages.len() - show_limit);
+            println!("    {bullet} {} more packages", packages.len() - show_limit);
         }
     }
     println!();
@@ -535,10 +549,11 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
 
 /// Error state - clean X with message
 pub fn print_error(msg: &str) {
-    let line = if crate::cli::style::colors_enabled() {
-        format!("\n  {} {}\n", "✗".red().bold(), msg)
+    let marker = style::icon("✗", "X");
+    let line = if style::colors_enabled() {
+        format!("\n  {} {}\n", marker.red().bold(), msg)
     } else {
-        format!("\n  ✗ {msg}\n")
+        format!("\n  {marker} {msg}\n")
     };
     emit_or_defer(line);
 }
@@ -558,10 +573,11 @@ pub fn print_info(msg: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
-    let line = if crate::cli::style::colors_enabled() {
-        format!("  {} {}", "·".blue(), msg.dimmed())
+    let marker = style::icon("·", "-");
+    let line = if style::colors_enabled() {
+        format!("  {} {}", marker.blue(), msg.dimmed())
     } else {
-        format!("  · {msg}")
+        format!("  {marker} {msg}")
     };
     emit_or_defer(line);
 }
@@ -730,10 +746,16 @@ pub fn print_aur_build_phase(phase: &str, package: &str) {
         return;
     }
     let package = crate::cli::style::sanitize_terminal_text(package);
-    if crate::cli::style::colors_enabled() {
-        println!("  {} {} {}", "·".magenta(), phase.dimmed(), package.cyan());
+    let marker = style::icon("·", "-");
+    if style::colors_enabled() {
+        println!(
+            "  {} {} {}",
+            marker.magenta(),
+            phase.dimmed(),
+            package.cyan()
+        );
     } else {
-        println!("  · {phase} {package}");
+        println!("  {marker} {phase} {package}");
     }
 }
 
@@ -861,13 +883,39 @@ pub(crate) mod tests {
         assert!(std::io::stderr().is_terminal());
         configure_output(0, false);
 
+        write_or_defer("immediate".into(), |message| {
+            assert_eq!(message, "immediate");
+            assert!(matches!(
+                QUIESCE.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        });
         print_warning("fixture snapshot warning");
         print_error("fixture operation error");
         print_info("fixture operation information");
         let guard = quiesce_terminal();
+        let nested = quiesce_terminal();
         print_warning("fixture deferred warning");
-        println!("fixture prompt released");
         drop(guard);
+        std::thread::spawn(|| print_success("fixture deferred success"))
+            .join()
+            .expect("background completion");
+        println!("fixture prompt released");
+
+        // A concurrent completion may be emitted directly or join the queue.
+        // Neither path may leave a line behind for an unrelated later prompt.
+        let release = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                release.wait();
+                print_success("fixture racing success");
+            });
+            release.wait();
+            drop(nested);
+        });
+        let state = lock_quiesce();
+        assert_eq!(state.guards, 0);
+        assert!(state.deferred.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -923,6 +971,8 @@ pub(crate) mod tests {
                 "fixture operation error",
                 "fixture operation information",
                 "fixture deferred warning",
+                "fixture deferred success",
+                "fixture racing success",
             ] {
                 assert_eq!(
                     captured.matches(message).count(),
@@ -939,7 +989,109 @@ pub(crate) mod tests {
                         .expect("deferred warning"),
                 "quiesced warning must wait until the prompt releases the terminal: {captured}"
             );
+            let warning = captured.find("fixture deferred warning").expect("warning");
+            let success = captured.find("fixture deferred success").expect("success");
+            let racing = captured
+                .find("fixture racing success")
+                .expect("racing completion");
+            assert!(
+                warning < success && success < racing,
+                "deferred order: {captured}"
+            );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redirected_progress_is_stable_with_an_attended_stderr() {
+        use crate::cli::progress::{Accent, Outcome, ProgressTask, TaskKind, TaskSpec};
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "OMG_REDIRECTED_PROGRESS_FIXTURE";
+        const NAME: &str =
+            "cli::modern_ui::tests::redirected_progress_is_stable_with_an_attended_stderr";
+        if std::env::var(CHILD).as_deref() == Ok(NAME) {
+            assert!(std::io::stderr().is_terminal());
+            assert!(!std::io::stdout().is_terminal());
+            for verbose in [0, 1] {
+                configure_output(verbose, false);
+                let mode = if verbose == 0 {
+                    OutputMode::Plain
+                } else {
+                    OutputMode::Verbose
+                };
+                assert_eq!(output_mode(), mode);
+                let lookup = style::spinner("lookup");
+                assert!(lookup.is_hidden());
+                lookup.finish_and_clear();
+                let phase = modern_spinner("checking", "widget");
+                assert!(phase.is_hidden());
+                phase.finish_and_clear();
+                for elapsed in [Duration::ZERO, Duration::from_secs(123)] {
+                    println!("BEGIN_PROGRESS");
+                    print_timed_step("Synced", "2 repositories", elapsed);
+                    print_source_lane("official", 3, elapsed);
+                    print_source_lane("aur", 0, elapsed);
+                    let build = AurBuildProgress {
+                        progress: None,
+                        package: "widget".into(),
+                        started: Instant::now(),
+                        mode,
+                    };
+                    build.finish(false);
+                    ProgressTask::start(&TaskSpec {
+                        label: "packages".into(),
+                        kind: TaskKind::Items { total: 3 },
+                        accent: Accent::Network,
+                    })
+                    .finish(Outcome::Done);
+                    println!("END_PROGRESS");
+                }
+            }
+            return;
+        }
+        let pty = nix::pty::openpty(None, None).expect("private stderr terminal");
+        let output = Command::new(std::env::current_exe().expect("UI test executable"))
+            .args([
+                "--exact",
+                NAME,
+                "--nocapture",
+                "--color",
+                "never",
+                "--test-threads=1",
+            ])
+            .env(CHILD, NAME)
+            .env("TERM", "xterm-256color")
+            .env("OMG_UNICODE", "0")
+            .env_remove("NO_COLOR")
+            .env_remove("OMG_COLORS")
+            .env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .stderr(Stdio::from(pty.slave))
+            .output()
+            .expect("run redirected progress fixture");
+        let stdout = String::from_utf8(output.stdout).expect("fixture stdout");
+        assert!(output.status.success(), "{stdout}");
+        let frames: Vec<_> = stdout
+            .split("BEGIN_PROGRESS\n")
+            .skip(1)
+            .map(|frame| {
+                frame
+                    .split_once("END_PROGRESS\n")
+                    .expect("complete progress frame")
+                    .0
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            [concat!(
+                "OK Synced 2 repositories\n",
+                "  |  official    3\n",
+                "  |  aur         up to date\n",
+                "  X Build failed widget\n",
+                "  OK packages\n",
+            ); 4]
+        );
     }
 
     #[test]
@@ -1001,7 +1153,9 @@ pub(crate) mod tests {
         let (progress, terminal) = recording_spinner("Checking package sources");
         let completion = recording_completion_terminal();
 
-        finish_success(&progress, "Checked", "package sources");
+        temp_env::with_var("OMG_UNICODE", Some("1"), || {
+            finish_success(&progress, "Checked", "package sources");
+        });
         assert!(progress.is_finished());
         assert_eq!(completion.writes(), ["✓ Checked package sources"]);
 
@@ -1025,7 +1179,9 @@ pub(crate) mod tests {
         let (progress, terminal) = recording_spinner("Checking official repositories");
         let completion = recording_completion_terminal();
 
-        finish_info(&progress, "No updates in official repositories");
+        temp_env::with_var("OMG_UNICODE", Some("1"), || {
+            finish_info(&progress, "No updates in official repositories");
+        });
         assert!(progress.is_finished());
         assert_eq!(
             completion.writes(),

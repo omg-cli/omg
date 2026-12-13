@@ -4,8 +4,11 @@ import { Schema } from "effect";
 import { readmitTestAuditProof, admitTestAuditSources, testAuditPublicationBodies, testAuditPublicationProposal } from "./test-audit-publication.mjs";
 
 export const REVIEW_REPOSITORY = "omg-cli/omg";
+
 const sha40 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
+
 const sha64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+
 const text = (maximum) => Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(maximum));
 
 const count = Schema.Number.check(
@@ -204,11 +207,13 @@ export function admitPublication({
     if (!quote.startsWith(proposal.finding.sourceQuote))
         throw new Error("Source anchor does not match the reviewed line.");
     const assertionFile = receipt.baseline.assertionFile;
+
     const assertionContent =
         sources.get(assertionFile)?.content ??
         proposal.changes.find(
             (change) => change.path === assertionFile && change.originalBlobSha === null,
         )?.newContent;
+
     if (
         !assertionContent ||
         sha256(assertionContent.split("\n")[receipt.baseline.assertionLine - 1] ?? "") !==
@@ -311,14 +316,17 @@ const defaultPublisher = Object.freeze({ login: "github-actions[bot]", id: 41898
 function configuredPublisher() {
     const login = process.env.OMG_CI_PUBLISHER_LOGIN ?? "";
     const rawId = process.env.OMG_CI_PUBLISHER_ID ?? "";
+
     if (!login && !rawId) return defaultPublisher;
     const id = Number(rawId);
+
     if (
         !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,98}[A-Za-z0-9])?(?:\[bot\])?$/.test(login) ||
         !/^[1-9][0-9]*$/.test(rawId) ||
         !Number.isSafeInteger(id)
     )
         throw new Error("Invalid trusted publisher identity configuration.");
+
     return { login, id };
 }
 
@@ -361,13 +369,16 @@ async function listRecords(github, resource) {
 
 function sourceBlobBytes(blob, maximumBytes, expectedSha) {
     const encodedLimit = maximumBytes === undefined ? 180000 : Math.ceil(maximumBytes / 3) * 4 + 16384;
+
     if (blob.encoding !== "base64" || !Schema.is(Schema.String)(blob.content) || blob.content.length > encodedLimit)
         throw new Error("Invalid or oversized source blob.");
     const bytes = Buffer.from(blob.content, "base64");
+
     if (maximumBytes !== undefined && (bytes.length > maximumBytes ||
         bytes.toString("base64") !== blob.content.replace(/[\r\n]/g, "") ||
         createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== expectedSha))
         throw new Error("Audit source bytes exceed their bound or differ from the immutable Git blob.");
+
     return bytes;
 }
 
@@ -474,6 +485,7 @@ export async function publishAiReview({
     });
 
     const bodies = publicationBodies(admitted);
+
     return publishAdmittedReview({ proposal, admitted, bodies, github, treeSha, treeEntries, publish });
 }
 
@@ -481,12 +493,14 @@ export async function publishTestAuditReview({ request, receipt, policy, load, g
     const proof = await readmitTestAuditProof({ request, receipt, policy, load });
     const { sources, treeSha, treeEntries } = await loadTestAuditPublicationSources(github, proof.audit);
     const admitted = admitTestAuditSources(proof, sources);
+
     return publishAdmittedReview({ proposal: admitted.proposal, admitted, bodies: testAuditPublicationBodies(admitted),
         github, treeSha, treeEntries, publish });
 }
 
 export function loadTestAuditPublicationSources(github, audit) {
     const proposal = testAuditPublicationProposal(audit);
+
     return loadSources(github, proposal, [audit.proposal.fault.path], 256 * 1024);
 }
 
@@ -519,6 +533,7 @@ async function publishAdmittedReview({ proposal, admitted, bodies, github, treeS
 
     if (patchMarkers.length > 1)
         throw new Error("Ambiguous prior repair history; human reconciliation required.");
+
     const pull =
         patchMarkers.length === 1 ? findPublication(pulls, patchMarkers[0], publisher) : undefined;
 
@@ -537,6 +552,7 @@ async function publishAdmittedReview({ proposal, admitted, bodies, github, treeS
     await checkHead();
 
     if (!publish) return { action: "dry-run", headBranch: admitted.headBranch, bodies };
+
     const existingRef = await github.request(
         "GET",
         `${prefix}/git/ref/heads/${admitted.headBranch}`,

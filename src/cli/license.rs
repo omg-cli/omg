@@ -63,38 +63,25 @@ pub async fn activate(key: &str) -> Result<()> {
 
 /// Prints link outcome. Failed validation must be `Err` so the CLI exits non-zero.
 fn report_activation(result: Result<license::StoredLicense>) -> Result<()> {
-    match result {
-        Ok(stored) => {
-            println!(
-                "\n{} Dashboard account linked.\n",
-                style::maybe_color("✓", |t| t.green().to_string())
-            );
-            if let Some(customer) = &stored.customer {
-                println!("  Account: {}", style::sanitize_terminal_text(customer));
-            }
-            if let Some(expires) = &stored.expires_at {
-                println!("  Expires: {}", style::sanitize_terminal_text(expires));
-            }
-            println!(
-                "\n  {}",
-                style::dim(
-                    "Linking is optional. Local commands work without an account.\n  Opted-in usage is attributed to this dashboard when telemetry is enabled."
-                )
-            );
-            Ok(())
-        }
-        Err(e) => {
-            println!(
-                "\n{} Link failed: {}",
-                style::maybe_color("✗", |t| t.red().to_string()),
-                e
-            );
-            println!(
-                "\n  Get a dashboard token from your OMG dashboard, then run `omg account link --token-stdin`."
-            );
-            Err(e)
-        }
+    // Let the top-level error handler print failures and their specific guidance once.
+    let stored = result?;
+    println!(
+        "\n{} Dashboard account linked.\n",
+        style::maybe_color("✓", |t| t.green().to_string())
+    );
+    if let Some(customer) = &stored.customer {
+        println!("  Account: {}", style::sanitize_terminal_text(customer));
     }
+    if let Some(expires) = &stored.expires_at {
+        println!("  Expires: {}", style::sanitize_terminal_text(expires));
+    }
+    println!(
+        "\n  {}",
+        style::dim(
+            "Linking is optional. Local commands work without an account.\n  Opted-in usage is attributed to this dashboard when telemetry is enabled."
+        )
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,9 +100,8 @@ fn stored_license_status(stored: &StoredLicense) -> StoredLicenseStatus {
 
 /// Show whether this machine is linked to the dashboard.
 pub fn status() -> Result<()> {
+    let stored = license::try_load_license()?;
     println!("{} Dashboard account\n", style::runtime("OMG"));
-
-    let stored = license::status();
 
     if let Some(stored) = &stored {
         match stored_license_status(stored) {

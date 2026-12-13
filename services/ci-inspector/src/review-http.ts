@@ -70,6 +70,7 @@ export async function handleSourceReview(
 
     const suppliedPaths = input.sourceFiles.map((file) => file.path);
     const failureReads = result.readCiFailures ?? [];
+
     if (!Array.isArray(failureReads) || failureReads.length !== input.ciFailures.length ||
       new Set(failureReads).size !== failureReads.length ||
       failureReads.some(index => !Number.isSafeInteger(index) || index < 0 || index >= input.ciFailures.length))

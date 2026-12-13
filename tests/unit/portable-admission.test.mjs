@@ -6,26 +6,45 @@ import { cloudCiPlanSha256 } from "../../scripts/cloud-ci-evidence.mjs";
 import { expectedCloudChecks } from "../../services/cloud-ci/runner/plan.mjs";
 
 const sha = "a".repeat(40), image = "sha256:" + "b".repeat(64);
+
 const baseline = { status: "passed", sha, ref: "refs/heads/main", runId: "100", attempt: "2" };
+
 const id = `cl-100-2-${sha}`;
+
 const row = { request: { sha }, task: { path: "src/doctor.rs", target: "lib", testName: "cli::doctor::tests::probe" } };
+
 const hash = value => createHash("sha256").update(value).digest("hex");
+
 function xml({ suite = "omg", name = row.task.testName, classname = suite, skipped = false, duplicate = false } = {}) {
     const sample = `<testcase classname="${classname}" name="${name}">${skipped ? "<skipped/>" : ""}</testcase>`;
+
     return `<testsuites tests="${duplicate ? 3 : 2}" skipped="${skipped ? 1 : 0}" failures="0" errors="0"><testsuite name="${suite}">${sample}${duplicate ? sample : ""}<testcase classname="${suite}" name="other::executed"/></testsuite></testsuites>`;
 }
+
 function setup(content = xml()) {
     const reports = ["rust-pgp-license-junit.xml", "rust-debian-pure-junit.xml"].map(name => ({ name, key: `reports/${id}/${name}`, sha256: hash(content) }));
+
     const receipt = { id, repository: "omg-cli/omg", sha, ref: "refs/heads/main", runId: "100", attempt: "2", conclusion: "success", imageDigest: image, planSha256: cloudCiPlanSha256,
         requiredChecks: expectedCloudChecks("refs/heads/main"), checks: [
             { name: "source-format", exitCode: 0, stdoutKey: `logs/${id}/source-format.stdout`, stderrKey: `logs/${id}/source-format.stderr`, stdoutSha256: "c".repeat(64), stderrSha256: "d".repeat(64), reports: [] },
             { name: "rust-portable-tests", exitCode: 0, reports },
         ] };
+
     const calls = [];
+
     const io = {
-        receipt: async actualId => { calls.push(["receipt", actualId]); return receipt; },
-        report: async (actualId, key) => { calls.push(["report", actualId, key]); return new Response(content); },
+        receipt: async actualId => {
+            calls.push(["receipt", actualId]);
+
+            return receipt;
+        },
+        report: async (actualId, key) => {
+            calls.push(["report", actualId, key]);
+
+            return new Response(content);
+        },
     };
+
     return { content, receipt, reports, calls, io };
 }
 
@@ -88,9 +107,13 @@ test("the report bytes actually parsed must match the receipt hash", async () =>
 
 test("report hash validation uses a single remote read and retains that exact body", async () => {
     const body = xml(); let reads = 0;
+
     const text = await verifiedPortableReport({ key: "reports/example/report.xml", sha256: hash(body) }, async () => {
-        reads++; return new Response(reads === 1 ? body : "substituted");
+        reads++;
+
+        return new Response(reads === 1 ? body : "substituted");
     });
+
     assert.equal(reads, 1); assert.equal(text, body);
 });
 
@@ -118,20 +141,26 @@ test("actual terminal-error evidence route preserves a passed portable check wit
     server.objects.set(state.reports[0].key, state.content);
     server.env.CI_WORKFLOW.get = async actualId => {
         assert.equal(actualId, id);
+
         return { status: async () => ({ status: "errored" }) };
     };
+
     const read = route => fetchCi(new Request(new URL(route, server.endpoint), {
         headers: { Authorization: `Bearer ${server.token}` },
     }), server.env);
+
     assert.equal((await read(`/runs/${id}/receipt`)).status, 422);
+
     const io = {
         receipt: async actualId => {
             const response = await read(`/runs/${actualId}/evidence`);
             assert.equal(response.status, 200);
+
             return response.json();
         },
         report: (actualId, key) => read(`/runs/${actualId}/reports/${key.split("/")[2]}`),
     };
+
     assert.deepEqual(await admitPortableAuditRow(row, baseline, io, image), { classname: "omg", name: row.task.testName });
     assert.equal((await read(`/runs/${id}/receipt`)).status, 422);
 });

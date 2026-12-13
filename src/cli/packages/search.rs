@@ -51,38 +51,19 @@ fn rank_display_packages(
 fn group_langpacks(query: &str, packages: Vec<DisplayPackage>) -> Vec<DisplayPackage> {
     let query_lower = query.to_lowercase();
     let mut grouped: Vec<DisplayPackage> = Vec::with_capacity(packages.len());
-    let mut pending: Option<(String, DisplayPackage)> = None;
-    let flush = |grouped: &mut Vec<DisplayPackage>,
-                 pending: &mut Option<(String, DisplayPackage)>| {
-        if let Some((_, first)) = pending.take() {
-            grouped.push(first);
-        }
-    };
+    let mut positions = std::collections::HashMap::<String, usize>::new();
     for pkg in packages {
-        // The user named this exact pack: leave its row alone.
-        if pkg.name.to_lowercase() == query_lower {
-            flush(&mut grouped, &mut pending);
-            grouped.push(pkg);
-            continue;
-        }
-        let base = group_base(&pkg.name).map(str::to_string);
-        let matches = match (&pending, &base) {
-            (Some((pending_base, _)), Some(base)) => pending_base == base,
-            _ => false,
-        };
-        if matches {
-            if let Some((_, first)) = pending.as_mut() {
-                first.extra_language_packs += 1;
+        if let Some(base) = group_base(&pkg.name)
+            && pkg.name.to_lowercase() != query_lower
+        {
+            if let Some(&position) = positions.get(base) {
+                grouped[position].extra_language_packs += 1;
+                continue;
             }
-            continue;
+            positions.insert(base.to_owned(), grouped.len());
         }
-        flush(&mut grouped, &mut pending);
-        match base {
-            Some(base) => pending = Some((base, pkg)),
-            None => grouped.push(pkg),
-        }
+        grouped.push(pkg);
     }
-    flush(&mut grouped, &mut pending);
     grouped
 }
 
@@ -191,7 +172,7 @@ impl DisplayPackage {
 }
 
 pub async fn search(query: &str, detailed: bool, no_aur: bool) -> Result<()> {
-    search_internal(query, detailed, false, no_aur, DEFAULT_SEARCH_LIMIT).await
+    search_with_json(query, detailed, false, no_aur, DEFAULT_SEARCH_LIMIT).await
 }
 
 pub async fn search_with_json(
@@ -201,7 +182,27 @@ pub async fn search_with_json(
     no_aur: bool,
     limit: usize,
 ) -> Result<()> {
-    search_internal(query, detailed, json, no_aur, limit).await
+    search_internal(
+        query,
+        detailed,
+        json,
+        no_aur,
+        limit,
+        OfficialSearch::DaemonFirst,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfficialSearch {
+    DaemonFirst,
+    Direct,
+}
+
+/// Only simple official-only text searches take the synchronous IPC path.
+#[doc(hidden)]
+pub async fn search_after_fast_miss(query: &str, limit: usize) -> Result<()> {
+    search_internal(query, false, false, true, limit, OfficialSearch::Direct).await
 }
 
 fn should_search_aur(query: &str, backend: Backend, no_aur: bool) -> Result<bool> {
@@ -219,12 +220,18 @@ async fn search_internal(
     json: bool,
     no_aur: bool,
     limit: usize,
+    route: OfficialSearch,
 ) -> Result<()> {
     validate_search_query(query)?;
     let backend = crate::package_managers::resolve_backend()?;
     let include_aur = should_search_aur(query, backend, no_aur)?;
 
-    let official_search = async { search_official_packages(query, limit).await };
+    let route = if super::common::requires_apt_lookup(backend, query) {
+        OfficialSearch::Direct
+    } else {
+        route
+    };
+    let official_search = search_official_packages(query, limit, route);
 
     let aur_search = async {
         if !include_aur {
@@ -362,9 +369,14 @@ fn truncate_search_results(packages: &mut Vec<DisplayPackage>, limit: usize) {
 async fn search_official_packages(
     query: &str,
     limit: usize,
+    route: OfficialSearch,
 ) -> Result<(Vec<DisplayPackage>, usize)> {
+    #[cfg(not(unix))]
+    let _ = (limit, route);
     #[cfg(unix)]
-    if let Ok(mut client) = DaemonClient::connect().await {
+    if route == OfficialSearch::DaemonFirst
+        && let Ok(mut client) = DaemonClient::connect().await
+    {
         match client.search(query, Some(limit)).await {
             Ok(res) => {
                 return Ok((
@@ -437,6 +449,10 @@ pub fn search_sync_cli_with_limit(
     }
     let backend = crate::package_managers::resolve_backend()?;
 
+    if super::common::requires_apt_lookup(backend, query) {
+        return Ok(false);
+    }
+
     // Fast path: official-only search via sync client (zero runtime overhead).
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
     if crate::core::env::distro::is_debian_like() {
@@ -456,7 +472,7 @@ pub fn search_sync_cli_with_limit(
         .enable_all()
         .build()?;
     rt.block_on(async {
-        search_internal(query, detailed, false, no_aur, limit).await?;
+        search_with_json(query, detailed, false, no_aur, limit).await?;
         // This runtime is about to be dropped, so a fire-and-forget usage
         // task would be cancelled. Flush at this owned shutdown boundary.
         crate::core::usage::sync_usage_now().await;
@@ -474,8 +490,17 @@ fn search_sync_official_only(query: &str, limit: usize, backend: Backend) -> Res
 
     #[cfg(unix)]
     {
-        let Ok(mut client) = SyncDaemonClient::acquire() else {
-            return Ok(false); // Daemon not running; caller falls back to async
+        let mut client = match SyncDaemonClient::acquire() {
+            Ok(client) => client,
+            // No request was sent. Let the async client retry a restarting daemon.
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(crate::core::client::retryable_connect_error) =>
+            {
+                return Err(error);
+            }
+            Err(_) => return Ok(false),
         };
 
         let Ok(res) = client.search(query, Some(limit)) else {
@@ -581,732 +606,4 @@ fn write_package_line<W: Write>(w: &mut W, pkg: &DisplayPackage) -> std::io::Res
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    fn assert_wire_search_json_source(
-        wire_source: crate::daemon::protocol::WirePackageSource,
-        expected_source: &str,
-    ) {
-        let package = DisplayPackage::from_wire(crate::daemon::protocol::PackageInfo {
-            name: "tree.x86_64".to_string(),
-            version: "2:2.2.1-4.fc44".to_string(),
-            description: "List \"directories\"\nrecursively".to_string(),
-            source: wire_source,
-        });
-        let actual =
-            serde_json::to_value(package).expect("serialize real wire-derived display row");
-        assert_eq!(
-            actual,
-            serde_json::json!({
-                "name": "tree.x86_64",
-                "version": "2:2.2.1-4.fc44",
-                "description": "List \"directories\"\nrecursively",
-                "source": expected_source,
-            }),
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn search_json_source_official_wire_record() {
-        assert_wire_search_json_source(
-            crate::daemon::protocol::WirePackageSource::Official,
-            "Official",
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn search_json_source_aur_wire_record() {
-        assert_wire_search_json_source(crate::daemon::protocol::WirePackageSource::Aur, "AUR");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn search_json_source_apt_wire_record() {
-        assert_wire_search_json_source(crate::daemon::protocol::WirePackageSource::Apt, "Official");
-    }
-
-    #[test]
-    #[cfg(not(feature = "arch"))]
-    fn search_json_source_native_record() {
-        let package = DisplayPackage::from_package(Package {
-            name: "tree.x86_64".to_string(),
-            version: crate::package_managers::types::Version::new("2:2.2.1-4.fc44"),
-            description: "List \"directories\"\nrecursively".to_string(),
-            source: PackageSource::Official,
-            installed: false,
-        });
-        assert_eq!(
-            serde_json::to_value(package).expect("serialize real native display row"),
-            serde_json::json!({
-                "name": "tree.x86_64",
-                "version": "2:2.2.1-4.fc44",
-                "description": "List \"directories\"\nrecursively",
-                "source": "Official",
-            }),
-        );
-    }
-
-    /// Format a package through the real production writer so the tests
-    /// assert the exact output users see instead of a duplicated format
-    /// string.
-    fn format_package(pkg: &super::DisplayPackage) -> String {
-        let mut buf = Vec::new();
-        write_package_line(&mut buf, pkg).expect("in-memory writer cannot fail");
-        String::from_utf8(buf).expect("writer only emits UTF-8")
-    }
-
-    fn display(name: &str) -> DisplayPackage {
-        DisplayPackage {
-            name: name.to_string(),
-            version: "1".to_string(),
-            description: String::new(),
-            source: "Official".to_string(),
-            votes: None,
-            popularity: None,
-            maintainer: None,
-            out_of_date: None,
-            extra_language_packs: 0,
-        }
-    }
-
-    fn fedora_presentation(
-        query: &str,
-        packages: Vec<DisplayPackage>,
-        json: bool,
-        limit: usize,
-    ) -> Vec<DisplayPackage> {
-        present_search_results(query, packages, json, limit, Backend::Fedora)
-    }
-
-    #[test]
-    fn fedora_search_literal_contexts_keep_qualified_names_literal() {
-        use crate::package_managers::Backend;
-        for backend in [
-            Backend::Arch,
-            Backend::Debian,
-            Backend::MacOS,
-            Backend::Mock,
-        ] {
-            let results = present_search_results(
-                "tree",
-                vec![
-                    display("tree-sitter-cli.x86_64"),
-                    display("tree-sitter-srpm-macros.noarch"),
-                    display("tree.x86_64"),
-                ],
-                true,
-                1,
-                backend,
-            );
-            assert_eq!(results[0].name, "tree-sitter-cli.x86_64", "{backend:?}");
-        }
-    }
-
-    #[test]
-    fn fedora_search_basename_survives_limit_writer_and_json() {
-        for json in [false, true] {
-            let mut exact = display("tree.x86_64");
-            exact.version = "2:2.2.1-4.fc44".into();
-            exact.description = "List directories recursively".into();
-            let results = fedora_presentation(
-                "tree",
-                vec![
-                    display("tree-sitter-cli.x86_64"),
-                    display("tree-sitter-srpm-macros.noarch"),
-                    exact,
-                ],
-                json,
-                1,
-            );
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].name, "tree.x86_64");
-            assert_eq!(results[0].version, "2:2.2.1-4.fc44");
-            assert_eq!(results[0].description, "List directories recursively");
-            assert_eq!(results[0].source, "DNF");
-            let serialized = serde_json::to_value(&results).expect("serialize ranked records");
-            assert_eq!(serialized[0]["name"], "tree.x86_64");
-            assert_eq!(serialized[0]["version"], "2:2.2.1-4.fc44");
-            assert_eq!(serialized[0]["description"], "List directories recursively");
-            assert_eq!(serialized[0]["source"], "DNF");
-            let rendered = format_package(&results[0]);
-            assert!(rendered.contains("tree.x86_64"), "{rendered}");
-            assert!(rendered.contains("2:2.2.1-4.fc44"), "{rendered}");
-            assert!(rendered.contains("DNF"), "{rendered}");
-        }
-    }
-
-    #[test]
-    fn fedora_search_full_identity_precedes_colliding_rpm_basename() {
-        for limit in [1, 10] {
-            let results = fedora_presentation(
-                "tree.x86_64",
-                vec![
-                    display("tree.x86_64.aarch64"),
-                    display("tree.x86_64-extra.noarch"),
-                    display("tree.x86_64"),
-                ],
-                true,
-                limit,
-            );
-            assert_eq!(results[0].name, "tree.x86_64");
-            if limit == 10 {
-                assert_eq!(results[1].name, "tree.x86_64.aarch64");
-            }
-        }
-    }
-
-    #[test]
-    fn fedora_search_dotted_and_multiarch_basenames_keep_qualified_ties() {
-        let python = fedora_presentation(
-            "python3.13",
-            vec![
-                display("python3.13-tools.x86_64"),
-                display("python3.13.x86_64"),
-            ],
-            true,
-            1,
-        );
-        assert_eq!(python[0].name, "python3.13.x86_64");
-        let results = fedora_presentation(
-            "tree",
-            vec![
-                display("tree-sitter-cli.x86_64"),
-                display("tree.x86_64"),
-                display("tree.noarch"),
-                display("tree.aarch64"),
-            ],
-            true,
-            10,
-        );
-        let names: Vec<_> = results
-            .iter()
-            .map(|package| package.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "tree.aarch64",
-                "tree.noarch",
-                "tree.x86_64",
-                "tree-sitter-cli.x86_64"
-            ]
-        );
-    }
-
-    #[test]
-    fn fedora_search_aur_and_unknown_sources_keep_literal_names() {
-        for source in ["AUR", "aur", "unknown"] {
-            let mut neighbor = display("tree.aarch64");
-            neighbor.source = source.into();
-            let results =
-                fedora_presentation("tree", vec![neighbor, display("tree.x86_64")], true, 10);
-            assert_eq!(results[0].name, "tree.x86_64", "{source}");
-            assert_eq!(results[1].name, "tree.aarch64");
-            assert_eq!(results[1].source, source);
-        }
-        assert!(fedora_presentation("tree", vec![display("tree.x86_64")], true, 0).is_empty());
-    }
-
-    #[test]
-    fn output_limit_applies_before_json_serialization() {
-        let mut packages = (0..3)
-            .map(|index| DisplayPackage {
-                name: format!("package-{index}"),
-                version: "1".to_string(),
-                description: String::new(),
-                source: "official".to_string(),
-                votes: None,
-                popularity: None,
-                maintainer: None,
-                out_of_date: None,
-                extra_language_packs: 0,
-            })
-            .collect::<Vec<_>>();
-
-        truncate_search_results(&mut packages, 2);
-        let json = serde_json::to_value(&packages).expect("serialize search results");
-        assert_eq!(json.as_array().map(Vec::len), Some(2));
-    }
-
-    #[test]
-    fn package_writer_strips_terminal_control_sequences() {
-        let package = DisplayPackage {
-            name: "safe\x1b]52;c;secret\x07".to_string(),
-            version: "1\nforged".to_string(),
-            description: "not rendered".to_string(),
-            source: "official".to_string(),
-            votes: None,
-            popularity: None,
-            maintainer: None,
-            out_of_date: None,
-            extra_language_packs: 0,
-        };
-
-        let output = format_package(&package);
-        assert!(!output.contains('\x1b'));
-        assert!(!output.contains('\x07'));
-        assert!(!output.contains("\nforged"));
-        assert!(!output.contains("not rendered"));
-    }
-
-    #[test]
-    fn firefox_exact_match_sorts_first() {
-        let mut packages = vec![
-            display("browserpass-firefox"),
-            display("firefox-developer-edition-i18n-af"),
-            display("firefox"),
-            display("firefox-adblock-plus"),
-            display("curl-impersonate"),
-        ];
-        rank_display_packages("firefox", &mut packages, SearchNameKind::Literal);
-        let names: Vec<&str> = packages.iter().map(|pkg| pkg.name.as_str()).collect();
-        assert_eq!(names[0], "firefox");
-        assert!(names.contains(&"firefox-adblock-plus"));
-        assert_eq!(names.last(), Some(&"curl-impersonate"));
-    }
-
-    #[test]
-    fn langpacks_sink_below_real_packages() {
-        let mut packages = vec![
-            display("firefox-developer-edition-i18n-af"),
-            display("firefox-developer-edition"),
-        ];
-        rank_display_packages("firefox", &mut packages, SearchNameKind::Literal);
-        assert_eq!(packages[0].name, "firefox-developer-edition");
-    }
-
-    #[test]
-    fn picker_is_json_and_pipe_safe() {
-        assert!(!should_offer_picker(true));
-        assert_eq!(should_offer_picker(false), console::user_attended());
-    }
-
-    #[test]
-    fn picker_labels_carry_name_version_source() {
-        assert_eq!(picker_label(&display("firefox")), "firefox 1 (Official)");
-    }
-
-    #[test]
-    fn picker_returns_none_without_a_terminal() {
-        let entries = vec![("firefox".to_string(), "firefox 1 (Official)".to_string())];
-        assert_eq!(pick_package(&[]), None);
-        if !console::user_attended() {
-            assert_eq!(pick_package(&entries), None);
-        }
-    }
-
-    #[test]
-    fn langpacks_collapse_into_one_group_row() {
-        let packages = vec![
-            display("firefox"),
-            display("firefox-developer-edition-i18n-af"),
-            display("firefox-developer-edition-i18n-an"),
-            display("firefox-developer-edition-i18n-ar"),
-        ];
-        let grouped = group_langpacks("firefox", packages);
-        assert_eq!(grouped.len(), 2);
-        let name = "firefox-developer-edition-i18n-af";
-        assert_eq!(grouped[1].name, name);
-        assert_eq!(
-            picker_label(&grouped[1]),
-            format!("{name} (+2 language packs) 1 (Official)")
-        );
-        assert!(format_package(&grouped[1]).contains(&format!("{name} (+2 language packs)")));
-    }
-
-    #[test]
-    fn explicit_langpack_query_keeps_its_row() {
-        let packages = vec![
-            display("firefox"),
-            display("firefox-i18n-af"),
-            display("firefox-i18n-an"),
-        ];
-        let grouped = group_langpacks("firefox-i18n-af", packages);
-        let names: Vec<&str> = grouped.iter().map(|pkg| pkg.name.as_str()).collect();
-        assert!(names.contains(&"firefox-i18n-af"));
-        assert!(names.iter().all(|name| !name.contains("language packs")));
-    }
-
-    #[test]
-    fn json_presentation_keeps_real_package_names() {
-        let packages = vec![
-            display("firefox"),
-            display("firefox-developer-edition-i18n-af"),
-            display("firefox-developer-edition-i18n-an"),
-            display("firefox-developer-edition-i18n-ar"),
-        ];
-        let json = present_search_results("firefox", packages, true, 50, Backend::Arch);
-        let names: Vec<&str> = json.iter().map(|pkg| pkg.name.as_str()).collect();
-        assert_eq!(names[0], "firefox");
-        assert!(names.contains(&"firefox-developer-edition-i18n-af"));
-        assert!(names.contains(&"firefox-developer-edition-i18n-an"));
-        assert!(names.iter().all(|name| !name.contains("language packs")));
-
-        let human = present_search_results(
-            "firefox",
-            vec![
-                display("firefox"),
-                display("firefox-developer-edition-i18n-af"),
-                display("firefox-developer-edition-i18n-an"),
-                display("firefox-developer-edition-i18n-ar"),
-            ],
-            false,
-            50,
-            Backend::Arch,
-        );
-        assert_eq!(human.len(), 2);
-        assert_eq!(human[1].name, "firefox-developer-edition-i18n-af");
-        assert!(format_package(&human[1]).contains("(+2 language packs)"));
-    }
-
-    #[test]
-    #[cfg(feature = "arch")]
-    fn test_display_package_from_package() {
-        let pkg = Package {
-            name: "firefox".to_string(),
-            version: alpm_types::Version::from(
-                "123.0-1".parse::<alpm_types::FullVersion>().unwrap(),
-            ),
-            description: "Fast web browser".to_string(),
-            source: crate::core::PackageSource::Official,
-            installed: false,
-        };
-
-        let display = DisplayPackage::from_package(pkg);
-        assert_eq!(display.name, "firefox");
-        assert_eq!(display.version, "123.0-1");
-        assert_eq!(display.description, "Fast web browser");
-        assert_eq!(display.source, "Official");
-        assert_eq!(
-            serde_json::to_value(&display).expect("serialize search result"),
-            serde_json::json!({
-                "name": "firefox",
-                "version": "123.0-1",
-                "description": "Fast web browser",
-                "source": "Official",
-            })
-        );
-    }
-
-    #[test]
-    fn test_format_package_aur() {
-        let pkg = DisplayPackage {
-            name: "yay".to_string(),
-            version: "12.0.0".to_string(),
-            description: "AUR helper".to_string(),
-            source: "AUR".to_string(),
-            votes: None,
-            popularity: None,
-            maintainer: None,
-            out_of_date: None,
-            extra_language_packs: 0,
-        };
-
-        let formatted = format_package(&pkg);
-        assert!(formatted.contains("yay"));
-        assert!(formatted.contains("12.0.0"));
-        assert!(formatted.contains("AUR"));
-    }
-
-    #[test]
-    fn aur_popularity_is_not_rendered_as_a_percentage() {
-        #[cfg(feature = "arch")]
-        let package = DisplayPackage::from_aur_detail(
-            serde_json::from_value(serde_json::json!({
-                "Name": "yay",
-                "Version": "12.0.0",
-                "Description": "AUR helper",
-                "NumVotes": 10,
-                "Popularity": 0.73,
-                "FirstSubmitted": 1,
-                "LastModified": 2
-            }))
-            .expect("AUR RPC fixture"),
-        );
-        #[cfg(not(feature = "arch"))]
-        let package = DisplayPackage {
-            name: "yay".to_string(),
-            version: "12.0.0".to_string(),
-            description: "AUR helper".to_string(),
-            source: "AUR".to_string(),
-            votes: Some(10),
-            popularity: Some(0.73),
-            maintainer: None,
-            out_of_date: None,
-            extra_language_packs: 0,
-        };
-        let formatted = format_package(&package);
-        assert!(formatted.contains("0.7"));
-        assert!(!formatted.contains("0.7%"));
-    }
-
-    #[test]
-    fn test_format_package_official() {
-        let pkg = DisplayPackage {
-            name: "pacman".to_string(),
-            version: "6.0.0".to_string(),
-            description: "Package manager".to_string(),
-            source: "core".to_string(),
-            votes: None,
-            popularity: None,
-            maintainer: None,
-            out_of_date: None,
-            extra_language_packs: 0,
-        };
-
-        let formatted = format_package(&pkg);
-        assert!(formatted.contains("pacman"));
-        assert!(formatted.contains("6.0.0"));
-        assert!(formatted.contains("core"));
-    }
-
-    #[tokio::test]
-    async fn test_search_query_too_long() {
-        let long_query = "a".repeat(101);
-        let result = search_internal(&long_query, false, false, false, 50).await;
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Search query too long")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_search_query_control_chars() {
-        let result = search_internal("test\x00query", false, false, false, 50).await;
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("invalid characters")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_search_query_path_traversal() {
-        let result = search_internal("../etc/passwd", false, false, false, 50).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("path traversal"));
-    }
-
-    #[tokio::test]
-    async fn test_search_query_shell_metacharacters() {
-        let result = search_internal("test;rm -rf", false, false, false, 50).await;
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("shell metacharacters")
-        );
-    }
-
-    #[test]
-    fn test_search_sync_cli_validation() {
-        assert!(!search_sync_cli("a".repeat(101).as_str(), false, true).unwrap());
-
-        assert!(!search_sync_cli("test\x00query", false, true).unwrap());
-
-        assert!(!search_sync_cli("../passwd", false, true).unwrap());
-
-        assert!(!search_sync_cli("test;ls", false, true).unwrap());
-    }
-
-    #[test]
-    fn combined_arch_search_explains_the_aur_minimum_before_querying() -> Result<()> {
-        let error = should_search_aur("x", Backend::Arch, false)
-            .expect_err("the AUR does not support a single-byte query");
-        assert!(error.to_string().contains("--no-aur"));
-        assert!(format!("{error:#}").contains("at least 2 non-whitespace bytes"));
-        assert!(validate_search_query("x").is_ok());
-        assert!(!should_search_aur("x", Backend::Arch, true)?);
-        assert!(!should_search_aur("x", Backend::Debian, false)?);
-        assert!(should_search_aur("é", Backend::Arch, false)?);
-        Ok(())
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn native_arch_search_reads_the_local_aur_catalog() -> Result<()> {
-        const TEST: &str =
-            "cli::packages::search::tests::native_arch_search_reads_the_local_aur_catalog";
-        if crate::core::testing::run_isolated_test(TEST)
-            || crate::config::Settings::rerun_test_unprivileged(TEST)
-        {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            !crate::core::is_root(),
-            "search fixture requires an ordinary user"
-        );
-        let fixture = tempfile::tempdir()?;
-        let root = fixture.path().join("root");
-        let database = root.join("var/lib/pacman");
-        std::fs::create_dir_all(database.join("local"))?;
-        std::fs::create_dir(database.join("sync"))?;
-        std::fs::write(database.join("local/ALPM_DB_VERSION"), "9\n")?;
-        let pacman = fixture.path().join("pacman.conf");
-        std::fs::write(&pacman, "[options]\nSigLevel = Never\n[fixture]\n")?;
-        let repository = std::fs::File::create(database.join("sync/fixture.db"))?;
-        let mut official = tar::Builder::new(flate2::write::GzEncoder::new(
-            repository,
-            flate2::Compression::fast(),
-        ));
-        let descriptor = b"%NAME%\nomg-search-fixture-official\n\n%VERSION%\n1-1\n\n%DESC%\nOfficial search fixture\n\n";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(descriptor.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        let path = "omg-search-fixture-official-1-1/desc";
-        official.append_data(&mut header, path, &descriptor[..])?;
-        official.into_inner()?.finish()?;
-        let cache = fixture.path().join("cache");
-        let settings_dir = fixture.path().join("config");
-        let data = fixture.path().join("data");
-        let socket = fixture.path().join("absent.sock");
-        crate::core::paths::set_test_overrides(Some(root), Some(database));
-        temp_env::with_vars(
-            [
-                ("OMG_TEST_MODE", None),
-                ("OMG_TEST_DISTRO", None),
-                ("OMG_PACMAN_CONF", Some(pacman.as_os_str())),
-                ("OMG_CACHE_DIR", Some(cache.as_os_str())),
-                ("OMG_CONFIG_DIR", Some(settings_dir.as_os_str())),
-                ("OMG_DATA_DIR", Some(data.as_os_str())),
-                ("OMG_SOCKET_PATH", Some(socket.as_os_str())),
-            ],
-            || -> Result<()> {
-                assert_eq!(crate::package_managers::resolve_backend()?, Backend::Arch);
-                let mut settings = crate::config::Settings::default();
-                settings.aur.use_metadata_archive = true;
-                settings.aur.metadata_cache_ttl_secs = 3600;
-                settings.save()?;
-                let config = crate::config::Settings::config_path()?;
-                let archive = fixture.path().join("metadata.json.gz");
-                let metadata = br#"[{"Name":"omg-search-fixture","Version":"2-1","Description":"Local AUR result","Maintainer":null,"NumVotes":0,"Popularity":0.0,"OutOfDate":null,"LastModified":1}]"#;
-                let file = std::fs::File::create(&archive)?;
-                let mut compressed =
-                    flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-                compressed.write_all(metadata)?;
-                compressed.finish()?;
-                crate::package_managers::aur_metadata::publish_test_metadata(&archive)?;
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                runtime.block_on(async {
-                    let matches = super::search_aur_packages("omg-search-fixture", false).await?;
-                    assert_eq!(matches.len(), 1);
-                    assert_eq!(matches[0].name, "omg-search-fixture");
-                    assert_eq!(matches[0].version, "2-1");
-                    super::search_with_json("omg-search-fixture", false, true, false, 10).await?;
-                    super::search_with_json("x", false, true, true, 10).await?;
-
-                    // Both backends read this file. Keep its TOML valid and
-                    // make only the AUR settings invalid.
-                    std::fs::write(config, "[aur]\nmetadata_cache_ttl_secs = 604801\n")?;
-                    crate::package_managers::alpm_direct::clear_alpm_cache();
-                    let error = super::search_aur_packages("omg-search-fixture", false)
-                        .await
-                        .err()
-                        .context("invalid AUR cache lifetime was accepted")?;
-                    assert!(format!("{error:#}").contains("metadata_cache_ttl_secs too large"));
-                    let (source, count) =
-                        super::search_official_packages("omg-search-fixture", 10).await?;
-                    assert_eq!(count, 1);
-                    assert_eq!(source[0].name, "omg-search-fixture-official");
-                    super::search_with_json("omg-search-fixture", false, true, false, 10).await?;
-                    let error =
-                        super::search_with_json("omg-unmatched-fixture", false, true, false, 10)
-                            .await
-                            .expect_err(
-                                "an AUR failure without an official result must fail the search",
-                            );
-                    assert!(error.to_string().contains("Failed to search AUR packages"));
-                    Ok(())
-                })
-            },
-        )
-    }
-
-    #[test]
-    fn fedora_search_parity_cli_native_literal_rows_are_the_expected_prefix() {
-        use crate::daemon::index::search_parity_fixture::{EXPECTED, RECORDS};
-        let packages = RECORDS
-            .iter()
-            .rev()
-            .map(|&(name, version, description)| DisplayPackage {
-                name: name.into(),
-                version: version.into(),
-                description: description.into(),
-                source: "Official".into(),
-                votes: None,
-                popularity: None,
-                maintainer: None,
-                out_of_date: None,
-                extra_language_packs: 0,
-            })
-            .collect();
-        let actual = present_search_results("tree", packages, true, 20, Backend::Fedora);
-        assert_eq!(actual.len(), 20);
-        for (row, &(name, version, description)) in actual.iter().zip(EXPECTED) {
-            assert_eq!(
-                (&*row.name, &*row.version, &*row.description),
-                (name, version, description)
-            );
-            assert_eq!(row.source, "DNF");
-        }
-    }
-
-    #[test]
-    fn fedora_search_parity_cli_description_witness_precedes_language_packs() {
-        let mut packages: Vec<_> = (0..1200)
-            .rev()
-            .map(|i| DisplayPackage {
-                name: format!("zzztree-i18n-aa{i:04}.noarch"),
-                version: "1".into(),
-                description: "name substring".into(),
-                source: "Official".into(),
-                votes: None,
-                popularity: None,
-                maintainer: None,
-                out_of_date: None,
-                extra_language_packs: 0,
-            })
-            .collect();
-        packages.push(DisplayPackage {
-            name: "t-r-e-e.noarch".into(),
-            version: "7:8-9.fc44".into(),
-            description: "tree viewer from description".into(),
-            source: "Official".into(),
-            votes: None,
-            popularity: None,
-            maintainer: None,
-            out_of_date: None,
-            extra_language_packs: 0,
-        });
-        let actual = present_search_results("tree", packages, true, 1000, Backend::Fedora);
-        assert_eq!(actual.len(), 1000);
-        assert_eq!(
-            (
-                &*actual[0].name,
-                &*actual[0].version,
-                &*actual[0].description
-            ),
-            (
-                "t-r-e-e.noarch",
-                "7:8-9.fc44",
-                "tree viewer from description"
-            )
-        );
-        for (i, row) in actual.iter().skip(1).enumerate() {
-            assert_eq!(row.name, format!("zzztree-i18n-aa{i:04}.noarch"));
-        }
-    }
-}
+mod tests;

@@ -679,11 +679,28 @@ DOCKERFILE
   if [[ "$engine" == docker ]] && "$engine" buildx version >/dev/null 2>&1; then
     build_args=(buildx build --no-cache --load)
   fi
-  if ! "$TIMEOUT_BIN" --kill-after=5s "${build_timeout}s" "$engine" "${build_args[@]}" \
+  local started=$SECONDS rc=0 outcome=completed
+  "$TIMEOUT_BIN" --kill-after=5s "${build_timeout}s" "$engine" "${build_args[@]}" \
     --iidfile "$workdir/$seed.id" -f "$recipe" "$context" \
-    > "$run_evidence/$seed.log" 2>&1; then
-    return 1
-  fi
+    > "$run_evidence/$seed.log" 2>&1 || rc=$?
+  case $rc in
+    0) ;;
+    124) outcome=timeout ;;
+    130|143) outcome=interrupted ;;
+    137) outcome=killed ;;
+    *)
+      outcome=build_failed
+      if grep -Eiq 'context cancel(l)?ed|operation was cancel(l)?ed|^#?[0-9]+ CANCELED' "$run_evidence/$seed.log"; then
+        outcome=builder_canceled
+      fi
+      ;;
+  esac
+  {
+    printf 'phase=cache_seed_build\nengine=%s\ncommand=%s\n' "$engine" "${build_args[*]}"
+    printf 'timeout_seconds=%s\nelapsed_seconds=%s\n' "$build_timeout" "$((SECONDS - started))"
+    printf 'observed_exit=%s\noutcome=%s\n' "$rc" "$outcome"
+  } > "$run_evidence/$seed-build.txt" || return 1
+  (( rc == 0 )) || return 1
   image_id=$(cat "$workdir/$seed.id") || return 1
   [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   prepared_image=$image_id
@@ -748,7 +765,7 @@ run_distro() (
   case "$distro" in
     fedora|debian|ubuntu)
       if ! prepare_package_cache_image "$workdir" "$distro"; then
-        record_harness_error "$distro" "failed to seed package metadata cache; see $distro-cache-seed.log"
+        record_harness_error "$distro" "package metadata setup failed before product execution. See $distro-cache-seed-build.txt and $distro-cache-seed.log"
         return 3
       fi
       ;;

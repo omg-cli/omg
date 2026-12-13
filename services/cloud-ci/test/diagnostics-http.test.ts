@@ -116,6 +116,7 @@ test("diagnostic listing skips only retention sidecars and keeps bounded continu
   const bucket = {
     get: async (key: string) => {
       reads.push(key);
+
       return null;
     },
     list: async (options: ListOptions) => {

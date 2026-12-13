@@ -516,6 +516,16 @@ class FedoraSetupSourceTests(unittest.TestCase):
 
 
 class QemuConcurrencyTests(unittest.TestCase):
+    def test_dispatches_are_independent_at_workflow_and_arm_job_scope(self) -> None:
+        workflow = CI_YML.with_name("qemu-matrix.yml").read_text(encoding="utf-8")
+        groups = re.findall(r"^ +group: (qemu-.+)$", workflow, re.MULTILINE)
+        self.assertEqual(len(groups), 3)
+        self.assertIn("inputs.partition", groups[0])
+        for group in groups:
+            self.assertIn("github.event_name == 'workflow_dispatch' && github.run_id || github.event_name", group)
+            self.assertIn("github.ref", group)
+            self.assertIn("github.workflow", group)
+
     def test_matrix_jobs_have_distinct_concurrency_groups(self) -> None:
         workflow = CI_YML.with_name("qemu-matrix.yml").read_text(encoding="utf-8")
         groups: list[str] = []

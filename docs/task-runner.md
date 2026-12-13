@@ -11,7 +11,7 @@ description: Find and run project build, test, and other tasks with OMG
 ## What you need first
 
 - [Install OMG](./installation.md) and open a terminal in your project directory.
-- Install the project's normal build tools and dependencies. OMG may offer to install a missing runtime or enable a JavaScript package manager, but task detection does not install every dependency.
+- Install the project's build tools, package manager and dependencies. OMG may offer to install a missing runtime.
 - If you need a term explained, see the [glossary](./glossary.md).
 
 ## Run a task
@@ -28,7 +28,7 @@ OMG prints the selected ecosystem and source file before it runs the task. To pa
 omg run test -- --coverage
 ```
 
-Task names can contain ASCII letters, digits, `-`, `_`, and `.`. A colon in a requested name, such as `test:watch`, is rejected by the current CLI. Run that script with its native tool instead.
+Task names can contain ASCII letters, digits, `-`, `_`, `.` and `:`. A name cannot start with `-`. For example, use `omg run test:watch` to run a script named `test:watch`.
 
 ## Project files OMG reads
 
@@ -71,11 +71,11 @@ test = "rust"
 build = "node"
 ```
 
-`--all` runs every detected match for one task name, one after another. If one fails, execution stops. `--all` and `--using` cannot be combined.
+`--using` overrides this preference. `--all` ignores it and runs every detected match in sequence, stopping at the first failure. These flags are mutually exclusive. Both require a detected match, so a missing task fails without trying another runner or an executable on `PATH`.
 
 ## Choose a JavaScript package manager
 
-For `package.json`, OMG checks the `packageManager` field first. It then checks `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, and `package-lock.json` or `npm-shrinkwrap.json`, in that order. With no marker, it uses npm. The current detector does not use `bun.lock` as a marker.
+For `package.json`, OMG checks the `packageManager` field first. It then checks for a Bun lockfile (`bun.lock` or `bun.lockb`), `pnpm-lock.yaml`, `yarn.lock`, and `package-lock.json` or `npm-shrinkwrap.json`, in that order. With no marker, it uses npm.
 
 ```json
 {
@@ -84,7 +84,9 @@ For `package.json`, OMG checks the `packageManager` field first. It then checks 
 }
 ```
 
-The field selects the manager name. OMG does not pin or install the exact `@9.0.0` version from that field. If pnpm or Yarn is missing, OMG may offer to enable it through Corepack. Check the tool version separately when exact reproducibility matters.
+The field selects the manager name. OMG does not pin or install the exact `@9.0.0` version from that field. Install or enable pnpm or Yarn before running a task that needs it.
+
+Without a project pin, OMG can reuse a stable managed Node.js or Bun installation. When it needs to install a runtime, the defaults are Node.js LTS and the latest stable Bun. Pin a version for reproducible builds. Java pins use the JDK feature number, so `21` and `21.0` both select the `21` installation.
 
 ## Watch and parallel modes
 

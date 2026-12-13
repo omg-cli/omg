@@ -67,11 +67,12 @@ def validate_receipt(result, expected):
 def execute(args):
     QEMU.require(os.name == 'nt', 'this runner requires native Windows')
     QEMU.require(re.fullmatch('[a-f0-9]{40}', args.source_sha), 'source SHA must be a full commit ID')
-    args.state = QEMU.owned(args.state, ROOT / '.git')
-    args.state.mkdir(parents=True, exist_ok=True)
+    owner = QEMU.guest_storage_root(ROOT)
+    args.state = QEMU.owned(args.state or owner / 'native-whpx-20261110/state', owner)
     QEMU.require(args.state.drive.upper() == 'C:', 'guest data must stay on C:')
-    args.tools = QEMU.owned(args.tools, ROOT / '.git')
-    args.image = QEMU.owned(args.image, ROOT / '.git')
+    args.tools = QEMU.owned(args.tools, owner)
+    args.image = QEMU.owned(args.image, owner)
+    args.state.mkdir(parents=True, exist_ok=True)
     args.template = QEMU.owned(args.template, args.state)
     args.distro = 'ubuntu'
     metadata = args.template.parent / 'metadata.json' if args.template.name == 'disk.qcow2' else args.template.with_suffix('.json')
@@ -104,14 +105,13 @@ def execute(args):
     guest, succeeded = QEMU.Guest(args, run, args.template, False, host), False
     try:
         entry = json.loads(QEMU.MANIFEST.read_text(encoding='utf-8'))['images']['ubuntu-x86_64']
-        original = os.environ.copy()
-        os.environ['PATH'] = str(args.tools / 'usr/bin') + os.pathsep + original['PATH']
+        original_path = os.environ['PATH']
+        os.environ['PATH'] = str(args.tools / 'usr/bin') + os.pathsep + original_path
         try:
             host['image'] = QEMU.IMAGES.verify(QEMU.MANIFEST, 'ubuntu-x86_64', entry['url'], entry['digest'],
                                                 args.image, str(args.tools / 'usr/bin/gpgv.exe'))
         finally:
-            os.environ.clear()
-            os.environ.update(original)
+            os.environ['PATH'] = original_path
         guest.start()
         QEMU.require(host['bootId'] != record['preparationBootId'], 'prepared boot identity was reused')
         guest.transfer(archive, '/home/bench/source.tar')
@@ -165,7 +165,7 @@ def main(argv=None):
     parser.add_argument('--image', required=True, type=Path)
     parser.add_argument('--template', required=True, type=Path)
     parser.add_argument('--source-sha', required=True)
-    parser.add_argument('--state', type=Path, default=ROOT / '.git/native-whpx-20261110/state')
+    parser.add_argument('--state', type=Path, help='Guest directory under this checkout\'s Git metadata')
     parser.add_argument('--memory-mib', type=int, choices=(4096, 6144, 8192), default=4096)
     args = parser.parse_args(argv)
     try:

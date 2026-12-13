@@ -94,11 +94,14 @@ fn host_os_tokens() -> &'static [&'static str] {
     }
 }
 
+const X86_64_ALIASES: &[&str] = &["x86_64", "amd64", "x64"];
+const AARCH64_ALIASES: &[&str] = &["aarch64", "arm64", "arm64v8"];
+
 /// Host arch token candidates, most specific first.
 fn host_arch_tokens() -> &'static [&'static str] {
     match std::env::consts::ARCH {
-        "x86_64" => &["x86_64", "amd64", "x64"],
-        "aarch64" => &["aarch64", "arm64"],
+        "x86_64" => X86_64_ALIASES,
+        "aarch64" => AARCH64_ALIASES,
         _ => &[],
     }
 }
@@ -140,10 +143,6 @@ fn has_token(name: &str, needle: &str) -> bool {
 /// Asset names that cannot run on this host.
 fn is_excluded_platform(name: &str) -> bool {
     const WINDOWS: &[&str] = &["windows", "win64", "win32", "msvc", "mingw"];
-    const OTHER_ARCH: &[&str] = &[
-        "armv7", "armv6", "armhf", "i386", "i686", "386", "32-bit", "ppc64", "s390x", "riscv",
-        "mips", "loong64",
-    ];
     // Source and documentation archives are never installable payloads
     // (e.g. `otp_src_27.0.tar.gz`, `scala-docs-*.tgz`).
     const NOT_A_BINARY: &[&str] = &[
@@ -160,7 +159,6 @@ fn is_excluded_platform(name: &str) -> bool {
     ];
     OTHER_OS.iter().any(|token| has_token(name, token))
         || WINDOWS.iter().any(|token| name.contains(token))
-        || OTHER_ARCH.iter().any(|token| has_token(name, token))
         || NOT_A_BINARY.iter().any(|token| has_token(name, token))
 }
 
@@ -228,19 +226,9 @@ fn score_asset(asset_name: &str) -> Option<i64> {
     if !os_tokens.iter().any(|token| name.contains(token)) {
         return None;
     }
-    let arch_tokens = host_arch_tokens();
-    let arch_rank = arch_tokens
-        .iter()
-        .position(|token| {
-            name.contains(&format!("-{token}"))
-                || name.contains(&format!("_{token}"))
-                || name.contains(&format!(".{token}"))
-                || name.contains(token)
-        })
-        .unwrap_or(arch_tokens.len());
-    if arch_rank >= arch_tokens.len() {
+    let AssetArch::Host(arch_rank) = asset_arch(&name, host_arch_tokens()) else {
         return None;
-    }
+    };
     // Prefer gnu over musl on Linux (glibc hosts), archives over bare
     // binaries, and exact-arch matches over genus matches.
     let musl_penalty = i64::from(name.contains("musl"));
@@ -280,7 +268,7 @@ fn select_asset<'a>(
     // keep only viable assets, prefer the host arch, and break remaining
     // ties by smallest name so multi-variant releases (per-OTP zips) resolve
     // deterministically — the lowest variant has the widest compatibility.
-    let mut fallback: Vec<(&GithubAsset, ArchiveKind)> = assets
+    assets
         .iter()
         .filter(|asset| allowed(asset))
         .filter_map(|asset| {
@@ -288,24 +276,17 @@ fn select_asset<'a>(
             if is_sidecar_or_packaging(&name)
                 || is_excluded_platform(&name)
                 || names_foreign_os(&name)
-                || names_foreign_arch(&name)
             {
                 return None;
             }
-            classify_archive(&asset.name).map(|kind| (asset, kind))
+            let arch = asset_arch(&name, host_arch_tokens());
+            if arch == AssetArch::Foreign {
+                return None;
+            }
+            Some((asset, classify_archive(&name)?, arch))
         })
-        .collect();
-    fallback.sort_by(|a, b| {
-        let arch_match = |asset: &GithubAsset| {
-            host_arch_tokens()
-                .iter()
-                .any(|token| asset.name.contains(*token))
-        };
-        arch_match(b.0)
-            .cmp(&arch_match(a.0))
-            .then_with(|| a.0.name.cmp(&b.0.name))
-    });
-    fallback.into_iter().next()
+        .min_by_key(|(asset, _, arch)| (*arch == AssetArch::Neutral, &asset.name))
+        .map(|(asset, kind, _)| (asset, kind))
 }
 
 /// Whether a bare asset name claims a foreign OS (used by the fallback pass
@@ -320,19 +301,63 @@ fn names_foreign_os(name: &str) -> bool {
     }
 }
 
-/// Whether an asset names an architecture other than the host's.
-///
-/// Substring matching is deliberate here: it catches variants the segment
-/// matcher cannot enumerate (`armv7l` via `armv7`). The host's own tokens
-/// are excluded first, so `amd64` never rejects an x86_64 asset.
-fn names_foreign_arch(name: &str) -> bool {
-    const ALL_ARCH: &[&str] = &[
-        "x86_64", "amd64", "x64", "aarch64", "arm64", "armv7", "armv6", "i386", "i686", "armhf",
-        "ppc64", "s390x", "riscv", "mips", "loong64",
-    ];
-    ALL_ARCH
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetArch {
+    Neutral,
+    Host(usize),
+    Foreign,
+}
+
+/// Some publishers concatenate OS and CPU labels (linuxarm64) or
+/// append an x86 microarchitecture level (amd64v3, x86_64v2).
+fn arch_segment(part: &str) -> &str {
+    let token = ["linux", "darwin", "macos", "osx", "apple"]
         .iter()
-        .any(|token| !host_arch_tokens().contains(token) && name.contains(token))
+        .find_map(|os| part.strip_prefix(os).or_else(|| part.strip_suffix(os)))
+        .unwrap_or(part);
+    match token.rsplit_once('v') {
+        Some((base @ ("amd64" | "x64" | "64"), "1" | "2" | "3" | "4")) => base,
+        _ => token,
+    }
+}
+
+fn is_unsupported_arch(token: &str) -> bool {
+    const OTHER_ARCH: &[&str] = &[
+        "x86", "x32", "386", "i386", "i486", "i586", "i686", "32bit", "arm", "armel", "armhf",
+        "s390x", "riscv", "mips", "mipsel", "mipsle", "loong64", "wasm",
+    ];
+    // Keep ABI extensions such as armv7neon and riscv64gc in their families.
+    OTHER_ARCH.contains(&token)
+        || ["armv", "riscv", "ppc", "mips", "loongarch", "wasm"]
+            .iter()
+            .any(|prefix| {
+                token
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            })
+}
+
+/// Match complete architecture labels in both passes. A foreign label
+/// disqualifies a payload even when another label matches the host.
+fn asset_arch(name: &str, host: &[&str]) -> AssetArch {
+    let mut parts = name.split(['-', '_', '.']).map(arch_segment).peekable();
+    let mut rank = None;
+    while let Some(part) = parts.next() {
+        let token = match part {
+            "x86" if parts.next_if_eq(&"64").is_some() => "x86_64",
+            "32" if parts.next_if_eq(&"bit").is_some() => return AssetArch::Foreign,
+            other => other,
+        };
+        if let Some(index) = host.iter().position(|&alias| alias == token) {
+            rank = Some(rank.map_or(index, |current: usize| current.min(index)));
+        } else if X86_64_ALIASES.contains(&token)
+            || AARCH64_ALIASES.contains(&token)
+            || is_unsupported_arch(token)
+        {
+            return AssetArch::Foreign;
+        }
+    }
+    rank.map_or(AssetArch::Neutral, AssetArch::Host)
 }
 
 /// Generic manager for one [`RegistryTool`].
@@ -1511,6 +1536,87 @@ mod tests {
         if cfg!(target_arch = "x86_64") {
             assert!(select_asset(&assets, None, None).is_none());
         }
+    }
+
+    #[test]
+    fn architecture_labels_are_exact_and_host_specific() {
+        for (host, other, names) in [
+            (
+                X86_64_ALIASES,
+                AARCH64_ALIASES,
+                [
+                    "tool_x86_64.zip",
+                    "tool-amd64",
+                    "tool.x64.tgz",
+                    "tool-linuxamd64",
+                    "tool.amd64v3.zip",
+                    "tool-linuxx86_64v2.tgz",
+                ],
+            ),
+            (
+                AARCH64_ALIASES,
+                X86_64_ALIASES,
+                [
+                    "tool_aarch64.zip",
+                    "tool-arm64",
+                    "tool.arm64v8.tgz",
+                    "tool-linuxarm64",
+                    "tool.aarch64linux.zip",
+                    "tool-darwinarm64.tgz",
+                ],
+            ),
+        ] {
+            for name in names {
+                assert!(
+                    matches!(asset_arch(name, host), AssetArch::Host(_)),
+                    "{name}"
+                );
+                assert_eq!(asset_arch(name, other), AssetArch::Foreign, "{name}");
+            }
+            for name in ["charm-1.0.zip", "tool-13864.tgz", "elixir-otp-27.zip"] {
+                assert_eq!(asset_arch(name, host), AssetArch::Neutral, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_asset_rejects_incompatible_and_mixed_architectures() {
+        for arch in [
+            "x86",
+            "arm",
+            "armv7l",
+            "x32",
+            "wasm",
+            "wasm32",
+            "32-bit",
+            "riscv64",
+            "ppc64le",
+            "riscv64gc",
+            "armv7neon",
+        ] {
+            let name = format!("tool-{arch}.tar.gz");
+            assert!(
+                select_asset(&[asset(&name)], None, None).is_none(),
+                "{name}"
+            );
+            let mixed = format!(
+                "tool-{}-{}-{arch}.tar.gz",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            let assets = [asset(&mixed), asset("tool.zip")];
+            let (selected, _) = select_asset(&assets, None, None).expect("neutral alternative");
+            assert_eq!(selected.name, "tool.zip", "{mixed}");
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn fallback_prefers_exact_host_label_even_in_uppercase() {
+        let host = format!("tool_{}.zip", std::env::consts::ARCH.to_ascii_uppercase());
+        let assets = [asset("tool.zip"), asset(&host)];
+        let (selected, _) = select_asset(&assets, None, None).expect("host alternative");
+        assert_eq!(selected.name, host);
     }
 
     #[test]

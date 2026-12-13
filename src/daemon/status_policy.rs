@@ -7,14 +7,42 @@
 //! types stay declarative and the invariants stay tested in one place.
 
 use super::protocol::StatusResult;
-use crate::core::security::scan::{AuditCoverage, SecurityAuditResult};
+use crate::core::security::scan::{AuditCoverage, InstalledIdentity, SecurityAuditResult};
+use crate::package_managers::types::SecurityPackage;
 
-pub(super) fn reported_vulnerability_counts(
-    scan: SecurityAuditResult,
-) -> anyhow::Result<(usize, usize)> {
+/// Only reuse a scan with the same package names, versions and architectures.
+/// Equal package counts alone cannot detect an in-place upgrade.
+#[derive(Debug)]
+pub(super) struct ReportedScan {
+    pub(super) counts: (usize, usize),
+    packages: Vec<InstalledIdentity>,
+}
+
+impl ReportedScan {
+    pub(super) fn matches(&self, inventory: &[SecurityPackage]) -> bool {
+        if inventory.len() != self.packages.len() {
+            return false;
+        }
+        let mut current: Vec<_> = inventory.iter().map(InstalledIdentity::from).collect();
+        current.sort_unstable();
+        current == self.packages
+    }
+}
+
+pub(super) fn reported_scan(scan: SecurityAuditResult) -> anyhow::Result<ReportedScan> {
     match scan.coverage {
-        AuditCoverage::Reported { unassessed, .. } => {
-            Ok((scan.total_vulnerabilities, unassessed.len()))
+        AuditCoverage::Reported {
+            mut assessed,
+            unassessed,
+            ..
+        } => {
+            let counts = (scan.total_vulnerabilities, unassessed.len());
+            assessed.extend(unassessed.into_iter().map(|entry| entry.package));
+            assessed.sort_unstable();
+            Ok(ReportedScan {
+                counts,
+                packages: assessed,
+            })
         }
         AuditCoverage::Unreported => {
             Err(anyhow::anyhow!("Security scan omitted advisory coverage"))
@@ -92,7 +120,7 @@ mod tests {
 
     #[test]
     fn unreported_package_coverage_does_not_replace_the_last_scan() {
-        use super::reported_vulnerability_counts;
+        use super::reported_scan;
         use crate::core::security::scan::{AuditCoverage, SecurityAuditResult};
 
         let scan = SecurityAuditResult {
@@ -101,7 +129,7 @@ mod tests {
             high_severity: 0,
             vulnerabilities: Vec::new(),
         };
-        let summary = reported_vulnerability_counts(scan);
+        let summary = reported_scan(scan).map(|reported| reported.counts);
         assert_eq!(
             summary
                 .as_ref()

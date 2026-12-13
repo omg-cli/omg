@@ -14,7 +14,9 @@ type RunnerMetadata = {
   diagnosticRunId?: string;
   leafStep?: string;
 };
+
 const metadataKey = "omg:runner-metadata";
+
 const teardownKey = "omg:runner-teardown";
 
 export class CiSandbox extends NativeCiSandbox {
@@ -90,11 +92,13 @@ export class CiSandbox extends NativeCiSandbox {
     OMG_CI_LEAF_STEP?: string;
   } | undefined) {
     const diagnosticRunId = env?.OMG_DIAGNOSTIC_RUN_ID;
+
     const reportRunId =
       env?.OMG_CI_LEAF_STEP === "rust-portable-tests"
         ? env?.OMG_REPORT_RUN_ID ??
           (diagnosticRunId && runIdPattern.test(diagnosticRunId) ? diagnosticRunId : undefined)
         : undefined;
+
     await this.ctx.storage.put<RunnerMetadata>(metadataKey, {
       reportRunId,
       leafStep: env?.OMG_CI_LEAF_STEP,
@@ -166,15 +170,18 @@ export class CiSandbox extends NativeCiSandbox {
 
     return this.trace("backup", async () => {
       const metadata = await this.ctx.storage.get<RunnerMetadata>(metadataKey);
+
       return super.createBackup({ ...options, localBucket, ...leafSnapshotOptions(metadata?.leafStep) });
     });
   }
   override startProcess(...args: Parameters<NativeCiSandbox["startProcess"]>) {
     this.assertStartAllowed();
+
     return this.trace("process-start", async () => {
       this.assertStartAllowed();
       await this.persistRunnerMetadata(args[1]?.env);
       this.assertStartAllowed();
+
       return super.startProcess(...args);
     });
   }
@@ -248,11 +255,13 @@ export class CiSandbox extends NativeCiSandbox {
   }
   override destroy() {
     this.teardown = true;
+
     return this.trace("destroy", async () => {
       try {
         await this.ctx.storage.put(teardownKey, true);
         const metadata = await this.ctx.storage.get<RunnerMetadata>(metadataKey);
         const streams: { stream: string; status: string }[] = [];
+
         if (metadata?.diagnosticRunId && metadata.leafStep) {
           for (const stream of ["stdout", "stderr"]) {
             const status = await retainRunnerLog(metadata.diagnosticRunId, metadata.leafStep, stream, {
@@ -263,11 +272,14 @@ export class CiSandbox extends NativeCiSandbox {
                 })
               ).content,
             }, this.env.BACKUP_BUCKET);
+
             streams.push({ stream, status });
+
             if (status !== "saved")
               console.warn(JSON.stringify({ event: "runner_log_unavailable", stream, status }));
           }
         }
+
         try {
           await this.env.BACKUP_BUCKET.put(
             `diagnostics/sandboxes/${this.ctx.id.toString()}-retention.json`,
@@ -282,6 +294,7 @@ export class CiSandbox extends NativeCiSandbox {
         } catch {
           console.warn(JSON.stringify({ event: "runner_retention_diagnostic_unavailable" }));
         }
+
         if (metadata?.reportRunId) {
           const status = await retainUnitReport(
             metadata.reportRunId,

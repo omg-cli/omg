@@ -7,8 +7,10 @@ import {
 
 test("bounded test-audit page hands exact selected task to coder and preserves held and no-findings statuses", async () => {
     const calls = [];
+
     const sha = "a".repeat(40),
         digest = "b".repeat(64);
+
     const collected = {
         sourceRange: {
             kind: "test-audit",
@@ -29,6 +31,7 @@ test("bounded test-audit page hands exact selected task to coder and preserves h
             },
         ],
     };
+
     const result = await runTestAuditPage({
         collected,
         sha,
@@ -39,10 +42,12 @@ test("bounded test-audit page hands exact selected task to coder and preserves h
             portableTest: async () => {},
             audit: async (row) => {
                 calls.push(row);
+
                 return null;
             },
         },
     });
+
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0], collected.rows[1]);
     assert.equal(
@@ -58,19 +63,24 @@ test("bounded test-audit page hands exact selected task to coder and preserves h
         "incomplete-stale",
     );
 });
+
 import {
     reviewTarget,
     runReviewFlow,
     sourceAuditContinuation,
 } from "../../scripts/ai-review-flow.mjs";
+
 test("existing review coordinator accepts bounded audit scope and bypasses defect Inspector for selected tests", async () => {
     const sha = "a".repeat(40),
         inventoryDigest = "b".repeat(64);
+
     const target = reviewTarget("workflow_dispatch", {
         repository: { full_name: "omg-cli/omg" },
         inputs: { branch: "main", scope: "test-audit", publish: "true" },
     });
+
     assert.equal(target.range.kind, "test-audit");
+
     const row = {
         id: "value::checks_value",
         status: "selected",
@@ -82,7 +92,9 @@ test("existing review coordinator accepts bounded audit scope and bypasses defec
         },
         request: { sha },
     };
+
     let calls = 0;
+
     const report = await runReviewFlow({
         target: { ...target, sha },
         io: {
@@ -106,6 +118,7 @@ test("existing review coordinator accepts bounded audit scope and bypasses defec
             portableTest: async () => {},
             audit: async () => {
                 calls++;
+
                 return null;
             },
             review: async () => {
@@ -113,6 +126,7 @@ test("existing review coordinator accepts bounded audit scope and bypasses defec
             },
         },
     });
+
     assert.equal(calls, 1);
     assert.equal(report.testAuditOutcomes.length, 2);
     assert.equal(

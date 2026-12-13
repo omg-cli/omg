@@ -962,6 +962,22 @@ mod more_tests { const FIXTURE: &str = "http://second.invalid"; }
             "src/runtimes/common.rs",
         );
         assert_no_plaintext_http(
+            &production_source(include_str!("../src/runtimes/common/activation.rs")),
+            "src/runtimes/common/activation.rs",
+        );
+        assert_no_plaintext_http(
+            &production_source(include_str!("../src/runtimes/common/staging.rs")),
+            "src/runtimes/common/staging.rs",
+        );
+        assert_no_plaintext_http(
+            &production_source(include_str!("../src/runtimes/common/transfer.rs")),
+            "src/runtimes/common/transfer.rs",
+        );
+        assert_no_plaintext_http(
+            &production_source(include_str!("../src/runtimes/common/versions.rs")),
+            "src/runtimes/common/versions.rs",
+        );
+        assert_no_plaintext_http(
             include_str!("../src/runtimes/node.rs"),
             "src/runtimes/node.rs",
         );

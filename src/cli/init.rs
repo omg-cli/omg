@@ -324,13 +324,7 @@ fn apply_telemetry_config(stdout: &mut io::Stdout, enabled: bool) -> Result<()> 
         Print(" Configuring telemetry...")
     )?;
 
-    let _write_lock = Settings::write_lock()?;
-    let mut settings = Settings::load().context("Failed to load OMG settings")?;
-    settings.telemetry_enabled = enabled;
-
-    settings
-        .save()
-        .context("Failed to persist telemetry configuration")?;
+    super::telemetry::set_enabled(enabled).context("Failed to persist telemetry configuration")?;
     let status = if enabled { "enabled" } else { "disabled" };
     execute!(
         stdout,
@@ -1236,6 +1230,10 @@ mod tests {
         let settings_path = config.join("config.toml");
         let original = format!("telemetry_enabled = {}\n", !enabled);
         std::fs::write(&settings_path, &original).expect("stored consent");
+        let data = home.path().join("data");
+        std::fs::create_dir(&data).expect("private data directory");
+        let queue = data.join("telemetry_queue.json");
+        std::fs::write(&queue, b"old consent").expect("queued events");
         // Opening an existing writable lock works in the read-only directory;
         // this tests the actual save error rather than lock creation failure.
         std::fs::write(config.join("config.lock"), "").expect("existing mutation lock");
@@ -1250,6 +1248,7 @@ mod tests {
             [
                 ("HOME", Some(home.path().as_os_str())),
                 ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                ("OMG_DATA_DIR", Some(data.as_os_str())),
             ],
             || {
                 let result = apply_telemetry_config(&mut io::stdout(), enabled);
@@ -1257,6 +1256,7 @@ mod tests {
                     .expect("restore private directory permissions");
                 if writable {
                     result.expect("persist selected consent");
+                    assert!(!queue.exists(), "setup must retire the previous queue");
                     assert_eq!(
                         Settings::load()
                             .expect("reload saved consent")
@@ -1264,6 +1264,9 @@ mod tests {
                         enabled
                     );
                 } else {
+                    if !enabled {
+                        assert_eq!(std::fs::read(&queue).unwrap(), b"old consent");
+                    }
                     assert_eq!(
                         std::fs::read_to_string(&settings_path).expect("original settings remain"),
                         original

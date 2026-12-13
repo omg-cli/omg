@@ -13,6 +13,20 @@ use anyhow::Result;
 
 pub(crate) use crate::core::packages::search::validate_search_query;
 
+// Name-only daemon catalogs cannot distinguish native aliases from missing siblings.
+pub(super) fn requires_apt_lookup(backend: crate::package_managers::Backend, query: &str) -> bool {
+    #[cfg(feature = "debian")]
+    {
+        backend == crate::package_managers::Backend::Debian
+            && crate::package_managers::apt::is_qualified_query(query)
+    }
+    #[cfg(not(feature = "debian"))]
+    {
+        let _ = (backend, query);
+        false
+    }
+}
+
 pub(crate) const fn dnf_search_label(
     backend: crate::package_managers::Backend,
 ) -> Option<&'static str> {
@@ -217,10 +231,7 @@ pub(crate) async fn update_official_only(
     } else {
         let sync_start = std::time::Instant::now();
         pm.sync().await?;
-        crate::cli::modern_ui::print_finished_step(
-            "Synced",
-            &format!("in {:.2}s", sync_start.elapsed().as_secs_f64()),
-        );
+        crate::cli::modern_ui::print_timed_step("Synced", "package catalogs", sync_start.elapsed());
         official_updates_after_sync(
             pm.as_ref(),
             refresh_daemon_index_after_sync(),

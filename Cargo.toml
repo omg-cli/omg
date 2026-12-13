@@ -411,7 +411,7 @@ pgp = ["sequoia-openpgp", "dep:openssl-sys"]
 # Requires libapt-pkg-dev: `apt install libapt-pkg-dev`
 debian = ["ar", "rust-apt"]
 
-# Pure Rust Debian support (no FFI, no system dependencies) - for testing/indexing
+# Rust Debian indexer and tests, without libapt. Live transactions require debian.
 debian-pure = ["ar"]
 
 # Rust RPM version ordering and bundled SQLite. Keep RPM and DNF for system operations.

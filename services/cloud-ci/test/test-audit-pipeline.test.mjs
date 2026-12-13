@@ -45,6 +45,7 @@ export default {async fetch(request,env){
  catch(error){return Response.json({error:String(error),receipt:await(await env.BUCKET.get(receiptKey(input))).json()},{status:500});}
  return Response.json({receipt:await(await env.BUCKET.get(receiptKey(input))).json(),leafChecks});
 }};`;
+
     const built = await Bun.build({ entrypoints: ["fixture:entry"], target: "browser", external: ["node:*"], plugins: [{ name: "audit workflow transport", setup(build) {
         build.onResolve({ filter: /^fixture:entry$/ }, () => ({ path: "entry", namespace: "fixture" }));
         build.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: source, loader: "ts" }));
@@ -53,24 +54,31 @@ export default {async fetch(request,env){
         build.onLoad({ filter: /.*/, namespace: "fixture-base" }, ({ path }) => ({ contents: path === "sandbox" ? "export const getSandbox=()=>{throw new Error('No native fixture execution')};export class OperationInterruptedError extends Error{constructor(context){super('fixture operation interrupted');this.name='OperationInterruptedError';this.context=context;}}"
             : "export class WorkflowEntrypoint{constructor(ctx,env){this.env=env;}} export class DurableObject{} export class WorkerEntrypoint{} export class RpcTarget{}; export const tracing=undefined;", loader: "js" }));
     } }] });
+
     expect(built.success, built.logs.join("\n")).toBe(true);
+
     const program = `import {createRequire} from 'node:module';const require=createRequire(${JSON.stringify(new URL("../node_modules/wrangler/package.json", import.meta.url).href)});
 const {Miniflare,convertV4MiniflareOptions}=require('miniflare');const mf=new Miniflare(convertV4MiniflareOptions({modules:true,compatibilityDate:'2026-10-20',compatibilityFlags:['nodejs_compat'],r2Buckets:['BUCKET'],script:${JSON.stringify(await built.outputs[0].text())}}));
 try{const results=[];for(const mode of ['valid','missing','corrupt','duplicate','sensitivity','sensitivity-missing']){const response=await mf.dispatchFetch('https://fixture.invalid/'+mode);results.push({mode,status:response.status,body:await response.json()});}console.log(JSON.stringify(results));}finally{await mf.dispose();}`;
+
     const child = Bun.spawn(["node", "--input-type=module", "-"], { stdin: new TextEncoder().encode(program), stdout: "pipe", stderr: "pipe", timeout: 25_000, killSignal: "SIGKILL" });
     const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect(code, errors).toBe(0);
+
     for (const { mode, status, body } of JSON.parse(output)) {
         const success = ["valid", "sensitivity"].includes(mode);
         expect(status, JSON.stringify(body)).toBe(success ? 200 : 500);
         expect(body.receipt.conclusion).toBe(success ? "success" : "failure");
+
         if (success) {
             expect(body.receipt.testAuditReceipt.purpose).toBe(mode === "sensitivity" ? "existing-test-sensitivity" : "existing-test-strengthening");
             expect(body.receipt.testAuditReports).toHaveLength(mode === "sensitivity" ? 2 : 4);
+
             if (mode === "sensitivity") {
                 expect(body.receipt.testAuditReceipt.changedPaths).toEqual([]);
                 expect(body.receipt.testAuditReceipt.strongerFault).toBeUndefined();
             }
+
             expect(body.receipt.verificationReceipt).toBeNull();
             expect(body.receipt.checks).toHaveLength(7);
             expect(body.leafChecks).toBe(6);

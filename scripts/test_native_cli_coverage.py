@@ -1323,7 +1323,7 @@ def evidence_fixture(root):
     (evidence / 'cli-authorization-denied-identity.txt').write_text(
         'actual_uid=65534 operation=clean-cache authorization=denied\n')
     (evidence / 'cli-authorization-denied.log').write_text(
-        "nobody is not allowed to execute '/omg-extra-bin/cli __omg_elevated clean --cache --yes' as root\n")
+        "nobody is not allowed to execute '/omg-extra-bin/cli __omg_elevated __omg_parent_records clean --cache --yes' as root\n")
     (evidence / 'cli-fresh-mock-refused-exit.txt').write_text('1\n')
     (evidence / 'cli-fresh-mock-refused-identity.txt').write_text(
         'actual_uid=65534 test_mode=1 backend=mock fresh_snapshot=refused mock_state_created=no\n')
@@ -1711,6 +1711,9 @@ class SupplementalEvidence(unittest.TestCase):
             evidence, profiles, artifacts = evidence_fixture(Path(directory))
             PRODUCER.validate_evidence(evidence, profiles, artifacts, 'b' * 40)
             path = evidence / f'{stage}.log'
+            path.write_text("nobody is not allowed to execute '/omg-extra-bin/cli __omg_elevated clean --cache --yes' as root\n")
+            with self.assertRaisesRegex(ValueError, 'authorization'):
+                PRODUCER.validate_evidence(evidence, profiles, artifacts, 'b' * 40)
             path.write_text('Privilege elevation failed (--yes flag prevents password prompt)\n')
             with self.assertRaisesRegex(ValueError, 'authorization'):
                 PRODUCER.validate_evidence(evidence, profiles, artifacts, 'b' * 40)

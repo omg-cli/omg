@@ -22,10 +22,12 @@
 //! Events are persisted in a bounded local queue and sent on CLI exit. Failed
 //! batches remain queued for a later invocation.
 
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -85,16 +87,15 @@ pub fn is_telemetry_opt_out() -> bool {
     settings_file_opts_out()
 }
 
-/// Identity of the config file a cached opt-out verdict was read from.
-/// Same shape as the pacman_db cache contract: the verdict is reused while
-/// the file at the path keeps its size and mtime, and any save, rewrite,
-/// or replacement misses and re-parses. A missed identity re-reads on the
-/// next call, so a torn read can never stick.
+/// Include file identity and change time on Unix. A replacement can
+/// preserve both length and modification time while changing consent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OptOutCacheKey {
     path: PathBuf,
-    len: Option<u64>,
-    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    mtime: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
 }
 
 static OPT_OUT_CACHE: Mutex<Option<(OptOutCacheKey, bool)>> = Mutex::new(None);
@@ -106,16 +107,28 @@ fn settings_file_opts_out() -> bool {
     let Ok(path) = crate::config::Settings::config_path() else {
         return load_opt_out_uncached();
     };
-    let key = match std::fs::metadata(&path) {
-        Ok(metadata) => OptOutCacheKey {
-            path,
-            len: Some(metadata.len()),
-            mtime: metadata.modified().ok(),
-        },
-        Err(_) => OptOutCacheKey {
-            path,
-            len: None,
-            mtime: None,
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return true;
+    };
+    if !metadata.is_file() {
+        return true;
+    }
+    let Ok(mtime) = metadata.modified() else {
+        return load_opt_out_uncached();
+    };
+    let key = OptOutCacheKey {
+        path,
+        len: metadata.len(),
+        mtime,
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
         },
     };
     {
@@ -250,6 +263,11 @@ fn create_marker(install_id: &str) -> Result<()> {
 
 /// Ping install telemetry endpoint
 pub async fn ping_install() -> Result<()> {
+    // Consent can change between scheduling the task and its first poll.
+    if !is_enhanced_telemetry_enabled() {
+        return Ok(());
+    }
+
     // Generate or load install ID
     let install_id = generate_or_load_id();
 
@@ -262,24 +280,9 @@ pub async fn ping_install() -> Result<()> {
         backend: get_backend(),
     };
 
-    // Send ping with timeout
-    let client = crate::core::http::shared_client();
-    let response = client
-        .post(super::service_api::INSTALL_PING)
-        .json(&payload)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await;
-
-    match response {
-        Ok(response) if response.status().is_success() => {
+    match super::telemetry_client::post(super::service_api::INSTALL_PING, &payload).await {
+        Ok(()) => {
             tracing::debug!("Install telemetry ping successful");
-        }
-        Ok(response) => {
-            tracing::debug!(
-                "Install telemetry ping rejected with status {}",
-                response.status()
-            );
         }
         Err(error) => {
             tracing::debug!("Install telemetry ping failed: {error}");
@@ -306,69 +309,164 @@ static SESSION_STATE: OnceLock<Mutex<TelemetrySession>> = OnceLock::new();
 /// Global CLI start time for startup metrics
 static CLI_START_TIME: OnceLock<Instant> = OnceLock::new();
 
-/// Strict persisted queue envelope.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PersistedEventQueue {
-    format_version: u32,
-    events: Vec<TelemetryEvent>,
+// Both lock files stay in place across purges so processes use the same
+// inodes. Only the queue lock holds a generation, erased on every opt-out.
+fn open_queue_lock(path: &Path) -> Result<File> {
+    let mut options = File::options();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let lock = options.open(path)?;
+    let metadata = lock.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Invalid telemetry queue lock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(metadata.nlink() == 1, "Hard-linked telemetry queue lock");
+    }
+    Ok(lock)
 }
 
-/// Event queue for batching telemetry events
 #[derive(Debug)]
+struct QueueStorage {
+    path: PathBuf,
+    generation: [u8; 16],
+}
+
+impl QueueStorage {
+    // No v4 UUID can equal this marker. It survives an interrupted purge
+    // so a later reader cannot adopt the previous queue as a new one.
+    const REVOKED: [u8; 16] = [0; 16];
+
+    // Only held across local read/merge/replace operations. Contention
+    // between ordinary writers must not silently disable persistence.
+    fn lock(path: &Path) -> Result<File> {
+        let lock = open_queue_lock(&path.with_extension("lock"))?;
+        lock.lock().context("Failed to lock telemetry queue")?;
+        Ok(lock)
+    }
+
+    // Other commands can append or purge while this process awaits the
+    // network. A second flush stores its own events for the next sender.
+    fn try_sender(&self) -> Result<File> {
+        let lock = open_queue_lock(&self.path.with_extension("sender.lock"))?;
+        lock.try_lock()
+            .context("Another telemetry sender is active")?;
+        Ok(lock)
+    }
+
+    fn open(path: &Path, lock: &mut File) -> Result<Self> {
+        let mut generation = Self::REVOKED;
+        match lock.metadata()?.len() {
+            0 => {}
+            16 => {
+                lock.read_exact(&mut generation)?;
+                if generation == Self::REVOKED {
+                    purge_queue_file(path)?;
+                    lock.rewind()?;
+                }
+            }
+            _ => anyhow::bail!("Invalid telemetry queue generation"),
+        }
+        if generation == Self::REVOKED {
+            generation = *uuid::Uuid::new_v4().as_bytes();
+            lock.write_all(&generation)?;
+            lock.sync_all()?;
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            generation,
+        })
+    }
+
+    fn lock_current(&self) -> Result<File> {
+        let mut lock = Self::lock(&self.path)?;
+        let mut current = [0; 16];
+        lock.read_exact(&mut current)
+            .context("Telemetry queue generation is no longer available")?;
+        anyhow::ensure!(
+            current == self.generation,
+            "Telemetry queue was purged by another process"
+        );
+        Ok(lock)
+    }
+}
+
+/// Only the events and an active sender's prefix go on disk. The local
+/// cursor separates previously read events from this process's new suffix.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EventQueue {
-    events: VecDeque<Arc<TelemetryEvent>>,
-    events_since_persist: AtomicU32,
-    last_persist: AtomicI64,
-    persistence_enabled: bool,
+    format_version: u32,
+    events: VecDeque<TelemetryEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sending: Option<usize>,
+    #[serde(skip)]
+    persisted: usize,
+    #[serde(skip)]
+    last_persist: i64,
+    #[serde(skip)]
+    storage: Option<QueueStorage>,
 }
 
 impl Default for EventQueue {
     fn default() -> Self {
         Self {
+            format_version: QUEUE_FORMAT_VERSION,
             events: VecDeque::new(),
-            events_since_persist: AtomicU32::new(0),
-            last_persist: AtomicI64::new(jiff::Timestamp::now().as_second()),
-            persistence_enabled: true,
+            sending: None,
+            persisted: 0,
+            last_persist: jiff::Timestamp::now().as_second(),
+            storage: None,
         }
     }
 }
 
 impl EventQueue {
     fn push(&mut self, event: TelemetryEvent) {
-        // Enforce bounded queue: drop oldest 25% when exceeding max size
         if self.events.len() >= MAX_QUEUE_SIZE {
             let drop_count = MAX_QUEUE_SIZE / 4;
             self.events.drain(..drop_count);
+            self.persisted = self.persisted.saturating_sub(drop_count);
+            if let Some(count) = &mut self.sending {
+                *count = count.saturating_sub(drop_count);
+            }
             tracing::warn!(
                 "Telemetry queue exceeded {} events, dropped {} oldest events",
                 MAX_QUEUE_SIZE,
                 drop_count
             );
         }
-
-        self.events.push_back(Arc::new(event));
-        self.events_since_persist.fetch_add(1, Ordering::Relaxed);
+        self.events.push_back(event);
     }
 
     fn needs_persist(&self) -> bool {
-        let events_count = self.events_since_persist.load(Ordering::Relaxed);
-        let now = jiff::Timestamp::now().as_second();
-        let last_persist = self.last_persist.load(Ordering::Relaxed);
-
-        events_count >= PERSIST_EVERY_N_EVENTS || (now - last_persist) >= PERSIST_INTERVAL_SECS
+        self.events.len() - self.persisted >= PERSIST_EVERY_N_EVENTS as usize
+            || jiff::Timestamp::now().as_second() - self.last_persist >= PERSIST_INTERVAL_SECS
     }
 
-    fn snapshot(&self) -> Vec<Arc<TelemetryEvent>> {
-        self.events.iter().cloned().collect()
+    /// The exclusive sender always selects a prefix. If an earlier sender
+    /// exited before acknowledgement, its remaining events are retried.
+    fn begin_batch(&mut self, limit: usize) -> Vec<TelemetryEvent> {
+        let count = self.events.len().min(limit);
+        self.sending = (count > 0).then_some(count);
+        self.events.iter().take(count).cloned().collect()
     }
 
-    fn confirm_sent(&mut self, sent: &[Arc<TelemetryEvent>]) {
-        // Retained snapshot Arcs prevent pointer reuse. A new occurrence of an
-        // identical payload therefore cannot be acknowledged by an older batch.
-        let identities: HashSet<_> = sent.iter().map(Arc::as_ptr).collect();
-        self.events
-            .retain(|event| !identities.contains(&Arc::as_ptr(event)));
+    fn finish_batch(&mut self, accepted: bool) {
+        // Other writers can append and evict the oldest quarter while the
+        // send is pending. Only the surviving prefix belongs to this batch.
+        if let Some(count) = self.sending.take()
+            && accepted
+        {
+            self.events.drain(..count);
+            self.persisted = self.persisted.saturating_sub(count);
+        }
     }
 
     fn path() -> Result<PathBuf> {
@@ -377,65 +475,93 @@ impl EventQueue {
     }
 
     fn load() -> Self {
-        let result = Self::path().and_then(|path| Self::load_from(&path));
+        let result = Self::path()
+            .and_then(|path| Self::load_with_consent(&path, || !is_telemetry_opt_out()));
         match result {
             Ok(queue) => queue,
             Err(error) => {
                 tracing::warn!(
                     "Telemetry queue persistence disabled because its state is invalid: {error}"
                 );
-                Self {
-                    persistence_enabled: false,
-                    ..Self::default()
-                }
+                Self::default()
             }
         }
     }
 
-    fn load_from(path: &std::path::Path) -> Result<Self> {
-        let loaded = load_versioned_json::<PersistedEventQueue>(
-            path,
-            "telemetry queue",
-            QUEUE_FORMAT_VERSION,
-            |queue| queue.format_version,
+    fn read(path: &Path) -> Result<Self> {
+        let mut queue =
+            load_versioned_json::<Self>(path, "telemetry queue", QUEUE_FORMAT_VERSION, |queue| {
+                queue.format_version
+            })?
+            .unwrap_or_default();
+        anyhow::ensure!(
+            queue.events.len() <= MAX_QUEUE_SIZE
+                && queue
+                    .sending
+                    .is_none_or(|count| count <= queue.events.len()),
+            "Invalid telemetry queue bounds"
         );
-        let Some(persisted) = loaded? else {
-            return Ok(Self::default());
-        };
-        let now = jiff::Timestamp::now().as_second();
-        Ok(Self {
-            events: persisted.events.into_iter().map(Arc::new).collect(),
-            events_since_persist: AtomicU32::new(0),
-            last_persist: AtomicI64::new(now),
-            persistence_enabled: true,
-        })
+        queue.persisted = queue.events.len();
+        queue.last_persist = jiff::Timestamp::now().as_second();
+        Ok(queue)
     }
 
-    fn save(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.persistence_enabled,
-            "telemetry queue persistence is disabled after a load failure"
-        );
-        let path = Self::path()?;
-        let persisted = PersistedEventQueue {
-            format_version: QUEUE_FORMAT_VERSION,
-            events: self
-                .events
-                .iter()
-                .map(|event| event.as_ref().clone())
-                .collect(),
-        };
-        let content =
-            serde_json::to_vec(&persisted).context("Failed to serialize telemetry queue")?;
-        crate::core::safe_ops::atomic_write_file_sync(&path, content)
+    #[cfg(test)]
+    fn load_from(path: &Path) -> Result<Self> {
+        Self::load_with_consent(path, || true)
+    }
+
+    fn load_with_consent(path: &Path, enabled: impl FnOnce() -> bool) -> Result<Self> {
+        anyhow::ensure!(!path.is_dir(), "Invalid telemetry queue path");
+        let mut lock = QueueStorage::lock(path)?;
+        // The initial consent check may have preceded another process's
+        // opt-out. Recheck while serialized with issuance and revocation.
+        if !enabled() {
+            return Ok(Self::default());
+        }
+        let storage = QueueStorage::open(path, &mut lock)?;
+        let mut queue = Self::read(path)?;
+        queue.storage = Some(storage);
+        Ok(queue)
+    }
+
+    fn storage(&self) -> Result<&QueueStorage> {
+        self.storage
+            .as_ref()
+            .context("telemetry queue disabled after a load failure")
+    }
+
+    /// Merge only local additions into the latest file. An old snapshot
+    /// must never overwrite peer writes or restore acknowledged events.
+    fn update<T>(&mut self, apply: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        let storage = self.storage()?;
+        let _lock = storage.lock_current()?;
+        let path = &storage.path;
+        let mut latest = Self::read(path)?;
+        for event in self.events.iter().skip(self.persisted) {
+            latest.push(event.clone());
+        }
+        let result = apply(&mut latest);
+        let content = serde_json::to_vec(&latest).context("Failed to serialize telemetry queue")?;
+        crate::core::safe_ops::atomic_write_file_sync(path, content)
             .with_context(|| format!("Failed to save telemetry queue: {}", path.display()))?;
+        latest.persisted = latest.events.len();
+        latest.storage = self.storage.take();
+        *self = latest;
+        Ok(result)
+    }
 
-        // Reset persist tracking
-        self.events_since_persist.store(0, Ordering::Relaxed);
-        self.last_persist
-            .store(jiff::Timestamp::now().as_second(), Ordering::Relaxed);
+    fn save(&mut self) -> Result<()> {
+        self.update(|_| ())
+    }
 
-        Ok(())
+    fn claim_batch(&mut self) -> Result<Option<(File, Vec<TelemetryEvent>)>> {
+        let Ok(sender) = self.storage()?.try_sender() else {
+            self.save()?;
+            return Ok(None);
+        };
+        let batch = self.update(|latest| latest.begin_batch(MAX_QUEUE_SIZE))?;
+        Ok(Some((sender, batch)))
     }
 }
 
@@ -655,15 +781,27 @@ fn purge_queue(queue: Option<&Mutex<EventQueue>>, path: &std::path::Path) -> Res
         let mut queue = queue.lock().map_err(|error| {
             anyhow::anyhow!("Failed to lock telemetry queue for purge: {error}")
         })?;
-        queue.events.clear();
-        queue.events_since_persist.store(0, Ordering::Relaxed);
+        *queue = EventQueue::default();
     }
+    let mut lock = QueueStorage::lock(path)?;
+    lock.write_all(&QueueStorage::REVOKED)?;
+    lock.set_len(16)?;
+    lock.sync_all()?;
+    crate::core::safe_ops::sync_parent_directory_sync(path)?;
     purge_queue_file(path)
 }
 
 /// Remove queued telemetry after a user opts out.
 pub fn purge_persisted_queue() -> Result<()> {
-    purge_queue(EVENT_QUEUE.get(), &telemetry_queue_path())
+    let path = telemetry_queue_path();
+    // First use has no prior writer or queued events to revoke.
+    if EVENT_QUEUE.get().is_none()
+        && !path.try_exists()?
+        && !path.with_extension("lock").try_exists()?
+    {
+        return Ok(());
+    }
+    purge_queue(EVENT_QUEUE.get(), &path)
 }
 
 /// Get or create the session state
@@ -681,7 +819,13 @@ fn get_session() -> &'static Mutex<TelemetrySession> {
 /// Check if enhanced telemetry is enabled (opt-in, not account-gated)
 #[must_use]
 pub fn is_enhanced_telemetry_enabled() -> bool {
-    !is_telemetry_opt_out()
+    !is_telemetry_opt_out() && EVENT_QUEUE.get().is_none_or(queue_is_current)
+}
+
+fn queue_is_current(queue: &Mutex<EventQueue>) -> bool {
+    queue
+        .lock()
+        .is_ok_and(|queue| queue.storage().and_then(QueueStorage::lock_current).is_ok())
 }
 
 /// Record CLI startup time
@@ -771,7 +915,9 @@ pub fn track_performance_event(metric_type: &str, duration_ms: u64) {
 
 /// Track session start
 pub fn track_session_start() {
-    if !is_enhanced_telemetry_enabled() {
+    // Bind this invocation before collecting any session state. A later
+    // opt-in cannot authorize the old invocation's events or install ping.
+    if is_telemetry_opt_out() || !queue_is_current(get_event_queue()) {
         return;
     }
 
@@ -802,8 +948,15 @@ where
     SendBatch: FnOnce(Vec<TelemetryEvent>) -> Sending,
     Sending: std::future::Future<Output = Result<()>>,
 {
-    let events = match queue.lock() {
-        Ok(queue) => queue.snapshot(),
+    let (_sender, events) = match queue.lock() {
+        Ok(mut queue) => match queue.claim_batch() {
+            Ok(Some(batch)) => batch,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::debug!("Telemetry flush skipped: {error}");
+                return;
+            }
+        },
         Err(error) => {
             tracing::warn!("Failed to lock telemetry queue: {error}");
             return;
@@ -814,26 +967,14 @@ where
     }
 
     tracing::debug!("Flushing {} telemetry events", events.len());
-    let payloads = events.iter().map(|event| event.as_ref().clone()).collect();
-    match send_batch(payloads).await {
-        Ok(()) => {
-            if let Ok(mut queue) = queue.lock() {
-                queue.confirm_sent(&events);
-                if let Err(error) = queue.save() {
-                    tracing::warn!("Failed to persist telemetry queue after flush: {error}");
-                }
-            }
-        }
-        Err(error) => {
-            tracing::debug!("Failed to flush telemetry events: {error}");
-            if let Ok(queue) = queue.lock()
-                && let Err(persist_error) = queue.save()
-            {
-                tracing::warn!(
-                    "Failed to preserve telemetry queue after send failure: {persist_error}"
-                );
-            }
-        }
+    let outcome = send_batch(events).await;
+    if let Err(error) = &outcome {
+        tracing::debug!("Failed to flush telemetry events: {error}");
+    }
+    if let Ok(mut queue) = queue.lock()
+        && let Err(error) = queue.update(|latest| latest.finish_batch(outcome.is_ok()))
+    {
+        tracing::warn!("Failed to persist telemetry queue after flush: {error}");
     }
 }
 
@@ -959,6 +1100,20 @@ mod tests {
 
         std::fs::write(&config, "telemetry_enabled = true\n").expect("re-enable config");
         assert!(!check());
+
+        #[cfg(unix)]
+        {
+            let replacement = dir.path().join("replacement.toml");
+            std::fs::write(&config, "telemetry_enabled = true \n").unwrap();
+            assert!(!check());
+            let original = std::fs::metadata(&config).unwrap();
+            std::fs::write(&replacement, "telemetry_enabled = false\n").unwrap();
+            let file = File::options().write(true).open(&replacement).unwrap();
+            file.set_modified(original.modified().unwrap()).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), original.len());
+            std::fs::rename(replacement, &config).unwrap();
+            assert!(check(), "a same-size replacement revoked consent");
+        }
     }
 
     #[test]
@@ -984,14 +1139,7 @@ mod tests {
 
     #[test]
     fn event_queue_flushes_when_full_and_confirms_sent() {
-        // Create a queue with current time for last_persist
-        let now = jiff::Timestamp::now().as_second();
-        let mut queue = EventQueue {
-            events: VecDeque::new(),
-            events_since_persist: AtomicU32::new(0),
-            last_persist: AtomicI64::new(now),
-            persistence_enabled: true,
-        };
+        let mut queue = EventQueue::default();
         // Queue capacity is bounded; pushing past it trims the oldest events.
         for duration_ms in 0..6000 {
             queue.push(TelemetryEvent::Performance(PerformanceEvent {
@@ -1004,10 +1152,10 @@ mod tests {
             "queue must not grow beyond its configured capacity"
         );
 
-        let snapshot = queue.snapshot();
-        let queued = snapshot.len();
+        let queued = queue.events.len();
         let confirmed = queued / 2;
-        queue.confirm_sent(&snapshot[..confirmed]);
+        assert_eq!(queue.begin_batch(confirmed).len(), confirmed);
+        queue.finish_batch(true);
         assert_eq!(queue.events.len(), queued - confirmed);
     }
 
@@ -1018,10 +1166,10 @@ mod tests {
         })
     }
 
-    fn overlap_event_ids<Event: std::borrow::Borrow<TelemetryEvent>>(events: &[Event]) -> Vec<u64> {
+    fn overlap_event_ids<'a>(events: impl IntoIterator<Item = &'a TelemetryEvent>) -> Vec<u64> {
         events
-            .iter()
-            .map(|event| match std::borrow::Borrow::borrow(event) {
+            .into_iter()
+            .map(|event| match event {
                 TelemetryEvent::Performance(event) if event.metric_type == "overlap-event" => {
                     event.duration_ms
                 }
@@ -1038,11 +1186,11 @@ mod tests {
         }
         // These are the actual queue operations on either side of send_batch's
         // await in flush_events. The held batch never contains this new event.
-        let sent = queue.snapshot();
+        let sent = queue.begin_batch(MAX_QUEUE_SIZE);
         assert_eq!(overlap_event_ids(&sent), (0..5000).collect::<Vec<_>>());
         queue.push(overlap_event(5000));
-        queue.confirm_sent(&sent);
-        assert_eq!(overlap_event_ids(&queue.snapshot()), vec![5000]);
+        queue.finish_batch(true);
+        assert_eq!(overlap_event_ids(&queue.events), vec![5000]);
     }
 
     #[test]
@@ -1051,11 +1199,11 @@ mod tests {
         for id in [10, 11, 12] {
             queue.push(overlap_event(id));
         }
-        let sent = queue.snapshot();
+        let sent = queue.begin_batch(MAX_QUEUE_SIZE);
         assert_eq!(overlap_event_ids(&sent), vec![10, 11, 12]);
         queue.push(overlap_event(13));
-        queue.confirm_sent(&sent);
-        assert_eq!(overlap_event_ids(&queue.snapshot()), vec![13]);
+        queue.finish_batch(true);
+        assert_eq!(overlap_event_ids(&queue.events), vec![13]);
     }
 
     #[test]
@@ -1064,13 +1212,14 @@ mod tests {
         for id in 0..MAX_QUEUE_SIZE as u64 {
             queue.push(overlap_event(id));
         }
-        let sent = queue.snapshot();
+        let sent = queue.begin_batch(MAX_QUEUE_SIZE);
         assert_eq!(overlap_event_ids(&sent), (0..5000).collect::<Vec<_>>());
         queue.push(overlap_event(5000));
+        queue.finish_batch(false);
         // A rejected batch has no acknowledgement. Only the documented oldest
         // quarter eviction may remove records; the newly queued event survives.
         assert_eq!(
-            overlap_event_ids(&queue.snapshot()),
+            overlap_event_ids(&queue.events),
             (1250..=5000).collect::<Vec<_>>()
         );
     }
@@ -1081,10 +1230,10 @@ mod tests {
         for _ in 0..MAX_QUEUE_SIZE {
             queue.push(overlap_event(777));
         }
-        let sent = queue.snapshot();
+        assert_eq!(queue.begin_batch(MAX_QUEUE_SIZE).len(), MAX_QUEUE_SIZE);
         queue.push(overlap_event(777));
-        queue.confirm_sent(&sent);
-        assert_eq!(overlap_event_ids(&queue.snapshot()), vec![777]);
+        queue.finish_batch(true);
+        assert_eq!(overlap_event_ids(&queue.events), vec![777]);
     }
 
     #[test]
@@ -1093,13 +1242,13 @@ mod tests {
         for id in 0..MAX_QUEUE_SIZE as u64 {
             queue.push(overlap_event(id));
         }
-        let sent = queue.snapshot();
+        assert_eq!(queue.begin_batch(1250).len(), 1250);
         queue.push(overlap_event(5000));
         // These acknowledged occurrences were already removed by capacity
         // eviction. Their acknowledgement must not remove different records.
-        queue.confirm_sent(&sent[..1250]);
+        queue.finish_batch(true);
         assert_eq!(
-            overlap_event_ids(&queue.snapshot()),
+            overlap_event_ids(&queue.events),
             (1250..=5000).collect::<Vec<_>>()
         );
     }
@@ -1110,24 +1259,20 @@ mod tests {
         let path = directory.path().join("queue.json");
         let mut queue = EventQueue::default();
         queue.push(overlap_event(777));
-        let sent = queue.snapshot();
+        assert_eq!(queue.begin_batch(MAX_QUEUE_SIZE).len(), 1);
         let queue = Mutex::new(queue);
         purge_queue(Some(&queue), &path).expect("purge captured queue");
         let mut queue = queue.lock().expect("lock replacement queue");
         queue.push(overlap_event(777));
-        queue.confirm_sent(&sent);
-        assert_eq!(overlap_event_ids(&queue.snapshot()), vec![777]);
+        queue.finish_batch(true);
+        assert_eq!(overlap_event_ids(&queue.events), vec![777]);
     }
 
     async fn held_flush_result(initial_count: usize, accepted: bool) -> Vec<u64> {
         use tokio::sync::oneshot;
 
-        let mut state = EventQueue {
-            // Fixture never resolves production filesystem paths; save refuses
-            // locally. The real flush still applies its memory acknowledgement.
-            persistence_enabled: false,
-            ..EventQueue::default()
-        };
+        let directory = tempfile::tempdir().expect("create queue fixture");
+        let mut state = EventQueue::load_from(&directory.path().join("queue.json")).unwrap();
         for id in 0..initial_count as u64 {
             state.push(overlap_event(id));
         }
@@ -1154,8 +1299,198 @@ mod tests {
             .push(overlap_event(initial_count as u64));
         release_tx.send(()).expect("release sender");
         task.await.expect("joined actual flush");
-        let remaining = queue.lock().expect("lock completed queue").snapshot();
-        overlap_event_ids(&remaining)
+        let remaining = queue.lock().expect("lock completed queue");
+        overlap_event_ids(&remaining.events)
+    }
+
+    #[tokio::test]
+    async fn stale_writers_merge_additions_without_replaying_acknowledged_events() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("queue.json");
+        let mut first = EventQueue::load_from(&path)?;
+        let mut second = EventQueue::load_from(&path)?;
+        first.push(overlap_event(1));
+        second.push(overlap_event(2));
+        first.save()?;
+        second.save()?;
+        second.save()?;
+        assert_eq!(overlap_event_ids(&second.events), [1, 2]);
+
+        // The first writer must reload before sending. The second still has
+        // the old [1, 2] snapshot when it appends an identical payload.
+        first.push(overlap_event(3));
+        let queue = Mutex::new(first);
+        flush_queue(&queue, |batch| async move {
+            assert_eq!(overlap_event_ids(&batch), [1, 2, 3]);
+            Ok(())
+        })
+        .await;
+        second.push(overlap_event(2));
+        second.save()?;
+        let disk = EventQueue::load_from(&path)?;
+        assert_eq!(overlap_event_ids(&disk.events), [2]);
+        assert_eq!(disk.sending, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_process_flush_preserves_peer_appends_and_excludes_duplicate_sends()
+    -> Result<()> {
+        const NAME: &str = "core::telemetry::tests::concurrent_process_flush_preserves_peer_appends_and_excludes_duplicate_sends";
+        const FIXTURE: &str = "OMG_TEST_APPEND_QUEUE_DIR";
+        if std::env::var("OMG_ISOLATED_FIXTURE_TEST").as_deref() == Ok(NAME) {
+            let directory = std::env::var_os(FIXTURE).context("missing queue fixture")?;
+            let path = PathBuf::from(directory).join("queue.json");
+            let mut peer = EventQueue::load_from(&path)?;
+            peer.push(overlap_event(777));
+            flush_queue(&Mutex::new(peer), |_| async {
+                panic!("a concurrent process sent an already claimed batch")
+            })
+            .await;
+            return Ok(());
+        }
+
+        for accepted in [true, false] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("queue.json");
+            let mut initial = EventQueue::load_from(&path)?;
+            for _ in 0..MAX_QUEUE_SIZE {
+                initial.push(overlap_event(777));
+            }
+            let queue = Mutex::new(initial);
+            flush_queue(&queue, |batch| {
+                assert_eq!(batch.len(), MAX_QUEUE_SIZE);
+                async {
+                    temp_env::with_var(FIXTURE, Some(directory.path()), || {
+                        assert!(crate::core::testing::run_isolated_test(NAME));
+                    });
+                    let pending = EventQueue::load_from(&path)?;
+                    assert_eq!(pending.sending, Some(3750));
+                    assert_eq!(pending.events.len(), 3751);
+                    anyhow::ensure!(accepted, "fixture send failed");
+                    Ok(())
+                }
+            })
+            .await;
+            let disk = EventQueue::load_from(&path)?;
+            assert_eq!(disk.sending, None);
+            assert_eq!(disk.events.len(), if accepted { 1 } else { 3751 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_sender_releases_claim_without_dropping_the_batch() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("queue.json");
+        let mut first = EventQueue::load_from(&path)?;
+        first.push(overlap_event(1));
+        let (sender, events) = first.claim_batch()?.context("first sender")?;
+        assert_eq!(overlap_event_ids(&events), [1]);
+        let wire: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "format_version": QUEUE_FORMAT_VERSION,
+                "events": events,
+                "sending": 1,
+            }),
+            "local cursor, path and generation must never appear in the queue"
+        );
+        drop(sender);
+        let mut retry = EventQueue::load_from(&path)?;
+        retry.push(overlap_event(2));
+        let (_sender, events) = retry.claim_batch()?.context("replacement sender")?;
+        assert_eq!(overlap_event_ids(&events), [1, 2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_purge_cannot_adopt_a_queue_from_the_previous_consent() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("queue.json");
+        let mut previous = EventQueue::load_from(&path)?;
+        previous.push(overlap_event(1));
+        previous.save()?;
+        let old_bytes = std::fs::read(&path)?;
+        purge_queue(None, &path)?;
+        // Recreate the on-disk state after durable revocation but before
+        // the old event file has been unlinked.
+        std::fs::write(&path, old_bytes)?;
+        let mut late = EventQueue::load_with_consent(&path, || false)?;
+        late.push(overlap_event(2));
+        assert!(late.save().is_err());
+        assert_eq!(
+            std::fs::read(path.with_extension("lock"))?,
+            QueueStorage::REVOKED
+        );
+        let mut current = EventQueue::load_from(&path)?;
+        assert!(current.events.is_empty());
+        assert!(!path.exists());
+        current.push(overlap_event(3));
+        current.save()?;
+        assert!(previous.save().is_err());
+        flush_queue(&Mutex::new(current), |events| async move {
+            assert_eq!(overlap_event_ids(&events), [3]);
+            Ok(())
+        })
+        .await;
+        assert!(EventQueue::load_from(&path)?.events.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cross_process_purge_revokes_in_flight_and_unsent_batches() -> Result<()> {
+        const NAME: &str =
+            "core::telemetry::tests::cross_process_purge_revokes_in_flight_and_unsent_batches";
+        const FIXTURE: &str = "OMG_TEST_PURGE_QUEUE_DIR";
+        if std::env::var("OMG_ISOLATED_FIXTURE_TEST").as_deref() == Ok(NAME) {
+            let directory = std::env::var_os(FIXTURE).context("missing queue fixture")?;
+            return purge_queue(None, &PathBuf::from(directory).join("queue.json"));
+        }
+
+        for accepted in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("queue.json");
+            let mut initial = EventQueue::load_from(&path)?;
+            initial.push(overlap_event(1));
+            initial.save()?;
+            let queue = Mutex::new(initial);
+            flush_queue(&queue, |batch| {
+                assert_eq!(overlap_event_ids(&batch), vec![1]);
+                async {
+                    temp_env::with_var(FIXTURE, Some(directory.path()), || {
+                        assert!(crate::core::testing::run_isolated_test(NAME));
+                    });
+                    assert!(!path.exists());
+                    if accepted {
+                        // A new opt-in can create a different queue while this send is pending.
+                        let mut fresh = EventQueue::load_from(&path)?;
+                        fresh.push(overlap_event(2));
+                        fresh.save()?;
+                        Ok(())
+                    } else {
+                        anyhow::bail!("fixture send failed")
+                    }
+                }
+            })
+            .await;
+
+            if accepted {
+                let fresh = EventQueue::load_from(&path)?;
+                assert_eq!(overlap_event_ids(&fresh.events), vec![2]);
+            } else {
+                assert!(!path.exists(), "late failure restored a purged queue");
+            }
+            assert!(
+                !queue_is_current(&queue),
+                "a stale invocation cannot send a ping"
+            );
+            queue.lock().unwrap().push(overlap_event(3));
+            assert!(queue.lock().unwrap().save().is_err());
+            flush_queue(&queue, |_| async { panic!("sent a revoked batch") }).await;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1166,6 +1501,46 @@ mod tests {
     #[tokio::test]
     async fn telemetry_flush_retains_unsent_event_without_eviction() {
         assert_eq!(held_flush_result(3, true).await, vec![3]);
+    }
+
+    #[tokio::test]
+    async fn telemetry_upload_requires_direct_success() -> Result<()> {
+        use crate::core::telemetry_client::{post, with_upload_response};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("queue.json");
+        let mut state = EventQueue::load_from(&path)?;
+        state.push(overlap_event(1));
+        let queue = Mutex::new(state);
+        for (response, code) in [
+            ("303 See Other\r\nLocation: /success", 303),
+            ("307 Temporary Redirect\r\nLocation: /success", 307),
+            ("503 Service Unavailable", 503),
+            ("204 No Content", 204),
+        ] {
+            with_upload_response(response, async |endpoint| {
+                flush_queue(&queue, |events| async move {
+                    let outcome = post(endpoint, &events).await;
+                    if code != 204 {
+                        let error = outcome.as_ref().unwrap_err();
+                        assert!(
+                            error.to_string().contains(&format!("HTTP {code}")),
+                            "{error}"
+                        );
+                    }
+                    outcome
+                })
+                .await;
+            })
+            .await;
+            let saved = EventQueue::load_from(&path)?;
+            if code == 204 {
+                assert!(saved.events.is_empty());
+            } else {
+                assert_eq!(overlap_event_ids(&saved.events), [1]);
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1209,6 +1584,10 @@ mod tests {
         );
         assert!(EventQueue::load_from(directory.path()).is_err());
         assert!(EventQueue::load_from(&directory.path().join("missing.json")).is_ok());
+        let invalid = br#"{"format_version":1,"events":[],"sending":1}"#;
+        std::fs::write(&queue_path, invalid).unwrap();
+        assert!(EventQueue::load_from(&queue_path).is_err());
+        assert_eq!(std::fs::read(&queue_path).unwrap(), invalid);
         assert!(
             TelemetrySession::load_from(&directory.path().join("missing-session.json")).is_ok()
         );
@@ -1357,7 +1736,8 @@ mod tests {
         {
             let queue = queue.lock().expect("lock purged queue");
             assert!(queue.events.is_empty());
-            assert_eq!(queue.events_since_persist.load(Ordering::Relaxed), 0);
+            assert_eq!(queue.persisted, 0);
+            assert_eq!(queue.sending, None);
         }
 
         purge_queue(Some(&queue), &queue_path).expect("repeat queue purge");

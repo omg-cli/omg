@@ -1,4 +1,5 @@
 """Guard all-distro daemon packaging and the actual host receipt gate."""
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -48,17 +49,24 @@ class DaemonContractTests(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'guest dependency setup requires POSIX bash')
     def test_guest_daemon_and_doctor_tools_are_installed_without_benchmark(self):
         source = (ROOT / 'scripts/benchmark-qemu.sh').read_text(encoding='utf-8')
+        # Replay the host's positional arguments through the guest's assignment
+        # line so this also catches a flag dropped at the SSH boundary.
+        invocation = source.split('"bash guest-check.sh ', 1)[1].split('"', 1)[0]
+        arguments = re.findall(r"'\$(\w+)'", invocation)
+        assignments = next(line for line in source.splitlines() if line.startswith('distro=$1; tag='))
         setup = source.split('guest_tools=(', 1)[1].split("printf 'daemon lifecycle start", 1)[0]
-        setup = 'guest_tools=(' + setup
+        setup = assignments + '\nguest_tools=(' + setup
         for distro in ('arch', 'debian', 'debian-trixie', 'ubuntu', 'fedora'):
-            for benchmark in ('true', 'false'):
-                with self.subTest(distro=distro, benchmark=benchmark), tempfile.TemporaryDirectory() as directory:
+            for benchmark, faults, tiers in product(('true', 'false'), ('true', 'false'), ('', 'hermetic,qemu')):
+                values = dict(distro=distro, benchmark=benchmark, storage_faults=faults, inventory_tiers=tiers)
+                with self.subTest(**values), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     (root / 'evidence').mkdir()
                     result = subprocess.run(
                         [BASH, '-euc', 'sudo() { printf "%s\\n" "$@"; };\n'
-                         'timeout() { printf "%s\\n" "$@" > "$HOME/provision.argv"; };\n' + setup],
-                        cwd=root, env=dict(os.environ, HOME=str(root), distro=distro, benchmark=benchmark),
+                         'timeout() { printf "%s\\n" "$@" > "$HOME/provision.argv"; };\n' + setup,
+                         'guest-check.sh', *(values.get(name, name) for name in arguments)],
+                        cwd=root, env=dict(os.environ, HOME=str(root)),
                         capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     args = result.stdout.splitlines()
@@ -67,6 +75,7 @@ class DaemonContractTests(unittest.TestCase):
                     self.assertEqual(args.count('python' if distro == 'arch' else 'python3'), 1)
                     self.assertEqual(args.count('python3' if distro == 'arch' else 'python'), 0)
                     self.assertEqual(args.count('hyperfine'), int(benchmark == 'true'))
+                    self.assertEqual(args.count('strace'), int(faults == 'true' and not tiers))
                     collector = 'systemd' if distro in ('arch', 'fedora') else 'systemd-coredump'
                     self.assertEqual(args.count(collector), 1)
                     self.assertEqual(args.count('libcap2-bin'), int(distro in ('debian', 'debian-trixie', 'ubuntu')))
@@ -84,7 +93,8 @@ class DaemonContractTests(unittest.TestCase):
             (root / 'evidence').mkdir()
             result = subprocess.run(
                 [BASH, '-euc', 'sudo() { :; }; timeout() { return 120; };\n' + setup + '\necho daemon-started'],
-                cwd=root, env=dict(os.environ, HOME=str(root), distro='debian-trixie', benchmark='false'),
+                cwd=root, env=dict(os.environ, HOME=str(root), distro='debian-trixie', benchmark='false',
+                                   storage_faults='true', inventory_tiers=''),
                 capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 120, result.stderr)
             self.assertNotIn('daemon-started', result.stdout)

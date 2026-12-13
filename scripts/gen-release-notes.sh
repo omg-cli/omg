@@ -51,7 +51,7 @@ omg license pricing
 
 # Use instead
 omg account status
-omg account link <token>
+omg account link --token-stdin
 omg account unlink
 \`\`\`
 
@@ -59,9 +59,13 @@ Team, Enterprise, and Fleet commands no longer require a paid JWT. Scripts that 
 
 ## Installation
 
-**Quick Install (Linux/macOS):**
+**Linux and macOS**
+
+Download and inspect the installer before running it.
 \`\`\`bash
-curl -fsSL https://getomg.xyz/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
+less omg-install.sh
+bash omg-install.sh
 \`\`\`
 
 **Windows Subsystem for Linux:** Use the Linux installer inside your WSL distribution.

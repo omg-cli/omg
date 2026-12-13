@@ -1005,10 +1005,8 @@ pub(crate) fn load_mise_env_chain(
 
 /// Evaluate a `_.source` script and return the variables it defines.
 ///
-/// Runs the script with `bash` (falling back to `sh`), snapshots
-/// `env -0` before and after inside the same shell, and returns the
-/// difference. A non-zero script exit is a hard error: a half-sourced
-/// environment must never silently apply.
+/// Compare a clean shell with one that sourced the script from the same
+/// base environment. Both must finish dumping their environments.
 #[cfg(unix)]
 pub(crate) fn eval_sourced_file(
     script: &Path,
@@ -1022,11 +1020,14 @@ pub(crate) fn eval_sourced_file(
         let mut command = std::process::Command::new(shell);
         command.env_clear().envs(base);
         command.arg("-c");
+        // A sourced script can exit successfully before the shell reaches
+        // env. Require a trailing record that cannot be an env key/value.
+        let capture = r"command env -0 && printf 'OMG_ENV_DONE\000'";
         if let Some(script) = script {
-            command.arg(". \"$0\" >/dev/null 2>&1 && env -0");
+            command.arg(format!(r#". "$0" >/dev/null 2>&1 && {capture}"#));
             command.arg(script);
         } else {
-            command.arg("env -0");
+            command.arg(capture);
         }
         // A hostile script path must not become shell syntax: it travels as
         // `$0`, never interpolated into the program text.
@@ -1036,14 +1037,18 @@ pub(crate) fn eval_sourced_file(
                 script.map_or_else(|| "-".into(), |s: &Path| s.display().to_string())
             )
         })?;
-        if !output.status.success() {
-            let which = script.map_or_else(
-                || "baseline snapshot".to_string(),
-                |s| format!("sourcing {}", s.display()),
-            );
-            anyhow::bail!("{shell} failed while {which}");
-        }
-        Ok(parse_nul_env(&output.stdout))
+        let which = script.map_or_else(
+            || "baseline snapshot".to_string(),
+            |s| format!("sourcing {}", s.display()),
+        );
+        anyhow::ensure!(output.status.success(), "{shell} failed while {which}");
+        let snapshot = output
+            .stdout
+            .strip_suffix(b"\0OMG_ENV_DONE\0")
+            .with_context(|| format!("Incomplete environment snapshot while {which}"))?;
+        let vars = parse_nul_env(snapshot);
+        anyhow::ensure!(!vars.is_empty(), "Empty environment snapshot while {which}");
+        Ok(vars)
     }
 
     let shell = if which_shell("bash") { "bash" } else { "sh" };
@@ -1523,6 +1528,31 @@ mod tests {
         assert!(eval_sourced_file(&script, &env).is_err());
         std::fs::write(&script, "export PARTIAL=yes\nreturn 1\n").expect("script");
         assert!(eval_sourced_file(&script, &env).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn successful_early_exit_cannot_erase_the_environment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("env.sh");
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.insert("KEEP".into(), "retained".into());
+        for stop in ["exit 0", "exec /bin/sh -c 'exit 0'"] {
+            std::fs::write(&script, format!("export PARTIAL=yes\n{stop}\n"))?;
+            let error = eval_sourced_file(&script, &env).expect_err("missing env capture");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Incomplete environment snapshot"),
+                "{stop} produced an unexpected error: {error:#}"
+            );
+            assert_eq!(env["KEEP"], "retained");
+        }
+        std::fs::write(&script, "export COMPLETE=yes\nreturn 0\n")?;
+        let resolved = eval_sourced_file(&script, &env)?;
+        assert_eq!(get(&resolved, "COMPLETE").as_deref(), Some("yes"));
+        assert!(!resolved.unset.iter().any(|key| key == "KEEP"));
+        Ok(())
     }
 
     #[test]

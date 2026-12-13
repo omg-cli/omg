@@ -7,8 +7,10 @@ import { testAuditProofFixture } from "./fixtures/test-audit-proof.mjs";
 
 test("no-repair diagnostics bind the actual operation and retain only a bounded complete unverified conclusion",()=>{
     const {request}=fixture(),id=operationIdentity(request);
+
     const response={id,status:"done",diagnosisHistory:[{id:"m1",text:["Read source"]},{id:"m2",text:[]},
         {id:"m3",text:["The designated regression path was unavailable."]}]};
+
     assert.deepEqual(coderNoRepairDiagnostic(response,request),{operationId:id,
         scope:"Unverified agent conclusion, not test or repair proof",agentConclusion:"The designated regression path was unavailable.",omissionReason:null});
     assert.throws(()=>coderNoRepairDiagnostic({...response,id:"other"},request));
@@ -23,8 +25,10 @@ test("no-repair diagnostics bind the actual operation and retain only a bounded 
 
 test("unavailable or invalid optional history preserves a completed no-repair outcome without trusting diagnostic bytes",async()=>{
     const {request}=fixture(),id=operationIdentity(request);
+
     const expected={operationId:id,scope:"Unverified agent conclusion, not test or repair proof",agentConclusion:null,
         omissionReason:"Opt-in history unavailable or rejected; no repair produced"};
+
     assert.deepEqual(await readCoderNoRepairDiagnostic(async()=>{throw new Error("Bearer private-fixture-token");},request),expected);
     assert.deepEqual(await readCoderNoRepairDiagnostic(async()=>({id:"wrong",status:"done",diagnosisHistory:[]}),request),expected);
     const response={id,status:"done",diagnosisHistory:[{id:"m1",text:["No supported repair"]}]};
@@ -35,6 +39,7 @@ function auditFixture() {
     const proof = testAuditProofFixture();
     const base = fixture();
     const { proposal } = proof;
+
     const request = parseCodingRequest({
         ...base.request,
         source: {
@@ -54,9 +59,11 @@ function auditFixture() {
             originalBlobSha: proposal.test.originalBlobSha,
         },
     });
+
     const digest = proof.receipt.testAuditReceipt.proposalSha256;
     const id = `cl-42-1-${request.sha}-ta-${digest.slice(0, 16)}`;
     const continuationId = `cv-42-1-${request.sha}-${digest.slice(0, 16)}`;
+
     const response = {
         ...base.response,
         ...request,
@@ -71,7 +78,9 @@ function auditFixture() {
         initialOperation: { operationId: operationIdentity(request), status: "done" },
         continuation: { ...base.response.continuation, operationId: continuationId, parentOperationId: operationIdentity(request), proposalSha256: digest, verificationId: id },
     };
+
     delete response.result.proposal;
+
     return { request, policy: base.policy, response, digest };
 }
 
@@ -83,6 +92,7 @@ test("existing-test audit admission binds the exact audit proposal and only the 
     failed.result.verificationJob.status = "failed";
     failed.result.verificationJob.reason = "audit verifier rejected the fault marker";
     assert.throws(() => admitCoderResult(failed, request, policy), /audit verifier rejected the fault marker/);
+
     for (const mutate of [
         (value) => { value.result.verificationJob.id = "other"; },
         (value) => { value.result.verificationJob.proposalSha256 = "0".repeat(64); },
@@ -235,6 +245,7 @@ test("coding admission binds exact server skill delivery, runtime, source and ve
 
 test("coding proposals require the actual completed continuation of the verified original session", () => {
     const { request, policy, response } = fixture();
+
     for (const change of [
         (value) => {
             delete value.continuation;
@@ -277,6 +288,7 @@ test("coding proposals require the actual completed continuation of the verified
         change(changed);
         assert.throws(() => admitCoderResult(changed, request, policy));
     }
+
     const noFinding = structuredClone(response);
     delete noFinding.result.proposal;
     delete noFinding.result.verificationJob;
@@ -299,6 +311,7 @@ test("coding admission surfaces the exact failed verification reason for the act
 
 test("coding admission does not attribute a forged or stale failed job to the active proposal", () => {
     const { request, policy, response } = fixture();
+
     for (const mutate of [
         (value) => {
             value.result.verificationJob.id = "other";

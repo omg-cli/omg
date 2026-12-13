@@ -143,8 +143,11 @@ print('old-id', flush=True)
 with pathlib.Path('completed-probes').open('a') as completed:
     completed.write(f'{count}:old-id\\n')
 """)
+            # Leave room for two complete probes inside the four-second deadline.
+            # A third probe at the kill-grace boundary could stop after writing
+            # probe-count but before recording the old boot ID.
             result, elapsed = shell.run_shell(
-                root, shell.prefix() + 'wait_ssh old-id\n', limit=10)
+                root, shell.prefix() + 'SSH_RETRY_DELAY=2\nwait_ssh old-id\n', limit=10)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertLess(elapsed, 6, result.stderr)
             count = int((root / 'probe-count').read_text())

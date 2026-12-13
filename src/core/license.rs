@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 use crate::cli::style::sanitize_terminal_text;
 use crate::core::http::BoundedResponseExt;
+use crate::core::safe_ops::read_bounded_regular_file;
 
 const LICENSE_TOKEN_ISSUER: &str = super::service_api::ORIGIN;
 const LICENSE_TOKEN_AUDIENCE: &str = "omg-cli";
@@ -442,16 +443,40 @@ fn override_watermark_path(path: PathBuf) -> WatermarkPathGuard {
 /// use; unreadable or malformed state is rejected so clock rollback protection
 /// cannot silently reset.
 fn load_clock_watermark(path: &Path) -> Result<Option<i64>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => content
-            .trim()
-            .parse::<i64>()
-            .map(Some)
-            .with_context(|| format!("Malformed license clock watermark: {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error)
-            .with_context(|| format!("Failed to read license clock watermark: {}", path.display())),
+    let Some(bytes) = read_bounded_regular_file(path)? else {
+        return Ok(None);
+    };
+    let malformed = || format!("Malformed license clock watermark: {}", path.display());
+    std::str::from_utf8(&bytes)
+        .with_context(malformed)?
+        .trim()
+        .parse::<i64>()
+        .map(Some)
+        .with_context(malformed)
+}
+
+fn lock_private_state(path: &Path) -> Result<std::fs::File> {
+    let lock_path = path.with_extension("lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
+    let lock = options
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open state lock: {}", lock_path.display()))?;
+    anyhow::ensure!(
+        lock.metadata()?.is_file(),
+        "State lock is not a regular file: {}",
+        lock_path.display()
+    );
+    lock.lock()
+        .with_context(|| format!("Failed to lock private state: {}", lock_path.display()))?;
+    Ok(lock)
 }
 
 /// Advance and return the observed-time floor: `max(stored, now)`.
@@ -467,20 +492,7 @@ fn license_clock_floor_with(path: &Path, now: i64) -> Result<i64> {
             parent.display()
         )
     })?;
-
-    let lock_path = path.with_extension("lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    let lock = options
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open license clock lock: {}", lock_path.display()))?;
-    lock.lock()
-        .with_context(|| format!("Failed to lock license clock: {}", lock_path.display()))?;
+    let lock = lock_private_state(path)?;
 
     let result: Result<i64> = (|| {
         let stored = load_clock_watermark(path)?;
@@ -535,23 +547,62 @@ fn compute_machine_id() -> String {
 
 fn persisted_machine_id_fallback() -> String {
     let fallback_path = crate::core::paths::data_dir().join("machine-id");
-    std::fs::read_to_string(&fallback_path)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            let generated = uuid::Uuid::new_v4().to_string();
-            if let Some(parent) = fallback_path.parent()
-                && let Err(error) = crate::core::paths::create_private_data_directory(parent)
-            {
-                tracing::warn!("Failed to create machine ID directory: {error}");
-                return generated;
+    load_or_create_machine_id(&fallback_path).unwrap_or_else(|error| {
+        tracing::warn!("Using a temporary machine ID: {error:#}");
+        uuid::Uuid::new_v4().to_string()
+    })
+}
+
+fn read_fallback_machine_id(path: &Path) -> Result<Option<String>> {
+    let Some(bytes) = read_bounded_regular_file(path)? else {
+        return Ok(None);
+    };
+    let value = std::str::from_utf8(&bytes)
+        .context("Invalid machine ID encoding")?
+        .trim();
+    Ok(Some(value.to_owned()))
+}
+
+fn load_or_create_machine_id(path: &Path) -> Result<String> {
+    match read_fallback_machine_id(path)? {
+        Some(identity) if identity.is_empty() => recover_empty_machine_id(path),
+        Some(identity) => Ok(identity),
+        None => create_machine_id(path),
+    }
+}
+
+/// Another process may already have recovered the empty file while we waited.
+fn recover_empty_machine_id(path: &Path) -> Result<String> {
+    let _lock = lock_private_state(path)?;
+    let current =
+        read_fallback_machine_id(path)?.context("Machine ID disappeared during recovery")?;
+    if !current.is_empty() {
+        return Ok(current);
+    }
+    let generated = uuid::Uuid::new_v4().to_string();
+    write_private_file(path, generated.as_bytes())?;
+    Ok(generated)
+}
+
+/// Concurrent first runs must all use the identity published first.
+fn create_machine_id(path: &Path) -> Result<String> {
+    let generated = uuid::Uuid::new_v4().to_string();
+    let temporary = stage_private_file(path, generated.as_bytes())?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => {
+            if let Err(error) = crate::core::safe_ops::sync_parent_directory_sync(path) {
+                // The published file is already visible to other processes.
+                tracing::warn!("Failed to sync machine ID directory: {error:#}");
             }
-            if let Err(error) = write_private_file(&fallback_path, generated.as_bytes()) {
-                tracing::warn!("Failed to persist generated machine ID: {error}");
-            }
-            generated
-        })
+            Ok(generated)
+        }
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_fallback_machine_id(path)?
+                .filter(|value| !value.is_empty())
+                .context("Machine ID unavailable after concurrent creation")
+        }
+        Err(error) => Err(error.error).context("Failed to persist generated machine ID"),
+    }
 }
 
 /// SHA256 hash as hex string
@@ -634,50 +685,41 @@ fn verify_jwt_with_key(token: &str, public_key_pem: &[u8]) -> Option<JwtPayload>
     }
 }
 
-/// Get the license file path
-fn license_path() -> Result<PathBuf> {
-    let data_dir = crate::core::paths::ensure_data_dir()?;
-    Ok(data_dir.join("license.json"))
+fn license_path() -> PathBuf {
+    crate::core::paths::data_dir().join("license.json")
 }
 
-/// Load stored license from disk.
-///
-/// A missing file is the normal no-license state (`None`, silently). A
-/// corrupt or unreadable file is integrity-relevant user state, so it is
-/// reported before degrading to `None` — never silently discarded.
+/// Only a missing file means that the machine is unlinked.
+pub(crate) fn read_stored_license(path: &Path) -> Result<Option<StoredLicense>> {
+    let Some(bytes) = read_bounded_regular_file(path)? else {
+        return Ok(None);
+    };
+    // Serde's detailed error can quote account credentials. Keep only the
+    // position so callers can safely display the complete error chain.
+    let license = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "Malformed dashboard account file (license.json) at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    Ok(Some(license))
+}
+
+pub(crate) fn try_load_license() -> Result<Option<StoredLicense>> {
+    read_stored_license(&license_path())
+}
+
+/// Optional account metadata must never prevent an unrelated local command.
 #[must_use]
 pub fn load_license() -> Option<StoredLicense> {
-    let path = match license_path() {
-        Ok(path) => path,
-        Err(error) => {
-            tracing::warn!("Cannot locate license storage: {error:#}");
-            return None;
-        }
-    };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::warn!(
-                "Failed to read license file {}: treating as no license ({error})",
-                path.display()
-            );
-            return None;
-        }
-    };
-    match serde_json::from_str(&content) {
-        Ok(license) => Some(license),
-        Err(error) => {
-            tracing::warn!(
-                "Discarding malformed license file {} as if no license existed: {error}",
-                path.display()
-            );
-            None
-        }
-    }
+    try_load_license().unwrap_or_else(|error| {
+        tracing::warn!("Unable to read dashboard account: {error:#}");
+        None
+    })
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+fn stage_private_file(path: &Path, contents: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
 
     let parent = path
@@ -696,7 +738,11 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     }
 
     temporary.as_file_mut().sync_all()?;
-    temporary
+    Ok(temporary)
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+    stage_private_file(path, contents)?
         .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("Failed to replace private state file {}", path.display()))?;
@@ -706,28 +752,70 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
 
 /// Save license to owner-only storage using atomic replacement.
 pub fn save_license(license: &StoredLicense) -> Result<()> {
-    let path = license_path()?;
+    let path = license_path();
     let content = serde_json::to_vec_pretty(license)?;
     write_private_file(&path, &content)
 }
 
 /// Remove stored license
 pub fn remove_license() -> Result<()> {
-    let path = license_path()?;
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    let path = license_path();
+    match std::fs::remove_file(&path) {
+        Ok(()) => crate::core::safe_ops::sync_parent_directory_sync(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Failed to remove dashboard account file"),
     }
-    Ok(())
 }
 
-/// Redact a license key for logging. Only a short prefix of plain-ASCII
-/// keys is kept; any other input degrades to a fixed placeholder so
-/// logging can never panic on multi-byte keys or leak their shape.
-fn redact_key(key: &str) -> String {
-    match key.get(..8) {
-        Some(prefix) if key.len() > 8 && prefix.is_ascii() => format!("{prefix}..."),
-        _ => "***".to_string(),
+const TOKEN_REJECTED: &str = "Dashboard rejected the token. Check your dashboard token and run `omg account link --token-stdin`.";
+
+fn check_dashboard_status(status: reqwest::StatusCode, rejected: &str) -> Result<()> {
+    if status.is_success() {
+        return Ok(());
     }
+    if crate::core::http::is_retryable_status(status) {
+        anyhow::bail!("Dashboard temporarily unavailable (HTTP {status}). Try again later.");
+    }
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        anyhow::bail!("{rejected} (HTTP {status})");
+    }
+    anyhow::bail!("Dashboard request failed (HTTP {status}).");
+}
+
+async fn decode_dashboard_response<T>(
+    status: reqwest::StatusCode,
+    rejected: &str,
+    parse_context: &str,
+    body: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    // Check before polling the bounded body reader. Even a well-formed token on
+    // a failed request cannot authorize linking.
+    check_dashboard_status(status, rejected)?;
+    // The CLI prints the entire error chain, and Serde can quote private fields.
+    body.await.map_err(|_| {
+        anyhow::anyhow!(
+            "Dashboard returned an unreadable {parse_context} response (HTTP {status})."
+        )
+    })
+}
+
+async fn decode_license_response(
+    status: reqwest::StatusCode,
+    body: impl Future<Output = Result<LicenseResponse>>,
+) -> Result<LicenseResponse> {
+    let mut response = decode_dashboard_response(status, TOKEN_REJECTED, "license", body).await?;
+    response.error = response
+        .error
+        .take()
+        .map(|error| sanitize_terminal_text(&error));
+    response.tier = response
+        .tier
+        .take()
+        .map(|tier| sanitize_terminal_text(&tier));
+    Ok(response)
 }
 
 /// Validate a license key with optional user info for team identification
@@ -745,67 +833,26 @@ pub async fn validate_license_with_user(
         "user_email": user_email,
     });
 
-    // Redact key and PII
-    let redacted_key = redact_key(key);
-    tracing::debug!(
-        "Validating license. Key: {}, MachineID: {}, HasUser: {}, HasEmail: {}",
-        redacted_key,
-        machine_id,
-        user_name.is_some(),  // Log presence only, not value
-        user_email.is_some()  // Log presence only, not value
-    );
-
-    let response = crate::core::http::shared_client()
+    let response = super::service_api::client()?
         .post(super::service_api::VALIDATE_LICENSE)
         .json(&payload)
-        .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
         .context("Failed to connect to dashboard")?;
 
-    let status = response.status();
-    // The body is remote input: bound it before allocation (csf_08340651).
-    let response_text = response
-        .bounded_text()
-        .await
-        .context("Failed to read license response body (or it exceeded the 16 MiB limit)")?;
-
-    // Parse response first
-    let mut resp: LicenseResponse = serde_json::from_str(&response_text).context(format!(
-        "Failed to parse license response. Status: {status}"
-    ))?;
-
-    // Log only safe fields
-    tracing::debug!(
-        "License API response: valid={}, tier={:?}, has_token={}, error={:?}",
-        resp.valid,
-        resp.tier,
-        resp.token.is_some(),
-        resp.error
-    );
-
-    // Remote error text is echoed to the terminal by the caller via
-    // anyhow; strip terminal control sequences at the trust boundary
-    // (csf_861ca461).
-    resp.error = resp
-        .error
-        .take()
-        .map(|error| sanitize_terminal_text(&error));
-    resp.tier = resp.tier.take().map(|tier| sanitize_terminal_text(&tier));
-
-    Ok(resp)
+    decode_license_response(response.status(), response.bounded_json()).await
 }
 
 /// Load the stored account or fail with the link hint.
 fn require_license() -> Result<StoredLicense> {
-    load_license().ok_or_else(|| {
+    try_load_license()?.ok_or_else(|| {
         anyhow::anyhow!(
             "No dashboard account linked. Run `omg account link --token-stdin` to sync usage to the dashboard."
         )
     })
 }
 
-/// GET a licensed endpoint with bearer authentication, mapping 403 to
+/// GET a licensed endpoint with bearer authentication, mapping 401/403 to
 /// `forbidden_message` and other failures to a status error.
 async fn licensed_get<T: serde::de::DeserializeOwned>(
     url: &str,
@@ -814,27 +861,22 @@ async fn licensed_get<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     let license = require_license()?;
 
-    let response = crate::core::http::shared_client()
+    let response = super::service_api::client()?
         .get(url)
         .bearer_auth(&license.key)
-        .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
         .context("Failed to connect to dashboard")?;
 
-    if !response.status().is_success() {
-        if response.status() == reqwest::StatusCode::FORBIDDEN {
-            anyhow::bail!("{forbidden_message}");
-        }
-        anyhow::bail!("Request failed (status: {})", response.status());
-    }
-
     // Dashboard metadata is remote input: cap the body before allocation
     // (csf_08340651).
-    response
-        .bounded_json()
-        .await
-        .with_context(|| format!("Failed to parse {parse_context} response"))
+    decode_dashboard_response(
+        response.status(),
+        forbidden_message,
+        parse_context,
+        response.bounded_json(),
+    )
+    .await
 }
 
 /// Neutralize terminal control sequences in remote dashboard metadata.
@@ -929,15 +971,12 @@ pub async fn activate_with_user(
     user_email: Option<&str>,
 ) -> Result<StoredLicense> {
     let response = validate_license_with_user(key, user_name, user_email).await?;
+    store_activated_license(key, response)
+}
 
-    if !response.valid {
-        anyhow::bail!(
-            "Invalid license: {}",
-            response
-                .error
-                .unwrap_or_else(|| "Unknown error".to_string())
-        );
-    }
+fn store_activated_license(key: &str, response: LicenseResponse) -> Result<StoredLicense> {
+    // A rejection body can contain the submitted token or contact details.
+    anyhow::ensure!(response.valid, "{TOKEN_REJECTED}");
 
     let stored = StoredLicense {
         key: key.to_string(),
@@ -1043,7 +1082,73 @@ mod tests {
             uuid::Uuid::parse_str(&replacement).expect("empty state is replaced with a UUID");
             assert_ne!(replacement, identity);
             assert_eq!(persisted_machine_id_fallback(), replacement);
+            std::fs::write(&path, b"invalid-\xff").unwrap();
+            uuid::Uuid::parse_str(&persisted_machine_id_fallback()).expect("ephemeral fallback");
+            assert_eq!(std::fs::read(&path).unwrap(), b"invalid-\xff");
         });
+    }
+
+    #[test]
+    fn delayed_machine_id_writers_keep_the_first_published_identity() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("machine-id");
+        // Model two callers that both observed a missing file before publication.
+        let winner = create_machine_id(&path)?;
+        assert_eq!(create_machine_id(&path)?, winner);
+        assert_eq!(std::fs::read_to_string(&path)?, winner);
+
+        std::fs::write(&path, b" \n")?;
+        let recovered = recover_empty_machine_id(&path)?;
+        assert_ne!(recovered, winner);
+        assert_eq!(recover_empty_machine_id(&path)?, recovered);
+        assert_eq!(std::fs::read_to_string(&path)?, recovered);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_identity_and_clock_files_are_rejected_without_replacement() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("machine-id");
+        let size = crate::core::safe_ops::MAX_PRIVATE_FILE_BYTES + 1;
+        std::fs::File::create(&path)?.set_len(size)?;
+        let error = load_or_create_machine_id(&path).unwrap_err();
+        assert!(error.to_string().contains("byte limit"), "{error:#}");
+        let error = license_clock_floor_with(&path, 20).unwrap_err();
+        assert!(error.to_string().contains("byte limit"), "{error:#}");
+        assert_eq!(std::fs::metadata(&path)?.len(), size);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_and_clock_reject_live_and_dangling_symlinks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("target");
+        let path = directory.path().join("machine-id");
+        std::fs::write(&target, "10")?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        for dangling in [false, true] {
+            if dangling {
+                std::fs::remove_file(&target)?;
+            }
+            let error = load_or_create_machine_id(&path).unwrap_err();
+            assert!(
+                error.to_string().contains("not a regular file"),
+                "{error:#}"
+            );
+            let error = license_clock_floor_with(&path, 20).unwrap_err();
+            assert!(
+                error.to_string().contains("not a regular file"),
+                "{error:#}"
+            );
+            assert_eq!(std::fs::read_link(&path)?, target);
+            if dangling {
+                assert!(!target.try_exists()?);
+            } else {
+                assert_eq!(std::fs::read_to_string(&target)?, "10");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1296,16 +1401,124 @@ mod tests {
         assert_eq!("nope".parse::<Tier>(), Err(UnknownTier));
     }
 
+    #[tokio::test]
+    async fn dashboard_failure_rejects_even_success_shaped_bodies_before_reading_them() {
+        for code in [
+            100, 301, 307, 400, 401, 403, 404, 408, 429, 500, 502, 503, 504,
+        ] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let mut read = false;
+            let body = async {
+                read = true;
+                Ok(serde_json::from_str(
+                    r#"{"valid":true,"token":"private-fixture"}"#,
+                )?)
+            };
+            let error = decode_license_response(status, body).await.unwrap_err();
+            assert!(!read, "read a rejected HTTP {code} body");
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("HTTP {code}")), "{message}");
+            assert_eq!(
+                message.contains("Try again later"),
+                matches!(code, 408 | 429 | 500..=599),
+                "{message}"
+            );
+            assert_eq!(message.contains("--token-stdin"), matches!(code, 401 | 403));
+            assert!(!message.contains("private-fixture"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_success_decodes_without_echoing_malformed_fields() {
+        let status = reqwest::StatusCode::OK;
+        let accepted = decode_license_response(status, async {
+            Ok(serde_json::from_str(r#"{"valid":true,"tier":"pro"}"#)?)
+        })
+        .await
+        .unwrap();
+        assert!(accepted.valid);
+        assert_eq!(accepted.tier.as_deref(), Some("pro"));
+        let error = decode_license_response(status, async {
+            Ok(serde_json::from_str(r#"{"valid":"private-fixture"}"#)?)
+        })
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("unreadable license response"));
+        assert!(!message.contains("private-fixture"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_team_decode_error_omits_private_fields_from_full_chain() {
+        let body = serde_json::from_slice::<Vec<TeamMember>>(
+            br#"[{"machine_id":"test","last_seen_at":"today","is_active":"private-fixture"}]"#,
+        );
+        assert!(
+            body.as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("private-fixture")
+        );
+        let error = decode_dashboard_response(
+            reqwest::StatusCode::OK,
+            "Roster request rejected",
+            "team members",
+            async { Ok(body?) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Dashboard returned an unreadable team members response (HTTP 200 OK)."
+        );
+    }
+
     #[test]
-    fn key_redaction_never_panics_on_multibyte_input() {
-        // Regression: slicing &key[..8] panicked when byte 8 was not a
-        // char boundary (e.g. multi-byte license keys).
-        assert_eq!(redact_key("abcdefgh12345678"), "abcdefgh...");
-        assert_eq!(redact_key("short"), "***");
-        // 3-byte CJK characters straddling byte 8 must not panic.
-        assert_eq!(redact_key("\u{4e2d}\u{65ad}\u{6d4b}\u{8bd5}key"), "***");
-        assert_eq!(redact_key("\u{4e2d}\u{65ad}\u{6d4b}key-more"), "***");
-        assert_eq!(redact_key(""), "***");
+    fn rejected_activation_preserves_existing_credentials() -> Result<()> {
+        const TEST: &str =
+            "core::license::tests::rejected_activation_preserves_existing_credentials";
+        if crate::core::testing::run_isolated_test(TEST)
+            || crate::config::Settings::rerun_test_unprivileged(TEST)
+        {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        temp_env::with_var("OMG_DATA_DIR", Some(directory.path()), || {
+            assert_eq!(crate::core::paths::data_dir(), directory.path());
+            let stored = StoredLicense {
+                key: "license-1".into(),
+                tier: "pro".into(),
+                features: vec![],
+                customer: None,
+                expires_at: None,
+                validated_at: jiff::Timestamp::now().as_second(),
+                token: Some(signed_test_token(
+                    LICENSE_TOKEN_ISSUER,
+                    LICENSE_TOKEN_AUDIENCE,
+                )),
+                machine_id: None,
+            };
+            assert!(stored.verified_payload_with_key(TEST_PUBLIC_KEY).is_some());
+            save_license(&stored)?;
+            let path = license_path();
+            let before = std::fs::read(&path)?;
+            for (valid, expected) in [(false, TOKEN_REJECTED), (true, "failed local signature")] {
+                let response = serde_json::from_value(serde_json::json!({
+                    "valid": valid,
+                    "token": "unverified-fixture",
+                    "error": "private-fixture \u{1b}[31m拒绝"
+                }))?;
+                let error = store_activated_license("private-fixture", response).unwrap_err();
+                let message = format!("{error:#}");
+                assert!(message.contains(expected), "{message}");
+                assert!(!message.contains("fixture"));
+                assert!(
+                    std::fs::read(&path)? == before,
+                    "existing credential changed"
+                );
+            }
+            Ok(())
+        })
     }
 
     #[test]

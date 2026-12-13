@@ -94,6 +94,7 @@ case "${1:-}" in
   info) exit "${FAKE_INFO_EXIT:-0}" ;;
   pull) exit 0 ;;
   build)
+    if [[ -n "${FAKE_BUILD_LOG:-}" ]]; then printf '%s\n' "$FAKE_BUILD_LOG" >&2; fi
     [[ "${FAKE_BUILD_EXIT:-0}" == 0 ]] || exit "$FAKE_BUILD_EXIT"
     iidfile=""
     while (($#)); do
@@ -388,6 +389,19 @@ export FAKE_BUILD_EXIT=7
 assert_rc 3 "$runner" "${fedora_family_args[@]}" --evidence-dir "$scratch/fedora-seed-error"
 unset FAKE_BUILD_EXIT
 [[ "$(grep -c '"result":"HARNESS_ERROR"' "$(results_file "$scratch/fedora-seed-error")")" -eq 3 ]] || fail 'Fedora metadata seed failure was blamed on the product or skipped cases'
+seed_result="$(dirname "$(results_file "$scratch/fedora-seed-error")")/fedora-cache-seed-build.txt"
+grep -Fxq 'outcome=build_failed' "$seed_result" || fail 'ordinary seed failure misclassified'
+grep -Fxq 'observed_exit=7' "$seed_result" || fail 'seed failure exit was lost'
+for scenario in '124 timeout' '130 interrupted' '137 killed' '1 builder_canceled'; do
+  read -r status outcome <<< "$scenario"
+  evidence="$scratch/fedora-$outcome"
+  FAKE_BUILD_EXIT="$status" FAKE_BUILD_LOG='context canceled' FAKE_ENGINE_ARGS="$evidence.engine" \
+    assert_rc 3 "$runner" "${fedora_family_args[@]}" --evidence-dir "$evidence"
+  seed_result="$(dirname "$(results_file "$evidence")")/fedora-cache-seed-build.txt"
+  grep -Fxq "outcome=$outcome" "$seed_result" || fail "$outcome missing from seed evidence"
+  grep -Fxq "observed_exit=$status" "$seed_result" || fail "$outcome lost observed exit"
+  if grep -qx run "$evidence.engine"; then fail 'seed failure executed a product case'; fi
+done
 export FAKE_INSPECT_EXIT=7
 assert_rc 3 "$runner" "${fedora_family_args[@]}" --evidence-dir "$scratch/fedora-image-missing"
 unset FAKE_INSPECT_EXIT
@@ -832,9 +846,28 @@ for _attempt in {1..100}; do
 done
 [[ -n "$child_result" ]] || fail 'interrupted QEMU child did not record its exit'
 
+# The fake Docker controller only creates an empty disk. Use the real verifier
+# for its rejection case, then check the pin handoff on simulated boots.
 export FAKE_QEMU_INFO_EXIT=0 FAKE_QEMU_STATE="$scratch/qemu-controller"
-for scenario in pass pull-failure product-failure product-exit-three timeout signaled cleanup-failure transport-failure missing-receipt missing-daemon invalid-daemon missing-doctor invalid-doctor missing-aur invalid-aur wrong-aur-events missing-arch-advisory invalid-arch-advisory kernel-crash controller-oom missing-health missing-boot mismatched-boot boot-transport; do
-  export FAKE_QEMU_PULL_EXIT=0
+export FAKE_QEMU_PYTHON
+FAKE_QEMU_PYTHON=$(command -v python3)
+cat > "$scratch/bin/python3" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} != */verify-qemu-image.py || ${FAKE_QEMU_REJECT_IMAGE:-0} == 1 ]]; then
+  exec "$FAKE_QEMU_PYTHON" "$@"
+fi
+work=$(<"$FAKE_QEMU_STATE")
+[[ $# == 11 && $2 == --manifest && $4 == --identity && $5 == arch-x86_64 &&
+   $6 == --url && $8 == --digest && ${10} == --image && ${11} == "$work/guest/base.qcow2" &&
+   -f ${11} && ! -s ${11} ]]
+jq -e --arg id "$5" --arg url "$7" --arg digest "$9" \
+  '.images[$id] | .url == $url and .digest == $digest' "$3" >/dev/null
+printf '%s\n' '{"fixture":"empty-controller-disk"}'
+EOF
+chmod 700 "$scratch/bin/python3"
+for scenario in pass rejected-image pull-failure product-failure product-exit-three timeout signaled cleanup-failure transport-failure missing-receipt missing-daemon invalid-daemon missing-doctor invalid-doctor missing-aur invalid-aur wrong-aur-events missing-arch-advisory invalid-arch-advisory kernel-crash controller-oom missing-health missing-boot mismatched-boot boot-transport; do
+  export FAKE_QEMU_PULL_EXIT=0 FAKE_QEMU_REJECT_IMAGE=0
   export FAKE_QEMU_DAEMON_RECEIPT=valid
   export FAKE_QEMU_DOCTOR_RECEIPT=valid
   export FAKE_QEMU_AUR_RECEIPT=valid FAKE_QEMU_ARCH_ADVISORY_RECEIPT=valid
@@ -845,6 +878,7 @@ for scenario in pass pull-failure product-failure product-exit-three timeout sig
   expected_rc=0
   expected_result=PASS
   case "$scenario" in
+    rejected-image) export FAKE_QEMU_REJECT_IMAGE=1; expected_rc=2; expected_result=HARNESS_ERROR ;;
     pull-failure) export FAKE_QEMU_PULL_EXIT=1; expected_rc=3; expected_result=HARNESS_ERROR ;;
     missing-daemon) export FAKE_QEMU_DAEMON_RECEIPT=missing; expected_rc=1; expected_result=HARNESS_ERROR ;;
     invalid-daemon) export FAKE_QEMU_DAEMON_RECEIPT=invalid; expected_rc=1; expected_result=HARNESS_ERROR ;;
@@ -875,7 +909,10 @@ for scenario in pass pull-failure product-failure product-exit-three timeout sig
   jq -e --arg result "$expected_result" --argjson rc "$expected_rc" 'length == 1 and .[0].result == $result and .[0].exit_code == $rc' "$qemu_result" >/dev/null || fail "QEMU $scenario verdict mismatch"
   work=${qemu_result%/results.json}
   case "$scenario" in
+    rejected-image)
+      jq -e '.image_verified == false and .error == "image digest rejected"' "$work/image-provenance.json" >/dev/null || fail 'empty QEMU disk was not rejected by the real verifier' ;;
     pass)
+      jq -e '.fixture == "empty-controller-disk"' "$work/image-provenance.json" >/dev/null || fail 'QEMU fixture did not receive the selected image pins'
       grep -qx '00000000-1111-2222-3333-444444444444' "$work/guest-boot-id.txt" || fail 'QEMU positive control omitted final boot identity'
       jq -e --rawfile boot "$work/guest-boot-id.txt" '.boot_id == ($boot | rtrimstr("\n"))' "$work/guest-health.json" >/dev/null || fail 'QEMU positive control health belongs to another boot' ;;
     missing-boot|mismatched-boot)
@@ -1021,6 +1058,8 @@ reviewed_pins=$(jq -er '.images | to_entries[] | [.key, .value.url, .value.diges
   "$repo_root/tests/qemu-image-provenance/manifest.json" | LC_ALL=C sort)
 actual_pins=$(printf '%s\n' "$pins" | awk -F '\t' 'BEGIN {OFS="\t"} {print $1 "-" $2, $3, $4, $5}' | LC_ALL=C sort)
 [[ "$actual_pins" == "$reviewed_pins" ]] || fail "QEMU publisher pins differ from the reviewed manifest"
+rm -f "$scratch/bin/python3"
+unset FAKE_QEMU_PYTHON FAKE_QEMU_REJECT_IMAGE
 unset FAKE_QEMU_INFO_EXIT FAKE_QEMU_STATE FAKE_QEMU_GUEST_EXIT FAKE_QEMU_CLEANUP_FAIL FAKE_QEMU_TRANSPORT_EXIT FAKE_QEMU_MISSING_RECEIPT OMG_QEMU_ALLOW_NO_KVM
 
 cat > "$scratch/bin/brew" <<'EOF'

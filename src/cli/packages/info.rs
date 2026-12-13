@@ -63,10 +63,19 @@ impl DnfInfoSource {
     }
 }
 
-fn validate_info_selector(package: &str) -> Result<()> {
-    #[cfg(feature = "fedora")]
-    if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Fedora {
-        return crate::package_managers::DnfPackageManager::validate_query_selector(package);
+#[doc(hidden)]
+pub fn validate_info_selector(package: &str) -> Result<()> {
+    #[cfg(any(feature = "debian", feature = "fedora"))]
+    match crate::package_managers::resolve_backend()? {
+        #[cfg(feature = "debian")]
+        crate::package_managers::Backend::Debian => {
+            return crate::package_managers::AptPackageManager::validate_query_selector(package);
+        }
+        #[cfg(feature = "fedora")]
+        crate::package_managers::Backend::Fedora => {
+            return crate::package_managers::DnfPackageManager::validate_query_selector(package);
+        }
+        _ => {}
     }
     crate::core::security::validate_package_name(package).map_err(Into::into)
 }
@@ -320,11 +329,12 @@ async fn info_json(package: &str) -> Result<()> {
     }
 
     #[cfg(unix)]
-    if let Ok(Ok(info)) = tokio::time::timeout(DAEMON_INFO_TIMEOUT, async {
-        let mut client = crate::core::client::DaemonClient::connect().await?;
-        client.info(package).await
-    })
-    .await
+    if !super::common::requires_apt_lookup(backend, package)
+        && let Ok(Ok(info)) = tokio::time::timeout(DAEMON_INFO_TIMEOUT, async {
+            let mut client = crate::core::client::DaemonClient::connect().await?;
+            client.info(package).await
+        })
+        .await
     {
         // Installation state belongs to the local package database, not the
         // daemon's warm repository record.
@@ -347,8 +357,13 @@ async fn info_json(package: &str) -> Result<()> {
                 .with_context(|| format!("Package '{package}' not found"))?;
             (pkg.name, pkg.version, pkg.description, pkg.installed)
         } else {
-            let info = crate::package_managers::apt_get_sync_pkg_info(package)?
-                .with_context(|| format!("Package '{package}' not found"))?;
+            let selector = package.to_owned();
+            let info = tokio::task::spawn_blocking(move || {
+                crate::package_managers::apt_get_sync_pkg_info(&selector)
+            })
+            .await
+            .context("APT package info task failed")??
+            .with_context(|| format!("Package '{package}' not found"))?;
             (info.name, info.version, info.description, info.installed)
         };
         #[cfg(all(not(feature = "debian"), feature = "debian-pure"))]

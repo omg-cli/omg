@@ -1009,10 +1009,11 @@ omg status [--fast]
 |--------|-------|-------------|
 | `--fast` | `-f` | Use fast path (counts only, skips full dependency scan) |
 
-With `--json`, check `updates_and_orphans_checked` before using
-`updates_available` or `orphan_packages`. When it is `false`, both counts are
-zero placeholders and this run skipped those checks. A `true` value includes
-counts from the daemon or the selected package backend.
+With `--json`, check `updates_checked` before using `updates_available` and
+`orphans_checked` before using `orphan_packages`. A false flag means its
+count is a zero placeholder. Homebrew checks updates but does not measure
+orphans. The combined `updates_and_orphans_checked` flag is true only when
+both counts were checked.
 
 **Output includes:**
 

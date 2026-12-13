@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -21,7 +22,7 @@ SPEC.loader.exec_module(RUNNER)
 SMOKE_TESTS = {
     'arch': [
         'package_managers::pacman_db::db::tests::parse_sync_db_handles_gzip_and_zstd_after_magic_probe',
-        'package_managers::pacman_db::db::tests::malformed_sync_package_does_not_hide_valid_repository_entries',
+        'package_managers::pacman_db::db::tests::malformed_sync_package_rejects_incomplete_repository',
     ],
     'debian': [
         'package_managers::debian_db::db::tests::parse_packages_file_sync_reads_valid_packages',
@@ -41,9 +42,7 @@ FEATURES = {
 
 class SourceBoundaryTests(unittest.TestCase):
     def setUp(self):
-        scratch = ROOT / '.git/native-whpx-20261110/test-scratch'
-        scratch.mkdir(parents=True, exist_ok=True)
-        self.temporary = tempfile.TemporaryDirectory(prefix='windows-qemu-', dir=scratch)
+        self.temporary = tempfile.TemporaryDirectory(prefix='windows-qemu-')
         self.addCleanup(self.temporary.cleanup)
         self.work = Path(self.temporary.name)
         self.repo = self.work / 'repo'
@@ -76,6 +75,33 @@ class SourceBoundaryTests(unittest.TestCase):
     def snapshot(self, name='source.tar.gz'):
         archive = self.work / name
         return RUNNER.snapshot_source(archive, root=self.repo), archive
+
+    def test_guest_storage_uses_the_current_worktree_administration_directory(self):
+        admin = self.repo / '.git'
+        self.assertEqual(RUNNER.guest_storage_root(self.repo), admin)
+        linked = self.work / 'linked checkout'
+        linked.mkdir()
+        marker = linked / '.git'
+        marker.write_text(f'gitdir: {admin.as_posix()}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'backlink'):
+            RUNNER.guest_storage_root(linked)
+        (admin / 'gitdir').write_text(str(marker) + '\n', encoding='utf-8')
+        previous = os.environ.get('GIT_DIR')
+        try:
+            os.environ['GIT_DIR'] = str(self.work / 'unrelated')
+            owner = RUNNER.guest_storage_root(linked)
+        finally:
+            if previous is None:
+                del os.environ['GIT_DIR']
+            else:
+                os.environ['GIT_DIR'] = previous
+        self.assertEqual(owner, admin)
+        self.assertEqual(RUNNER.owned(admin / 'omg-whpx', owner), admin / 'omg-whpx')
+        with self.assertRaisesRegex(ValueError, 'escapes its owner'):
+            RUNNER.owned(linked / 'omg-whpx', owner)
+        (admin / 'gitdir').write_text(str(self.repo / '.git') + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'backlink'):
+            RUNNER.guest_storage_root(linked)
 
     def test_snapshot_transfers_dirty_and_untracked_bytes_with_executable_mode(self):
         clean, _ = self.snapshot('clean.tar.gz')
@@ -178,6 +204,21 @@ class SourceBoundaryTests(unittest.TestCase):
 
 
 class BuildReceiptTests(unittest.TestCase):
+    def test_guest_selectors_match_rust_smoke_tests(self):
+        recipe = RUNNER.RECIPE.read_text(encoding='utf-8')
+        for backend, methods in SMOKE_TESTS.items():
+            branch = '*' if backend == 'debian' else backend
+            with self.subTest(backend=backend):
+                selectors = r'\n'.join(methods)
+                self.assertIn(f"{branch}) methods=$'{selectors}'", recipe)
+            for method in methods:
+                with self.subTest(method=method):
+                    *modules, name = method.split('::')
+                    source = (ROOT / 'src').joinpath(*modules).with_suffix('.rs')
+                    declaration = rf'(?m)^#\[test\]\s+fn {re.escape(name)}\('
+                    self.assertIsNotNone(re.search(declaration, source.read_text(encoding='utf-8')),
+                                         f'Missing Rust smoke test {name} in {source}')
+
     def valid(self, distro='ubuntu'):
         backend = 'debian' if distro in ('debian', 'debian-trixie', 'ubuntu') else distro
         request = {'distro': distro, 'sourceArchiveSha256': 'a' * 64,
@@ -278,10 +319,10 @@ class MemoryAdmissionTests(unittest.TestCase):
 class TemplatePublicationTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'native Windows runner publication')
     def test_failed_publication_can_retry_and_legacy_templates_remain_usable(self):
-        scratch = ROOT / '.git/native-whpx-20261110/test-scratch'
-        scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='template-publication-', dir=scratch) as temporary:
-            state = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix='template-publication-') as temporary, \
+                patch.object(RUNNER, 'ROOT', Path(temporary)):
+            state = RUNNER.ROOT / '.git/omg-whpx'
+            state.mkdir(parents=True)
             image = state / 'base.qcow2'
             image.write_bytes(b'publisher base')
             args = SimpleNamespace(state=state, tools=state, action='prepare', distro='ubuntu', image=image, jobs=2)

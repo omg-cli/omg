@@ -212,7 +212,7 @@ async fn install_dry_run(packages: &[String]) -> Result<()> {
     }
 
     dispatch_backend! {
-        debian: { debian::install_dry_run(packages) },
+        debian: { debian::install_dry_run(packages).await },
         arch: { arch::install_dry_run(packages).await },
         generic: { generic::install_dry_run(packages).await },
     }

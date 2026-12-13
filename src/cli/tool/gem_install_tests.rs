@@ -97,7 +97,9 @@ esac
     }
     run().await?;
     server.await??;
-    assert!(super::super::installed_tool_names_in(&tools)?.contains(&"fixture".to_string()));
+    assert!(
+        super::super::installed::installed_tool_names_in(&tools)?.contains(&"fixture".to_string())
+    );
     assert_eq!(
         std::process::Command::new(bin.join("fixture"))
             .output()?

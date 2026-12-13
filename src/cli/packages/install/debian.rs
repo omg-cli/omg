@@ -1,16 +1,22 @@
+use std::process::Stdio;
+use std::time::Duration;
+
 use anyhow::{Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{modern_ui, style};
-use crate::package_managers::{VersionDisplay, get_package_manager};
+use crate::package_managers::apt::preflight::{
+    apt_package_identity, apt_subject, pin_mixed_requests, prepare_install_review,
+};
+use crate::package_managers::get_package_manager;
+use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
 
 use super::enforce_install_policy;
 
 /// Parse `Inst <name> [<old>] (<version> ... [<arch>])` lines from
 /// `apt-get -s install` into exact `SecurityPackage` coordinates covering
 /// both requested packages and their resolved transitive APT dependencies.
-pub(crate) fn parse_apt_simulation_inventory(
-    stdout: &str,
-) -> Vec<crate::package_managers::types::SecurityPackage> {
+pub(crate) fn parse_apt_simulation_inventory(stdout: &str) -> Vec<SecurityPackage> {
     let mut inventory = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for line in stdout.lines() {
@@ -21,7 +27,7 @@ pub(crate) fn parse_apt_simulation_inventory(
         let Some(raw_name) = rest.split_whitespace().next() else {
             continue;
         };
-        let name = raw_name.split_once(':').map_or(raw_name, |(base, _)| base);
+        let (name, qualifier) = apt_package_identity(raw_name);
         let Some((_, after_open)) = rest.split_once('(') else {
             continue;
         };
@@ -32,34 +38,28 @@ pub(crate) fn parse_apt_simulation_inventory(
         if name.is_empty() || version.is_empty() {
             continue;
         }
+        // APT can append a bracketed list of broken packages after the
+        // closing parenthesis. Only the version details contain the arch.
         let architecture = after_open
+            .split_once(')')
+            .map_or(after_open, |(details, _)| details)
             .rsplit_once('[')
             .and_then(|(_, tail)| tail.split_once(']'))
-            .map(|(arch, _)| arch.trim().to_string())
-            .filter(|arch| !arch.is_empty());
-        if !seen.insert((name.to_string(), version.to_string())) {
+            .map(|(arch, _)| arch.trim())
+            .filter(|arch| !arch.is_empty())
+            .or(qualifier);
+        if !seen.insert((name, version, architecture)) {
             continue;
         }
-        inventory.push(crate::package_managers::types::SecurityPackage {
-            name: name.to_string(),
-            version: version.to_string(),
-            description: String::new(),
-            origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
-            architecture,
-            advisory_source: None,
-            licenses: Vec::new(),
-        });
+        inventory.push(apt_subject(name, version, architecture));
     }
     inventory
 }
 
 fn resolve_apt_review_inventory(
     sim_stdout: Option<&str>,
-    fallback_inventory: Vec<crate::package_managers::types::SecurityPackage>,
-) -> (
-    Vec<crate::package_managers::types::SecurityPackage>,
-    Vec<String>,
-) {
+    fallback_inventory: Vec<SecurityPackage>,
+) -> (Vec<SecurityPackage>, Vec<String>) {
     match sim_stdout {
         Some(stdout) => {
             let parsed = parse_apt_simulation_inventory(stdout);
@@ -83,7 +83,7 @@ async fn review_apt_inventory(
     policy: &crate::core::security::SecurityPolicy,
     vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
     install_targets: &[String],
-    inventory: &[crate::package_managers::types::SecurityPackage],
+    inventory: &[SecurityPackage],
     gaps: &[String],
 ) -> Result<()> {
     if policy.advisory_requirement
@@ -102,14 +102,47 @@ async fn review_apt_inventory(
     Ok(())
 }
 
-pub async fn install(packages: &[String]) -> Result<()> {
-    crate::core::security::validate_debian_package_names_or_files(packages)?;
-    let pm = get_package_manager()?;
-    let policy =
-        crate::core::security::SecurityPolicy::load_default().map_err(anyhow::Error::from)?;
-    let vulnerability_scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
-    let mut install_targets = Vec::with_capacity(packages.len());
-    let mut fallback_inventory = Vec::with_capacity(packages.len());
+#[derive(Debug, PartialEq, Eq)]
+enum InstallRoute {
+    Native,
+    LocalOrMock,
+    SystemChild,
+}
+
+fn install_route(
+    packages: &[String],
+    test_mode: bool,
+    has_override: bool,
+    root: bool,
+) -> Result<InstallRoute> {
+    if test_mode {
+        return Ok(InstallRoute::LocalOrMock);
+    }
+    if has_override {
+        // libapt reads process-wide configuration. Never resolve against
+        // caller overrides then elevate the pins into a different database.
+        anyhow::ensure!(
+            !root,
+            "Live APT installs require system configuration. Unset APT_CONFIG, DPKG_ROOT and DPKG_ADMINDIR before running as root."
+        );
+        return Ok(InstallRoute::SystemChild);
+    }
+    if packages
+        .iter()
+        .any(|pkg| crate::core::security::is_local_debian_package_file(pkg))
+    {
+        return Ok(InstallRoute::LocalOrMock);
+    }
+    Ok(InstallRoute::Native)
+}
+
+async fn prepare_special_install(
+    packages: &[String],
+    pm: &dyn crate::package_managers::PackageManager,
+    policy: &crate::core::security::SecurityPolicy,
+    vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
+    test_mode: bool,
+) -> Result<Vec<String>> {
     for package in packages {
         if crate::core::security::is_local_debian_package_file(package) {
             policy.check_package(
@@ -118,100 +151,94 @@ pub async fn install(packages: &[String]) -> Result<()> {
                 None,
                 crate::core::security::SecurityGrade::Community,
             )?;
-            install_targets.push(package.clone());
-            continue;
-        }
-        let (name, requested_version) = package
-            .split_once('=')
-            .map_or((package.as_str(), None), |(name, version)| {
-                (name, Some(version))
-            });
-        #[cfg(feature = "debian")]
-        let selected = if crate::core::paths::test_mode() {
+        } else if test_mode {
+            let name = package
+                .split_once('=')
+                .map_or(package.as_str(), |(name, _)| name);
             let info = pm
                 .info(name)
                 .await?
                 .with_context(|| format!("Package not found: {name}"))?;
-            (info.name, info.version)
-        } else {
-            let name = name.to_string();
-            let requested = requested_version.map(str::to_string);
-            let info = tokio::task::spawn_blocking(move || {
-                crate::package_managers::apt::get_sync_pkg_info_for_version(
-                    &name,
-                    requested.as_deref(),
-                )
-            })
-            .await
-            .context("APT version lookup task failed")??
-            .with_context(|| format!("No installable APT candidate for: {package}"))?;
-            (info.name, info.version)
-        };
-        #[cfg(not(feature = "debian"))]
-        let selected = {
-            let info = pm
-                .info(name)
-                .await?
-                .with_context(|| format!("Package not found: {name}"))?;
-            (info.name, info.version)
-        };
-        let (selected_name, selected_version) = selected;
-        if crate::core::paths::test_mode() {
             enforce_install_policy(
-                &policy,
-                &vulnerability_scanner,
-                &selected_name,
-                &selected_version,
-                crate::package_managers::types::SecurityOrigin::DistributionPackage,
+                policy,
+                vulnerability_scanner,
+                &info.name,
+                &info.version,
+                SecurityOrigin::DistributionPackage,
                 None,
             )
             .await?;
-        } else {
-            fallback_inventory.push(crate::package_managers::types::SecurityPackage {
-                name: selected_name.clone(),
-                version: selected_version.version_string(),
-                description: String::new(),
-                origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
-                architecture: None,
-                advisory_source: None,
-                licenses: Vec::new(),
-            });
         }
-        install_targets.push(
-            if crate::core::paths::test_mode() || requested_version.is_some() {
-                package.clone()
-            } else {
-                format!("{selected_name}={selected_version}")
-            },
-        );
+    }
+    if test_mode {
+        return Ok(packages.to_vec());
     }
 
-    if !crate::core::paths::test_mode() && !fallback_inventory.is_empty() {
-        let sim_targets = install_targets.clone();
-        let sim_stdout = tokio::task::spawn_blocking(move || {
-            crate::core::privilege::system_command("apt-get").and_then(|mut cmd| {
-                cmd.args(["-s", "install", "--"])
-                    .args(&sim_targets)
-                    .output()
-                    .context("Failed to simulate APT install")
-            })
-        })
-        .await
-        .context("APT simulation task failed")?
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+    let requests = packages.to_vec();
+    let (install_targets, fallback_inventory) =
+        tokio::task::spawn_blocking(move || pin_mixed_requests(&requests))
+            .await
+            .context("APT version lookup task failed")??;
+    if !fallback_inventory.is_empty() {
+        // An incomplete simulation must produce an explicit coverage gap,
+        // never a partial list of apparently reviewed dependencies.
+        let sim_stdout = simulate_install(&install_targets).await.ok();
         let (inventory, gaps) =
             resolve_apt_review_inventory(sim_stdout.as_deref(), fallback_inventory);
         review_apt_inventory(
-            &policy,
-            &vulnerability_scanner,
+            policy,
+            vulnerability_scanner,
             &install_targets,
             &inventory,
             &gaps,
         )
         .await?;
     }
+
+    Ok(install_targets)
+}
+
+pub async fn install(packages: &[String]) -> Result<()> {
+    crate::core::security::validate_debian_package_names_or_files(packages)?;
+    let pm = get_package_manager()?;
+    let policy =
+        crate::core::security::SecurityPolicy::load_default().map_err(anyhow::Error::from)?;
+    let vulnerability_scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
+    let test_mode = crate::core::paths::test_mode();
+    let has_override = ["APT_CONFIG", "DPKG_ROOT", "DPKG_ADMINDIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    let install_targets =
+        match install_route(packages, test_mode, has_override, crate::core::is_root())? {
+            // The outer command already checked archive consent and confirmed
+            // the operation. The scrubbed child performs the entire review.
+            InstallRoute::SystemChild => return pm.install(packages).await,
+            InstallRoute::Native => {
+                let requests = packages.to_vec();
+                let review = tokio::task::spawn_blocking(move || prepare_install_review(&requests))
+                    .await
+                    .context("APT install review task failed")??;
+                review_apt_inventory(
+                    &policy,
+                    &vulnerability_scanner,
+                    &review.targets,
+                    &review.inventory,
+                    &review.gaps,
+                )
+                .await?;
+                review.targets
+            }
+            InstallRoute::LocalOrMock => {
+                prepare_special_install(
+                    packages,
+                    pm.as_ref(),
+                    &policy,
+                    &vulnerability_scanner,
+                    test_mode,
+                )
+                .await?
+            }
+        };
 
     modern_ui::print_phase_header(
         "📦",
@@ -249,28 +276,95 @@ pub async fn install(packages: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn install_dry_run(packages: &[String]) -> Result<()> {
-    crate::core::security::validate_debian_package_names_or_files(packages)?;
-    if crate::core::paths::test_mode() {
-        return install_dry_run_fixture(packages);
-    }
-
+async fn simulate_install(packages: &[String]) -> Result<String> {
     // Preview the same APT transaction that the live backend requests. The
     // index resolver cannot reproduce preferences, backports, or custom pins.
-    let output = crate::core::privilege::system_command("apt-get")?
+    let command = tokio::task::spawn_blocking(|| crate::core::privilege::system_command("apt-get"))
+        .await
+        .context("APT executable lookup task failed")??;
+    let mut command = tokio::process::Command::from(command);
+    command
         .args(["-s", "install", "--"])
         .args(packages)
-        .output()
+        .env("LC_ALL", "C");
+    run_apt_simulation(command, Duration::from_mins(1)).await
+}
+
+async fn read_simulation_stream(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stream.take(limit + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "APT simulation output exceeded its size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+async fn run_apt_simulation(
+    mut command: tokio::process::Command,
+    deadline: Duration,
+) -> Result<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .context("Failed to simulate APT install")?;
-    if !output.status.success() {
+    let stdout = child
+        .stdout
+        .take()
+        .context("Missing APT simulation stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("Missing APT simulation stderr")?;
+    // Drain both pipes concurrently. Reap on failure and retain kill-on-drop
+    // for cancellation of the entire preview task.
+    let result = tokio::time::timeout(deadline, async {
+        tokio::try_join!(
+            child.wait(),
+            read_simulation_stream(stdout, 4 * 1024 * 1024),
+            read_simulation_stream(stderr, 256 * 1024),
+        )
+    })
+    .await
+    .context("APT install simulation timed out");
+    if !matches!(result, Ok(Ok(_))) && child.id().is_some() {
+        tokio::time::timeout(Duration::from_secs(2), child.kill())
+            .await
+            .context("Timed out stopping APT install simulation")?
+            .context("Failed to stop APT install simulation")?;
+    }
+    let (status, stdout, stderr) = result??;
+    if !status.success() {
         anyhow::bail!(
             "APT install simulation failed: {}",
-            style::sanitize_terminal_text(&String::from_utf8_lossy(&output.stderr))
+            style::sanitize_terminal_text(&String::from_utf8_lossy(&stderr))
         );
     }
+    String::from_utf8(stdout).context("APT simulation output is not UTF-8")
+}
 
+pub async fn install_dry_run(packages: &[String]) -> Result<()> {
+    crate::core::security::validate_debian_package_names_or_files(packages)?;
+    if crate::core::paths::test_mode() {
+        let packages = packages.to_vec();
+        return tokio::task::spawn_blocking(move || install_dry_run_fixture(&packages))
+            .await
+            .context("APT fixture preview task failed")?;
+    }
+
+    let output = simulate_install(packages).await?;
     modern_ui::print_phase_header("📋", "Install Preview", "dry run");
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    let mut stdout = tokio::io::stdout();
+    stdout.write_all(output.as_bytes()).await?;
+    stdout.flush().await?;
     println!(
         "  {} {} No changes will be made (dry run)",
         style::info("ℹ"),
@@ -371,6 +465,103 @@ mod tests {
     use crate::core::security::policy::{AdvisoryRequirement, SecurityPolicy};
     use crate::core::security::vulnerability::VulnerabilityScanner;
     use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
+
+    #[test]
+    fn native_review_requires_system_repository_requests() -> anyhow::Result<()> {
+        use super::{InstallRoute, install_route};
+        let packages = ["libjq1:i386=1:1.7.1-3".into(), "apt".into()];
+        let mixed = ["apt".into(), "./local.deb".into()];
+        assert_eq!(
+            install_route(&packages, false, false, false)?,
+            InstallRoute::Native
+        );
+        assert_eq!(
+            install_route(&mixed, false, false, false)?,
+            InstallRoute::LocalOrMock
+        );
+        for requests in [&packages, &mixed] {
+            assert_eq!(
+                install_route(requests, true, true, true)?,
+                InstallRoute::LocalOrMock
+            );
+            assert_eq!(
+                install_route(requests, false, true, false)?,
+                InstallRoute::SystemChild
+            );
+            let error = install_route(requests, false, true, true).unwrap_err();
+            assert!(error.to_string().contains("APT_CONFIG"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apt_pins_and_reviews_the_requested_architecture() {
+        let (target, subject) =
+            crate::package_managers::apt::preflight::apt_target("libjq1:i386", "1:1.7.1-3");
+        assert_eq!(target, "libjq1:i386=1:1.7.1-3");
+        assert_eq!(subject.name, "libjq1");
+        assert_eq!(subject.version, "1:1.7.1-3");
+        assert_eq!(subject.architecture.as_deref(), Some("i386"));
+        let (native, subject) =
+            crate::package_managers::apt::preflight::apt_target("libjq1", "1:1.7.1-3");
+        assert_eq!(native, "libjq1=1:1.7.1-3");
+        assert!(subject.architecture.is_none());
+    }
+
+    #[test]
+    fn apt_simulation_distinguishes_sibling_architectures_and_ignores_breakage_lists() {
+        let inventory = parse_apt_simulation_inventory(
+            "Inst libjq1 (1:1.7.1-3 Debian [amd64]) [broken-package]\n\
+             Inst libjq1:i386 (1:1.7.1-3 Debian)\n\
+             Inst libjq1:i386 (1:1.7.1-3 Debian [i386]) [broken-package]\n",
+        );
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[0].architecture.as_deref(), Some("amd64"));
+        assert_eq!(inventory[1].architecture.as_deref(), Some("i386"));
+    }
+
+    #[tokio::test]
+    async fn apt_simulation_rejects_oversized_output_without_returning_a_prefix() {
+        let stream = b"abcd".as_slice();
+        assert_eq!(
+            super::read_simulation_stream(stream, 4).await.unwrap(),
+            stream
+        );
+        let error = super::read_simulation_stream(stream, 3).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn apt_simulation_bounds_wait_and_reports_command_errors() {
+        use std::time::Duration;
+        use tokio::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pid");
+        let mut slow = Command::new("/bin/sh");
+        slow.args(["-c", r#"echo $$ > "$1"; exec /bin/sleep 5"#, "fixture"])
+            .arg(&marker);
+        let timeout = super::run_apt_simulation(slow, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(timeout.to_string().contains("timed out"), "{timeout}");
+        #[cfg(target_os = "linux")]
+        {
+            let pid = std::fs::read_to_string(marker).expect("fixture must have started");
+            assert!(
+                !std::path::Path::new("/proc").join(pid.trim()).exists(),
+                "timed-out simulation was not reaped"
+            );
+        }
+
+        let mut failed = Command::new("/bin/sh");
+        failed.args(["-c", "printf partial; printf 'no candidate' >&2; exit 1"]);
+        let error = super::run_apt_simulation(failed, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no candidate"), "{error}");
+        assert!(!error.to_string().contains("partial"));
+    }
 
     #[test]
     fn parse_apt_simulation_inventory_extracts_installs_upgrades_and_transitive_deps() {

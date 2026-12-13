@@ -9,6 +9,7 @@ function dependencyFixture(executed = legacyExecuted) {
     const base = "38f9a30d7d246cd1dcfc8d6dd266259acad24082";
     const head = "9555dc49ca7a0fbdf32dc912ca75a626a8a8dad7";
     const plan = "f4b8ccbd88316f861bb0c287a2f342629c6197e0cb529c4b17ab045613ac1952";
+
     const pull = {
         number: 983, state: "open", draft: false,
         title: "fix(deps): cloud-generated dependency audit repairs",
@@ -27,14 +28,20 @@ function dependencyFixture(executed = legacyExecuted) {
         base: { ref: "main", sha: base, repo: { full_name: "omg-cli/omg" } },
         head: { ref: `ai/dependencies-${base.slice(0, 12)}-${plan.slice(0, 12)}`, sha: head, repo: { full_name: "omg-cli/omg" } },
     };
+
     const state = { posts: [], saved: [], routes: [] };
+
     const github = { async request(method, route, data) {
         state.routes.push(route);
+
         if (method === "POST") state.posts.push({ route, data });
+
         if (method === "GET" && route.endsWith("/pulls/983")) return structuredClone(pull);
+
         if (method === "GET" && route.includes("/check-runs?")) return { check_runs: [] };
         throw new Error(`Unexpected GitHub route ${route}`);
     } };
+
     const services = {
         ciJson: async () => { throw new Error("dependency lane must not read generic proof"); },
         ciRaw: async () => { throw new Error("dependency lane must not read raw proof"); },
@@ -42,6 +49,7 @@ function dependencyFixture(executed = legacyExecuted) {
         admitQemu: async () => { throw new Error("dependency lane must not admit QEMU"); },
         saveReview: async (record) => { state.saved.push(record); },
     };
+
     return { github, services, number: 983, expectedHead: head, publisher: pull.user,
         policy: {}, approve: true, state, pull };
 }
@@ -109,6 +117,7 @@ test("legacy and current producer wording are the only accepted dependency contr
     assert.equal(dependencyRepairPublication(legacy.pull, legacy.publisher, legacy.expectedHead), true);
     const current = dependencyFixture(dependencyExecutedEvidence);
     assert.equal(dependencyRepairPublication(current.pull, current.publisher, current.expectedHead), true);
+
     for (const executed of [
         dependencyExecutedEvidence.replace("patched audit with zero vulnerabilities", "patched audit with no vulnerabilities"),
         dependencyExecutedEvidence.replace("Only Cargo.lock changes.", "Only Cargo.lock change."),
@@ -116,6 +125,7 @@ test("legacy and current producer wording are the only accepted dependency contr
         const forged = dependencyFixture(executed);
         assert.equal(dependencyRepairPublication(forged.pull, forged.publisher, forged.expectedHead), false);
     }
+
     const forgedDatabase = dependencyFixture(dependencyExecutedEvidence);
     forgedDatabase.pull.body = forgedDatabase.pull.body.replace(/^Advisory database: .*$/m, "Advisory database: not-a-database");
     assert.equal(dependencyRepairPublication(forgedDatabase.pull, forgedDatabase.publisher, forgedDatabase.expectedHead), false);

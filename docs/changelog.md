@@ -471,7 +471,7 @@ clone it again instead, and cover the config-selected vectors in the test.
 
   - Fix CLI aliases and flag discrepancies in cli.md (including install alias 'i' and hook options)
 
-  - Update canonical domain references to getomg.xyz in telemetry, fleet, and tests
+  - Update canonical domain references in telemetry, fleet, and tests
 
   - Document accurate cache tiers and AUR rollback mechanisms in cache.md and packages.md
 
@@ -545,7 +545,7 @@ modes, fsync, verify path/size snapshot, rename into place, then remove
 
 the source. Symlinks and special files still fail closed.
 
-- **Install**: Point bootstrap at getomg.xyz and sync installer to the release bucket
+- **Install**: Update the bootstrap URL and sync the installer to the release bucket
 ### 👷 CI/CD
 
 - **Release**: Verify installer sidecar and stop claiming latest-version early
@@ -2610,11 +2610,7 @@ could run the paid tier's core operations.
 
 Add the identical require_feature("team-sync") gate as the first statement
 
-of status, push, and pull, matching init/join/members exactly (same error:
-
-"Feature 'team-sync' requires Team tier (00/mo). Upgrade at
-
-https://pyro1121.com/pricing").
+of status, push, and pull, matching the original Team tier requirement for init, join, and members.
 
 - Refuse self-update when provenance cannot be verified (SEC-R1-02) ([#134](https://github.com/PyRo1121/omg/issues/134))
 - SBOM advisory matching respects versions (W5-B-01) ([#132](https://github.com/PyRo1121/omg/issues/132))
@@ -8889,7 +8885,7 @@ NEW FEATURES:
 
   - Windows PowerShell installer (install.ps1)
 
-• One-line install: irm pyro1121.com/install.ps1 | iex
+• Added a PowerShell installer (since retired).
 
 • Auto-downloads, verifies SHA256, adds to PATH
 

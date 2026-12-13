@@ -24,6 +24,21 @@ def step_script(block, name):
 
 
 class ReleaseWorkflowBoundaryTests(unittest.TestCase):
+    def test_release_notes_use_current_cli_and_site(self):
+        notes = subprocess.run(
+            [BASH, 'scripts/gen-release-notes.sh', '0.1.222'], cwd=ROOT,
+            check=True, capture_output=True, text=True, encoding='utf-8', timeout=20,
+        ).stdout
+        self.assertIn('omg account link --token-stdin', notes.splitlines())
+        self.assertNotIn('omg account link <token>', notes)
+        self.assertIn('https://getomg.dev/install.sh -o omg-install.sh', notes)
+        self.assertNotRegex(notes, r'(?i)(?:get|git)omg[.]xyz\b')
+        for name in ('install.sh', 'src/cli/fleet.rs', 'src/cli/telemetry.rs'):
+            with self.subTest(name=name):
+                source = (ROOT / name).read_text(encoding='utf-8')
+                self.assertIn('https://getomg.dev/', source)
+                self.assertNotRegex(source, r'(?i)(?:get|git)omg[.]xyz\b')
+
     def replay_r2_publication(self, failure='none', workflow=None):
         if workflow is None:
             workflow = (WORKFLOWS / 'release.yml').read_text(encoding='utf-8')

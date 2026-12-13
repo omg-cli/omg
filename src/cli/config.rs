@@ -43,15 +43,22 @@ pub fn set(key: &str, value: &str) -> Result<()> {
     validate_key(key)?;
     validate_value(value)?;
 
+    if key == "telemetry.enabled" {
+        super::telemetry::set_enabled(value.parse().context("Invalid boolean value")?)?;
+    } else {
+        set_non_telemetry_value(key, value)?;
+    }
+    println!("{} Set {} = {}", style::success("✓"), key, value);
+    Ok(())
+}
+
+fn set_non_telemetry_value(key: &str, value: &str) -> Result<()> {
     let _write_lock = Settings::write_lock()?;
     let mut settings = Settings::load().context("Failed to load OMG settings")?;
 
     match key {
         "aur.security_profile" => {
             settings.aur.security_profile = value.parse()?;
-        }
-        "telemetry.enabled" => {
-            settings.telemetry_enabled = value.parse().context("Invalid boolean value")?;
         }
         "aur.build_concurrency" => {
             let concurrency: usize = value.parse().context("Invalid number")?;
@@ -86,9 +93,7 @@ pub fn set(key: &str, value: &str) -> Result<()> {
         }
     }
 
-    settings.save()?;
-    println!("{} Set {} = {}", style::success("✓"), key, value);
-    Ok(())
+    settings.save()
 }
 
 /// List all configuration values
@@ -276,8 +281,15 @@ pub fn reset(yes: bool) -> Result<()> {
         .try_exists()
         .context("Failed to inspect configuration file")?
     {
-        println!("{} No config file exists", style::dim("•"));
-        return Ok(());
+        // The disabled default can still have an orphaned queue. Recheck
+        // after acquiring the writer lock in case a peer just opted in.
+        let _write_lock = Settings::write_lock()?;
+        if !std::path::Path::new(&config_file).try_exists()? {
+            crate::core::telemetry::purge_persisted_queue()
+                .context("Failed to purge queued telemetry after resetting configuration")?;
+            println!("{} No config file exists", style::dim("•"));
+            return Ok(());
+        }
     }
 
     if !yes {
@@ -308,6 +320,8 @@ pub fn reset(yes: bool) -> Result<()> {
         toml::to_string_pretty(&Settings::default())?,
     )
     .context("Failed to reset configuration")?;
+    crate::core::telemetry::purge_persisted_queue()
+        .context("Failed to purge queued telemetry after resetting configuration")?;
 
     println!("{} Configuration reset to defaults", style::success("✓"));
     Ok(())

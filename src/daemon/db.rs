@@ -93,10 +93,15 @@ impl PersistentCache {
 
     pub(crate) fn set_status(&self, status: &StatusResult) -> Result<()> {
         // Never replace unknown or malformed data with a guessed current schema.
-        let _ = self.read_snapshot()?;
+        let prior = self.read_snapshot()?;
+        // Retaining a last-known count after a failed scan must not give
+        // that scan a new publication time or restart its disk lifetime.
+        let published_at = prior
+            .filter(|_| !status.vulnerabilities_scanned)
+            .map_or_else(SystemTime::now, |snapshot| snapshot.published_at);
         let persisted = PersistedStatus {
             format_version: STATUS_FORMAT_VERSION,
-            published_at: SystemTime::now(),
+            published_at,
             status: status.clone(),
         };
         let content =
