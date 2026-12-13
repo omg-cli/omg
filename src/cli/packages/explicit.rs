@@ -124,11 +124,13 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
 
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
     if crate::core::env::distro::is_debian_like() {
-        let packages = crate::package_managers::debian_db::list_explicit_fast()
-            .context("Failed to list explicitly installed packages")?;
         if count {
-            print_count(packages.len(), json)?;
+            let (_, explicit, _, _) = crate::package_managers::debian_db::get_counts_fast()
+                .context("Failed to count explicitly installed packages")?;
+            print_count(explicit, json)?;
         } else {
+            let packages = crate::package_managers::debian_db::list_explicit_fast()
+                .context("Failed to list explicitly installed packages")?;
             display_explicit_list(packages, json)?;
         }
         return Ok(());
