@@ -463,7 +463,7 @@ mod tests {
             versions_dir: fixture.versions.clone(),
             client: download_client(),
         };
-        assert_eq!(manager.current_version(), None);
+        assert_eq!(manager.current_version().as_deref(), Some("1.0.0"));
         manager.install(installed_sdk).await?;
         let installed = fixture.versions.join(installed_sdk);
         assert_eq!(
