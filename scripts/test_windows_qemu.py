@@ -21,7 +21,7 @@ SPEC.loader.exec_module(RUNNER)
 SMOKE_TESTS = {
     'arch': [
         'package_managers::pacman_db::db::tests::parse_sync_db_handles_gzip_and_zstd_after_magic_probe',
-        'package_managers::pacman_db::db::tests::malformed_sync_package_does_not_hide_valid_repository_entries',
+        'package_managers::pacman_db::db::tests::malformed_sync_package_rejects_incomplete_repository',
     ],
     'debian': [
         'package_managers::debian_db::db::tests::parse_packages_file_sync_reads_valid_packages',

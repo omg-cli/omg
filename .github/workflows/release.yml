@@ -57,12 +57,27 @@ jobs:
       contents: read
       actions: read
     outputs:
+      version: ${{ steps.resolve-version.outputs.version }}
       staged-version: ${{ steps.stage.outputs.version }}
       macos-sha256: ${{ steps.stage.outputs.macos-sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Resolve release version
+        id: resolve-version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid Cargo.toml version: ${VERSION:-empty}"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Require successful CI and benchmark runs for this commit
         id: evidence
@@ -228,8 +243,10 @@ jobs:
           cargo build --release --no-default-features --features arch,pgp,license --locked
 
       - name: Package
+        env:
+          VERSION: ${{ needs.gate-on-ci.outputs.version }}
         run: |
-          VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
+          test -n "$VERSION"
           mkdir -p "omg-v${VERSION}-x86_64-linux-arch"
           cp target/release/omg "omg-v${VERSION}-x86_64-linux-arch/"
           cp target/release/omgd "omg-v${VERSION}-x86_64-linux-arch/"
@@ -405,8 +422,10 @@ jobs:
         run: cargo build --release --no-default-features --features debian,pgp,license --locked
 
       - name: Package
+        env:
+          VERSION: ${{ needs.gate-on-ci.outputs.version }}
         run: |
-          VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
+          test -n "$VERSION"
           mkdir -p "omg-v${VERSION}-x86_64-linux-ubuntu"
           cp target/release/omg "omg-v${VERSION}-x86_64-linux-ubuntu/"
           cp target/release/omgd "omg-v${VERSION}-x86_64-linux-ubuntu/"
@@ -523,7 +542,7 @@ jobs:
       ${{ !cancelled() && needs.gate-on-ci.result == 'success' &&
           (needs.gate-on-ci.outputs.staged-version != '' || needs.build-debian.result == 'success') }}
     env:
-      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version }}
+      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version || needs.gate-on-ci.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -560,7 +579,7 @@ jobs:
       ${{ !cancelled() && needs.gate-on-ci.result == 'success' &&
           (needs.gate-on-ci.outputs.staged-version != '' || needs.build-ubuntu.result == 'success') }}
     env:
-      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version }}
+      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version || needs.gate-on-ci.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -597,7 +616,7 @@ jobs:
       ${{ !cancelled() && needs.gate-on-ci.result == 'success' &&
           (needs.gate-on-ci.outputs.staged-version != '' || needs.build-debian-trixie.result == 'success') }}
     env:
-      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version }}
+      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version || needs.gate-on-ci.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -638,7 +657,7 @@ jobs:
       ${{ !cancelled() && needs.gate-on-ci.result == 'success' &&
           (needs.gate-on-ci.outputs.staged-version != '' || needs.build-arch.result == 'success') }}
     env:
-      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version }}
+      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version || needs.gate-on-ci.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -672,7 +691,7 @@ jobs:
       ${{ !cancelled() && needs.gate-on-ci.result == 'success' &&
           (needs.gate-on-ci.outputs.staged-version != '' || needs.build-fedora.result == 'success') }}
     env:
-      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version }}
+      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version || needs.gate-on-ci.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -710,7 +729,7 @@ jobs:
     timeout-minutes: 30
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
-      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version }}
+      STAGED_VERSION: ${{ needs.gate-on-ci.outputs.staged-version || needs.gate-on-ci.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -759,6 +778,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: [gate-on-ci, smoke-apt-debian, smoke-apt-ubuntu, smoke-apt-trixie, smoke-arch, smoke-fedora, smoke-macos]
+    outputs:
+      version: ${{ steps.release_notes.outputs.version }}
+    env:
+      RELEASE_VERSION: ${{ needs.gate-on-ci.outputs.version }}
     # A job-level wildcard can include skipped fallback builders from the
     # smoke jobs' dependency chains. The smoke jobs admit their own archives.
     if: >-
@@ -797,11 +820,7 @@ jobs:
 
       - name: Generate locked CycloneDX SBOM
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
-          fi
+          VERSION="$RELEASE_VERSION"
           test -n "$VERSION"
           cargo metadata --locked --format-version 1 > /dev/null
           cargo cyclonedx --format json --spec-version 1.5 --all-features --target all \
@@ -821,11 +840,7 @@ jobs:
 
       - name: Collect and verify exact release files
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
-          fi
+          VERSION="$RELEASE_VERSION"
           test -n "$VERSION"
           ./scripts/collect-release-artifacts.sh "$VERSION" artifacts release
 
@@ -869,11 +884,7 @@ jobs:
         # keep the generated verification section in sync with how artifacts
         # are actually attested and checked by install.sh / self-update.
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
-          fi
+          VERSION="$RELEASE_VERSION"
           test -n "$VERSION"
 
           ./scripts/gen-release-notes.sh "${VERSION}" > release_notes.md
@@ -945,6 +956,7 @@ jobs:
       - name: Resolve release version
         env:
           SYNC_EXISTING_TAG: ${{ inputs.sync_existing_tag }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         run: |
           if [[ -n "$SYNC_EXISTING_TAG" ]]; then
             if [[ ! "$SYNC_EXISTING_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -952,10 +964,8 @@ jobs:
               exit 1
             fi
             VERSION="${SYNC_EXISTING_TAG#v}"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
+            VERSION="$RELEASE_VERSION"
           fi
           test -n "$VERSION"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -1075,14 +1085,17 @@ jobs:
       # Publish this last: clients only learn about the new version after every
       # archive and checksum is present in R2 AND round-trip verified.
       - name: Upload latest-version marker
+        if: inputs.sync_existing_tag == ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           WRANGLER="$PWD/.github/deps/release-tools/node_modules/.bin/wrangler"
           # Keep the bucket-served installer current so a pinned release URL
-          # never serves a stale bootstrap script (getomg.xyz/install.sh is
+          # never serves a stale bootstrap script (getomg.dev/install.sh is
           # deployed with the website; this mirror must not drift).
+          # Guarded by `inputs.sync_existing_tag == ''` so historical release
+          # repairs never overwrite install.sh or move latest-version backwards.
           cp install.sh release/install.sh
           (cd release && sha256sum install.sh > install.sh.sha256)
           "$WRANGLER" r2 object put "omg-releases/install.sh" --remote \

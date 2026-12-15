@@ -11,7 +11,7 @@ BASH = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else 'bash'
 
 class TerminalNoticeTests(unittest.TestCase):
     def test_notice_once_on_interactive_startup_never_on_prompt_or_script(self):
-        source = (ROOT / 'src/hooks/mod.rs').read_text(encoding='utf-8')
+        source = (ROOT / 'src/hooks/templates.rs').read_text(encoding='utf-8')
         hook = source.split('const BASH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
         for interactive in (False, True):
             with self.subTest(interactive=interactive), tempfile.TemporaryDirectory() as directory:

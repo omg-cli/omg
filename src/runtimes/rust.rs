@@ -76,7 +76,6 @@ enum ToolchainPublication {
     Replace,
 }
 
-// Wire types for rust-toolchain.toml; internal to `parse_toolchain_file`.
 #[derive(Debug, Deserialize)]
 struct RustToolchainFile {
     toolchain: RustToolchainSection,
@@ -84,7 +83,8 @@ struct RustToolchainFile {
 
 #[derive(Debug, Deserialize)]
 struct RustToolchainSection {
-    channel: String,
+    channel: Option<String>,
+    path: Option<PathBuf>,
     components: Option<Vec<String>>,
     targets: Option<Vec<String>>,
     profile: Option<String>,
@@ -176,6 +176,29 @@ impl RustManager {
         Ok(())
     }
 
+    /// Restore a saved Rust toolchain without silently refreshing an already-installed
+    /// rolling channel (`stable`, `beta`, `nightly`) to a different compiler release.
+    pub async fn restore(&self, version: &str) -> Result<()> {
+        let toolchain = RustToolchainSpec::parse(version)?;
+        let is_rolling = matches!(toolchain.name().as_str(), "stable" | "beta" | "nightly");
+        if is_rolling {
+            eprintln!(
+                "{} Restoring rolling Rust channel '{}' cannot guarantee an exact historical compiler release.",
+                style::warning("Warning:"),
+                toolchain.name()
+            );
+        }
+        let mutation_lock = self.lock_mutations()?;
+        let version_dir = self.toolchain_dir(&toolchain);
+        Self::reject_invalid_toolchain_path(&version_dir)?;
+        if is_valid_version_dir(&version_dir) {
+            print_already_installed("Rust", &toolchain.name());
+            return self.activate_toolchain(&toolchain, &mutation_lock);
+        }
+        drop(mutation_lock);
+        self.install(version).await
+    }
+
     /// Remove an installed toolchain. Refuses the active toolchain.
     pub fn uninstall(&self, version: &str) -> Result<()> {
         let toolchain = RustToolchainSpec::parse(version)?;
@@ -192,11 +215,14 @@ impl RustManager {
         let version_dir = self.toolchain_dir(&toolchain);
         Self::reject_invalid_toolchain_path(&version_dir)?;
         let metadata = Self::read_metadata(&version_dir)?;
-        let missing_components = request
-            .components
-            .iter()
-            .filter(|component| !metadata.components.contains(*component))
-            .cloned()
+        let mut required_components =
+            profile_components(request.profile.as_deref().unwrap_or("default"))?;
+        required_components.extend_from_slice(&request.components);
+        required_components.sort_unstable();
+        required_components.dedup();
+        let missing_components = required_components
+            .into_iter()
+            .filter(|component| !metadata.components.contains(component))
             .collect();
         let missing_targets = request
             .targets
@@ -400,6 +426,7 @@ impl RustManager {
     }
 }
 
+#[cfg(test)]
 impl RustManager {
     pub fn current_version(&self) -> Option<String> {
         super::common::get_current_version(&self.versions_dir)
@@ -407,6 +434,29 @@ impl RustManager {
 }
 
 impl RustManager {
+    pub(crate) fn completion_channel(path: &Path, content: &str) -> Result<Option<String>> {
+        if path
+            .file_name()
+            .is_some_and(|name| name == "rust-toolchain")
+            && content.lines().count() == 1
+        {
+            let value = content.trim();
+            anyhow::ensure!(!value.is_empty(), "Empty Rust toolchain file");
+            return Ok((!Path::new(value).is_absolute()).then(|| value.to_owned()));
+        }
+
+        let section = toml::from_str::<RustToolchainFile>(content)?.toolchain;
+        anyhow::ensure!(
+            section.channel.is_some()
+                || section.path.is_some()
+                || section.components.is_some()
+                || section.targets.is_some()
+                || section.profile.is_some(),
+            "Empty Rust toolchain section"
+        );
+        Ok(section.channel)
+    }
+
     pub(crate) fn parse_toolchain_content(
         path: &Path,
         content: &str,
@@ -419,7 +469,10 @@ impl RustManager {
         if is_toml {
             let parsed: RustToolchainFile = toml::from_str(content)?;
             return Ok(RustToolchainRequest {
-                channel: parsed.toolchain.channel,
+                channel: parsed
+                    .toolchain
+                    .channel
+                    .context("Missing Rust toolchain channel")?,
                 profile: parsed.toolchain.profile,
                 components: parsed.toolchain.components.unwrap_or_default(),
                 targets: parsed.toolchain.targets.unwrap_or_default(),
@@ -588,7 +641,11 @@ impl RustManager {
     ) -> Result<()> {
         let version_dir = self.toolchain_dir(toolchain);
         let staging = begin_staged_install(&self.versions_dir)?;
-        copy_regular_tree(&version_dir, staging.path(), true)?;
+        let src_dir = version_dir.clone();
+        let dst_dir = staging.path().to_path_buf();
+        tokio::task::spawn_blocking(move || copy_regular_tree(&src_dir, &dst_dir, true))
+            .await
+            .context("Rust toolchain copy task failed")??;
         let base = super::security::require_incremental_base(staging.path(), &version_dir)
             .context("Rust component update requires an unchanged reviewed base")?;
         let mut metadata = Self::read_metadata(staging.path())?;
@@ -668,7 +725,11 @@ impl RustManager {
 
         download_with_progress(self.client, url, &download_path, &checksum).await?;
         tracing::info!("{} Extracting {}...", style::informative("→"), component);
-        Self::extract_component(&download_path, dest_dir)?;
+        let extract_src = download_path.clone();
+        let extract_dst = dest_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::extract_component(&extract_src, &extract_dst))
+            .await
+            .context("Rust component extraction task failed")??;
         Ok(())
     }
 

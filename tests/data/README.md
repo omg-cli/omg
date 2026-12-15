@@ -26,10 +26,6 @@ publicsuffix-list-dafsa
 Cross-vendor public domain suffix database in DAFSA form
 ```
 
-Unlike the earlier synthetic fixtures, this record starts with the two big-endian
-entry/data lengths and has no archive magic prefix. The integration test inserts
-these exact bytes into SQLite and reads them through the production database reader.
-
 ## Translated native header
 
 `fedora-gnat-srpm.rpmhdr` is the unmodified `Packages.blob` for
@@ -40,9 +36,6 @@ Both SUMMARY (1004) and DESCRIPTION (1005) have I18NSTRING type 9 and count 2.
 The old reader rejected this real record because it imposed the scalar STRING
 count-one rule on translated arrays.
 
-The regression exercises the production SQLite reader. Array validation checks
-all declared terminators inside the payload. Package summaries use the first,
-default-locale string, matching `LC_ALL=C rpm` for this fixture.
 See <https://rpm.org/docs/6.0.x/manual/tags.html>.
 
 ## Native DNF upgrade records
@@ -54,8 +47,7 @@ and newline characters between `name`, `arch`, `evr`, and `repoid` fields.
 
 The capture contains 146 installed records and 58 upgrade candidates. Repository
 contents can change; these are parser/matching fixtures, not an assertion that a
-future Fedora installation must have exactly 58 updates. Matching uses both name
-and architecture and preserves native EVR text rather than comparing with semver.
+future Fedora installation must have exactly 58 updates.
 
 SHA-256 values:
 
@@ -71,8 +63,6 @@ The fixture SHA-256 is
 `d6a49c91d15926152661bd2912cd07865bb4cc0e86a013b97514c59bea1ea09b`.
 It is an inert database header, with no executable payload.
 
-The inventory regression changes only EPOCH type/count while preserving its
-four payload bytes. Native librpm rejects BIN/count4, INT16/count2 and
-INT8/count4 variants; the reader must reject these instead of interpreting
-their bytes as a valid package epoch. The unmodified fixture verifies the
-package name, architecture and exact EVR returned through SQLite.
+Native librpm rejected records with the same four EPOCH bytes declared as
+BIN/count4, INT16/count2 or INT8/count4. The [DNF tests](../../src/package_managers/dnf.rs)
+exercise the native SQLite headers and captured DNF rows.

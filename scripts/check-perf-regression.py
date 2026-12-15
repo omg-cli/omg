@@ -38,7 +38,7 @@ def extract_command_measurement(json_path: str, command: str) -> Measurement | N
     try:
         with open(json_path, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
         print(f"Note: Could not parse hyperfine JSON: {error}")
         return None
 
@@ -136,7 +136,7 @@ def check_regression() -> int:
     try:
         with open(baseline_path, encoding="utf-8") as handle:
             baseline = json.load(handle)
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
         print(f"Failing closed: could not load baseline {baseline_path}: {error}")
         return 1
     if not isinstance(baseline, dict):

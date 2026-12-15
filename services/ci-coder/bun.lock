@@ -1170,7 +1170,7 @@
 
     "@opencode/core/diff": ["diff@8.0.4", "", {}, "sha512-DPi0FmjiSU5EvQV0++GFDOJ9ASQUVFh5kD+OzOnYdi7n3Wpm9hWWGfB/O2blfHcMVTL5WkQXSnRiK9makhrcnw=="],
 
-    "@opencode/core/gray-matter": ["gray-matter@file:vendor/safe-frontmatter", {}],
+    "@opencode/core/gray-matter": ["@omg/safe-frontmatter@file:vendor/safe-frontmatter", { "dependencies": { "yaml": "2.9.1", "zod": "4.6.7" } }],
 
     "@opencode/plugin/@ai-sdk/provider": ["@ai-sdk/provider@3.0.8", "", { "dependencies": { "json-schema": "^0.4.0" } }, "sha512-oGMAgGoQdBXbZqNG0Ze56CHjDZ1IDYOwGYxYjO5KLSlz5HiNQ9udIXsPZ61VWaHGZ5XW/jyjmr6t2xz2jGVwbQ=="],
 

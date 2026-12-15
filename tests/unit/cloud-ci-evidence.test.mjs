@@ -1,3 +1,4 @@
+import { isFunction } from "effect/Predicate";
 import { describe, expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import {
@@ -19,6 +20,7 @@ const request = {
 };
 
 const policy = { imageDigest: `sha256:${"c".repeat(64)}` };
+
 const id = `cl-${request.runId}-${request.attempt}-${request.sha}`;
 
 const receipt = () => ({
@@ -93,23 +95,27 @@ describe("Cloudflare CI proof admission", () => {
         const proposalSha256 = "1".repeat(64);
         const verificationId = `${id}-v-${proposalSha256.slice(0, 16)}`;
         const objects = new Map();
+
         for (const check of value.checks) {
             check.stdoutKey = check.stdoutKey.replace(id, verificationId);
             check.stderrKey = check.stderrKey.replace(id, verificationId);
             check.stdoutSha256 = check.stderrSha256 = digest("log");
             objects.set(check.stdoutKey, "log");
             objects.set(check.stderrKey, "log");
+
             for (const report of check.reports) {
                 report.key = report.key.replace(id, verificationId);
                 report.sha256 = digest("check report");
                 objects.set(report.key, "check report");
             }
         }
+
         value.verificationReports = ["baseline", "patched"].map((role) => {
             const name = `regression-${role}.json`;
             const content = JSON.stringify({ role, exitCode: role === "baseline" ? 101 : 0 });
             const key = `reports/${verificationId}/${name}`;
             objects.set(key, content);
+
             return { name, key, sha256: digest(content) };
         });
         value.verificationReceipt = Object.fromEntries(
@@ -121,6 +127,7 @@ describe("Cloudflare CI proof admission", () => {
         const verificationPolicy = { ...policy, proposalSha256 };
         const admit = (candidate) => verifyCloudCiReceipt(candidate, request, verificationPolicy);
         assert.equal(admit(value), value);
+
         for (const invalid of [
             { ...value, verificationReports: undefined },
             { ...value, verificationReports: [] },
@@ -154,8 +161,10 @@ describe("Cloudflare CI proof admission", () => {
         const fetched = [];
         await verifyCloudCiObjects(value, async (key) => {
             fetched.push(key);
+
             return new Response(objects.get(key));
         });
+
         for (const report of value.verificationReports) {
             assert.ok(fetched.includes(report.key));
             await assert.rejects(
@@ -236,12 +245,14 @@ describe("Cloudflare CI proof admission", () => {
         ).toThrow("plan");
     });
 });
+
 import * as cloudEvidence from "../../scripts/cloud-ci-evidence.mjs";
 
 test("runtime plan preflight rejects a different or missing plan before CI starts", () => {
-    expect(typeof cloudEvidence.admitCloudCiRuntime).toBe("function");
+    expect(isFunction(cloudEvidence.admitCloudCiRuntime)).toBe(true);
     const runtime = { ok: true, engine: "@cloudflare/ci@0.2.0", planSha256: cloudEvidence.cloudCiPlanSha256 };
     expect(() => cloudEvidence.admitCloudCiRuntime(runtime)).not.toThrow();
+
     for (const value of [null, {}, { ...runtime, planSha256: "0".repeat(64) }, { ...runtime, ok: false }])
         expect(() => cloudEvidence.admitCloudCiRuntime(value)).toThrow("Cloudflare CI runtime plan differs from the trusted controller.");
 });

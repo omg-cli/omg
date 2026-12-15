@@ -83,7 +83,6 @@ async fn review_generic_install_items(
     }
     Ok(())
 }
-
 pub async fn install(packages: &[String]) -> Result<()> {
     let pm = get_package_manager()?;
     let backend = crate::package_managers::resolve_backend()?;

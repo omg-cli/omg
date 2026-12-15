@@ -15,7 +15,7 @@ SCRIPT = Path(__file__).with_name("report-smoke-sentry.sh")
 
 
 class SentryResultAdmissionTests(unittest.TestCase):
-    def run_rows(self, rows, identity=None):
+    def run_rows(self, rows, identity=None, trailing_json=""):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             envelope = root / "envelope.jsonl"
@@ -25,7 +25,7 @@ class SentryResultAdmissionTests(unittest.TestCase):
             config = root / "sentry.json"
             config.write_text(json.dumps({"dsn": "https://abc@fake.sentry.io/123"}))
             results = root / "results.json"
-            results.write_text(json.dumps(rows))
+            results.write_text(json.dumps(rows) + trailing_json)
             env = dict(os.environ, OMG_SMOKE_SENTRY_CONFIG=str(config),
                        OMG_SMOKE_ENVIRONMENT="qemu-matrix", OMG_SMOKE_RELEASE="unknown",
                        FIXTURE_ENVELOPE=str(envelope),
@@ -49,6 +49,20 @@ class SentryResultAdmissionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(envelope[2]["tags"], dict(run_id="37151792590", reporter="post-run",
                          source_sha="a" * 40, run_attempt="2"))
+
+    def test_large_admitted_report_delivers_every_row(self):
+        rows = [dict(case_id=f"case-{index}", distro="arch", result="FAIL",
+                     exit_code=1, elapsed_seconds=0) for index in range(2000)]
+        result, envelope = self.run_rows(rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(envelope[2]["extra"]["failures"], rows)
+
+    def test_multiple_result_documents_are_rejected_before_transport(self):
+        rows = [dict(case_id="case-one", distro="arch", result="FAIL",
+                     exit_code=1, elapsed_seconds=0)]
+        result, envelope = self.run_rows(rows, trailing_json="\n[]")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(envelope)
 
     def test_partial_or_malformed_hosted_identity_refuses_transport(self):
         valid = dict(OMG_SMOKE_RUN_ID="10", OMG_SMOKE_SOURCE_SHA="a" * 40,

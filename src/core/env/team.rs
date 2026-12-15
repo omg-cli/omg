@@ -392,14 +392,21 @@ impl TeamWorkspace {
             LockUpdate::Keep => current_lock_hash(&lock_path)?,
         };
 
-        let in_sync = lock_hash.is_empty() || current_env.hash == lock_hash;
+        let in_sync = !lock_hash.is_empty() && current_env.hash == lock_hash;
+        let drift_summary = if lock_hash.is_empty() {
+            Some("No team lock baseline (omg.lock) found".to_string())
+        } else if !in_sync {
+            Some("Environment differs from team lock".to_string())
+        } else {
+            None
+        };
         let member = TeamMember {
             id: status.config.member_id.clone(),
             name: local_member_name(),
             env_hash: current_env.hash.clone(),
             last_sync: jiff::Timestamp::now().as_second(),
             in_sync,
-            drift_summary: (!in_sync).then(|| "Environment differs from team lock".to_string()),
+            drift_summary,
         };
         if let Some(existing) = status.members.iter_mut().find(|m| m.id == member.id) {
             *existing = member;
@@ -479,6 +486,10 @@ impl TeamWorkspace {
 
         // Update status and return whether we're in sync
         let status = self.update_status().await?;
+        anyhow::ensure!(
+            !status.lock_hash.is_empty(),
+            "No team lock baseline (omg.lock) found; run 'omg team push' or configure a remote first"
+        );
         let member = status.members.iter().find(|m| m.id == config.member_id);
 
         Ok(member.is_some_and(|m| m.in_sync))

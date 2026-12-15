@@ -652,6 +652,7 @@ esac
         ) {
             return Ok(());
         }
+        nix::unistd::setsid()?;
         use crate::core::security::vulnerability::{
             AssessmentUse, PackageAssessment, PackageCoverage, VulnerabilityError,
         };
@@ -722,7 +723,11 @@ esac
             Some("@earendil-works/pi-coding-agent@0.83.0"),
             || manager.use_version("0.83.0"),
         );
-        assert!(result.is_err());
+        let error = result.expect_err("unattended selection must refuse unknown Pi coverage");
+        assert!(
+            format!("{error:#}").contains("requires an attended controlling terminal"),
+            "{error:#}"
+        );
         assert!(
             source.pi_reads.load(Ordering::SeqCst) > previous_reads,
             "changed dependency evidence must force the actual fresh Pi admission path"

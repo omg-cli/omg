@@ -20,7 +20,7 @@ You usually do not download OMG by hand. The installer script works out which re
 
 | Your computer | What OMG uses there | Release file the installer downloads |
 | --- | --- | --- |
-| Arch Linux (64-bit Intel or AMD) | Arch packages (ALPM) and the AUR | `omg-v<version>-x86_64-linux-arch.tar.gz` |
+| Arch Linux (64-bit Intel or AMD, `x86-64-v2` or newer) | Arch packages (ALPM) and the AUR | `omg-v<version>-x86_64-linux-arch.tar.gz` |
 | Debian 12 or Ubuntu 24.04 (64-bit Intel or AMD) | Debian packages (APT 6) | `omg-v<version>-x86_64-linux-debian.tar.gz` or `omg-v<version>-x86_64-linux-ubuntu.tar.gz` |
 | Debian 13 or Ubuntu 26.04 (64-bit Intel or AMD) | Debian packages (APT 7) | `omg-v<version>-x86_64-linux-debian-trixie.tar.gz` |
 | Fedora (64-bit Intel or AMD) | RPM packages (DNF) | `omg-v<version>-x86_64-linux-fedora.tar.gz` |
@@ -155,7 +155,7 @@ Install OMG from the verified release installer on this page, or from a source c
 
 This section is for people who build software from its source code. If you only want to install OMG, use the installer steps above instead.
 
-Use the toolchain pinned in `rust-toolchain.toml`, currently Rust 1.95.0. Build prerequisites depend on the backend. Arch needs libalpm and its development dependencies. Native Debian builds need `libapt-pkg-dev`, `clang`, `cmake`, `pkg-config`, and OpenSSL development headers. macOS needs Xcode Command Line Tools. See [contributing](../CONTRIBUTING.md) for development setup.
+Use the [pinned Rust toolchain](../rust-toolchain.toml). Build prerequisites depend on the backend. Arch needs libalpm and its development dependencies. Native Debian builds need `libapt-pkg-dev`, `clang`, `cmake`, `pkg-config`, and OpenSSL development headers. macOS needs Xcode Command Line Tools. See [contributing](../CONTRIBUTING.md) for development setup.
 
 The installer's own source-build path (`bash ./install.sh --from-source`) checks for `git`, `cargo`, `pkg-config`, and `gcc`, and additionally requires the `libarchive` and `openssl` development libraries on Arch. Install those through your platform's package tool first.
 

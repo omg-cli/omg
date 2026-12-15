@@ -3,6 +3,8 @@
 //! Provides atomic counters and gauges for monitoring system health and security.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,10 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// not latched unhealthy by its lifetime error history.
 pub const FAILURE_HEALTH_WINDOW_MS: u64 = 300_000;
 
-/// Sentinel meaning "no failure window has been opened yet". It is larger than
-/// any realistic epoch-millisecond value, and is checked explicitly rather
-/// than relying on wrapping arithmetic.
-const FAILURE_WINDOW_UNSET: u64 = u64::MAX;
+/// Maximum number of timestamps retained in the rolling failure window.
+const MAX_TRACKED_FAILURE_TIMESTAMPS: usize = 10_000;
 
 /// Wall-clock milliseconds since the Unix epoch, saturating at 0 if the system
 /// clock is set before 1970.
@@ -57,11 +57,8 @@ pub struct Metrics {
     search_requests: AtomicU64,
     info_requests: AtomicU64,
     status_requests: AtomicU64,
-    /// Start of the current trailing failure window; `FAILURE_WINDOW_UNSET`
-    /// until the first failure is recorded.
-    failures_window_start_ms: AtomicU64,
-    /// Failures recorded inside the current trailing window.
-    failures_in_window: AtomicU64,
+    /// Rolling failure timestamps within the trailing [`FAILURE_HEALTH_WINDOW_MS`] window.
+    recent_failure_timestamps: Mutex<VecDeque<u64>>,
 }
 
 impl Default for Metrics {
@@ -86,8 +83,7 @@ impl Metrics {
             search_requests: AtomicU64::new(0),
             info_requests: AtomicU64::new(0),
             status_requests: AtomicU64::new(0),
-            failures_window_start_ms: AtomicU64::new(FAILURE_WINDOW_UNSET),
-            failures_in_window: AtomicU64::new(0),
+            recent_failure_timestamps: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -104,29 +100,26 @@ impl Metrics {
     /// Split out from [`Metrics::inc_requests_failed`] so the trailing-window
     /// behaviour can be exercised deterministically without sleeping.
     pub(crate) fn record_request_failure_at(&self, now_ms: u64) {
-        let start = self.failures_window_start_ms.load(Ordering::Relaxed);
-        if start != FAILURE_WINDOW_UNSET && now_ms.saturating_sub(start) < FAILURE_HEALTH_WINDOW_MS
-        {
-            self.failures_in_window.fetch_add(1, Ordering::Relaxed);
-            return;
+        let mut timestamps = self
+            .recent_failure_timestamps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        timestamps.retain(|&ts| now_ms.saturating_sub(ts) < FAILURE_HEALTH_WINDOW_MS);
+        if timestamps.len() >= MAX_TRACKED_FAILURE_TIMESTAMPS {
+            timestamps.pop_front();
         }
-        // Window unopened or expired: open a fresh one. Concurrent recorders
-        // can both land here; the resulting count is approximate, which is
-        // acceptable for a health heuristic and never latches permanently.
-        self.failures_window_start_ms
-            .store(now_ms, Ordering::Relaxed);
-        self.failures_in_window.store(1, Ordering::Relaxed);
+        timestamps.push_back(now_ms);
     }
 
     /// Failed requests recorded within the trailing
     /// [`FAILURE_HEALTH_WINDOW_MS`] window ending at `now_ms`.
     pub(crate) fn request_failures_within_window(&self, now_ms: u64) -> u64 {
-        let start = self.failures_window_start_ms.load(Ordering::Relaxed);
-        if start == FAILURE_WINDOW_UNSET || now_ms.saturating_sub(start) >= FAILURE_HEALTH_WINDOW_MS
-        {
-            return 0;
-        }
-        self.failures_in_window.load(Ordering::Relaxed)
+        let mut timestamps = self
+            .recent_failure_timestamps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        timestamps.retain(|&ts| now_ms.saturating_sub(ts) < FAILURE_HEALTH_WINDOW_MS);
+        timestamps.len() as u64
     }
 
     /// Failed requests inside the trailing window as of now. Unlike the

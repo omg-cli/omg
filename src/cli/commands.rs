@@ -75,7 +75,7 @@ pub async fn complete(_shell: &str, current: &str, last: &str, full: Option<&str
         "tool" => complete_static_candidates(&engine, current, TOOL_COMMANDS),
         "env" => complete_static_candidates(&engine, current, ENV_COMMANDS),
         "run" => complete_task_names(&engine, current)?,
-        "new" => complete_static_candidates(&engine, current, NEW_TEMPLATES),
+        "new" | "create" => complete_static_candidates(&engine, current, NEW_TEMPLATES),
         "completions" => complete_static_candidates(&engine, current, SHELL_COMPLETIONS),
         _ => {
             let mut results = complete_fallback(&engine, current, last, in_tool, in_env)?;
@@ -1293,7 +1293,17 @@ fn history_entry_by_prefix<'a>(
     entries: &'a [crate::core::history::Transaction],
     prefix: &str,
 ) -> Result<&'a crate::core::history::Transaction> {
-    let mut matches = entries.iter().filter(|entry| entry.id.starts_with(prefix));
+    let requested_id = uuid::Uuid::try_parse(prefix).ok();
+    let mut matches = entries.iter().filter(|entry| {
+        entry.id.starts_with(prefix)
+            || uuid::Uuid::try_parse(&entry.id).is_ok_and(|id| match requested_id {
+                Some(requested) => id == requested,
+                None => id
+                    .simple()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer())
+                    .starts_with(prefix),
+            })
+    });
     let first = matches.next().context("Transaction ID not found")?;
     anyhow::ensure!(
         matches.next().is_none(),
@@ -1404,7 +1414,6 @@ async fn rollback_with_aur_rebuild(
         }
         RollbackAction::Restore {
             official: packages,
-            #[cfg_attr(not(feature = "arch"), allow(unused_variables))]
             rebuild_from_aur,
         } if packages.is_empty() && rebuild_from_aur.is_empty() => {
             println!("{}", style::success("Nothing to roll back"));
@@ -2253,6 +2262,40 @@ mod tests {
         assert!(normalize_transaction_id("").is_err());
         assert!(normalize_transaction_id("../../history").is_err());
         assert!(normalize_transaction_id("b69d428a-f73b-441c-8d8c").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_finds_a_persisted_uuid_by_compact_id_or_long_prefix() -> Result<()> {
+        let mut entry = transaction(
+            crate::core::history::TransactionType::Update,
+            "core",
+            Some("1.0"),
+            true,
+        );
+        entry.id = "b69d428a-f73b-441c-8d8c-628550e063af".into();
+        let entries = [entry];
+        for query in [
+            "b69d428af73b",
+            "B69D428AF73B441C8D8C628550E063AF",
+            "b69d428a-f73b-441c-8d8c-628550e063af",
+            "urn:uuid:b69d428a-f73b-441c-8d8c-628550e063af",
+        ] {
+            let normalized = normalize_transaction_id(query)?;
+            assert_eq!(
+                history_entry_by_prefix(&entries, &normalized)?.id,
+                entries[0].id
+            );
+        }
+        let mut other = entries[0].clone();
+        other.id = "b69d428a-f73b-4930-874f-30fe96cc6539".into();
+        let ambiguous = [entries[0].clone(), other];
+        assert!(
+            history_entry_by_prefix(&ambiguous, "b69d428af73b")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
         Ok(())
     }
 

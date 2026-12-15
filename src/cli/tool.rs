@@ -19,11 +19,13 @@ use crate::runtimes::npm::ManagedNpm;
 use crate::runtimes::npm::install_reviewed_npm;
 
 pub(crate) const ALLOW_NPM_SCRIPTS_ENV: &str = "OMG_TOOL_DANGEROUSLY_ALLOW_ALL_NPM_SCRIPTS";
+#[cfg(test)]
 const ALLOW_PIP_SDISTS_ENV: &str = "OMG_TOOL_ALLOW_PIP_SDISTS";
 const ALLOW_CARGO_UNLOCKED_ENV: &str = "OMG_TOOL_ALLOW_CARGO_UNLOCKED";
 const ALLOW_HOST_ENV: &str = "OMG_TOOL_ALLOW_HOST_ENV";
 pub(crate) const ALLOW_UNVERIFIED_ENV: &str = "OMG_TOOL_ALLOW_UNVERIFIED";
 const ALLOW_GO_CGO_ENV: &str = "OMG_TOOL_ALLOW_GO_CGO";
+#[cfg(test)]
 const ALLOW_GO_TOOLCHAIN_ENV: &str = "OMG_TOOL_ALLOW_GO_TOOLCHAIN_DOWNLOAD";
 
 #[cfg(unix)]
@@ -103,17 +105,11 @@ pub(crate) fn active_security_overrides(manager: &str, package: &str) -> Vec<&'s
     if manager == "npm" && package_is_allowed(ALLOW_NPM_SCRIPTS_ENV, package) {
         active.push(ALLOW_NPM_SCRIPTS_ENV);
     }
-    if manager == "pip" && package_is_allowed(ALLOW_PIP_SDISTS_ENV, package) {
-        active.push(ALLOW_PIP_SDISTS_ENV);
-    }
     if manager == "cargo" && package_is_allowed(ALLOW_CARGO_UNLOCKED_ENV, package) {
         active.push(ALLOW_CARGO_UNLOCKED_ENV);
     }
     if manager == "go" && package_is_allowed(ALLOW_GO_CGO_ENV, package) {
         active.push(ALLOW_GO_CGO_ENV);
-    }
-    if manager == "go" && package_is_allowed(ALLOW_GO_TOOLCHAIN_ENV, package) {
-        active.push(ALLOW_GO_TOOLCHAIN_ENV);
     }
     if host_environment_is_allowed(manager, package) {
         active.push(ALLOW_HOST_ENV);
@@ -134,14 +130,15 @@ pub(crate) fn write_security_receipt(
     let npm_scripts_disabled =
         (manager == "npm").then(|| !package_is_allowed(ALLOW_NPM_SCRIPTS_ENV, package));
     let npm_signatures_verified = (manager == "npm").then_some(!unverified);
-    let pip_binary_only =
-        (manager == "pip").then(|| !package_is_allowed(ALLOW_PIP_SDISTS_ENV, package));
+    // Hardened pip and go installers unconditionally enforce `--only-binary=:all:`
+    // and `GOTOOLCHAIN=local`; report effective installer settings rather than
+    // unhonored env overrides.
+    let pip_binary_only = (manager == "pip").then_some(true);
     let cargo_locked =
         (manager == "cargo").then(|| !package_is_allowed(ALLOW_CARGO_UNLOCKED_ENV, package));
     let go_checksum_database = (manager == "go").then_some(!host_environment);
     let go_cgo_disabled = (manager == "go").then(|| !package_is_allowed(ALLOW_GO_CGO_ENV, package));
-    let go_local_toolchain_only =
-        (manager == "go").then(|| !package_is_allowed(ALLOW_GO_TOOLCHAIN_ENV, package));
+    let go_local_toolchain_only = (manager == "go").then_some(true);
     let executable_hashes = tool_binary_hashes(staging_dir)?;
     let receipt = serde_json::json!({
         "format_version": 1,
@@ -916,8 +913,18 @@ pub async fn install(name: &str) -> Result<()> {
             install_managed("npm", name, &install_name, &tools_dir, &bin_dir).await
         }
         Source::Pip => install_managed("pip", name, name, &tools_dir, &bin_dir).await,
-        Source::Go => install_managed("go", name, name, &tools_dir, &bin_dir).await,
+        Source::Go => {
+            let install_name = go_storage_key(name)?;
+            install_managed("go", name, &install_name, &tools_dir, &bin_dir).await
+        }
     }
+}
+
+fn go_storage_key(pkg: &str) -> Result<String> {
+    let module = pkg.rsplit_once('@').map_or(pkg, |(path, _)| path);
+    let key = module.replace('/', "__");
+    crate::core::security::validate_package_name(&key)?;
+    Ok(key)
 }
 
 // Admit at most one managed installation per process, including workers whose
@@ -1108,16 +1115,16 @@ fn install_managed_blocking(
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(error);
     }
-    if let Err(error) = relocate_venv_entry_points(&staging_dir, &install_dir) {
+    if manager != "pip"
+        && let Err(error) = relocate_venv_entry_points(&staging_dir, &install_dir)
+    {
         pb.finish_and_clear();
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(error);
     }
-    if let Err(error) = write_security_receipt(&staging_dir, manager, pkg).and_then(|()| {
-        tool_admission
-            .as_ref()
-            .map_or(Ok(()), |admission| admission.verify(&staging_dir))
-    }) {
+    if tool_admission.is_none()
+        && let Err(error) = write_security_receipt(&staging_dir, manager, pkg)
+    {
         pb.finish_and_clear();
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(error);
@@ -1253,6 +1260,7 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
     let canonical_install = fs::canonicalize(install_dir)?;
 
     let mut linked = 0;
+    let mut collided = 0usize;
 
     for dir in search_dirs {
         if !crate::runtimes::common::is_runtime_payload_dir(&dir) {
@@ -1299,6 +1307,7 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
                             style::warning("⚠"),
                             filename.to_string_lossy()
                         );
+                        collided += 1;
                         continue;
                     }
                     fs::remove_file(&dest)?;
@@ -1321,17 +1330,18 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
         }
     }
 
-    if linked == 0 {
-        println!("  {} No binaries found to link!", style::warning("⚠"));
-        // Heuristic failed?
-    } else {
-        println!(
-            "  {} {} binaries available in {}",
-            style::success("✓"),
-            linked,
-            style::info(&bin_dir.to_string_lossy())
+    if linked == 0 && collided > 0 {
+        anyhow::bail!(
+            "No binaries could be linked for tool in {} (all command names collided or no executables found)",
+            install_dir.display()
         );
     }
+    println!(
+        "  {} {} binaries available in {}",
+        style::success("✓"),
+        linked,
+        style::info(&bin_dir.to_string_lossy())
+    );
 
     Ok(())
 }
@@ -1391,23 +1401,34 @@ pub async fn remove(name: &str) -> Result<()> {
         }
     }
 
-    let mut found = false;
-    let mut removed_installs = Vec::new();
-    for (manager, install_path) in candidates {
-        if crate::runtimes::common::is_runtime_payload_dir(&install_path) {
-            println!(
-                "{} Removing {} from {}...",
-                style::header("OMG"),
-                name,
-                manager
-            );
-            fs::remove_dir_all(&install_path)?;
-            removed_installs.push(install_path);
-            found = true;
-        }
+    let existing: Vec<(&str, PathBuf)> = candidates
+        .into_iter()
+        .filter(|(_, install_path)| crate::runtimes::common::is_runtime_payload_dir(install_path))
+        .collect();
+
+    anyhow::ensure!(
+        !existing.is_empty(),
+        "Tool '{name}' not found in managed storage"
+    );
+    if find_registry_entry(name).is_none() && existing.len() > 1 {
+        let managers: Vec<&str> = existing.iter().map(|(m, _)| *m).collect();
+        anyhow::bail!(
+            "Ambiguous tool '{name}' found across multiple managers ({}); refusing to delete all",
+            managers.join(", ")
+        );
     }
 
-    anyhow::ensure!(found, "Tool '{name}' not found in managed storage");
+    let mut removed_installs = Vec::new();
+    for (manager, install_path) in existing {
+        println!(
+            "{} Removing {} from {}...",
+            style::header("OMG"),
+            name,
+            manager
+        );
+        fs::remove_dir_all(&install_path)?;
+        removed_installs.push(install_path);
+    }
 
     // Cleanup symlinks (broken links)
     println!("  {} Cleaning symlinks...", style::dim("→"));
@@ -1459,6 +1480,49 @@ pub async fn remove(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Look up the recorded `(manager, package)` from a custom installed tool's
+/// security receipt when the tool is not present in `TOOL_REGISTRY`.
+fn find_installed_tool_receipt(tools_dir: &Path, name: &str) -> Result<Option<(String, String)>> {
+    for manager in ["cargo", "npm", "pip", "go"] {
+        let receipt_path = tools_dir
+            .join(manager)
+            .join(name)
+            .join(".omg-security-receipt.json");
+        let bytes = match fs::read(&receipt_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to read tool receipt for '{name}' at {}",
+                        receipt_path.display()
+                    )
+                });
+            }
+        };
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "Failed to parse tool receipt for '{name}' at {}",
+                receipt_path.display()
+            )
+        })?;
+        let recorded_manager = receipt["manager"]
+            .as_str()
+            .filter(|m| *m == manager)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Tool receipt for '{name}' has mismatched or missing manager field")
+            })?;
+        let recorded_package = receipt["package"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Tool receipt for '{name}' is missing package field"))?;
+        return Ok(Some((
+            recorded_manager.to_string(),
+            recorded_package.to_string(),
+        )));
+    }
+    Ok(None)
+}
+
 /// Update an installed tool to latest version
 pub async fn update(name: &str) -> Result<()> {
     // SECURITY: Validate tool name (or 'all')
@@ -1482,10 +1546,15 @@ pub async fn update(name: &str) -> Result<()> {
                 style::dim("→"),
                 style::package(&tool)
             );
-            match find_registry_entry(&tool) {
-                Some(Ok((manager, pkg, _))) => {
+            let resolved = match find_registry_entry(&tool) {
+                Some(Ok((manager, pkg, _))) => Ok(Some((manager.to_string(), pkg.to_string()))),
+                Some(Err(error)) => Err(error),
+                None => find_installed_tool_receipt(&tools_dir, &tool),
+            };
+            match resolved {
+                Ok(Some((manager, pkg))) => {
                     if let Err(error) =
-                        install_managed(manager, pkg, &tool, &tools_dir, &bin_dir).await
+                        install_managed(&manager, &pkg, &tool, &tools_dir, &bin_dir).await
                     {
                         println!(
                             "  {}",
@@ -1494,15 +1563,17 @@ pub async fn update(name: &str) -> Result<()> {
                         failed.push(tool);
                     }
                 }
-                Some(Err(error)) => {
-                    println!("  {}", style::error(&format!("{error}")));
-                    failed.push(tool);
-                }
-                None => {
+                Ok(None) => {
                     println!(
                         "  {}",
-                        style::error(&format!("{tool} is not in the tool registry"))
+                        style::error(&format!(
+                            "{tool} is not in the tool registry and has no recorded custom install receipt; automatic upgrade is not supported"
+                        ))
                     );
+                    failed.push(tool);
+                }
+                Err(error) => {
+                    println!("  {}", style::error(&format!("{error}")));
                     failed.push(tool);
                 }
             }
@@ -1524,15 +1595,23 @@ pub async fn update(name: &str) -> Result<()> {
         style::package(name)
     );
 
-    // Find the tool in registry or installed
-    match find_registry_entry(name) {
-        Some(resolved) => {
-            let (manager, pkg, _) = resolved?;
-            install_managed(manager, pkg, name, &tools_dir, &bin_dir).await?;
+    // Find the tool in registry or from its recorded custom install receipt
+    let resolved = match find_registry_entry(name) {
+        Some(entry) => {
+            let (manager, pkg, _) = entry?;
+            Some((manager.to_string(), pkg.to_string()))
+        }
+        None => find_installed_tool_receipt(&tools_dir, name)?,
+    };
+    match resolved {
+        Some((manager, pkg)) => {
+            install_managed(&manager, &pkg, name, &tools_dir, &bin_dir).await?;
             println!("\n{}", style::success("Update complete!"));
         }
         None => {
-            anyhow::bail!("Tool '{name}' not found in registry. Cannot determine update source.");
+            anyhow::bail!(
+                "Tool '{name}' is not in the registry and has no recorded custom install receipt; automatic upgrade is not supported."
+            );
         }
     }
 
@@ -2896,13 +2975,10 @@ exit 1
                     active_security_overrides("npm", "reviewed"),
                     vec![ALLOW_NPM_SCRIPTS_ENV, ALLOW_HOST_ENV, ALLOW_UNVERIFIED_ENV]
                 );
-                assert_eq!(
-                    active_security_overrides("pip", "reviewed"),
-                    vec![ALLOW_PIP_SDISTS_ENV]
-                );
+                assert!(active_security_overrides("pip", "reviewed").is_empty());
                 assert_eq!(
                     active_security_overrides("go", "reviewed"),
-                    vec![ALLOW_GO_CGO_ENV, ALLOW_GO_TOOLCHAIN_ENV]
+                    vec![ALLOW_GO_CGO_ENV]
                 );
                 assert!(active_security_overrides("npm", "other").is_empty());
             },

@@ -6,27 +6,27 @@
 //! shell hooks only select installed runtimes and never import project env.
 //!
 //! Supported subset (one intentional deviation each, documented below):
-//! - `KEY = "value"` / `KEY = 123` — plain assignments.
-//! - `KEY = false` — unset a previously set variable.
-//! - `KEY = { default = "…" }` — fill in only when unset or empty.
-//! - `KEY = { value = "…", tools = true }` — resolve after tool `PATH`s are
+//! - `KEY = "value"` / `KEY = 123` â€” plain assignments.
+//! - `KEY = false` â€” unset a previously set variable.
+//! - `KEY = { default = "â€¦" }` â€” fill in only when unset or empty.
+//! - `KEY = { value = "â€¦", tools = true }` â€” resolve after tool `PATH`s are
 //!   computed (lazy eval); otherwise entries resolve before tools.
-//! - `KEY = { value = "…", redact = true }` plus top-level
-//!   `redactions = [...]` glob patterns — recorded on [`ResolvedEnv`] so
+//! - `KEY = { value = "â€¦", redact = true }` plus top-level
+//!   `redactions = [...]` glob patterns â€” recorded on [`ResolvedEnv`] so
 //!   output paths can mask secrets.
-//! - `KEY = { required = true }` — fail when unset or empty in explicit
+//! - `KEY = { required = true }` â€” fail when unset or empty in explicit
 //!   `run`/task contexts. Automatic hooks never load these directives.
-//! - `_.path` — directories prepended to `PATH` (after tool bin dirs),
+//! - `_.path` â€” directories prepended to `PATH` (after tool bin dirs),
 //!   relative paths resolving against the declaring file's directory
 //!   (mise `config_root`).
-//! - `_.file` — dotenv, JSON, or TOML files merged into the environment.
+//! - `_.file` â€” dotenv, JSON, or TOML files merged into the environment.
 //!   YAML is rejected with an explicit error (no YAML parser vendored).
 //!   Missing files fail closed in strict contexts; lenient loaders warn and skip.
-//! - `_.source` — shell scripts evaluated by explicit `run` and task
-//!   execution via `bash -c … && env -0` snapshots. Automatic hooks ignore
+//! - `_.source` â€” shell scripts evaluated by explicit `run` and task
+//!   execution via `bash -c â€¦ && env -0` snapshots. Automatic hooks ignore
 //!   all project environment directives.
 //! - `{{env.NAME}}` / `{{config_root}}` templates in TOML string values.
-//!   Full Tera is out of scope: any other `{{…}}` is a hard error rather
+//!   Full Tera is out of scope: any other `{{â€¦}}` is a hard error rather
 //!   than a silently literal string.
 //!
 //! Project configuration includes local overrides, selected `MISE_ENV` layers,
@@ -196,7 +196,7 @@ pub(crate) fn with_path_overlay(
 /// Expand `{{env.NAME}}` and `{{config_root}}` templates in a TOML value.
 ///
 /// `lookup` sees already-resolved variables first, then the base environment.
-/// Any other `{{…}}` is a hard error: silently leaving Tera syntax literal
+/// Any other `{{â€¦}}` is a hard error: silently leaving Tera syntax literal
 /// would set a wrong value that looks right.
 pub(crate) fn expand_templates(
     value: &str,
@@ -280,8 +280,8 @@ fn opt_bool(table: &toml::Table, key: &str, context: &str) -> Result<bool> {
 
 /// Parse one `[env]` variable spec into an [`EnvEntry`].
 ///
-/// `false` unsets; `{ default = … }` fills gaps; `{ required = true }`
-/// validates; `{ value = …, tools = …, redact = … }` assigns with options.
+/// `false` unsets; `{ default = â€¦ }` fills gaps; `{ required = true }`
+/// validates; `{ value = â€¦, tools = â€¦, redact = â€¦ }` assigns with options.
 /// Plain strings and integers assign directly. Anything else is rejected.
 fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
     validate_env_name(name)?;
@@ -337,7 +337,7 @@ fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
 }
 
 /// Collect path strings from a directive value: a single string, an array of
-/// strings and `{ path = … }` objects, or a bare `{ path = … }` object. The
+/// strings and `{ path = â€¦ }` objects, or a bare `{ path = â€¦ }` object. The
 /// deprecated `value`/`values` spellings are accepted as `path` aliases so
 /// older configs keep working.
 pub(crate) fn directive_paths(spec: &toml::Value, directive: &str) -> Result<Vec<(String, bool)>> {
@@ -547,7 +547,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<Option<String>> {
 }
 
 /// Parse dotenv content: `KEY=value`, optional `export` prefix, `#`
-/// comments, single/double quotes. Malformed lines are hard errors —
+/// comments, single/double quotes. Malformed lines are hard errors â€”
 /// silently skipping a line would set a partial environment that looks
 /// complete.
 fn parse_dotenv(content: &str, path: &Path) -> Result<Vec<(String, String)>> {
@@ -557,7 +557,10 @@ fn parse_dotenv(content: &str, path: &Path) -> Result<Vec<(String, String)>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("export ").map_or(line, str::trim);
+        let line = line
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(line, str::trim_start);
         let Some((key, value)) = line.split_once('=') else {
             anyhow::bail!(
                 "Malformed line {} in {}: expected KEY=value",
@@ -568,24 +571,37 @@ fn parse_dotenv(content: &str, path: &Path) -> Result<Vec<(String, String)>> {
         let key = key.trim();
         validate_env_name(key)?;
         let value = value.trim();
-        let unquoted = if value.len() >= 2
-            && ((value.starts_with('"') && value.ends_with('"'))
-                || (value.starts_with('\'') && value.ends_with('\'')))
-        {
-            &value[1..value.len() - 1]
-        } else {
-            value
-        };
-        // A trailing ` # comment` ends an unquoted value (dotenvy keeps
-        // comments inside quotes intact by construction here).
-        let unquoted = if value == unquoted {
-            unquoted.split(" #").next().unwrap_or(unquoted).trim_end()
-        } else {
-            unquoted
-        };
+        let unquoted = parse_dotenv_value(value);
         pairs.push((key.to_string(), unquoted.to_string()));
     }
     Ok(pairs)
+}
+
+/// Extract a dotenv value, respecting quoted spans so `#` inside quotes is
+/// preserved while trailing `# comment` outside quotes is stripped cleanly.
+fn parse_dotenv_value(value: &str) -> &str {
+    let mut chars = value.char_indices();
+    if let Some((_, quote @ ('"' | '\''))) = chars.next() {
+        let mut escaped = false;
+        for (idx, ch) in chars {
+            if quote == '"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if quote == '"' && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                let trailing = value[idx + ch.len_utf8()..].trim();
+                if trailing.is_empty() || trailing.starts_with('#') {
+                    return &value[quote.len_utf8()..idx];
+                }
+                break;
+            }
+        }
+    }
+    value.split(" #").next().unwrap_or(value).trim_end()
 }
 
 /// Scalar to string for JSON/TOML env files. Nested containers are rejected:
@@ -649,6 +665,7 @@ pub(crate) fn load_env_file(directive: &EnvFileDirective) -> Result<Option<Vec<(
                 match value {
                     toml::Value::String(text) => pairs.push((key.clone(), text.clone())),
                     toml::Value::Integer(number) => pairs.push((key.clone(), number.to_string())),
+                    toml::Value::Float(number) => pairs.push((key.clone(), number.to_string())),
                     toml::Value::Boolean(flag) => pairs.push((key.clone(), flag.to_string())),
                     other => anyhow::bail!(
                         "Non-scalar value for {key} in {}: {other}",
@@ -697,6 +714,7 @@ struct Resolver<'a> {
     redacted: HashSet<String>,
     patterns: &'a [String],
     strict: Strictness,
+    defer_required: bool,
     warned: bool,
 }
 
@@ -771,14 +789,16 @@ impl Resolver<'_> {
             EnvAction::Required { .. } => {
                 let current = self.lookup(&entry.name);
                 if current.as_deref().is_none_or(str::is_empty) {
-                    let message = format!(
-                        "Required environment variable {} is not set; define it in the shell or mise.local.toml",
-                        entry.name
-                    );
-                    if self.strict == Strictness::Strict {
-                        anyhow::bail!("{message}");
+                    if !self.defer_required {
+                        let message = format!(
+                            "Required environment variable {} is not set; define it in the shell or mise.local.toml",
+                            entry.name
+                        );
+                        if self.strict == Strictness::Strict {
+                            anyhow::bail!("{message}");
+                        }
+                        self.warn(&message);
                     }
-                    self.warn(&message);
                 } else if let Some(value) = current {
                     self.assign(&entry.name, value, entry.redact);
                 }
@@ -792,7 +812,7 @@ impl Resolver<'_> {
     fn apply_file(
         &mut self,
         directive: &EnvFileDirective,
-        pairs: Vec<(String, String)>,
+        pairs: &[(String, String)],
         tools_phase: bool,
     ) {
         if directive.tools_phase != tools_phase {
@@ -800,11 +820,11 @@ impl Resolver<'_> {
         }
         for (key, raw) in pairs {
             let value = if directive.expand {
-                expand_dollar(&raw, &|name| self.lookup(name))
+                expand_dollar(raw, &|name| self.lookup(name))
             } else {
-                raw
+                raw.clone()
             };
-            self.assign(&key, value, directive.redact);
+            self.assign(key, value, directive.redact);
         }
     }
 }
@@ -819,6 +839,7 @@ fn resolve_one(
     config_root: &Path,
     patterns: &[String],
     strict: Strictness,
+    defer_required: bool,
 ) -> Result<ResolvedEnv> {
     let mut resolver = Resolver {
         base,
@@ -829,11 +850,14 @@ fn resolve_one(
         redacted: HashSet::new(),
         patterns,
         strict,
+        defer_required,
         warned: false,
     };
     for tools_phase in [false, true] {
         for (directive, pairs) in file_pairs {
-            resolver.apply_file(directive, pairs.clone(), tools_phase);
+            if directive.tools_phase == tools_phase {
+                resolver.apply_file(directive, pairs, tools_phase);
+            }
         }
         for entry in &parsed.entries {
             resolver.apply_entry(entry, tools_phase)?;
@@ -916,6 +940,7 @@ pub(crate) fn resolve_task_env(
         config_root,
         &parsed.redactions,
         Strictness::Strict,
+        false,
     )
 }
 
@@ -963,10 +988,16 @@ pub(crate) fn load_mise_env_chain(
     let mut merged = ResolvedEnv::default();
     let mut effective = base.clone();
     let mut patterns: Vec<String> = Vec::new();
+    let mut required_entries: Vec<(String, bool)> = Vec::new();
     for document in super::mise_config::load(start, base)? {
         let parsed = parse_mise_env(&document.value, &document.root)
             .with_context(|| format!("Invalid mise environment in {}", document.path.display()))?;
         patterns.extend(parsed.redactions.iter().cloned());
+        for entry in &parsed.entries {
+            if matches!(entry.action, EnvAction::Required { .. }) {
+                required_entries.push((entry.name.clone(), entry.redact));
+            }
+        }
         let config_root = &document.root;
         let mut file_pairs = Vec::new();
         for directive in &parsed.files {
@@ -993,12 +1024,34 @@ pub(crate) fn load_mise_env_chain(
             config_root,
             &patterns,
             strict,
+            true,
         )?;
         effective.extend(resolved.set.iter().cloned());
         for name in &resolved.unset {
             effective.remove(name);
         }
         merge_chain(&mut merged, resolved);
+    }
+    let mut warned_missing_required = false;
+    for (name, redact) in required_entries {
+        if effective
+            .get(&name)
+            .map(String::as_str)
+            .is_none_or(str::is_empty)
+        {
+            let message = format!(
+                "Required environment variable {name} is not set; define it in the shell or mise.local.toml"
+            );
+            if strict == Strictness::Strict {
+                anyhow::bail!("{message}");
+            }
+            if !warned_missing_required {
+                warned_missing_required = true;
+                tracing::warn!("{message}");
+            }
+        } else if ResolvedEnv::is_redacted(&name, redact, &patterns) {
+            merged.redacted.insert(name);
+        }
     }
     Ok(merged)
 }
@@ -1019,14 +1072,17 @@ pub(crate) fn eval_sourced_file(
         script: Option<&Path>,
         base: &HashMap<String, String>,
     ) -> Result<HashMap<String, String>> {
+        const ENV_COMPLETE_MARKER: &[u8] = b"__OMG_ENV_SNAPSHOT_COMPLETE__\0";
         let mut command = std::process::Command::new(shell);
         command.env_clear().envs(base);
         command.arg("-c");
         if let Some(script) = script {
-            command.arg(". \"$0\" >/dev/null 2>&1 && env -0");
+            command.arg(
+                ". \"$0\" >/dev/null 2>&1 && env -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'",
+            );
             command.arg(script);
         } else {
-            command.arg("env -0");
+            command.arg("env -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'");
         }
         // A hostile script path must not become shell syntax: it travels as
         // `$0`, never interpolated into the program text.
@@ -1043,32 +1099,56 @@ pub(crate) fn eval_sourced_file(
             );
             anyhow::bail!("{shell} failed while {which}");
         }
-        Ok(parse_nul_env(&output.stdout))
+        // Require the explicit completion marker so an early `exit 0` inside
+        // the sourced script cannot masquerade as an empty environment and
+        // unset the entire baseline.
+        let Some(env_bytes) = output.stdout.strip_suffix(ENV_COMPLETE_MARKER) else {
+            let which = script.map_or_else(
+                || "baseline snapshot".to_string(),
+                |s| format!("sourcing {}", s.display()),
+            );
+            anyhow::bail!(
+                "{shell} exited early before completing environment snapshot while {which}"
+            );
+        };
+        Ok(parse_nul_env(env_bytes))
     }
 
     let shell = if which_shell("bash") { "bash" } else { "sh" };
     let before = snapshot(shell, None, base)?;
     let after = snapshot(shell, Some(script), base)?;
-    let unset = before
+    let mut unset: Vec<String> = before
         .keys()
         .filter(|key| !after.contains_key(*key))
         .cloned()
         .collect();
+    unset.sort();
+    let mut set: Vec<(String, String)> = after
+        .into_iter()
+        .filter(|(key, value)| before.get(key) != Some(value))
+        .collect();
+    set.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(ResolvedEnv {
-        set: after
-            .into_iter()
-            .filter(|(key, value)| before.get(key) != Some(value))
-            .collect(),
+        set,
         unset,
         ..ResolvedEnv::default()
     })
 }
 
-/// Whether `shell` resolves on `PATH` (checked without spawning it).
+/// Whether `shell` resolves to an executable on `PATH` (checked without spawning it).
 #[cfg(unix)]
 fn which_shell(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_env).any(|dir| {
+        let candidate = dir.join(name);
+        candidate
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Parse NUL-separated `KEY=value` records from `env -0` output. Records
@@ -1090,511 +1170,5 @@ fn parse_nul_env(output: &[u8]) -> HashMap<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mise_config_reads_are_bounded() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mise.toml");
-        std::fs::write(&path, "#".repeat(1024 * 1024 + 1)).unwrap();
-        assert!(load_mise_env_chain(dir.path(), &HashMap::new(), Strictness::Strict).is_err());
-        std::fs::write(&path, "[env]\nLEGITIMATE = 'preserved'\n").unwrap();
-        let env = load_mise_env_chain(dir.path(), &HashMap::new(), Strictness::Strict).unwrap();
-        assert_eq!(env.set, [("LEGITIMATE".into(), "preserved".into())]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bounded_reader_rejects_fifo_without_a_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pipe.env");
-        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            tx.send(read_bounded_regular_file(&path).is_err()).unwrap();
-        });
-        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
-    }
-
-    /// Env-file reads reachable from completion and shell hooks must reject
-    /// special files (hang/stream-forever vectors) before opening them.
-    #[cfg(unix)]
-    #[test]
-    fn env_file_reads_reject_special_files() {
-        let dir = tempfile::tempdir().expect("temp directory");
-
-        // Symlinks are rejected outright.
-        std::os::unix::fs::symlink("/etc/passwd", dir.path().join("linked.env"))
-            .expect("symlink fixture");
-        let error = read_bounded_regular_file(&dir.path().join("linked.env"))
-            .expect_err("symlinked env files must be rejected");
-        assert!(error.to_string().contains("not a regular file"), "{error}");
-
-        // A directory passes open() but is not a regular file.
-        let error = read_bounded_regular_file(dir.path())
-            .expect_err("directory env files must be rejected");
-        assert!(error.to_string().contains("not a regular file"), "{error}");
-
-        // Character devices (e.g. /dev/zero via an absolute directive)
-        // stream forever; they are not regular files.
-        let error = read_bounded_regular_file(Path::new("/dev/zero"))
-            .expect_err("device files must be rejected");
-        assert!(error.to_string().contains("not a regular file"), "{error}");
-    }
-
-    /// Env-file reads must stay bounded even when a file lies about (or
-    /// outgrows) its reported size.
-    #[test]
-    fn env_file_reads_are_bounded() {
-        let dir = tempfile::tempdir().expect("temp directory");
-        let path = dir.path().join("fat.env");
-        let oversized = "KEY=0123456789\n".repeat(100_000); // ~1.3 MiB
-        std::fs::write(&path, oversized).expect("oversized fixture");
-
-        let error =
-            read_bounded_regular_file(&path).expect_err("oversized env files must be rejected");
-        assert!(error.to_string().contains("refusing to load"), "{error}");
-
-        // A normal file still loads.
-        std::fs::write(&path, "A=1\n").expect("valid fixture");
-        let content = read_bounded_regular_file(&path).expect("valid env file loads");
-        assert_eq!(content.as_deref(), Some("A=1\n"));
-
-        // Missing files stay `Ok(None)` for caller policy.
-        assert_eq!(
-            read_bounded_regular_file(&dir.path().join("missing.env")).expect("missing is None"),
-            None
-        );
-    }
-
-    fn base(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-            .collect()
-    }
-
-    fn parse_env(toml_text: &str, root: &Path) -> MiseEnv {
-        let document: toml::Value = toml::from_str(toml_text).expect("test TOML parses");
-        parse_mise_env(&document, root).expect("test [env] parses")
-    }
-
-    fn resolve_text(
-        toml_text: &str,
-        base_map: &HashMap<String, String>,
-        strict: Strictness,
-    ) -> ResolvedEnv {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let parsed = parse_env(toml_text, dir.path());
-        resolve_one(
-            &parsed,
-            &[],
-            base_map,
-            dir.path(),
-            &parsed.redactions,
-            strict,
-        )
-        .expect("test resolve succeeds")
-    }
-
-    fn get(resolved: &ResolvedEnv, name: &str) -> Option<String> {
-        resolved
-            .set
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.clone())
-    }
-
-    #[test]
-    fn plain_string_int_and_unset() {
-        let resolved = resolve_text(
-            "[env]\nA = \"1\"\nB = 42\nC = false\n",
-            &base(&[]),
-            Strictness::Strict,
-        );
-        assert_eq!(get(&resolved, "A").as_deref(), Some("1"));
-        assert_eq!(get(&resolved, "B").as_deref(), Some("42"));
-        assert!(resolved.unset.contains(&"C".to_string()));
-    }
-
-    #[test]
-    fn invalid_names_and_options_rejected() {
-        assert!(parse_entry("BAD-NAME", &toml::Value::String("x".into())).is_err());
-        assert!(parse_entry("", &toml::Value::String("x".into())).is_err());
-        assert!(parse_entry("9LIVES", &toml::Value::String("x".into())).is_err());
-        let table: toml::Value = toml::from_str("key = { bogus = 1 }").expect("toml");
-        let spec = table.get("key").expect("key");
-        assert!(parse_entry("KEY", spec).is_err());
-    }
-
-    #[test]
-    fn default_fills_only_gaps() {
-        let empty = base(&[]);
-        let present = base(&[("MODE", "prod")]);
-        let blank = base(&[("MODE", "")]);
-        let text = "[env]\nMODE = { default = \"dev\" }\n";
-        assert_eq!(
-            get(&resolve_text(text, &empty, Strictness::Strict), "MODE").as_deref(),
-            Some("dev")
-        );
-        assert_eq!(
-            get(&resolve_text(text, &present, Strictness::Strict), "MODE").as_deref(),
-            Some("prod")
-        );
-        assert_eq!(
-            get(&resolve_text(text, &blank, Strictness::Strict), "MODE").as_deref(),
-            Some("dev")
-        );
-    }
-
-    #[test]
-    fn required_strict_fails_lenient_skips() {
-        let text = "[env]\nTOKEN = { required = true }\n";
-        let empty = base(&[]);
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let parsed = parse_env(text, dir.path());
-        assert!(resolve_one(&parsed, &[], &empty, dir.path(), &[], Strictness::Strict).is_err());
-        let lenient =
-            resolve_one(&parsed, &[], &empty, dir.path(), &[], Strictness::Lenient).expect("skips");
-        assert!(get(&lenient, "TOKEN").is_none());
-        let filled = resolve_text(text, &base(&[("TOKEN", "s3cret")]), Strictness::Strict);
-        assert_eq!(get(&filled, "TOKEN").as_deref(), Some("s3cret"));
-    }
-
-    #[test]
-    fn templates_expand_from_base_and_earlier_entries() {
-        let text = "[env]\nROOT = \"/opt/app\"\nBIN = \"{{env.ROOT}}/bin\"\nHOME_BIN = \"{{env.HOME}}/bin\"\n";
-        let resolved = resolve_text(text, &base(&[("HOME", "/root")]), Strictness::Strict);
-        assert_eq!(get(&resolved, "BIN").as_deref(), Some("/opt/app/bin"));
-        assert_eq!(get(&resolved, "HOME_BIN").as_deref(), Some("/root/bin"));
-    }
-
-    #[test]
-    fn unknown_and_unclosed_templates_fail() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        for text in [
-            "[env]\nA = \"{{tools.node.version}}\"\n",
-            "[env]\nA = \"{{env.MISSING_VAR_XYZ}}\"\n",
-            "[env]\nA = \"prefix {{env.HOME\"\n",
-        ] {
-            let parsed = parse_env(text, dir.path());
-            assert!(
-                resolve_one(
-                    &parsed,
-                    &[],
-                    &base(&[]),
-                    dir.path(),
-                    &[],
-                    Strictness::Strict
-                )
-                .is_err(),
-                "must fail: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn dotenv_parsing_quotes_comments_export() {
-        let path = PathBuf::from("test.env");
-        let pairs = parse_dotenv(
-            "# comment\nexport A=1\nB=\"two words\"\nC='three'\nD=four # trailing\nE=\n",
-            &path,
-        )
-        .expect("dotenv parses");
-        let map: HashMap<&str, &str> = pairs
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
-        assert_eq!(map["A"], "1");
-        assert_eq!(map["B"], "two words");
-        assert_eq!(map["C"], "three");
-        assert_eq!(map["D"], "four");
-        assert_eq!(map["E"], "");
-        assert!(parse_dotenv("NO_EQUALS_HERE\n", &path).is_err());
-    }
-
-    #[test]
-    fn json_toml_and_yaml_files() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let json_path = dir.path().join("vars.env.json");
-        std::fs::write(&json_path, r#"{"A": "1", "B": 2, "C": true, "D": null}"#)
-            .expect("write json");
-        let pairs = load_env_file(&EnvFileDirective {
-            path: json_path,
-            redact: false,
-            tools_phase: false,
-            expand: false,
-        })
-        .expect("json loads")
-        .expect("present");
-        let map: HashMap<&str, &str> = pairs
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
-        assert_eq!(map["A"], "1");
-        assert_eq!(map["B"], "2");
-        assert_eq!(map["C"], "true");
-        assert!(!map.contains_key("D"));
-
-        let toml_path = dir.path().join("vars.env.toml");
-        std::fs::write(&toml_path, "X = \"yes\"\nY = 7\n").expect("write toml");
-        let pairs = load_env_file(&EnvFileDirective {
-            path: toml_path,
-            redact: false,
-            tools_phase: false,
-            expand: false,
-        })
-        .expect("toml loads")
-        .expect("present");
-        assert!(pairs.contains(&("X".to_string(), "yes".to_string())));
-        assert!(pairs.contains(&("Y".to_string(), "7".to_string())));
-
-        let yaml_path = dir.path().join("vars.env.yaml");
-        std::fs::write(&yaml_path, "Z: 1\n").expect("write yaml");
-        assert!(
-            load_env_file(&EnvFileDirective {
-                path: yaml_path,
-                redact: false,
-                tools_phase: false,
-                expand: false,
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn expand_dollar_references_earlier_values() {
-        assert_eq!(
-            expand_dollar("$A/${B}/lit", &|name| match name {
-                "A" => Some("x".to_string()),
-                "B" => Some("y".to_string()),
-                _ => None,
-            }),
-            "x/y/lit"
-        );
-        assert_eq!(expand_dollar("$-$${", &|_| None), "$-$${");
-        assert_eq!(expand_dollar("${UNFINISHED", &|_| None), "${UNFINISHED");
-    }
-
-    #[test]
-    fn redaction_flags_and_patterns() {
-        assert!(glob_match("*_TOKEN", "API_TOKEN"));
-        assert!(glob_match("SECRET_*", "SECRET_KEY"));
-        assert!(glob_match("*KEY*", "MONKEY_BUSINESS"));
-        assert!(!glob_match("SECRET_*", "MY_SECRET"));
-        assert!(glob_match("*", "ANYTHING"));
-        assert!(!glob_match("EXACT", "exact"));
-        for (pattern, name, expected) in [
-            ("A*_TOKEN", "API_TOKEN_OLD_TOKEN", true),
-            ("*API*_TOKEN", "API_TOKEN_OLD_TOKEN", true),
-            ("*A*A", "A", false),
-            ("A*A", "A", false),
-            ("A*A", "AA", true),
-            ("**_TOKEN", "API_TOKEN_OLD_TOKEN", true),
-            ("*_TOKEN", "API_TOKEN_SUFFIX", false),
-            ("*MISSING*", "API_TOKEN", false),
-            ("**", "", true),
-        ] {
-            assert_eq!(glob_match(pattern, name), expected, "{pattern:?} {name:?}");
-        }
-
-        let text = "redactions = [\"*_TOKEN\"]\n[env]\nA = \"1\"\nB = { value = \"s\", redact = true }\nC = \"x\"\n";
-        let resolved = resolve_text(text, &base(&[]), Strictness::Strict);
-        assert!(!resolved.redacted.contains("A"));
-        assert!(resolved.redacted.contains("B"));
-        assert!(!resolved.redacted.contains("C"));
-    }
-
-    #[test]
-    fn redaction_patterns_match_repeated_suffixes_without_changing_values() {
-        let resolved = resolve_text(
-            "redactions = ['*_TOKEN']\n[env]\nAPI_TOKEN = 'first'\nAPI_TOKEN_OLD_TOKEN = 'repeated'\nAPI_TOKEN_SUFFIX = 'visible'\nTOKEN = 'plain'\nFLAGGED = { value = 'explicit', redact = true }\n",
-            &base(&[]),
-            Strictness::Strict,
-        );
-        assert_eq!(
-            resolved.set.into_iter().collect::<HashMap<_, _>>(),
-            base(&[
-                ("API_TOKEN", "first"),
-                ("API_TOKEN_OLD_TOKEN", "repeated"),
-                ("API_TOKEN_SUFFIX", "visible"),
-                ("TOKEN", "plain"),
-                ("FLAGGED", "explicit"),
-            ])
-        );
-        assert_eq!(
-            resolved.redacted,
-            HashSet::from([
-                "API_TOKEN".to_string(),
-                "API_TOKEN_OLD_TOKEN".to_string(),
-                "FLAGGED".to_string(),
-            ])
-        );
-        assert!(resolved.unset.is_empty());
-    }
-
-    #[test]
-    fn directives_resolve_against_config_root() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let parsed = parse_env(
-            "[env]\n_.path = [\"bin\", { path = \"tools\", tools = true }]\n_.file = \".env\"\n_.source = \"scripts/env.sh\"\n",
-            dir.path(),
-        );
-        assert_eq!(parsed.paths.len(), 2);
-        assert_eq!(parsed.paths[0].0, dir.path().join("bin"));
-        assert!(!parsed.paths[0].1);
-        assert!(parsed.paths[1].1);
-        assert_eq!(parsed.files.len(), 1);
-        assert_eq!(parsed.files[0].path, dir.path().join(".env"));
-        assert_eq!(parsed.sources.len(), 1);
-        assert_eq!(parsed.sources[0].0, dir.path().join("scripts/env.sh"));
-    }
-
-    #[test]
-    fn chain_child_overrides_parent_and_unset_wins() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(
-            dir.path().join("mise.toml"),
-            "[env]\nA = \"parent\"\nB = \"keep\"\n",
-        )
-        .expect("parent");
-        let child = dir.path().join("child");
-        std::fs::create_dir(&child).expect("child dir");
-        std::fs::write(child.join("mise.toml"), "[env]\nA = \"child\"\nB = false\n")
-            .expect("child");
-        let resolved =
-            load_mise_env_chain(&child, &base(&[]), Strictness::Strict).expect("chain resolves");
-        assert_eq!(get(&resolved, "A").as_deref(), Some("child"));
-        assert!(get(&resolved, "B").is_none());
-        assert!(resolved.unset.contains(&"B".to_string()));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn chain_parent_source_supplies_child_templates_and_requirements() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(
-            dir.path().join("mise.toml"),
-            "[env._]\nsource = \"parent.sh\"\n",
-        )
-        .expect("parent config");
-        std::fs::write(
-            dir.path().join("parent.sh"),
-            "export FROM_SOURCE=parent\nexport MODE=parent\n",
-        )
-        .expect("parent source");
-        let child = dir.path().join("child");
-        std::fs::create_dir(&child).expect("child directory");
-        std::fs::write(child.join("mise.toml"), "[env]\nMODE = \"child\"\nCOPY = \"{{env.FROM_SOURCE}}\"\nFROM_SOURCE = { required = true }\n").expect("child config");
-        let resolved = load_mise_env_chain(&child, &std::env::vars().collect(), Strictness::Strict)
-            .expect("source precedes child resolution");
-        assert_eq!(get(&resolved, "COPY").as_deref(), Some("parent"));
-        assert_eq!(get(&resolved, "MODE").as_deref(), Some("child"));
-        assert!(
-            resolved.sources.is_empty(),
-            "sources must be evaluated exactly once in their layer"
-        );
-    }
-
-    #[test]
-    fn child_assignment_replaces_parent_removal() {
-        let mut accumulated = ResolvedEnv {
-            unset: vec!["A".to_string()],
-            ..ResolvedEnv::default()
-        };
-        merge_chain(
-            &mut accumulated,
-            ResolvedEnv {
-                set: vec![("A".to_string(), "child".to_string())],
-                ..ResolvedEnv::default()
-            },
-        );
-        assert_eq!(get(&accumulated, "A").as_deref(), Some("child"));
-        assert!(accumulated.unset.is_empty());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn sourced_script_errors_fail_closed() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let script = dir.path().join("env.sh");
-        let env = std::env::vars().collect();
-        assert!(eval_sourced_file(&script, &env).is_err());
-        std::fs::write(&script, "export PARTIAL=yes\nreturn 1\n").expect("script");
-        assert!(eval_sourced_file(&script, &env).is_err());
-    }
-
-    #[test]
-    fn missing_file_strict_fails_lenient_skips() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(
-            dir.path().join("mise.toml"),
-            "[env]\n_.file = \"gone.env\"\nA = \"1\"\n",
-        )
-        .expect("mise.toml");
-        assert!(load_mise_env_chain(dir.path(), &base(&[]), Strictness::Strict).is_err());
-        let lenient = load_mise_env_chain(dir.path(), &base(&[]), Strictness::Lenient)
-            .expect("lenient skips");
-        assert_eq!(get(&lenient, "A").as_deref(), Some("1"));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn sourced_script_uses_resolved_environment_and_preserves_removals() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let script = dir.path().join("env.sh");
-        std::fs::write(&script, "export RESULT=\"$CONFIGURED/bin\"\nunset SECRET\n")
-            .expect("script");
-        let mut env: HashMap<String, String> = std::env::vars().collect();
-        env.insert("CONFIGURED".into(), "/resolved".into());
-        env.insert("SECRET".into(), "removed".into());
-        let resolved = eval_sourced_file(&script, &env).expect("source");
-        assert_eq!(get(&resolved, "RESULT").as_deref(), Some("/resolved/bin"));
-        assert!(resolved.unset.iter().any(|key| key == "SECRET"));
-    }
-
-    #[test]
-    fn nul_env_parsing_skips_junk() {
-        let vars = parse_nul_env(b"GOOD=1\x00NOEQUALS\x00BAD-NAME=2\x00EMPTY=\x00");
-        assert_eq!(vars.get("GOOD").map(String::as_str), Some("1"));
-        assert!(!vars.contains_key("BAD-NAME"));
-        assert_eq!(vars.get("EMPTY").map(String::as_str), Some(""));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn sourced_script_diff_returns_new_vars() {
-        if !which_shell("bash") && !which_shell("sh") {
-            return;
-        }
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let script = dir.path().join("env.sh");
-        std::fs::write(
-            &script,
-            "export OMG_SWARM_PROBE_$RANDOM=1\nexport OMG_FIXED_PROBE=yes\n",
-        )
-        .expect("script");
-        // `$RANDOM` differs per shell invocation, so only the fixed variable
-        // can be asserted deterministically.
-        let vars = eval_sourced_file(&script, &std::env::vars().collect()).expect("eval succeeds");
-        assert_eq!(get(&vars, "OMG_FIXED_PROBE").as_deref(), Some("yes"));
-    }
-
-    #[test]
-    fn non_boolean_env_options_are_rejected() {
-        let mut table = toml::Table::new();
-        table.insert("value".into(), toml::Value::String("secret".into()));
-        table.insert("redact".into(), toml::Value::String("true".into()));
-        let err = parse_entry("API_KEY", &toml::Value::Table(table))
-            .expect_err("string redact option must fail instead of silently disabling redaction");
-        assert!(err.to_string().contains("must be a boolean"));
-
-        let mut file_table = toml::Table::new();
-        file_table.insert("path".into(), toml::Value::String(".env".into()));
-        file_table.insert("expand".into(), toml::Value::Integer(1));
-        let err = parse_file_directive(&toml::Value::Table(file_table))
-            .expect_err("non-boolean expand option must fail");
-        assert!(err.to_string().contains("must be a boolean"));
-    }
-}
+#[path = "mise_env_tests.rs"]
+mod tests;

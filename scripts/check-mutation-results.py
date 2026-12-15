@@ -13,8 +13,8 @@ import re
 import sys
 
 FILES = ["src/core/archive.rs", "src/core/runtime_resolver.rs", "src/core/http.rs",
-         "src/core/security/validation.rs", "src/core/security/policy.rs",
-         "src/core/security/secrets.rs"]
+         "src/core/security/validation.rs", "src/core/security/policy/mod.rs",
+         "src/core/security/policy/license.rs", "src/core/security/secrets.rs"]
 VERSION = "27.1.0"
 COUNTERS = {"CaughtMutant": "caught", "MissedMutant": "missed",
             "Timeout": "timeout", "Unviable": "unviable"}

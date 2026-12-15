@@ -209,10 +209,8 @@ fn show_dependency_chain_for_pkg(
                 REVERSE_DEPENDENCY_DISPLAY_LIMIT,
             ));
 
-            // Show one dependency chain
-            if let Some(first_req) = required_by.first()
-                && let Some(path) = build_dependency_path(handle, first_req, package)
-            {
+            // Show one dependency chain up to an explicitly installed ancestor
+            if let Some(path) = build_dependency_path(handle, package) {
                 commands.push(Cmd::spacer());
                 commands.push(Components::kv_list(Some("Dependency Path Example"), path));
             }
@@ -277,60 +275,71 @@ enum Safety {
 }
 
 #[cfg(feature = "arch")]
-fn build_dependency_path(
-    handle: &alpm::Alpm,
-    from: &str,
-    to: &str,
-) -> Option<Vec<(String, String)>> {
-    // BFS to find shortest path
+fn build_dependency_path(handle: &alpm::Alpm, target: &str) -> Option<Vec<(String, String)>> {
+    // BFS upward through reverse dependencies until we reach an explicitly
+    // installed root package (or fall back to the furthest discovered root).
     let localdb = handle.localdb();
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
-    let mut parent: HashMap<String, String> = HashMap::new();
+    // child_of[dependent] = dependency closer to `target`
+    let mut child_of: HashMap<String, String> = HashMap::new();
 
-    queue.push_back(from.to_string());
-    visited.insert(from.to_string());
+    visited.insert(target.to_string());
+    queue.push_back(target.to_string());
+
+    let mut chosen_root: Option<String> = None;
+    let mut fallback_root: Option<String> = None;
 
     while let Some(current) = queue.pop_front() {
-        if current == to {
-            // Reconstruct path
-            let mut path = vec![to.to_string()];
-            let mut current_node = to;
-            while let Some(p) = parent.get(current_node) {
-                path.push(p.clone());
-                current_node = p;
+        let rev_deps = crate::cli::local_reverse_deps(handle, &current);
+        for parent in rev_deps {
+            if !visited.insert(parent.clone()) {
+                continue;
             }
-            path.reverse();
-
-            let mut result = Vec::new();
-            for (i, p) in path.iter().enumerate() {
-                if i == 0 {
-                    result.push((format!("└─ {p}"), "explicit".to_string()));
-                } else if i == path.len() - 1 {
-                    result.push((format!("└─ {p}"), "target package".to_string()));
-                } else {
-                    result.push((format!("└─ {p}"), "dependency".to_string()));
-                }
+            child_of.insert(parent.clone(), current.clone());
+            let is_explicit = localdb
+                .pkg(parent.as_bytes())
+                .ok()
+                .is_some_and(|pkg| matches!(pkg.reason(), alpm::PackageReason::Explicit));
+            if is_explicit {
+                chosen_root = Some(parent);
+                break;
             }
-            return Some(result);
+            fallback_root = Some(parent.clone());
+            queue.push_back(parent);
         }
-
-        if let Ok(pkg) = localdb.pkg(current.as_bytes()) {
-            for dep in pkg.depends() {
-                let Some(satisfier) = localdb.pkgs().find_satisfier(dep.to_string()) else {
-                    continue;
-                };
-                let dep_name = satisfier.name().to_string();
-                if !visited.contains(&dep_name) {
-                    visited.insert(dep_name.clone());
-                    parent.insert(dep_name.clone(), current.clone());
-                    queue.push_back(dep_name);
-                }
-            }
+        if chosen_root.is_some() {
+            break;
         }
     }
 
-    None
+    let root = chosen_root.or(fallback_root)?;
+    let mut path = vec![root.clone()];
+    let mut cursor = root.as_str();
+    while let Some(next) = child_of.get(cursor) {
+        path.push(next.clone());
+        cursor = next.as_str();
+        if cursor == target {
+            break;
+        }
+    }
+
+    let mut result = Vec::with_capacity(path.len());
+    for (i, p) in path.iter().enumerate() {
+        let role = if i == path.len() - 1 {
+            "target package"
+        } else if localdb
+            .pkg(p.as_bytes())
+            .ok()
+            .is_some_and(|pkg| matches!(pkg.reason(), alpm::PackageReason::Explicit))
+        {
+            "explicit"
+        } else {
+            "dependency"
+        };
+        result.push((format!("└─ {p}"), role.to_string()));
+    }
+    Some(result)
 }
 
 #[cfg(feature = "arch")]
@@ -412,11 +421,19 @@ fn show_deps_debian(package: &str) -> Cmd<()> {
     use crate::cli::components::Components;
     use crate::package_managers::debian_db;
 
-    let Ok((deps, _)) = debian_db::get_package_dependencies(package) else {
-        return Components::error_with_suggestion(
-            format!("Package '{package}' not found"),
-            "Try 'omg search' to find available packages",
-        );
+    let (deps, _) = match debian_db::lookup_package_dependencies(package) {
+        Ok(Some(edges)) => edges,
+        Ok(None) => {
+            return Components::error_with_suggestion(
+                format!("Package '{package}' is not installed"),
+                "Try 'omg search' to find available packages",
+            );
+        }
+        Err(err) => {
+            return Cmd::error(format!(
+                "Failed to read Debian package database for '{package}': {err}"
+            ));
+        }
     };
 
     if deps.is_empty() {
@@ -439,12 +456,31 @@ fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
     use crate::cli::components::Components;
     use crate::package_managers::debian_db;
 
-    let Ok((_, deps)) = debian_db::get_package_dependencies(package) else {
-        return Components::error_with_suggestion(
-            format!("Package '{package}' not found"),
-            "Try 'omg search' to find available packages",
-        );
+    let (_, deps) = match debian_db::lookup_package_dependencies(package) {
+        Ok(Some(edges)) => edges,
+        Ok(None) => {
+            return Components::error_with_suggestion(
+                format!("Package '{package}' is not installed"),
+                "Try 'omg search' to find available packages",
+            );
+        }
+        Err(err) => {
+            return Cmd::error(format!(
+                "Failed to read Debian package database for '{package}': {err}"
+            ));
+        }
     };
+
+    if deps.is_empty() {
+        return Cmd::batch(vec![
+            Cmd::header(
+                "Reverse Dependencies",
+                format!("packages that depend on {package}"),
+            ),
+            Cmd::spacer(),
+            Cmd::info(format!("No installed packages depend on {package}")),
+        ]);
+    }
 
     Cmd::batch(vec![
         Cmd::header(

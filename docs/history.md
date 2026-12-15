@@ -22,7 +22,7 @@ it succeeded:
 
 ```json
 {
-  "id": "0a1b2c3d…",
+  "id": "0a1b2c3dâ€¦",
   "timestamp": "2025-11-11T19:46:40Z",
   "transaction_type": "Update",
   "success": true,
@@ -32,7 +32,7 @@ it succeeded:
 }
 ```
 
-- `transaction_type` is one of `install`, `remove`, `update`, or `sync`.
+- `transaction_type` is one of `Install`, `Remove`, `Update`, or `Sync`.
 - `old_version` and `new_version` are optional: an install has no previous version, and a
   removal has no new one. The pair is what makes a rollback possible.
 - `source` is the repository a package came from. Sources that need their own install path
@@ -72,7 +72,7 @@ ls -l ~/.local/share/omg/history.json ~/.local/share/omg/history.json.archive.js
 ```
 
 **Limit:** copying only `history.json` does not preserve every record. Stop writers before an
-approved backup, keep the copy private — it lists installed software — and treat the archive
+approved backup, keep the copy private â€” it lists installed software â€” and treat the archive
 as part of the same record.
 
 
@@ -97,7 +97,7 @@ omg rollback 0a1b2c3d --yes     # non-interactive; do not add this to a diagnost
 Rollback reinstalls the earlier recorded versions. It works only when all of these hold:
 
 1. The backend supports that operation for those packages.
-2. The earlier versions are still available — from the package cache or the repository.
+2. The earlier versions are still available â€” from the package cache or the repository.
 3. The current dependency set still accepts them.
 
 **Limit:** rollback is not a guaranteed inverse of install, remove, or update. AUR rebuilds

@@ -14,6 +14,13 @@ import stat
 import tempfile
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate smoke evidence field")
+    return fields
+
+
 def configure():
     dsn = os.environ.get("OMG_SMOKE_SENTRY_DSN", "")
     if not dsn:
@@ -92,7 +99,7 @@ def ensure_failure(distro, case_id, state, evidence_root):
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
                     continue
-                payload = json.loads(stream.read(1024 * 1024 + 1))
+                payload = json.loads(stream.read(1024 * 1024 + 1), object_pairs_hook=unique_fields)
             if not isinstance(payload, list) or len(payload) != 1:
                 continue
             row = payload[0]
@@ -131,7 +138,11 @@ def verify(evidence_root):
         if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 4096:
             print(f"::error::Invalid Sentry delivery receipt: {receipt.name}")
             return 2
-        payload = json.loads(receipt.read_text(encoding="utf-8"))
+        try:
+            payload = json.loads(receipt.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+        except (OSError, ValueError):
+            print(f"::error::Invalid Sentry delivery receipt: {receipt.relative_to(evidence_root).as_posix()}")
+            return 2
         exit_code = payload.get("exit_code") if isinstance(payload, dict) else None
         if isinstance(exit_code, bool) or not isinstance(exit_code, int) or not 0 <= exit_code <= 255:
             print(f"::error::Invalid Sentry delivery status: {receipt.name}")

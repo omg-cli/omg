@@ -12,10 +12,13 @@ const input = {
   patch: [{ path: "src/value.rs", before: "pub const VALUE: u8 = 1;\n", after: "pub const VALUE: u8 = 2;\n" },
     { path: "tests/ai-review-value.rs", before: null, after: "#[test] fn value() { assert_eq!(omg::VALUE, 2); }\n" }],
 };
+
 const result = { verdict: "approved" as const, reason: "The public observable value and literal regression match the stated defect.", findings: [] };
+
 const inference = { result, model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017", readCompletePatch: true, codeExecutions: 1 } satisfies PatchReviewInference;
-const request = (body: unknown = input, token = "secret") => new Request("https://inspector/patch-review", {
-  method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+
+const request = (token = "secret") => new Request("https://inspector/patch-review", {
+  method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(input),
 });
 
 test("independent patch verdict binds the complete exact patch and current head", async () => {
@@ -38,13 +41,20 @@ test("insufficient evidence stays distinct from an approval", async () => {
   const response = await handlePatchReview(request(), { CI_INSPECTOR_TOKEN: "secret" }, async () => ({
     ...inference, result: { ...result, verdict: "insufficient-evidence" },
   }));
+
   expect(response.status).toBe(200);
   expect(admitPatchReview(input, await response.json()).verdict).toBe("insufficient-evidence");
 });
 
 test("patch endpoint refuses unauthenticated inference and forged input digest", async () => {
   let calls = 0;
-  const response = await handlePatchReview(request(input, "wrong"), { CI_INSPECTOR_TOKEN: "secret" }, async () => { calls++; return inference; });
+
+  const response = await handlePatchReview(request("wrong"), { CI_INSPECTOR_TOKEN: "secret" }, async () => {
+    calls++;
+
+    return inference;
+  });
+
   expect(response.status).toBe(401);
   expect(calls).toBe(0);
   const good = await handlePatchReview(request(), { CI_INSPECTOR_TOKEN: "secret" }, async () => inference);

@@ -4,11 +4,24 @@ import { admitCoderResult, coderNoRepairDiagnostic, readCoderNoRepairDiagnostic 
 import { proposalDigest } from "../../scripts/ai-review-publication.mjs";
 import { operationIdentity, parseCodingRequest } from "../../services/ci-coder/src/request.ts";
 import { testAuditProofFixture } from "./fixtures/test-audit-proof.mjs";
+import { codingPolicySha256, instructionManifest } from "../../services/ci-coder/src/instruction-profiles.ts";
+
+test("a legacy full-profile receipt cannot admit an ordinary repair even with a common policy pin", () => {
+    const {request, policy, response} = fixture();
+    response.runtime.profile = "full";
+    response.runtime.instructionSha256 = "f".repeat(64);
+    response.skillsDelivery.profile = "full";
+    response.skillsDelivery.bundleSha256 = "f".repeat(64);
+    response.result.skillBundleSha256 = "f".repeat(64);
+    assert.throws(() => admitCoderResult(response, request, policy), /delivery mismatch/);
+});
 
 test("no-repair diagnostics bind the actual operation and retain only a bounded complete unverified conclusion",()=>{
     const {request}=fixture(),id=operationIdentity(request);
+
     const response={id,status:"done",diagnosisHistory:[{id:"m1",text:["Read source"]},{id:"m2",text:[]},
         {id:"m3",text:["The designated regression path was unavailable."]}]};
+
     assert.deepEqual(coderNoRepairDiagnostic(response,request),{operationId:id,
         scope:"Unverified agent conclusion, not test or repair proof",agentConclusion:"The designated regression path was unavailable.",omissionReason:null});
     assert.throws(()=>coderNoRepairDiagnostic({...response,id:"other"},request));
@@ -23,8 +36,10 @@ test("no-repair diagnostics bind the actual operation and retain only a bounded 
 
 test("unavailable or invalid optional history preserves a completed no-repair outcome without trusting diagnostic bytes",async()=>{
     const {request}=fixture(),id=operationIdentity(request);
+
     const expected={operationId:id,scope:"Unverified agent conclusion, not test or repair proof",agentConclusion:null,
         omissionReason:"Opt-in history unavailable or rejected; no repair produced"};
+
     assert.deepEqual(await readCoderNoRepairDiagnostic(async()=>{throw new Error("Bearer private-fixture-token");},request),expected);
     assert.deepEqual(await readCoderNoRepairDiagnostic(async()=>({id:"wrong",status:"done",diagnosisHistory:[]}),request),expected);
     const response={id,status:"done",diagnosisHistory:[{id:"m1",text:["No supported repair"]}]};
@@ -35,6 +50,7 @@ function auditFixture() {
     const proof = testAuditProofFixture();
     const base = fixture();
     const { proposal } = proof;
+
     const request = parseCodingRequest({
         ...base.request,
         source: {
@@ -54,15 +70,20 @@ function auditFixture() {
             originalBlobSha: proposal.test.originalBlobSha,
         },
     });
+
     const digest = proof.receipt.testAuditReceipt.proposalSha256;
     const id = `cl-42-1-${request.sha}-ta-${digest.slice(0, 16)}`;
     const continuationId = `cv-42-1-${request.sha}-${digest.slice(0, 16)}`;
+
     const response = {
         ...base.response,
         ...request,
+        runtime: { ...base.response.runtime, profile: "repair", instructionSha256: instructionManifest.repair },
+        skillsDelivery: { ...base.response.skillsDelivery, profile: "repair", bundleSha256: instructionManifest.repair },
         id: operationIdentity(request),
         result: {
             ...base.response.result,
+            skillBundleSha256: instructionManifest.repair,
             reads: [{ path: proposal.test.path, start: 1, end: 1 }],
             testAudit: { proposal, proposalSha256: digest },
             verification: { proposalSha256: digest, id, receipt: {} },
@@ -71,7 +92,9 @@ function auditFixture() {
         initialOperation: { operationId: operationIdentity(request), status: "done" },
         continuation: { ...base.response.continuation, operationId: continuationId, parentOperationId: operationIdentity(request), proposalSha256: digest, verificationId: id },
     };
+
     delete response.result.proposal;
+
     return { request, policy: base.policy, response, digest };
 }
 
@@ -83,6 +106,7 @@ test("existing-test audit admission binds the exact audit proposal and only the 
     failed.result.verificationJob.status = "failed";
     failed.result.verificationJob.reason = "audit verifier rejected the fault marker";
     assert.throws(() => admitCoderResult(failed, request, policy), /audit verifier rejected the fault marker/);
+
     for (const mutate of [
         (value) => { value.result.verificationJob.id = "other"; },
         (value) => { value.result.verificationJob.proposalSha256 = "0".repeat(64); },
@@ -123,7 +147,7 @@ function fixture() {
     };
 
     const policy = {
-        bundleSha256: "b".repeat(64),
+        bundleSha256: codingPolicySha256,
         imageDigest: `sha256:${"c".repeat(64)}`,
         verifierRevision: "d".repeat(40),
     };
@@ -143,15 +167,17 @@ function fixture() {
         status: "done",
         runtime: {
             ...policy,
+            profile: "repair",
+            instructionSha256: instructionManifest.repair,
             model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
             reasoningEffort: "low",
         },
-        skillsDelivery: { bundleSha256: policy.bundleSha256, sessionId: "session-1" },
+        skillsDelivery: { profile: "repair", bundleSha256: instructionManifest.repair, sessionId: "session-1" },
         result: {
             calls: 4,
             reads: [{ path: "src/value.rs", start: 1, end: 1 }],
             sessionId: "session-1",
-            skillBundleSha256: policy.bundleSha256,
+            skillBundleSha256: instructionManifest.repair,
             proposal: {
                 proposal,
                 regression: { path: "tests/ci-review-a-1.rs", testName: "value" },
@@ -235,6 +261,7 @@ test("coding admission binds exact server skill delivery, runtime, source and ve
 
 test("coding proposals require the actual completed continuation of the verified original session", () => {
     const { request, policy, response } = fixture();
+
     for (const change of [
         (value) => {
             delete value.continuation;
@@ -277,6 +304,7 @@ test("coding proposals require the actual completed continuation of the verified
         change(changed);
         assert.throws(() => admitCoderResult(changed, request, policy));
     }
+
     const noFinding = structuredClone(response);
     delete noFinding.result.proposal;
     delete noFinding.result.verificationJob;
@@ -299,6 +327,7 @@ test("coding admission surfaces the exact failed verification reason for the act
 
 test("coding admission does not attribute a forged or stale failed job to the active proposal", () => {
     const { request, policy, response } = fixture();
+
     for (const mutate of [
         (value) => {
             value.result.verificationJob.id = "other";

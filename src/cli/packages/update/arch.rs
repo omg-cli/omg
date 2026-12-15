@@ -477,9 +477,22 @@ async fn update_packages(
     modern_ui::print_section("Installing updates");
 
     let history = crate::core::history::HistoryManager::new()?;
-    // The elevated child's store is separate; retain every change for the
-    // invoking user's history and rollback, including delegated official work.
-    let changes = history_changes(&all_updates);
+    // Persist official and AUR phases separately so an AUR failure after
+    // official packages commit never strips rollback history from completed
+    // official updates.
+    let official_updates: Vec<UpdateInfo> = all_updates
+        .iter()
+        .filter(|u| u.repo != "aur")
+        .cloned()
+        .collect();
+    let aur_updates: Vec<UpdateInfo> = all_updates
+        .iter()
+        .filter(|u| u.repo == "aur")
+        .cloned()
+        .collect();
+    let official_changes = history_changes(&official_updates);
+    let aur_changes = history_changes(&aur_updates);
+    let mut official_committed = false;
     let mut installed_count = 0;
     let mut failed_count = 0;
 
@@ -509,6 +522,14 @@ async fn update_packages(
                 modern_ui::finish_success(&pb, "Upgraded", &format!("{official_count} packages"));
             }
             installed_count += official_count;
+            official_committed = true;
+            if !aur_packages.is_empty() {
+                history.finish_operation(
+                    crate::core::history::TransactionType::Update,
+                    official_changes.clone(),
+                    Ok(()),
+                )?;
+            }
         }
 
         if !aur_packages.is_empty() {
@@ -579,9 +600,16 @@ async fn update_packages(
     .await;
 
     crate::core::usage::track_update_result(installed_count, operation_result.is_ok());
+    let final_changes = if official_committed && !aur_updates.is_empty() {
+        aur_changes
+    } else if official_committed {
+        official_changes
+    } else {
+        history_changes(&all_updates)
+    };
     history.finish_operation(
         crate::core::history::TransactionType::Update,
-        changes,
+        final_changes,
         operation_result,
     )
 }

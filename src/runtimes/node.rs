@@ -242,19 +242,35 @@ impl NodeManager {
     }
 
     /// Resolve a partial version request (`20`, `20.1`) to the newest matching
-    /// nodejs.org release. This must happen before any download URL is built;
-    /// the interpolation is exact-string, so an unresolved partial would 404.
+    /// nodejs.org release, falling back to the best matching locally installed
+    /// version when upstream metadata is unreachable (offline selection).
     /// Exact and non-numeric requests pass through unchanged, preserving the
     /// already-installed fast path and the existing not-found UX.
     async fn resolve_requested_version(&self, version: &str) -> Result<String> {
         if !crate::runtimes::common::is_partial_version(version) {
             return Ok(version.to_owned());
         }
-        let available = self.list_available().await?;
-        Ok(crate::runtimes::resolve_version_request(
-            &available_version_names(&available),
-            version,
-        ))
+        match self.list_available().await {
+            Ok(available) => Ok(crate::runtimes::resolve_version_request(
+                &available_version_names(&available),
+                version,
+            )),
+            Err(upstream_err) => {
+                if let Ok(installed) = self.list_installed() {
+                    let matched = crate::runtimes::resolve_version_request(&installed, version);
+                    if matched != version && installed.iter().any(|v| v == &matched) {
+                        tracing::warn!(
+                            requested = version,
+                            selected = %matched,
+                            error = %upstream_err,
+                            "Upstream Node.js index unavailable; using best locally installed match"
+                        );
+                        return Ok(matched);
+                    }
+                }
+                Err(upstream_err)
+            }
+        }
     }
 
     /// Authenticate the publisher before selecting its exact archive checksum.

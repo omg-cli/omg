@@ -356,13 +356,21 @@ impl ErlangManager {
         Ok(super::resolve_version_request(&names, version))
     }
 
-    /// Find the index checksum for one resolved version.
-    async fn checksum_for_version(&self, version: &str) -> Result<String> {
+    /// Resolve one publisher entry (canonical version + checksum) for a requested version.
+    /// Accepts both exact matches and trailing-`.0` aliases (`28.2.0` ↔ `28.2`) so
+    /// checksum lookup and tarball URL construction always refer to the same row.
+    async fn release_entry_for_version(&self, version: &str) -> Result<OtpVersion> {
         let available = self.list_available().await?;
+        let target_upstream = upstream_version(version);
         available
-            .into_iter()
+            .iter()
             .find(|candidate| candidate.version == version)
-            .map(|candidate| candidate.checksum)
+            .or_else(|| {
+                available
+                    .iter()
+                    .find(|candidate| upstream_version(&candidate.version) == target_upstream)
+            })
+            .cloned()
             .with_context(|| {
                 format!(
                     "Version {version} not found for Erlang/OTP. Check available versions with: omg list erlang --available"
@@ -391,8 +399,9 @@ impl ErlangManager {
             style::caution(&version)
         );
 
-        let checksum = self.checksum_for_version(&version).await?;
-        let url = tarball_url(&version)?;
+        let entry = self.release_entry_for_version(&version).await?;
+        let checksum = entry.checksum;
+        let url = tarball_url(&entry.version)?;
         let filename = url
             .rsplit('/')
             .next()
@@ -562,28 +571,7 @@ fn cleanup_broken_install(version_dir: &Path) {
     }
 }
 
-/// Ensure the installed `erl` is executable (tarballs may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("Erlang/OTP installs are unsupported on this platform")
-}
+use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {

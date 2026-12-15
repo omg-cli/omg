@@ -41,9 +41,9 @@ if [[ -n "${OMG_SMOKE_RUN_ID+x}${OMG_SMOKE_SOURCE_SHA+x}${OMG_SMOKE_RUN_ATTEMPT+
   }
 fi
 
-failures="$(jq -ce '
+failures="$(jq -cse '
   def identifier: type == "string" and test("^[a-z0-9][a-z0-9-]{0,127}$");
-  if type != "array" then error("results must be an array") else . end |
+  if length == 1 and (.[0] | type == "array") then .[0] else error("expected one results array") end |
   if length > 10000 then error("too many results") else . end |
   if all(.[];
     (.case_id | identifier) and
@@ -72,16 +72,16 @@ printf 'Sentry sending event %s for run %s\n' "$event_id" "$run_id"
 http_code="$({
   jq -cn --arg id "$event_id" '{event_id:$id,dsn:env.OMG_SMOKE_SENTRY_DSN}'
   printf '{"type":"event"}\n'
-  jq -cn --arg id "$event_id" --arg release "$release" --arg run_id "$run_id" \
+  jq -c --arg id "$event_id" --arg release "$release" --arg run_id "$run_id" \
     --arg source_sha "$source_sha" --arg run_attempt "$run_attempt" \
-    --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson failures "$failures" \
+    --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg environment "$environment" \
-    '{event_id:$id,timestamp:$timestamp,platform:"other",level:"error",logger:"omg-smoke",
+    '. as $failures | {event_id:$id,timestamp:$timestamp,platform:"other",level:"error",logger:"omg-smoke",
       environment:$environment,release:$release,message:"OMG release smoke run has failures",
       fingerprint:["omg-smoke",$release,($failures | map(.distro+":"+.case_id+":"+.result) | sort | join(","))],
       tags:({run_id:$run_id,reporter:"post-run"} +
         if $source_sha == "" then {} else {source_sha:$source_sha,run_attempt:$run_attempt} end),
-      extra:{failures:$failures}}'
+      extra:{failures:$failures}}' <<< "$failures"
 } | curl --silent --show-error --connect-timeout 3 --max-time 8 --proto '=https' \
   -H 'Content-Type: application/x-sentry-envelope' --data-binary @- \
   --output /dev/null --write-out '%{http_code}' "$endpoint")" || {

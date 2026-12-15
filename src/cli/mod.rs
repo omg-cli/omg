@@ -29,15 +29,7 @@ pub mod modern_ui;
 pub mod new;
 pub mod outdated;
 pub mod packages;
-/// Progress-lane UI toolkit. Its API only has callers under package-backend
-/// features, so backend-less combos would flag every lane constructor as
-/// dead code; silence exactly that case instead of sprinkling per-item
-/// gates (or per-item allows) across the module. Backend combos lint this
-/// module normally.
-#[cfg_attr(
-    not(any(feature = "arch", feature = "debian", feature = "debian-pure")),
-    allow(dead_code)
-)]
+/// Progress-lane UI toolkit.
 pub(crate) mod progress;
 pub mod run;
 pub mod runtimes;
@@ -61,7 +53,7 @@ pub use args::AccountCommands;
 pub use args::{
     AuditCommands, CiCommands, Cli, Commands, ComplianceFramework, ConfigCommands,
     ContainerCommands, EnterpriseCommands, EnterprisePolicyCommands, EnterpriseReportType,
-    EnvCommands, FleetCommands, GoldenPathCommands, HooksCommands, MigrateCommands,
+    EnvCommands, FleetCommands, GoldenPathCommands, HookShellKind, HooksCommands, MigrateCommands,
     PrivacyCommands, ShellKind, SlsaCertificateIdentity, SnapshotCommands, TeamCommands,
     TeamRoleCommands, ToolCommands, TransactionTypeFilter, WorkspaceCommands,
 };

@@ -118,54 +118,6 @@ pub(super) fn validate_native_packages_with_limit(lists: &Path, limit: u64) -> R
     Ok(())
 }
 
-fn parse_minimal_package_info(paragraph: &str, expected_name: &str) -> Option<(String, String)> {
-    let mut name_matches = false;
-    let mut version = String::new();
-    let mut description = String::new();
-    let mut collecting_description = false;
-
-    for line in paragraph.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            if collecting_description {
-                if !description.is_empty() {
-                    description.push('\n');
-                }
-                description.push_str(line.trim_start());
-            }
-            continue;
-        }
-
-        let Some(colon_pos) = memchr::memchr(b':', line.as_bytes()) else {
-            continue;
-        };
-
-        collecting_description = false;
-        let key = &line[..colon_pos];
-        let value = line[colon_pos + 1..].trim_start();
-
-        match key.as_bytes() {
-            b"Package" => {
-                if value != expected_name {
-                    return None;
-                }
-                name_matches = true;
-            }
-            b"Version" => version = value.to_string(),
-            b"Description" => {
-                description = value.to_string();
-                collecting_description = true;
-            }
-            _ => {}
-        }
-    }
-
-    if name_matches && !version.is_empty() {
-        Some((version, description))
-    } else {
-        None
-    }
-}
-
 pub(super) fn extract_component_from_path(path: &Path) -> String {
     let filename = path
         .file_name()
@@ -233,6 +185,8 @@ pub(super) fn find_info_from_apt_lists_fast(name: &str) -> Result<Option<Package
         return Ok(None);
     };
 
+    let mut best: Option<DebianPackage> = None;
+
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
@@ -251,44 +205,63 @@ pub(super) fn find_info_from_apt_lists_fast(name: &str) -> Result<Option<Package
             continue;
         };
         let bytes = content.as_bytes();
+        let component = extract_component_from_path(&path);
+        let suite = extract_suite_from_path(&path);
+        let source_key = extract_source_key_from_path(&path);
 
-        let match_pos = if bytes.starts_with(start_pattern.as_bytes()) {
-            Some(0usize)
-        } else {
-            memmem::find(bytes, mid_pattern.as_bytes()).map(|pos| pos + 1)
-        };
+        let mut search_offset = 0usize;
+        while search_offset < bytes.len() {
+            let match_pos = if search_offset == 0 && bytes.starts_with(start_pattern.as_bytes()) {
+                Some(0usize)
+            } else {
+                memmem::find(&bytes[search_offset..], mid_pattern.as_bytes())
+                    .map(|rel| search_offset + rel + 1)
+            };
 
-        let Some(match_pos) = match_pos else {
-            continue;
-        };
-
-        let mut paragraph_start = match_pos;
-        while paragraph_start >= 2 {
-            if bytes[paragraph_start - 2] == b'\n' && bytes[paragraph_start - 1] == b'\n' {
+            let Some(match_pos) = match_pos else {
                 break;
+            };
+
+            let mut paragraph_start = match_pos;
+            while paragraph_start >= 2 {
+                if bytes[paragraph_start - 2] == b'\n' && bytes[paragraph_start - 1] == b'\n' {
+                    break;
+                }
+                paragraph_start -= 1;
             }
-            paragraph_start -= 1;
-        }
-        if paragraph_start < 2 {
-            paragraph_start = 0;
-        }
+            if paragraph_start < 2 {
+                paragraph_start = 0;
+            }
 
-        let paragraph_end =
-            memmem::find(&bytes[match_pos..], b"\n\n").map_or(bytes.len(), |rel| match_pos + rel);
+            let paragraph_end = memmem::find(&bytes[match_pos..], b"\n\n")
+                .map_or(bytes.len(), |rel| match_pos + rel);
 
-        let paragraph = &content[paragraph_start..paragraph_end];
-        if let Some((version, description)) = parse_minimal_package_info(paragraph, name) {
-            return Ok(Some(Package {
-                name: name.to_string(),
-                version: parse_version_or_zero(&version),
-                description,
-                source: PackageSource::Official,
-                installed: is_installed_fast(name)?,
-            }));
+            let paragraph = &content[paragraph_start..paragraph_end];
+            if let Ok(candidate) = parse_paragraph_str(paragraph, &component, &suite, &source_key)
+                && candidate.name == name
+            {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|existing| super::is_better_name_candidate(&candidate, existing));
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+
+            search_offset = paragraph_end.saturating_add(1);
         }
     }
 
-    Ok(None)
+    match best {
+        Some(pkg) => Ok(Some(Package {
+            name: pkg.name,
+            version: parse_version_or_zero(&pkg.version),
+            description: pkg.description,
+            source: PackageSource::Official,
+            installed: is_installed_fast(name)?,
+        })),
+        None => Ok(None),
+    }
 }
 
 fn append_dependencies(value: &str, dependencies: &mut Vec<String>) {
@@ -356,9 +329,13 @@ pub(super) fn parse_paragraph_str(
             b"Section" => section = value.to_string(),
             b"Priority" => priority = value.to_string(),
             b"Installed-Size" => {
-                installed_size = value
+                // Debian `Packages` records `Installed-Size` in KiB; normalize to bytes at ingestion.
+                let kib: u64 = value
                     .parse()
                     .with_context(|| format!("Invalid Installed-Size value: {value}"))?;
+                installed_size = kib
+                    .checked_mul(1024)
+                    .with_context(|| format!("Installed-Size overflow: {value}"))?;
             }
             b"Maintainer" => maintainer = value.to_string(),
             b"Architecture" => architecture = value.to_string(),

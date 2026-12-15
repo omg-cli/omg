@@ -51,38 +51,19 @@ fn rank_display_packages(
 fn group_langpacks(query: &str, packages: Vec<DisplayPackage>) -> Vec<DisplayPackage> {
     let query_lower = query.to_lowercase();
     let mut grouped: Vec<DisplayPackage> = Vec::with_capacity(packages.len());
-    let mut pending: Option<(String, DisplayPackage)> = None;
-    let flush = |grouped: &mut Vec<DisplayPackage>,
-                 pending: &mut Option<(String, DisplayPackage)>| {
-        if let Some((_, first)) = pending.take() {
-            grouped.push(first);
-        }
-    };
+    let mut positions = std::collections::HashMap::<String, usize>::new();
     for pkg in packages {
-        // The user named this exact pack: leave its row alone.
-        if pkg.name.to_lowercase() == query_lower {
-            flush(&mut grouped, &mut pending);
-            grouped.push(pkg);
-            continue;
-        }
-        let base = group_base(&pkg.name).map(str::to_string);
-        let matches = match (&pending, &base) {
-            (Some((pending_base, _)), Some(base)) => pending_base == base,
-            _ => false,
-        };
-        if matches {
-            if let Some((_, first)) = pending.as_mut() {
-                first.extra_language_packs += 1;
+        if let Some(base) = group_base(&pkg.name)
+            && pkg.name.to_lowercase() != query_lower
+        {
+            if let Some(&position) = positions.get(base) {
+                grouped[position].extra_language_packs += 1;
+                continue;
             }
-            continue;
+            positions.insert(base.to_owned(), grouped.len());
         }
-        flush(&mut grouped, &mut pending);
-        match base {
-            Some(base) => pending = Some((base, pkg)),
-            None => grouped.push(pkg),
-        }
+        grouped.push(pkg);
     }
-    flush(&mut grouped, &mut pending);
     grouped
 }
 
@@ -916,6 +897,23 @@ mod tests {
             format!("{name} (+2 language packs) 1 (Official)")
         );
         assert!(format_package(&grouped[1]).contains(&format!("{name} (+2 language packs)")));
+    }
+
+    #[test]
+    fn language_pack_groups_survive_interleaved_search_ranks() {
+        let mut packages = vec![
+            display("firefox-i18n-fr"),
+            display("thunderbird-i18n-fr"),
+            display("firefox-i18n-fur"),
+            display("thunderbird-i18n-fur"),
+        ];
+        rank_display_packages("fr", &mut packages, SearchNameKind::Literal);
+        let grouped = group_langpacks("fr", packages);
+        let rows: Vec<_> = grouped
+            .iter()
+            .map(|pkg| (pkg.name.as_str(), pkg.extra_language_packs))
+            .collect();
+        assert_eq!(rows, [("firefox-i18n-fr", 1), ("thunderbird-i18n-fr", 1)]);
     }
 
     #[test]

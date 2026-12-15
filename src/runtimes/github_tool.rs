@@ -610,17 +610,27 @@ impl GenericToolManager {
         kind: ArchiveKind,
         staging: tempfile::TempDir,
     ) -> Result<tempfile::TempDir> {
+        if kind == ArchiveKind::BareBinary {
+            let bin_dir = staging.path().join("bin");
+            fs::create_dir_all(&bin_dir)?;
+            let dest = bin_dir.join(self.spec.binary);
+            fs::copy(download_path, &dest).with_context(|| {
+                format!("Failed to stage downloaded binary: {}", dest.display())
+            })?;
+            make_executable(&dest)?;
+            return Ok(staging);
+        }
+        self.extract_and_link(download_path, kind, staging).await
+    }
+
+    /// Extract once and link the discovered binary into `staging/bin`.
+    async fn extract_and_link(
+        &self,
+        download_path: &Path,
+        kind: ArchiveKind,
+        staging: tempfile::TempDir,
+    ) -> Result<tempfile::TempDir> {
         let staging = match kind {
-            ArchiveKind::BareBinary => {
-                let bin_dir = staging.path().join("bin");
-                fs::create_dir_all(&bin_dir)?;
-                let dest = bin_dir.join(self.spec.binary);
-                fs::copy(download_path, &dest).with_context(|| {
-                    format!("Failed to stage downloaded binary: {}", dest.display())
-                })?;
-                make_executable(&dest)?;
-                return Ok(staging);
-            }
             ArchiveKind::TarGz => {
                 super::common::extract_tar_gz_staged(download_path, staging, 0).await?
             }
@@ -630,6 +640,7 @@ impl GenericToolManager {
             ArchiveKind::TarXz => {
                 super::common::extract_tar_xz_staged(download_path, staging, 0).await?
             }
+            ArchiveKind::BareBinary => staging,
         };
         let found = self.find_binary(staging.path()).with_context(|| {
             format!(

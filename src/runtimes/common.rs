@@ -467,30 +467,6 @@ where
     .await
 }
 
-#[cfg(test)]
-async fn stream_runtime_download_to_temp_with_low_speed<D, F, Fut>(
-    host: &str,
-    request: F,
-    dest: &Path,
-    heartbeat_period: std::time::Duration,
-    low_speed_min_bytes: u64,
-) -> Result<(tempfile::TempPath, String)>
-where
-    D: Digest + Default,
-    F: FnMut(Option<ResumeRequest>) -> Fut,
-    Fut: std::future::Future<Output = Result<reqwest::Response>>,
-{
-    stream_runtime_download_to_temp_with_limits::<D, F, Fut>(
-        host,
-        request,
-        dest,
-        heartbeat_period,
-        low_speed_min_bytes,
-        DOWNLOAD_OVERALL_TIMEOUT,
-    )
-    .await
-}
-
 async fn stream_runtime_download_to_temp_with_limits<D, F, Fut>(
     host: &str,
     mut request: F,
@@ -1127,9 +1103,6 @@ fn extract_tar_entries<R: std::io::Read>(
     create_archive_links(pending_links, dest_dir)
 }
 
-/// Synchronously extract selected entries from a .tar.gz component archive
-/// with a bounded decompression budget.
-///
 struct ExtractTaskGuard(Option<ProgressTask>);
 
 impl ExtractTaskGuard {
@@ -1156,6 +1129,9 @@ impl Drop for ExtractTaskGuard {
     }
 }
 
+/// Synchronously extract selected entries from a .tar.gz component archive
+/// with a bounded decompression budget.
+///
 /// Also backs whole-runtime extraction: [`extract_tar_gz`] calls this with the
 /// default strip selector and [`MAX_DECOMPRESSED_BYTES`].
 pub(crate) fn extract_component_tar_gz(
@@ -1235,7 +1211,7 @@ pub(crate) async fn extract_tar_gz_staged(
     .await
 }
 
-/// Owned-staging counterpart to [`extract_tar_gz_with_budget`].
+/// Extract into owned staging with an explicit decompression budget.
 pub(crate) async fn extract_tar_gz_staged_with_budget(
     archive_path: &Path,
     staging: tempfile::TempDir,
@@ -1292,7 +1268,7 @@ fn archive_identity(archive_path: &Path) -> (u64, String) {
 /// The bounded output is kept in a same-filesystem temporary file: a valid
 /// archive never needs its whole decompressed tar payload on the heap, and an
 /// over-budget archive aborts before any output is published. Also backs
-/// whole-runtime extraction: [`extract_tar_xz`] calls this with the default
+/// whole-runtime extraction: [`extract_tar_xz_staged`] calls this with the default
 /// strip selector and [`MAX_DECOMPRESSED_BYTES`].
 pub(crate) fn extract_component_tar_xz(
     archive_path: &Path,
@@ -1421,14 +1397,19 @@ fn extract_zip_sync(archive_path: &Path, dest_dir: &Path, strip_components: usiz
         if file.is_dir() {
             fs::create_dir_all(&dest_path)?;
         } else {
-            fs::create_dir_all(dest_path.parent().unwrap_or(dest_dir))?;
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
             anyhow::ensure!(
                 file.size() <= remaining_budget,
                 "decompressed ZIP data exceeds the maximum supported size of {MAX_DECOMPRESSED_BYTES} bytes"
             );
             let mut outfile = File::create(&dest_path)?;
-            copy_with_budget(&mut file, &mut outfile, &mut remaining_budget)
-                .context("Runtime ZIP exceeded decompression budget")?;
+            if let Err(error) = copy_with_budget(&mut file, &mut outfile, &mut remaining_budget) {
+                drop(outfile);
+                let _ = fs::remove_file(&dest_path);
+                return Err(error).context("Runtime ZIP exceeded decompression budget");
+            }
 
             // Preserve ordinary permission bits on Unix; never restore
             // setuid, setgid, or sticky bits from an untrusted archive.
@@ -1894,6 +1875,67 @@ fn has_legacy_runtime_launcher(version_dir: &Path) -> bool {
         })
 }
 
+/// Shared version/prerelease record for runtimes whose upstream release list
+/// only carries a version string and a prerelease flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseVersion {
+    pub(crate) version: String,
+    pub(crate) prerelease: bool,
+}
+
+/// Pick the newest non-prerelease version, so `latest` never pins an RC.
+pub(crate) fn pick_latest_stable_release(versions: Vec<ReleaseVersion>) -> Option<String> {
+    versions
+        .into_iter()
+        .find(|version| !version.prerelease)
+        .map(|version| version.version)
+}
+
+/// Flatten releases into stable version numbers for partial resolution.
+pub(crate) fn stable_release_names(versions: &[ReleaseVersion]) -> Vec<String> {
+    versions
+        .iter()
+        .filter(|version| !version.prerelease)
+        .map(|version| version.version.clone())
+        .collect()
+}
+
+/// Ensure a staged runtime binary is executable (archives may drop mode bits).
+#[cfg(unix)]
+pub(crate) fn make_staged_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut permissions = fs::metadata(path)
+        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
+        .permissions();
+    permissions.set_mode(permissions.mode() | 0o755);
+    fs::set_permissions(path, permissions).with_context(|| {
+        format!(
+            "Failed to mark staged binary executable: {}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn make_staged_executable(_path: &Path) -> Result<()> {
+    anyhow::bail!("Runtime installs are unsupported on this platform")
+}
+
+/// True when `version_dir` is a real (non-symlink) directory carrying OMG's
+/// pending-install marker (and no completed install marker), left behind by an
+/// interrupted post-setup step. Safe to reclaim only while holding the install
+/// or mutation lease.
+pub(super) fn is_recoverable_pending_install_dir(version_dir: &Path) -> bool {
+    fs::symlink_metadata(version_dir).is_ok_and(|metadata| metadata.is_dir())
+        && fs::symlink_metadata(version_dir.join(INSTALL_PENDING_MARKER))
+            .is_ok_and(|metadata| metadata.is_file())
+        && matches!(
+            fs::symlink_metadata(version_dir.join(INSTALL_MARKER)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
+}
+
 pub(super) fn blocked_install_destination(version_dir: &Path) -> String {
     format!(
         "Runtime path {} was left untouched. Inspect it and, if you own it, move it aside before retrying the install",
@@ -1905,6 +1947,15 @@ pub(super) fn require_unoccupied_install_destination(version_dir: &Path) -> Resu
     match fs::symlink_metadata(version_dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| blocked_install_destination(version_dir)),
+        Ok(_) if is_recoverable_pending_install_dir(version_dir) => {
+            fs::remove_dir_all(version_dir).with_context(|| {
+                format!(
+                    "Failed to clean up interrupted runtime installation: {}",
+                    version_dir.display()
+                )
+            })?;
+            Ok(())
+        }
         Ok(_) => anyhow::bail!("{}", blocked_install_destination(version_dir)),
     }
 }
@@ -2095,7 +2146,7 @@ pub(crate) fn uninstall_version_with_lease(
     // is_valid_version_dir rejects symlinks, so the removal below cannot
     // escape the versions tree through a linked version path.
     let version_dir = versions_dir.join(version);
-    if !is_valid_version_dir(&version_dir) {
+    if !is_valid_version_dir(&version_dir) && !is_recoverable_pending_install_dir(&version_dir) {
         if fs::symlink_metadata(&version_dir).is_ok() {
             anyhow::bail!(
                 "Version {version} is not installed; nothing to remove. {}",
@@ -2510,6 +2561,7 @@ macro_rules! impl_runtime_common {
             }
 
             /// Get the currently active version
+            #[cfg(test)]
             #[must_use]
             pub fn current_version(&self) -> Option<String> {
                 $crate::runtimes::common::get_current_version(&self.versions_dir)
@@ -2863,7 +2915,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let dest = directory.path().join("go.tar.gz");
-        let (temporary, digest) = stream_runtime_download_to_temp_with_low_speed::<Sha256, _, _>(
+        let (temporary, digest) = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
             "go.dev",
             |resume| {
                 let client = client.clone();
@@ -2881,6 +2933,7 @@ mod tests {
             &dest,
             std::time::Duration::from_millis(80),
             64,
+            DOWNLOAD_OVERALL_TIMEOUT,
         )
         .await?;
         server.await??;
@@ -6059,7 +6112,6 @@ mod entry_budget_tests {
         let staging = extract_zip_staged(&zip_path, staging, Some(Path::new("bin")), 0).await?;
         assert_eq!(fs::read(staging.path().join("bin/tool"))?, b"zip-tool");
         drop(staging);
-
         // Cancelled future transfers TempDir ownership to spawn_blocking so
         // cleanup happens cleanly after the blocking task exits with no orphan.
         let staging = begin_staged_install(versions.path())?;
@@ -6069,8 +6121,17 @@ mod entry_budget_tests {
             extract_tar_gz_staged(&archive_path, staging, 1),
         )
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!staged_path.exists());
+        for _ in 0..500 {
+            if !staged_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !staged_path.exists(),
+            "cancelled staged extraction must not leak {}",
+            staged_path.display()
+        );
         Ok(())
     }
 

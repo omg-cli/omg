@@ -79,93 +79,78 @@ fn block_on_live<T: Send>(
 }
 
 #[cfg(feature = "arch")]
-pub fn search_sync(query: &str) -> anyhow::Result<Vec<SyncPackage>> {
-    let backend = resolve_backend()?;
-    if backend == Backend::Mock {
-        let pm = get_package_manager()?;
-        let results = futures::executor::block_on(pm.search(query))?;
-        return Ok(results
-            .into_iter()
-            .map(|p| SyncPackage {
-                name: p.name,
-                version: p.version,
-                description: p.description,
-                repo: "official".to_string(),
-                download_size: 0,
-                installed: p.installed,
-            })
-            .collect());
+fn package_to_sync_package(pkg: crate::core::Package) -> SyncPackage {
+    SyncPackage {
+        name: pkg.name,
+        version: pkg.version,
+        description: pkg.description,
+        repo: "official".to_string(),
+        download_size: 0,
+        installed: pkg.installed,
     }
-    if matches!(backend, Backend::Fedora | Backend::MacOS) {
-        let manager = get_package_manager()?;
-        let results = block_on_live(manager.search(query))?;
-        return Ok(results
-            .into_iter()
-            .map(|pkg| SyncPackage {
-                name: pkg.name,
-                version: pkg.version,
-                description: pkg.description,
-                repo: "official".to_string(),
-                download_size: 0,
-                installed: pkg.installed,
-            })
-            .collect());
-    }
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        #[cfg(feature = "debian")]
-        if !crate::core::paths::test_mode() {
-            return apt::search_sync(query);
-        }
-        return Ok(debian_db::search_fast(query)?
-            .into_iter()
-            .map(|pkg| SyncPackage {
-                name: pkg.name,
-                version: pkg.version,
-                description: pkg.description,
-                repo: "official".to_string(),
-                download_size: 0,
-                installed: pkg.installed,
-            })
-            .collect());
-    }
+}
 
-    alpm_direct::search_sync(query)
+#[cfg(feature = "arch")]
+pub fn search_sync(query: &str) -> anyhow::Result<Vec<SyncPackage>> {
+    match resolve_backend()? {
+        Backend::Mock => {
+            let pm = get_package_manager()?;
+            let results = futures::executor::block_on(pm.search(query))?;
+            Ok(results.into_iter().map(package_to_sync_package).collect())
+        }
+        Backend::Fedora | Backend::MacOS => {
+            let manager = get_package_manager()?;
+            let results = block_on_live(manager.search(query))?;
+            Ok(results.into_iter().map(package_to_sync_package).collect())
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                apt::search_sync(query)
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled in this build")
+            }
+        }
+        Backend::Arch => alpm_direct::search_sync(query),
+    }
 }
 
 pub fn list_explicit_fast() -> anyhow::Result<Vec<String>> {
-    let backend = resolve_backend()?;
-    if crate::core::paths::test_mode() {
-        let pm = get_package_manager()?;
-        return futures::executor::block_on(pm.list_explicit());
+    match resolve_backend()? {
+        Backend::Mock => {
+            let pm = get_package_manager()?;
+            futures::executor::block_on(pm.list_explicit())
+        }
+        Backend::Fedora | Backend::MacOS => {
+            let manager = get_package_manager()?;
+            block_on_live(manager.list_explicit())
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                debian_db::list_explicit_fast()
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled in this build")
+            }
+        }
+        Backend::Arch => {
+            #[cfg(feature = "arch")]
+            {
+                alpm_direct::list_explicit_fast()
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("Arch package backend is not enabled in this build")
+            }
+        }
     }
-
-    if matches!(backend, Backend::Fedora | Backend::MacOS) {
-        let manager = get_package_manager()?;
-        return block_on_live(manager.list_explicit());
-    }
-
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return debian_db::list_explicit_fast();
-    }
-
-    #[cfg(feature = "arch")]
-    {
-        alpm_direct::list_explicit_fast()
-    }
-
-    #[cfg(all(
-        not(feature = "arch"),
-        any(feature = "debian", feature = "debian-pure")
-    ))]
-    return debian_db::list_explicit_fast();
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-    anyhow::bail!("No package manager backend enabled")
 }
 
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
+#[cfg(feature = "debian")]
 fn local_packages_from_debian_db() -> anyhow::Result<Vec<LocalPackage>> {
     Ok(debian_db::list_installed_fast()?
         .into_iter()
@@ -185,148 +170,111 @@ fn local_packages_from_debian_db() -> anyhow::Result<Vec<LocalPackage>> {
 }
 
 pub fn list_installed_fast() -> anyhow::Result<Vec<LocalPackage>> {
-    let backend = resolve_backend()?;
-    if crate::core::paths::test_mode() {
-        let manager = get_package_manager()?;
-        return futures::executor::block_on(manager.list_installed()).map(|packages| {
-            packages
-                .into_iter()
-                .map(|package| LocalPackage {
-                    name: package.name,
-                    version: package.version,
-                    description: package.description,
-                    install_size: 0,
-                    reason: "explicit",
-                    licenses: Vec::new(),
-                })
-                .collect()
-        });
+    match resolve_backend()? {
+        Backend::Mock => {
+            let manager = get_package_manager()?;
+            futures::executor::block_on(manager.list_installed()).map(|packages| {
+                packages
+                    .into_iter()
+                    .map(|package| LocalPackage {
+                        name: package.name,
+                        version: package.version,
+                        description: package.description,
+                        install_size: 0,
+                        reason: "explicit",
+                        licenses: Vec::new(),
+                    })
+                    .collect()
+            })
+        }
+        Backend::Fedora | Backend::MacOS => {
+            let manager = get_package_manager()?;
+            block_on_live(manager.list_installed()).map(|packages| {
+                packages
+                    .into_iter()
+                    .map(|package| LocalPackage {
+                        name: package.name,
+                        version: package.version,
+                        description: package.description,
+                        install_size: 0,
+                        reason: "unknown",
+                        licenses: Vec::new(),
+                    })
+                    .collect()
+            })
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                local_packages_from_debian_db()
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled in this build")
+            }
+        }
+        Backend::Arch => {
+            #[cfg(feature = "arch")]
+            {
+                alpm_direct::list_installed_fast()
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("Arch package backend is not enabled in this build")
+            }
+        }
     }
-
-    if matches!(backend, Backend::Fedora | Backend::MacOS) {
-        let manager = get_package_manager()?;
-        return block_on_live(manager.list_installed()).map(|packages| {
-            packages
-                .into_iter()
-                .map(|package| LocalPackage {
-                    name: package.name,
-                    version: package.version,
-                    description: package.description,
-                    install_size: 0,
-                    reason: "unknown",
-                    licenses: Vec::new(),
-                })
-                .collect()
-        });
-    }
-
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return local_packages_from_debian_db();
-    }
-
-    #[cfg(feature = "arch")]
-    return alpm_direct::list_installed_fast();
-
-    #[cfg(all(
-        not(feature = "arch"),
-        any(feature = "debian", feature = "debian-pure")
-    ))]
-    return local_packages_from_debian_db();
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-    anyhow::bail!("No package manager backend enabled")
 }
 
 pub fn is_installed_fast(name: &str) -> anyhow::Result<bool> {
-    let backend = resolve_backend()?;
-    if crate::core::paths::test_mode() {
-        let manager = get_package_manager()?;
-        return futures::executor::block_on(manager.is_installed(name));
+    match resolve_backend()? {
+        Backend::Mock => {
+            let manager = get_package_manager()?;
+            futures::executor::block_on(manager.is_installed(name))
+        }
+        Backend::MacOS => {
+            let manager = get_package_manager()?;
+            block_on_live(manager.is_installed(name))
+        }
+        Backend::Fedora => {
+            #[cfg(feature = "fedora")]
+            {
+                dnf::DnfPackageManager::new().is_installed_fast(name)
+            }
+            #[cfg(not(feature = "fedora"))]
+            {
+                anyhow::bail!("Fedora package backend is not enabled to query {name}")
+            }
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                debian_db::is_installed_fast(name)
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled to query {name}")
+            }
+        }
+        Backend::Arch => {
+            #[cfg(feature = "arch")]
+            {
+                alpm_direct::is_installed_fast(name)
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("Arch package backend is not enabled to query {name}")
+            }
+        }
     }
-
-    if matches!(backend, Backend::MacOS) {
-        let manager = get_package_manager()?;
-        return block_on_live(manager.is_installed(name));
-    }
-
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return debian_db::is_installed_fast(name);
-    }
-
-    #[cfg(feature = "fedora")]
-    if matches!(
-        crate::core::env::distro::detect_distro(),
-        crate::core::env::distro::Distro::Fedora
-    ) {
-        return dnf::DnfPackageManager::new().is_installed_fast(name);
-    }
-
-    #[cfg(feature = "arch")]
-    return alpm_direct::is_installed_fast(name);
-
-    #[cfg(all(
-        not(feature = "arch"),
-        any(feature = "debian", feature = "debian-pure")
-    ))]
-    return debian_db::is_installed_fast(name);
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-    anyhow::bail!("No package manager backend enabled to query {name}")
-}
-
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn package_info_from_debian_db(name: &str) -> anyhow::Result<Option<types::PackageInfo>> {
-    Ok(
-        debian_db::get_info_fast(name)?.map(|pkg| types::PackageInfo {
-            name: pkg.name,
-            version: pkg.version,
-            description: pkg.description,
-            url: None,
-            size: 0,
-            install_size: None,
-            download_size: None,
-            repo: if pkg.installed {
-                "local".to_string()
-            } else {
-                "official".to_string()
-            },
-            depends: Vec::new(),
-            licenses: Vec::new(),
-            installed: pkg.installed,
-        }),
-    )
 }
 
 pub fn get_package_info(name: &str) -> anyhow::Result<Option<types::PackageInfo>> {
-    let backend = resolve_backend()?;
-    if crate::core::paths::test_mode() {
-        let manager = get_package_manager()?;
-        let package = futures::executor::block_on(manager.info(name))?;
-        return Ok(package.map(|package| types::PackageInfo {
-            name: package.name,
-            version: package.version,
-            description: package.description,
-            url: None,
-            size: 0,
-            install_size: None,
-            download_size: None,
-            repo: match package.source {
-                crate::core::PackageSource::Official => "official",
-                crate::core::PackageSource::Aur => "aur",
-            }
-            .to_string(),
-            depends: Vec::new(),
-            licenses: Vec::new(),
-            installed: package.installed,
-        }));
-    }
-
-    if matches!(backend, Backend::Fedora | Backend::MacOS) {
-        let manager = get_package_manager()?;
-        return block_on_live(manager.info(name)).map(|package| {
-            package.map(|package| types::PackageInfo {
+    match resolve_backend()? {
+        Backend::Mock => {
+            let manager = get_package_manager()?;
+            let package = futures::executor::block_on(manager.info(name))?;
+            Ok(package.map(|package| types::PackageInfo {
                 name: package.name,
                 version: package.version,
                 description: package.description,
@@ -334,74 +282,97 @@ pub fn get_package_info(name: &str) -> anyhow::Result<Option<types::PackageInfo>
                 size: 0,
                 install_size: None,
                 download_size: None,
-                repo: "official".to_string(),
+                repo: match package.source {
+                    crate::core::PackageSource::Official => "official",
+                    crate::core::PackageSource::Aur => "aur",
+                }
+                .to_string(),
                 depends: Vec::new(),
                 licenses: Vec::new(),
                 installed: package.installed,
-            })
-        });
-    }
-
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        #[cfg(feature = "debian")]
-        if !crate::core::paths::test_mode() {
-            return apt::get_sync_pkg_info(name);
+            }))
         }
-        return package_info_from_debian_db(name);
+        Backend::Fedora | Backend::MacOS => {
+            let manager = get_package_manager()?;
+            block_on_live(manager.info(name)).map(|package| {
+                package.map(|package| types::PackageInfo {
+                    name: package.name,
+                    version: package.version,
+                    description: package.description,
+                    url: None,
+                    size: 0,
+                    install_size: None,
+                    download_size: None,
+                    repo: "official".to_string(),
+                    depends: Vec::new(),
+                    licenses: Vec::new(),
+                    installed: package.installed,
+                })
+            })
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                apt::get_sync_pkg_info(name)
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled to query {name}")
+            }
+        }
+        Backend::Arch => {
+            #[cfg(feature = "arch")]
+            {
+                alpm_direct::get_package_info(name)
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("Arch package backend is not enabled to query {name}")
+            }
+        }
     }
-
-    #[cfg(feature = "arch")]
-    return alpm_direct::get_package_info(name);
-
-    #[cfg(all(
-        not(feature = "arch"),
-        any(feature = "debian", feature = "debian-pure")
-    ))]
-    {
-        #[cfg(feature = "debian")]
-        return apt::get_sync_pkg_info(name);
-        #[cfg(not(feature = "debian"))]
-        return package_info_from_debian_db(name);
-    }
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-    anyhow::bail!("No package manager backend enabled to query {name}")
 }
 
 pub fn list_orphans_fast() -> anyhow::Result<Vec<String>> {
-    let backend = resolve_backend()?;
-    if crate::core::paths::test_mode() {
-        return Ok(Vec::new());
+    match resolve_backend()? {
+        Backend::Mock => Ok(Vec::new()),
+        Backend::Fedora => {
+            #[cfg(feature = "fedora")]
+            {
+                block_on_live(dnf::DnfPackageManager::orphan_packages())
+            }
+            #[cfg(not(feature = "fedora"))]
+            {
+                anyhow::bail!("Fedora package backend is not enabled in this build")
+            }
+        }
+        Backend::MacOS => {
+            anyhow::bail!("Homebrew does not expose an orphan package listing")
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                debian_db::list_orphans_fast()
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled in this build")
+            }
+        }
+        Backend::Arch => {
+            #[cfg(feature = "arch")]
+            {
+                alpm_direct::list_orphans_fast()
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("Arch package backend is not enabled in this build")
+            }
+        }
     }
-
-    if backend == Backend::Fedora {
-        #[cfg(feature = "fedora")]
-        return block_on_live(dnf::DnfPackageManager::orphan_packages());
-    }
-    if backend == Backend::MacOS {
-        anyhow::bail!("Homebrew does not expose an orphan package listing");
-    }
-
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return debian_db::list_orphans_fast();
-    }
-
-    #[cfg(feature = "arch")]
-    return alpm_direct::list_orphans_fast();
-
-    #[cfg(all(
-        not(feature = "arch"),
-        any(feature = "debian", feature = "debian-pure")
-    ))]
-    return debian_db::list_orphans_fast();
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-    anyhow::bail!("No package manager backend enabled")
 }
 
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
+#[cfg(feature = "debian")]
 fn counts_from_debian_db() -> anyhow::Result<(usize, usize, usize)> {
     let installed = debian_db::list_installed_fast()?;
     let total = installed.len();
@@ -414,79 +385,82 @@ fn counts_from_debian_db() -> anyhow::Result<(usize, usize, usize)> {
 }
 
 pub fn get_counts() -> anyhow::Result<(usize, usize, usize)> {
-    let backend = resolve_backend()?;
-    if crate::core::paths::test_mode() {
-        let manager = get_package_manager()?;
-        let (total, explicit, orphans, _) = futures::executor::block_on(manager.get_status(false))?;
-        return Ok((total, explicit, orphans));
+    match resolve_backend()? {
+        Backend::Mock => {
+            let manager = get_package_manager()?;
+            let (total, explicit, orphans, _) =
+                futures::executor::block_on(manager.get_status(false))?;
+            Ok((total, explicit, orphans))
+        }
+        Backend::MacOS => {
+            #[cfg(any(feature = "macos", target_os = "macos"))]
+            {
+                block_on_live(homebrew::HomebrewPackageManager::new().inventory_counts())
+            }
+            #[cfg(not(any(feature = "macos", target_os = "macos")))]
+            {
+                anyhow::bail!("Homebrew package backend is not enabled in this build")
+            }
+        }
+        Backend::Fedora => {
+            let manager = get_package_manager()?;
+            let (total, explicit, orphans, _) = block_on_live(manager.get_status(false))?;
+            Ok((total, explicit, orphans))
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                counts_from_debian_db()
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled in this build")
+            }
+        }
+        Backend::Arch => {
+            #[cfg(feature = "arch")]
+            {
+                pacman_db::get_counts_fast()
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("Arch package backend is not enabled in this build")
+            }
+        }
     }
-
-    #[cfg(target_os = "macos")]
-    if backend == Backend::MacOS {
-        return block_on_live(homebrew::HomebrewPackageManager::new().inventory_counts());
-    }
-
-    if backend == Backend::Fedora {
-        let manager = get_package_manager()?;
-        let (total, explicit, orphans, _) = block_on_live(manager.get_status(false))?;
-        return Ok((total, explicit, orphans));
-    }
-
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return counts_from_debian_db();
-    }
-
-    #[cfg(feature = "arch")]
-    return pacman_db::get_counts_fast();
-
-    #[cfg(all(
-        not(feature = "arch"),
-        any(feature = "debian", feature = "debian-pure")
-    ))]
-    return counts_from_debian_db();
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-    anyhow::bail!("No package manager backend enabled")
 }
 
 pub fn get_system_status() -> anyhow::Result<(usize, usize, usize, usize)> {
-    let backend = resolve_backend()?;
-    if crate::core::paths::test_mode() {
-        let manager = get_package_manager()?;
-        return futures::executor::block_on(manager.get_status(false));
+    match resolve_backend()? {
+        Backend::Mock => {
+            let manager = get_package_manager()?;
+            futures::executor::block_on(manager.get_status(false))
+        }
+        Backend::Fedora | Backend::MacOS => {
+            let manager = get_package_manager()?;
+            block_on_live(manager.get_status(false))
+        }
+        Backend::Debian => {
+            #[cfg(feature = "debian")]
+            {
+                apt::get_system_status()
+            }
+            #[cfg(not(feature = "debian"))]
+            {
+                anyhow::bail!("Debian live APT backend is not enabled in this build")
+            }
+        }
+        Backend::Arch => {
+            #[cfg(feature = "arch")]
+            {
+                alpm_ops::get_system_status()
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("Arch package backend is not enabled in this build")
+            }
+        }
     }
-
-    if matches!(backend, Backend::Fedora | Backend::MacOS) {
-        let manager = get_package_manager()?;
-        return block_on_live(manager.get_status(false));
-    }
-
-    #[cfg(feature = "debian")]
-    if crate::core::env::distro::is_debian_like() {
-        return apt::get_system_status();
-    }
-
-    #[cfg(all(not(feature = "debian"), feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return debian_pure::accurate_status_counts();
-    }
-
-    #[cfg(feature = "arch")]
-    return alpm_ops::get_system_status();
-
-    #[cfg(all(not(feature = "arch"), feature = "debian"))]
-    return apt::get_system_status();
-
-    #[cfg(all(
-        not(feature = "arch"),
-        not(feature = "debian"),
-        feature = "debian-pure"
-    ))]
-    return debian_pure::accurate_status_counts();
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-    anyhow::bail!("No package manager backend enabled")
 }
 
 #[cfg(feature = "arch")]

@@ -122,7 +122,7 @@ function fixture() {
     },
   };
 
-  const send = (path = "/runs", ...args: [body?: string, token?: string]) => {
+  const send = (path = "/runs", ...args: [body?: BodyInit, token?: string]) => {
     const body = args.length ? args[0] : JSON.stringify(input);
     const token = args[1] ?? "fixture-owner-token";
 
@@ -170,12 +170,14 @@ test("only test audits may carry a full source envelope above 64 KiB", async () 
   const original = `${"// retained source context\n".repeat(1500)}#[test]\nfn value() {\n assert!(true);\n}\n`;
   const stronger = original.replace(" assert!(true);", " assert_eq!(1, 1);\n assert!(true);");
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+
   const request = { ...input, testAudit: { verifierRevision: "c".repeat(40), proposal: {
     purpose: "existing-test-strengthening", repository: "omg-cli/omg", branch: "main", baseSha: input.sha,
     test: { path: "tests/value.rs", testName: "value", originalBlobSha: createHash("sha1").update(`blob ${Buffer.byteLength(original)}\0${original}`).digest("hex"),
       originalContent: original, newContent: stronger, sha256: hash(stronger), assertionLine: 1503 },
     fault: { path: "src/value.rs", originalBlobSha: "d".repeat(40), oldContentQuote: "2", newContent: "pub const VALUE:u32=1;", sha256: hash("pub const VALUE:u32=1;") },
   } } };
+
   expect(Buffer.byteLength(JSON.stringify(request))).toBeGreaterThan(65536);
   expect((await f.send("/runs", JSON.stringify(request))).status).toBe(202);
   expect(f.creations).toBe(1);
@@ -200,6 +202,25 @@ test("source token is authenticated, fixed-repository write-only with five minut
   expect(response.headers.get("Cache-Control")).toBe("no-store");
   expect(f.tokens).toEqual([{ repo: "omg", scope: "write", ttl: 300 }]);
   expect(await response.json()).toMatchObject({ token: "fixture-artifact-token" });
+});
+
+test("an oversized source-token body is rejected even when cancellation fails", async () => {
+  const f = fixture();
+  let canceled = false;
+
+  const oversized = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(2049));
+    },
+    cancel() {
+      canceled = true;
+      throw new Error("fixture cancellation failed");
+    },
+  });
+
+  expect((await f.send("/source-token", oversized)).status).toBe(413);
+  expect(canceled).toBe(true);
+  expect(f.tokens).toHaveLength(0);
 });
 
 test("source token forbids scope/repository selection and oversized body", async () => {

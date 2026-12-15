@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use super::common::extract_tar_gz;
 #[cfg(feature = "pgp")]
 use super::common::{

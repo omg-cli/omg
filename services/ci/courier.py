@@ -102,9 +102,9 @@ def main():
     job = json.loads(request('/canary' if args.mode == 'canary' else '/runs', 'POST', identity))
     require(isinstance(job.get('id'), str) and re.fullmatch('[a-zA-Z0-9_-]{1,100}', job['id']), 'invalid job ID')
     path = '/runs/' + job['id']
-    (args.evidence_dir / 'submitted.json').write_text(json.dumps(job, indent=2))
     accepted = False
     try:
+        (args.evidence_dir / 'submitted.json').write_text(json.dumps(job, indent=2))
         deadline = time.monotonic() + (300 if args.mode == 'canary' else 2500)
         while True:
             status = json.loads(request(path))

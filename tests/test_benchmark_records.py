@@ -18,6 +18,8 @@ from typing import Protocol, cast
 
 
 class Recorder(Protocol):
+    def git_capture(self, root: Path) -> dict[str, object]: ...
+
     def validate_results(self, source: Path) -> list[str]: ...
 
     def daemon_result(self, payload: dict[str, object]) -> dict[str, object] | None: ...
@@ -75,6 +77,20 @@ class BenchmarkAdmissionTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.source = Path(self.directory.name)
         self.recorder = load_recorder()
+
+    def test_git_metadata_preserves_first_unstaged_filename(self) -> None:
+        subprocess.run(["git", "init", "-q"], cwd=self.source, check=True)
+        workflow = self.source / ".workflow.yml"
+        workflow.write_text("first\n", encoding="utf-8")
+        subprocess.run(["git", "add", workflow.name], cwd=self.source, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+             "-c", "commit.gpgsign=false", "commit", "-qm", "baseline"],
+            cwd=self.source, check=True,
+        )
+        workflow.write_text("changed\n", encoding="utf-8")
+
+        self.assertEqual(self.recorder.git_capture(self.source)["dirty_files"], [workflow.name])
 
     def write_results(self, *results: dict[str, object]) -> None:
         (self.source / "search.json").write_text(
@@ -666,11 +682,121 @@ class HeadlineResolutionTests(unittest.TestCase):
         self.assertIsNotNone(native)
         self.assertEqual(cast(dict[str, object], native)["command"], "dnf")
 
+    @unittest.skipUnless(os.name == "posix", "recording captures Unix host metadata")
+    def test_gate_updates_require_the_pacman_measurement(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        status = {"results": [measurement("OMG", 0.1)]}
+        (self.source / "status.json").write_text(json.dumps(status), encoding="utf-8")
+        search = [measurement("OMG", 0.2), measurement("dnf", 1.0)]
+        self.write_results(*search)
+        command = [sys.executable, str(script), "--source", ".", "--scenario", "search",
+                   "--update-gate", "--id", "fixture"]
+        refused = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("pacman", refused.stderr)
+        self.assertFalse((self.source / "benchmarks").exists())
+
+        self.write_results(*search, measurement("pacman", 0.4))
+        accepted = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        summary = json.loads((self.source / "benchmarks" / "summary.json").read_text())
+        self.assertEqual(summary["speedup"], "2.0x")
+
+        self.write_results(measurement("OMG", 0.8), measurement("pacman", 0.4))
+        slower = subprocess.run([*command[:-1], "slower"], cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(slower.returncode, 0, slower.stderr)
+        badge = json.loads((self.source / "benchmarks" / "badge.json").read_text())
+        self.assertEqual(badge["message"], "800.0ms (pacman/OMG: 0.5x)")
+
     def test_render_uses_current_label(self) -> None:
         self.write_results(measurement("OMG", 0.2), measurement("pacman", 0.4))
         rendered = self.recorder.render_latest_md(meta_fixture(), self.source)
         self.assertIn("Daemon mean **200.0 ms**", rendered)
         self.assertIn("pacman **400.0 ms**", rendered)
+
+    @unittest.skipUnless(os.name == "posix", "recording captures Unix host metadata")
+    def test_duplicate_record_id_preserves_archive_and_publication(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        command = [sys.executable, str(script), "--source", ".", "--id", "reference"]
+        self.write_results(measurement("OMG", 0.2))
+        first = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        archive = self.source / "benchmarks"
+        original = {p: p.read_bytes() for p in archive.rglob("*") if p.is_file()}
+        self.write_results(measurement("OMG", 0.8))
+        second = subprocess.run(command, cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(second.returncode, 1, second.stderr)
+        self.assertIn("already exists", second.stderr)
+        self.assertEqual({p: p.read_bytes() for p in archive.rglob("*") if p.is_file()}, original)
+
+    def test_report_only_publishes_measured_rows_and_supplied_preflight(self) -> None:
+        self.write_results(measurement("OMG", 0.2))
+        (self.source / "search.md").write_text("obsolete search winner")
+        (self.source / "info.md").write_text("unmeasured info winner")
+        rendered = self.recorder.render_latest_md(meta_fixture(), self.source)
+        self.assertNotIn("obsolete search winner", rendered)
+        self.assertNotIn("### info", rendered)
+        self.assertNotIn("Each timed command was executed", rendered)
+        self.assertIn("No preflight evidence supplied", rendered)
+        self.assertIn("| OMG | 200.0 |", rendered)
+
+    def test_ci_badge_uses_raw_durations_and_requires_successful_comparison(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "scripts/record-benchmark-run.py"
+        command = [sys.executable, str(script), "--source", str(self.source), "--badge-only"]
+        omg = measurement("OMG (Daemon)", 0.00004)
+        pacman = measurement("pacman", 0.00002)
+        self.write_results(omg, pacman)
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["message"], "0.0ms (pacman/OMG: 0.5x)")
+        for rows in ((omg,), (omg, {**pacman, "exit_codes": [1]})):
+            self.write_results(*rows)
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+    @unittest.skipUnless(os.name == "posix", "uses a fixture hyperfine executable")
+    def test_input_replacement_cannot_split_archive_from_headline(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        self.write_results(measurement("OMG", 0.2))
+        changed = self.source / "replacement"
+        changed.write_text(json.dumps({"results": [measurement("OMG", 0.8)]}))
+        probe = self.source / "hyperfine"
+        probe.write_text('#!/bin/sh\nmv replacement search.json\necho fixture\n')
+        probe.chmod(0o755)
+        result = subprocess.run([sys.executable, str(script), "--source", ".", "--id", "snapshot"],
+                                cwd=self.source, capture_output=True, text=True,
+                                env={**os.environ, "PATH": f"{self.source}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = self.source / "benchmarks/records/snapshot"
+        archived = json.loads((record / "search.json").read_text())["results"][0]["mean"]
+        meta = json.loads((record / "meta.json").read_text())
+        self.assertEqual(archived, 0.2)
+        self.assertEqual(meta["headline"]["search_mean_ms"], archived * 1000)
+        self.assertEqual(meta["scenarios"]["search"][0]["mean_ms"], archived * 1000)
+
+    @unittest.skipUnless(os.name == "posix", "recording captures Unix host metadata")
+    def test_index_orders_custom_ids_by_run_time_and_marks_unmeasured_search(self) -> None:
+        script = self.source / "record-benchmark-run.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+        records = self.source / "benchmarks/records"
+        earlier = records / "z-archive"
+        earlier.mkdir(parents=True)
+        (earlier / "meta.json").write_text(json.dumps({
+            "timestamp": "2000-01-01T00:00:00Z", "headline": {"search_mean_ms": 0.0}
+        }))
+        (self.source / "update.json").write_text(json.dumps({"results": [measurement("OMG", 0.2)]}))
+        result = subprocess.run([sys.executable, str(script), "--source", ".", "--id", "a-update"],
+                                cwd=self.source, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line for line in (records / "INDEX.md").read_text().splitlines() if line.startswith("| [")]
+        self.assertIn("a-update", rows[0])
+        self.assertIn("| — | — |", rows[0])
+        self.assertIn("0.0 ms", rows[1])
+        self.assertNotIn("None", result.stdout)
 
     def test_transaction_capture_preserves_exit_and_both_streams(self) -> None:
         if os.name != "posix":

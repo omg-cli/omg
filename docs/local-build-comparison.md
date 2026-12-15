@@ -21,11 +21,11 @@ The current tool streams JSON phase starts and ends with labels. The published e
 
 ## Run the matching GitHub measurement
 
-Dispatch the existing benchmark workflow from the branch containing the same comparison script.
+For a new comparison, dispatch the benchmark workflow from a ref whose comparison script matches the local copy. The historical experiment used a separate development ref. [Recorded inputs and results](benchmarks/local-vs-github-2026-11-10.md)
 
 ```powershell
 gh workflow run benchmark.yml --repo omg-cli/omg `
-    --ref feat/native-windows-rust-guests `
+    --ref main `
     -f rust-comparison=true `
     -f source-sha=329ed5b7a2d01ce40cbe0b0b70f42d66cfebd0ee
 ```

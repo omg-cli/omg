@@ -37,7 +37,7 @@ pub(crate) fn parse_apt_simulation_inventory(
             .and_then(|(_, tail)| tail.split_once(']'))
             .map(|(arch, _)| arch.trim().to_string())
             .filter(|arch| !arch.is_empty());
-        if !seen.insert((name.to_string(), version.to_string())) {
+        if !seen.insert((name.to_string(), version.to_string(), architecture.clone())) {
             continue;
         }
         inventory.push(crate::package_managers::types::SecurityPackage {
@@ -101,7 +101,6 @@ async fn review_apt_inventory(
     .await?;
     Ok(())
 }
-
 pub async fn install(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     let pm = get_package_manager()?;
@@ -177,11 +176,16 @@ pub async fn install(packages: &[String]) -> Result<()> {
                 licenses: Vec::new(),
             });
         }
+        let pinned_name = if name.contains(':') {
+            name
+        } else {
+            selected_name.as_str()
+        };
         install_targets.push(
             if crate::core::paths::test_mode() || requested_version.is_some() {
                 package.clone()
             } else {
-                format!("{selected_name}={selected_version}")
+                format!("{pinned_name}={selected_version}")
             },
         );
     }
@@ -249,7 +253,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn install_dry_run(packages: &[String]) -> Result<()> {
+pub async fn install_dry_run(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     if crate::core::paths::test_mode() {
         return install_dry_run_fixture(packages);
@@ -257,11 +261,17 @@ pub fn install_dry_run(packages: &[String]) -> Result<()> {
 
     // Preview the same APT transaction that the live backend requests. The
     // index resolver cannot reproduce preferences, backports, or custom pins.
-    let output = crate::core::privilege::system_command("apt-get")?
-        .args(["-s", "install", "--"])
-        .args(packages)
-        .output()
-        .context("Failed to simulate APT install")?;
+    let sim_packages = packages.to_vec();
+    let output = tokio::task::spawn_blocking(move || {
+        crate::core::privilege::system_command("apt-get").and_then(|mut cmd| {
+            cmd.args(["-s", "install", "--"])
+                .args(&sim_packages)
+                .output()
+                .context("Failed to simulate APT install")
+        })
+    })
+    .await
+    .context("APT dry-run simulation task failed")??;
     if !output.status.success() {
         anyhow::bail!(
             "APT install simulation failed: {}",

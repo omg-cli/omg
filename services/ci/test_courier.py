@@ -1,12 +1,36 @@
 import copy
 import hashlib
+import io
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
-from courier import validate
+from unittest.mock import patch
+from courier import main, validate
 
 
 class EvidenceChecks(unittest.TestCase):
+    def test_cancels_submitted_job_when_saving_submission_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / 'evidence'
+            requests = []
+
+            def respond(request, timeout):
+                requests.append((request.method, request.selector))
+                if request.selector == '/canary':
+                    (evidence / 'submitted.json').mkdir()
+                    return io.BytesIO(b'{"id": "job-7"}')
+                return io.BytesIO(b'{}')
+
+            argv = ['courier', '--mode', 'canary', '--source-sha', 'a' * 40,
+                    '--image-digest', 'sha256:' + 'b' * 64, '--evidence-dir', str(evidence)]
+            env = {'GITHUB_RUN_ID': '10', 'GITHUB_RUN_ATTEMPT': '1', 'OMG_NATIVE_CI_TOKEN': 't' * 32}
+            with patch('sys.argv', argv), patch.dict('os.environ', env), patch('urllib.request.build_opener') as opener:
+                opener.return_value.open.side_effect = respond
+                with self.assertRaises(OSError):
+                    main()
+            self.assertEqual(requests, [('POST', '/canary'), ('POST', '/runs/job-7/cancel')])
+
     def test_native_receipt_requires_both_built_binary_hashes(self):
         identity = {'sourceSha': 'a' * 40, 'runId': '10', 'attempt': 1}
         image = 'sha256:' + 'b' * 64

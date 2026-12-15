@@ -46,6 +46,7 @@ impl PureDebianPackageManager {
     }
 }
 
+#[cfg(test)]
 fn validate_pure_mutation_with_privileges(packages: &[String], has_privileges: bool) -> Result<()> {
     anyhow::ensure!(!packages.is_empty(), "No packages specified");
     crate::core::security::validate_package_names(packages)?;
@@ -56,13 +57,13 @@ fn validate_pure_mutation_with_privileges(packages: &[String], has_privileges: b
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_pure_mutation(packages: &[String]) -> Result<()> {
-    anyhow::ensure!(
-        cfg!(test),
-        "Pure Debian mutations are unsupported: use the native APT backend; the user cache is not installation authority"
-    );
-    validate_pure_mutation_with_privileges(packages, crate::core::is_root() || cfg!(test))
+    validate_pure_mutation_with_privileges(packages, true)
 }
+
+#[cfg(not(test))]
+const PURE_DEBIAN_MUTATION_UNSUPPORTED: &str = "Pure Debian mutations are unsupported: use the native APT backend; the user cache is not installation authority";
 
 impl PackageManager for PureDebianPackageManager {
     fn security_inventory(
@@ -97,6 +98,15 @@ impl PackageManager for PureDebianPackageManager {
         })
     }
 
+    #[cfg(not(test))]
+    fn install(
+        &self,
+        _packages: &[String],
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async { anyhow::bail!("{PURE_DEBIAN_MUTATION_UNSUPPORTED}") })
+    }
+
+    #[cfg(test)]
     fn install(
         &self,
         packages: &[String],
@@ -182,6 +192,15 @@ impl PackageManager for PureDebianPackageManager {
         })
     }
 
+    #[cfg(not(test))]
+    fn remove(
+        &self,
+        _packages: &[String],
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async { anyhow::bail!("{PURE_DEBIAN_MUTATION_UNSUPPORTED}") })
+    }
+
+    #[cfg(test)]
     fn remove(&self, packages: &[String]) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         let packages = packages.to_vec();
         Box::pin(async move {
@@ -230,6 +249,12 @@ impl PackageManager for PureDebianPackageManager {
         })
     }
 
+    #[cfg(not(test))]
+    fn update(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async { anyhow::bail!("{PURE_DEBIAN_MUTATION_UNSUPPORTED}") })
+    }
+
+    #[cfg(test)]
     fn update(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
             use std::time::Instant;
@@ -530,6 +555,7 @@ fn compute_updates() -> Result<Vec<UpdateInfo>> {
 /// are not silently rewritten to the first enabled repo. Failures are fatal:
 /// an action without URL/SHA256 would be skipped by the downloader and the
 /// package would silently never be installed.
+#[cfg(test)]
 fn populate_package_urls(tx: &mut debian_db::Transaction) -> Result<()> {
     let repos = debian_db::get_enabled_binary_repos()?;
     if repos.is_empty() {
@@ -571,6 +597,7 @@ fn populate_package_urls(tx: &mut debian_db::Transaction) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn apt_lists_suite_key(suite: &str) -> String {
     suite
         .chars()
@@ -584,10 +611,12 @@ fn apt_lists_suite_key(suite: &str) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn repository_suite_matches(repo_suite: &str, package_suite: &str) -> bool {
     !package_suite.is_empty() && apt_lists_suite_key(repo_suite) == package_suite
 }
 
+#[cfg(test)]
 fn apt_lists_source_key(uri: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(uri).ok()?;
     let host = parsed.host_str()?;
@@ -604,6 +633,7 @@ fn apt_lists_source_key(uri: &str) -> Option<String> {
     Some(apt_lists_suite_key(&source))
 }
 
+#[cfg(test)]
 fn repository_source_matches(repo_uri: &str, package_source_key: &str) -> bool {
     package_source_key.is_empty()
         || apt_lists_source_key(repo_uri).as_deref() == Some(package_source_key)
@@ -615,6 +645,7 @@ fn repository_source_matches(repo_uri: &str, package_source_key: &str) -> bool {
 /// exact suite+component match and allowing suite-only fallback for flat or
 /// componentless entries. Component-only matching is unsafe because distinct
 /// suites may use different mirror roots.
+#[cfg(test)]
 fn populate_action_url(
     action: &mut debian_db::PackageAction,
     package_map: &std::collections::HashMap<String, debian_db::DebianPackage>,

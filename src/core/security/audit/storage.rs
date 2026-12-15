@@ -1,0 +1,305 @@
+//! Low-level audit file I/O, locking, sanitization, and quarantine helpers.
+
+#[cfg(unix)]
+use nix::libc;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use super::{AuditEntry, AuditError};
+
+pub(super) const DEFAULT_MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const DEFAULT_AUDIT_ARCHIVES: usize = 5;
+pub(super) const MAX_AUDIT_FIELD_BYTES: usize = 4096;
+/// Audit entries contain two bounded user-controlled fields plus fixed-size
+/// metadata. Refuse an unexpectedly large trailing line instead of restoring
+/// the former full-log scan on every append.
+pub(super) const MAX_AUDIT_ENTRY_BYTES: usize = 128 * 1024;
+
+/// Escape caller-controlled text before it is rendered as a human-readable
+/// tracing message.
+///
+/// The on-disk JSONL path is escaped by `serde_json`, but a plaintext tracing
+/// subscriber writes the message verbatim, so a newline, carriage return, or
+/// ANSI escape in a caller-supplied description would let that caller forge
+/// additional log records or repaint the operator's terminal.
+pub(super) fn tracing_safe_audit_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {
+                // Fully qualified so this stays unambiguous next to `std::io::Write`.
+                let _ =
+                    std::fmt::Write::write_fmt(&mut escaped, format_args!("\\u{{{:x}}}", c as u32));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+pub(super) fn bounded_audit_field(value: &str) -> String {
+    if value.len() <= MAX_AUDIT_FIELD_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_AUDIT_FIELD_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+pub(super) fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    PathBuf::from(format!("{}.{index}", path.display()))
+}
+
+pub(super) fn open_read_file(path: &Path) -> Result<File, AuditError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    open_regular_audit_file(&options, path)
+}
+
+pub(super) fn open_lock_file(path: &Path) -> Result<File, AuditError> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    open_regular_audit_file(&options, path)
+}
+
+pub(super) fn open_append_file(path: &Path) -> Result<File, AuditError> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    open_regular_audit_file(&options, path)
+}
+
+fn open_regular_audit_file(options: &OpenOptions, path: &Path) -> Result<File, AuditError> {
+    let open = || -> io::Result<File> {
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit storage must be a regular file",
+            ));
+        }
+        Ok(file)
+    };
+    open().map_err(|source| AuditError::Open {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+pub(super) fn ensure_trailing_newline(file: &mut File) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    if len > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte)?;
+        if byte[0] != b'\n' {
+            file.seek(SeekFrom::End(0))?;
+            writeln!(file)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn quarantine_corrupt_audit_log(path: &Path) -> Result<PathBuf, AuditError> {
+    let parent = path.parent().ok_or_else(|| AuditError::CreateDir {
+        path: path.display().to_string(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"),
+    })?;
+    let file_name = path.file_name().map_or_else(
+        || "audit.jsonl".to_string(),
+        |f| f.to_string_lossy().into_owned(),
+    );
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%S%.6fZ")
+        .to_string();
+
+    let mut quarantined = parent.join(format!("{file_name}.corrupt-{stamp}"));
+    let mut counter = 1u32;
+    // Check symlink_metadata so a dangling symlink at the quarantine path is not clobbered.
+    while std::fs::symlink_metadata(&quarantined).is_ok() {
+        quarantined = parent.join(format!("{file_name}.corrupt-{stamp}-{counter}"));
+        counter += 1;
+    }
+
+    std::fs::rename(path, &quarantined).map_err(|source| AuditError::Write {
+        path: quarantined.display().to_string(),
+        source,
+    })?;
+    Ok(quarantined)
+}
+
+pub(super) fn with_audit_read_lock<T>(
+    path: &Path,
+    operation: impl FnOnce() -> Result<T, AuditError>,
+) -> Result<T, AuditError> {
+    let lock_path = path.with_extension("lock");
+    let lock = open_lock_file(&lock_path)?;
+    lock.lock_shared().map_err(|source| AuditError::Open {
+        path: lock_path.display().to_string(),
+        source,
+    })?;
+    let result = operation();
+    let unlock_result = lock.unlock().map_err(|source| AuditError::Unlock {
+        path: lock_path.display().to_string(),
+        source,
+    });
+    match result {
+        Ok(value) => {
+            unlock_result?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(unlock_error) = unlock_result {
+                let error = tracing_safe_audit_text(&unlock_error.to_string());
+                tracing::warn!("Failed to unlock audit log after read error: {error}");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Read every JSONL entry. Missing files are empty; symlinks, IO, and parse failures are errors.
+pub(super) fn read_all_entries(path: &Path) -> Result<Vec<AuditEntry>, AuditError> {
+    with_audit_read_lock(path, || read_all_entries_unlocked(path))
+}
+
+fn read_all_entries_unlocked(path: &Path) -> Result<Vec<AuditEntry>, AuditError> {
+    let file = match open_read_file(path) {
+        Ok(file) => file,
+        Err(AuditError::Open { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+
+    let path_str = path.display().to_string();
+    let mut entries = Vec::new();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|source| AuditError::Read {
+            path: path_str.clone(),
+            source,
+        })?;
+        if line.is_empty() {
+            continue;
+        }
+        let entry = serde_json::from_str::<AuditEntry>(&line).map_err(|source| {
+            AuditError::CorruptLine {
+                path: path_str.clone(),
+                line: index + 1,
+                source,
+            }
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+pub(super) fn get_last_hash(path: &Path) -> Result<String, AuditError> {
+    let mut file = match open_read_file(path) {
+        Ok(file) => file,
+        Err(AuditError::Open { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok("genesis".to_string());
+        }
+        Err(error) => return Err(error),
+    };
+    let length = file
+        .metadata()
+        .map_err(|source| AuditError::Read {
+            path: path.display().to_string(),
+            source,
+        })?
+        .len();
+    if length == 0 {
+        return Ok("genesis".to_string());
+    }
+
+    let max_tail_bytes = u64::try_from(MAX_AUDIT_ENTRY_BYTES + 2).unwrap_or(u64::MAX);
+    let tail_start = length.saturating_sub(max_tail_bytes);
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|source| AuditError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let mut tail = Vec::with_capacity(usize::try_from(length - tail_start).unwrap_or(0));
+    file.read_to_end(&mut tail)
+        .map_err(|source| AuditError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+
+    while tail
+        .last()
+        .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+    {
+        tail.pop();
+    }
+    if tail.is_empty() {
+        return Ok("genesis".to_string());
+    }
+    let line_start = tail
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    if tail_start > 0 && line_start == 0 {
+        return Err(AuditError::Read {
+            path: path.display().to_string(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("trailing audit entry exceeds {MAX_AUDIT_ENTRY_BYTES} bytes"),
+            ),
+        });
+    }
+    let line_number = if tail_start == 0 {
+        memchr::memchr_iter(b'\n', &tail[..line_start]).count() + 1
+    } else {
+        0
+    };
+    let line = std::str::from_utf8(&tail[line_start..]).map_err(|source| AuditError::Read {
+        path: path.display().to_string(),
+        source: io::Error::new(io::ErrorKind::InvalidData, source),
+    })?;
+    let entry =
+        serde_json::from_str::<AuditEntry>(line).map_err(|source| AuditError::CorruptLine {
+            path: path.display().to_string(),
+            line: line_number,
+            source,
+        })?;
+    entry.hash.ok_or_else(|| AuditError::MissingHash {
+        path: path.display().to_string(),
+        line: line_number,
+    })
+}
+
+// Directory fsync persists the marker name and quarantine rename on Unix.
+// Windows does not support opening a directory with File::open for fsync.
+pub(super) fn sync_audit_directory(path: &Path) -> Result<(), AuditError> {
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| AuditError::Write {
+                path: path.display().to_string(),
+                source,
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}

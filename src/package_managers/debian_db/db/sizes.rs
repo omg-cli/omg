@@ -109,6 +109,69 @@ pub fn get_all_packages_with_sizes() -> Result<Vec<(String, i64)>> {
     packages_with_sizes_from_status(&content)
 }
 
+/// Get package size and deduplicated direct dependency sizes from a single
+/// snapshot of the current dpkg status database.
+/// Returns `Ok(None)` if the package is not installed.
+pub fn get_package_size_tree(package_name: &str) -> Result<Option<(i64, Vec<(String, i64)>)>> {
+    if crate::core::paths::test_mode() {
+        return Ok(Some((
+            1024 * 1024,
+            vec![("libc6".to_string(), 1024 * 1024)],
+        )));
+    }
+
+    let content = read_size_status()?;
+    let host_arch = super::debian_arch();
+    let mut size_by_identity: AHashMap<(&str, &str), i64> = AHashMap::new();
+    let mut size_by_name: AHashMap<&str, i64> = AHashMap::new();
+    let mut target_size: Option<i64> = None;
+    let mut target_deps: Vec<String> = Vec::new();
+    let mut seen_deps: ahash::AHashSet<String> = ahash::AHashSet::new();
+
+    for (pkg, size, paragraph) in installed_sizes(&content) {
+        let arch = super::native::control_field(paragraph, "Architecture").unwrap_or("all");
+        let parsed_size = size.map(|raw| status_size_bytes(raw, pkg)).transpose()?;
+
+        if let Some(size) = parsed_size {
+            size_by_identity.insert((pkg, arch), size);
+            if arch == host_arch || !size_by_name.contains_key(pkg) {
+                size_by_name.insert(pkg, size);
+            }
+        }
+
+        if pkg == package_name {
+            if let Some(size) = parsed_size
+                && (arch == host_arch || target_size.is_none())
+            {
+                target_size = Some(size);
+            }
+            for dep in status_dependency_names(paragraph, &["Depends", "Pre-Depends"]) {
+                if seen_deps.insert(dep.clone()) {
+                    target_deps.push(dep);
+                }
+            }
+        }
+    }
+
+    let Some(pkg_size) = target_size else {
+        return Ok(None);
+    };
+
+    let dep_sizes = target_deps
+        .into_iter()
+        .filter_map(|dep_name| {
+            let dep_size = size_by_identity
+                .get(&(dep_name.as_str(), host_arch))
+                .or_else(|| size_by_identity.get(&(dep_name.as_str(), "all")))
+                .or_else(|| size_by_name.get(dep_name.as_str()))
+                .copied()?;
+            Some((dep_name, dep_size))
+        })
+        .collect();
+
+    Ok(Some((pkg_size, dep_sizes)))
+}
+
 /// Return the installed root size and sized direct dependencies in control-file order.
 pub fn package_size_tree(name: &str) -> Result<(i64, Vec<(String, i64)>)> {
     if crate::core::paths::test_mode() {

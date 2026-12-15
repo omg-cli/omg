@@ -13,8 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     zlib1g-dev \
     liblzma-dev \
-    libbz2-dev \
-    && rm -rf /var/lib/apt/lists/*
+    libbz2-dev
 
 # Create non-root user
 RUN useradd -m -s /bin/bash omguser
@@ -37,9 +36,9 @@ WORKDIR /home/omguser/omg
 # Copy source (including .cargo/config.toml for linker fix)
 COPY --chown=omguser:omguser . .
 
-# Build with debian feature
-RUN cargo build --release --no-default-features --features debian --locked
+# Build with Debian release feature set
+RUN cargo build --release --no-default-features --features debian,pgp,license --locked
 
 # Set PATH and run without daemon (direct commands work without IPC)
 ENV PATH="/home/omguser/omg/.cargo/bin:/home/omguser/omg/target/release:/home/omguser/.cargo/bin:${PATH}"
-CMD ["/bin/bash", "-c", "omg search bash && echo 'Debian search: SUCCESS' && /home/omguser/omg/target/release/omg --version"]
+CMD ["/bin/bash", "-euo", "pipefail", "-c", "omg search bash --json | grep -Eq '\"name\"[[:space:]]*:[[:space:]]*\"bash\"' && echo 'Debian search: SUCCESS' && /home/omguser/omg/target/release/omg --version"]

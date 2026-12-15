@@ -147,11 +147,6 @@ if [[ -n "$inventory_tiers" ]]; then
     case "$tier" in hermetic|container|qemu|network|credentialed|pty|nested-container) ;; *) exit 2 ;; esac
   done
 fi
-command -v jq >/dev/null || exit 3
-source_kind=published
-[[ -z "$staged_dir" ]] || source_kind=staged
-mkdir -p "$root"
-root=$(cd "$root" && pwd)
 controller_image_x86_64=debian:trixie@sha256:6788062a1b42ac281f053ac876170b79a3eaed5d61383b8ed7eaca6c6965f3b1
 controller_image_aarch64=debian:trixie@sha256:0aa0908407cce3da2a90c1d80acc6ca5ca57401ed63eecfa8149b7ba3cc40829
 controller_image_tcg=debian:sid@sha256:a2aa46262453eba3f464d8b1c7a8c31db85eb15af180ae34dd400615d7208547
@@ -249,6 +244,11 @@ if [[ "$print_pins" == true ]]; then
   done
   exit 0
 fi
+command -v jq >/dev/null || exit 3
+source_kind=published
+[[ -z "$staged_dir" ]] || source_kind=staged
+mkdir -p "$root"
+root=$(cd "$root" && pwd)
 if [[ "$distro" == all ]]; then
   targets=(arch debian debian-trixie ubuntu fedora)
   [[ "$arch" != aarch64 ]] || targets=(debian ubuntu fedora)

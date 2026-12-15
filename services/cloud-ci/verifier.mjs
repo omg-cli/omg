@@ -16,7 +16,9 @@ import { assertRustSourceChange } from "../../scripts/rust-source-policy.mjs";
 import { freezeRustInputs } from "./runner/frozen-rust-inputs.mjs";
 
 const text = (max) => Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(max));
+
 const sha40 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
+
 const sha64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 
 const positive = Schema.Number.check(
@@ -140,6 +142,7 @@ export async function executeRustRegression({
 }) {
     const context = preparePortable(workspace, trackedPaths, { home });
     const phase = path.basename(reportFile, ".json");
+
     const args = [
         "test",
         ...(existingTest && target === "lib" ? ["--lib"] : ["--test", file.split("/").at(-1).slice(0, -3)]),
@@ -151,6 +154,7 @@ export async function executeRustRegression({
         "--locked",
         "--offline",
     ];
+
     const compiler = await runPortable(
         context,
         "cargo",
@@ -162,13 +166,16 @@ export async function executeRustRegression({
             label: `${phase}:compile`,
         },
     );
+
     const artifact = discoverRustTestArtifact(compiler.stdout, file, { existingTest, target });
     await confinedFile(workspace, path.relative(workspace, artifact.executable));
     const info = await lstat(artifact.executable);
+
     if (!info.isFile() || info.isSymbolicLink())
         throw new Error("Cargo executable is not a regular owned artifact");
     const executableSha256 = sha256(await readFile(artifact.executable));
     const frozenInputs = await freezeRustInputs(workspace);
+
     const listing = await runPortable(
         context,
         artifact.executable,
@@ -176,8 +183,10 @@ export async function executeRustRegression({
         {},
         { label: `${phase}:catalog` },
     );
+
     const catalog = parseRustCatalog(listing.stdout, testName, { existingTest });
     await frozenInputs.assertUnchanged();
+
     const execution = await runPortable(
         context,
         artifact.executable,
@@ -190,19 +199,23 @@ export async function executeRustRegression({
             label: `${phase}:execute`,
         },
     );
+
     if (sha256(await readFile(artifact.executable)) !== executableSha256)
         throw new Error("Executed Rust artifact changed");
     await frozenInputs.assertUnchanged();
     const source = await readFile(path.join(workspace, file), "utf8");
     const parsed = parseRustExecution({ ...execution, testName, file, source, catalog });
+
     const recipe = {
         args,
         profile: rustProfile,
         rustc: spawnSync("rustc", ["-vV"], { encoding: "utf8" }).stdout,
         cargo: spawnSync("cargo", ["--version"], { encoding: "utf8" }).stdout,
     };
+
     if (!recipe.rustc.includes("release: 1.95.0") || !recipe.cargo.startsWith("cargo 1.95.0"))
         throw new Error("Unexpected Rust compiler recipe");
+
     const result = {
         ...parsed,
         executableSha256,
@@ -210,8 +223,10 @@ export async function executeRustRegression({
         sourceSha256: sha256(source),
         recipeSha256: sha256(canonical(recipe)),
     };
+
     const report = rustReport(result, { artifact, recipe, catalog, listing, compiler, execution });
     await writeFile(reportFile, report.content, { flag: "wx", mode: 0o600 });
+
     return report.result;
 }
 
@@ -363,6 +378,7 @@ export async function verifyRegression({ proposal: rawProposal, context: rawCont
 
     for (const change of proposal.changes.filter((change) => !change.path.startsWith("tests/"))) {
         const file = await confinedFile(workspace, change.path);
+
         const handle = await open(
             file,
             constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW,

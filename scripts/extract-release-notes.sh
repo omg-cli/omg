@@ -7,10 +7,8 @@ set -euo pipefail
 
 VERSION="${1:-}"
 
-if [ -z "$VERSION" ]; then
-    echo "Error: Version required"
-    echo "Usage: $0 <version>"
-    echo "Example: $0 0.1.204"
+if [[ $# -ne 1 || -z "$VERSION" ]]; then
+    echo "Usage: $0 <version>" >&2
     exit 1
 fi
 
@@ -19,7 +17,7 @@ VERSION_CLEAN="${VERSION#v}"
 CHANGELOG_FILE="${CHANGELOG_FILE:-docs/changelog.md}"
 
 if [ ! -f "$CHANGELOG_FILE" ]; then
-    echo "Error: Changelog file not found: $CHANGELOG_FILE"
+    echo "Error: Changelog file not found: $CHANGELOG_FILE" >&2
     exit 1
 fi
 
@@ -33,7 +31,7 @@ awk -v version="$VERSION_CLEAN" '
         if (in_version) {
             exit
         }
-        if ($0 ~ "\\[" version "\\]") {
+        if (index($0, "## [" version "]") == 1) {
             in_version = 1
             found = 1
             next

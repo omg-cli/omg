@@ -44,19 +44,33 @@ pub fn validate_socket_with_context(socket_path: &std::path::Path) -> Result<()>
     })
 }
 
-/// Poll until the daemon answers a ping or attempts run out. The daemon
-/// needs time to build its in-memory index and bind the socket.
+/// Poll until the daemon answers a ping or the overall budget expires. The
+/// daemon needs time to build its in-memory index and bind the socket.
 pub fn wait_for_daemon_ready(
     socket_path: &std::path::Path,
     attempts: u32,
     interval: Duration,
 ) -> bool {
+    if attempts == 0 {
+        return false;
+    }
+    let total_budget = interval.saturating_mul(attempts).max(interval);
+    let deadline = std::time::Instant::now() + total_budget;
     for attempt in 0..attempts {
+        let now = std::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
         if attempt > 0 {
-            std::thread::sleep(interval);
+            std::thread::sleep(interval.min(remaining));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
         }
         if socket_path.exists()
-            && let Ok(mut client) = SyncDaemonClient::acquire_at(socket_path, REQUEST_TIMEOUT)
+            && let Ok(mut client) = SyncDaemonClient::acquire_at(socket_path, remaining)
             && client.ping().is_ok()
         {
             return true;
@@ -296,6 +310,15 @@ impl DaemonClient {
             })
             .await?;
         extract_response(response, id, as_suggest)
+    }
+
+    /// Fetch live daemon metrics snapshot
+    pub async fn metrics(&mut self) -> Result<crate::daemon::protocol::MetricsSnapshot> {
+        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        match self.call(Request::Metrics { id }).await? {
+            ResponseResult::Metrics(snapshot) => Ok(snapshot),
+            other => anyhow::bail!("Unexpected response to Metrics request {id}: {other:?}"),
+        }
     }
 }
 

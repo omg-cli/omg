@@ -1,11 +1,10 @@
 # Hybrid CI and QEMU performance pilot
 
-Automatic x86 guests now wait for their own native release pair before
-allocating their KVM runner. Fedora additionally depends on the reviewed SQLite
-supply. Readiness is scoped to the current CI run and attempt, including the
-existing guarded recovery of a successful carried producer. The KVM job still
-admits the complete artifact and recipe. The native matrix, both QEMU partition
-summaries, and every other required result still feed CI Success.
+The November pilot measured guest scheduling and image transfer separately.
+In the main CI workflow, dispatch with `run-qemu` to select the guest checks.
+When x86 artifact reuse is selected, each distro has a readiness job. The guest
+verifies its release pair before use, and Fedora also selects a verified SQLite bundle.
+The workflows define which jobs must succeed. [Guest lane](../../.github/workflows/qemu-lane.yml) · [Artifact admission](../../scripts/native-build-artifact.py) · [CI Success](../../.github/workflows/ci.yml)
 
 ## Measured baseline
 
@@ -64,70 +63,16 @@ comparison. Never admit or boot a partial, stale, or corrupt image.
 [Presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)
 · [Cacheable size limits](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/#cacheable-size-limits)
 
-## Experiments to run next
+## November proposals
 
-1. **Reuse release binaries.** Trial one Linux platform. Bind the source,
-   workflow signer, producer run and attempt, native dependency and OCI
-   identities, toolchain, features, target, profile, and binary hashes. Only
-   promote successful trusted main builds. Keep packaged ABI smoke, SBOMs,
-   signing, R2 readback and the latest marker.
-   [GitHub attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
-   · [SLSA build requirements](https://slsa.dev/spec/v1.2/build-requirements)
-2. **Remove repeat setup and compilation.** Measure a pinned helper and QEMU
-   controller image against the current setup. Preserve libslirp validation,
-   package signatures, dependency inventory and explicit rolling-mirror
-   checks. Then compare one heavy nextest suite using a same-ABI archive and
-   independent partitions. Reconcile the exact test ID union and retain serial
-   libtest and shared-state constraints. Separate trusted cache publishing from
-   read-only PR consumption. Profile final links independently of cache hits.
-   [Nextest archives](https://nexte.st/docs/ci-features/archiving/)
-   · [Nextest partitions](https://nexte.st/docs/ci-features/partitioning/)
-   · [sccache](https://github.com/mozilla/sccache)
-3. **Canary one Linux helper or prebuilt runtime job on Cloudflare.** Use a
-   reusable pinned amd64 image, exact-source private R2 inputs, one active
-   instance and a fixed deadline. Return a bound execution receipt. Verify
-   privileges, cancellation, timeout and teardown under the replacement
-   scheduling policy. OMG's prior runtime body took 32 seconds, but the full
-   Cloudflare release compile exceeded 20 minutes. Measure the entire critical
-   path. Workers Builds fits Worker deploys with the documented 20-minute cap.
-   [Prior pilot](plain-cloudflare-ci.md)
-   · [Containers limits](https://developers.cloudflare.com/containers/platform/limits/)
-   · [Scheduling policy](https://developers.cloudflare.com/containers/configuration/scheduling-policy/)
-   · [Workers Builds limits](https://developers.cloudflare.com/workers/ci-cd/builds/limits-and-pricing/)
-4. **Shard the guest work before replacing the VMM.** In #1058 Fedora's
-   inventory rows totalled 281 seconds. The genuine Rust install took 113
-   seconds. Shadow two guests booted from one sealed read-only base with
-   independent writable overlays, identities and budgets. Split only isolated
-   rows and prove each expected case ran once. Keep live install and native
-   build/execute probes, reboot, systemd, privilege, package mutation, and
-   reset/fault evidence. Controller and guest resource caps need their own
-   capacity experiment. [Hosted evidence](https://github.com/omg-cli/omg/actions/runs/44313803542#artifacts)
-5. **Shadow alternate VM capacity.** Cloud Hypervisor is the closest
-   candidate for a firmware-boot trial against the existing publisher image
-   and all current guest oracles. Firecracker and Kata fit isolated helper
-   workloads. Fresh boot IDs, guest device behavior and transaction reset
-   need direct parity evidence before retiring QEMU lanes. Use supported KVM
-   hardware and an ephemeral, isolated runner with restricted access if
-   hosted capacity is the bottleneck. Keep real ARM and macOS checks.
-   [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor)
-   · [Firecracker](https://firecracker-microvm.github.io/)
-   · [GitHub ephemeral runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
-6. **Keep the Windows inner loop disposable.** Use native WHPX fresh overlays
-   or verified remote bundles. Keep guest writes on C: outside WSL and retain
-   only necessary evidence after cleanup. [Local QEMU](../qemu-local.md)
-7. **Verify exact-main delivery during bursts.** Rehearse three rapid main
-   pushes under the configured GitHub queue policy. An intermediate lost
-   baseline can block later exact-base coverage. Rehearse stacked PRs and
-   synthetic merge provenance before enabling merge queue. Preserve GitHub's
-   required check names and signer identity.
-   [GitHub concurrency](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency)
-   · [Merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+1. **Reuse release binaries.** The pilot proposed a one-platform trial.
+   The release workflow now defines source-bound archive smoke, packaging,
+   provenance and publication. [Release workflow](../../.github/workflows/release.yml)
+2. **Reuse setup and compilation.** Compare a pinned controller image and same-ABI nextest archives using the original test identities, serial constraints and rolling-package checks. Include final link time.
+3. **Trial Cloudflare compute.** The Ubuntu pilot's hosted body took 32 seconds, while a separate release build exceeded 20 minutes. Compare the full critical path, cleanup, privileges and actual credit consumption. [Runtime pilot](plain-cloudflare-ci.md)
+4. **Shard guests before changing the VMM.** In #1058, Fedora inventory rows totalled 281 seconds, including 113 seconds for the Rust install. A shadow trial would use separate writable overlays, identities and resource budgets, and demonstrate each expected case exactly once.
+5. **Require guest parity for a VMM replacement.** Fresh boot IDs, device behavior, package transactions and recovery require direct comparison against the existing guest oracles. Retain real ARM and macOS coverage.
+6. **Use disposable Windows guests.** The [local QEMU guide](../qemu-local.md) owns WHPX and overlay setup.
+7. **Test exact-main delivery during bursts.** Rehearse rapid main pushes, stacked PRs and synthetic merge provenance before changing queue policy.
 
-Cloudflare explicitly lists R2 within the shared startup award. Measure actual
-Containers billing and credit application before expanding compute. Standard
-GitHub runners for public repositories have no minute charge, so judge
-alternative capacity on whole-check latency and reliability.
-[Startup terms](https://www.cloudflare.com/startups/)
-· [R2 pricing](https://developers.cloudflare.com/r2/pricing/)
-· [Containers pricing](https://developers.cloudflare.com/containers/platform/pricing/)
-· [GitHub billing](https://docs.github.com/en/actions/concepts/billing-and-usage)
+The [full November pilot](https://github.com/omg-cli/omg/blob/ed25865d54709e47839e1355c5790438145cbac8/docs/operations/qemu-hybrid-ci-pilot.md) preserves the original experiment recipes and provider references. Use end-to-end latency, failures and actual billing to judge a replacement.

@@ -597,7 +597,7 @@ fn parse_paragraph_reads_required_and_numeric_fields() -> Result<()> {
     assert_eq!(package.source_key, "deb.example_debian");
     assert_eq!(package.version, "2:9.1.0-1");
     assert_eq!(package.description, "Vi IMproved - enhanced vi editor");
-    assert_eq!(package.installed_size, 3500);
+    assert_eq!(package.installed_size, 3500 * 1024);
     Ok(())
 }
 

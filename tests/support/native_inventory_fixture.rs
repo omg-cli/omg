@@ -1,66 +1,16 @@
 //! Private ALPM data and literal output oracles for the five inventory reports.
 
-use crate::common::{CommandResult, TestProject};
+use crate::common::{CommandResult, FixtureEntry, TestProject, fixture_snapshot};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Entry {
-    directory: bool,
-    len: u64,
-    modified: std::time::SystemTime,
-    readonly: bool,
-    bytes: Vec<u8>,
-    identity: (u64, u64, u32, u32, u32, i64, i64, i64, i64),
-}
+pub type Entry = FixtureEntry;
 
 // Reads may update atime; content, identity, ownership, permissions, mtime and ctime must not change.
 pub fn snapshot(root: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
-    fn visit(root: &Path, path: &Path, state: &mut BTreeMap<PathBuf, Entry>) -> Result<()> {
-        use std::os::unix::fs::MetadataExt as _;
-        let metadata = std::fs::symlink_metadata(path)?;
-        anyhow::ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "special fixture file: {}",
-            path.display()
-        );
-        state.insert(
-            path.strip_prefix(root)?.to_path_buf(),
-            Entry {
-                directory: metadata.is_dir(),
-                len: metadata.len(),
-                modified: metadata.modified()?,
-                readonly: metadata.permissions().readonly(),
-                bytes: if metadata.is_file() {
-                    std::fs::read(path)?
-                } else {
-                    Vec::new()
-                },
-                identity: (
-                    metadata.dev(),
-                    metadata.ino(),
-                    metadata.mode(),
-                    metadata.uid(),
-                    metadata.gid(),
-                    metadata.mtime(),
-                    metadata.mtime_nsec(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec(),
-                ),
-            },
-        );
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                visit(root, &entry?.path(), state)?;
-            }
-        }
-        Ok(())
-    }
-    let mut state = BTreeMap::new();
-    visit(root, root, &mut state)?;
-    Ok(state)
+    fixture_snapshot(root)
 }
 
 pub fn scaffold_state(root: &Path) -> Result<Vec<Option<BTreeMap<PathBuf, Entry>>>> {

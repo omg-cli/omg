@@ -214,7 +214,7 @@ check_native_counter() {
     arch:ec) native=(pacman -Qqe) ;;
     arch:tc) native=(pacman -Qq) ;;
     arch:oc) native=(pacman -Qdtq) ;;
-    arch:uc) native=(pacman -Quq) ;;
+    arch:uc) native=(pacman -Qu) ;;
     debian:tc|debian-trixie:tc|ubuntu:tc) native=(dpkg-query -W '-f=${db:Status-Status}\n') ;;
     debian:ec|debian-trixie:ec|ubuntu:ec) native=(apt-mark showmanual) ;;
     debian:oc|debian-trixie:oc|ubuntu:oc) native=(apt-get -s autoremove) ;;
@@ -349,6 +349,48 @@ check_outdated_native_count() {
         fi
         if ! cmp -s native-update-tuples.json product-update-tuples.json; then
           printf 'assertion failed: outdated update identities or versions disagree with native APT\n' >&2
+          return 1
+        fi
+        ;;
+      arch)
+        if ! jq -R -s -c '
+          split("\n") | map(select(. != "")) |
+          map(if test("^[^[:space:]]+ [^[:space:]]+ -> [^[:space:]]+(?: \\[ignored\\])?$")
+            then capture("^(?<name>[^[:space:]]+) (?<current_version>[^[:space:]]+) -> (?<new_version>[^[:space:]]+)(?: \\[ignored\\])?$") |
+              [.name, .current_version, .new_version]
+            else error("malformed native pacman update record") end) | sort
+        ' native-counter.raw > native-update-tuples.json; then
+          printf 'native pacman update reference processing failed\n' >&2
+          return 2
+        fi
+        if ! jq -c 'map([.name, .current_version, .new_version]) | sort' "$output" > product-update-tuples.json; then
+          printf 'assertion failed: outdated JSON tuple processing failed\n' >&2
+          return 1
+        fi
+        if ! cmp -s native-update-tuples.json product-update-tuples.json; then
+          printf 'assertion failed: outdated update identities or versions disagree with native pacman\n' >&2
+          return 1
+        fi
+        ;;
+      fedora)
+        if ! jq -R -s -c '
+          split("\n") |
+          (index("Available upgrades") as $idx | if $idx == null then [] else .[$idx + 1:] end) |
+          map(select(test("[^[:space:]]"))) |
+          map(if test("^[^[:space:]]+\\.[^.[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+$")
+            then capture("^(?<name>[^[:space:]]+)\\.[^.[:space:]]+[[:space:]]+(?<new_version>[^[:space:]]+)[[:space:]]+[^[:space:]]+$") |
+              [.name, .new_version]
+            else error("malformed native DNF update record") end) | unique | sort
+        ' native-counter.raw > native-update-tuples.json; then
+          printf 'native DNF update reference processing failed\n' >&2
+          return 2
+        fi
+        if ! jq -c 'map([.name, .new_version]) | sort' "$output" > product-update-tuples.json; then
+          printf 'assertion failed: outdated JSON tuple processing failed\n' >&2
+          return 1
+        fi
+        if ! cmp -s native-update-tuples.json product-update-tuples.json; then
+          printf 'assertion failed: outdated update identities or versions disagree with native DNF\n' >&2
           return 1
         fi
         ;;

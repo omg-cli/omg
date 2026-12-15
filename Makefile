@@ -315,4 +315,5 @@ ci-local-full: ci-local-quick
 .PHONY: audit-docs
 audit-docs:
 	python3 scripts/audit_docs.py
+	python3 scripts/check-docs-alignment.py .
 

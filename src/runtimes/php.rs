@@ -399,6 +399,7 @@ impl PhpManager {
     }
 
     /// Resolve a partial version against the upstream channel list.
+    /// Excludes prerelease channels consistently with `resolve_alias("latest")`.
     async fn resolve_requested_version(&self, version: &str) -> Result<String> {
         if !super::common::is_partial_version(version) {
             return Ok(version.to_owned());
@@ -406,6 +407,7 @@ impl PhpManager {
         let available = self.list_available().await?;
         let names: Vec<String> = available
             .iter()
+            .filter(|version| !version.prerelease)
             .map(|version| version.version.clone())
             .collect();
         Ok(super::resolve_version_request(&names, version))
@@ -515,7 +517,7 @@ impl PhpManager {
                 .prepare_staged("php", version, staging.path(), &version_dir)?;
         admission.before_execution(staging.path())?;
         println!("{} Verifying installation...", style::informative("→"));
-        if let Err(error) = smoke_php_async(staging.path()).await {
+        if let Err(error) = smoke_php(staging.path()).await {
             return Err(error.context(format!(
                 "The prebuilt PHP {version} binary does not run here (likely a foreign distro build); try OMG_PHP_DISTRO=<distro>"
             )));
@@ -562,21 +564,7 @@ super::common::impl_runtime_common!(PhpManager);
 /// Smoke-test the installed runtime: the interpreter must start and report
 /// its version. This is also the distro-compatibility probe: a build for a
 /// foreign distro fails here and the install is removed.
-#[cfg(test)]
-fn smoke_php(version_dir: &Path) -> Result<()> {
-    let php = version_dir.join("bin/php");
-    let mut command = std::process::Command::new(&php);
-    super::common::harden_untrusted_runtime_command(&mut command, version_dir);
-    command.arg("-v");
-    super::tool_artifacts::run_with_timeout(
-        command,
-        "PHP smoke test (`php -v`)",
-        std::time::Duration::from_secs(30),
-    )?;
-    Ok(())
-}
-
-async fn smoke_php_async(version_dir: &Path) -> Result<()> {
+async fn smoke_php(version_dir: &Path) -> Result<()> {
     let php = version_dir.join("bin/php");
     let mut command = std::process::Command::new(&php);
     super::common::harden_untrusted_runtime_command(&mut command, version_dir);
@@ -590,43 +578,30 @@ async fn smoke_php_async(version_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ensure the installed `php` is executable (tarballs may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("PHP installs are unsupported on this platform")
-}
+use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    #[test]
-    fn smoke_php_refuses_excessive_output() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn smoke_php_refuses_excessive_output() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
 
         let fixture = tempfile::tempdir()?;
+        let manager = super::PhpManager {
+            security: super::super::security::RuntimeSecurity::default(),
+            versions_dir: fixture.path().to_path_buf(),
+            client: super::download_client(),
+        };
+        assert_eq!(manager.current_version(), None);
         let bin = fixture.path().join("bin");
         std::fs::create_dir(&bin)?;
         let php = bin.join("php");
         std::fs::write(&php, b"#!/bin/sh\nhead -c 1100000 /dev/zero >&2\n")?;
         std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o700))?;
-        let error = super::smoke_php(fixture.path()).expect_err("probe output must be bounded");
+        let error = super::smoke_php(fixture.path())
+            .await
+            .expect_err("probe output must be bounded");
         assert!(error.to_string().contains("output"));
         Ok(())
     }

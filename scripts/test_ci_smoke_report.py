@@ -116,6 +116,23 @@ class ReportingTests(unittest.TestCase):
             )
             self.assertEqual(REPORT.verify(evidence), 0)
 
+    def test_verify_identifies_conflicting_and_truncated_delivery_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "run-ubuntu"
+            run.mkdir()
+            receipt = run / "reporting-status.json"
+            for raw in ('{"exit_code": 1, "exit_code": 0}', '{"exit_code":'):
+                with self.subTest(raw=raw):
+                    receipt.write_text(raw, encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(REPORT.__file__), "verify", "--evidence-root", str(root)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("Invalid Sentry delivery receipt: run-ubuntu/reporting-status.json",
+                                  result.stdout)
+
     def test_verify_rejects_failed_or_missing_delivery_receipts(self):
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
@@ -159,6 +176,8 @@ class ReportingTests(unittest.TestCase):
             "case_id": "qemu-fedora-lifecycle", "distro": "fedora", "result": "HARNESS_ERROR",
             "exit_code": 1, "elapsed_seconds": 1,
         }])]
+        candidates.append('[{"case_id":"qemu-arch-lifecycle","distro":"arch","result":"PASS",'
+                          '"exit_code":1,"exit_code":0,"elapsed_seconds":1}]')
         for candidate in candidates:
             with self.subTest(candidate=candidate), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)

@@ -10,7 +10,7 @@ These files are starting points. Read and edit a copy before using it. The [conf
 
 ## Before copying a file
 
-Run `omg config path` to find the settings file on this machine. Review `config.toml` before replacing an existing file. Review policy changes with whoever owns the policy; an example is not an approved organization policy.
+Review `config.toml` before replacing existing settings. Review policy changes with whoever owns the policy; an example is not an approved organization policy.
 
 For a new project, copy `.tool-versions` into its root, edit the example versions, and commit the reviewed file. `omg use node` can detect the Node pin there. The shell hook can select an already installed version when you enter the project. The file does not install runtimes, write `omg.lock`, or guarantee identical dependencies.
 

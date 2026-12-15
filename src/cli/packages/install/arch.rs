@@ -1188,9 +1188,17 @@ mod tests {
             let decoys = index.search("ztool", 50);
             let visible = if decoy_count == 50 { 50 } else { 5 };
             assert_eq!(decoys.len(), visible);
-            for (number, entry) in decoys.iter().take(decoy_count).enumerate() {
-                assert_eq!(entry.name.as_str(), format!("aaa-{number:03}"));
+            let mut expected_names = Vec::new();
+            if source_version.is_some() {
+                expected_names.push("ztool".to_string());
             }
+            if binary_version.is_some() {
+                expected_names.push("ztool-bin".to_string());
+            }
+            expected_names.extend((0..decoy_count).map(|number| format!("aaa-{number:03}")));
+            expected_names.truncate(visible);
+            let actual_names: Vec<&str> = decoys.iter().map(|entry| entry.name.as_str()).collect();
+            assert_eq!(actual_names, expected_names);
             let before_archive = file_state(&archive_path)?;
             let before_index = file_state(&index_path)?;
             let before_config = file_state(&config_path)?;

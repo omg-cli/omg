@@ -10,33 +10,51 @@ use anyhow::Context;
 use std::borrow::Cow;
 
 pub(super) async fn generate(include_vulns: bool) -> Result<Sbom, SbomError> {
+    if include_vulns {
+        return generate_with_audit().await.map(|(sbom, _)| sbom);
+    }
     let result = async {
         let manager = crate::package_managers::get_package_manager()?;
         let mut installed = manager
             .sbom_inventory()
             .await
             .context("Failed to list packages")?;
-        let audit = if include_vulns {
-            Some(
-                super::scan::scan_installed(
-                    manager.as_ref(),
-                    &super::vulnerability::VulnerabilityScanner::new(),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
         let mut after = manager
             .sbom_inventory()
             .await
             .context("Failed to list packages")?;
         verify_inventory(&mut installed, &mut after)?;
-        compose(
-            &installed,
-            audit.as_ref(),
-            crate::core::env::distro::detect_distro(),
+        compose(&installed, None, crate::core::env::distro::detect_distro())
+    }
+    .await;
+    result.map_err(|source| SbomError::Audit {
+        source: super::vulnerability::PackageSource(source),
+    })
+}
+
+pub(super) async fn generate_with_audit() -> Result<(Sbom, SecurityAuditResult), SbomError> {
+    let result = async {
+        let manager = crate::package_managers::get_package_manager()?;
+        let mut installed = manager
+            .sbom_inventory()
+            .await
+            .context("Failed to list packages")?;
+        let audit = super::scan::scan_installed(
+            manager.as_ref(),
+            &super::vulnerability::VulnerabilityScanner::new(),
         )
+        .await?;
+        let mut after = manager
+            .sbom_inventory()
+            .await
+            .context("Failed to list packages")?;
+        verify_inventory(&mut installed, &mut after)?;
+        let sbom = compose(
+            &installed,
+            Some(&audit),
+            crate::core::env::distro::detect_distro(),
+        )?;
+        Ok((sbom, audit))
     }
     .await;
     result.map_err(|source| SbomError::Audit {
@@ -153,15 +171,10 @@ fn compose(
     }) = audit
     {
         for identity in assessed {
-            let key = (
-                identity.name.clone(),
-                identity.version.clone(),
-                identity.architecture.clone(),
-            );
             anyhow::ensure!(
                 coverage
                     .insert(
-                        key,
+                        identity.clone(),
                         vec![SbomProperty {
                             name: "omg:advisory-coverage".into(),
                             value: "assessed".into()
@@ -172,16 +185,10 @@ fn compose(
             );
         }
         for package in unassessed {
-            let identity = &package.package;
-            let key = (
-                identity.name.clone(),
-                identity.version.clone(),
-                identity.architecture.clone(),
-            );
             anyhow::ensure!(
                 coverage
                     .insert(
-                        key,
+                        package.package.clone(),
                         vec![
                             SbomProperty {
                                 name: "omg:advisory-coverage".into(),
@@ -212,11 +219,7 @@ fn compose(
                 urlencoding::encode(package.architecture.as_deref().unwrap_or_default()),
             )
         });
-        let key = (
-            package.name.clone(),
-            package.version.clone(),
-            package.architecture.clone(),
-        );
+        let key = crate::core::security::scan::InstalledIdentity::from(package);
         anyhow::ensure!(
             identities.insert(key.clone(), reference.clone()).is_none(),
             "Duplicate installed SBOM identity"
@@ -303,12 +306,7 @@ fn compose(
                         identity.name == *name,
                         "Finding package identity conflicts with audit group"
                     );
-                    let key = (
-                        identity.name.clone(),
-                        identity.version.clone(),
-                        identity.architecture.clone(),
-                    );
-                    let reference = identities.get(&key).ok_or_else(|| {
+                    let reference = identities.get(identity).ok_or_else(|| {
                         anyhow::anyhow!(
                             "Finding {} refers to an absent installed component",
                             finding.id

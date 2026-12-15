@@ -314,17 +314,8 @@ fn show_package_tree_debian(package: &str) -> Result<Cmd<()>> {
     use crate::cli::components::Components;
     use crate::package_managers::debian_db;
 
-    let size = debian_db::get_package_size(package)?
+    let (size, mut dep_sizes) = debian_db::get_package_size_tree(package)?
         .ok_or_else(|| anyhow::anyhow!("Package '{package}' is not installed"))?;
-
-    let (dependencies, _) = debian_db::get_package_dependencies(package)?;
-
-    let mut dep_sizes: Vec<(String, i64)> = Vec::new();
-    for dep_name in dependencies {
-        if let Some(dep_size) = debian_db::get_package_size(&dep_name)? {
-            dep_sizes.push((dep_name, dep_size));
-        }
-    }
 
     dep_sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
     let total_deps: i64 = dep_sizes.iter().map(|(_, s)| s).sum();

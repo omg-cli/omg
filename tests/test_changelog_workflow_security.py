@@ -1,6 +1,7 @@
 """Security invariants for the changelog writer workflow."""
 
 from pathlib import Path
+import tomllib
 import unittest
 
 
@@ -9,6 +10,15 @@ TEXT = WORKFLOW.read_text(encoding="utf-8")
 
 
 class ChangelogWorkflowSecurityTests(unittest.TestCase):
+    def test_prepared_and_generated_changelogs_share_page_metadata(self):
+        root = WORKFLOW.parents[2]
+        config = tomllib.loads((root / "cliff.toml").read_text(encoding="utf-8"))
+        header = config["changelog"]["header"]
+        self.assertTrue(header.startswith("---\ntitle: Changelog\n"))
+        self.assertIn("\n---\n\n# Changelog\n", header)
+        prepared = (root / "docs/changelog.md").read_text(encoding="utf-8")
+        self.assertTrue(prepared.startswith(header))
+
     def test_generation_cannot_write_repository_contents(self):
         self.assertIn("permissions:\n  contents: read", TEXT)
         generation = TEXT.split("  generate-changelog:\n", 1)[1].split(

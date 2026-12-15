@@ -166,7 +166,7 @@ run-parallel	["run","--parallel","parallel-one,parallel-two"]	read	0	pass	-	herm
 run-all	["run","--all","smoke"]	read	0	pass	-	hermetic	hermetic:pass	all-tasks-executed	tempdir-drop
 team-golden-create-flags	["team","golden-path","create","flagged","--node","20","--python","3.12","--packages","ripgrep"]	isolated-write	0	pass	team-golden-list	hermetic	hermetic:pass	local:team-golden-create-flags	tempdir-drop
 team-compliance-export	["team","compliance","--export","${ROOT}/compliance.json"]	controlled-error	1	pass	team-init	hermetic	hermetic:pass	local:team-compliance-export	tempdir-drop
-team-compliance-enforce	["team","compliance","--enforce"]	read	0	pass	team-init	hermetic	hermetic:pass	local:team-compliance-enforce	tempdir-drop
+team-compliance-enforce	["team","compliance","--enforce"]	controlled-error	1	pass	team-init	hermetic	hermetic:pass	local:team-compliance-enforce	tempdir-drop
 enterprise-reports-type	["enterprise","reports","--report-type","quarterly"]	controlled-error	1	pass	-	hermetic	hermetic:pass	local:enterprise-reports-type	tempdir-drop
 enterprise-policy-scope	["enterprise","policy","show","--scope","global"]	controlled-error	1	pass	-	hermetic	hermetic:pass	local:enterprise-policy-scope	tempdir-drop
 enterprise-audit-export-flags	["enterprise","audit-export","--framework","iso27001","--period","2025-Q1","--output","./enterprise-evidence-flags"]	isolated-write	arch:0,debian:1,ubuntu:1,fedora:1	pass	-	hermetic	hermetic:pass	enterprise-audit-export-evidence	tempdir-drop

@@ -178,6 +178,14 @@ export TMPDIR="$scratch/tmp"
 export HOME="$scratch/home"
 mkdir -p "$HOME"
 
+for option in --case --staged-dir --release --distro --apt-abi --family --tier --executor --timeout-seconds --container-engine --evidence-dir; do
+  FAKE_INFO_EXIT=1 FAKE_ENGINE_ARGS="$scratch/empty-option-engine" \
+    assert_rc 2 "$runner" --evidence-dir "$scratch/empty-option-evidence" "$option" ""
+  grep -Fq -- "$option requires a value" "$scratch/command.out" || fail "missing diagnostic for empty $option"
+  [[ ! -e "$scratch/empty-option-evidence" ]] || fail "empty $option created evidence"
+  [[ ! -e "$scratch/empty-option-engine" ]] || fail "empty $option contacted the engine"
+done
+
 assert_rc 2 "$runner" --timeout-seconds 0
 assert_rc 2 "$runner" --timeout-seconds -1
 assert_rc 2 "$runner" --timeout-seconds 1.5

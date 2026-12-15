@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { z } from "zod";
 import { adaptReviewCandidate, gitBlobSha } from "../../../scripts/ai-review-candidate.mjs";
 import { proposalDigest } from "../../../scripts/ai-review-publication.mjs";
 import { verificationSchema } from "../../cloud-ci/src/verification-schema";
@@ -10,13 +10,13 @@ import {
   type SourceReviewProposal,
 } from "../../ci-inspector/src/review-contract";
 
-const requestSchema = Schema.Struct({
-  repository: Schema.Literal("omg-cli/omg"),
-  sha: Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/)),
-  branch: Schema.Literal("main"),
-  runId: Schema.String.check(Schema.isPattern(/^[1-9][0-9]{0,19}$/)),
-  attempt: Schema.String.check(Schema.isPattern(/^[1-9][0-9]{0,5}$/)),
-  source: Schema.Unknown,
+const requestSchema = z.strictObject({
+  repository: z.literal("omg-cli/omg"),
+  sha: z.string().regex(/^[a-f0-9]{40}$/),
+  branch: z.literal("main"),
+  runId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+  attempt: z.string().regex(/^[1-9][0-9]{0,5}$/),
+  source: sourceReviewInputSchema,
 });
 
 export type CoderProposalRequest = {
@@ -32,8 +32,8 @@ export function createCoderProposal(
   request: CoderProposalRequest,
   candidate: SourceReviewProposal,
 ) {
-  const identity = Schema.decodeUnknownSync(requestSchema, { onExcessProperty: "error" })(request);
-  const source = sourceReviewInputSchema.parse(identity.source);
+  const identity = requestSchema.parse(request);
+  const { source } = identity;
 
   if (
     identity.repository !== source.repository ||

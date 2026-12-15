@@ -99,7 +99,8 @@ Policy grades are ordered `Risk`, `Community`, `Verified`, and `Locked`. Source 
 
 ## Security policy
 
-The local policy is `~/.config/omg/policy.toml`. Inspect it with:
+The local policy file is `policy.toml` beside the settings file shown by
+`omg config path`. Inspect the active policy with the following command.
 
 ```bash
 omg audit policy
@@ -124,7 +125,7 @@ Transaction consent also applies to prepared APT and DNF operations, Homebrew co
 For a fresh Arch admission, declare which configured repositories use Arch Linux Security Tracker coordinates. For example, if these repository names have that meaning in your configuration:
 
 ```toml
-# ~/.config/omg/policy.toml
+# policy.toml in the resolved configuration directory
 advisory_requirement = "fresh_snapshot"
 arch_advisory_repositories = ["core", "extra", "multilib"]
 ```

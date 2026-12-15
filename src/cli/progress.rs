@@ -1,4 +1,11 @@
 //! Typed, Charm-inspired progress lanes.
+#![cfg_attr(
+    not(all(feature = "arch", feature = "debian-pure")),
+    allow(
+        dead_code,
+        reason = "some lane variants and helpers are feature-gated to Arch/Debian backends"
+    )
+)]
 //!
 //! Every unit of work is a [`ProgressTask`] created from a [`TaskSpec`]. Lanes
 //! join the process-wide registry owned by [`crate::cli::modern_ui`], so an
@@ -20,10 +27,6 @@ use crate::cli::style;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskKind {
     /// Indeterminate work with no figures beyond the label and message.
-    #[cfg_attr(
-        not(feature = "arch"),
-        allow(dead_code, reason = "ALPM download lane is Arch-only")
-    )]
     Spinner,
     /// Byte-oriented work. The total may arrive after the lane starts, so a
     /// pending lane renders as a spinner until the total is known.
@@ -36,10 +39,6 @@ pub(crate) enum TaskKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accent {
     Network,
-    #[cfg_attr(
-        not(feature = "arch"),
-        allow(dead_code, reason = "constructed by the Arch database-sync lane")
-    )]
     Database,
     System,
 }

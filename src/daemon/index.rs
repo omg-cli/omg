@@ -85,6 +85,16 @@ impl StringPool {
     fn get(&self, handle: u32) -> &str {
         &self.strings[handle as usize]
     }
+
+    #[inline]
+    fn get_arc(&self, handle: u32) -> Arc<str> {
+        Arc::clone(&self.strings[handle as usize])
+    }
+
+    /// Release the build-time deduplication map once the index is immutable.
+    fn finish_building(&mut self) {
+        self.dedup = AHashMap::new();
+    }
 }
 
 /// Trigram index mapping 3-byte substrings to package indices.
@@ -123,31 +133,58 @@ impl TrigramIndex {
             return None;
         }
 
-        let mut result: Option<Vec<u32>> = None;
+        // Gather posting lists for all query trigrams; any missing trigram
+        // immediately rules out all candidates.
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(bytes.len() - 2);
         for window in bytes.windows(3) {
             let trigram = [window[0], window[1], window[2]];
             match self.postings.get(&trigram) {
-                Some(posting) => {
-                    result = Some(match result {
-                        None => posting.clone(),
-                        Some(prev) => {
-                            let set: ahash::AHashSet<u32> = posting.iter().copied().collect();
-                            prev.into_iter().filter(|idx| set.contains(idx)).collect()
-                        }
-                    });
-                }
+                Some(posting) => lists.push(posting.as_slice()),
                 None => return Some(Vec::new()),
             }
         }
-        result
+
+        // Start from the shortest posting list and intersect in ascending
+        // order. Every posting list is strictly sorted because `insert`
+        // appends monotonically increasing package indices.
+        lists.sort_unstable_by_key(|list| list.len());
+        let mut result = lists[0].to_vec();
+        for posting in &lists[1..] {
+            if result.is_empty() {
+                break;
+            }
+            intersect_sorted_in_place(&mut result, posting);
+        }
+        Some(result)
     }
+}
+
+/// Intersect sorted `acc` in-place with sorted `other` in O(|acc| + |other|)
+/// time and zero extra allocations.
+fn intersect_sorted_in_place(acc: &mut Vec<u32>, other: &[u32]) {
+    let mut i = 0;
+    let mut j = 0;
+    let mut write = 0;
+    while i < acc.len() && j < other.len() {
+        match acc[i].cmp(&other[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                acc[write] = acc[i];
+                write += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    acc.truncate(write);
 }
 
 pub struct PackageIndex {
     name_kind: SearchNameKind,
     items: Vec<CompactPackageInfo>,
     pool: StringPool,
-    name_to_idx: AHashMap<String, usize>,
+    name_to_idx: AHashMap<Arc<str>, usize>,
     bloom: PackageBloomFilter,
     trigrams: Option<TrigramIndex>,
     rpm_summary_aliases: AHashMap<usize, Vec<u32>>,
@@ -189,8 +226,7 @@ struct RelevanceScore {
 }
 
 impl RelevanceScore {
-    const EXACT_NAME_MATCH: u8 = 5;
-    const RPM_BASENAME_MATCH: u8 = 4;
+    const EXACT_NAME_MATCH: u8 = 4;
     const PREFIX_MATCH: u8 = 3;
     const WORD_BOUNDARY_MATCH: u8 = 2;
     const SUBSTRING_MATCH: u8 = 1;
@@ -239,10 +275,11 @@ impl PackageIndex {
         };
         let name_lower = lowercase(name);
         let description_lower = lowercase(description);
+        let name_offset = self.pool.intern(name);
         let idx = self.items.len();
         self.items.push(CompactPackageInfo {
             rpm_eligible: true,
-            name_offset: self.pool.intern(name),
+            name_offset,
             name_lower_offset: self.pool.intern(&name_lower),
             version_offset: self.pool.intern(version),
             description_offset: self.pool.intern(description),
@@ -258,8 +295,14 @@ impl PackageIndex {
         if let Some(trigrams) = &mut self.trigrams {
             trigrams.insert(&name_lower, idx as u32);
         }
-        self.name_to_idx.entry(name.to_owned()).or_insert(idx);
+        self.name_to_idx
+            .entry(self.pool.get_arc(name_offset))
+            .or_insert(idx);
         self.bloom.insert(name);
+    }
+
+    fn finish_building(&mut self) {
+        self.pool.finish_building();
     }
 
     /// Create an empty index for isolated handler tests and explicitly empty states.
@@ -285,6 +328,7 @@ impl PackageIndex {
         for &(name, version, description) in records {
             index.push(name, version, description, "", 0, 0, "extra", &[], &[]);
         }
+        index.finish_building();
         index
     }
 
@@ -335,6 +379,7 @@ impl PackageIndex {
             // Keep original source provenance for ranking without changing wire output.
             index.items[idx].rpm_eligible = package.source == crate::core::PackageSource::Official;
         }
+        index.finish_building();
         index
     }
 
@@ -407,6 +452,7 @@ impl PackageIndex {
                     &pkg.licenses,
                 );
             }
+            index.finish_building();
             return Ok(index);
         }
 
@@ -428,6 +474,7 @@ impl PackageIndex {
                 &[],
             );
         }
+        index.finish_building();
         Ok(index)
     }
 
@@ -449,6 +496,7 @@ impl PackageIndex {
                 &pkg.licenses,
             );
         }
+        index.finish_building();
         Ok(index)
     }
 
@@ -480,7 +528,8 @@ impl PackageIndex {
                 let item = &self.items[idx as usize];
                 let name_lower = self.pool.get(item.name_lower_offset);
 
-                if let Some(score) = self.score_name_match(&query_lower, name_lower, idx as usize) {
+                if let Some(score) = Self::score_name_match(&query_lower, name_lower, idx as usize)
+                {
                     scored_matches.push((score, idx));
                     name_match_count += 1;
                 }
@@ -495,10 +544,7 @@ impl PackageIndex {
                     let desc_lower = self.pool.get(item.description_lower_offset);
                     if desc_finder.find(desc_lower.as_bytes()).is_some() {
                         let name_lower = self.pool.get(item.name_lower_offset);
-                        if self
-                            .score_name_match(&query_lower, name_lower, idx)
-                            .is_none()
-                        {
+                        if Self::score_name_match(&query_lower, name_lower, idx).is_none() {
                             scored_matches.push((
                                 RelevanceScore::new(
                                     RelevanceScore::DESCRIPTION_ONLY,
@@ -516,7 +562,7 @@ impl PackageIndex {
             for (idx, item) in self.items.iter().enumerate() {
                 let name_lower = self.pool.get(item.name_lower_offset);
 
-                if let Some(score) = self.score_name_match(&query_lower, name_lower, idx) {
+                if let Some(score) = Self::score_name_match(&query_lower, name_lower, idx) {
                     scored_matches.push((score, idx as u32));
                     name_match_count += 1;
                 } else if name_match_count < limit {
@@ -613,23 +659,7 @@ impl PackageIndex {
             .collect()
     }
 
-    fn score_name_match(
-        &self,
-        query_lower: &str,
-        name_lower: &str,
-        idx: usize,
-    ) -> Option<RelevanceScore> {
-        if name_lower != query_lower
-            && self.items[idx].rpm_eligible
-            && self.items[idx].source == WirePackageSource::Official
-            && self.name_kind.exact_key(query_lower, name_lower).is_some()
-        {
-            return Some(RelevanceScore::new(
-                RelevanceScore::RPM_BASENAME_MATCH,
-                name_lower.len(),
-                idx,
-            ));
-        }
+    fn score_name_match(query_lower: &str, name_lower: &str, idx: usize) -> Option<RelevanceScore> {
         let query_len = query_lower.len();
         let mut found_substring = false;
 
@@ -1690,5 +1720,27 @@ mod tests {
         let short_hits = index.search("al", usize::MAX);
         assert_eq!(short_hits.len(), 1);
         assert_eq!(short_hits[0].name, "alpha");
+    }
+
+    #[test]
+    fn trigram_sorted_intersection_and_dedup_release() {
+        let index = PackageIndex::from_records(&[
+            ("firefox", "130.0", "Web browser"),
+            ("firefox-developer-edition", "130.0", "Dev browser"),
+            ("firejail", "0.9", "Sandbox"),
+            ("foxtrot", "1.0", "Dance"),
+        ]);
+        assert!(
+            index.pool.dedup.is_empty(),
+            "build-time dedup table must be released after index construction"
+        );
+        assert!(index.get("firefox").is_some());
+        let candidates = index
+            .trigrams
+            .as_ref()
+            .expect("literal index builds trigrams")
+            .candidates("firefox")
+            .expect("query >= 3 bytes uses trigrams");
+        assert_eq!(candidates, vec![0, 1]);
     }
 }

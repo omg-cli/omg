@@ -465,7 +465,8 @@ impl SwiftManager {
         let staging =
             verify_and_extract_tarball(&keyring, &download_path, &sig_path, &self.versions_dir)
                 .await?;
-        self.publish_install(&staging, &version, &download_path, &url)?;
+        self.publish_install_async(&staging, &version, &download_path, &url)
+            .await?;
         remove_file_best_effort(&download_path, "runtime archive");
 
         print_installed("Swift", &version);
@@ -474,6 +475,36 @@ impl SwiftManager {
         Ok(())
     }
 
+    async fn publish_install_async(
+        &self,
+        staging: &tempfile::TempDir,
+        version: &str,
+        download_path: &Path,
+        url: &str,
+    ) -> Result<()> {
+        let version_dir = self.versions_dir.join(version);
+        if !staging.path().join(SWIFT_BINARY).is_file() {
+            remove_file_best_effort(download_path, "runtime archive");
+            anyhow::bail!(
+                "Installed Swift archive but found no `{SWIFT_BINARY}` inside; \
+                 refusing to publish an incomplete toolchain"
+            );
+        }
+        make_staged_executable(&staging.path().join(SWIFT_BINARY))?;
+        let publisher =
+            super::security::record_download("swift", version, &version_dir, download_path, url)?;
+        let admission =
+            self.security
+                .prepare_staged("swift", version, staging.path(), &version_dir)?;
+        admission.before_execution(staging.path())?;
+        println!("{} Verifying installation...", style::informative("→"));
+        smoke_swift_async(staging.path(), version).await?;
+        complete_staged_install(staging, &version_dir, version)?;
+        publisher.commit();
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn publish_install(
         &self,
         staging: &tempfile::TempDir,
@@ -552,18 +583,17 @@ fn validate_keyring(_path: &Path) -> Result<()> {
     anyhow::bail!("Swift signature verification requires the pgp feature")
 }
 
-/// Smoke-test the toolchain and bind its reported version to the request.
-fn smoke_swift(version_dir: &Path, expected: &str) -> Result<()> {
+/// Build the hardened `swift --version` smoke-test command.
+fn swift_smoke_command(version_dir: &Path) -> std::process::Command {
     let swift = version_dir.join(SWIFT_BINARY);
     let mut command = std::process::Command::new(&swift);
     super::common::harden_untrusted_runtime_command(&mut command, version_dir);
     command.arg("--version");
-    let output = super::tool_artifacts::run_with_timeout(
-        command,
-        "Swift smoke test",
-        std::time::Duration::from_secs(30),
-    )?;
-    let text = std::str::from_utf8(&output).context("Swift version output is not UTF-8")?;
+    command
+}
+
+fn verify_swift_smoke_output(output: &[u8], expected: &str) -> Result<()> {
+    let text = std::str::from_utf8(output).context("Swift version output is not UTF-8")?;
     let actual = text
         .lines()
         .find_map(|line| {
@@ -578,28 +608,31 @@ fn smoke_swift(version_dir: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Ensure the installed `swift` is executable (tarballs may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
+/// Async smoke-test of the toolchain off the Tokio executor thread.
+async fn smoke_swift_async(version_dir: &Path, expected: &str) -> Result<()> {
+    let command = swift_smoke_command(version_dir);
+    let output = super::tool_artifacts::run_with_timeout_async(
+        command,
+        "Swift smoke test",
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    verify_swift_smoke_output(&output, expected)
 }
 
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("Swift installs are unsupported on this platform")
+/// Smoke-test the toolchain and bind its reported version to the request.
+#[cfg(test)]
+fn smoke_swift(version_dir: &Path, expected: &str) -> Result<()> {
+    let command = swift_smoke_command(version_dir);
+    let output = super::tool_artifacts::run_with_timeout(
+        command,
+        "Swift smoke test",
+        std::time::Duration::from_secs(30),
+    )?;
+    verify_swift_smoke_output(&output, expected)
 }
+
+use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {

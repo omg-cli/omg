@@ -483,7 +483,13 @@ pub fn verify_audit_log(_ctx: &CliContext) -> Result<()> {
     crate::core::security::audit::ensure_complete_collection(
         &crate::core::paths::data_dir().join("audit/incomplete"),
     )?;
-    let logger = AuditLogger::new().context("Failed to open audit log")?;
+    let Some(logger) = AuditLogger::open_existing().context("Failed to open audit log")? else {
+        println!(
+            "  {} No audit log exists yet.",
+            style::maybe_color("ℹ", |t| t.blue().to_string())
+        );
+        return Ok(());
+    };
     let report = match logger.verify_integrity() {
         Ok(report) => report,
         Err(error) if error.is_not_found() => {
@@ -591,6 +597,31 @@ pub fn show_policy(_ctx: &CliContext) -> Result<()> {
         } else {
             style::maybe_color("No", |t| t.yellow().to_string())
         }
+    );
+    let advisory_req = match policy.advisory_requirement {
+        crate::core::security::policy::AdvisoryRequirement::Optional => "optional",
+        crate::core::security::policy::AdvisoryRequirement::Review => "review",
+        crate::core::security::policy::AdvisoryRequirement::FreshSnapshot => "fresh_snapshot",
+    };
+    println!(
+        "  {} {}",
+        style::dim("Advisory Requirement:"),
+        style::maybe_color(advisory_req, |t| t.cyan().to_string())
+    );
+    let arch_repos = if policy.arch_advisory_repositories.is_empty() {
+        "(none)".to_string()
+    } else {
+        policy
+            .arch_advisory_repositories
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!(
+        "  {} {}",
+        style::dim("Arch Advisory Repositories:"),
+        style::maybe_color(&arch_repos, |t| t.cyan().to_string())
     );
 
     if !policy.banned_packages.is_empty() {
@@ -1384,7 +1415,7 @@ pub async fn fix_vulnerabilities(
         fix_requires_arch()?;
 
         println!(
-            "\n{} Fixed {} packages.",
+            "\n{} Upgraded {} package(s). Run `omg audit` to verify findings are resolved.",
             style::success("✓"),
             to_upgrade.len()
         );
@@ -1484,94 +1515,81 @@ pub async fn export_compliance(
     let now = jiff::Timestamp::now();
     let timestamp = now.strftime("%Y%m%d_%H%M%S").to_string();
 
-    // Generate different evidence based on framework
-    match framework.to_lowercase().as_str() {
-        "soc2" => {
-            // SOC 2 requires:
-            // - Audit log of changes
-            // - Vulnerability scan results
-            // - SBOM
-            // - Configuration documentation
+    // SOC 2 evidence export (only SOC 2 is implemented; validated above):
+    // - Audit log of changes (capped at 1000 recent entries)
+    // - Vulnerability scan results
+    // - SBOM
+    // - Configuration documentation
 
-            // 1. Export audit log
-            let logger =
-                AuditLogger::new().context("Failed to open audit log for compliance export")?;
-            let entries = read_audit_entries(&logger, 1000, None)?;
-            let json = serde_json::to_string_pretty(&entries)?;
-            let log_path = output_dir.join(format!("audit-log-{timestamp}.json"));
-            write_private_export(&log_path, json.as_bytes())?;
+    // 1. Export audit log
+    let logger = AuditLogger::new().context("Failed to open audit log for compliance export")?;
+    let entries = read_audit_entries(&logger, 1000, None)?;
+    let json = serde_json::to_string_pretty(&entries)?;
+    let log_path = output_dir.join(format!("audit-log-{timestamp}.json"));
+    write_private_export(&log_path, json.as_bytes())?;
+    println!(
+        "  {} Audit log: {}",
+        style::success("✓"),
+        log_path.display()
+    );
+
+    // 2 & 3. Export vulnerability scan and SBOM from one consistent assessment
+    let generator = SbomGenerator::new().with_vulnerabilities(true);
+    let sbom = {
+        #[cfg(unix)]
+        {
+            let (sbom, scan) = generator
+                .generate_system_sbom_with_audit()
+                .await
+                .context("Failed to generate compliance scan and SBOM")?;
+            let vuln_count: usize = scan.vulnerabilities.iter().map(|(_, v)| v.len()).sum();
+            crate::core::usage::track_vulnerabilities_found(vuln_count as u64);
+            let json = serde_json::to_string_pretty(&scan)?;
+            let scan_path = output_dir.join(format!("vulnerability-scan-{timestamp}.json"));
+            write_private_export(&scan_path, json.as_bytes())?;
             println!(
-                "  {} Audit log: {}",
+                "  {} Vulnerability scan: {}",
                 style::success("✓"),
-                log_path.display()
+                scan_path.display()
             );
+            sbom
+        }
 
-            // 2. Export vulnerability scan
-            #[cfg(unix)]
-            {
-                let scan = security_audit_result().await?;
-                let json = serde_json::to_string_pretty(&scan)?;
-                let scan_path = output_dir.join(format!("vulnerability-scan-{timestamp}.json"));
-                write_private_export(&scan_path, json.as_bytes())?;
-                println!(
-                    "  {} Vulnerability scan: {}",
-                    style::success("✓"),
-                    scan_path.display()
-                );
-            }
-
-            #[cfg(not(unix))]
+        #[cfg(not(unix))]
+        {
             println!(
                 "  {} Vulnerability scan skipped: daemon unavailable on this platform",
                 style::warning("⚠")
             );
-
-            // 3. Generate SBOM
-            let generator = SbomGenerator::new().with_vulnerabilities(true);
-            let sbom = generator
+            generator
                 .generate_system_sbom()
                 .await
-                .context("Failed to generate SBOM for compliance export")?;
-            let sbom_filename = format!("sbom-{timestamp}.json");
-            let sbom_path = output_dir.join(sbom_filename);
-            generator.export_json(&sbom, &sbom_path)?;
-            println!("  {} SBOM: {}", style::success("✓"), sbom_path.display());
+                .context("Failed to generate SBOM for compliance export")?
+        }
+    };
+    crate::core::usage::track_sbom_generated();
+    let sbom_filename = format!("sbom-{timestamp}.json");
+    let sbom_path = output_dir.join(sbom_filename);
+    generator.export_json(&sbom, &sbom_path)?;
+    println!("  {} SBOM: {}", style::success("✓"), sbom_path.display());
 
-            // 4. Configuration snapshot
-            let config_snapshot = serde_json::json!({
-                "framework": "SOC2",
-                "generated_at": now.to_string(),
-                "period": period,
-                "policy": SecurityPolicy::load_default()
-                    .context("Failed to load security policy")?,
-            });
-            let config_path = output_dir.join(format!("config-snapshot-{timestamp}.json"));
-            let config_json = serde_json::to_string_pretty(&config_snapshot)?;
-            write_private_export(&config_path, config_json.as_bytes())?;
-            println!(
-                "  {} Configuration: {}",
-                style::success("✓"),
-                config_path.display()
-            );
-        }
-        "iso27001" | "hipaa" | "pci-dss" | "fedramp" => {
-            // Honest failure: no evidence generator exists for these frameworks
-            // yet. Falling through to the success message below would claim an
-            // export that never happened.
-            anyhow::bail!(
-                "{} compliance evidence export is not implemented in this build; \
-                 only 'soc2' generates evidence files",
-                framework.to_uppercase()
-            );
-        }
-        other => {
-            // Unreachable when reached through the CLI (validated upstream),
-            // but must not fall through to a success message.
-            anyhow::bail!(
-                "Unknown compliance framework: {other}. Supported: soc2, iso27001, hipaa, pci-dss, fedramp"
-            );
-        }
-    }
+    // 4. Configuration snapshot (`period` is an export label; audit log is capped at 1000 entries)
+    let config_snapshot = serde_json::json!({
+        "framework": "SOC2",
+        "generated_at": now.to_string(),
+        "period": period,
+        "audit_log_entry_limit": 1000,
+        "policy": SecurityPolicy::load_default()
+            .context("Failed to load security policy")?,
+    });
+    let config_path = output_dir.join(format!("config-snapshot-{timestamp}.json"));
+    let config_json = serde_json::to_string_pretty(&config_snapshot)?;
+    write_private_export(&config_path, config_json.as_bytes())?;
+    println!(
+        "  {} Configuration: {}",
+        style::success("✓"),
+        config_path.display()
+    );
 
     println!(
         "\n{} Evidence exported to {}",

@@ -502,10 +502,17 @@ fn run_project_command(
         // POSIX sh: operands after the -c command string become positional
         // parameters ($1, "$@", ...) inside the script, so extra args reach the
         // command without ad-hoc shell quoting of interpolated values.
+        // For plain generated commands (no shell operators or positional refs),
+        // forward `"$@"` explicitly so extra flags reach the underlying tool.
         // https://pubs.opengroup.org/onlinepubs/9699919799/utilities/sh.html
+        let sh_command = if !args.is_empty() && should_append_positional_args(custom_cmd) {
+            format!("{custom_cmd} \"$@\"")
+        } else {
+            custom_cmd.clone()
+        };
         let status = std::process::Command::new("sh")
             .arg("-c")
-            .arg(custom_cmd)
+            .arg(&sh_command)
             .arg("sh")
             .args(args)
             .current_dir(path)
@@ -602,15 +609,22 @@ pub fn diff(branch: &str) -> Result<()> {
         println!("{} {}", style::arrow("→"), style::package(name));
 
         let lock_path = PathBuf::from(&project.path).join("omg.lock");
-        if !lock_path.exists() {
-            println!("  {}", style::dim("No omg.lock file"));
-            continue;
-        }
-
         let diff_bytes = git_lockfile_diff(Path::new(&project.path), branch)?;
 
         if diff_bytes.is_empty() {
-            println!("  {}", style::success("No changes"));
+            if !lock_path.exists() {
+                println!("  {}", style::dim("No omg.lock file"));
+            } else if is_untracked_lockfile(Path::new(&project.path))? {
+                let added = std::fs::read_to_string(&lock_path)
+                    .map_or(0, |content| content.lines().count());
+                println!(
+                    "  {} +{} lines, -0 lines (untracked)",
+                    style::warning("Changes:"),
+                    added
+                );
+            } else {
+                println!("  {}", style::success("No changes"));
+            }
         } else {
             let diff = String::from_utf8_lossy(&diff_bytes);
             // Skip the +++/--- file-header lines so they aren't counted as changes
@@ -661,6 +675,40 @@ fn git_lockfile_diff(project_path: &Path, branch: &str) -> Result<Vec<u8>> {
         );
     }
     Ok(output.stdout)
+}
+
+fn should_append_positional_args(command: &str) -> bool {
+    !command.is_empty()
+        && !command.contains(|c| {
+            matches!(
+                c,
+                ';' | '&' | '|' | '<' | '>' | '\n' | '\r' | '`' | '$' | '(' | ')' | '#'
+            )
+        })
+}
+
+fn is_untracked_lockfile(project_path: &Path) -> Result<bool> {
+    let mut command = crate::core::privilege::system_command("git")?;
+    let output = command
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "omg.lock",
+        ])
+        .current_dir(project_path)
+        .output()
+        .with_context(|| {
+            format!(
+                "Failed to check untracked omg.lock in {}",
+                project_path.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
 /// Check all project environments without mutating them.

@@ -1490,7 +1490,25 @@ fn with_decompressed_tar<R, T>(
 where
     R: Read,
 {
-    let budget = BudgetedSink::max_budget();
+    with_decompressed_tar_budget(
+        reader,
+        member_name,
+        temp_dir,
+        BudgetedSink::max_budget(),
+        consume,
+    )
+}
+
+fn with_decompressed_tar_budget<R, T>(
+    reader: R,
+    member_name: &str,
+    temp_dir: &Path,
+    budget: u64,
+    consume: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T>
+where
+    R: Read,
+{
     if member_name.ends_with(".tar.zst") || member_name.ends_with(".tar.zstd") {
         let decoder = ruzstd::decoding::StreamingDecoder::new(reader)
             .map_err(|error| anyhow::anyhow!("Failed to create zstd decoder: {error}"))?;
@@ -3749,14 +3767,22 @@ mod tests {
         let bomb = encoder.finish().expect("finish");
 
         // A 1 MiB budget: far below the 64 MiB expansion, so the abort must
-        // fire mid-stream, long before the full payload is produced.
+        // fire mid-stream through the production `with_decompressed_tar_budget`
+        // decoder long before the full payload is produced.
         const TEST_BUDGET_BYTES: u64 = 1024 * 1024;
-        let mut reader =
-            tar_payload_reader_with_budget(&bomb, TEST_BUDGET_BYTES).expect("gzip detection");
+        let temp = tempfile::tempdir().expect("tempdir");
         let mut sink = Vec::new();
-        let error = reader
-            .read_to_end(&mut sink)
-            .expect_err("budget must abort the stream mid-decompression");
+        let error = with_decompressed_tar_budget(
+            bomb.as_slice(),
+            "data.tar.gz",
+            temp.path(),
+            TEST_BUDGET_BYTES,
+            |reader| {
+                reader.read_to_end(&mut sink)?;
+                Ok(())
+            },
+        )
+        .expect_err("budget must abort the stream mid-decompression");
 
         assert!(error.to_string().contains("exceeds"), "{error}");
         assert!(

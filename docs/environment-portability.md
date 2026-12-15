@@ -74,8 +74,8 @@ this preview. Do not include credentials or employer-private data in shared file
 
 The environment section uses schema version 1. The planner accepts a manifest up
 to 256 KiB, at most 512 tools, and at most 128 dotfile mappings. Tool and package
-identifiers may be up to 128 characters; relative dotfile paths may be up to 1024
-characters. Invalid targets, undeclared tool mappings, unsafe paths, and duplicate
+identifiers accept up to 128 ASCII characters. Relative dotfile paths accept up to
+1024 UTF-8 bytes. Invalid targets, undeclared tool mappings, unsafe paths, and duplicate
 dotfile destinations fail validation.
 
 This is the first portability increment. Cross-platform resolution, reviewed

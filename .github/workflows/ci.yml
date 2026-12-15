@@ -150,6 +150,17 @@ jobs:
           echo "10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235  $RUNNER_TEMP/bun/bun-linux-x64/bun" | sha256sum -c -
           echo "$RUNNER_TEMP/bun/bun-linux-x64" >> "$GITHUB_PATH"
 
+      - name: Check JavaScript and TypeScript repository rules
+        if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')
+        shell: bash
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun test tools/oxlint/repository.test.mjs
+          bun run lint
+          git ls-files -z -- '*.js' '*.jsx' '*.mjs' '*.cjs' '*.ts' '*.tsx' '*.mts' '*.cts' \
+            ':(exclude)tools/oxlint/anti-slop/**' ':(exclude)vendor/**' |
+            xargs -0 -r bun run oxlint --config tools/oxlint/repository.json --disable-nested-config -A correctness --
+
       - name: Verify Inspector dependency contracts
         if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')
         shell: bash

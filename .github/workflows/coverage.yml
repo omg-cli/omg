@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 permissions:
   contents: read
@@ -1127,7 +1127,7 @@ jobs:
         with:
           name: coverage-regions-${{ github.run_id }}-${{ github.run_attempt }}
           path: coverage-regions.json.gz
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 90 || 14 }}
           if-no-files-found: error
 
       - name: Generate function coverage evidence
@@ -1135,7 +1135,7 @@ jobs:
         env:
           COVERAGE_REUSE_MERGED_PROFILE: ${{ steps.lcov_report.outcome == 'success' }}
         run: |
-          LLVM_COV_FLAGS='-show-functions -sources src/core/security/audit.rs' \
+          LLVM_COV_FLAGS='-show-functions -sources src/core/security/audit/mod.rs src/core/security/audit/queue.rs src/core/security/audit/storage.rs src/core/security/audit/system.rs' \
             bash scripts/run-coverage-report.sh > coverage-functions.txt
           test -s coverage-functions.txt
 
@@ -1145,7 +1145,7 @@ jobs:
         with:
           name: coverage-functions
           path: coverage-functions.txt
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 90 || 14 }}
           if-no-files-found: error
 
       - name: Coverage summary

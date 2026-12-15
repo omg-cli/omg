@@ -30,7 +30,7 @@ pub struct Cli {
 
     /// Show all commands including advanced ones
     #[arg(long = "all-commands", global = true)]
-    pub all: bool,
+    pub all_commands: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -41,7 +41,7 @@ pub enum Commands {
     // ═══════════════════════════════════════════════════════════════════════
     // PACKAGE MANAGEMENT
     // ═══════════════════════════════════════════════════════════════════════
-    /// Search for packages across configured repositories (12-24x faster)
+    /// Search for packages across configured repositories
     #[command(visible_alias = "s", next_help_heading = "Package Management")]
     Search {
         /// Package name or keyword to search for (e.g., firefox)
@@ -246,7 +246,7 @@ pub enum Commands {
         uninstall: bool,
     },
 
-    /// List installed versions (or available if --available/-A)
+    /// List installed versions (or available if --available/-a)
     #[command(visible_alias = "ls")]
     List {
         /// Runtime to list versions for (omit for all)
@@ -266,7 +266,7 @@ pub enum Commands {
     Hook {
         /// Shell type
         #[arg(value_enum)]
-        shell: ShellKind,
+        shell: HookShellKind,
         /// Remove OMG shell integration from the rc file instead of printing it
         #[arg(long)]
         uninstall: bool,
@@ -288,8 +288,8 @@ pub enum Commands {
     #[command(hide = true)]
     HookEnv {
         /// Shell type
-        #[arg(short, long, value_enum, default_value_t = ShellKind::Zsh)]
-        shell: ShellKind,
+        #[arg(short, long, value_enum, default_value_t = HookShellKind::Zsh)]
+        shell: HookShellKind,
     },
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -552,6 +552,26 @@ pub enum TransactionTypeFilter {
     Sync,
 }
 
+/// Shells supported by `omg hook` and `omg hook-env`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum HookShellKind {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl HookShellKind {
+    /// Canonical shell name understood by `hooks::print_hook` and `hooks::hook_env`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookShellKind::Bash => "bash",
+            HookShellKind::Zsh => "zsh",
+            HookShellKind::Fish => "fish",
+        }
+    }
+}
+
 /// Shells supported by `omg completions`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ShellKind {
@@ -579,10 +599,15 @@ impl ShellKind {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ProjectStack {
+    #[value(alias = "rs")]
     Rust,
+    #[value(alias = "react-ts")]
     React,
+    #[value(alias = "ts", alias = "typescript")]
     Node,
+    #[value(alias = "py")]
     Python,
+    #[value(alias = "golang")]
     Go,
 }
 

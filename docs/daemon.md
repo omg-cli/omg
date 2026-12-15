@@ -44,15 +44,7 @@ stops with a message naming that socket instead of starting a second instance:
 Daemon is already running and responding on /run/user/1000/omg.sock
 ```
 
-```bash
-# The order the socket path is resolved in (first match wins):
-#   1. $OMG_SOCKET_PATH
-#   2. $XDG_RUNTIME_DIR/omg.sock
-#   3. /run/user/<uid>/omg.sock
-#   4. /tmp/omg-<uid>/omg.sock
-#   5. a private <data-dir>/run/omg.sock when the /tmp fallback exists but is unsafe
-omg daemon-status
-```
+Use `omg daemon-status` to check the running instance. To locate its socket under your account, see [Where the socket lives](./ipc.md#where-the-socket-lives).
 
 The socket is bound mode `0600` and its parent directory mode `0700`; both ends revalidate
 that the parent is a real directory owned by you with no group or world bits. A stale socket
@@ -62,14 +54,9 @@ frame format and the message families.
 
 ## State it holds
 
-- **In-memory cache (`moka`):** recent search results, package details, and system status,
-  with bounded eviction so memory does not grow without limit.
-- **JSON status snapshot:** versioned, published with a same-directory temporary file,
-  `fsync`, and atomic rename, so a reader sees a complete document or the previous one.
-- **Package index:** built from the official repository databases; the native databases stay
-  the authority, so the index is disposable.
-- **Binary status snapshot:** the fixed 32-byte record read by the prompt counters. See
-  [cache](./cache.md) for its layout and freshness rule.
+The daemon keeps an in-memory query cache and a disposable package index built
+from the repository databases. It also writes JSON and binary status snapshots.
+See [cache](./cache.md) for their locations, readers and freshness rules.
 
 **Limit:** all cached package and status state is derived. The daemon does not own package
 transactions or transaction history. It can append best-effort security events to the audit

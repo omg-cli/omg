@@ -116,6 +116,7 @@ jobs:
         run: |
           bun run - <<'JS'
           import { mkdirSync, writeFileSync } from "node:fs";
+          import { codingPolicySha256 } from "./services/ci-coder/src/instruction-profiles.ts";
           import { homedir } from "node:os";
           import path from "node:path";
           const root = path.join(homedir(), "ci");
@@ -128,7 +129,7 @@ jobs:
             OMG_CI_CODER_SKILL_BUNDLE_SHA256: bundleSha256 } = process.env;
           if (!/^sha256:[a-f0-9]{64}$/.test(imageDigest ?? "") ||
               !/^[a-f0-9]{40}$/.test(verifierRevision ?? "") ||
-              !/^[a-f0-9]{64}$/.test(bundleSha256 ?? "")) throw new Error("Missing immutable OMG deployment pins");
+              bundleSha256 !== codingPolicySha256) throw new Error("Mismatched immutable OMG deployment pins");
           for (const [, variable] of services)
             if (!/^[^\s]{32,512}$/.test(process.env[variable] ?? "")) throw new Error(`Missing dedicated OMG credential: ${variable}`);
           mkdirSync(root, { mode: 0o700 });
@@ -205,6 +206,7 @@ jobs:
         run: |
           bun run - <<'JS'
           import { mkdirSync, writeFileSync } from "node:fs";
+          import { codingPolicySha256 } from "./services/ci-coder/src/instruction-profiles.ts";
           import { homedir } from "node:os";
           import path from "node:path";
           const root = path.join(homedir(), "ci");
@@ -217,7 +219,7 @@ jobs:
             OMG_CI_CODER_SKILL_BUNDLE_SHA256: bundleSha256 } = process.env;
           if (!/^sha256:[a-f0-9]{64}$/.test(imageDigest ?? "") ||
               !/^[a-f0-9]{40}$/.test(verifierRevision ?? "") ||
-              !/^[a-f0-9]{64}$/.test(bundleSha256 ?? "")) throw new Error("Missing immutable OMG deployment pins");
+              bundleSha256 !== codingPolicySha256) throw new Error("Mismatched immutable OMG deployment pins");
           for (const [, variable] of services)
             if (!/^[^\s]{32,512}$/.test(process.env[variable] ?? "")) throw new Error(`Missing dedicated OMG credential: ${variable}`);
           mkdirSync(root, { mode: 0o700 });

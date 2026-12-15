@@ -417,6 +417,27 @@ impl EventQueue {
             "telemetry queue persistence is disabled after a load failure"
         );
         let path = Self::path()?;
+        let lock_path = path.with_extension("lock");
+        let mut lock_options = std::fs::OpenOptions::new();
+        lock_options
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            lock_options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+        }
+        let lock_file = lock_options.open(&lock_path).with_context(|| {
+            format!(
+                "Failed to open telemetry queue lock: {}",
+                lock_path.display()
+            )
+        })?;
+        lock_file
+            .lock()
+            .with_context(|| format!("Failed to lock telemetry queue: {}", lock_path.display()))?;
         let persisted = PersistedEventQueue {
             format_version: QUEUE_FORMAT_VERSION,
             events: self
@@ -427,8 +448,10 @@ impl EventQueue {
         };
         let content =
             serde_json::to_vec(&persisted).context("Failed to serialize telemetry queue")?;
-        crate::core::safe_ops::atomic_write_file_sync(&path, content)
-            .with_context(|| format!("Failed to save telemetry queue: {}", path.display()))?;
+        let write_result = crate::core::safe_ops::atomic_write_file_sync(&path, content)
+            .with_context(|| format!("Failed to save telemetry queue: {}", path.display()));
+        let _ = lock_file.unlock();
+        write_result?;
 
         // Reset persist tracking
         self.events_since_persist.store(0, Ordering::Relaxed);
@@ -866,11 +889,6 @@ pub async fn end_session_and_flush() {
         enqueue(event);
     } else {
         tracing::debug!("Telemetry session lock poisoned; skipping session-end event");
-    }
-
-    // Track startup performance if available
-    if let Some(startup_ms) = get_startup_duration_ms() {
-        track_performance_event("cli_startup", startup_ms);
     }
 
     // Flush all events

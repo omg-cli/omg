@@ -94,10 +94,8 @@ $replication
 ## Verification (agent fills before promoting)
 
 - [ ] Reran the failing leg from the issue runbook: PASS
-- [ ] Fixture suites green: \`./scripts/test-release-smoke.sh\`, \`./scripts/test-qa-file-issue.sh\`, \`./scripts/test-qa-open-pr.sh\`, \`./scripts/test-qa-audit.sh\`
 
-Keep the issue open after merge until an authoritative passing run verifies
-the affected case. The issue reporter records that evidence before closure.
+After verifying the fix, add a GitHub closing keyword to the issue reference before merge.
 EOF
 )" || exit 3)"
 printf 'opened %s\n' "$pr_url"

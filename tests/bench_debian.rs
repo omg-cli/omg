@@ -291,20 +291,93 @@ fn bench_debian_deterministic_matrix() {
                     warm_info.push(start.elapsed().as_secs_f64() * 1000.0);
                 }
 
+                let fixture_available = vec![
+                    debian_db::DebianPackage {
+                        name: "bench-app".to_string(),
+                        version: "2.0.0-1".to_string(),
+                        description: "Benchmark application".to_string(),
+                        section: "utils".to_string(),
+                        priority: "optional".to_string(),
+                        installed_size: 256 * 1024,
+                        maintainer: "Bench <bench@example.invalid>".to_string(),
+                        architecture: "amd64".to_string(),
+                        depends: vec!["bench-lib (>= 1.0)".to_string()],
+                        filename: "pool/main/b/bench-app/bench-app_2.0.0-1_amd64.deb".to_string(),
+                        size: 64 * 1024,
+                        sha256: "0".repeat(64),
+                        homepage: String::new(),
+                        component: "main".to_string(),
+                        suite: "stable".to_string(),
+                        source_key: "fixture".to_string(),
+                    },
+                    debian_db::DebianPackage {
+                        name: "bench-lib".to_string(),
+                        version: "1.2.0-1".to_string(),
+                        description: "Benchmark library".to_string(),
+                        section: "libs".to_string(),
+                        priority: "optional".to_string(),
+                        installed_size: 128 * 1024,
+                        maintainer: "Bench <bench@example.invalid>".to_string(),
+                        architecture: "amd64".to_string(),
+                        depends: vec!["apt".to_string()],
+                        filename: "pool/main/b/bench-lib/bench-lib_1.2.0-1_amd64.deb".to_string(),
+                        size: 32 * 1024,
+                        sha256: "1".repeat(64),
+                        homepage: String::new(),
+                        component: "main".to_string(),
+                        suite: "stable".to_string(),
+                        source_key: "fixture".to_string(),
+                    },
+                    debian_db::DebianPackage {
+                        name: "apt".to_string(),
+                        version: "2.6.1".to_string(),
+                        description: "Debian package manager".to_string(),
+                        section: "admin".to_string(),
+                        priority: "important".to_string(),
+                        installed_size: 4 * 1024 * 1024,
+                        maintainer: "APT <apt@example.invalid>".to_string(),
+                        architecture: "amd64".to_string(),
+                        depends: Vec::new(),
+                        filename: "pool/main/a/apt/apt_2.6.1_amd64.deb".to_string(),
+                        size: 1024 * 1024,
+                        sha256: "2".repeat(64),
+                        homepage: String::new(),
+                        component: "main".to_string(),
+                        suite: "stable".to_string(),
+                        source_key: "fixture".to_string(),
+                    },
+                ];
+                let fixture_installed = debian_db::list_installed_fast().unwrap();
+
                 let start = Instant::now();
-                let mut cold_resolver = DependencyResolver::new().unwrap();
-                cold_resolver.add_package("apt").unwrap();
+                let mut cold_resolver = DependencyResolver::from_state(
+                    fixture_available.clone(),
+                    fixture_installed.clone(),
+                );
+                cold_resolver.add_package("bench-app").unwrap();
                 let cold_result = cold_resolver.resolve().unwrap();
-                let _ = transaction::dry_run(&cold_result);
+                let cold_plan = transaction::dry_run(&cold_result);
                 cold_install_dry_run.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert!(
+                    cold_result.to_install.contains(&"bench-app".to_string())
+                        && cold_result.to_install.contains(&"bench-lib".to_string()),
+                    "Expected nonempty transitive install plan, got {:?}",
+                    cold_result.to_install
+                );
+                assert!(!cold_plan.is_empty(), "Expected nonempty dry-run output");
 
                 for _ in 0..WARM_ITERS {
                     let start = Instant::now();
-                    let mut resolver = DependencyResolver::new().unwrap();
-                    resolver.add_package("apt").unwrap();
+                    let mut resolver = DependencyResolver::from_state(
+                        fixture_available.clone(),
+                        fixture_installed.clone(),
+                    );
+                    resolver.add_package("bench-app").unwrap();
                     let result = resolver.resolve().unwrap();
-                    let _ = transaction::dry_run(&result);
+                    let plan = transaction::dry_run(&result);
                     warm_install_dry_run.push(start.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(result.to_install.len(), 2);
+                    assert!(!plan.is_empty());
                 }
 
                 let metrics = vec![

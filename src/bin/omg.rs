@@ -1114,6 +1114,8 @@ async fn async_main(args: Vec<String>, info_fast_missed: bool) -> Result<()> {
         omg_lib::core::maybe_show_turbo_hint();
     }
 
+    validate_json_output(&cli.command, cli.json)?;
+
     if !omg_lib::core::paths::test_mode() && command_requires_root(&cli.command) && !is_root() {
         // Use run_self_sudo directly — elevate_if_needed creates a nested tokio
         // runtime which panics with "Cannot start a runtime from within a runtime"
@@ -1122,6 +1124,12 @@ async fn async_main(args: Vec<String>, info_fast_missed: bool) -> Result<()> {
     }
 
     let ctx = omg_lib::cli::CliContext { json: cli.json };
+
+    // Record CLI startup latency right before command dispatch so execution
+    // time is measured separately from startup overhead.
+    if let Some(startup_ms) = omg_lib::core::telemetry::get_startup_duration_ms() {
+        omg_lib::core::telemetry::track_performance_event("cli_startup", startup_ms);
+    }
 
     let result = dispatch_command(&cli.command, &ctx, info_fast_missed).await;
     finish_command_telemetry(cmd_start, command_name(&cli.command), result.is_ok()).await;
@@ -1149,10 +1157,21 @@ fn command_requires_root(command: &Commands) -> bool {
         Commands::Clean {
             orphans,
             cache,
+            aur,
             all,
             dry_run,
             ..
-        } => !dry_run && (*orphans || *cache || *all) && !native_fedora,
+        } => {
+            // On Arch, `--aur` / `--all` must clean the unprivileged caller's
+            // AUR cache before elevating only system-scoped `--orphans`/`--cache`.
+            let arch_user_aur_clean = cfg!(feature = "arch")
+                && matches!(
+                    omg_lib::core::env::distro::detect_distro(),
+                    omg_lib::core::env::distro::Distro::Arch,
+                )
+                && (*aur || *all);
+            !dry_run && (*orphans || *cache || *all) && !native_fedora && !arch_user_aur_clean
+        }
         _ => false,
     }
 }
@@ -1344,8 +1363,13 @@ async fn finish_command_telemetry(
         success,
         Some(&backend),
     );
-    omg_lib::core::telemetry::end_session_and_flush().await;
-    omg_lib::core::usage::sync_usage_now().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(
+            omg_lib::core::telemetry::end_session_and_flush(),
+            omg_lib::core::usage::sync_usage_now(),
+        );
+    })
+    .await;
 }
 
 fn handle_hooks_command(command: &omg_lib::cli::HooksCommands) -> Result<()> {
@@ -1636,6 +1660,18 @@ const fn command_supports_json(command: &Commands) -> bool {
     )
 }
 
+fn validate_json_output(command: &Commands, json: bool) -> Result<()> {
+    // Global --json contract: reject unsupported combinations explicitly instead
+    // of silently emitting human-readable output (or requesting elevation first).
+    if json && !command_supports_json(command) {
+        anyhow::bail!(
+            "--json is not supported for `{}`; supported: search, info, explicit, list, status, history, stats, outdated, ec, tc, oc, uc",
+            command_name(command)
+        );
+    }
+    Ok(())
+}
+
 /// Main command dispatcher - routes commands to appropriate handlers
 #[expect(clippy::too_many_lines)]
 async fn dispatch_command(
@@ -1643,14 +1679,7 @@ async fn dispatch_command(
     ctx: &omg_lib::cli::CliContext,
     info_fast_missed: bool,
 ) -> Result<()> {
-    // Global --json contract: reject unsupported combinations explicitly instead
-    // of silently emitting human-readable output.
-    if ctx.json && !command_supports_json(command) {
-        anyhow::bail!(
-            "--json is not supported for `{}`; supported: search, info, explicit, list, status, history, stats, outdated, ec, tc, oc, uc",
-            command_name(command)
-        );
-    }
+    validate_json_output(command, ctx.json)?;
 
     match command {
         // Single dispatcher: each group runner is invoked directly here; there is
@@ -1663,15 +1692,8 @@ async fn dispatch_command(
             using,
             all,
         } => {
-            let run_cmd = omg_lib::cli::run::RunCommand {
-                task: task.clone(),
-                args: args.clone(),
-                watch: *watch,
-                parallel: *parallel,
-                using: using.clone(),
-                all: *all,
-            };
-            run_cmd.execute(ctx).await?;
+            omg_lib::cli::run::execute_run(task, args, *watch, *parallel, using.as_deref(), *all)
+                .await?;
         }
         Commands::Tool { command } => command.execute(ctx).await?,
         Commands::Env { command } => command.execute(ctx).await?,

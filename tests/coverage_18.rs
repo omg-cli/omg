@@ -709,11 +709,11 @@ async fn cache_stats_reports_live_entries_and_capacity_over_real_ipc() -> Result
 
     let fixture = RealServerFixture::new().await?;
     // The accept loop starts before the background worker finishes its initial
-    // prewarm. Wait for its six search entries and two explicit-package entries so
+    // prewarm. Wait for its five search entries and two explicit-package entries so
     // a late startup write cannot be mistaken for a failed CacheClear.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if stats(&fixture, 609).await?.0 >= 8 {
+        if stats(&fixture, 609).await?.0 >= 7 {
             break;
         }
         anyhow::ensure!(

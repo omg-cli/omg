@@ -190,7 +190,10 @@ def disk_bytes(paths):
     total = 0
     for path in paths:
         for entry in chain((path,), path.rglob("*")):
-            info = entry.lstat()
+            try:
+                info = entry.lstat()
+            except FileNotFoundError:
+                continue
             total += max(info.st_size, info.st_blocks * 512)
     return total
 

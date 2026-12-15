@@ -113,10 +113,10 @@ mod non_interactive_tests {
         result.assert_success();
         result.assert_stdout_contains("git 1.0 → 1.1 (main)");
         result.assert_stdout_contains("Upgraded 1 packages");
-        assert_eq!(
-            std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap(),
-            before
-        );
+        let after = std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap();
+        assert_ne!(after, before);
+        let state: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(state["installed"]["git"], "1.1");
         project.close_checked();
     }
 
@@ -127,10 +127,10 @@ mod non_interactive_tests {
         result.assert_success();
         result.assert_stdout_contains("git 1.0 → 1.1 (main)");
         result.assert_stdout_contains("Upgraded 1 packages");
-        assert_eq!(
-            std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap(),
-            before
-        );
+        let after = std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap();
+        assert_ne!(after, before);
+        let state: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(state["installed"]["git"], "1.1");
         project.close_checked();
     }
 
@@ -146,10 +146,10 @@ mod non_interactive_tests {
         result.assert_success();
         result.assert_stdout_contains("git 1.0 → 1.1 (main)");
         result.assert_stdout_contains("Upgraded 1 packages");
-        assert_eq!(
-            std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap(),
-            before
-        );
+        let after = std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap();
+        assert_ne!(after, before);
+        let state: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(state["installed"]["git"], "1.1");
         project.close_checked();
     }
 
@@ -339,9 +339,16 @@ mod error_handling_tests {
 
     #[test]
     fn test_missing_daemon_fallback() {
-        // We set OMG_DISABLE_DAEMON=1 in run_omg
-        let result = run_omg(&["update", "--check"]);
+        // Explicitly disable daemon and verify fallback still produces a complete
+        // update check against the fixture without failing.
+        let (project, _before) = pending_update_fixture();
+        let result = project.run_with_env(
+            &["update", "--check"],
+            &[("OMG_DISABLE_DAEMON", "1"), ("NO_COLOR", "1")],
+        );
         assert_runs_without_panic(&result);
+        result.assert_success();
+        result.assert_stdout_contains("1 update available");
     }
 }
 
@@ -433,9 +440,21 @@ mod regression_tests {
 
     #[test]
     fn regression_elm_fallback_on_error() {
-        // Test that Elm UI falls back gracefully on error
-        let result = run_omg(&["update", "--check"]);
+        // Force a non-interactive/no-TTY error path with an unrecognized option
+        // and verify the CLI exits with a non-zero status and diagnostic output
+        // rather than panicking in the Elm UI renderer.
+        let result = run_omg(&["update", "--nonexistent-elm-fallback-flag"]);
         assert_runs_without_panic(&result);
+        assert!(
+            !result.success,
+            "invalid flag must fail cleanly rather than succeeding"
+        );
+        assert!(
+            result.stderr.contains("unexpected argument")
+                || result.stderr.contains("--nonexistent-elm-fallback-flag"),
+            "expected structured CLI error on stderr, got:\n{}",
+            result.stderr
+        );
     }
 }
 

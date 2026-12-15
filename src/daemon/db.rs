@@ -34,6 +34,7 @@ struct PersistedStatus {
     status: StatusResult,
 }
 
+#[derive(Clone)]
 pub(crate) struct PersistentCache {
     path: PathBuf,
 }

@@ -26,11 +26,12 @@ const DENO_LIST_MAX_PAGES: u32 = 1;
 /// Upper bound for the official checksum sidecar text asset.
 const MAX_CHECKSUM_SIDECAR_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug, Clone)]
-pub(crate) struct DenoVersion {
-    pub(crate) version: String,
-    pub(crate) prerelease: bool,
-}
+pub(crate) type DenoVersion = super::common::ReleaseVersion;
+
+use super::common::{
+    pick_latest_stable_release as pick_latest_stable,
+    stable_release_names as available_version_names,
+};
 
 pub(crate) struct DenoManager {
     security: super::security::RuntimeSecurity,
@@ -348,23 +349,6 @@ fn parse_deno_versions(releases: Vec<GithubRelease>) -> Vec<DenoVersion> {
     // "latest" and listing output are deterministic.
     versions.sort_by(|a, b| version_cmp(&b.version, &a.version));
     versions
-}
-
-/// Pick the newest non-prerelease version, so `latest` never pins an RC.
-fn pick_latest_stable(versions: Vec<DenoVersion>) -> Option<String> {
-    versions
-        .into_iter()
-        .find(|version| !version.prerelease)
-        .map(|version| version.version)
-}
-
-/// Flatten Deno releases into stable version numbers for partial resolution.
-fn available_version_names(versions: &[DenoVersion]) -> Vec<String> {
-    versions
-        .iter()
-        .filter(|version| !version.prerelease)
-        .map(|version| version.version.clone())
-        .collect()
 }
 
 #[cfg(test)]

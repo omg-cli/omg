@@ -290,8 +290,13 @@ impl App {
                     name: member.hostname.unwrap_or_else(|| "Unknown".to_string()),
                     env_hash: String::new(),
                     last_sync: crate::cli::parse_timestamp_opt(&member.last_seen_at).unwrap_or(0),
-                    in_sync: member.is_active,
-                    drift_summary: None,
+                    // Fleet presence alone does not verify environment lock parity.
+                    in_sync: false,
+                    drift_summary: Some(if member.is_active {
+                        "Active (env unverified)".to_string()
+                    } else {
+                        "Inactive".to_string()
+                    }),
                 })
                 .collect(),
             updated_at: jiff::Timestamp::now().as_second(),
@@ -668,8 +673,8 @@ impl App {
                 if self.enter_requests_confirmation()
                     && let Some(package) = self.search_results.get(self.selected_index)
                 {
-                    self.pending_confirmation =
-                        Some(ConfirmationAction::InstallPackage(package.name.clone()));
+                    let name = package.name.clone();
+                    self.request_confirmation(ConfirmationAction::InstallPackage(name));
                 }
             }
 

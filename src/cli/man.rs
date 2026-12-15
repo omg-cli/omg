@@ -46,7 +46,7 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
     println!("  {} omg.1", style::success("✓"));
     generated += 1;
 
-    generated += render_subcommand_pages(&cmd, &output_path, "omg")?;
+    generated += render_subcommand_pages(&cmd, &output_path, "omg", "omg")?;
 
     println!();
     println!("{} Generated {} man pages", style::success("✓"), generated);
@@ -60,16 +60,22 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn render_subcommand_pages(command: &clap::Command, output: &Path, prefix: &str) -> Result<usize> {
+fn render_subcommand_pages(
+    command: &clap::Command,
+    output: &Path,
+    file_prefix: &str,
+    display_prefix: &str,
+) -> Result<usize> {
     let mut generated = 0;
     for subcommand in command.get_subcommands().filter(|cmd| !cmd.is_hide_set()) {
-        let name = format!("{prefix}-{}", subcommand.get_name());
-        let path = output.join(format!("{name}.1"));
+        let file_name = format!("{file_prefix}-{}", subcommand.get_name());
+        let display_name = format!("{display_prefix} {}", subcommand.get_name());
+        let path = output.join(format!("{file_name}.1"));
         let mut buffer = Vec::new();
-        Man::new(subcommand.clone()).render(&mut buffer)?;
+        Man::new(subcommand.clone().bin_name(display_name.clone())).render(&mut buffer)?;
         fs::write(&path, buffer).with_context(|| format!("Failed to write {}", path.display()))?;
-        println!("  {} {name}.1", style::success("✓"));
-        generated += 1 + render_subcommand_pages(subcommand, output, &name)?;
+        println!("  {} {file_name}.1", style::success("✓"));
+        generated += 1 + render_subcommand_pages(subcommand, output, &file_name, &display_name)?;
     }
     Ok(generated)
 }

@@ -32,25 +32,21 @@ static OUTPUT_MODE: AtomicU8 = AtomicU8::new(1);
 /// whole family at once when an interactive prompt such as a PKGBUILD review
 /// or an ALPM dialog must own the terminal.
 static PROGRESS_REGISTRY: OnceLock<MultiProgress> = OnceLock::new();
-/// Refcount of active [`TerminalQuiesceGuard`]s; transitions run under the
-/// lock so the draw target flips exactly once per 0->1 and N->0 boundary.
-static QUIESCE_COUNT: Mutex<usize> = Mutex::new(0);
-/// Final lines rendered while quiesced, replayed in FIFO order when the last
-/// guard drops.
-static DEFERRED_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn lock_quiesce_count() -> MutexGuard<'static, usize> {
-    QUIESCE_COUNT.lock().unwrap_or_else(PoisonError::into_inner)
+struct QuiesceState {
+    count: usize,
+    deferred: Vec<String>,
 }
 
-fn lock_deferred_lines() -> MutexGuard<'static, Vec<String>> {
-    DEFERRED_LINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
+/// Refcount of active [`TerminalQuiesceGuard`]s and the FIFO queue of final
+/// lines rendered while quiesced, protected under one mutex so a line can
+/// never be enqueued after the final guard has already drained the queue.
+static QUIESCE_STATE: Mutex<QuiesceState> = Mutex::new(QuiesceState {
+    count: 0,
+    deferred: Vec::new(),
+});
 
-fn quiesce_active() -> bool {
-    *lock_quiesce_count() > 0
+fn lock_quiesce_state() -> MutexGuard<'static, QuiesceState> {
+    QUIESCE_STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn hide_progress(progress: &MultiProgress) {
@@ -77,9 +73,9 @@ pub(crate) fn clear_live_progress() {
 /// redrawn spinner.
 #[must_use]
 pub fn quiesce_terminal() -> TerminalQuiesceGuard {
-    let mut count = lock_quiesce_count();
-    *count += 1;
-    if *count == 1 {
+    let mut state = lock_quiesce_state();
+    state.count += 1;
+    if state.count == 1 {
         hide_progress(progress_registry());
     }
     TerminalQuiesceGuard { _private: () }
@@ -93,16 +89,20 @@ pub struct TerminalQuiesceGuard {
 
 impl Drop for TerminalQuiesceGuard {
     fn drop(&mut self) {
-        let mut count = lock_quiesce_count();
-        *count -= 1;
-        if *count == 0 {
-            if output_mode() == OutputMode::Interactive {
-                progress_registry().set_draw_target(ProgressDrawTarget::stderr());
+        let flushed = {
+            let mut state = lock_quiesce_state();
+            state.count = state.count.saturating_sub(1);
+            if state.count == 0 {
+                if output_mode() == OutputMode::Interactive {
+                    progress_registry().set_draw_target(ProgressDrawTarget::stderr());
+                }
+                std::mem::take(&mut state.deferred)
+            } else {
+                Vec::new()
             }
-            let mut deferred = lock_deferred_lines();
-            for line in deferred.drain(..) {
-                println!("{line}");
-            }
+        };
+        for line in flushed {
+            println!("{line}");
         }
     }
 }
@@ -134,20 +134,18 @@ pub(crate) fn register_spinner(bar: ProgressBar) -> ProgressBar {
 /// Visible interactive progress suspends live spinners for the write;
 /// hidden draw targets use plain output so messages remain visible.
 pub(crate) fn emit_or_defer(line: String) {
-    if quiesce_active() {
-        lock_deferred_lines().push(line);
-        return;
+    {
+        let mut state = lock_quiesce_state();
+        if state.count > 0 {
+            state.deferred.push(line);
+            return;
+        }
     }
     if output_mode() == OutputMode::Interactive && !progress_registry().is_hidden() {
         let _ = progress_registry().println(&line);
     } else {
         println!("{line}");
     }
-}
-
-/// Buffer `line` for replay when the terminal quiesce ends.
-fn defer_line(line: String) {
-    lock_deferred_lines().push(line);
 }
 
 const fn output_mode_for(verbose: u8, quiet: bool, terminal: bool) -> OutputMode {
@@ -488,9 +486,12 @@ pub fn print_success(msg: &str) {
     } else {
         format!("  ✓ {msg}")
     };
-    if quiesce_active() {
-        defer_line(line);
-        return;
+    {
+        let mut state = lock_quiesce_state();
+        if state.count > 0 {
+            state.deferred.push(line);
+            return;
+        }
     }
     println!();
     println!("{line}");

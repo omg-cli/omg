@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 const testBoundary =
     /#\s*\[\s*(?:cfg(?:_attr)?\b[^\]]*\btest\b[^\]]*|(?:[A-Za-z_][A-Za-z0-9_]*::)*test\b[^\]]*)\]/;
+
 const attributes = (source) => source.match(/#\s*!?\s*\[[\s\S]*?\]/g) ?? [];
 
 const reviewedHelperCfgs = new Map([
@@ -33,11 +34,14 @@ const sha256 = (source) => createHash("sha256").update(source, "utf8").digest("h
 
 function boundaryOf(source, file) {
     const pin = reviewedHelperCfgs.get(file);
+
     const exempt =
         pin && sha256(source) === pin.sha256 ? new Set(pin.attributes) : new Set();
+
     for (const match of source.matchAll(new RegExp(testBoundary.source, "g"))) {
         if (!exempt.has(match[0])) return match.index;
     }
+
     return -1;
 }
 
@@ -47,11 +51,14 @@ export function assertRustSourceChange(file, original, updated) {
         /(?:^|\/)tests?\.rs$/.test(file)
     )
         throw new Error("Automatic repairs require production Rust source");
+
     if (JSON.stringify(attributes(original)) !== JSON.stringify(attributes(updated)))
         throw new Error("Rust conditional attributes and lint policy must remain unchanged");
     const boundary = boundaryOf(original, file);
+
     if (boundary >= 0 && !updated.endsWith(original.slice(boundary)))
         throw new Error("Automatic repairs cannot change existing Rust tests");
+
     if (boundary < 0 && testBoundary.test(updated))
         throw new Error("New regressions must use the designated separate test file");
 }

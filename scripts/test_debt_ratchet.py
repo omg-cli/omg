@@ -4,6 +4,10 @@ Marker words are assembled at runtime so this test file does not itself trip
 the ratchet it exercises.
 """
 
+import hashlib
+import json
+import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -89,6 +93,77 @@ class DebtRatchetTests(unittest.TestCase):
         self.assertNotIn("docs/changelog.md", self.baseline_text("todo-markers"))
         self.assertNotIn("vendor/", self.baseline_text("todo-markers"))
 
+    def test_excluded_directories_are_never_enumerated(self):
+        ignored = self.write("src/node_modules/generated/data.json", "{}").parents[1]
+        self.write(".github/workflows/check.yml", f"# {MARKER}\n")
+        probe = """
+import os, runpy, sys
+ignored, *sys.argv = sys.argv[1:]
+def observe(event, args):
+    if event == "os.scandir" and os.fspath(args[0]) == ignored:
+        raise AssertionError("scanner opened node_modules")
+sys.addaudithook(observe)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", probe, str(ignored), str(SCRIPT), "--root", str(self.root),
+             "--baseline-dir", str(self.baselines), "--refresh"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.baseline_text("todo-markers"), "1 = .github/workflows/check.yml\n")
+
+    def test_symlink_files_and_directories_are_skipped(self):
+        candidate_files = runpy.run_path(str(SCRIPT))["candidate_files"]
+        kept = self.write("src/kept.py", "")
+        try:
+            (self.root / "linked.py").symlink_to(kept)
+            (self.root / "cycle").symlink_to(self.root, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        self.assertEqual(list(candidate_files(self.root)), [kept.relative_to(self.root)])
+
+    def test_git_scan_includes_tracked_and_nonignored_sources_in_selected_subtree(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.write("project/.audit/maintained.tsv", MARKER)
+        self.write(".git/info/exclude", "project/.audit/\n")
+        subprocess.run(["git", "-C", str(self.root), "add", "-f", "project/.audit/maintained.tsv"],
+                       check=True)
+        self.write("project/.audit/local.md", MARKER)
+        self.write("project/new file.py", MARKER)
+        self.write("outside.rs", MARKER)
+        result = run(self.root / "project", self.baselines, "--refresh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.baseline_text("todo-markers").splitlines(),
+                         ["1 = .audit/maintained.tsv", "1 = new file.py"])
+
+    def test_git_scan_skips_tracked_paths_replaced_by_symlinks(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        nested = self.write("src/nested.py", "")
+        direct = self.write("direct.py", "")
+        subprocess.run(["git", "-C", str(self.root), "add", "src/nested.py", "direct.py"], check=True)
+        nested.unlink()
+        nested.parent.rmdir()
+        direct.unlink()
+        with tempfile.TemporaryDirectory() as outside:
+            external = Path(outside) / "nested.py"
+            external.write_text(MARKER)
+            try:
+                direct.symlink_to(external)
+                nested.parent.symlink_to(outside, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symlinks unavailable: {error}")
+            self.seed()
+        self.assertEqual(self.baseline_text("todo-markers"), "")
+
+    def test_broken_git_index_is_a_configuration_error(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / ".git/index").write_bytes(b"invalid")
+        result = run(self.root, self.baselines, "--refresh")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("configuration error", result.stderr)
+        self.assertFalse(self.baselines.exists())
+
     def test_malformed_baseline_is_a_configuration_error(self):
         self.write("src/a.py", "# clean\n")
         self.seed()
@@ -165,11 +240,6 @@ class DebtRatchetTests(unittest.TestCase):
 
 
 # Structured inventory references are metadata; surrounding work items remain debt.
-import hashlib
-import json
-import os
-
-
 class InventoryReferenceDebtTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='omg-inventory-debt-')

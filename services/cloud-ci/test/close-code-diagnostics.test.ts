@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { PhaseDiagnostics } from "../src/phase-diagnostics";
 import { diagnosticsHttp, recordSchema } from "../src/diagnostics-http";
+
 const id = "d".repeat(64);
+
 test("owner schema rejects close codes outside the WebSocket range", async () => {
     const url = new Request(`https://fixture/diagnostics/sandboxes/${id}`);
-    const bucket = (closeCode: unknown) => ({
+
+    const bucket = (closeCode: string | number) => ({
         get: async () => ({
             text: async () =>
                 JSON.stringify({
@@ -37,9 +40,11 @@ test("owner schema rejects close codes outside the WebSocket range", async () =>
 test("structured socket metadata survives persistence and owner retrieval without raw details", async () => {
     for (const closeCode of [1011, 6000, 1011.5, "1011"]) {
         let stored = "";
+
         const trace = new PhaseDiagnostics(id, async (_key, value) => {
             stored = value;
         });
+
         const failure = Object.assign(new Error("private-fixture-secret"), {
             name: "OperationInterruptedError",
             code: "OPERATION_INTERRUPTED",
@@ -55,31 +60,36 @@ test("structured socket metadata survives persistence and owner retrieval withou
                 originalMessage: "private-fixture-secret",
             },
         });
+
         await expect(
             trace.run("log-read", async () => {
                 throw failure;
             }),
         ).rejects.toBe(failure);
         await trace.flush();
+
         const response = await diagnosticsHttp(
             new Request(`https://fixture/diagnostics/sandboxes/${id}`),
             {
                 get: async () => ({ text: async () => stored }),
             },
         );
+
         expect(response.status).toBe(200);
         const document = recordSchema.parse(await response.json());
-        expect(document.events.at(-1)?.error).toEqual({
+
+        const expected = {
             name: "OperationInterruptedError",
             code: "OPERATION_INTERRUPTED",
             kind: "peer_closed",
-            ...(closeCode === 1011 ? { closeCode: 1011 } : {}),
             reason: "transport_disposed",
             operation: "commands.execute",
             phase: "rpc_call",
             admitted: true,
             retryable: false,
-        });
+        } satisfies NonNullable<(typeof document.events)[number]["error"]>;
+
+        expect(document.events.at(-1)?.error).toEqual(closeCode === 1011 ? { ...expected, closeCode } : expected);
         expect(stored).not.toContain("private-fixture-secret");
         expect(JSON.stringify(document)).not.toContain("closeReason");
     }

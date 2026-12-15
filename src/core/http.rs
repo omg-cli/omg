@@ -128,6 +128,17 @@ pub(crate) async fn fetch_public_download_with_timeout(
     fetch_public_download_with_options(raw, user_agent, total_timeout, None, false, false).await
 }
 
+#[derive(Debug)]
+struct DownloadTimeoutError;
+
+impl std::fmt::Display for DownloadTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Download exceeded overall timeout across redirects")
+    }
+}
+
+impl std::error::Error for DownloadTimeoutError {}
+
 /// Revalidate public metadata through the same pinned-DNS download boundary.
 pub(crate) async fn fetch_public_download_fresh(
     raw: &str,
@@ -137,13 +148,15 @@ pub(crate) async fn fetch_public_download_fresh(
     let request =
         || fetch_public_download_with_options(raw, user_agent, total_timeout, None, false, true);
     match request().await {
-        // A transient transport error or retryable HTTP status could invalidate
-        // an advisory review already accepted by the user.
+        // A transient transport error, outer deadline timeout, or retryable
+        // HTTP status could invalidate an advisory review already accepted by
+        // the user.
         Err(error)
             if error.chain().any(|source| {
                 source
                     .downcast_ref::<reqwest::Error>()
                     .is_some_and(is_retryable_error)
+                    || source.downcast_ref::<DownloadTimeoutError>().is_some()
             }) =>
         {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -264,7 +277,7 @@ async fn fetch_public_download_with_options(
         let response = if let Some(timeout) = remaining {
             tokio::time::timeout(timeout, request.send())
                 .await
-                .map_err(|_| anyhow::anyhow!("Download exceeded overall timeout across redirects"))?
+                .map_err(|_| anyhow::Error::new(DownloadTimeoutError))?
                 .map_err(reqwest::Error::without_url)?
         } else {
             request.send().await.map_err(reqwest::Error::without_url)?

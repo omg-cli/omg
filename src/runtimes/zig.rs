@@ -41,6 +41,7 @@ pub(crate) struct ZigManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
     client: &'static reqwest::Client,
+    #[cfg(test)]
     publisher_key: &'static str,
 }
 
@@ -50,6 +51,7 @@ impl ZigManager {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/zig"),
             client: download_client(),
+            #[cfg(test)]
             publisher_key: ZIG_MINISIGN_KEY,
         }
     }
@@ -141,6 +143,9 @@ impl ZigManager {
         download_with_progress(self.client, url.as_str(), &download_path, &checksum).await?;
 
         let archive_path = download_path.clone();
+        #[cfg(not(test))]
+        let publisher_key = ZIG_MINISIGN_KEY;
+        #[cfg(test)]
         let publisher_key = self.publisher_key;
         tokio::task::spawn_blocking(move || {
             let archive =
@@ -372,28 +377,7 @@ async fn stage_zig_tree(
     Ok(staging)
 }
 
-/// Ensure a staged binary is executable (archives may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("Zig installs are unsupported on this platform")
-}
+use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {
@@ -473,6 +457,7 @@ mod tests {
             client: download_client(),
             publisher_key: FIXTURE_KEY,
         };
+        let _ = manager.current_version();
         let error = manager
             .install(missing_version)
             .await
@@ -492,7 +477,6 @@ mod tests {
         assert!(message.contains("does not name the requested archive"));
         assert!(!fixture.versions.join(wrong_version).exists());
         fixture.assert_previous();
-
         manager
             .install(version)
             .await

@@ -679,6 +679,7 @@ fn read_report(
             checked_at: jiff::Timestamp::now(),
             coverage: Coverage::Unknown,
             findings: previous
+                .filter(|report| report.identity == *query)
                 .map(|report| report.findings.clone())
                 .unwrap_or_default(),
             gaps: vec![format!(

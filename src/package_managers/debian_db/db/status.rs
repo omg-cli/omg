@@ -303,6 +303,67 @@ fn append_dependency_names(value: &str, out: &mut Vec<String>) {
     }
 }
 
+fn lookup_dependencies_from_status(
+    content: &str,
+    package_name: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut found_target = false;
+    let mut dependencies = Vec::new();
+    let mut seen_deps = AHashSet::new();
+    let mut reverse_deps = Vec::new();
+    let mut seen_reverse = AHashSet::new();
+
+    for paragraph in status_paragraphs(content) {
+        if !status_paragraph_is_installed(paragraph) {
+            continue;
+        }
+
+        let Some(current_pkg) = control_field(paragraph, "Package").filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let current_deps = status_dependency_names(paragraph, &["Depends", "Pre-Depends"]);
+
+        if current_pkg == package_name {
+            found_target = true;
+            for dep in current_deps {
+                if seen_deps.insert(dep.clone()) {
+                    dependencies.push(dep);
+                }
+            }
+        } else if current_deps.iter().any(|dep| dep == package_name)
+            && seen_reverse.insert(current_pkg.to_string())
+        {
+            reverse_deps.push(current_pkg.to_string());
+        }
+    }
+
+    found_target.then_some((dependencies, reverse_deps))
+}
+
+/// Look up dependencies and reverse dependencies for an installed package from
+/// `/var/lib/dpkg/status`.
+///
+/// Distinguishes database read errors (`Err`), uninstalled packages (`Ok(None)`),
+/// and installed packages with or without edges (`Ok(Some((deps, reverse_deps)))`).
+///
+/// # Errors
+pub fn lookup_package_dependencies(
+    package_name: &str,
+) -> Result<Option<(Vec<String>, Vec<String>)>> {
+    if crate::core::paths::test_mode() {
+        return Ok(Some((vec!["libc6".to_string()], vec![])));
+    }
+
+    let status_path = Path::new("/var/lib/dpkg/status");
+    if !status_path.exists() {
+        anyhow::bail!("dpkg status file not found: {}", status_path.display());
+    }
+
+    let content = read_dpkg_status(status_path)?;
+    Ok(lookup_dependencies_from_status(&content, package_name))
+}
+
 /// Get package dependencies from `/var/lib/dpkg/status`.
 ///
 /// Returns `(dependencies, reverse_dependencies)` for the specified package.

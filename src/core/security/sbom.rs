@@ -240,6 +240,14 @@ impl SbomGenerator {
         super::sbom_shared::generate(self.include_vulns).await
     }
 
+    /// Generate an SBOM and return the matching vulnerability audit from one
+    /// consistent inventory snapshot.
+    pub async fn generate_system_sbom_with_audit(
+        &self,
+    ) -> Result<(Sbom, super::scan::SecurityAuditResult), SbomError> {
+        super::sbom_shared::generate_with_audit().await
+    }
+
     /// Export SBOM to JSON file (atomic replace, so a crash mid-write can
     /// never leave a truncated artifact)
     pub fn export_json<P: AsRef<Path>>(&self, sbom: &Sbom, path: P) -> Result<(), SbomError> {

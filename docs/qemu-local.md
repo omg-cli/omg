@@ -266,9 +266,9 @@ guest duration and required result when judging whether to expand it.
 
 ## What inventory results prove
 
-The current inventory has 213 rows: 170 hermetic-tier contracts, 35
-container-tier contracts, and 8 rows in other or combined tiers. Eight rows
-are declared scenarios without executable guest proof. The `hermetic`
+The [scenario inventory](../tests/cli_behavior_inventory.tsv) lists each row's
+tier and target. Use the selected run's row receipts to count what executed.
+The `hermetic`
 tier names the fixture-based Rust test contracts. Running these rows in a
 real guest is not hermetic: runtime downloads and other network operations
 still need network access. Guest images are pinned, but package index refreshes
@@ -374,7 +374,7 @@ under the [configured log directory](https://dnf5.readthedocs.io/en/stable/dnf5.
 - [Sentry fingerprints](https://docs.sentry.io/platforms/javascript/guides/node/enriching-events/fingerprinting/)
   control issue grouping. Local `reporting.log` proves an attempted event ID and
   HTTP intake acceptance or failure. Indexed visibility requires looking up that
-  event ID in Sentry. See [reporter limits](../scripts/README.md#optional-sentry-reporting).
+  event ID in Sentry. See the [reporter](../scripts/report-smoke-sentry.sh) for its input and payload limits.
 
 These references define tool contracts. A passing OMG claim additionally needs
 its frozen runner and inventory hashes, artifact checksum, guest identity,
@@ -465,9 +465,6 @@ and `2` for configuration errors or no discovered `results.json` files. An
 existing empty evidence directory prints `No results.json files found.` and
 exits `2`, so it cannot be mistaken for a successful audit.
 
-Bring that output back: it is the input to the code/command audit —
-no pending-row flips, no expectation edits, just errors.
-
 ## Why the timing limits, runners and defect rules are set this way
 
 Every limit in this pipeline comes from a documented property of the software it
@@ -484,13 +481,11 @@ it is told to: `-machine accel=` selects an accelerator, and QEMU states that
 A guest without the accelerator is far slower, so each lane records `accel=kvm`
 in `metadata.txt` and a fallback is visible instead of silently slow.
 
-Nested virtualization is not supported on GitHub-hosted runners. GitHub
-documents that Linux runners are Azure virtual machines and that nested VMs are
-"not officially supported ... no guarantees regarding stability, performance, or
-compatibility"
-([GitHub-hosted runners reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)).
-QEMU lanes therefore run on self-hosted runners that own `/dev/kvm`, and a
-health job checks the device before any guest starts.
+The [x86 guest workflow](../.github/workflows/qemu-lane.yml) defaults to
+`ubuntu-24.04` and can select the configured Linux runner for eligible Fedora
+jobs on main. The [ARM matrix](../.github/workflows/qemu-matrix.yml) uses its
+configured label for both ARM health and guest jobs. Check the KVM result from
+the job that ran the guest before claiming hardware-accelerated coverage.
 
 ### Guest timeouts are sized for slow disks, not for network waits
 

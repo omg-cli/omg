@@ -522,9 +522,7 @@ pub mod golden_path {
             Cmd::success(format!("Golden path '{name}' created!")),
             Cmd::card("Template Details", details),
             Cmd::spacer(),
-            Cmd::info(format!(
-                "Developers can now use: omg new {name} <project-name>"
-            )),
+            Cmd::info("View saved templates with: omg team golden-path list"),
         ]))?;
 
         Ok(())
@@ -595,10 +593,10 @@ pub mod golden_path {
 /// command reports exactly that instead of displaying fabricated scores.
 pub fn compliance(export: Option<&str>, enforce: bool, _ctx: &CliContext) -> Result<()> {
     if enforce {
-        execute_cmd(Cmd::warning(
-            "Enforcement mode requested, but no compliance evaluation engine \
-             exists locally; nothing can be enforced yet",
-        ))?;
+        anyhow::bail!(
+            "Compliance enforcement requested, but no local compliance evaluation engine \
+             exists yet; refusing to report success without evaluation"
+        );
     }
 
     if let Some(path) = export {

@@ -401,7 +401,7 @@ fn pull_rejects_shell_operators_before_runtime_contact() {
     );
     bad.assert_failure();
     bad.assert_stderr_contains("Invalid image name");
-    bad.assert_stdout_contains("Names must match the expected character allowlist");
+    bad.assert_stderr_contains("Names must match the expected character allowlist");
 
     let good = project.run_with_env(
         &["container", "pull", "ubuntu:24.04"],
@@ -455,7 +455,7 @@ fn run_rejects_invalid_container_name_before_runtime_contact() {
 
     result.assert_failure();
     result.assert_stderr_contains("Invalid container name");
-    result.assert_stdout_contains(
+    result.assert_stderr_contains(
         "Container names must be alphanumeric with hyphens or underscores only",
     );
 }

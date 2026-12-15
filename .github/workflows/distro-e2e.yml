@@ -10,7 +10,7 @@ on:
   pull_request:
     paths:
       - "src/package_managers/**"
-      - "src/cli/doctor.rs"
+      - "src/cli/doctor/**"
       - "src/daemon/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -264,13 +264,26 @@ jobs:
           export OMG_DISABLE_TELEMETRY=1
           ./target/ci/omgd >"$state/omgd.log" 2>&1 &
           DAEMON_PID=$!
-          for _ in $(seq 1 30); do
-            if ./target/ci/omg daemon-status >/dev/null 2>&1; then
+          ready=0
+          for _ in $(seq 1 60); do
+            daemon_probe="$(./target/ci/omg daemon-status 2>/dev/null || true)"
+            if printf '%s\n' "$daemon_probe" | grep -F "Daemon is running" >/dev/null; then
+              ready=1
               break
             fi
             sleep 0.5
           done
-          ./target/ci/omg daemon-status
+          if [ "$ready" -ne 1 ]; then
+            echo "omgd did not become ready within 30s; daemon log:" >&2
+            cat "$state/omgd.log" >&2 || true
+            ./target/ci/omg daemon-status >&2 || true
+            exit 1
+          fi
+          daemon_out="$(./target/ci/omg daemon-status)"
+          printf '%s\n' "$daemon_out"
+          printf '%s\n' "$daemon_out" | grep -F "Daemon is running" >/dev/null
           ./target/ci/omg status
           kill -TERM "$DAEMON_PID"
-          wait "$DAEMON_PID" || true
+          rc=0
+          wait "$DAEMON_PID" || rc=$?
+          test "$rc" -eq 0 -o "$rc" -eq 143

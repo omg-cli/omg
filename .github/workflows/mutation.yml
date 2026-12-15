@@ -100,7 +100,8 @@ jobs:
             --file src/core/runtime_resolver.rs
             --file src/core/http.rs
             --file src/core/security/validation.rs
-            --file src/core/security/policy.rs
+            --file src/core/security/policy/mod.rs
+            --file src/core/security/policy/license.rs
             --file src/core/security/secrets.rs
             --no-default-features
             --features pgp,license

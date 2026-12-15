@@ -154,6 +154,79 @@ pub struct CommandResult {
     pub stderr: String,
 }
 
+/// Snapshot entry for verifying that read-only operations do not mutate a
+/// filesystem fixture tree.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FixtureEntry {
+    pub directory: bool,
+    pub len: u64,
+    pub modified: std::time::SystemTime,
+    pub readonly: bool,
+    pub bytes: Vec<u8>,
+    #[cfg(unix)]
+    pub identity: (u64, u64, u32, u32, u32, i64, i64, i64, i64),
+}
+
+/// Capture an immutable snapshot of all files and directories under `root`.
+/// Reads may update atime; content, identity, ownership, permissions, mtime
+/// and ctime must not change.
+pub fn fixture_snapshot(
+    root: &std::path::Path,
+) -> anyhow::Result<std::collections::BTreeMap<std::path::PathBuf, FixtureEntry>> {
+    fn visit(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        state: &mut std::collections::BTreeMap<std::path::PathBuf, FixtureEntry>,
+    ) -> anyhow::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            metadata.is_dir() || metadata.is_file(),
+            "special fixture file: {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        };
+        state.insert(
+            path.strip_prefix(root)?.to_path_buf(),
+            FixtureEntry {
+                directory: metadata.is_dir(),
+                len: metadata.len(),
+                modified: metadata.modified()?,
+                readonly: metadata.permissions().readonly(),
+                bytes: if metadata.is_file() {
+                    std::fs::read(path)?
+                } else {
+                    Vec::new()
+                },
+                #[cfg(unix)]
+                identity,
+            },
+        );
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                visit(root, &entry?.path(), state)?;
+            }
+        }
+        Ok(())
+    }
+    let mut state = std::collections::BTreeMap::new();
+    visit(root, root, &mut state)?;
+    Ok(state)
+}
+
 impl CommandResult {
     pub fn combined_output(&self) -> String {
         format!("{}{}", self.stdout, self.stderr)

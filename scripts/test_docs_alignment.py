@@ -159,6 +159,28 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('unknown command word', output)
 
+    def test_root_agent_instructions_cannot_recommend_an_unknown_command(self):
+        repo = self.repo({})
+        (repo / 'AGENTS.md').write_text('```bash\nomg searc ripgrep\n```\n', encoding='utf-8')
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        self.assertIn('AGENTS.md', output)
+
+    def test_checkout_skill_and_cursor_examples_are_checked_at_any_depth(self):
+        repo = self.repo({})
+        paths = ['.pi/skills/verify/SKILL.md', '.pi/skills/verify/features/nested/demo.md',
+                 'services/worker/skills/tool/reference/usage.md', '.cursor/rules/cli/search.mdc',
+                 '.cursorrules', '.github/pull_request_template.md',
+                 '.github/ISSUE_TEMPLATE/bug_report.md']
+        for name in paths:
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('```bash\nomg searc ripgrep\n```\n', encoding='utf-8')
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        for name in paths:
+            self.assertIn(name, output.replace('\\', '/'))
+
     def test_option_the_command_does_not_accept_fails(self):
         repo = self.repo({'bad.md': '```bash\nomg search ripgrep --dry-run\n```\n'})
         code, output = run(repo)
@@ -170,6 +192,19 @@ class ScanTest(unittest.TestCase):
         code, output = run(repo)
         self.assertEqual(code, 1)
         self.assertIn('unknown', output)
+
+    def test_checks_options_after_placeholder_up_to_shell_boundary(self):
+        repo = self.repo({'flags.md': '''
+            omg search <query> --limit=5 | sorter --foreign
+            omg search PACKAGE --limit=2 && sorter --foreign
+            omg search <query> -- --foreign
+            omg search <query> --invented
+        '''})
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        self.assertIn('--invented', output)
+        self.assertNotIn('--foreign', output)
+        self.assertNotIn('--limit', output)
 
     def test_trailing_shell_comment_is_ignored(self):
         repo = self.repo({
@@ -240,6 +275,17 @@ class EnvironmentVariableTest(unittest.TestCase):
         code, output = run(repo)
         self.assertEqual(code, 1)
         self.assertIn('OMG_INVENTED_FLAG', output)
+
+    def test_guides_and_compiled_caches_cannot_validate_a_variable(self):
+        repo = self.repo({}, {
+            'SECURITY.md': 'Use OMG_UNOWNED_SETTING.\n',
+            'scripts/README.md': 'Use OMG_UNOWNED_SETTING.\n',
+            'scripts/test_docs_alignment.py': 'invalid_example = "OMG_UNOWNED_SETTING"\n',
+            'scripts/__pycache__/old.pyc': 'OMG_UNOWNED_SETTING',
+        })
+        code, output = run(repo)
+        self.assertEqual(code, 1, output)
+        self.assertIn('SECURITY.md:1: unknown environment variable OMG_UNOWNED_SETTING', output)
 
     def test_skip_environment_leaves_variables_alone(self):
         repo = self.repo({'bad.md': 'Set `OMG_INVENTED_FLAG=1` first.\n'}, {})

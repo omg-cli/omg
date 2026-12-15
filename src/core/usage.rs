@@ -664,6 +664,37 @@ pub fn track_install(packages: &[String]) {
     });
 }
 
+/// Track a generated SBOM for local usage statistics and achievements.
+pub fn track_sbom_generated() {
+    with_usage_lock(|| {
+        let Some(mut stats) = load_for_tracking() else {
+            return;
+        };
+        stats.sbom_generated = stats.sbom_generated.saturating_add(1);
+        stats.check_achievements();
+        if let Err(error) = stats.save() {
+            tracing::debug!("Failed to save usage stats after SBOM generation: {error}");
+        }
+    });
+}
+
+/// Track discovered security findings for local usage statistics and achievements.
+pub fn track_vulnerabilities_found(count: u64) {
+    if count == 0 {
+        return;
+    }
+    with_usage_lock(|| {
+        let Some(mut stats) = load_for_tracking() else {
+            return;
+        };
+        stats.vulnerabilities_found = stats.vulnerabilities_found.saturating_add(count);
+        stats.check_achievements();
+        if let Err(error) = stats.save() {
+            tracing::debug!("Failed to save usage stats after vulnerability scan: {error}");
+        }
+    });
+}
+
 /// Track runtime switch
 pub fn track_runtime_switch(runtime: &str) {
     with_usage_lock(|| {
@@ -752,6 +783,32 @@ fn sync_candidate() -> Option<UsageStats> {
     load_for_tracking()
 }
 
+/// Prevents duplicate concurrent usage syncs within the same process (for
+/// example, a background sync triggered by a command racing with the shutdown
+/// sync in `omg.rs`).
+static USAGE_SYNC_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct SyncInFlightGuard;
+
+impl Drop for SyncInFlightGuard {
+    fn drop(&mut self) {
+        USAGE_SYNC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_acquire_sync_slot() -> Option<SyncInFlightGuard> {
+    USAGE_SYNC_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .ok()
+        .map(|_| SyncInFlightGuard)
+}
+
 /// Sync usage in background if needed
 pub fn maybe_sync_background() {
     let Some(mut stats) = sync_candidate() else {
@@ -762,7 +819,11 @@ pub fn maybe_sync_background() {
             tracing::debug!("Deferring usage sync until an async shutdown boundary");
             return;
         };
+        let Some(guard) = try_acquire_sync_slot() else {
+            return;
+        };
         runtime.spawn(async move {
+            let _guard = guard;
             if let Err(e) = stats.sync().await {
                 tracing::debug!("Usage sync failed: {e}");
             }
@@ -772,10 +833,13 @@ pub fn maybe_sync_background() {
 
 /// Sync usage now (awaitable, for end of CLI commands)
 pub async fn sync_usage_now() {
+    let Some(_guard) = try_acquire_sync_slot() else {
+        return;
+    };
     let Some(mut stats) = sync_candidate() else {
         return;
     };
-    if stats.total_commands == 0 {
+    if stats.total_commands == 0 || (!stats.needs_sync() && !stats.needs_immediate_sync()) {
         return;
     }
     if let Err(e) = stats.sync().await {

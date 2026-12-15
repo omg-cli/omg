@@ -1,12 +1,14 @@
+import { codingPolicySha256, instructionManifest } from "./instruction-profiles.js";
 import { z } from "zod";
 import type { CodingRequest } from "./request";
-import type { CodingState } from "./tools";
+import type { CodingState, ToolContext } from "./tools";
 import { parseRuntimeIdentity } from "./runtime";
 
 const version = z
     .string()
     .regex(/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/)
     .max(40);
+
 const name = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 
 export const dependencyTaskSchema = z
@@ -40,6 +42,7 @@ export const dependencyPlanSchema = z.strictObject({
         .min(1)
         .max(6),
 });
+
 export type DependencyPlan = z.infer<typeof dependencyPlanSchema>;
 
 export function dependencyLockRange(
@@ -47,6 +50,7 @@ export function dependencyLockRange(
     target: { name: string; version: string },
 ) {
     const lines = lock.split("\n");
+
     for (let index = 0; index < lines.length - 2; index++) {
         if (
             lines[index] === "[[package]]" &&
@@ -55,14 +59,15 @@ export function dependencyLockRange(
         )
             return { start: index + 1, end: index + 3 };
     }
+
     throw new Error("Dependency target differs from exact Cargo.lock source");
 }
 
 export function validateDependencyPlan(
     task: z.infer<typeof dependencyTaskSchema>,
-    raw: unknown,
+    plan: DependencyPlan,
 ): DependencyPlan {
-    const plan = dependencyPlanSchema.parse(raw);
+
     if (
         plan.updates.length !== task.targets.length ||
         new Set(plan.updates.map((update) => update.name)).size !==
@@ -71,15 +76,19 @@ export function validateDependencyPlan(
         throw new Error(
             "Plan must update each reported dependency exactly once",
         );
+
     for (const update of plan.updates) {
         const target = task.targets.find(
             (target) => target.name === update.name,
         );
+
         const before = update.from.split(".").map(Number),
             after = update.to.split(".").map(Number);
+
         const firstDifference = after.findIndex(
             (part, index) => part !== before[index],
         );
+
         if (
             !target ||
             target.version !== update.from ||
@@ -93,11 +102,12 @@ export function validateDependencyPlan(
                 "Dependency version must be a supplied stable compatible upgrade",
             );
     }
+
     return plan;
 }
 
 export function admitDependencyResult(
-    raw: unknown,
+    raw: z.infer<ReturnType<typeof z.json>>,
     request: {
         repository: string;
         sha: string;
@@ -129,13 +139,14 @@ export function admitDependencyResult(
             }),
             runtime: z.unknown(),
             skillsDelivery: z.object({
-                bundleSha256: z.literal(policy.bundleSha256),
+                profile: z.literal("repair"),
+                bundleSha256: z.literal(instructionManifest.repair),
                 sessionId: z.string().regex(/^ses_/),
             }),
             result: z.object({
                 calls: z.number().int().positive(),
                 sessionId: z.string(),
-                skillBundleSha256: z.literal(policy.bundleSha256),
+                skillBundleSha256: z.literal(instructionManifest.repair),
                 reads: z.array(
                     z.object({
                         path: z.string(),
@@ -147,25 +158,34 @@ export function admitDependencyResult(
             }),
         })
         .parse(raw);
+
     const runtime = parseRuntimeIdentity(JSON.stringify(state.runtime));
+
     if (
+        policy.bundleSha256 !== codingPolicySha256 ||
         runtime.bundleSha256 !== policy.bundleSha256 ||
+        runtime.profile !== "repair" ||
+        runtime.instructionSha256 !== instructionManifest.repair ||
         runtime.imageDigest !== policy.imageDigest ||
         runtime.verifierRevision !== policy.verifierRevision ||
         state.skillsDelivery.sessionId !== state.result.sessionId
     )
         throw new Error("Dependency runtime or skill provenance mismatch");
+
     const lock = request.source.sourceFiles.find(
         (file) => file.path === "Cargo.lock",
     );
+
     if (
         !request.dependencyTask ||
         !lock ||
         !state.result.reads.some((read) => read.path === "Cargo.toml")
     )
         throw new Error("Dependency task or manifest read missing");
+
     for (const target of request.dependencyTask.targets) {
         const range = dependencyLockRange(lock.content, target);
+
         if (
             !state.result.reads.some(
                 (read) =>
@@ -176,6 +196,7 @@ export function admitDependencyResult(
         )
             throw new Error("Dependency lockfile read missing");
     }
+
     return validateDependencyPlan(
         request.dependencyTask,
         state.result.dependencyPlan,
@@ -183,10 +204,7 @@ export function admitDependencyResult(
 }
 
 export function createDependencyTool(
-    enter: (context: {
-        sessionID: string;
-        signal: AbortSignal;
-    }) => Promise<CodingRequest>,
+    enter: (context: ToolContext) => Promise<CodingRequest>,
     update: (
         change: (state: CodingState) => CodingState,
     ) => Promise<CodingState>,
@@ -197,21 +215,25 @@ export function createDependencyTool(
             "Select one supplied stable compatible upgrade per failed dependency after reading lockfile evidence and manifest. Exports a plan only; separate trusted hosted verification and publication are required.",
         async execute(
             input: z.infer<typeof dependencyPlanSchema>,
-            context: { sessionID: string; signal: AbortSignal },
+            context: ToolContext,
         ) {
             const request = await enter(context);
+
             if (!request.dependencyTask)
                 throw new Error("No dependency repair task");
-            const plan = validateDependencyPlan(request.dependencyTask, input);
+            const plan = validateDependencyPlan(request.dependencyTask, dependencyPlanSchema.parse(input));
+
             const lock = request.source.sourceFiles.find(
                 (file) => file.path === "Cargo.lock",
             );
+
             if (!lock) throw new Error("Dependency lockfile source missing");
             await update((state) => {
                 if (
                     !state.reads.some((read) => read.path === "Cargo.toml") ||
                     request.dependencyTask?.targets.some((target) => {
                         const range = dependencyLockRange(lock.content, target);
+
                         return !state.reads.some(
                             (read) =>
                                 read.path === "Cargo.lock" &&
@@ -223,8 +245,10 @@ export function createDependencyTool(
                     throw new Error(
                         "Read the manifest and each exact locked dependency before proposing updates",
                     );
+
                 return { ...state, dependencyPlan: plan };
             });
+
             return {
                 content: JSON.stringify({
                     plan,

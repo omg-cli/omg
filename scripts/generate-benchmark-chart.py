@@ -13,13 +13,14 @@ Output:
     docs/assets/benchmark-comparison-apt.png
 """
 
-import matplotlib.pyplot as plt
-import numpy as np
+import argparse
 from pathlib import Path
 
 
 def create_arch_benchmark_chart():
     """Create benchmark chart for Arch Linux (pacman/yay)."""
+    import matplotlib.pyplot as plt
+    import numpy as np
     
     # Data from README.md benchmarks
     categories = ['Search', 'Info', 'Status', 'Explicit']
@@ -92,6 +93,8 @@ def create_arch_benchmark_chart():
 
 def create_debian_benchmark_chart():
     """Create benchmark chart for Debian/Ubuntu (apt-cache/Nala)."""
+    import matplotlib.pyplot as plt
+    import numpy as np
     
     # Data from README.md benchmarks
     categories = ['Search', 'Info', 'Explicit']
@@ -166,6 +169,7 @@ def create_debian_benchmark_chart():
 
 def create_combined_speedup_chart():
     """Create a combined speedup comparison chart."""
+    import matplotlib.pyplot as plt
     
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
     
@@ -223,6 +227,9 @@ def create_combined_speedup_chart():
 
 def main():
     """Generate all benchmark charts."""
+    argparse.ArgumentParser(
+        description="Render the embedded historical benchmark charts into docs/assets/."
+    ).parse_args()
     print("Generating benchmark comparison charts...\n")
     
     try:
@@ -237,11 +244,6 @@ def main():
         print(f"  2. {debian_chart}")
         print(f"  3. {speedup_chart}")
         
-        print("\nNext steps:")
-        print("  - Add charts to README.md after benchmark tables")
-        print("  - Optimize images: optipng docs/assets/*.png")
-        print("  - Commit with: git add docs/assets/*.png")
-        
     except Exception as e:
         print(f"❌ Error generating charts: {e}")
         return 1
@@ -250,4 +252,4 @@ def main():
 
 
 if __name__ == '__main__':
-    exit(main())
+    raise SystemExit(main())

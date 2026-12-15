@@ -616,6 +616,14 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                 let mut assessments = Vec::with_capacity(packages.len());
                 let mut comparisons = Vec::new();
                 let mut candidates = Vec::new();
+                let mut findings_by_name: std::collections::HashMap<&str, Vec<&_>> =
+                    std::collections::HashMap::with_capacity(native.vulnerabilities.len());
+                for (name, findings) in &native.vulnerabilities {
+                    findings_by_name
+                        .entry(name.as_str())
+                        .or_default()
+                        .extend(findings.iter());
+                }
                 for package in packages {
                     let mut assessment = PackageAssessment::unknown(
                         package.clone(),
@@ -625,11 +633,7 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                         reason: UnknownCoverage::SourceNotCovered,
                         provenance: Some(AdvisoryProvenance::NativeDnf),
                     };
-                    for (_, findings) in native
-                        .vulnerabilities
-                        .iter()
-                        .filter(|(name, _)| name == &package.name)
-                    {
+                    if let Some(findings) = findings_by_name.get(package.name.as_str()) {
                         for finding in findings {
                             let native = finding
                                 .native_advisory
@@ -647,7 +651,7 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                                 "Native advisory comparison exceeds its bound"
                             );
                             comparisons.push((package.version.clone(), fixed.to_owned()));
-                            candidates.push((assessments.len(), finding.clone()));
+                            candidates.push((assessments.len(), (*finding).clone()));
                         }
                     }
                     assessments.push(assessment);
@@ -3543,22 +3547,30 @@ impl DnfPackageManager {
         crate::core::security::audit::record_operation("dnf", &targets, "attempt")?;
         cmd.args(args);
         let status = Self::run_native_command(cmd, args == ["clean", "packages"]);
-        crate::core::security::audit::record_operation(
+        let succeeded = status.as_ref().is_ok_and(std::process::ExitStatus::success);
+        if succeeded {
+            self.invalidate_installed_cache();
+        }
+        let audit_result = crate::core::security::audit::record_operation(
             "dnf",
             &targets,
-            if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
-                "succeeded"
-            } else {
-                "failed"
-            },
-        )?;
+            if succeeded { "succeeded" } else { "failed" },
+        );
 
-        let status = status?;
-        if status.success() {
-            self.invalidate_installed_cache();
-            Ok(())
-        } else {
-            anyhow::bail!("dnf command failed with status {status}")
+        let command_result = match status {
+            Ok(exit) if exit.success() => Ok(()),
+            Ok(exit) => Err(anyhow::anyhow!("dnf command failed with status {exit}")),
+            Err(err) => Err(err.into()),
+        };
+        match (command_result, audit_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(cmd_err), Ok(())) => Err(cmd_err),
+            (Ok(()), Err(audit_err)) => {
+                Err(audit_err.context("dnf command succeeded, but audit persistence failed"))
+            }
+            (Err(cmd_err), Err(audit_err)) => Err(anyhow::anyhow!(
+                "{cmd_err:#}; audit persistence also failed: {audit_err:#}"
+            )),
         }
     }
 
@@ -3879,15 +3891,16 @@ impl PackageManager for DnfPackageManager {
                 });
                 let mut after = self.security_inventory().await?;
                 let mut before = installed;
-                let identity = |package: &super::types::SecurityPackage| {
-                    (
-                        package.name.clone(),
-                        package.version.clone(),
-                        package.architecture.clone(),
-                    )
-                };
-                before.sort_by_key(identity);
-                after.sort_by_key(identity);
+                let compare_identity =
+                    |a: &super::types::SecurityPackage, b: &super::types::SecurityPackage| {
+                        (&a.name, &a.version, &a.architecture).cmp(&(
+                            &b.name,
+                            &b.version,
+                            &b.architecture,
+                        ))
+                    };
+                before.sort_by(compare_identity);
+                after.sort_by(compare_identity);
                 anyhow::ensure!(
                     before == after,
                     "Installed packages changed during native security audit"

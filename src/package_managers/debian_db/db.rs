@@ -49,10 +49,12 @@ pub use installed::{
     list_explicit_fast, list_installed_fast,
 };
 pub use search::{get_info_fast, search_fast};
-pub use sizes::{get_all_packages_with_sizes, get_package_size, package_size_tree};
+pub use sizes::{
+    get_all_packages_with_sizes, get_package_size, get_package_size_tree, package_size_tree,
+};
 pub use status::{
     get_package_dependencies, get_package_version, is_package_auto_installed, list_orphans_fast,
-    security_inventory,
+    lookup_package_dependencies, security_inventory,
 };
 pub(crate) use status::{installed_version_for_arch, validate_native_status};
 
@@ -308,17 +310,56 @@ impl FstIndex {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn snapshot_file_identity(path: &Path) -> Option<SnapshotFileIdentity> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(SnapshotFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(SnapshotFileIdentity {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 /// Owned snapshot of the mmap-format Debian index, with zero-copy package access.
 pub struct DebianMmapIndex {
     bytes: AlignedVec,
     fst_mapping: FstMappingId,
+    file_identity: Option<SnapshotFileIdentity>,
     last_accessed: AtomicU64,
 }
 
 impl DebianMmapIndex {
     /// Open and validate an existing read-only package index.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::from_bytes(read_index_snapshot(path, MAX_INDEX_SNAPSHOT_BYTES)?)
+        let identity = snapshot_file_identity(path);
+        let mut index = Self::from_bytes(read_index_snapshot(path, MAX_INDEX_SNAPSHOT_BYTES)?)?;
+        index.file_identity = identity;
+        Ok(index)
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        self.file_identity.is_some() && self.file_identity == snapshot_file_identity(path)
     }
 
     fn from_file(file: &fs::File) -> Result<Self> {
@@ -338,6 +379,7 @@ impl DebianMmapIndex {
         Ok(Self {
             bytes,
             fst_mapping,
+            file_identity: None,
             last_accessed: AtomicU64::new(unix_now_secs()),
         })
     }
@@ -421,6 +463,7 @@ pub struct DebianPackage {
     pub description: String,
     pub section: String,
     pub priority: String,
+    /// Installed size in bytes (converted from Debian `Packages` KiB at ingestion).
     pub installed_size: u64,
     pub maintainer: String,
     pub architecture: String,
@@ -526,8 +569,21 @@ impl DebianPackageIndex {
         }
 
         let name_arch_component_key = format!("{name}:{arch}:{component}");
-        self.name_arch_component_to_idx
-            .insert(name_arch_component_key, idx);
+        if let Some(existing_idx) = self
+            .name_arch_component_to_idx
+            .get(&name_arch_component_key)
+            .copied()
+        {
+            if let Some(existing_pkg) = self.packages.get(existing_idx)
+                && is_better_arch_candidate(&pkg, existing_pkg)
+            {
+                self.name_arch_component_to_idx
+                    .insert(name_arch_component_key, idx);
+            }
+        } else {
+            self.name_arch_component_to_idx
+                .insert(name_arch_component_key, idx);
+        }
         self.packages.push(pkg);
     }
 
@@ -971,11 +1027,11 @@ pub fn ensure_mmap_loaded() -> bool {
         return false;
     }
 
-    // Check if already loaded
+    // Check if already loaded and still matches the current on-disk file identity
     {
         let guard = crate::core::sync::read_cache(&DEBIAN_MMAP_INDEX);
         if let Some(ref mmap) = *guard {
-            if mmap.is_expired() {
+            if mmap.is_expired() || !mmap.matches_path(&mmap_path) {
                 drop(guard);
                 let mut write_guard = crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX);
                 *write_guard = None;

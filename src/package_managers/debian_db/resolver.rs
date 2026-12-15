@@ -96,21 +96,26 @@ impl DependencyResolver {
     pub fn new() -> Result<Self> {
         let packages = get_detailed_best_candidates()?;
         let installed_list = list_installed_fast()?;
+        Ok(Self::from_state(packages, installed_list))
+    }
 
+    /// Create a resolver from explicit available and installed package snapshots
+    #[must_use]
+    pub fn from_state(
+        packages: Vec<DebianPackage>,
+        installed_list: Vec<super::db::DpkgPackageEntry>,
+    ) -> Self {
         let mut available = HashMap::with_capacity(packages.len());
-
         for pkg in packages {
             available.insert(pkg.name.clone(), pkg);
         }
-
         let installed = installed_versions_for_resolver(installed_list);
-
-        Ok(Self {
+        Self {
             available,
             installed,
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
-        })
+        }
     }
 
     /// Add a package to resolve

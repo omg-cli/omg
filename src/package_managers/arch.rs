@@ -760,7 +760,7 @@ impl PackageManager for ArchPackageManager {
 }
 
 pub async fn list_orphans() -> AnyhowResult<Vec<String>> {
-    crate::package_managers::list_orphans_direct()
+    tokio::task::spawn_blocking(crate::package_managers::list_orphans_direct).await?
 }
 
 fn orphan_history_change(
@@ -797,16 +797,19 @@ pub async fn remove_orphans() -> AnyhowResult<()> {
 
     let history = crate::core::history::HistoryManager::new()?;
     let history_packages = orphans.clone();
-    let changes = tokio::task::spawn_blocking(move || {
-        history_packages
+    let changes = tokio::task::spawn_blocking(move || -> AnyhowResult<Vec<_>> {
+        let installed_versions: std::collections::HashMap<String, String> =
+            crate::package_managers::list_installed_fast()?
+                .into_iter()
+                .map(|pkg| (pkg.name, pkg.version.version_string()))
+                .collect();
+        Ok(history_packages
             .into_iter()
             .map(|name| {
-                let old_version = crate::package_managers::get_package_info(&name)?
-                    .filter(|info| info.installed)
-                    .map(|info| info.version.version_string());
-                Ok(orphan_history_change(name, old_version))
+                let old_version = installed_versions.get(&name).cloned();
+                orphan_history_change(name, old_version)
             })
-            .collect::<AnyhowResult<Vec<_>>>()
+            .collect())
     })
     .await??;
 

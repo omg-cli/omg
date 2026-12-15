@@ -18,6 +18,17 @@ PLATFORMS = ('x86_64-linux-arch', 'x86_64-linux-debian',
 
 
 class ReleaseCollection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.has_jq = subprocess.run([BASH, '-c', 'command -v jq >/dev/null'], timeout=10).returncode == 0
+
+    def require_jq(self):
+        if not self.has_jq:
+            message = 'Release SBOM validation requires jq on the Bash PATH'
+            if os.name == 'nt':
+                self.skipTest(message)
+            self.fail(message)
+
     def test_signature_bundle_must_exist_before_publication(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
         script = step_script(workflow, 'Attach release signature bundle')
@@ -45,6 +56,8 @@ class ReleaseCollection(unittest.TestCase):
         validation = script.split('--dir release\n', 1)[1].split('for archive in', 1)[0]
         for substituted in (False, True):
             with self.subTest(substituted=substituted), tempfile.TemporaryDirectory() as directory:
+                if not substituted:
+                    self.require_jq()
                 root = Path(directory)
                 (root / 'release').mkdir()
                 (root / 'scripts').mkdir()
@@ -62,6 +75,8 @@ class ReleaseCollection(unittest.TestCase):
                                         env=dict(os.environ, VERSION='1.2.3'),
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode == 0, not substituted, result.stdout + result.stderr)
+                if substituted:
+                    self.assertIn('exact platform allowlist', result.stderr)
 
     def test_published_resync_requires_six_archive_checksum_pairs(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
@@ -141,8 +156,10 @@ class ReleaseCollection(unittest.TestCase):
 
     def test_complete_bundle_and_invalid_variants(self):
         for case in ('complete', 'missing-trixie', 'duplicate-trixie',
-                     'corrupt-trixie', 'unexpected'):
+                     'corrupt-trixie', 'unexpected', 'malformed-json', 'nested-format'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                if case in ('complete', 'corrupt-trixie', 'malformed-json', 'nested-format'):
+                    self.require_jq()
                 root = Path(directory)
                 artifacts = root / 'artifacts'
                 artifacts.mkdir()
@@ -151,7 +168,11 @@ class ReleaseCollection(unittest.TestCase):
                         continue
                     name = f'omg-v1.2.3-{platform}.tar.gz'
                     payload = platform.encode()
-                    (artifacts / name).write_bytes(payload)
+                    archive_dir = artifacts
+                    if case == 'complete' and os.name == 'posix' and platform.endswith('trixie'):
+                        archive_dir = artifacts / 'download\nbatch'
+                        archive_dir.mkdir()
+                    (archive_dir / name).write_bytes(payload)
                     (artifacts / (name + '.sha256')).write_text(
                         f'{hashlib.sha256(payload).hexdigest()}  {name}\n', encoding='utf-8', newline='\n')
                 trixie = 'omg-v1.2.3-x86_64-linux-debian-trixie.tar.gz'
@@ -162,8 +183,10 @@ class ReleaseCollection(unittest.TestCase):
                     (artifacts / trixie).write_bytes(b'corrupted')
                 if case == 'unexpected':
                     (artifacts / 'unexpected.tar.gz').write_bytes(b'unexpected')
+                sbom = {'malformed-json': '{"bomFormat":"CycloneDX"',
+                        'nested-format': '{"metadata":{"bomFormat":"CycloneDX"}}'}
                 (artifacts / 'omg-v1.2.3.cdx.json').write_text(
-                    '{"bomFormat":"CycloneDX"}')
+                    sbom.get(case, '{"bomFormat":"CycloneDX"}'))
                 destination = root / 'release'
                 result = subprocess.run(
                     [BASH, str(ROOT / 'scripts/collect-release-artifacts.sh'),
@@ -172,12 +195,15 @@ class ReleaseCollection(unittest.TestCase):
                 if case == 'complete':
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(len(list(destination.iterdir())), 13)
-                    for source in artifacts.iterdir():
+                    for source in artifacts.rglob('*'):
+                        if not source.is_file():
+                            continue
                         self.assertEqual((destination / source.name).read_bytes(),
                                          source.read_bytes())
                 else:
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     diagnostic = ('checksum mismatch' if case == 'corrupt-trixie'
+                                  else 'CycloneDX JSON' if case in sbom
                                   else 'exact platform allowlist')
                     self.assertIn(diagnostic, result.stderr)
 

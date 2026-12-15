@@ -11,6 +11,7 @@ import {
 } from "../../services/cloud-ci/runner/rust-evidence.mjs";
 
 const content = "pub const value: usize = 1;\n";
+
 const sha = "a".repeat(40);
 
 const blobSha = createHash("sha1")
@@ -184,7 +185,9 @@ test("candidate Git source collection validates actual Git blob identity", async
 });
 
 const testName = "value_returns_two";
+
 const rustSource = "#[test]\nfn value_returns_two() {\n    assert_eq!(1, 2);\n}\n";
+
 const failure = () => ({
     stdout: `running 1 test\ntest ${testName} ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n`,
     stderr: `thread '${testName}' panicked at tests/ai-review-case.rs:3:5:\nassertion \`left == right\` failed\n  left: 1\n right: 2\n`,
@@ -194,12 +197,14 @@ const failure = () => ({
     source: rustSource,
     catalog: parseRustCatalog(`${testName}: test\n`, testName),
 });
+
 test("Rust admission identifies the actual named source assertion failure", () => {
     const result = parseRustExecution(failure());
     assert.equal(result.failures, 1);
     assert.match(result.assertionFailure, /left == right/);
     assert.equal(result.assertionLine, 3);
 });
+
 test("Rust admission counts a passing intact case", () => {
     const input = failure();
     input.stdout = `running 1 test\ntest ${testName} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n`;
@@ -209,6 +214,7 @@ test("Rust admission counts a passing intact case", () => {
     assert.equal(result.tests, 1);
     assert.equal(result.failures, 0);
 });
+
 for (const [name, change] of [
     ["setup exception", { stderr: "could not load shared library" }],
     ["unrelated assertion", { testName: "different_case" }],

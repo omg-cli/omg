@@ -77,6 +77,7 @@ export default definePlugin({
 
             for (const comment of context.sourceCode.getAllComments()) {
               const raw = context.sourceCode.getText(comment);
+
               const directive = comment.type === "Line"
                 ? /^\/\/\/?\s*(?:(?:eslint|oxlint)-disable(?:-next-line|-line)?\b|@ts-nocheck\b)/.test(raw)
                 : /^\/\*[\s*]*(?:(?:eslint|oxlint)-disable(?:-next-line|-line)?\b|@ts-nocheck\b)/.test(raw);

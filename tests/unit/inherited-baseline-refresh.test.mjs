@@ -10,18 +10,28 @@ import {
 import { expectedCloudChecks, expectedCloudReports } from "../../services/cloud-ci/runner/plan.mjs";
 
 const sha = "a".repeat(40);
+
 const branch = "main";
+
 const ref = "refs/heads/main";
+
 const imageDigest = `sha256:${"c".repeat(64)}`;
+
 const runId = "900";
+
 const attempt = "4";
+
 const upstream = { runId: "800", attempt: "2" };
+
 const clean = "source format clean\n";
+
 const digest = (text) => createHash("sha256").update(text).digest("hex");
+
 const portableNames = expectedCloudReports("rust-portable-tests");
 
 const receiptFor = ({ run = upstream.runId, att = upstream.attempt, portable = true, exitCode = 0, receiptSha = sha, engine = false } = {}) => {
     const id = `cl-${run}-${att}-${sha}`;
+
     const checks = [{
         name: "source-format",
         exitCode: 0,
@@ -31,6 +41,7 @@ const receiptFor = ({ run = upstream.runId, att = upstream.attempt, portable = t
         stderrSha256: digest(""),
         reports: [],
     }];
+
     if (portable)
         checks.push({
             name: "rust-portable-tests",
@@ -41,7 +52,8 @@ const receiptFor = ({ run = upstream.runId, att = upstream.attempt, portable = t
             stderrSha256: digest(""),
             reports: portableNames.map((name) => ({ name, key: `reports/${id}/${name}`, sha256: digest(name) })),
         });
-    return {
+
+    const receipt = {
         id,
         repository: "omg-cli/omg",
         sha: receiptSha,
@@ -49,12 +61,15 @@ const receiptFor = ({ run = upstream.runId, att = upstream.attempt, portable = t
         runId: run,
         attempt: att,
         conclusion: "failure",
-        ...(engine ? { failureCategory: "workflow-internal-error" } : {}),
         requiredChecks: expectedCloudChecks(ref),
         checks,
         imageDigest,
         planSha256: cloudCiPlanSha256,
     };
+
+    if (engine) receipt.failureCategory = "workflow-internal-error";
+
+    return receipt;
 };
 
 const verifyLogs = async (_id, format) => {
@@ -83,10 +98,14 @@ test("inherited engine baseline missing portable evidence refreshes on the curre
     const fresh = receiptFor({ run: runId, att: attempt, portable: true });
     const starts = [];
     const fetched = [];
+
     const result = await call({
-        fetchReceipt: async (id) => { fetched.push(id); return id === prior.id ? prior : fresh; },
+        fetchReceipt: async (id) => { fetched.push(id);
+
+ return id === prior.id ? prior : fresh; },
         startRun: async (request) => { starts.push(request); },
     });
+
     assert.equal(starts.length, 1);
     assert.equal(starts[0].runId, runId);
     assert.equal(starts[0].attempt, attempt);
@@ -114,10 +133,12 @@ test("refresh starts a distinct current identity and leaves the inherited receip
 test("admitted portable evidence on the inherited baseline is reused with zero starts", async () => {
     const prior = receiptFor({ portable: true });
     let starts = 0;
+
     const result = await call({
         fetchReceipt: async () => prior,
         startRun: async () => { starts += 1; },
     });
+
     assert.equal(starts, 0);
     assert.equal(result.runId, upstream.runId);
     assert.equal(result.attempt, upstream.attempt);
@@ -126,11 +147,13 @@ test("admitted portable evidence on the inherited baseline is reused with zero s
 test("spoofed engine text and mismatched identity never refresh", async () => {
     const wrongKey = receiptFor({ portable: true });
     wrongKey.checks[1].reports[0].key += ".other";
+
     const cases = [
         receiptFor({ portable: true, exitCode: 1 }),
         receiptFor({ portable: false, receiptSha: "d".repeat(40) }),
         wrongKey,
     ];
+
     for (const prior of cases) {
         let starts = 0;
         await assert.rejects(() => call({
@@ -166,11 +189,13 @@ test("a refresh cannot reuse the current immutable run identity", async () => {
 test("format-only review still reuses a same-image baseline without portable evidence", async () => {
     const prior = receiptFor({ portable: false });
     let starts = 0;
+
     const result = await call({
         requirePortableEvidence: false,
         fetchReceipt: async () => prior,
         startRun: async () => { starts += 1; },
     });
+
     assert.equal(starts, 0);
     assert.equal(result.runId, upstream.runId);
     assert.equal(result.attempt, upstream.attempt);

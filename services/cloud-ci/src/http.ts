@@ -1,9 +1,16 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type * as Workers from "@cloudflare/workers-types/index.ts";
+import { PayloadTooLarge, readRequestBytes } from "./request-body";
 import { reviewRecords } from "./review-records";
 import { diagnosticsHttp } from "./diagnostics-http";
-import { receiveSentry, sentryRecords, type SentryBindings } from "./sentry-intake";
+import {
+    receiveSentry,
+    sentryRecords,
+    type BucketListOptions,
+    type BucketListResult,
+    type SentryBindings,
+} from "./sentry-intake";
 import { cloudCiChecks, planIdentity } from "../runner/plan.mjs";
 import { testAuditReportNames } from "../runner/test-audit.mjs";
 import {
@@ -45,11 +52,7 @@ type HttpBindings = Omit<SentryBindings, "BACKUP_BUCKET"> & {
     };
     BACKUP_BUCKET: {
         delete?(key: string): Promise<void>;
-        list?(options: {
-            prefix: string;
-            limit: number;
-            cursor?: string;
-        }): Promise<{ objects: { key: string }[]; truncated: boolean; cursor?: string }>;
+        list?(options: BucketListOptions): Promise<BucketListResult>;
         get(key: string): Promise<{ text(): Promise<string>; body: Workers.BodyInit; etag?: string } | null>;
         put(key: string, value: string, options?: R2PutOptions): Promise<object | null>;
     };
@@ -107,48 +110,20 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
         let size = 0;
 
         try {
-            const reader = request.body?.getReader();
-            const chunks: Uint8Array[] = [];
-
-            if (reader) {
-                try {
-                    while (true) {
-                        const chunk = await reader.read();
-
-                        if (chunk.done) break;
-                        size += chunk.value.byteLength;
-
-                        if (size > (url.pathname === "/source-token" ? 2048 : 1024 * 1024)) {
-                            await reader.cancel();
-
-                            return json({ error: "CI request too large" }, 413);
-                        }
-
-                        chunks.push(chunk.value);
-                    }
-                } finally {
-                    reader.releaseLock();
-                }
-            }
-
-            const bytes = new Uint8Array(size);
-            let offset = 0;
-
-            for (const chunk of chunks) {
-                bytes.set(chunk, offset);
-                offset += chunk.byteLength;
-            }
-
+            const bytes = await readRequestBytes(request, url.pathname === "/source-token" ? 2048 : 1024 * 1024);
+            size = bytes.byteLength;
             const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
             document = JSON.parse(text || (url.pathname === "/source-token" ? "{}" : "null"));
 
             if (url.pathname === "/runs") {
                 input = parseStart(document);
+
                 if (size > (input.testAudit ? 1024 * 1024 : 65536)) return json({ error: "CI request too large" }, 413);
             }
             else z.strictObject({}).parse(document);
-        } catch {
-            if (size > 65536) return json({ error: "CI request too large" }, 413);
+        } catch (error) {
+            if (error instanceof PayloadTooLarge || size > 65536) return json({ error: "CI request too large" }, 413);
+
             return json({ error: "Invalid CI request" }, 400);
         }
 
@@ -281,7 +256,7 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
     if (!receipt)
         return json(
             { id, status: state.status, error: "Receipt unavailable" },
-            terminalSuccess(state.status) ? 502 : 202,
+            ["complete", "errored", "terminated"].includes(state.status) ? 502 : 202,
         );
 
     if (suffix === "evidence") {

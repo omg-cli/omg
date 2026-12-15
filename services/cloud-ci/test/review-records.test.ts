@@ -181,6 +181,7 @@ const sendIntent = (f: ReturnType<typeof fixture>, body?: string) =>
 test("recovery intent is claimed once, reported with its creation flag, and never becomes a report", async () => {
   const f = fixture();
   expect((await sendIntent(f)).status).toBe(404);
+  expect((await sendIntent(f, " ".repeat(2 * 1024 * 1024 + 1))).status).toBe(413);
   expect((await sendIntent(f, JSON.stringify({ ...intent, extra: true }))).status).toBe(400);
   expect((await sendIntent(f, JSON.stringify({ ...intent, attempt: "2" }))).status).toBe(400);
   const created = await sendIntent(f, JSON.stringify(intent));
@@ -197,10 +198,12 @@ test("recovery intent is claimed once, reported with its creation flag, and neve
 
 test("concurrent identical recovery intents elect exactly one creator", async () => {
   const f = fixture();
+
   const responses = await Promise.all([
     sendIntent(f, JSON.stringify(intent)),
     sendIntent(f, JSON.stringify(intent)),
   ]);
+
   expect(responses.map((response) => response.status)).toEqual([200, 200]);
   const bodies = await Promise.all(responses.map((response) => response.json()));
   expect(bodies).toHaveLength(2);

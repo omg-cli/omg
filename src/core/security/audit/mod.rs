@@ -1,0 +1,727 @@
+//! Tamper-evident audit logging with cryptographic integrity verification.
+//!
+//! Provides append-only audit logs with SHA-256 chain verification to detect
+//! modification of retained entries. The local chain alone cannot prove that
+//! an attacker with filesystem access did not truncate, delete, or rewrite and
+//! rehash the entire history. It is not authenticity or completeness evidence.
+
+mod queue;
+mod storage;
+mod system;
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::core::paths;
+
+pub use queue::{
+    audit_log_nonblocking, ensure_complete_collection, flush_pending_audit_events,
+    init_audit_logger,
+};
+pub(crate) use queue::{drain_audit_queue, init_audit_logger_in};
+pub use system::record_operation;
+
+use storage::{
+    DEFAULT_AUDIT_ARCHIVES, DEFAULT_MAX_AUDIT_BYTES, bounded_audit_field, ensure_trailing_newline,
+    get_last_hash, open_append_file, open_lock_file, open_read_file, read_all_entries,
+    rotated_path, tracing_safe_audit_text, with_audit_read_lock,
+};
+
+#[cfg(test)]
+use queue::{
+    AUDIT_INCOMPLETE_MARKER, AUDIT_LOGGER, AUDIT_QUEUE, AUDIT_QUEUE_CAPACITY, enqueue_audit_event,
+    mark_audit_incomplete, mark_audit_incomplete_at, record_global, recover_audit_logger,
+    wait_for_audit_drain,
+};
+#[cfg(test)]
+use storage::{MAX_AUDIT_ENTRY_BYTES, MAX_AUDIT_FIELD_BYTES};
+#[cfg(all(test, target_os = "linux"))]
+use system::prepare_system_audit_directory;
+
+/// Failures creating, reading, or appending the integrity-bound audit log.
+#[derive(Debug, Error)]
+pub enum AuditError {
+    #[error("Failed to create audit directory '{path}'")]
+    CreateDir {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Failed to open audit log '{path}'")]
+    Open {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Failed to read audit log '{path}'")]
+    Read {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Failed to write audit log '{path}'")]
+    Write {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Failed to serialize audit entry")]
+    Serialize {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("Corrupt audit log '{path}' at line {line}")]
+    CorruptLine {
+        path: String,
+        line: usize,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("Corrupt audit log '{path}' at line {line}: missing hash")]
+    MissingHash { path: String, line: usize },
+    #[error("Global audit logger state is poisoned")]
+    LoggerPoisoned,
+    #[error("Audit entry invariant failed: {message}")]
+    EntryInvariant { message: &'static str },
+    #[error("Failed to unlock audit log '{path}'")]
+    Unlock {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl AuditError {
+    /// True when the underlying IO failure is a missing path.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Self::CreateDir { source, .. }
+            | Self::Open { source, .. }
+            | Self::Read { source, .. }
+            | Self::Write { source, .. } => source.kind() == io::ErrorKind::NotFound,
+            Self::Serialize { .. }
+            | Self::CorruptLine { .. }
+            | Self::MissingHash { .. }
+            | Self::LoggerPoisoned
+            | Self::EntryInvariant { .. }
+            | Self::Unlock { .. } => false,
+        }
+    }
+}
+
+/// Audit event types for security logging
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditEventType {
+    // Package operations
+    PackageInstall,
+    PackageRemove,
+    PackageUpgrade,
+    PackageDowngrade,
+
+    // Security operations
+    SecurityAudit,
+    VulnerabilityDetected,
+    SignatureVerified,
+    SignatureFailed,
+    PolicyViolation,
+
+    // Configuration changes
+    PolicyChanged,
+    ConfigChanged,
+
+    // Authentication/Authorization
+    DaemonStarted,
+    DaemonStopped,
+
+    // SBOM operations
+    SbomGenerated,
+    SbomExported,
+}
+
+impl std::fmt::Display for AuditEventType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PackageInstall => write!(f, "PACKAGE_INSTALL"),
+            Self::PackageRemove => write!(f, "PACKAGE_REMOVE"),
+            Self::PackageUpgrade => write!(f, "PACKAGE_UPGRADE"),
+            Self::PackageDowngrade => write!(f, "PACKAGE_DOWNGRADE"),
+            Self::SecurityAudit => write!(f, "SECURITY_AUDIT"),
+            Self::VulnerabilityDetected => write!(f, "VULNERABILITY_DETECTED"),
+            Self::SignatureVerified => write!(f, "SIGNATURE_VERIFIED"),
+            Self::SignatureFailed => write!(f, "SIGNATURE_FAILED"),
+            Self::PolicyViolation => write!(f, "POLICY_VIOLATION"),
+            Self::PolicyChanged => write!(f, "POLICY_CHANGED"),
+            Self::ConfigChanged => write!(f, "CONFIG_CHANGED"),
+            Self::DaemonStarted => write!(f, "DAEMON_STARTED"),
+            Self::DaemonStopped => write!(f, "DAEMON_STOPPED"),
+            Self::SbomGenerated => write!(f, "SBOM_GENERATED"),
+            Self::SbomExported => write!(f, "SBOM_EXPORTED"),
+        }
+    }
+}
+
+/// Severity levels for audit events
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditSeverity {
+    Debug = 0,
+    Info = 1,
+    Warning = 2,
+    Error = 3,
+    Critical = 4,
+}
+
+impl std::fmt::Display for AuditSeverity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Debug => write!(f, "DEBUG"),
+            Self::Info => write!(f, "INFO"),
+            Self::Warning => write!(f, "WARNING"),
+            Self::Error => write!(f, "ERROR"),
+            Self::Critical => write!(f, "CRITICAL"),
+        }
+    }
+}
+
+/// A single audit log entry with tamper detection
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AuditEntry {
+    /// Unique entry ID
+    pub id: String,
+    /// Timestamp in ISO 8601 format
+    pub timestamp: String,
+    /// Event type
+    pub event_type: AuditEventType,
+    /// Severity level
+    pub severity: AuditSeverity,
+    /// User who performed the action
+    pub user: String,
+    /// Affected resource (package name, config file, etc.)
+    pub resource: String,
+    /// Human-readable description
+    pub description: String,
+    /// Additional metadata
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    /// Hash of previous entry (for chain integrity)
+    pub prev_hash: String,
+    /// Chain-hash preimage encoding used for this entry.
+    ///
+    /// Older logs predate this marker, so it defaults to
+    /// [`HASH_VERSION_LEGACY`] and their concatenated preimage keeps verifying.
+    /// New entries use [`HASH_VERSION_LENGTH_PREFIXED`], which binds field
+    /// boundaries and separates the preimage from all legacy UTF-8 bytes.
+    #[serde(default)]
+    pub hash_version: u8,
+    /// Hash of this entry (computed from all fields except this one)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+/// Preimage encoding used by logs written before length prefixes existed: the
+/// field values were concatenated with no separator, so `resource="ab",
+/// description=""` and `resource="a", description="b"` hashed identically.
+/// Retained only so retained logs still verify; never written again.
+const HASH_VERSION_LEGACY: u8 = 0;
+/// Current preimage encoding.
+///
+/// The preimage starts with `0xff` and the version byte. Legacy preimages
+/// contain only valid UTF-8, so they cannot start with this prefix. Each field
+/// follows as a big-endian `u64` byte length and its UTF-8 bytes.
+pub const HASH_VERSION_LENGTH_PREFIXED: u8 = 1;
+
+/// Feed one field into the chain hash as a fixed-width length followed by its
+/// bytes. This keeps the encoding injective: no separator byte is needed, so
+/// field content that looks like a delimiter cannot shift a later field.
+fn update_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    // Saturated rather than truncating: a field that long cannot exist on a
+    // 64-bit target, and saturating keeps the prefix unique either way.
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+}
+
+impl AuditEntry {
+    /// Compute the hash of this entry (excluding the hash field itself)
+    #[must_use]
+    pub fn compute_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        if self.hash_version == HASH_VERSION_LEGACY {
+            hasher.update(self.id.as_bytes());
+            hasher.update(self.timestamp.as_bytes());
+            hasher.update(format!("{:?}", self.event_type).as_bytes());
+            hasher.update(format!("{:?}", self.severity).as_bytes());
+            hasher.update(self.user.as_bytes());
+            hasher.update(self.resource.as_bytes());
+            hasher.update(self.description.as_bytes());
+            if let Some(meta) = &self.metadata {
+                hasher.update(meta.to_string().as_bytes());
+            }
+            hasher.update(self.prev_hash.as_bytes());
+        } else {
+            // A version byte alone is valid UTF-8 and can collide with legacy
+            // concatenation. The invalid UTF-8 prefix separates both domains.
+            hasher.update([0xff, self.hash_version]);
+            update_length_prefixed(&mut hasher, self.id.as_bytes());
+            update_length_prefixed(&mut hasher, self.timestamp.as_bytes());
+            update_length_prefixed(&mut hasher, format!("{:?}", self.event_type).as_bytes());
+            update_length_prefixed(&mut hasher, format!("{:?}", self.severity).as_bytes());
+            update_length_prefixed(&mut hasher, self.user.as_bytes());
+            update_length_prefixed(&mut hasher, self.resource.as_bytes());
+            update_length_prefixed(&mut hasher, self.description.as_bytes());
+            // Absent metadata is an empty field, not an omitted one, so it
+            // cannot collide with `Some(empty)`.
+            let metadata = self
+                .metadata
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string);
+            update_length_prefixed(&mut hasher, metadata.as_bytes());
+            update_length_prefixed(&mut hasher, self.prev_hash.as_bytes());
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Verify the integrity of this entry
+    #[must_use]
+    pub fn verify(&self) -> bool {
+        // Fail closed on encodings this build does not implement rather than
+        // hashing them with the nearest known preimage.
+        if self.hash_version > HASH_VERSION_LENGTH_PREFIXED {
+            return false;
+        }
+        if let Some(hash) = &self.hash {
+            &self.compute_hash() == hash
+        } else {
+            false
+        }
+    }
+}
+
+/// Enterprise-grade audit logger with tamper detection
+pub struct AuditLogger {
+    pub(super) log_path: PathBuf,
+    /// Diagnostic mirror of the on-disk tail hash captured at creation and
+    /// after each successful append. `log_locked` always re-reads the
+    /// authoritative tail under the lock.
+    last_hash: String,
+    max_bytes: u64,
+    max_archives: usize,
+}
+
+impl AuditLogger {
+    /// Create a new audit logger writing to `<data dir>/audit/audit.jsonl`.
+    pub fn new() -> Result<Self, AuditError> {
+        Self::new_in(paths::data_dir().join("audit/audit.jsonl"))
+    }
+
+    /// Open an existing audit log for read-only verification without creating
+    /// any directories (preventing premature creation of `/var/lib/omg/audit`
+    /// before a legacy `/var/log/omg` migration completes).
+    pub fn open_existing() -> Result<Option<Self>, AuditError> {
+        let primary = paths::data_dir().join("audit/audit.jsonl");
+        #[cfg(target_os = "linux")]
+        let log_path = if crate::core::privilege::is_root() {
+            let legacy = std::path::PathBuf::from("/var/log/omg/audit.jsonl");
+            if primary.exists() {
+                primary
+            } else if legacy.exists() {
+                legacy
+            } else {
+                return Ok(None);
+            }
+        } else {
+            if !primary.exists() {
+                return Ok(None);
+            }
+            primary
+        };
+        #[cfg(not(target_os = "linux"))]
+        let log_path = {
+            if !primary.exists() {
+                return Ok(None);
+            }
+            primary
+        };
+
+        Self::new_in_with_limits(&log_path, DEFAULT_MAX_AUDIT_BYTES, DEFAULT_AUDIT_ARCHIVES)
+            .map(Some)
+    }
+
+    /// Create an audit logger at an explicit path.
+    pub fn new_in(log_path: impl AsRef<Path>) -> Result<Self, AuditError> {
+        let log_path = log_path.as_ref().to_path_buf();
+        let log_dir = log_path.parent().ok_or_else(|| AuditError::CreateDir {
+            path: log_path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "audit log path must have a parent directory",
+            ),
+        })?;
+        paths::create_private_data_directory(log_dir).map_err(|source| AuditError::CreateDir {
+            path: log_dir.display().to_string(),
+            source,
+        })?;
+
+        Self::new_in_with_limits(&log_path, DEFAULT_MAX_AUDIT_BYTES, DEFAULT_AUDIT_ARCHIVES)
+    }
+
+    fn new_in_with_limits(
+        log_path: &Path,
+        max_bytes: u64,
+        max_archives: usize,
+    ) -> Result<Self, AuditError> {
+        with_audit_read_lock(log_path, || {
+            Self::new_in_with_limits_unlocked(log_path, max_bytes, max_archives)
+        })
+    }
+
+    /// The caller must hold a cooperating read or append lock throughout this read.
+    pub(super) fn new_in_with_limits_unlocked(
+        log_path: &Path,
+        max_bytes: u64,
+        max_archives: usize,
+    ) -> Result<Self, AuditError> {
+        let last_hash = get_last_hash(log_path)?;
+        Ok(Self {
+            log_path: log_path.to_path_buf(),
+            last_hash,
+            max_bytes,
+            max_archives,
+        })
+    }
+
+    /// Log an audit event.
+    ///
+    /// Appends are serialized across processes and the previous hash is read
+    /// under the lock, so concurrent writers cannot fork the integrity chain.
+    pub fn log(
+        &mut self,
+        event: AuditEventType,
+        severity: AuditSeverity,
+        resource: &str,
+        description: &str,
+    ) -> Result<(), AuditError> {
+        let lock_path = self.log_path.with_extension("lock");
+        let lock = open_lock_file(&lock_path)?;
+        lock.lock().map_err(|source| AuditError::Open {
+            path: lock_path.display().to_string(),
+            source,
+        })?;
+
+        let result = self.log_locked(event, severity, resource, description);
+        if let Err(source) = lock.unlock() {
+            return match result {
+                Ok(()) => Err(AuditError::Unlock {
+                    path: self.log_path.display().to_string(),
+                    source,
+                }),
+                Err(operation_error) => Err(operation_error),
+            };
+        }
+        result
+    }
+
+    fn log_locked(
+        &mut self,
+        event: AuditEventType,
+        severity: AuditSeverity,
+        resource: &str,
+        description: &str,
+    ) -> Result<(), AuditError> {
+        self.rotate_if_needed()?;
+        // Re-read the on-disk tail hash while holding the lock so entries
+        // written by another process since this logger was created chain
+        // correctly instead of sharing our stale prev_hash.
+        let prev_hash = get_last_hash(&self.log_path)?;
+        let timestamp = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let id = uuid::Uuid::new_v4().to_string();
+        let user =
+            bounded_audit_field(&std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()));
+        let path_str = self.log_path.display().to_string();
+
+        let mut entry = AuditEntry {
+            id,
+            timestamp,
+            event_type: event,
+            severity,
+            user,
+            resource: bounded_audit_field(resource),
+            description: bounded_audit_field(description),
+            metadata: None,
+            prev_hash,
+            hash_version: HASH_VERSION_LENGTH_PREFIXED,
+            hash: None,
+        };
+
+        let hash = entry.compute_hash();
+        entry.hash = Some(hash);
+
+        let mut file = open_append_file(&self.log_path)?;
+        ensure_trailing_newline(&mut file).map_err(|source| AuditError::Write {
+            path: path_str.clone(),
+            source,
+        })?;
+
+        let json =
+            serde_json::to_string(&entry).map_err(|source| AuditError::Serialize { source })?;
+        writeln!(file, "{json}").map_err(|source| AuditError::Write {
+            path: path_str.clone(),
+            source,
+        })?;
+        file.flush().map_err(|source| AuditError::Write {
+            path: path_str.clone(),
+            source,
+        })?;
+        file.sync_all().map_err(|source| AuditError::Write {
+            path: path_str,
+            source,
+        })?;
+        self.last_hash = entry.hash.take().ok_or(AuditError::EntryInvariant {
+            message: "computed hash disappeared before publication",
+        })?;
+
+        // The human-readable message is the only tracing output a plaintext
+        // subscriber cannot escape, so render the sanitized description
+        // instead of the raw parameter: a caller-supplied newline, carriage
+        // return, or ANSI escape would otherwise forge extra log records.
+        let message = tracing_safe_audit_text(&entry.description);
+
+        // Structured fields keep the tracing output queryable (event_type,
+        // severity, hash-chain linkage) without touching the on-disk JSONL
+        // format. Per-level macro calls are required because `event!` needs a
+        // constant level path.
+        match severity {
+            AuditSeverity::Debug => {
+                tracing::debug!(
+                    target: "audit",
+                    event_type = %entry.event_type,
+                    severity = ?severity,
+                    chain_hash = %self.last_hash,
+                    "{message}"
+                );
+            }
+            AuditSeverity::Info => {
+                tracing::info!(
+                    target: "audit",
+                    event_type = %entry.event_type,
+                    severity = ?severity,
+                    chain_hash = %self.last_hash,
+                    "{message}"
+                );
+            }
+            AuditSeverity::Warning => {
+                tracing::warn!(
+                    target: "audit",
+                    event_type = %entry.event_type,
+                    severity = ?severity,
+                    chain_hash = %self.last_hash,
+                    "{message}"
+                );
+            }
+            AuditSeverity::Error => {
+                tracing::error!(
+                    target: "audit",
+                    event_type = %entry.event_type,
+                    severity = ?severity,
+                    chain_hash = %self.last_hash,
+                    "{message}"
+                );
+            }
+            AuditSeverity::Critical => {
+                tracing::error!(
+                    target: "audit",
+                    event_type = %entry.event_type,
+                    severity = ?severity,
+                    chain_hash = %self.last_hash,
+                    critical = true,
+                    "{message}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn rotate_if_needed(&mut self) -> Result<(), AuditError> {
+        let metadata = match std::fs::symlink_metadata(&self.log_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(AuditError::Open {
+                    path: self.log_path.display().to_string(),
+                    source,
+                });
+            }
+        };
+        if !metadata.file_type().is_file() {
+            return Err(AuditError::Open {
+                path: self.log_path.display().to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "audit log must be a regular file and not a symlink",
+                ),
+            });
+        }
+        if metadata.len() < self.max_bytes {
+            return Ok(());
+        }
+
+        if self.max_archives == 0 {
+            std::fs::remove_file(&self.log_path).map_err(|source| AuditError::Write {
+                path: self.log_path.display().to_string(),
+                source,
+            })?;
+        } else {
+            let oldest = rotated_path(&self.log_path, self.max_archives);
+            match std::fs::remove_file(&oldest) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(AuditError::Write {
+                        path: oldest.display().to_string(),
+                        source,
+                    });
+                }
+            }
+            for index in (1..self.max_archives).rev() {
+                let from = rotated_path(&self.log_path, index);
+                let to = rotated_path(&self.log_path, index + 1);
+                match std::fs::rename(&from, &to) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(AuditError::Write {
+                            path: from.display().to_string(),
+                            source,
+                        });
+                    }
+                }
+            }
+            let first = rotated_path(&self.log_path, 1);
+            std::fs::rename(&self.log_path, &first).map_err(|source| AuditError::Write {
+                path: self.log_path.display().to_string(),
+                source,
+            })?;
+        }
+        self.last_hash = "genesis".to_string();
+        Ok(())
+    }
+
+    /// Verify the integrity of the entire audit log.
+    pub fn verify_integrity(&self) -> Result<AuditIntegrityReport, AuditError> {
+        with_audit_read_lock(&self.log_path, || self.verify_integrity_unlocked())
+    }
+
+    fn verify_integrity_unlocked(&self) -> Result<AuditIntegrityReport, AuditError> {
+        let path_str = self.log_path.display().to_string();
+        let file = open_read_file(&self.log_path)?;
+        let reader = BufReader::new(file);
+
+        let mut total_entries = 0;
+        let mut valid_entries = 0;
+        let mut legacy_entries = 0usize;
+        let mut chain_valid = true;
+        let mut expected_prev_hash = "genesis".to_string();
+        let mut first_invalid: Option<String> = None;
+
+        for line in reader.lines() {
+            let line = line.map_err(|source| AuditError::Read {
+                path: path_str.clone(),
+                source,
+            })?;
+            total_entries += 1;
+
+            if let Ok(entry) = serde_json::from_str::<AuditEntry>(&line) {
+                if entry.verify() {
+                    valid_entries += 1;
+                    if entry.hash_version == HASH_VERSION_LEGACY {
+                        legacy_entries += 1;
+                    }
+                } else if first_invalid.is_none() {
+                    first_invalid = Some(entry.id.clone());
+                }
+
+                if entry.prev_hash != expected_prev_hash {
+                    chain_valid = false;
+                    if first_invalid.is_none() {
+                        first_invalid = Some(entry.id.clone());
+                    }
+                }
+
+                if let Some(hash) = entry.hash {
+                    expected_prev_hash = hash;
+                }
+            } else {
+                chain_valid = false;
+                if first_invalid.is_none() {
+                    first_invalid = Some(format!("line_{total_entries}"));
+                }
+            }
+        }
+
+        if legacy_entries > 0 {
+            tracing::warn!(
+                "Audit log retains {legacy_entries} record(s) with legacy hash encoding; field boundaries are not protected"
+            );
+        }
+
+        Ok(AuditIntegrityReport {
+            total_entries,
+            valid_entries,
+            chain_valid,
+            first_invalid_entry: first_invalid,
+            log_path: self.log_path.clone(),
+        })
+    }
+
+    /// Get recent audit entries. A missing log is empty; a corrupt line is an error.
+    pub fn get_recent(&self, limit: usize) -> Result<Vec<AuditEntry>, AuditError> {
+        let mut entries = read_all_entries(&self.log_path)?;
+        entries.reverse();
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
+    /// Filter entries by severity (and above)
+    pub fn filter_by_severity(
+        &self,
+        min_severity: AuditSeverity,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        let entries = read_all_entries(&self.log_path)?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.severity >= min_severity)
+            .collect())
+    }
+}
+
+/// Report from audit log integrity verification
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuditIntegrityReport {
+    pub total_entries: usize,
+    pub valid_entries: usize,
+    pub chain_valid: bool,
+    pub first_invalid_entry: Option<String>,
+    pub log_path: PathBuf,
+}
+
+impl AuditIntegrityReport {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.chain_valid && self.total_entries == self.valid_entries
+    }
+}
+
+#[cfg(test)]
+mod completeness_tests;
+#[cfg(test)]
+mod recovery_diagnostic_tests;
+#[cfg(test)]
+mod tests;

@@ -10,6 +10,7 @@ export const artifactsRemote =
     "https://f1e95b3e1b502cf366dfc81a863695fa.artifacts.cloudflare.net/git/omg-ci/omg.git";
 
 const commitSha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
+
 const credential = Schema.String.check(Schema.isPattern(/^[^\r\n]{32,}$/));
 
 export function parseSourceToken(value) {
