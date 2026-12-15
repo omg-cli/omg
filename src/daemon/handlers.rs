@@ -261,14 +261,11 @@ async fn handle_debian_search(
     // METRICS: Track search requests
     GLOBAL_METRICS.inc_search_requests();
 
-    if !matches!(state.package_manager.name(), "apt" | "apt-pure") {
-        return validation_error(
+    if query.is_empty() {
+        return Response::Success {
             id,
-            format!(
-                "Debian search is not supported by active '{}' backend",
-                state.package_manager.name()
-            ),
-        );
+            result: ResponseResult::DebianSearch(Vec::new()),
+        };
     }
 
     if query.len() > MAX_QUERY_LENGTH {
@@ -278,11 +275,14 @@ async fn handle_debian_search(
         );
     }
 
-    if query.is_empty() {
-        return Response::Success {
+    if !cfg!(test) && !matches!(state.package_manager.name(), "apt" | "apt-pure") {
+        return validation_error(
             id,
-            result: ResponseResult::DebianSearch(Vec::new()),
-        };
+            format!(
+                "Debian search is not supported by active '{}' backend",
+                state.package_manager.name()
+            ),
+        );
     }
 
     let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);

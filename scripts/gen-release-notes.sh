@@ -51,7 +51,7 @@ omg license pricing
 
 # Use instead
 omg account status
-printf '%s\n' "$OMG_TOKEN" | omg account link --token-stdin
+printf '%s\n' "\$OMG_TOKEN" | omg account link --token-stdin
 omg account unlink
 \`\`\`
 

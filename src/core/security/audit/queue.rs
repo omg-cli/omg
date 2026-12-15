@@ -347,11 +347,7 @@ pub(super) fn mark_audit_incomplete() {
             .cloned()
             .unwrap_or_else(|| paths::data_dir().join("audit/incomplete"))
     };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || mark_audit_incomplete_at_or_log(&marker));
-    } else {
-        mark_audit_incomplete_at_or_log(&marker);
-    }
+    mark_audit_incomplete_at_or_log(&marker);
 }
 
 fn remember_audit_marker(logger: &AuditLogger) {

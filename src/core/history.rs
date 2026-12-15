@@ -380,18 +380,20 @@ impl HistoryManager {
             )),
             (Ok(()), Ok(()), Err(history_error)) => Err(history_error
                 .context("Package operation succeeded but its history could not be persisted")),
-            (Ok(()), Err(audit_error), Err(history_error)) => Err(anyhow::anyhow!(
-                "Package operation succeeded, but audit persistence failed ({audit_error:#}) and history persistence failed ({history_error:#})"
-            )),
-            (Err(operation_error), Err(audit_error), Ok(())) => Err(anyhow::anyhow!(
-                "Package operation failed ({operation_error:#}); audit persistence also failed ({audit_error:#})"
-            )),
+            (Ok(()), Err(audit_error), Err(history_error)) => Err(audit_error.context(format!(
+                "Package operation succeeded, but history persistence failed ({history_error:#}) and audit persistence failed"
+            ))),
+            (Err(operation_error), Err(audit_error), Ok(())) => Err(audit_error.context(format!(
+                "Package operation failed ({operation_error:#}); audit persistence failed"
+            ))),
             (Err(operation_error), Ok(()), Err(history_error)) => Err(anyhow::anyhow!(
                 "Package operation failed ({operation_error:#}); history persistence also failed ({history_error:#})"
             )),
-            (Err(operation_error), Err(audit_error), Err(history_error)) => Err(anyhow::anyhow!(
-                "Package operation failed ({operation_error:#}); audit persistence failed ({audit_error:#}) and history persistence failed ({history_error:#})"
-            )),
+            (Err(operation_error), Err(audit_error), Err(history_error)) => {
+                Err(audit_error.context(format!(
+                    "Package operation failed ({operation_error:#}); history persistence failed ({history_error:#}) and audit persistence failed"
+                )))
+            }
         }
     }
 

@@ -101,16 +101,7 @@ async fn wait_for_termination_signal() -> Result<()> {
 }
 
 fn fast_status_path_for_socket(socket_path: &std::path::Path) -> Result<PathBuf> {
-    let file_name = socket_path
-        .file_name()
-        .context("Daemon socket path must have a file name")?;
-    let status_path = if file_name == std::ffi::OsStr::new("omg.sock") {
-        socket_path.with_file_name("omg.status")
-    } else {
-        let mut status_name = file_name.to_os_string();
-        status_name.push(".status");
-        socket_path.with_file_name(status_name)
-    };
+    let status_path = socket_path.with_file_name("omg.status");
     anyhow::ensure!(
         status_path != socket_path,
         "Fast-status path {} collides with daemon socket path",

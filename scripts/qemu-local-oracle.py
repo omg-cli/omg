@@ -37,6 +37,7 @@ REFUSALS = {
     'enterprise-audit-export': 'Absolute paths not allowed',
     'account-link-stdin': 'Dashboard token is empty',
     'team-compliance-export': 'compliance evidence requires an evaluated report',
+    'team-compliance-enforce': 'no local compliance evaluation engine exists yet; refusing to report success without evaluation',
 }
 
 OUTPUTS = {'snapshot-list', 'list', 'list-available', 'hooks-status', 'hooks-run',
@@ -44,7 +45,7 @@ OUTPUTS = {'snapshot-list', 'list', 'list-available', 'hooks-status', 'hooks-run
            'audit-log', 'audit-log-flags', 'audit-verify', 'audit-policy',
            'tool-list', 'tool-search', 'tool-registry', 'team-init', 'team-roles-list',
            'team-golden-create', 'team-golden-list', 'team-golden-delete',
-           'team-golden-create-flags', 'team-compliance', 'team-compliance-enforce',
+           'team-golden-create-flags', 'team-compliance',
            'account-status', 'account-unlink', 'history', 'history-flags', 'stats', 'init'}
 
 ROLES = {'admin': 'Full access (push, policy, members)',
@@ -460,9 +461,8 @@ def team_contract(case, config, stdout, before):
     elif case == 'team-roles-list':
         for name, description in ROLES.items(): require(stdout.count(name + ' - ' + description) == 1, 'roles list omitted or changed permissions')
         require('Team Roles' in stdout and len(re.findall(r'(?:admin|lead|developer|readonly) - ', stdout)) == 4, 'roles list invented role entries')
-    elif case in {'team-compliance', 'team-compliance-enforce'}:
+    elif case == 'team-compliance':
         require('Compliance Status' in stdout and 'No local data' in stdout and 'Compliance scoring is not computed locally; view evaluated results on the dashboard' in stdout, 'compliance invented evaluation data')
-        if case.endswith('enforce'): require('no compliance evaluation engine exists locally; nothing can be enforced yet' in stdout, 'compliance claimed enforcement capability')
         require(absent('compliance.json'), 'compliance published unevaluated evidence')
     else:
         templates = golden_templates(config / 'golden-paths.toml')

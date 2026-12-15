@@ -1260,6 +1260,7 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
     let canonical_install = fs::canonicalize(install_dir)?;
 
     let mut linked = 0;
+    let mut collided = 0usize;
 
     for dir in search_dirs {
         if !crate::runtimes::common::is_runtime_payload_dir(&dir) {
@@ -1306,6 +1307,7 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
                             style::warning("⚠"),
                             filename.to_string_lossy()
                         );
+                        collided += 1;
                         continue;
                     }
                     fs::remove_file(&dest)?;
@@ -1328,7 +1330,7 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
         }
     }
 
-    if linked == 0 {
+    if linked == 0 && collided > 0 {
         anyhow::bail!(
             "No binaries could be linked for tool in {} (all command names collided or no executables found)",
             install_dir.display()

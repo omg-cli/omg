@@ -73,7 +73,7 @@ fn match_tier(query: &str, name: &str) -> MatchTier {
     if name.starts_with(query) {
         return MatchTier::Prefix;
     }
-    if name.split(['-', '_', '.', ' ']).any(|word| word == query) {
+    if name.split(['-', '_', ' ']).any(|word| word == query) {
         return MatchTier::WordBoundary;
     }
     MatchTier::Substring

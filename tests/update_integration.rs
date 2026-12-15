@@ -113,10 +113,10 @@ mod non_interactive_tests {
         result.assert_success();
         result.assert_stdout_contains("git 1.0 → 1.1 (main)");
         result.assert_stdout_contains("Upgraded 1 packages");
-        assert_eq!(
-            std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap(),
-            before
-        );
+        let after = std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap();
+        assert_ne!(after, before);
+        let state: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(state["installed"]["git"], "1.1");
         project.close_checked();
     }
 
@@ -127,10 +127,10 @@ mod non_interactive_tests {
         result.assert_success();
         result.assert_stdout_contains("git 1.0 → 1.1 (main)");
         result.assert_stdout_contains("Upgraded 1 packages");
-        assert_eq!(
-            std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap(),
-            before
-        );
+        let after = std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap();
+        assert_ne!(after, before);
+        let state: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(state["installed"]["git"], "1.1");
         project.close_checked();
     }
 
@@ -146,10 +146,10 @@ mod non_interactive_tests {
         result.assert_success();
         result.assert_stdout_contains("git 1.0 → 1.1 (main)");
         result.assert_stdout_contains("Upgraded 1 packages");
-        assert_eq!(
-            std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap(),
-            before
-        );
+        let after = std::fs::read(project.data_dir.path().join("mock_state_apt.json")).unwrap();
+        assert_ne!(after, before);
+        let state: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(state["installed"]["git"], "1.1");
         project.close_checked();
     }
 

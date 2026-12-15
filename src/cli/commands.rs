@@ -71,7 +71,7 @@ pub async fn complete(_shell: &str, current: &str, last: &str, full: Option<&str
             results.truncate(limit);
             results
         }
-        "use" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
+        "use" | "sy" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
         "tool" => complete_static_candidates(&engine, current, TOOL_COMMANDS),
         "env" => complete_static_candidates(&engine, current, ENV_COMMANDS),
         "run" => complete_task_names(&engine, current)?,
