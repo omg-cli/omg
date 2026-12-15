@@ -80,8 +80,15 @@ pub(super) fn parse_version(raw: &str) -> Result<Version> {
 }
 
 pub(in crate::cli) async fn fetch_latest_version() -> Result<Version> {
-    let safe_url = crate::core::http::redact_url(LATEST_VERSION_URL);
-    let response = send_get(LATEST_VERSION_URL, &safe_url).await?;
+    fetch_latest_version_from(crate::core::http::shared_client(), LATEST_VERSION_URL).await
+}
+
+pub(super) async fn fetch_latest_version_from(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Version> {
+    let safe_url = crate::core::http::redact_url(url);
+    let response = send_get(client, url, &safe_url).await?;
     let body = read_bounded_body(response, MAX_LATEST_VERSION_BYTES, &safe_url).await?;
     LatestVersion::parse(&body).map(LatestVersion::into_version)
 }
@@ -105,8 +112,12 @@ async fn read_bounded_body(
         .with_context(|| format!("response body from {safe_url} was not UTF-8 text"))
 }
 
-async fn send_get(url: &str, safe_url: &str) -> Result<reqwest::Response> {
-    let response = crate::core::http::shared_client()
+async fn send_get(
+    client: &reqwest::Client,
+    url: &str,
+    safe_url: &str,
+) -> Result<reqwest::Response> {
+    let response = client
         .get(url)
         .send()
         .await
@@ -194,9 +205,9 @@ pub(super) async fn fetch_release_archive(artifact: &ReleaseArtifact) -> Result<
     download_verified(&archive_url, artifact.object_name(), &expected_digest).await
 }
 
-async fn fetch_checksum(url: &str) -> Result<String> {
+pub(super) async fn fetch_checksum(url: &str) -> Result<String> {
     let safe_url = crate::core::http::redact_url(url);
-    let response = send_get(url, &safe_url).await?;
+    let response = send_get(crate::core::http::shared_client(), url, &safe_url).await?;
     let body = read_bounded_body(response, MAX_CHECKSUM_BYTES, &safe_url).await?;
     parse_checksum(&body)
 }

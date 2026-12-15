@@ -957,17 +957,16 @@ fn update_pair_restores_both_after_second_replace_or_sync_failure() {
         for fail_after_rename in [true, false] {
             let (_tmp, cli, daemon, destination) = pair_fixture(old_daemon);
             let mut count = 0;
-            let result =
-                install_update_pair_with(&cli, &daemon, &destination, |staged, path| {
-                    count += 1;
-                    if count == 2 {
-                        if fail_after_rename {
-                            persist_update_binary(staged, path)?;
-                        }
-                        anyhow::bail!("injected replacement/sync failure");
+            let result = install_update_pair_with(&cli, &daemon, &destination, |staged, path| {
+                count += 1;
+                if count == 2 {
+                    if fail_after_rename {
+                        persist_update_binary(staged, path)?;
                     }
-                    persist_update_binary(staged, path)
-                });
+                    anyhow::bail!("injected replacement/sync failure");
+                }
+                persist_update_binary(staged, path)
+            });
             assert!(
                 format!("{:#}", result.expect_err("must fail"))
                     .contains("previous OMG binaries restored")
@@ -987,8 +986,7 @@ fn update_pair_restores_both_after_second_replace_or_sync_failure() {
 #[cfg(unix)]
 fn update_pair_rejects_concurrent_updater_and_symlink_destination() {
     let (tmp, cli, daemon, destination) = pair_fixture(true);
-    let lock =
-        fs::File::create(destination.with_file_name(".omg-self-update.lock")).expect("lock");
+    let lock = fs::File::create(destination.with_file_name(".omg-self-update.lock")).expect("lock");
     lock.try_lock().expect("hold lock");
     assert!(
         format!(
@@ -1011,9 +1009,8 @@ fn update_pair_rejects_concurrent_updater_and_symlink_destination() {
 fn update_extraction_finds_wrapped_ci_layout() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let bytes = update_test_archive(&[("omg-v1.2.3-x86_64-linux-arch/omg", b"#!/bin/sh\n")]);
-    let found =
-        extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
-            .expect("extraction must succeed");
+    let found = extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
+        .expect("extraction must succeed");
     let expected = tmp.path().join("omg-v1.2.3-x86_64-linux-arch/omg");
     assert_eq!(found, Some(expected.clone()));
     assert_eq!(std::fs::read(&expected).expect("binary"), b"#!/bin/sh\n");
@@ -1023,9 +1020,8 @@ fn update_extraction_finds_wrapped_ci_layout() {
 fn update_extraction_finds_flat_layout_fallback() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let bytes = update_test_archive(&[("omg", b"#!/bin/sh\n")]);
-    let found =
-        extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
-            .expect("extraction must succeed");
+    let found = extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
+        .expect("extraction must succeed");
     let expected = tmp.path().join("omg");
     assert_eq!(found, Some(expected.clone()));
     assert_eq!(std::fs::read(&expected).expect("binary"), b"#!/bin/sh\n");
@@ -1264,4 +1260,84 @@ fn allow_unverified_opt_in_requires_explicit_truthy_value() {
             "value {value:?} must be an explicit opt-in"
         );
     }
+}
+
+async fn with_release_fixture<T>(
+    path: &str,
+    status: &str,
+    body: &[u8],
+    fetch: impl AsyncFnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}{path}", listener.local_addr()?);
+    let serve = async {
+        let (stream, _) = listener.accept().await?;
+        let mut stream = BufReader::new(stream);
+        let mut request_line = String::new();
+        stream.read_line(&mut request_line).await?;
+        anyhow::ensure!(request_line == format!("GET {path} HTTP/1.1\r\n"));
+        let mut stream = stream.into_inner();
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await?;
+        stream.write_all(body).await?;
+        Result::<()>::Ok(())
+    };
+    let (value, served) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(fetch(&url), serve)
+    })
+    .await?;
+    served?;
+    value
+}
+
+async fn fetch_fixture_marker(status: &str, body: &[u8]) -> Result<Version> {
+    with_release_fixture("/latest-version", status, body, async |url| {
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        fetch_latest_version_from(&client, url).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fetch_checksum_reads_the_release_sidecar_over_http() -> Result<()> {
+    let digest = "a".repeat(64);
+    let body = format!("{digest}  omg.tar.gz\n");
+    let actual = with_release_fixture(
+        "/omg.tar.gz.sha256",
+        "200 OK",
+        body.as_bytes(),
+        fetch_checksum,
+    )
+    .await?;
+    assert_eq!(actual, digest);
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_version_reads_the_release_marker_over_http() -> Result<()> {
+    let version = fetch_fixture_marker("200 OK", b"  1.2.3\n").await?;
+    assert_eq!(version, Version::new(1, 2, 3));
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_version_rejects_an_oversized_http_body() {
+    let body = vec![b' '; MAX_LATEST_VERSION_BYTES + 1];
+    let error = fetch_fixture_marker("200 OK", &body)
+        .await
+        .expect_err("oversized release marker must fail");
+    assert!(error.to_string().contains("exceeded the 256 byte bound"));
+}
+
+#[tokio::test]
+async fn latest_version_rejects_an_unsuccessful_http_status() {
+    let error = fetch_fixture_marker("503 Service Unavailable", b"1.2.3")
+        .await
+        .expect_err("release marker from a failed HTTP request must be rejected");
+    assert!(error.to_string().contains("Request failed: 503"));
 }

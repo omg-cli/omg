@@ -1494,23 +1494,21 @@ mod metadata_limit_tests {
 
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let address = listener.local_addr()?;
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
                 let server = tokio::spawn(async move {
-                    for hop in 0..6_u32 {
-                        let Ok((mut stream, _)) = listener.accept().await else {
-                            break;
+                    let mut hop = 0_u32;
+                    loop {
+                        let mut stream = tokio::select! {
+                            _ = &mut done_rx => break,
+                            accepted = listener.accept() => accepted.expect("accept hop").0,
                         };
                         let mut buf = [0_u8; 1024];
                         let _ = stream.read(&mut buf).await;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        let body = if hop < 5 {
-                            format!(
-                                "HTTP/1.1 302 Found\r\nLocation: http://{address}/hop-{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                hop + 1
-                            )
-                        } else {
-                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                                .to_string()
-                        };
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        hop += 1;
+                        let body = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{address}/hop-{hop}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
                         let _ = stream.write_all(body.as_bytes()).await;
                     }
                 });
@@ -1523,12 +1521,11 @@ mod metadata_limit_tests {
                 )
                 .await;
                 let elapsed = started.elapsed();
-                server.abort();
+                let _ = done_tx.send(());
                 let _ = server.await;
 
                 let error = result
-                    .err()
-                    .expect("slow redirect chain must fail once overall deadline expires");
+                    .expect_err("slow redirect chain must fail once overall deadline expires");
                 let is_deadline_error = error
                     .to_string()
                     .contains("overall timeout across redirects")

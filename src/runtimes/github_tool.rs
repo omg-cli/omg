@@ -15,9 +15,8 @@ use std::path::{Path, PathBuf};
 use super::common::{
     GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version_with_linked_binary,
     begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
-    normalize_version, parse_sha256_digest,
-    print_already_installed, print_installed, print_using, remove_file_best_effort,
-    require_regular_file, validate_download_filename,
+    normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
+    remove_file_best_effort, require_regular_file, validate_download_filename,
 };
 use super::tool_registry::RegistryTool;
 use crate::{
@@ -1259,6 +1258,42 @@ mod tests {
             fs::read(staging.path().join("lib/elixir/ebin/module.beam"))?,
             b"library"
         );
+
+        let bare = dir.path().join("elixir-bare");
+        fs::write(&bare, b"#!/bin/sh\nexit 0\n")?;
+        let bare_staging = manager
+            .populate_staging(
+                &bare,
+                ArchiveKind::BareBinary,
+                tempfile::tempdir_in(dir.path())?,
+            )
+            .await?;
+        assert!(bare_staging.path().join("bin/elixir").is_file());
+
+        let xz_path = dir.path().join("elixir.tar.xz");
+        {
+            let mut tar_bytes = Vec::new();
+            {
+                let mut tar = tar::Builder::new(&mut tar_bytes);
+                let payload = b"#!/bin/sh\nexit 0\n";
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(&mut header, "bin/elixir", &payload[..])?;
+                tar.finish()?;
+            }
+            let mut xz_file = std::fs::File::create(&xz_path)?;
+            lzma_rs::xz_compress(&mut tar_bytes.as_slice(), &mut xz_file)?;
+        }
+        let xz_staging = manager
+            .populate_staging(
+                &xz_path,
+                ArchiveKind::TarXz,
+                tempfile::tempdir_in(dir.path())?,
+            )
+            .await?;
+        assert!(xz_staging.path().join("bin/elixir").is_file());
         Ok(())
     }
 
@@ -1526,5 +1561,49 @@ mod tests {
             .use_version("1.2.3")
             .expect_err("missing tool binary must be rejected");
         assert!(!missing_err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stage_archive_handles_bare_binary_and_existing_bin_target() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = GenericToolManager::for_name("ripgrep").expect("ripgrep spec");
+
+        let bare_staging = tempfile::tempdir_in(dir.path())?;
+        let bare_download = dir.path().join("rg");
+        fs::write(&bare_download, b"#!/bin/sh\n")?;
+        let staged_bare = manager
+            .populate_staging(&bare_download, ArchiveKind::BareBinary, bare_staging)
+            .await?;
+        assert!(staged_bare.path().exists());
+        let missing_err = manager
+            .populate_staging(
+                &dir.path().join("missing-rg"),
+                ArchiveKind::BareBinary,
+                tempfile::tempdir_in(dir.path())?,
+            )
+            .await
+            .expect_err("missing bare binary must fail");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Failed to stage downloaded binary")
+        );
+
+        let zip_path = dir.path().join("rg.zip");
+        let zip_file = fs::File::create(&zip_path)?;
+        let mut zip = zip::ZipWriter::new(zip_file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("a/rg", opts)?;
+        std::io::Write::write_all(&mut zip, b"#!/bin/sh\n")?;
+        zip.finish()?;
+
+        let pre_staging = tempfile::tempdir_in(dir.path())?;
+        fs::create_dir_all(pre_staging.path().join("bin"))?;
+        fs::write(pre_staging.path().join("bin/rg"), b"#!/bin/sh\n")?;
+        let staged_existing = manager
+            .populate_staging(&zip_path, ArchiveKind::Zip, pre_staging)
+            .await?;
+        assert!(staged_existing.path().join("bin/rg").is_file());
+        Ok(())
     }
 }

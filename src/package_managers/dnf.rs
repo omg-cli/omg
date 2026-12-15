@@ -32,6 +32,7 @@ use rusqlite::{Connection, OpenFlags};
 use zerocopy::{FromBytes, Immutable, KnownLayout, big_endian::U32};
 
 mod catalog;
+mod rpm;
 
 const DNF_HISTORY_DATABASE: &str = "transaction_history.sqlite";
 
@@ -655,7 +656,7 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                     }
                     assessments.push(assessment);
                 }
-                let compared = DnfPackageManager::compare_native_evrs(&comparisons).await?;
+                let compared = DnfPackageManager::compare_native_evrs(comparisons).await?;
                 for ((index, mut finding), comparison) in candidates.into_iter().zip(compared) {
                     if comparison < 0 {
                         finding.applicability = FindingApplicability::Possible;
@@ -695,64 +696,6 @@ impl Default for DnfPackageManager {
 }
 
 impl DnfPackageManager {
-    async fn compare_native_evrs(pairs: &[(String, String)]) -> Result<Vec<i32>> {
-        const MAX_INPUT_BYTES: usize = 64 * 1024;
-        let mut results = Vec::with_capacity(pairs.len());
-        let mut pairs = pairs.iter().peekable();
-        while pairs.peek().is_some() {
-            let mut input = String::new();
-            let mut pair_count = 0;
-            while let Some((left, right)) = pairs.peek() {
-                let pair_bytes = left.len() + right.len() + 2;
-                anyhow::ensure!(
-                    pair_bytes <= MAX_INPUT_BYTES,
-                    "Native RPM comparison input exceeds limit"
-                );
-                if input.len() + pair_bytes > MAX_INPUT_BYTES {
-                    break;
-                }
-                anyhow::ensure!(
-                    [left, right]
-                        .iter()
-                        .all(|value| !value.is_empty() && !value.chars().any(char::is_control)),
-                    "Invalid native comparison input"
-                );
-                input.push_str(left);
-                input.push('\n');
-                input.push_str(right);
-                input.push('\n');
-                let _ = pairs.next();
-                pair_count += 1;
-            }
-            let mut command = Self::rpm_query_command()?;
-            command.env("OMG_EVR_PAIRS", input).args(["--eval", r#"%{lua:local left=nil; for value in string.gmatch(os.getenv("OMG_EVR_PAIRS"), "[^\n]+") do if left then print(string.format("%d\n",rpm.vercmp(left,value))); left=nil else left=value end end; if left then error("incomplete comparison") end}"#]);
-            let output = Self::controlled_query_output(
-                "RPM",
-                command,
-                std::time::Duration::from_mins(1),
-                None,
-            )
-            .await?;
-            let compared = std::str::from_utf8(&output)?
-                .split_whitespace()
-                .map(|value| match value {
-                    "-1" => Ok(-1),
-                    "0" => Ok(0),
-                    "1" => Ok(1),
-                    _ => Err(anyhow::anyhow!(
-                        "Invalid native RPM version comparison result"
-                    )),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            anyhow::ensure!(
-                compared.len() == pair_count,
-                "Incomplete native RPM version comparisons"
-            );
-            results.extend(compared);
-        }
-        Ok(results)
-    }
-
     fn parse_removal_plan(bytes: &[u8]) -> Result<Vec<super::types::RemovalPackage>> {
         let transaction: StoredRemovalTransaction = serde_json::from_slice(bytes)
             .context("DNF5 did not produce a valid stored removal transaction")?;
@@ -1830,7 +1773,7 @@ impl DnfPackageManager {
                 .flat_map(|builds| builds.chunks_exact(2))
                 .map(|pair| (installed[pair[0]].evr(), installed[pair[1]].evr()))
                 .collect();
-            let mut order = Self::compare_native_evrs(&pairs).await?.into_iter();
+            let mut order = Self::compare_native_evrs(pairs).await?.into_iter();
             for builds in contenders.values_mut() {
                 let pairs = builds.chunks_exact(2);
                 let mut winners = pairs
@@ -2463,7 +2406,7 @@ impl DnfPackageManager {
             }
             entry.insert((row.name.as_str(), Vec::new()));
         }
-        let compared = Self::compare_native_evrs(&comparisons).await?;
+        let compared = Self::compare_native_evrs(comparisons).await?;
         for ((nevra, package), order) in candidates.into_iter().zip(compared) {
             if order < 0 {
                 selected
@@ -3420,8 +3363,11 @@ impl DnfPackageManager {
             // installed EVR, the same version DNF compares against.
             for package in compatible {
                 if package.version != old.version
-                    && Self::compare_native_evrs(&[(old.version.clone(), package.version.clone())])
-                        .await?[0]
+                    && Self::compare_native_evrs(vec![(
+                        old.version.clone(),
+                        package.version.clone(),
+                    )])
+                    .await?[0]
                         < 0
                 {
                     old = package;
@@ -4420,7 +4366,7 @@ mod tests {
         pairs[2] = ("0:1.0-1.fc44".into(), "1.0-1.fc44".into());
         pairs[3] = ("1.0-2.fc44".into(), "1.0-10.fc44".into());
         pairs[128] = ("1.0^git1-1.fc44".into(), "1.0.1-1.fc44".into());
-        let compared = DnfPackageManager::compare_native_evrs(&pairs).await?;
+        let compared = DnfPackageManager::compare_native_evrs(pairs).await?;
         assert_eq!(compared.len(), 129);
         assert_eq!(&compared[..4], &[1, -1, 0, -1]);
         assert_eq!(compared[128], -1);
@@ -4436,11 +4382,11 @@ mod tests {
         expected[61] = 1;
         expected[62] = 0;
         assert_eq!(
-            DnfPackageManager::compare_native_evrs(&larger).await?,
+            DnfPackageManager::compare_native_evrs(larger).await?,
             expected
         );
         assert!(
-            DnfPackageManager::compare_native_evrs(&[("1.0\n2.0".into(), "3.0".into())])
+            DnfPackageManager::compare_native_evrs(vec![("1.0\n2.0".into(), "3.0".into())])
                 .await
                 .is_err()
         );

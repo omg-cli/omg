@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use super::common::{
     GITHUB_USER_AGENT, activate_version, begin_staged_install, complete_staged_install,
-    download_with_progress, normalize_version, parse_sha256_digest,
-    print_already_installed, print_installed, print_using, remove_file_best_effort,
+    download_with_progress, normalize_version, parse_sha256_digest, print_already_installed,
+    print_installed, print_using, remove_file_best_effort,
 };
 use crate::cli::style;
 use crate::core::http::{
@@ -395,7 +395,7 @@ mod tests {
         "yhM4RAW1OrGSc8tWcG2l9KSDVEAAAAAwPzgv2UHAtsAAboBgFAAAPVVgcSxxGf7AgAAAAAEWVo=",
     );
 
-    fn fixture_signature(target: &str) -> String {
+    fn fixture_signature(target: &str) -> Option<String> {
         let signed_comment = match target {
             "x86_64-linux" => {
                 "rDN50ylXkKZ/ez+CpLa6wPVG3pwznpyu+QgdJVS4shkUmzLdKhetN26SSyg7m3Cq7VEfDNbpVCkaCtBevV+8Bg=="
@@ -403,14 +403,14 @@ mod tests {
             "aarch64-linux" => {
                 "TqTxCZhWqoM1D5k3pBn5B3JDuH9pkpTqNcr9vJFgCTROQenLK11zNm4eYLOeNd9brvZkXEsworPF3Qh335pkDw=="
             }
-            _ => panic!("No Zig signing fixture for {target}"),
+            _ => return None,
         };
-        format!(
+        Some(format!(
             "untrusted comment: OMG synthetic fixture\n\
             RURPTUcgdGVzdEzZ07EFTo69+keUSEF3UcMKolJ2Ne7N7LbU8rf3JZjiOzw7RaQ4hqfOtSGY8kV41naO1jkwif/q/GNbPUe/wwA=\n\
             trusted comment: timestamp:1760000000\tfile:zig-{target}-{FIXTURE_VERSION}.tar.xz\thashed\n\
             {signed_comment}\n"
-        )
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -424,20 +424,27 @@ mod tests {
         let archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
         let target = zig_target().unwrap();
         let path = format!("/download/{version}/zig-{target}-{version}.tar.xz");
-        let signature = fixture_signature(target);
+        let signature = fixture_signature(target).unwrap();
         let signature_path = format!("{path}.minisig");
         let missing_version = "0.16.0";
         let missing_path =
             format!("/download/{missing_version}/zig-{target}-{missing_version}.tar.xz");
         let missing_signature_path = format!("{missing_path}.minisig");
+        let wrong_version = "0.16.1";
+        let wrong_path = format!("/download/{wrong_version}/zig-{target}-{wrong_version}.tar.xz");
+        let wrong_signature_path = format!("{wrong_path}.minisig");
         let checksum = hex::encode(Sha256::digest(&archive));
         let metadata = serde_json::to_vec(&json!({
             version: {target: {"tarball": format!("https://ziglang.org{path}"), "shasum": checksum}},
             missing_version: {target: {"tarball": format!("https://ziglang.org{missing_path}"), "shasum": checksum}},
+            wrong_version: {target: {"tarball": format!("https://ziglang.org{wrong_path}"), "shasum": checksum}},
         })).unwrap();
         super::super::test_https::fixed_public_routes(&[
             ("ziglang.org", "/download/index.json", &metadata),
             ("ziglang.org", &missing_signature_path, b""),
+            ("ziglang.org", "/download/index.json", &metadata),
+            ("ziglang.org", &wrong_signature_path, signature.as_bytes()),
+            ("ziglang.org", &wrong_path, &archive),
             ("ziglang.org", "/download/index.json", &metadata),
             ("ziglang.org", &signature_path, signature.as_bytes()),
             ("ziglang.org", &path, &archive),
@@ -458,6 +465,16 @@ mod tests {
             format!("{error:#}").contains("Could not fetch the required Zig Minisign signature")
         );
         assert!(!fixture.versions.join(missing_version).exists());
+        fixture.assert_previous();
+
+        let error = manager
+            .install(wrong_version)
+            .await
+            .expect_err("signature must name the exact archive");
+        let message = format!("{error:#}");
+        assert!(message.contains("Zig publisher signature verification failed"));
+        assert!(message.contains("does not name the requested archive"));
+        assert!(!fixture.versions.join(wrong_version).exists());
         fixture.assert_previous();
         manager
             .install(version)
@@ -561,20 +578,19 @@ mod tests {
     #[test]
     fn publisher_signature_accepts_the_exact_archive() {
         let archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
-        let signature = Signature::decode(&fixture_signature("x86_64-linux")).unwrap();
-        verify_publisher_signature(
-            archive.as_slice(),
-            &signature,
-            FIXTURE_KEY,
-            FIXTURE_FILENAME,
-        )
-        .expect("valid publisher signature and signed archive name");
+        for target in ["x86_64-linux", "aarch64-linux"] {
+            let name = format!("zig-{target}-{FIXTURE_VERSION}.tar.xz");
+            let signature = Signature::decode(&fixture_signature(target).unwrap()).unwrap();
+            verify_publisher_signature(archive.as_slice(), &signature, FIXTURE_KEY, &name)
+                .expect("valid publisher signature and signed archive name");
+        }
+        assert!(fixture_signature("x86_64-windows").is_none());
     }
 
     #[test]
     fn publisher_signature_rejects_the_wrong_key_and_changed_archive() {
         let mut archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
-        let signature = Signature::decode(&fixture_signature("x86_64-linux")).unwrap();
+        let signature = Signature::decode(&fixture_signature("x86_64-linux").unwrap()).unwrap();
         assert!(
             verify_publisher_signature(
                 archive.as_slice(),
@@ -599,7 +615,7 @@ mod tests {
     #[test]
     fn publisher_signature_rejects_replayed_and_changed_authenticated_filenames() {
         let archive = STANDARD.decode(FIXTURE_ARCHIVE).unwrap();
-        let text = fixture_signature("x86_64-linux");
+        let text = fixture_signature("x86_64-linux").unwrap();
         let other_filename = "zig-x86_64-linux-0.16.0.tar.xz";
         let signature = Signature::decode(&text).unwrap();
         let error =
@@ -689,5 +705,29 @@ mod tests {
         fixture.corrupt_identity("0.15.0");
         assert!(manager.use_version("0.15.0").is_err());
         fixture.assert_previous();
+
+        // Flat archive (no top-level directory) exercises strip=0 fallback & clear_dir_contents.
+        let mut flat_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut flat_tar);
+            let payload = b"flat zig binary";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "zig", &payload[..])
+                .expect("append flat zig");
+            builder.finish().expect("finish flat tar");
+        }
+        let mut flat_xz = Vec::new();
+        lzma_rs::xz_compress(&mut flat_tar.as_slice(), &mut flat_xz).expect("compress flat xz");
+        let flat_path = fixture.versions.join("flat.tar.xz");
+        fs::write(&flat_path, &flat_xz).expect("write flat archive");
+        let flat_staging = tempfile::tempdir_in(&fixture.versions).expect("flat staging");
+        let staged = stage_zig_tree(&flat_path, flat_staging)
+            .await
+            .expect("flat archive must stage via strip=0 fallback");
+        assert!(staged.path().join("bin/zig").is_file());
     }
 }

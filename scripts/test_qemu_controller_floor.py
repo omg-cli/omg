@@ -10,10 +10,10 @@ BASH = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else 'bash'
 
 
 class QemuControllerFloorTests(unittest.TestCase):
-    def run_gate(self, query_status=0, comparator_status=0, version='1:10.0.13+ds-0+deb13u1', package='qemu-system-x86', slirp_version='4.9.5-1'):
+    def run_gate(self, query_status=0, comparator_status=0, version='1:10.0.13+ds-0+deb13u1', package='qemu-system-x86', slirp_version='4.9.7-1'):
         gate = (ROOT / 'scripts/check-qemu-controller.sh').read_text(encoding='utf-8')
         prefix = '''dpkg-query() { if [[ "$3" == libslirp0 ]]; then printf '%s' "$SLIRP_VERSION"; else printf '%s' "$FIXTURE_VERSION"; fi; return "$QUERY_STATUS"; }
-dpkg() { [[ "$1" == --compare-versions && "$3" == ge && ( "$4" == '1:10.0.13+ds-0+deb13u1' || "$4" == '4.9.5-1' ) ]] || return 99; return "$COMPARATOR_STATUS"; }
+dpkg() { [[ "$1" == --compare-versions && "$3" == ge && ( "$4" == '1:10.0.13+ds-0+deb13u1' || "$4" == '4.9.7-1' ) ]] || return 99; return "$COMPARATOR_STATUS"; }
 '''
         return subprocess.run([BASH, '-c', prefix + gate, '_', package],
             env=dict(os.environ, FIXTURE_VERSION=version, QUERY_STATUS=str(query_status),
@@ -22,8 +22,8 @@ dpkg() { [[ "$1" == --compare-versions && "$3" == ge && ( "$4" == '1:10.0.13+ds-
     def test_rejects_affected_libslirp_with_real_debian_version_comparison(self):
         gate = (ROOT / 'scripts/check-qemu-controller.sh').read_text(encoding='utf-8')
         prefix = 'dpkg-query() { if [[ "$3" == libslirp0 ]]; then printf "%s" "$SLIRP_VERSION"; else printf "1:10.0.13+ds-0+deb13u1"; fi; }\n'
-        for version, accepted in [('4.8.0-1+deb13u1', False), ('4.9.4-1', False),
-                                  ('4.9.5-1', True), ('4.9.5-2', True)]:
+        for version, accepted in [('4.8.0-1+deb13u1', False), ('4.9.5-1', False), ('4.9.6-1', False),
+                                  ('4.9.7-1', True), ('4.9.7-2', True)]:
             with self.subTest(version=version):
                 result = subprocess.run([BASH, '-c', prefix + gate, '_', 'qemu-system-x86'],
                     env=dict(os.environ, SLIRP_VERSION=version), capture_output=True, text=True, timeout=10)
@@ -46,7 +46,7 @@ dpkg() { [[ "$1" == --compare-versions && "$3" == ge && ( "$4" == '1:10.0.13+ds-
     def test_real_debian_version_ordering(self):
         gate = (ROOT / 'scripts/check-qemu-controller.sh').read_text(encoding='utf-8')
         prefix = '''dpkg-query() {
-    if [[ "$3" == libslirp0 ]]; then printf "4.9.5-1";
+    if [[ "$3" == libslirp0 ]]; then printf "4.9.7-1";
     elif [[ "$3" == "$FIXTURE_PACKAGE" ]]; then printf "%s" "$FIXTURE_VERSION";
     else printf "1:10.0.13+ds-0+deb13u1"; fi;
 }

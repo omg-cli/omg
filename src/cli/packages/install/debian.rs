@@ -53,6 +53,54 @@ pub(crate) fn parse_apt_simulation_inventory(
     inventory
 }
 
+fn resolve_apt_review_inventory(
+    sim_stdout: Option<&str>,
+    fallback_inventory: Vec<crate::package_managers::types::SecurityPackage>,
+) -> (
+    Vec<crate::package_managers::types::SecurityPackage>,
+    Vec<String>,
+) {
+    match sim_stdout {
+        Some(stdout) => {
+            let parsed = parse_apt_simulation_inventory(stdout);
+            if parsed.is_empty() {
+                (fallback_inventory, Vec::new())
+            } else {
+                (parsed, Vec::new())
+            }
+        }
+        None => (
+            fallback_inventory,
+            vec![
+                "APT dependency simulation unavailable; transitive dependencies unreviewed"
+                    .to_string(),
+            ],
+        ),
+    }
+}
+
+async fn review_apt_inventory(
+    policy: &crate::core::security::SecurityPolicy,
+    vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
+    install_targets: &[String],
+    inventory: &[crate::package_managers::types::SecurityPackage],
+    gaps: &[String],
+) -> Result<()> {
+    if policy.advisory_requirement
+        == crate::core::security::policy::AdvisoryRequirement::FreshSnapshot
+    {
+        return Err(crate::core::security::PolicyError::PreparedAdmissionRequired.into());
+    }
+    let context = serde_json::to_string(&("apt-install", install_targets))?;
+    let _review = crate::core::security::package_review::review_async(
+        inventory,
+        &context,
+        gaps,
+        vulnerability_scanner,
+    )
+    .await?;
+    Ok(())
+}
 pub async fn install(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     let pm = get_package_manager()?;
@@ -143,47 +191,28 @@ pub async fn install(packages: &[String]) -> Result<()> {
     }
 
     if !crate::core::paths::test_mode() && !fallback_inventory.is_empty() {
-        if policy.advisory_requirement
-            == crate::core::security::policy::AdvisoryRequirement::FreshSnapshot
-        {
-            return Err(crate::core::security::PolicyError::PreparedAdmissionRequired.into());
-        }
         let sim_targets = install_targets.clone();
-        let sim_output = tokio::task::spawn_blocking(move || {
-            crate::core::privilege::system_command("apt-get")
-                .and_then(|mut cmd| {
-                    cmd.args(["-s", "install", "--"])
-                        .args(&sim_targets)
-                        .output()
-                        .context("Failed to simulate APT install")
-                })
+        let sim_stdout = tokio::task::spawn_blocking(move || {
+            crate::core::privilege::system_command("apt-get").and_then(|mut cmd| {
+                cmd.args(["-s", "install", "--"])
+                    .args(&sim_targets)
+                    .output()
+                    .context("Failed to simulate APT install")
+            })
         })
         .await
-        .context("APT simulation task failed")?;
-        let mut gaps = Vec::new();
-        let inventory = match sim_output {
-            Ok(output) if output.status.success() => {
-                let parsed = parse_apt_simulation_inventory(&String::from_utf8_lossy(&output.stdout));
-                if parsed.is_empty() {
-                    fallback_inventory
-                } else {
-                    parsed
-                }
-            }
-            _ => {
-                gaps.push(
-                    "APT dependency simulation unavailable; transitive dependencies unreviewed"
-                        .to_string(),
-                );
-                fallback_inventory
-            }
-        };
-        let context = serde_json::to_string(&("apt-install", &install_targets))?;
-        let _review = crate::core::security::package_review::review_async(
-            &inventory,
-            &context,
-            &gaps,
+        .context("APT simulation task failed")?
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        let (inventory, gaps) =
+            resolve_apt_review_inventory(sim_stdout.as_deref(), fallback_inventory);
+        review_apt_inventory(
+            &policy,
             &vulnerability_scanner,
+            &install_targets,
+            &inventory,
+            &gaps,
         )
         .await?;
     }
@@ -346,14 +375,21 @@ fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_apt_simulation_inventory;
-    use crate::package_managers::types::SecurityOrigin;
+    use super::{
+        parse_apt_simulation_inventory, resolve_apt_review_inventory, review_apt_inventory,
+    };
+    use crate::core::security::policy::{AdvisoryRequirement, SecurityPolicy};
+    use crate::core::security::vulnerability::VulnerabilityScanner;
+    use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
 
     #[test]
     fn parse_apt_simulation_inventory_extracts_installs_upgrades_and_transitive_deps() {
         let output = "\
 Reading package lists...
 Building dependency tree...
+Inst 
+Inst no-paren-pkg
+Inst empty-ver ()
 Inst libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
 Inst libjq1:amd64 (1.7.1-3ubuntu0.24.04.3 Ubuntu:24.04/noble-security [amd64])
 Inst curl [7.81.0-1ubuntu1.13] (7.81.0-1ubuntu1.14 Ubuntu:22.04/jammy-security [amd64])
@@ -372,5 +408,75 @@ Conf libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
 
         assert_eq!(inventory[2].name, "curl");
         assert_eq!(inventory[2].version, "7.81.0-1ubuntu1.14");
+    }
+
+    #[test]
+    fn resolve_apt_review_inventory_handles_parsed_empty_and_unavailable_simulation() {
+        let fallback = vec![SecurityPackage {
+            name: "jq".to_string(),
+            version: "1.7.1-3".to_string(),
+            description: String::new(),
+            origin: SecurityOrigin::DistributionPackage,
+            architecture: None,
+            advisory_source: None,
+            licenses: Vec::new(),
+        }];
+
+        let (parsed_inv, parsed_gaps) = resolve_apt_review_inventory(
+            Some("Inst libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])\n"),
+            fallback.clone(),
+        );
+        assert_eq!(parsed_inv.len(), 1);
+        assert_eq!(parsed_inv[0].name, "libonig5");
+        assert!(parsed_gaps.is_empty());
+
+        let (empty_inv, empty_gaps) = resolve_apt_review_inventory(Some(""), fallback.clone());
+        assert_eq!(empty_inv.len(), 1);
+        assert_eq!(empty_inv[0].name, "jq");
+        assert!(empty_gaps.is_empty());
+
+        let (unavail_inv, unavail_gaps) = resolve_apt_review_inventory(None, fallback);
+        assert_eq!(unavail_inv.len(), 1);
+        assert_eq!(unavail_inv[0].name, "jq");
+        assert_eq!(unavail_gaps.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn review_apt_inventory_enforces_fresh_snapshot_and_runs_review() -> anyhow::Result<()> {
+        let strict_policy = SecurityPolicy {
+            advisory_requirement: AdvisoryRequirement::FreshSnapshot,
+            ..Default::default()
+        };
+        let scanner = VulnerabilityScanner::new();
+        let err = review_apt_inventory(
+            &strict_policy,
+            &scanner,
+            &["jq=1.7.1".to_string()],
+            &[],
+            &[],
+        )
+        .await
+        .expect_err("FreshSnapshot must fail closed without prepared admission");
+        assert!(
+            err.downcast_ref::<crate::core::security::PolicyError>()
+                .is_some(),
+            "{err:#}"
+        );
+
+        let open_policy = SecurityPolicy {
+            advisory_requirement: AdvisoryRequirement::Optional,
+            ..Default::default()
+        };
+        let empty_err =
+            review_apt_inventory(&open_policy, &scanner, &["jq=1.7.1".to_string()], &[], &[])
+                .await
+                .expect_err("package_review must reject an empty proposed inventory");
+        assert!(
+            empty_err
+                .to_string()
+                .contains("nonempty proposed inventory"),
+            "{empty_err:#}"
+        );
+        Ok(())
     }
 }

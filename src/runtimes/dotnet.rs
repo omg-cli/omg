@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     activate_version, begin_staged_install, complete_staged_install, download_with_progress_sha512,
-    normalize_version, parse_sha512_digest, print_already_installed,
-    print_installed, print_using, remove_file_best_effort,
+    normalize_version, parse_sha512_digest, print_already_installed, print_installed, print_using,
+    remove_file_best_effort,
 };
 use crate::core::http::BoundedResponseExt;
 use crate::{cli::style, core::http::download_client};

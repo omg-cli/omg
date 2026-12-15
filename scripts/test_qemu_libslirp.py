@@ -15,7 +15,7 @@ spec.loader.exec_module(installer)
 
 class LibslirpPackageTests(unittest.TestCase):
     def archive(self, directory, **changes):
-        fields = {"Package": "libslirp0", "Source": "libslirp", "Version": "4.9.5-1",
+        fields = {"Package": "libslirp0", "Source": "libslirp", "Version": "4.9.7-1",
                   "Architecture": "amd64", "Maintainer": "Fixture <fixture@example.invalid>",
                   "Description": "Synthetic package identity fixture"}
         fields.update(changes)
@@ -34,7 +34,7 @@ class LibslirpPackageTests(unittest.TestCase):
             archive, pin = self.archive(directory)
             fields = installer.verify_package(archive, "amd64", pin)
             self.assertEqual(fields, {"Package": "libslirp0", "Source": "libslirp",
-                                     "Version": "4.9.5-1", "Architecture": "amd64"})
+                                     "Version": "4.9.7-1", "Architecture": "amd64"})
 
     def test_rejects_coherent_wrong_package_source_version_or_architecture(self):
         for changes in ({"Package": "another-package"}, {"Source": "another-source"},

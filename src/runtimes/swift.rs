@@ -42,10 +42,9 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GithubRelease, activate_version_with_linked_binary, begin_staged_install,
-    complete_staged_install, download_to_temp_for_signature,
-    fetch_github_releases, is_valid_version_dir, normalize_version, print_already_installed,
-    print_installed, print_using, remove_file_best_effort, uninstall_version,
-    validate_download_filename,
+    complete_staged_install, download_to_temp_for_signature, fetch_github_releases,
+    is_valid_version_dir, normalize_version, print_already_installed, print_installed, print_using,
+    remove_file_best_effort, uninstall_version, validate_download_filename,
 };
 
 // Published at https://www.swift.org/keys/active/. Keep this list explicit so

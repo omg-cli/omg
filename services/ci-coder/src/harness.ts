@@ -24,6 +24,7 @@ import {
   diagnosticFailureMetadata,
   diagnosticHistory,
   diagnosticNeedsReport,
+  redactDiagnosticText,
 } from "./runtime.js";
 
 export class Coder extends DurableObject<Env> {
@@ -201,6 +202,7 @@ export class Coder extends DurableObject<Env> {
 
     if (pending) return { ...identity, status: pending.status };
     const initialOutcome = await this.harness.wait(id);
+    const credentials = [this.env.CI_API_TOKEN, this.env.CODER_API_TOKEN];
 
     if (diagnosisHistory) {
       return {
@@ -213,7 +215,7 @@ export class Coder extends DurableObject<Env> {
               ? [{ type: message.type, id: message.id, content: message.content }]
               : [],
           ),
-          [this.env.CI_API_TOKEN, this.env.CODER_API_TOKEN],
+          credentials,
         ),
       };
     }
@@ -221,7 +223,7 @@ export class Coder extends DurableObject<Env> {
     const failureMetadata = request.diagnosisTask && initialOutcome.status === "unanswered"
       ? (await this.harness.messages({session: initialOutcome.session}))
           .filter(message => message.type === "assistant" || message.type === "idle")
-          .slice(-8).map(message => diagnosticFailureMetadata(message, [this.env.CI_API_TOKEN]))
+          .slice(-8).map(message => diagnosticFailureMetadata(message, credentials))
       : undefined;
 
     let outcome = initialOutcome;
@@ -283,7 +285,9 @@ export class Coder extends DurableObject<Env> {
       ...identity,
       status: outcome.status,
       reason:
-        outcome.status === "unanswered" ? outcome.reason ?? "Agent operation did not complete successfully" : null,
+        outcome.status === "unanswered"
+          ? redactDiagnosticText(outcome.reason ?? "Agent operation did not complete successfully", credentials)
+          : null,
       result: outcome.status === "done" ? await readCodingResult(this.ctx.storage) : null,
       initialOperation: { operationId: id, status: initialOutcome.status },
       continuation,
@@ -292,7 +296,11 @@ export class Coder extends DurableObject<Env> {
     };
 
     return request.diagnosisTask
-      ? { ...status, diagnosis: outcome.text ?? null, failureMetadata }
+      ? {
+          ...status,
+          diagnosis: outcome.text == null ? null : redactDiagnosticText(outcome.text, credentials),
+          failureMetadata,
+        }
       : status;
   }
 }

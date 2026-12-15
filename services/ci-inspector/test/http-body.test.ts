@@ -27,7 +27,7 @@ test("returns a bad-request result when another reader already owns the body", a
   }
 });
 
-test("returns 413 even when canceling an oversized body fails", async () => {
+test("returns 413 and releases the reader even when cancellation fails", async () => {
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(new Uint8Array(8));

@@ -108,6 +108,21 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+RECEIPT_SOURCES = (
+    'Cargo.toml', 'Cargo.lock', 'src/package_managers/dnf.rs',
+    'src/package_managers/dnf_advisory.rs', 'src/package_managers/dnf_advisory_lookup.py',
+    'scripts/qemu-fedora-advisory-oracle.py', 'scripts/run-fedora-ignored-integrations.py',
+    '.github/workflows/ci.yml',
+)
+
+
+def source_hashes(project):
+    hashes = {name: digest(project/name) for name in RECEIPT_SOURCES}
+    for path in sorted((project/'src/package_managers/dnf').rglob('*.rs')):
+        hashes[path.relative_to(project).as_posix()] = digest(path)
+    return hashes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifacts', type=Path, required=True)
@@ -137,10 +152,7 @@ def main():
                    features=sorted(features), cargo_profile=args.cargo_profile, commands=[], methods=[],
                    scope='Native Fedora container, two exact ignored fixture methods, no host package writes')
     require(re.fullmatch(r'[0-9a-f]{40}', receipt['source_sha'] or ''), 'Missing CI source identity')
-    source_paths = ['Cargo.toml', 'Cargo.lock', 'src/package_managers/dnf.rs',
-                    'src/package_managers/dnf_advisory.rs', 'scripts/qemu-fedora-advisory-oracle.py',
-                    'scripts/run-fedora-ignored-integrations.py', '.github/workflows/ci.yml']
-    receipt['source_sha256'] = {name: digest(project/name) for name in source_paths}
+    receipt['source_sha256'] = source_hashes(project)
     receipt['cargo_artifacts_sha256'] = digest(args.artifacts)
     started = time.monotonic()
     deadline = started + 120
@@ -289,9 +301,13 @@ def main():
                 receipt['terminal_state_error'] = str(error)
                 receipt['native_state_unchanged'] = False
         receipt['elapsed_seconds'] = time.monotonic()-started
-        receipt['binary_sha256_after'] = digest(binary)
-        receipt['identity_unchanged'] = (receipt['binary_sha256_after'] == before_hash and all(
-            digest(project/name) == expected for name, expected in receipt['source_sha256'].items()))
+        try:
+            receipt['binary_sha256_after'] = digest(binary)
+            receipt['identity_unchanged'] = (receipt['binary_sha256_after'] == before_hash
+                                             and source_hashes(project) == receipt['source_sha256'])
+        except OSError as error:
+            receipt['terminal_identity_error'] = str(error)
+            receipt['identity_unchanged'] = False
         receipt['accepted'] = completed and receipt['identity_unchanged'] and receipt.get('native_state_unchanged', False)
         (out/'receipt.json').write_text(json.dumps(receipt, indent=2)+'\n')
         require(receipt['identity_unchanged'], 'ELF or source changed during fixture execution')

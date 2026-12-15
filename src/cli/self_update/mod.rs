@@ -15,25 +15,25 @@ use crate::cli::style;
 #[cfg(feature = "arch")]
 use crate::core::env::distro::{Distro, detect_distro};
 
-use self::attestation::{refuse_unverified_provenance, verify_attestation};
 #[cfg(test)]
 use self::attestation::{
     ALLOW_UNVERIFIED_PROVENANCE_ENV, ATTESTATION_TIMEOUT, attestation_repository,
     decide_unverified_provenance, parse_allow_unverified, trusted_attestation_helper,
     verify_attestation_with_candidates,
 };
-use self::download::{fetch_release_archive, parse_version, release_artifact};
+use self::attestation::{refuse_unverified_provenance, verify_attestation};
 #[cfg(test)]
 use self::download::{
     LatestVersion, MAX_DOWNLOAD_BYTES, MAX_LATEST_VERSION_BYTES, ReleaseArtifact,
-    check_download_size, parse_checksum, release_target,
+    check_download_size, fetch_checksum, fetch_latest_version_from, parse_checksum, release_target,
 };
-use self::install::{extract_update_pair, install_checked_update_pair};
+use self::download::{fetch_release_archive, parse_version, release_artifact};
 #[cfg(test)]
 use self::install::{
     extract_update_binary, install_binary_atomically, install_update_pair,
     install_update_pair_with, persist_update_binary,
 };
+use self::install::{extract_update_pair, install_checked_update_pair};
 
 pub(super) use self::download::fetch_latest_version;
 

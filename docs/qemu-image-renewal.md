@@ -23,6 +23,12 @@ Prepare a review PR before the deadline:
 
 Changing only a date is acceptable only when the same review establishes that the existing pins remain suitable and their artifacts remain available. A passing fixture test alone does not establish this. Expired metadata keeps the release gate closed until the review is merged; failures are not converted into skips.
 
+## Review on December 12, 2026 UTC
+
+The eight pinned downloads matched their manifest digests. Arch passed detached signature verification. Both Ubuntu images and both Fedora images passed their signed checksum checks with the pinned keys. The three Debian images matched the publisher's unsigned SHA512SUMS. That exception remains explicit.
+
+The images cover [Arch](https://archlinux.org/), [Debian 12 LTS and 13](https://www.debian.org/releases/), [Ubuntu 24.04 LTS](https://ubuntu.com/about/release-cycle) and [Fedora 44](https://packages.fedoraproject.org/pkgs/fedora-release/fedora-release/index.html). The checks validate the downloaded bytes, not the patch level inside the guest. Retain the existing controller package floors and isolation requirements after reviewing the [QEMU](https://security-tracker.debian.org/tracker/source-package/qemu) and [libslirp](https://security-tracker.debian.org/tracker/source-package/libslirp) trackers. This review does not certify a guest boot or an ARM matrix run.
+
 ## Where to go next
 
 - [Local QEMU guide](./qemu-local.md) covers guest runs and evidence.

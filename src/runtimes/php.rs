@@ -33,10 +33,9 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GithubAsset, GithubRelease, activate_version_with_linked_binary, begin_staged_install,
-    clear_dir_contents, complete_staged_install, download_with_progress,
-    fetch_github_releases, is_valid_version_dir, normalize_version, parse_sha256_digest,
-    print_installed, print_using, remove_file_best_effort, replace_staged_install,
-    uninstall_version, validate_download_filename,
+    clear_dir_contents, complete_staged_install, download_with_progress, fetch_github_releases,
+    is_valid_version_dir, normalize_version, parse_sha256_digest, print_installed, print_using,
+    remove_file_best_effort, replace_staged_install, uninstall_version, validate_download_filename,
 };
 use crate::{cli::style, core::http::download_client};
 

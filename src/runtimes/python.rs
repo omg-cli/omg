@@ -15,8 +15,8 @@ mod catalog;
 
 use super::common::{
     GithubRelease, activate_version_with_linked_binary, begin_download, begin_staged_install,
-    complete_staged_install, download_with_progress, fetch_github_releases,
-    normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
+    complete_staged_install, download_with_progress, fetch_github_releases, normalize_version,
+    parse_sha256_digest, print_already_installed, print_installed, print_using,
     validate_download_filename, version_cmp,
 };
 use crate::{cli::style, core::http::download_client};

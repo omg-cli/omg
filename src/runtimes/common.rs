@@ -690,7 +690,7 @@ where
         loop {
             let item = tokio::select! {
                 item = stream.next() => item,
-                _ = tokio::time::sleep_until(overall_deadline) => {
+                () = tokio::time::sleep_until(overall_deadline) => {
                     anyhow::bail!(
                         "Runtime download from {host} exceeded the {}s overall deadline",
                         overall_timeout.as_secs()
@@ -1131,6 +1131,9 @@ impl Drop for ExtractTaskGuard {
 
 /// Synchronously extract selected entries from a .tar.gz component archive
 /// with a bounded decompression budget.
+///
+/// Also backs whole-runtime extraction: [`extract_tar_gz`] calls this with the
+/// default strip selector and [`MAX_DECOMPRESSED_BYTES`].
 pub(crate) fn extract_component_tar_gz(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1432,8 +1435,10 @@ pub(crate) async fn extract_zip(
     let archive_path = archive_path.to_path_buf();
     let dest_dir = dest_dir.to_path_buf();
 
-    tokio::task::spawn_blocking(move || extract_zip_sync(&archive_path, &dest_dir, strip_components))
-        .await?
+    tokio::task::spawn_blocking(move || {
+        extract_zip_sync(&archive_path, &dest_dir, strip_components)
+    })
+    .await?
 }
 
 /// Extract a .zip archive into an owned staging directory (or a relative
@@ -6089,6 +6094,23 @@ mod entry_budget_tests {
         );
         drop(staging);
 
+        // Owned-staging zip extraction supports both root and relative subdir targets.
+        let zip_path = versions.path().join("sample.zip");
+        {
+            let mut archive = zip::ZipWriter::new(File::create(&zip_path)?);
+            let opts = zip::write::SimpleFileOptions::default();
+            archive.start_file("tool", opts)?;
+            archive.write_all(b"zip-tool")?;
+            archive.finish()?;
+        }
+        let staging = begin_staged_install(versions.path())?;
+        let staging = extract_zip_staged(&zip_path, staging, None, 0).await?;
+        assert_eq!(fs::read(staging.path().join("tool"))?, b"zip-tool");
+        drop(staging);
+        let staging = begin_staged_install(versions.path())?;
+        let staging = extract_zip_staged(&zip_path, staging, Some(Path::new("bin")), 0).await?;
+        assert_eq!(fs::read(staging.path().join("bin/tool"))?, b"zip-tool");
+        drop(staging);
         // Cancelled future transfers TempDir ownership to spawn_blocking so
         // cleanup happens cleanly after the blocking task exits with no orphan.
         let staging = begin_staged_install(versions.path())?;
@@ -6117,32 +6139,58 @@ mod entry_budget_tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("slow.tar.xz");
+
+        let pending_request = |_resume| std::future::pending::<Result<reqwest::Response>>();
+        let zero_err = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
+            "127.0.0.1",
+            pending_request,
+            &dest,
+            std::time::Duration::from_secs(30),
+            0,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .expect_err("zero overall budget must fail immediately");
+        assert!(zero_err.to_string().contains("overall deadline"));
+
+        let connect_err = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
+            "127.0.0.1",
+            pending_request,
+            &dest,
+            std::time::Duration::from_secs(30),
+            0,
+            std::time::Duration::from_millis(20),
+        )
+        .await
+        .expect_err("slow connect must fail on overall deadline");
+        assert!(connect_err.to_string().contains("overall deadline"));
+
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0_u8; 1024];
-                    let _ = stream.read(&mut buf).await;
-                    let headers = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
-                    if stream.write_all(headers.as_bytes()).await.is_err() {
-                        return;
-                    }
-                    for _ in 0..64 {
-                        if stream.write_all(&[b'x'; 64]).await.is_err() {
-                            return;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    }
-                });
+            loop {
+                let mut stream = tokio::select! {
+                    _ = &mut done_rx => break,
+                    accepted = listener.accept() => accepted.expect("accept trickle client").0,
+                };
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let headers =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(headers.as_bytes()).await;
+                for _ in 0..8 {
+                    let _ = stream.write_all(&[b'x'; 16]).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
             }
         });
 
-        let dir = tempfile::tempdir()?;
-        let dest = dir.path().join("slow.tar.xz");
         let client = reqwest::Client::new();
         let url = format!("http://{address}/slow.tar.xz");
-        let result = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
+        let error = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
             "127.0.0.1",
             |_resume| {
                 let client = client.clone();
@@ -6154,16 +6202,30 @@ mod entry_budget_tests {
             0,
             std::time::Duration::from_millis(200),
         )
-        .await;
-        server.abort();
-        let _ = server.await;
+        .await
+        .expect_err("trickling artifact must fail once overall deadline expires");
+        assert!(error.to_string().contains("overall deadline"));
 
-        let error = result
-            .err()
-            .expect("trickling artifact must fail once overall deadline expires");
+        let stall_err = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
+            "127.0.0.1",
+            |_resume| {
+                let client = client.clone();
+                let url = url.clone();
+                async move { client.get(url).send().await.map_err(Into::into) }
+            },
+            &dest,
+            std::time::Duration::from_millis(25),
+            2048,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("sustained low-speed trickle must fail on final attempt");
+        let _ = done_tx.send(());
+        let _ = server.await;
         assert!(
-            error.to_string().contains("overall deadline"),
-            "unexpected error: {error:#}"
+            stall_err
+                .to_string()
+                .contains("stalled below minimum throughput")
         );
         Ok(())
     }

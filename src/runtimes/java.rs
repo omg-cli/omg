@@ -180,6 +180,13 @@ impl JavaManager {
     ///
     /// Only Adoptium feature-number requests are accepted; anything else
     /// fails before any network request.
+    #[cfg_attr(
+        not(feature = "pgp"),
+        expect(
+            clippy::unused_async,
+            reason = "Runtime dispatch awaits Java installs in every feature build"
+        )
+    )]
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = java_feature_number(version)?;
         crate::core::security::validate_runtime_version(&version)?;
@@ -735,10 +742,12 @@ mod tests {
             ("27", "Metadata exceeds 16384-byte limit"),
             ("16", "Adoptium does not publish a detached signature"),
         ] {
-            let error = manager
-                .install_authenticated(feature, &verifier)
-                .await
-                .expect_err("invalid publisher input cannot install Java");
+            let result = if feature == "16" {
+                manager.install(feature).await
+            } else {
+                manager.install_authenticated(feature, &verifier).await
+            };
+            let error = result.expect_err("invalid publisher input cannot install Java");
             assert!(
                 format!("{error:#}").contains(message),
                 "{feature}: {error:#}"
