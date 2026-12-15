@@ -1522,8 +1522,7 @@ pub async fn export_compliance(
     // - Configuration documentation
 
     // 1. Export audit log
-    let logger =
-        AuditLogger::new().context("Failed to open audit log for compliance export")?;
+    let logger = AuditLogger::new().context("Failed to open audit log for compliance export")?;
     let entries = read_audit_entries(&logger, 1000, None)?;
     let json = serde_json::to_string_pretty(&entries)?;
     let log_path = output_dir.join(format!("audit-log-{timestamp}.json"));

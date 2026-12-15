@@ -375,8 +375,9 @@ impl HistoryManager {
         match (operation_result, audit_result, history_result) {
             (Ok(()), Ok(()), Ok(())) => Ok(()),
             (Err(operation_error), Ok(()), Ok(())) => Err(operation_error),
-            (Ok(()), Err(audit_error), Ok(())) => Err(audit_error
-                .context("Package operation succeeded and history was saved, but audit persistence failed")),
+            (Ok(()), Err(audit_error), Ok(())) => Err(audit_error.context(
+                "Package operation succeeded and history was saved, but audit persistence failed",
+            )),
             (Ok(()), Ok(()), Err(history_error)) => Err(history_error
                 .context("Package operation succeeded but its history could not be persisted")),
             (Ok(()), Err(audit_error), Err(history_error)) => Err(anyhow::anyhow!(
@@ -516,8 +517,7 @@ impl HistoryManager {
                         archive_path.display()
                     )
                 })?;
-                if let Some((retiring, already_archived)) =
-                    pending.get_mut(transaction.id.as_str())
+                if let Some((retiring, already_archived)) = pending.get_mut(transaction.id.as_str())
                 {
                     anyhow::ensure!(
                         *retiring == &transaction,
@@ -1256,7 +1256,10 @@ mod tests {
                 }],
                 Err(anyhow::anyhow!("backend failed")),
                 |op, targets, outcome| {
-                    fs::write(&audit_path, format!("{op}:{}:{outcome}\n", targets.join(",")))?;
+                    fs::write(
+                        &audit_path,
+                        format!("{op}:{}:{outcome}\n", targets.join(",")),
+                    )?;
                     Ok(())
                 },
             )

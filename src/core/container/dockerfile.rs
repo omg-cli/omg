@@ -172,9 +172,10 @@ fn runtime_system_package(base_image: &str, runtime: &str, version: &str) -> Opt
         }
         "go" if version == "system" => Some("golang".to_string()),
         "java" if family == ImageFamily::Arch => Some("jdk-openjdk".to_string()),
-        "java" if family == ImageFamily::Alpine => {
-            Some(format!("openjdk{}", parse_numeric_major(version).unwrap_or("21")))
-        }
+        "java" if family == ImageFamily::Alpine => Some(format!(
+            "openjdk{}",
+            parse_numeric_major(version).unwrap_or("21")
+        )),
         "java"
             if matches!(
                 family,
@@ -375,17 +376,16 @@ pub(super) fn generate_dockerfile(
         if let Err(error) = crate::core::security::validate_package_name(runtime) {
             tracing::warn!("Skipping runtime {runtime:?} in generated Dockerfile: {error}");
             runtime_errors.push(format!("Invalid runtime name {runtime:?}: {error}"));
-            dockerfile
-                .push_str("RUN printf '%s\\n' 'OMG invalid runtime request' >&2; exit 1\n\n");
+            dockerfile.push_str("RUN printf '%s\\n' 'OMG invalid runtime request' >&2; exit 1\n\n");
             continue;
         }
         let version = version
             .strip_prefix('v')
             .or_else(|| version.strip_prefix('V'))
             .filter(|numeric| {
-                numeric.split('.').all(|part| {
-                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                })
+                numeric
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             })
             .unwrap_or(version);
         if !version.is_empty()

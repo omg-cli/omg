@@ -6,15 +6,13 @@
 mod elevation;
 mod terminal_review;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(test))]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(test))]
 use anyhow::Context;
 
-#[cfg(test)]
-use super::security::advisory_review::AdvisoryReviewKind;
 #[cfg(all(test, target_os = "linux"))]
 use self::elevation::{ElevationPathEntry, root_controlled_elevation_path};
 #[cfg(test)]
@@ -23,10 +21,12 @@ use self::elevation::{
     reject_privileged_program_in_dev_mode, run_privileged_program_in, snapshot_install_inputs,
     sudo_payload_status, sudo_payload_status_in, trusted_executable_path,
 };
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-use self::terminal_review::{review_io_count, verify_review_terminal};
 #[cfg(all(test, target_os = "linux"))]
 use self::terminal_review::review_terminal_device_path;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+use self::terminal_review::{review_io_count, verify_review_terminal};
+#[cfg(test)]
+use super::security::advisory_review::AdvisoryReviewKind;
 
 #[cfg(feature = "arch")]
 pub(crate) use self::elevation::native_omarchy_command;

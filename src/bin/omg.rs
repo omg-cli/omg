@@ -1692,15 +1692,8 @@ async fn dispatch_command(
             using,
             all,
         } => {
-            omg_lib::cli::run::execute_run(
-                task,
-                args,
-                *watch,
-                *parallel,
-                using.as_deref(),
-                *all,
-            )
-            .await?;
+            omg_lib::cli::run::execute_run(task, args, *watch, *parallel, using.as_deref(), *all)
+                .await?;
         }
         Commands::Tool { command } => command.execute(ctx).await?,
         Commands::Env { command } => command.execute(ctx).await?,

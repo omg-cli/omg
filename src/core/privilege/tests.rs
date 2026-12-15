@@ -72,8 +72,7 @@ fn review_io_preserves_nonblocking_progress_closure_and_kernel_errors() {
 #[test]
 fn review_terminal_rejects_a_real_non_terminal_and_preserves_ioctl_errno() {
     let file = std::fs::File::open("/dev/null").unwrap();
-    let error =
-        super::verify_review_terminal(&file, nix::unistd::geteuid().as_raw()).unwrap_err();
+    let error = super::verify_review_terminal(&file, nix::unistd::geteuid().as_raw()).unwrap_err();
     assert!(error.to_string().contains("terminal session"));
     assert_eq!(
         error
@@ -122,8 +121,7 @@ fn security_review_requires_exact_foreground_terminal_consent() {
     );
     let progress = std::env::var_os("OMG_TERMINAL_REVIEW_PROGRESS").map(|_| {
         crate::cli::modern_ui::configure_output(0, false);
-        let bar =
-            crate::cli::modern_ui::register_spinner(indicatif::ProgressBar::new_spinner());
+        let bar = crate::cli::modern_ui::register_spinner(indicatif::ProgressBar::new_spinner());
         bar.set_message("fixture transaction progress");
         bar.enable_steady_tick(std::time::Duration::from_millis(25));
         bar.tick();
@@ -345,7 +343,8 @@ fn command_constructors_preserve_policy_and_refuse_invalid_handoffs() {
     };
     use crate::package_managers::arch::{NativeOmarchyInteraction, NativeOmarchyOperation};
 
-    const TEST: &str = "core::privilege::tests::command_constructors_preserve_policy_and_refuse_invalid_handoffs";
+    const TEST: &str =
+        "core::privilege::tests::command_constructors_preserve_policy_and_refuse_invalid_handoffs";
     if crate::core::testing::run_isolated_test(TEST)
         || crate::config::Settings::rerun_test_unprivileged(TEST)
     {
@@ -427,10 +426,9 @@ fn command_constructors_preserve_policy_and_refuse_invalid_handoffs() {
                     let encoded = payload[0]
                         .strip_prefix(POLICY_MARKER)
                         .expect("policy precedes private operation");
-                    let decoded: SecurityPolicy = serde_json::from_slice(
-                        &hex::decode(encoded).expect("hex policy handoff"),
-                    )
-                    .expect("decode policy handoff");
+                    let decoded: SecurityPolicy =
+                        serde_json::from_slice(&hex::decode(encoded).expect("hex policy handoff"))
+                            .expect("decode policy handoff");
                     assert_eq!(decoded, policy);
                 }
                 let offset = usize::from(explicit);
@@ -443,8 +441,7 @@ fn command_constructors_preserve_policy_and_refuse_invalid_handoffs() {
                     .expect_err("development mode must refuse elevation")
                     .to_string();
                 assert!(
-                    refusal
-                        .starts_with("Privilege elevation not supported in development mode.")
+                    refusal.starts_with("Privilege elevation not supported in development mode.")
                 );
                 let mut proposed = vec!["fullupdate".to_owned(), "--".to_owned()];
                 if explicit {
@@ -455,8 +452,7 @@ fn command_constructors_preserve_policy_and_refuse_invalid_handoffs() {
                     "development refusal must preserve policy and operation"
                 );
             }
-            std::fs::write(&file, "require_pgp = 'not-a-boolean'")
-                .expect("write malformed policy");
+            std::fs::write(&file, "require_pgp = 'not-a-boolean'").expect("write malformed policy");
             for error in [
                 native_omarchy_command(
                     NativeOmarchyOperation::UpgradeRepositories,
@@ -854,8 +850,7 @@ async fn elevation_bails_in_dev_mode_instead_of_exiting() {
     // than terminating the process, so composite flows keep executing.
     // The injectable core guarantees no real sudo invocation occurs.
     let exe = std::env::current_exe().expect("current exe");
-    let result =
-        sudo_payload_status_in(std::path::Path::new("sudo"), exe, true, &["sync"]).await;
+    let result = sudo_payload_status_in(std::path::Path::new("sudo"), exe, true, &["sync"]).await;
     let err = result.expect_err("dev-mode elevation must fail closed, not exit");
     assert!(err.to_string().contains("development mode"));
 }
@@ -962,8 +957,7 @@ async fn failed_preflight_with_yes_never_runs_payload() {
 
 #[tokio::test]
 async fn payload_spawn_failure_keeps_context_without_retry() {
-    const TEST: &str =
-        "core::privilege::tests::payload_spawn_failure_keeps_context_without_retry";
+    const TEST: &str = "core::privilege::tests::payload_spawn_failure_keeps_context_without_retry";
     if crate::core::testing::run_isolated_test(TEST)
         || crate::config::Settings::rerun_test_unprivileged(TEST)
     {

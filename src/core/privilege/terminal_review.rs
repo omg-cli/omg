@@ -93,7 +93,10 @@ pub(super) fn review_terminal_device_path(device: u32) -> anyhow::Result<String>
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn verify_review_terminal(_tty: &std::fs::File, invoking_uid: u32) -> anyhow::Result<()> {
+pub(super) fn verify_review_terminal(
+    _tty: &std::fs::File,
+    invoking_uid: u32,
+) -> anyhow::Result<()> {
     use nix::libc;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();

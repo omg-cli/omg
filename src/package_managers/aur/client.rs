@@ -3571,7 +3571,7 @@ impl AurClient {
         for dependency in other_dependencies {
             let name = dependency_name(&dependency);
             if let Some(pkg_info) = self.info(name).await? {
-                let pkg_ver = pkg_info.version.version_string();
+                let pkg_ver = pkg_info.version.to_string();
                 if !crate::package_managers::types::dependency_version_satisfies(
                     &dependency,
                     &pkg_ver,

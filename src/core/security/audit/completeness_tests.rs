@@ -187,7 +187,12 @@ async fn capture_in_isolated_child(test_name: &str) -> anyhow::Result<bool> {
             status.success(),
             "isolated audit capture failed: {status}\n{stdout}\n{stderr}"
         );
-        anyhow::ensure!(stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")), "isolated audit capture must execute exactly one passing test: {stdout}");
+        anyhow::ensure!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+            "isolated audit capture must execute exactly one passing test: {stdout}"
+        );
         println!("AUDIT_CAPTURE_CHILD_BEGIN\n{stdout}\n{stderr}\nAUDIT_CAPTURE_CHILD_END");
         return Ok(true);
     }
@@ -242,8 +247,7 @@ async fn tracing_message_escapes_newlines_from_caller_description() -> anyhow::R
 }
 
 #[tokio::test]
-async fn verification_warns_only_for_valid_legacy_hashes_without_rewriting()
--> anyhow::Result<()> {
+async fn verification_warns_only_for_valid_legacy_hashes_without_rewriting() -> anyhow::Result<()> {
     if capture_in_isolated_child("core::security::audit::completeness_tests::verification_warns_only_for_valid_legacy_hashes_without_rewriting").await? {
         return Ok(());
     }
@@ -258,8 +262,7 @@ async fn verification_warns_only_for_valid_legacy_hashes_without_rewriting()
     )?;
     let capture = MessageCapture::default();
     let modern_bytes = std::fs::read(&path)?;
-    let report =
-        tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
+    let report = tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
     assert_eq!(report.valid_entries, 1);
     assert!(report.chain_valid);
     assert!(
@@ -271,8 +274,7 @@ async fn verification_warns_only_for_valid_legacy_hashes_without_rewriting()
     std::fs::write(&path, super::tests::HISTORICAL)?;
     let mut logger = super::AuditLogger::new_in(&path)?;
     let capture = MessageCapture::default();
-    let report =
-        tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
+    let report = tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
     assert_eq!(report.total_entries, 2);
     assert_eq!(report.valid_entries, 2);
     assert!(report.chain_valid);
@@ -288,8 +290,7 @@ async fn verification_warns_only_for_valid_legacy_hashes_without_rewriting()
     )?;
     capture.0.lock().unwrap().clear();
     let mixed_bytes = std::fs::read(&path)?;
-    let report =
-        tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
+    let report = tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
     assert_eq!(report.total_entries, 3);
     assert_eq!(report.valid_entries, 3);
     assert!(report.chain_valid);
@@ -308,8 +309,7 @@ async fn verification_warns_only_for_valid_legacy_hashes_without_rewriting()
     std::fs::write(&path, format!("{damaged}\n"))?;
     let logger = super::AuditLogger::new_in(&path)?;
     capture.0.lock().unwrap().clear();
-    let report =
-        tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
+    let report = tracing::subscriber::with_default(capture.clone(), || logger.verify_integrity())?;
     assert_eq!(report.total_entries, 1);
     assert_eq!(report.valid_entries, 0);
     assert_eq!(report.first_invalid_entry.as_deref(), Some("legacy-1"));

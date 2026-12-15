@@ -61,8 +61,8 @@ mod system_directory {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     #[test]
-    fn fresh_install_uses_private_storage_without_changing_syslog_permissions()
-    -> anyhow::Result<()> {
+    fn fresh_install_uses_private_storage_without_changing_syslog_permissions() -> anyhow::Result<()>
+    {
         let parent = tempfile::tempdir()?;
         let syslog = tempfile::tempdir()?;
         std::fs::set_permissions(syslog.path(), std::fs::Permissions::from_mode(0o775))?;
@@ -227,8 +227,7 @@ mod system_directory {
     }
 
     #[test]
-    fn cross_filesystem_migration_refuses_symlinks_without_touching_legacy()
-    -> anyhow::Result<()> {
+    fn cross_filesystem_migration_refuses_symlinks_without_touching_legacy() -> anyhow::Result<()> {
         let parent = tempfile::tempdir_in("/var/tmp")?;
         let legacy = tempfile::tempdir_in("/dev/shm")?;
         assert_ne!(

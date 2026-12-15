@@ -10,19 +10,19 @@ use super::protocol::{
     DetailedPackageInfo, ExplicitResult, HealthStatus, PackageInfo, Request, RequestId, Response,
     ResponseResult, SearchResult, StatusMetadata, StatusResult, WirePackageSource, error_codes,
 };
+use super::state::read_lock;
 #[cfg(all(test, feature = "arch"))]
 use super::state::retire_alpm_worker;
+pub use super::state::{DaemonState, GLOBAL_RATE_LIMIT_BURST, GLOBAL_RATE_LIMIT_HZ};
 #[cfg(test)]
 use super::state::{REFRESH_DEBOUNCE, RefreshDebounce, SystemBackendAccess};
-use super::state::read_lock;
-pub use super::state::{DaemonState, GLOBAL_RATE_LIMIT_BURST, GLOBAL_RATE_LIMIT_HZ};
 use crate::core::metrics::GLOBAL_METRICS;
 use crate::core::security::{AuditEventType, AuditSeverity, audit_log_nonblocking};
-#[cfg(feature = "arch")]
-use crate::package_managers::search_detailed;
 #[cfg(test)]
 use crate::package_managers::PackageManager;
 use crate::package_managers::VersionDisplay;
+#[cfg(feature = "arch")]
+use crate::package_managers::search_detailed;
 
 const PING_RESPONSE: &str = "pong";
 const CACHE_CLEARED_MSG: &str = "cleared";

@@ -61,10 +61,8 @@ fn task_runtime_cannot_be_replaced_by_final_environment_paths() {
         ],
         || {
             drop(
-                crate::runtimes::security::fixture_prepare(
-                    "node", "24.22.3", &runtime, &runtime,
-                )
-                .unwrap(),
+                crate::runtimes::security::fixture_prepare("node", "24.22.3", &runtime, &runtime)
+                    .unwrap(),
             );
             let path = format!("{}:/usr/bin:/bin", alternate.display());
             fs::write(
@@ -127,8 +125,7 @@ fn task_runtime_cannot_be_replaced_by_final_environment_paths() {
                 "[env]\nPATH = '{system_path}'\nKEPT = 'task-value'\n"
             ))
             .unwrap();
-            let parsed =
-                crate::config::mise_env::parse_mise_env(&document, owner.path()).unwrap();
+            let parsed = crate::config::mise_env::parse_mise_env(&document, owner.path()).unwrap();
             execute_process_in(
                 "node",
                 &[],
@@ -145,8 +142,7 @@ fn task_runtime_cannot_be_replaced_by_final_environment_paths() {
                 owner.path().join("missing-bin").display(),
             ))
             .unwrap();
-            let missing =
-                crate::config::mise_env::parse_mise_env(&missing, owner.path()).unwrap();
+            let missing = crate::config::mise_env::parse_mise_env(&missing, owner.path()).unwrap();
             let error = execute_process_in(
                 "node",
                 &[],
@@ -160,12 +156,11 @@ fn task_runtime_cannot_be_replaced_by_final_environment_paths() {
             assert!(format!("{error:#}").contains("missing from its final PATH"));
             fs::remove_file(owner.path().join(".node-version")).unwrap();
             let document: toml::Value = toml::from_str(&overlays[0]).unwrap();
-            let parsed =
-                crate::config::mise_env::parse_mise_env(&document, owner.path()).unwrap();
+            let parsed = crate::config::mise_env::parse_mise_env(&document, owner.path()).unwrap();
             for name in [
-                "node", "nodejs", "python", "python3", "rustc", "cargo", "java", "javac",
-                "erl", "erlc", "swift", "swiftc", "go", "ruby", "bun", "pi", "deno", "zig",
-                "dotnet", "php",
+                "node", "nodejs", "python", "python3", "rustc", "cargo", "java", "javac", "erl",
+                "erlc", "swift", "swiftc", "go", "ruby", "bun", "pi", "deno", "zig", "dotnet",
+                "php",
             ] {
                 let executable = alternate.join(name);
                 fs::write(
@@ -186,9 +181,7 @@ fn task_runtime_cannot_be_replaced_by_final_environment_paths() {
                     owner.path(),
                     owner.path(),
                 )
-                .expect_err(
-                    "unpinned runtime or alias still requires managed advisory authority",
-                );
+                .expect_err("unpinned runtime or alias still requires managed advisory authority");
                 assert!(
                     format!("{error:#}").contains("lacks managed advisory authority"),
                     "{name}: {error:#}"
@@ -238,7 +231,8 @@ fn task_runtime_cannot_be_replaced_by_final_environment_paths() {
 #[cfg(unix)]
 #[test]
 fn task_preserves_real_python_virtualenv_prefix_and_local_packages() {
-    const NAME: &str = "core::task_runner::tests::task_preserves_real_python_virtualenv_prefix_and_local_packages";
+    const NAME: &str =
+        "core::task_runner::tests::task_preserves_real_python_virtualenv_prefix_and_local_packages";
     if crate::core::testing::run_isolated_test(NAME) {
         return;
     }
@@ -402,10 +396,9 @@ pathlib.Path({}).write_text(sys.prefix + '|' + omg_local_venv_probe.VALUE)
         || {
             // Keep the original full-content authority so every execution
             // must leave the reviewed base tree unchanged, including caches.
-            let base_admission = crate::runtimes::security::fixture_prepare(
-                "python", &version, &runtime, &runtime,
-            )
-            .unwrap();
+            let base_admission =
+                crate::runtimes::security::fixture_prepare("python", &version, &runtime, &runtime)
+                    .unwrap();
             execute_process_in(
                 "python3",
                 &["-B".into(), "-c".into(), program.clone()],
@@ -514,7 +507,8 @@ fn virtualenv_binding_accepts_the_same_base_symlink_or_copy_and_rejects_changes(
 #[cfg(unix)]
 #[test]
 fn automatic_venv_cannot_replace_the_reviewed_python_interpreter() {
-    const NAME: &str = "core::task_runner::tests::automatic_venv_cannot_replace_the_reviewed_python_interpreter";
+    const NAME: &str =
+        "core::task_runner::tests::automatic_venv_cannot_replace_the_reviewed_python_interpreter";
     if crate::core::testing::run_isolated_test(NAME) {
         return;
     }
@@ -666,10 +660,8 @@ fn reviewed_path_runtime_satisfies_its_pin_and_content_changes_refuse_probing() 
         ],
         || {
             drop(
-                crate::runtimes::security::fixture_prepare(
-                    "node", "24.22.3", &runtime, &runtime,
-                )
-                .unwrap(),
+                crate::runtimes::security::fixture_prepare("node", "24.22.3", &runtime, &runtime)
+                    .unwrap(),
             );
             assert!(system_runtime_satisfies("node", "24.22.3"));
             assert!(system_runtime_satisfies("node", "latest"));
@@ -803,8 +795,7 @@ fn task_executes_only_the_reviewed_virtualenv_base_with_or_without_a_project_pin
                 )
                 .expect_err("a reviewed interpreter cannot replace missing venv metadata");
                 assert!(
-                    format!("{error:#}")
-                        .contains("Virtualenv has no base interpreter metadata"),
+                    format!("{error:#}").contains("Virtualenv has no base interpreter metadata"),
                     "pinned={pinned}: {error:#}"
                 );
                 assert!(
@@ -982,8 +973,8 @@ fn task_discovery_refuses_oversized_project_files() -> Result<()> {
             )
         };
         fs::write(project.path().join(filename), content)?;
-        let result = TaskDetector::new(project.path().to_path_buf())
-            .and_then(|detector| detector.detect());
+        let result =
+            TaskDetector::new(project.path().to_path_buf()).and_then(|detector| detector.detect());
         let error = result.expect_err("task discovery must refuse files larger than 1MiB");
         anyhow::ensure!(format!("{error:#}").contains("exceeds"), "{error:#}");
         project.close()?;
@@ -1220,8 +1211,8 @@ async fn single_parallel_task_work_uses_a_blocking_worker() {
 
 #[test]
 fn parallel_task_names_reject_empty_entries() {
-    let error = parse_parallel_task_names("build,,test")
-        .expect_err("empty parallel task must be rejected");
+    let error =
+        parse_parallel_task_names("build,,test").expect_err("empty parallel task must be rejected");
     assert!(error.to_string().contains("must not be empty"));
 }
 
@@ -1532,8 +1523,7 @@ fn resolve_nvm_alias_unreadable_fails_closed() {
     let original = fs::metadata(&alias).unwrap().permissions();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&alias, fs::Permissions::from_mode(0o000)).unwrap();
-    let denied =
-        fs::read_to_string(&alias).expect_err("fixture must enforce permission denial");
+    let denied = fs::read_to_string(&alias).expect_err("fixture must enforce permission denial");
     assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
     println!(
         "[omg-permission-fixture] test=core::task_runner::tests::resolve_nvm_alias_unreadable_fails_closed uid={} errno=PermissionDenied",
@@ -1553,7 +1543,10 @@ fn resolve_nvm_alias_unreadable_fails_closed() {
 #[test]
 fn detect_js_package_manager_recognizes_text_bun_lock() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("package.json"), r#"{"scripts":{"dev":"bun run index.ts"}}"#)?;
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"scripts":{"dev":"bun run index.ts"}}"#,
+    )?;
     std::fs::write(dir.path().join("bun.lock"), "{}\n")?;
     assert_eq!(
         detect_js_package_manager(dir.path())?.as_deref(),
@@ -1603,6 +1596,8 @@ fn run_task_watch_fails_fast_on_invalid_task_name() {
 
 #[test]
 fn watch_filter_ignores_python_virtualenvs() {
-    assert!(is_ignored_watch_path(Path::new(".venv/lib/python3.12/site.py")));
+    assert!(is_ignored_watch_path(Path::new(
+        ".venv/lib/python3.12/site.py"
+    )));
     assert!(is_ignored_watch_path(Path::new("venv/bin/python")));
 }

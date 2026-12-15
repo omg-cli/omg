@@ -720,8 +720,8 @@ impl AuditIntegrityReport {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod completeness_tests;
 #[cfg(test)]
 mod recovery_diagnostic_tests;
+#[cfg(test)]
+mod tests;

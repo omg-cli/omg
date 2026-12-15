@@ -17,8 +17,7 @@ use super::storage::{
 use super::{AuditError, AuditEventType, AuditLogger, AuditSeverity};
 
 /// Global audit logger instance
-pub(super) static AUDIT_LOGGER: std::sync::Mutex<Option<AuditLogger>> =
-    std::sync::Mutex::new(None);
+pub(super) static AUDIT_LOGGER: std::sync::Mutex<Option<AuditLogger>> = std::sync::Mutex::new(None);
 // Queue overflow must find the active collection without waiting for the
 // writer's logger mutex, which can be held through file locking and fsync.
 pub(super) static AUDIT_INCOMPLETE_MARKER: std::sync::RwLock<Option<PathBuf>> =

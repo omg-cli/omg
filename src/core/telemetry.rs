@@ -427,13 +427,14 @@ impl EventQueue {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            lock_options
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW);
+            lock_options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
         }
-        let lock_file = lock_options
-            .open(&lock_path)
-            .with_context(|| format!("Failed to open telemetry queue lock: {}", lock_path.display()))?;
+        let lock_file = lock_options.open(&lock_path).with_context(|| {
+            format!(
+                "Failed to open telemetry queue lock: {}",
+                lock_path.display()
+            )
+        })?;
         lock_file
             .lock()
             .with_context(|| format!("Failed to lock telemetry queue: {}", lock_path.display()))?;

@@ -1282,7 +1282,10 @@ impl PackageManager for HomebrewPackageManager {
             let cache = crate::core::sync::read_cache(&self.cache);
             let cache = cache.as_ref().context("Cache not loaded")?;
 
-            let formula_entry = cache.formula_map.get(&*package).map(|&idx| &cache.formulas[idx]);
+            let formula_entry = cache
+                .formula_map
+                .get(&*package)
+                .map(|&idx| &cache.formulas[idx]);
             let cask_entry = cache.cask_map.get(&*package).map(|&idx| &cache.casks[idx]);
 
             let formula_installed = match formula_entry {

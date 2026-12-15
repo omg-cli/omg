@@ -16,9 +16,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use self::dockerfile::detect_container_shell;
+use self::review::ReviewedGeneratedBuild;
 #[cfg(test)]
 use self::review::{GENERATED_RECIPE_MARKER, generated_recipe};
-use self::review::ReviewedGeneratedBuild;
 
 pub use self::dockerfile::{GeneratedDockerfile, InstallerDigests};
 pub(crate) use self::dockerfile::{ensure_dockerignore, normalized_base_image};

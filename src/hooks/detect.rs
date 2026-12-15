@@ -196,7 +196,10 @@ fn parse_pyproject_requires_python(
 /// Parse a .NET `global.json` SDK pin (`{ "sdk": { "version": "9.0.100" } }`).
 /// Only the exact `sdk.version` string maps to a native install; roll-forward
 /// policies stay out of scope rather than resolving to a surprise SDK.
-pub(super) fn parse_global_json_file(file_path: &Path, versions: &mut HashMap<String, String>) -> Result<()> {
+pub(super) fn parse_global_json_file(
+    file_path: &Path,
+    versions: &mut HashMap<String, String>,
+) -> Result<()> {
     let Some(content) = read_pin_file(file_path)? else {
         return Ok(());
     };

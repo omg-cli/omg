@@ -40,8 +40,7 @@ fn hardened_aur_settings_refuse_incompatible_build_options() -> Result<()> {
             format!("[aur]\nsecurity_profile = 'hardened'\n{option}\n"),
         )
         .expect("write hardened settings fixture");
-        let result =
-            temp_env::with_var("OMG_CONFIG_DIR", Some(directory.path()), Settings::load);
+        let result = temp_env::with_var("OMG_CONFIG_DIR", Some(directory.path()), Settings::load);
         assert_eq!(result.is_ok(), option.is_empty(), "{option}: {result:?}");
     }
     Ok(())
@@ -371,9 +370,8 @@ fn config_missing_env_dir_loads_defaults() {
 #[serial_test::serial]
 #[test]
 fn load_rejects_poisoned_makeflags() {
-    if Settings::rerun_test_unprivileged(
-        "config::settings::tests::load_rejects_poisoned_makeflags",
-    ) {
+    if Settings::rerun_test_unprivileged("config::settings::tests::load_rejects_poisoned_makeflags")
+    {
         return;
     }
     let dir = tempfile::TempDir::new().expect("isolated config dir");

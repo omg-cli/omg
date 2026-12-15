@@ -85,7 +85,11 @@ async fn audit_verify_refuses_fifo_without_waiting() -> anyhow::Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn audit_lock_refuses_fifo_without_waiting() -> anyhow::Result<()> {
-    special_file_contract("core::security::audit::recovery_diagnostic_tests::audit_lock_refuses_fifo_without_waiting", "lock").await
+    special_file_contract(
+        "core::security::audit::recovery_diagnostic_tests::audit_lock_refuses_fifo_without_waiting",
+        "lock",
+    )
+    .await
 }
 
 fn quarantines(parent: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -213,11 +217,7 @@ fn recovery_marker_failure_keeps_original_history() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn isolated_child(
-    name: &str,
-    marker: &str,
-    value: &std::ffi::OsStr,
-) -> anyhow::Result<()> {
+async fn isolated_child(name: &str, marker: &str, value: &std::ffi::OsStr) -> anyhow::Result<()> {
     isolated_child_with_environment(name, marker, value, &[]).await
 }
 
@@ -303,9 +303,8 @@ async fn native_unlock_failure_preserves_append_and_operation_error() -> anyhow:
     const MARKER: &str = "OMG_AUDIT_NATIVE_UNLOCK_CHILD";
     if let Some(log_path) = std::env::var_os(MARKER) {
         let log_path = PathBuf::from(log_path);
-        let marker = PathBuf::from(
-            std::env::var_os("OMG_AUDIT_UNLOCK_MARKER").context("unlock marker")?,
-        );
+        let marker =
+            PathBuf::from(std::env::var_os("OMG_AUDIT_UNLOCK_MARKER").context("unlock marker")?);
         let mut logger = AuditLogger::new_in(&log_path)?;
         std::fs::write(&marker, b"")?;
 
@@ -664,8 +663,7 @@ async fn constructor_waits_for_cross_process_partial_append() -> anyhow::Result<
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    let restored =
-        std::fs::write(&path, &original).and_then(|()| File::open(&path)?.sync_all());
+    let restored = std::fs::write(&path, &original).and_then(|()| File::open(&path)?.sync_all());
     lock.unlock()?;
     let child_result = match early_child {
         Some(result) => result,
@@ -739,8 +737,7 @@ async fn startup_waits_for_cross_process_partial_append() -> anyhow::Result<()> 
         Ok::<_, anyhow::Error>(())
     }).await;
     // Always release the owned lock, then collect the bounded owned child.
-    let completed =
-        std::fs::write(&path, &original).and_then(|()| File::open(&path)?.sync_all());
+    let completed = std::fs::write(&path, &original).and_then(|()| File::open(&path)?.sync_all());
     lock.unlock()?;
     let child_result = child.await;
     completed?;

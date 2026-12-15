@@ -3891,14 +3891,14 @@ impl PackageManager for DnfPackageManager {
                 });
                 let mut after = self.security_inventory().await?;
                 let mut before = installed;
-                let compare_identity = |a: &super::types::SecurityPackage,
-                                        b: &super::types::SecurityPackage| {
-                    (&a.name, &a.version, &a.architecture).cmp(&(
-                        &b.name,
-                        &b.version,
-                        &b.architecture,
-                    ))
-                };
+                let compare_identity =
+                    |a: &super::types::SecurityPackage, b: &super::types::SecurityPackage| {
+                        (&a.name, &a.version, &a.architecture).cmp(&(
+                            &b.name,
+                            &b.version,
+                            &b.architecture,
+                        ))
+                    };
                 before.sort_by(compare_identity);
                 after.sort_by(compare_identity);
                 anyhow::ensure!(

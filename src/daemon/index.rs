@@ -528,7 +528,8 @@ impl PackageIndex {
                 let item = &self.items[idx as usize];
                 let name_lower = self.pool.get(item.name_lower_offset);
 
-                if let Some(score) = Self::score_name_match(&query_lower, name_lower, idx as usize) {
+                if let Some(score) = Self::score_name_match(&query_lower, name_lower, idx as usize)
+                {
                     scored_matches.push((score, idx));
                     name_match_count += 1;
                 }

@@ -1,4 +1,4 @@
-﻿use super::license::{
+use super::license::{
     LicenseAssessment, MAX_LICENSE_BYTES, MAX_LICENSE_NESTING, MAX_LICENSE_TOKENS, SpdxExpr,
     SpdxParser, spdx_tokenize,
 };
@@ -57,8 +57,7 @@ fn coverage17_fresh_public_assessment_requires_private_prepared_owner() {
 }
 
 #[test]
-fn advisory_modes_distinguish_missing_legacy_and_explicit_optional_policy() -> anyhow::Result<()>
-{
+fn advisory_modes_distinguish_missing_legacy_and_explicit_optional_policy() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("policy.toml");
     assert_eq!(
@@ -136,8 +135,7 @@ fn advisory_modes_distinguish_missing_legacy_and_explicit_optional_policy() -> a
 }
 
 #[test]
-fn unknown_coverage_is_separate_from_source_grade_and_possible_findings() -> anyhow::Result<()>
-{
+fn unknown_coverage_is_separate_from_source_grade_and_possible_findings() -> anyhow::Result<()> {
     use super::super::vulnerability::{PackageAssessment, UnknownCoverage};
     use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
     let subject = SecurityPackage {
@@ -283,9 +281,8 @@ async fn prepared_policy_consumes_one_real_arch_snapshot_for_scoped_and_unknown_
         }),
         package(SecurityOrigin::AurArchive),
     ];
-    let scanner = VulnerabilityScanner::with_arch_endpoint(format!(
-        "http://{address}/v1/arch/advisories"
-    ));
+    let scanner =
+        VulnerabilityScanner::with_arch_endpoint(format!("http://{address}/v1/arch/advisories"));
     let operation = scanner
         .assess_arch_operation(&packages, AssessmentUse::Admission)
         .await?;
@@ -925,8 +922,7 @@ fn supported_policy_roundtrips_through_file_and_elevation_payload() {
         banned_packages: vec!["banned".to_string()],
         ..SecurityPolicy::default()
     };
-    fs::write(&path, toml::to_string(&policy).expect("serialize policy"))
-        .expect("write policy");
+    fs::write(&path, toml::to_string(&policy).expect("serialize policy")).expect("write policy");
     assert_eq!(
         SecurityPolicy::load_optional(&path).expect("load policy"),
         policy
@@ -1104,13 +1100,10 @@ fn known_findings_remain_risky_without_a_numeric_score() {
                     score: score.map(str::to_owned),
                     advisory_severity: None,
                     native_advisory: None,
-                    affected_installed: vec![
-                        crate::core::security::scan::InstalledIdentity::from(
-                            &assessment.package,
-                        ),
-                    ],
-                    applicability:
-                        crate::core::security::scan::FindingApplicability::Applicable,
+                    affected_installed: vec![crate::core::security::scan::InstalledIdentity::from(
+                        &assessment.package,
+                    )],
+                    applicability: crate::core::security::scan::FindingApplicability::Applicable,
                 });
             let expected = if origin == SecurityOrigin::AurArchive {
                 SecurityGrade::Community
@@ -1588,7 +1581,8 @@ fn mutation_combined_license_exact_size() {
 
 #[test]
 fn mutation_prepared_entry_points_preserve_explicit_policy() -> anyhow::Result<()> {
-    const NAME: &str = "core::security::policy::tests::mutation_prepared_entry_points_preserve_explicit_policy";
+    const NAME: &str =
+        "core::security::policy::tests::mutation_prepared_entry_points_preserve_explicit_policy";
     if crate::core::testing::run_isolated_test(NAME) {
         return Ok(());
     }
@@ -1624,12 +1618,8 @@ fn mutation_prepared_entry_points_preserve_explicit_policy() -> anyhow::Result<(
                     crate::package_managers::types::SecurityOrigin::DistributionPackage,
                     "MIT",
                 )])
-                .expect_err(
-                    "resolved banned dependencies must be refused by the loaded policy",
-                );
-            assert!(
-                matches!(error, PolicyError::Banned { name } if name == "blocked-dependency")
-            );
+                .expect_err("resolved banned dependencies must be refused by the loaded policy");
+            assert!(matches!(error, PolicyError::Banned { name } if name == "blocked-dependency"));
             assert_eq!(fs::read_to_string(&path)?, bytes);
             fs::write(&path, "require_pgp = 'invalid'")?;
             assert!(require_native_plan_support("fixture-backend").is_err());

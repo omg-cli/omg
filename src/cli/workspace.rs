@@ -691,10 +691,21 @@ fn should_append_positional_args(command: &str) -> bool {
 fn is_untracked_lockfile(project_path: &Path) -> Result<bool> {
     let mut command = crate::core::privilege::system_command("git")?;
     let output = command
-        .args(["ls-files", "--others", "--exclude-standard", "--", "omg.lock"])
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "omg.lock",
+        ])
         .current_dir(project_path)
         .output()
-        .with_context(|| format!("Failed to check untracked omg.lock in {}", project_path.display()))?;
+        .with_context(|| {
+            format!(
+                "Failed to check untracked omg.lock in {}",
+                project_path.display()
+            )
+        })?;
     if !output.status.success() {
         return Ok(false);
     }

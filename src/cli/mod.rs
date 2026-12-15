@@ -53,8 +53,8 @@ pub use args::AccountCommands;
 pub use args::{
     AuditCommands, CiCommands, Cli, Commands, ComplianceFramework, ConfigCommands,
     ContainerCommands, EnterpriseCommands, EnterprisePolicyCommands, EnterpriseReportType,
-    EnvCommands, FleetCommands, GoldenPathCommands, HooksCommands, MigrateCommands,
-    PrivacyCommands, HookShellKind, ShellKind, SlsaCertificateIdentity, SnapshotCommands, TeamCommands,
+    EnvCommands, FleetCommands, GoldenPathCommands, HookShellKind, HooksCommands, MigrateCommands,
+    PrivacyCommands, ShellKind, SlsaCertificateIdentity, SnapshotCommands, TeamCommands,
     TeamRoleCommands, ToolCommands, TransactionTypeFilter, WorkspaceCommands,
 };
 

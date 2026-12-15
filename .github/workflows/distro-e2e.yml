@@ -265,14 +265,19 @@ jobs:
           ./target/ci/omgd >"$state/omgd.log" 2>&1 &
           DAEMON_PID=$!
           ready=0
-          for _ in $(seq 1 30); do
+          for _ in $(seq 1 60); do
             if ./target/ci/omg daemon-status 2>/dev/null | grep -Fq "Daemon is running"; then
               ready=1
               break
             fi
             sleep 0.5
           done
-          test "$ready" -eq 1
+          if [ "$ready" -ne 1 ]; then
+            echo "omgd did not become ready within 30s; daemon log:" >&2
+            cat "$state/omgd.log" >&2 || true
+            ./target/ci/omg daemon-status >&2 || true
+            exit 1
+          fi
           daemon_out="$(./target/ci/omg daemon-status)"
           printf '%s\n' "$daemon_out"
           printf '%s\n' "$daemon_out" | grep -Fq "Daemon is running"

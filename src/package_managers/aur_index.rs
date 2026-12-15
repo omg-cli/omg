@@ -139,9 +139,9 @@ impl AurIndex {
             }
         }
 
-        let mut results = Vec::with_capacity(limit.min(
-            exact_matches.len() + name_matches.len() + desc_matches.len(),
-        ));
+        let mut results = Vec::with_capacity(
+            limit.min(exact_matches.len() + name_matches.len() + desc_matches.len()),
+        );
         results.extend(exact_matches.into_iter().take(limit));
         if results.len() < limit {
             let remaining = limit - results.len();

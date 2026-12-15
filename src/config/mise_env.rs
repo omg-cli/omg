@@ -1077,7 +1077,9 @@ pub(crate) fn eval_sourced_file(
         command.env_clear().envs(base);
         command.arg("-c");
         if let Some(script) = script {
-            command.arg(". \"$0\" >/dev/null 2>&1 && env -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'");
+            command.arg(
+                ". \"$0\" >/dev/null 2>&1 && env -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'",
+            );
             command.arg(script);
         } else {
             command.arg("env -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'");
@@ -1105,7 +1107,9 @@ pub(crate) fn eval_sourced_file(
                 || "baseline snapshot".to_string(),
                 |s| format!("sourcing {}", s.display()),
             );
-            anyhow::bail!("{shell} exited early before completing environment snapshot while {which}");
+            anyhow::bail!(
+                "{shell} exited early before completing environment snapshot while {which}"
+            );
         };
         Ok(parse_nul_env(env_bytes))
     }
@@ -1164,7 +1168,6 @@ fn parse_nul_env(output: &[u8]) -> HashMap<String, String> {
     }
     vars
 }
-
 
 #[cfg(test)]
 #[path = "mise_env_tests.rs"]

@@ -389,8 +389,7 @@ fn valid_python_pin_resolves_to_existing_bin_dir() {
 
 #[test]
 fn automatic_selection_does_not_emit_an_unreviewed_runtime_path() {
-    const NAME: &str =
-        "hooks::tests::automatic_selection_does_not_emit_an_unreviewed_runtime_path";
+    const NAME: &str = "hooks::tests::automatic_selection_does_not_emit_an_unreviewed_runtime_path";
     if crate::config::Settings::rerun_test_unprivileged(NAME)
         || crate::core::testing::run_isolated_test(NAME)
     {
@@ -564,8 +563,7 @@ fn deno_two_component_request_selects_newest_installed_patch() {
     }
     let data = tempdir().unwrap();
     for version in ["1.40.1", "1.40.9", "1.41.0"] {
-        fs::create_dir_all(data.path().join("versions/deno").join(version).join("bin"))
-            .unwrap();
+        fs::create_dir_all(data.path().join("versions/deno").join(version).join("bin")).unwrap();
         mark_test_runtime_complete(&data.path().join("versions/deno").join(version)).unwrap();
     }
     temp_env::with_var("OMG_DATA_DIR", Some(data.path()), || {
@@ -726,9 +724,8 @@ fn bash_hook_preserves_array_prompt_commands() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("launch bash");
-    let script = format!(
-        "PROMPT_COMMAND=(\"first\" \"second\")\n{BASH_HOOK}\ndeclare -p PROMPT_COMMAND\n"
-    );
+    let script =
+        format!("PROMPT_COMMAND=(\"first\" \"second\")\n{BASH_HOOK}\ndeclare -p PROMPT_COMMAND\n");
     child
         .stdin
         .as_mut()
@@ -927,8 +924,7 @@ fn resolve_installed_version_req_unreadable_dir_fails_closed() {
     let original = fs::metadata(&versions_dir).unwrap().permissions();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&versions_dir, fs::Permissions::from_mode(0o000)).unwrap();
-    let denied =
-        fs::read_dir(&versions_dir).expect_err("fixture must enforce permission denial");
+    let denied = fs::read_dir(&versions_dir).expect_err("fixture must enforce permission denial");
     assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
     println!(
         "[omg-permission-fixture] test=hooks::tests::resolve_installed_version_req_unreadable_dir_fails_closed uid={} errno=PermissionDenied",
@@ -1048,8 +1044,7 @@ fn fish_hook_uses_command_guard() {
         "fish hook must invoke the binary via `command omg`, got:\n{FISH_HOOK}"
     );
 
-    let Some(output) =
-        emitted_hook_output("fish", "hooks::tests::fish_hook_uses_command_guard")
+    let Some(output) = emitted_hook_output("fish", "hooks::tests::fish_hook_uses_command_guard")
     else {
         return;
     };
@@ -1091,9 +1086,7 @@ fn printed_hooks_use_only_the_generated_environment_restore() {
 
 #[test]
 fn zsh_hook_registers_completions_on_load() {
-    assert!(
-        ZSH_HOOK.contains("fpath=(\"$HOME/.oh-my-zsh/completions\" \"$HOME/.zfunc\" $fpath)")
-    );
+    assert!(ZSH_HOOK.contains("fpath=(\"$HOME/.oh-my-zsh/completions\" \"$HOME/.zfunc\" $fpath)"));
     assert!(ZSH_HOOK.contains("autoload -Uz _omg"));
     assert!(ZSH_HOOK.contains("compdef _omg omg"));
     let registration = ZSH_HOOK
@@ -1291,8 +1284,7 @@ fn resolve_nvm_alias_unreadable_fails_closed() {
     let original = fs::metadata(&alias).unwrap().permissions();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&alias, fs::Permissions::from_mode(0o000)).unwrap();
-    let denied =
-        fs::read_to_string(&alias).expect_err("fixture must enforce permission denial");
+    let denied = fs::read_to_string(&alias).expect_err("fixture must enforce permission denial");
     assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
     println!(
         "[omg-permission-fixture] test=hooks::tests::resolve_nvm_alias_unreadable_fails_closed uid={} errno=PermissionDenied",
@@ -1378,7 +1370,11 @@ fn mise_layers_preserve_nearest_directory_and_dedicated_pin_priority() {
 fn mise_selected_pins_do_not_import_environment_directives() {
     let root = tempdir().unwrap();
     fs::write(root.path().join("mise.local.toml"), "[tools]\nnode='20'\n").unwrap();
-    fs::write(root.path().join("mise.test.toml"), "[tools]\nnodejs='22'\n[env._]\nfile='missing.env'\nsource='missing.sh'\npath='hostile'\n").unwrap();
+    fs::write(
+        root.path().join("mise.test.toml"),
+        "[tools]\nnodejs='22'\n[env._]\nfile='missing.env'\nsource='missing.sh'\npath='hostile'\n",
+    )
+    .unwrap();
     let selection = HashMap::from([("MISE_ENV".into(), "test".into())]);
     let pins = detect_versions_with_env(root.path(), &selection).unwrap();
     assert_eq!(pins, HashMap::from([("node".into(), "22".into())]));

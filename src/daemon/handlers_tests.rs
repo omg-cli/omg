@@ -3,9 +3,9 @@ use std::sync::atomic::AtomicU64;
 
 use anyhow::Context;
 
-use super::*;
 #[cfg(feature = "arch")]
 use super::super::state::pause_native_retirement;
+use super::*;
 use crate::daemon::cache::PackageCache;
 use crate::daemon::protocol::PackageInfo;
 use crate::package_managers::InstalledCatalogObservation;
@@ -15,9 +15,8 @@ fn isolated_state() -> (tempfile::TempDir, Arc<DaemonState>) {
     let package_manager: Arc<dyn PackageManager> = Arc::new(
         crate::package_managers::mock::MockPackageManager::new_in("arch", directory.path()),
     );
-    let state =
-        DaemonState::new_isolated(directory.path(), PackageIndex::empty(), package_manager)
-            .expect("create isolated daemon state");
+    let state = DaemonState::new_isolated(directory.path(), PackageIndex::empty(), package_manager)
+        .expect("create isolated daemon state");
     (directory, Arc::new(state))
 }
 
@@ -80,8 +79,7 @@ async fn explicit_cache_survives_backend_failure_until_cleared() -> anyhow::Resu
 #[tokio::test]
 async fn persisted_status_does_not_restart_memory_ttl() -> anyhow::Result<()> {
     let (directory, initial) = isolated_state();
-    let status =
-        super::super::status_policy::status_snapshot(42, 20, 1, 2, vec![], Some((3, 0))).0;
+    let status = super::super::status_policy::status_snapshot(42, 20, 1, 2, vec![], Some((3, 0))).0;
     initial.persistent.set_status(&status)?;
     let state = Arc::new(DaemonState::new_isolated(
         directory.path(),
@@ -127,8 +125,7 @@ async fn persisted_status_honors_configured_zero_ttl() -> anyhow::Result<()> {
     let (_directory, mut state) = isolated_state();
     Arc::get_mut(&mut state).context("unique test state")?.cache =
         PackageCache::new_with_ttls(10, 300, 0);
-    let status =
-        super::super::status_policy::status_snapshot(42, 20, 1, 2, vec![], Some((3, 0))).0;
+    let status = super::super::status_policy::status_snapshot(42, 20, 1, 2, vec![], Some((3, 0))).0;
     state.persistent.set_status(&status)?;
     let Response::Success {
         result: ResponseResult::Status(result),
@@ -291,9 +288,7 @@ impl PackageManager for InfoSelectionBackend {
     fn list_explicit(&self) -> BackendFuture<'_, Vec<String>> {
         self.inner.list_explicit()
     }
-    fn list_updates(
-        &self,
-    ) -> BackendFuture<'_, Vec<crate::package_managers::types::UpdateInfo>> {
+    fn list_updates(&self) -> BackendFuture<'_, Vec<crate::package_managers::types::UpdateInfo>> {
         self.inner.list_updates()
     }
     fn is_installed(&self, package: &str) -> BackendFuture<'_, bool> {
@@ -323,10 +318,7 @@ fn info_selection_state(
     }
     let directory = tempfile::tempdir()?;
     let backend = InfoSelectionBackend {
-        inner: crate::package_managers::mock::MockPackageManager::new_in(
-            "arch",
-            directory.path(),
-        ),
+        inner: crate::package_managers::mock::MockPackageManager::new_in("arch", directory.path()),
         backend_name,
         replies: replies.into_iter().collect(),
         catalog_revision: None,
@@ -445,8 +437,7 @@ async fn fedora_explicit_list_and_count_read_current_dnf_reasons() -> anyhow::Re
 #[tokio::test]
 async fn fedora_status_refuses_unbound_cached_security_scope() -> anyhow::Result<()> {
     let (_directory, state, _, revision, _, _) = mutable_fedora_catalog(true, None)?;
-    let status =
-        super::super::status_policy::status_snapshot(42, 20, 1, 2, vec![], Some((0, 0))).0;
+    let status = super::super::status_policy::status_snapshot(42, 20, 1, 2, vec![], Some((0, 0))).0;
     state.persistent.set_status(&status)?;
     let disk = handle_request(Arc::clone(&state), Request::Status { id: 1 }).await;
 
@@ -667,8 +658,7 @@ async fn fedora_catalog_suggest_observes_external_removal() -> anyhow::Result<()
 async fn fedora_catalog_sequential_refresh_does_not_acknowledge_an_old_catalog()
 -> anyhow::Result<()> {
     for observe in [true, false] {
-        let (_directory, state, database, revision, _, _) =
-            mutable_fedora_catalog(observe, None)?;
+        let (_directory, state, database, revision, _, _) = mutable_fedora_catalog(observe, None)?;
         assert!(matches!(
             handle_request(Arc::clone(&state), Request::RefreshIndex { id: 1 }).await,
             Response::Success {
@@ -680,8 +670,7 @@ async fn fedora_catalog_sequential_refresh_does_not_acknowledge_an_old_catalog()
         database.add_package("replacement-tool.x86_64", "2.0-1", "Replacement", "fedora");
         database.add_package("new-dependency.noarch", "1.0-1", "Dependency", "fedora");
         revision.fetch_add(1, Ordering::AcqRel);
-        let response =
-            handle_request(Arc::clone(&state), Request::RefreshIndex { id: 2 }).await;
+        let response = handle_request(Arc::clone(&state), Request::RefreshIndex { id: 2 }).await;
         assert!(
             matches!(
                 response,
@@ -862,8 +851,7 @@ async fn fedora_catalog_queued_refresh_coalesces_then_search_observes_later_chan
 
 #[cfg(feature = "fedora")]
 #[tokio::test]
-async fn fedora_catalog_retries_a_change_during_build_before_publication() -> anyhow::Result<()>
-{
+async fn fedora_catalog_retries_a_change_during_build_before_publication() -> anyhow::Result<()> {
     let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
     let (_directory, state, database, revision, builds, _) =
         mutable_fedora_catalog(true, Some(Arc::clone(&gate)))?;
@@ -1147,9 +1135,7 @@ async fn info_native_selector_validation_preserves_other_backends_and_rejects_in
         )?;
         let Response::Error { code, message, .. } = handle_info(state, 1, query.into()).await
         else {
-            panic!(
-                "invalid selector must be rejected before backend lookup: {backend}/{query}"
-            );
+            panic!("invalid selector must be rejected before backend lookup: {backend}/{query}");
         };
         assert_eq!(code, error_codes::INVALID_PARAMS);
         assert!(message.starts_with("Invalid package name:"), "{message}");
@@ -1351,9 +1337,7 @@ impl PackageManager for PausedInfoBackend {
             result
         })
     }
-    fn list_updates(
-        &self,
-    ) -> BackendFuture<'_, Vec<crate::package_managers::types::UpdateInfo>> {
+    fn list_updates(&self) -> BackendFuture<'_, Vec<crate::package_managers::types::UpdateInfo>> {
         self.inner.list_updates()
     }
     fn is_installed(&self, package: &str) -> BackendFuture<'_, bool> {
@@ -1453,10 +1437,7 @@ fn paused_explicit_state()
 -> anyhow::Result<(tempfile::TempDir, Arc<DaemonState>, Arc<PausedInfoBackend>)> {
     let directory = tempfile::tempdir()?;
     let backend = Arc::new(PausedInfoBackend {
-        inner: crate::package_managers::mock::MockPackageManager::new_in(
-            "arch",
-            directory.path(),
-        ),
+        inner: crate::package_managers::mock::MockPackageManager::new_in("arch", directory.path()),
         started: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
         lookup: PausedLookup::Explicit,
@@ -1471,8 +1452,7 @@ fn paused_explicit_state()
 }
 
 #[tokio::test]
-async fn daemon_publication_explicit_list_cannot_resurrect_a_stale_cache() -> anyhow::Result<()>
-{
+async fn daemon_publication_explicit_list_cannot_resurrect_a_stale_cache() -> anyhow::Result<()> {
     let (_directory, state, backend) = paused_explicit_state()?;
     let request_state = Arc::clone(&state);
     let request = tokio::spawn(async move { handle_list_explicit(request_state, 1).await });
@@ -1481,8 +1461,8 @@ async fn daemon_publication_explicit_list_cannot_resurrect_a_stale_cache() -> an
         backend.started.notified(),
     )
     .await?;
-    let counts = tokio::time::timeout(std::time::Duration::from_secs(5), state.status_counts())
-        .await??;
+    let counts =
+        tokio::time::timeout(std::time::Duration::from_secs(5), state.status_counts()).await??;
     assert_eq!(counts, (1, 1, 0, 0));
     backend.inner.remove(&["old-package".into()]).await?;
     backend.inner.set_installed_version("fresh-package", "2")?;
@@ -1512,8 +1492,7 @@ async fn daemon_publication_explicit_list_cannot_resurrect_a_stale_cache() -> an
 }
 
 #[tokio::test]
-async fn daemon_publication_explicit_count_cannot_resurrect_a_stale_cache() -> anyhow::Result<()>
-{
+async fn daemon_publication_explicit_count_cannot_resurrect_a_stale_cache() -> anyhow::Result<()> {
     let (_directory, state, backend) = paused_explicit_state()?;
     let request_state = Arc::clone(&state);
     let request = tokio::spawn(async move { handle_explicit_count(request_state, 3).await });
@@ -1555,9 +1534,8 @@ fn release_native_configuration_fixture(config: &Path) -> anyhow::Result<()> {
     // additional writer. The gate tests executor/lifetime behavior, rather
     // than depending on how many times native initialization reads config.
     let mut gate = std::fs::OpenOptions::new().write(true).open(config)?;
-    let mut replacement = tempfile::NamedTempFile::new_in(
-        config.parent().context("fixture configuration parent")?,
-    )?;
+    let mut replacement =
+        tempfile::NamedTempFile::new_in(config.parent().context("fixture configuration parent")?)?;
     replacement.write_all(NATIVE_FIXTURE_CONFIG.as_bytes())?;
     replacement.persist(config).map_err(|error| error.error)?;
     gate.write_all(NATIVE_FIXTURE_CONFIG.as_bytes())?;
@@ -1682,8 +1660,8 @@ const NATIVE_FIXTURE_CONFIG: &str = "[options]\nSigLevel = Optional TrustAll\n\n
 #[test]
 #[cfg(feature = "arch")]
 #[serial_test::serial]
-fn daemon_native_cancelled_request_retains_serialization_until_work_finishes()
--> anyhow::Result<()> {
+fn daemon_native_cancelled_request_retains_serialization_until_work_finishes() -> anyhow::Result<()>
+{
     const NAME: &str = "daemon::handlers::tests::daemon_native_cancelled_request_retains_serialization_until_work_finishes";
     if crate::config::Settings::rerun_test_unprivileged(NAME) {
         return Ok(());
@@ -2100,9 +2078,7 @@ async fn fedora_search_request_ranks_before_cache_limits_and_refresh() {
         crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH,
     );
     assert!(state.cache.get("tree").is_none());
-    assert!(
-        !state.with_current_index(&stale, || panic!("stale index must not repopulate cache"))
-    );
+    assert!(!state.with_current_index(&stale, || panic!("stale index must not repopulate cache")));
     let response = handle_request(
         state,
         Request::Search {
@@ -2232,9 +2208,8 @@ async fn isolated_queries_use_the_injected_package_manager() {
         .install(&["firefox".to_string()])
         .await
         .expect("seed isolated package state");
-    let state =
-        DaemonState::new_isolated(directory.path(), PackageIndex::empty(), package_manager)
-            .expect("create isolated daemon state");
+    let state = DaemonState::new_isolated(directory.path(), PackageIndex::empty(), package_manager)
+        .expect("create isolated daemon state");
 
     assert_eq!(
         state.status_counts().await.expect("status counts"),
@@ -2257,9 +2232,9 @@ async fn production_queries_use_the_selected_backend() {
         ));
         manager.install(&["git".into()]).await.unwrap();
         let mut state =
-            DaemonState::new_isolated(directory.path(), PackageIndex::empty(), manager)
-                .unwrap();
-        state.system_backends = Arc::new(RwLock::new(SystemBackendAccess::Production {}));
+            DaemonState::new_isolated(directory.path(), PackageIndex::empty(), manager).unwrap();
+        state.system_backends =
+            Arc::new(std::sync::RwLock::new(SystemBackendAccess::Production {}));
         assert_eq!(state.status_counts().await.unwrap(), (1, 1, 0, 0));
         assert_eq!(state.explicit_packages().await.unwrap(), vec!["git"]);
     }
@@ -2536,8 +2511,7 @@ async fn fedora_search_parity_handler_cold_warm_limits_preserve_rows_and_counter
 
 #[cfg(feature = "fedora")]
 #[tokio::test]
-async fn repository_summary_search_has_direct_cold_and_warm_daemon_parity() -> anyhow::Result<()>
-{
+async fn repository_summary_search_has_direct_cold_and_warm_daemon_parity() -> anyhow::Result<()> {
     use crate::package_managers::{SearchNameKind, dnf::search_parity_data};
 
     let directory = tempfile::tempdir()?;

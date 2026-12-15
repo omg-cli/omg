@@ -319,8 +319,7 @@ async fn mirror_check_counts_transport_errors_with_local_http() {
         .no_proxy()
         .build()
         .expect("local mirror client");
-    let (url, server) =
-        serve_probe_response(b"not an HTTP response\r\n\r\n", Duration::ZERO).await;
+    let (url, server) = serve_probe_response(b"not an HTTP response\r\n\r\n", Duration::ZERO).await;
     assert_eq!(
         check_mirror(
             &client,
@@ -343,8 +342,15 @@ async fn mirror_check_counts_status_failures_without_rejecting_success() {
         .build()
         .expect("local mirror client");
     for (wire, issues) in [
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(), 0),
-        (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(), 1),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+            0,
+        ),
+        (
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .as_slice(),
+            1,
+        ),
     ] {
         let (url, server) = serve_probe_response(wire, Duration::ZERO).await;
         assert_eq!(
@@ -486,8 +492,7 @@ async fn connectivity_probe_distinguishes_http_status_and_transport_failures() {
     let result = server.await;
     assert!(result.is_ok() || result.is_err_and(|error| error.is_cancelled()));
 
-    let (url, server) =
-        serve_probe_response(b"not an HTTP response\r\n\r\n", Duration::ZERO).await;
+    let (url, server) = serve_probe_response(b"not an HTTP response\r\n\r\n", Duration::ZERO).await;
     let malformed = probe_endpoint(&client, &url, Duration::from_secs(1)).await;
     assert!(matches!(malformed, EndpointProbe::RequestFailure(_)));
     assert!(malformed.diagnostic().starts_with("request error: "));
@@ -540,8 +545,7 @@ async fn basic_connectivity_uses_an_independent_site_but_fails_when_both_fail() 
     // Either endpoint can fail first. The other must still be awaited.
     for (healthy, failing) in [("primary", "alternate"), ("alternate", "primary")] {
         let (bad_url, bad_server) = serve_probe_response(ERROR, Duration::ZERO).await;
-        let (good_url, good_server) =
-            serve_probe_response(OK, Duration::from_millis(100)).await;
+        let (good_url, good_server) = serve_probe_response(OK, Duration::from_millis(100)).await;
         let endpoints = if healthy == "primary" {
             [(healthy, good_url.as_str()), (failing, bad_url.as_str())]
         } else {
@@ -584,9 +588,7 @@ async fn failed_connectivity_probes_preserve_each_endpoint_status() {
     const ALTERNATE: &[u8] =
         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let delayed = Duration::from_millis(100);
-    for (primary_delay, alternate_delay) in
-        [(Duration::ZERO, delayed), (delayed, Duration::ZERO)]
-    {
+    for (primary_delay, alternate_delay) in [(Duration::ZERO, delayed), (delayed, Duration::ZERO)] {
         let (primary_url, primary_server) = serve_probe_response(PRIMARY, primary_delay).await;
         let (alternate_url, alternate_server) =
             serve_probe_response(ALTERNATE, alternate_delay).await;
@@ -621,7 +623,8 @@ async fn basic_connectivity_retries_once_after_transient_outage() {
     let primary_url = format!("http://{}", primary_listener.local_addr().unwrap());
     let primary_server = tokio::spawn(async move {
         for response in [
-            &b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                [..],
             &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
         ] {
             let (mut stream, _) = primary_listener.accept().await.unwrap();
@@ -701,8 +704,7 @@ async fn basic_connectivity_handles_immediate_success_and_non_transient_failure(
     finish_probe_server(ok_primary_server).await;
     ok_alt_server.abort();
 
-    let (nf_primary_url, nf_primary_server) =
-        serve_probe_response(NOT_FOUND, Duration::ZERO).await;
+    let (nf_primary_url, nf_primary_server) = serve_probe_response(NOT_FOUND, Duration::ZERO).await;
     let (nf_alt_url, nf_alt_server) = serve_probe_response(NOT_FOUND, Duration::ZERO).await;
     assert_eq!(
         probe_connectivity_with_retry(
@@ -911,13 +913,13 @@ fn alpm_fixture_health(
     path: &std::path::Path,
     native: Result<()>,
 ) -> Result<crate::package_managers::pacman_db::NativeLocalDbHealth> {
-    crate::package_managers::pacman_db::check_local_db_health(path).map(
-        |(packages, missing)| crate::package_managers::pacman_db::NativeLocalDbHealth {
+    crate::package_managers::pacman_db::check_local_db_health(path).map(|(packages, missing)| {
+        crate::package_managers::pacman_db::NativeLocalDbHealth {
             packages,
             missing,
             native,
-        },
-    )
+        }
+    })
 }
 
 #[cfg(feature = "arch")]
@@ -1249,8 +1251,7 @@ async fn fedora_local_db_check_requires_exact_offline_command_and_success() {
 #[test]
 fn dnf_health_diagnostics_show_summary_package_and_first_problem() {
     let long = "x".repeat(200);
-    let stdout =
-        format!("\nfixture-0:1-1.noarch\n missing require \"{long}\"\n another package\n");
+    let stdout = format!("\nfixture-0:1-1.noarch\n missing require \"{long}\"\n another package\n");
     let details = dnf_check_details(
         stdout.as_bytes(),
         b"\nCheck discovered 2 problem(s)\x1b\nextra setup message\n",

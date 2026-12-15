@@ -25,7 +25,8 @@ fn generated_recipe_distinguishes_an_owned_directory_from_a_regular_recipe() -> 
 fn generated_recipe_requires_unknown_review_even_with_generic_yes() {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::PermissionsExt as _;
-    const NAME: &str = "core::container::tests::generated_recipe_requires_unknown_review_even_with_generic_yes";
+    const NAME: &str =
+        "core::container::tests::generated_recipe_requires_unknown_review_even_with_generic_yes";
     if crate::core::testing::run_isolated_test(NAME)
         || crate::config::Settings::rerun_test_unprivileged(NAME)
     {
@@ -117,8 +118,7 @@ fn generated_recipe_requires_unknown_review_even_with_generic_yes() {
                 "advisory_requirement = 'fresh_snapshot'\narch_advisory_repositories = ['core']\n",
                 "advisory_requirement = 'optional'\n",
             ] {
-                fs::write(config.join("policy.toml"), policy)
-                    .expect("explicit container policy");
+                fs::write(config.join("policy.toml"), policy).expect("explicit container policy");
                 let error = manager
                     .build_with_options(
                         Path::new("Dockerfile.omg"),
@@ -128,19 +128,26 @@ fn generated_recipe_requires_unknown_review_even_with_generic_yes() {
                         &[],
                         None,
                     )
-                    .expect_err(
-                        "unresolved container packages cannot enforce an explicit policy",
-                    );
+                    .expect_err("unresolved container packages cannot enforce an explicit policy");
                 assert!(format!("{error:#}").contains("cannot enforce an explicit OMG policy"));
                 assert!(
                     !marker.exists(),
                     "restricted generated build invoked its builder"
                 );
             }
-            fs::write(project.join("Dockerfile"), "FROM scratch\n")
-                .expect("user-supplied recipe");
-            manager.build_with_options(Path::new("Dockerfile"), "fixture:custom", &project, false, &[], None)
-                .expect("custom Dockerfile retains its existing explicit-policy and builder contract");
+            fs::write(project.join("Dockerfile"), "FROM scratch\n").expect("user-supplied recipe");
+            manager
+                .build_with_options(
+                    Path::new("Dockerfile"),
+                    "fixture:custom",
+                    &project,
+                    false,
+                    &[],
+                    None,
+                )
+                .expect(
+                    "custom Dockerfile retains its existing explicit-policy and builder contract",
+                );
             assert!(marker.exists());
             assert_eq!(
                 fs::read_to_string(owner.path().join("argv")).expect("custom builder argv"),
@@ -158,7 +165,8 @@ fn generated_recipe_requires_unknown_review_even_with_generic_yes() {
 #[cfg(unix)]
 fn generated_recipe_terminal_binds_recipe_ignore_builder_and_policy() {
     use std::os::unix::fs::PermissionsExt as _;
-    const NAME: &str = "core::container::tests::generated_recipe_terminal_binds_recipe_ignore_builder_and_policy";
+    const NAME: &str =
+        "core::container::tests::generated_recipe_terminal_binds_recipe_ignore_builder_and_policy";
     if crate::config::Settings::rerun_test_unprivileged(NAME) {
         return;
     }
@@ -194,9 +202,7 @@ for case in ('accept-docker', 'accept-podman', 'accept-empty', 'yes', 'recipe-ch
         )
         .args(["-c", DRIVER])
         .arg(std::env::current_exe().expect("current container test executable"))
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/test-arch-advisory-consent.py"),
-        )
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/test-arch-advisory-consent.py"))
         .arg(NAME)
         .output()
         .expect("bounded real controlling-PTY container review cases");
@@ -318,8 +324,7 @@ printf build > "$root/builder-started"
                         "unset"
                     }
                 );
-                let argv =
-                    fs::read_to_string(root.join("argv")).expect("actual builder arguments");
+                let argv = fs::read_to_string(root.join("argv")).expect("actual builder arguments");
                 for expected in [
                     "fixture:review",
                     "--no-cache",
@@ -460,11 +465,8 @@ fn known_container_image_leaves_keep_their_native_providers() {
             "/bin/bash",
         ),
     ] {
-        let generated = manager.generate_dockerfile(
-            image,
-            &[("python", "system")],
-            &InstallerDigests::new(),
-        );
+        let generated =
+            manager.generate_dockerfile(image, &[("python", "system")], &InstallerDigests::new());
         assert!(generated.runtime_errors.is_empty(), "{image}");
         assert!(
             generated.content.contains(command),
@@ -1004,8 +1006,7 @@ fn default_go_release_uses_a_patch_version_and_verifies_its_digest() {
     let url = "https://go.dev/dl/go1.22.0.linux-amd64.tar.gz";
     let digests = InstallerDigests::from([(url.to_string(), "a".repeat(64))]);
     for version in ["", "1.22.0"] {
-        let generated =
-            manager.generate_dockerfile("ubuntu:24.04", &[("go", version)], &digests);
+        let generated = manager.generate_dockerfile("ubuntu:24.04", &[("go", version)], &digests);
         assert!(generated.runtime_errors.is_empty(), "{generated:?}");
         assert!(generated.unpinned_urls.is_empty());
         assert!(generated.content.contains(url));

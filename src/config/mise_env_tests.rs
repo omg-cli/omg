@@ -39,8 +39,8 @@ fn env_file_reads_reject_special_files() {
     assert!(error.to_string().contains("not a regular file"), "{error}");
 
     // A directory passes open() but is not a regular file.
-    let error = read_bounded_regular_file(dir.path())
-        .expect_err("directory env files must be rejected");
+    let error =
+        read_bounded_regular_file(dir.path()).expect_err("directory env files must be rejected");
     assert!(error.to_string().contains("not a regular file"), "{error}");
 
     // Character devices (e.g. /dev/zero via an absolute directive)
@@ -59,8 +59,7 @@ fn env_file_reads_are_bounded() {
     let oversized = "KEY=0123456789\n".repeat(100_000); // ~1.3 MiB
     std::fs::write(&path, oversized).expect("oversized fixture");
 
-    let error =
-        read_bounded_regular_file(&path).expect_err("oversized env files must be rejected");
+    let error = read_bounded_regular_file(&path).expect_err("oversized env files must be rejected");
     assert!(error.to_string().contains("refusing to load"), "{error}");
 
     // A normal file still loads.
@@ -162,7 +161,18 @@ fn required_strict_fails_lenient_skips() {
     let empty = base(&[]);
     let dir = tempfile::TempDir::new().expect("tempdir");
     let parsed = parse_env(text, dir.path());
-    assert!(resolve_one(&parsed, &[], &empty, dir.path(), &[], Strictness::Strict, false).is_err());
+    assert!(
+        resolve_one(
+            &parsed,
+            &[],
+            &empty,
+            dir.path(),
+            &[],
+            Strictness::Strict,
+            false
+        )
+        .is_err()
+    );
     let lenient = resolve_one(
         &parsed,
         &[],
@@ -180,7 +190,8 @@ fn required_strict_fails_lenient_skips() {
 
 #[test]
 fn templates_expand_from_base_and_earlier_entries() {
-    let text = "[env]\nROOT = \"/opt/app\"\nBIN = \"{{env.ROOT}}/bin\"\nHOME_BIN = \"{{env.HOME}}/bin\"\n";
+    let text =
+        "[env]\nROOT = \"/opt/app\"\nBIN = \"{{env.ROOT}}/bin\"\nHOME_BIN = \"{{env.HOME}}/bin\"\n";
     let resolved = resolve_text(text, &base(&[("HOME", "/root")]), Strictness::Strict);
     assert_eq!(get(&resolved, "BIN").as_deref(), Some("/opt/app/bin"));
     assert_eq!(get(&resolved, "HOME_BIN").as_deref(), Some("/root/bin"));
@@ -235,8 +246,7 @@ fn dotenv_parsing_quotes_comments_export() {
 fn json_toml_and_yaml_files() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let json_path = dir.path().join("vars.env.json");
-    std::fs::write(&json_path, r#"{"A": "1", "B": 2, "C": true, "D": null}"#)
-        .expect("write json");
+    std::fs::write(&json_path, r#"{"A": "1", "B": 2, "C": true, "D": null}"#).expect("write json");
     let pairs = load_env_file(&EnvFileDirective {
         path: json_path,
         redact: false,
@@ -378,8 +388,7 @@ fn chain_child_overrides_parent_and_unset_wins() {
     .expect("parent");
     let child = dir.path().join("child");
     std::fs::create_dir(&child).expect("child dir");
-    std::fs::write(child.join("mise.toml"), "[env]\nA = \"child\"\nB = false\n")
-        .expect("child");
+    std::fs::write(child.join("mise.toml"), "[env]\nA = \"child\"\nB = false\n").expect("child");
     let resolved =
         load_mise_env_chain(&child, &base(&[]), Strictness::Strict).expect("chain resolves");
     assert_eq!(get(&resolved, "A").as_deref(), Some("child"));
@@ -451,8 +460,8 @@ fn missing_file_strict_fails_lenient_skips() {
     )
     .expect("mise.toml");
     assert!(load_mise_env_chain(dir.path(), &base(&[]), Strictness::Strict).is_err());
-    let lenient = load_mise_env_chain(dir.path(), &base(&[]), Strictness::Lenient)
-        .expect("lenient skips");
+    let lenient =
+        load_mise_env_chain(dir.path(), &base(&[]), Strictness::Lenient).expect("lenient skips");
     assert_eq!(get(&lenient, "A").as_deref(), Some("1"));
 }
 
@@ -461,8 +470,7 @@ fn missing_file_strict_fails_lenient_skips() {
 fn sourced_script_uses_resolved_environment_and_preserves_removals() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let script = dir.path().join("env.sh");
-    std::fs::write(&script, "export RESULT=\"$CONFIGURED/bin\"\nunset SECRET\n")
-        .expect("script");
+    std::fs::write(&script, "export RESULT=\"$CONFIGURED/bin\"\nunset SECRET\n").expect("script");
     let mut env: HashMap<String, String> = std::env::vars().collect();
     env.insert("CONFIGURED".into(), "/resolved".into());
     env.insert("SECRET".into(), "removed".into());

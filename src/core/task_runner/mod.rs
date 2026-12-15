@@ -18,15 +18,15 @@ use self::modes::{
     MAX_PARALLEL_TASKS, is_ignored_watch_path, parse_parallel_task_names, process_watch_events,
     run_on_blocking_worker,
 };
-#[cfg(test)]
-use self::runtime::{
-    resolve_nvm_alias, runtime_version_satisfies, same_executable_file, system_runtime_satisfies,
-};
 use self::runtime::{
     admitted_runtime_for_command, confirm_interactively, ensure_bun_runtime, ensure_go_runtime,
     ensure_java_runtime, ensure_js_package_manager, ensure_node_runtime, ensure_python_runtime,
     ensure_ruby_runtime, find_rust_toolchain_file, run_async, rustup_controls_system_rust,
     validate_venv_python,
+};
+#[cfg(test)]
+use self::runtime::{
+    resolve_nvm_alias, runtime_version_satisfies, same_executable_file, system_runtime_satisfies,
 };
 use crate::cli::style;
 use crate::hooks;

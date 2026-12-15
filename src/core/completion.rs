@@ -157,10 +157,7 @@ impl CompletionEngine {
         }
         matches.sort_by(cmp);
 
-        matches
-            .into_iter()
-            .map(|(index, _, _)| index)
-            .collect()
+        matches.into_iter().map(|(index, _, _)| index).collect()
     }
 
     /// Probe context (package.json, .nvmrc, etc.) to prioritize versions

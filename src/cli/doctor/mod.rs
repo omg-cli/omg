@@ -13,15 +13,11 @@ use crate::core::env::distro::{Distro, detect_distro};
 
 pub use turbo::enable_turbo_mode;
 
-use infra::{check_arch_infra, check_debian_infra, check_fedora_infra};
 #[cfg(any(feature = "macos", target_os = "macos"))]
 use infra::check_macos_infra;
+use infra::{check_arch_infra, check_debian_infra, check_fedora_infra};
 use network::{check_internet, check_network};
 
-#[cfg(test)]
-use infra::{
-    check_fedora_installed_db, check_fedora_package_db, dnf_check_details, fedora_package_db_output,
-};
 #[cfg(all(test, feature = "arch"))]
 use infra::{
     alpm_health_issue_count, any_manager_running, check_pacman_lock, check_pacman_lock_with,
@@ -29,16 +25,20 @@ use infra::{
 };
 #[cfg(all(test, any(feature = "debian", feature = "debian-pure")))]
 use infra::{check_debian_infra_at, debian_health_label};
+#[cfg(test)]
+use infra::{
+    check_fedora_installed_db, check_fedora_package_db, dnf_check_details, fedora_package_db_output,
+};
 #[cfg(all(test, any(feature = "macos", target_os = "macos")))]
 use infra::{check_homebrew_paths, query_homebrew_path};
+#[cfg(all(test, any(feature = "macos", target_os = "macos")))]
+use network::validate_homebrew_api_response;
 #[cfg(test)]
 use network::{
     ARCH_MIRROR_ENDPOINTS, EndpointProbe, GENERIC_MIRROR_ENDPOINTS, check_mirror,
     count_usable_dns_addresses, mirror_status_is_issue, network_targets, probe_connectivity,
     probe_connectivity_once, probe_connectivity_with_retry, probe_endpoint,
 };
-#[cfg(all(test, any(feature = "macos", target_os = "macos")))]
-use network::validate_homebrew_api_response;
 #[cfg(all(test, target_os = "linux"))]
 use turbo::file_has_capability_xattr;
 
@@ -585,7 +585,7 @@ fn check_shell_hook() -> bool {
     crate::cli::init::shell_from_env().is_some_and(crate::cli::init::shell_rc_has_hook)
 }
 
-#[cfg(test)]
-mod tests;
 #[cfg(all(test, any(feature = "debian", feature = "debian-pure")))]
 mod debian_native_health_tests;
+#[cfg(test)]
+mod tests;

@@ -6,8 +6,7 @@ const IDENTITY: (u64, u64) = (12, 34);
 
 fn trusted_entry(path: &Path) -> std::io::Result<ElevationPathEntry> {
     let is_file = path == Path::new(EXECUTABLE);
-    if !is_file
-        && !["/", "/usr", "/usr/local", "/usr/local/bin"].contains(&path.to_str().unwrap())
+    if !is_file && !["/", "/usr", "/usr/local", "/usr/local/bin"].contains(&path.to_str().unwrap())
     {
         return Err(std::io::ErrorKind::NotFound.into());
     }

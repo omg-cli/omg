@@ -351,7 +351,9 @@ pub async fn run_privileged_program(program: &str, args: &[&str]) -> anyhow::Res
     )?;
 
     if matches!(
-        Path::new(program).file_name().and_then(|name| name.to_str()),
+        Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str()),
         Some("apt-get" | "dnf")
     ) && args.first().is_some_and(|arg| {
         matches!(
@@ -502,7 +504,10 @@ pub(super) fn describe_program_failure(
 }
 
 fn strip_parent_records_marker<T: AsRef<str>>(args: &[T]) -> (&[T], bool) {
-    if args.last().is_some_and(|arg| arg.as_ref() == FLOW_PARENT_RECORDS) {
+    if args
+        .last()
+        .is_some_and(|arg| arg.as_ref() == FLOW_PARENT_RECORDS)
+    {
         (&args[..args.len() - 1], true)
     } else {
         (args, false)
