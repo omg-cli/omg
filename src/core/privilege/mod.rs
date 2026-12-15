@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(test))]
 use anyhow::Context;
 
+#[cfg(all(test, feature = "arch"))]
+use self::elevation::sudo_payload_status;
 #[cfg(all(test, target_os = "linux"))]
 use self::elevation::{ElevationPathEntry, root_controlled_elevation_path};
 #[cfg(test)]
