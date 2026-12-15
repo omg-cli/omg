@@ -12,6 +12,6 @@ Security coverage spans system packages, managed runtimes, and their dependencie
 
 ## Owning executable contracts
 
-- Recent 30-day cursor pagination, conditional caching (max 60s, ETag/304, `/v1/status` `no-store`): [services/advisories/test/recent.test.ts](../../../services/advisories/test/recent.test.ts), [services/advisories/test/cache-worker.test.ts](../../../services/advisories/test/cache-worker.test.ts)
-- EPSS and runtime Worker behavior: [services/advisories/test/epss.test.ts](../../../services/advisories/test/epss.test.ts), [services/advisories/test/runtime-worker.test.ts](../../../services/advisories/test/runtime-worker.test.ts)
+- Recent 30-day cursor pagination, conditional caching (max 60s, ETag/304, `/v1/status` `no-store`): retired with `services/advisories/` in `#1205` (`recent.test.ts`, `cache-worker.test.ts`)
+- EPSS and runtime Worker behavior: retired with `services/advisories/` in `#1205` (`epss.test.ts`, `runtime-worker.test.ts`)
 - Original November 2026 plans: [npm admission](https://github.com/omg-cli/omg/blob/62b728c00cf3124ab7f2c57f1795183285c3d0ad/docs/superpowers/plans/2026-11-16-npm-advisory-admission.md), [CVE release verification](https://github.com/omg-cli/omg/blob/62b728c00cf3124ab7f2c57f1795183285c3d0ad/docs/superpowers/plans/2026-11-16-cve-release-completion.md), [grant readiness](https://github.com/omg-cli/omg/blob/9504b918bb05be1e15769f594d92dcb0812a7b06/docs/superpowers/plans/2026-11-16-grant-readiness-release.md)

@@ -153,7 +153,7 @@ their own chain hash:
 entry N: { …, "hash_version": 1, "prev_hash": hash(entry N-1), "hash": sha256(versioned fields) }
 ```
 
-The verifier supports retained legacy entries and checks the encoding version on newer ones. The [audit entry encoder and verifier](../src/core/security/audit.rs) define which fields are hashed and how legacy entries link to later ones.
+The verifier supports retained legacy entries and checks the encoding version on newer ones. The [audit entry encoder and verifier](../src/core/security/audit/mod.rs) define which fields are hashed and how legacy entries link to later ones.
 
 Writers read the last hash under a lock, so two concurrent processes cannot fork the
 chain. `omg audit verify` recomputes the linkage and reports the first entry that does not
@@ -172,7 +172,7 @@ local review, not as an independently anchored record.
 
 Start package operations as your regular user. OMG can request elevation for the system
 transaction after review. AUR builds require an unprivileged account. The
-[privilege helper](../src/core/privilege.rs) checks executable paths and filters the
+[privilege helper](../src/core/privilege/mod.rs) checks executable paths and filters the
 environment used by the elevated process.
 
 ```bash

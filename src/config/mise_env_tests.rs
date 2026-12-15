@@ -101,6 +101,7 @@ fn resolve_text(
         dir.path(),
         &parsed.redactions,
         strict,
+        false,
     )
     .expect("test resolve succeeds")
 }
@@ -161,9 +162,17 @@ fn required_strict_fails_lenient_skips() {
     let empty = base(&[]);
     let dir = tempfile::TempDir::new().expect("tempdir");
     let parsed = parse_env(text, dir.path());
-    assert!(resolve_one(&parsed, &[], &empty, dir.path(), &[], Strictness::Strict).is_err());
-    let lenient =
-        resolve_one(&parsed, &[], &empty, dir.path(), &[], Strictness::Lenient).expect("skips");
+    assert!(resolve_one(&parsed, &[], &empty, dir.path(), &[], Strictness::Strict, false).is_err());
+    let lenient = resolve_one(
+        &parsed,
+        &[],
+        &empty,
+        dir.path(),
+        &[],
+        Strictness::Lenient,
+        false,
+    )
+    .expect("skips");
     assert!(get(&lenient, "TOKEN").is_none());
     let filled = resolve_text(text, &base(&[("TOKEN", "s3cret")]), Strictness::Strict);
     assert_eq!(get(&filled, "TOKEN").as_deref(), Some("s3cret"));
@@ -193,7 +202,8 @@ fn unknown_and_unclosed_templates_fail() {
                 &base(&[]),
                 dir.path(),
                 &[],
-                Strictness::Strict
+                Strictness::Strict,
+                false,
             )
             .is_err(),
             "must fail: {text}"

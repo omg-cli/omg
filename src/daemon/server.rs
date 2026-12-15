@@ -100,7 +100,7 @@ async fn wait_for_termination_signal() -> Result<()> {
     Ok(())
 }
 
-fn fast_status_path_for_socket(socket_path: &Path) -> Result<PathBuf> {
+fn fast_status_path_for_socket(socket_path: &std::path::Path) -> Result<PathBuf> {
     let file_name = socket_path
         .file_name()
         .context("Daemon socket path must have a file name")?;

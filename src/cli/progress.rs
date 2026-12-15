@@ -1,4 +1,11 @@
 //! Typed, Charm-inspired progress lanes.
+#![cfg_attr(
+    not(all(feature = "arch", feature = "debian-pure")),
+    allow(
+        dead_code,
+        reason = "some lane variants and helpers are feature-gated to Arch/Debian backends"
+    )
+)]
 //!
 //! Every unit of work is a [`ProgressTask`] created from a [`TaskSpec`]. Lanes
 //! join the process-wide registry owned by [`crate::cli::modern_ui`], so an
@@ -25,10 +32,6 @@ pub(crate) enum TaskKind {
     /// pending lane renders as a spinner until the total is known.
     Bytes { total: Option<u64> },
     /// Countable steps.
-    #[cfg_attr(
-        not(any(feature = "arch", feature = "debian-pure")),
-        allow(dead_code, reason = "constructed by Arch and Debian package-transaction lanes")
-    )]
     Items { total: u64 },
 }
 
@@ -36,10 +39,6 @@ pub(crate) enum TaskKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accent {
     Network,
-    #[cfg_attr(
-        not(feature = "arch"),
-        allow(dead_code, reason = "constructed by the Arch database-sync lane")
-    )]
     Database,
     System,
 }
@@ -241,10 +240,6 @@ impl ProgressTask {
 
     /// Set or promote the total of a byte lane. A lane created without a total
     /// switches from the pending spinner to a determinate meter here.
-    #[cfg_attr(
-        not(any(feature = "arch", feature = "debian-pure")),
-        allow(dead_code, reason = "called by Arch and Debian package download lanes")
-    )]
     pub(crate) fn set_total(&self, total: Option<u64>) {
         let Some(total) = total else { return };
         let bar_guard = lock_bar(&self.inner);
@@ -264,10 +259,6 @@ impl ProgressTask {
         }
     }
 
-    #[cfg_attr(
-        not(feature = "debian-pure"),
-        allow(dead_code, reason = "called by Debian package transaction lanes")
-    )]
     pub(crate) fn inc(&self, delta: u64) {
         let bar_guard = lock_bar(&self.inner);
         if let Some(bar) = bar_guard.as_ref() {
@@ -277,10 +268,6 @@ impl ProgressTask {
 
     /// Clear the lane without printing a durable result line, for callers that
     /// report the outcome through their own summary lines.
-    #[cfg_attr(
-        not(any(feature = "arch", feature = "debian-pure")),
-        allow(dead_code, reason = "called by Arch and Debian package transaction lanes")
-    )]
     pub(crate) fn clear(&self) {
         let taken = lock_bar(&self.inner).take();
         if let Some(bar) = taken {

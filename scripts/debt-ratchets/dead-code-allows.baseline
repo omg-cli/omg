@@ -1,6 +1,6 @@
-2 = src/cli/progress.rs
 1 = src/cli/commands.rs
 1 = src/cli/modern_ui.rs
+1 = src/cli/progress.rs
 1 = src/daemon/handlers.rs
 1 = src/package_managers/types.rs
 1 = src/runtimes/common.rs

@@ -1134,7 +1134,17 @@ pub(crate) fn eval_sourced_file(
 /// Whether `shell` resolves to an executable on `PATH` (checked without spawning it).
 #[cfg(unix)]
 fn which_shell(name: &str) -> bool {
-    which::which(name).is_ok()
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_env).any(|dir| {
+        let candidate = dir.join(name);
+        candidate
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Parse NUL-separated `KEY=value` records from `env -0` output. Records

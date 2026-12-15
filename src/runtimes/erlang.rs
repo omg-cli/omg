@@ -359,7 +359,7 @@ impl ErlangManager {
     /// Resolve one publisher entry (canonical version + checksum) for a requested version.
     /// Accepts both exact matches and trailing-`.0` aliases (`28.2.0` ↔ `28.2`) so
     /// checksum lookup and tarball URL construction always refer to the same row.
-    async fn release_entry_for_version(&self, version: &str) -> Result<ErlangVersion> {
+    async fn release_entry_for_version(&self, version: &str) -> Result<OtpVersion> {
         let available = self.list_available().await?;
         let target_upstream = upstream_version(version);
         available

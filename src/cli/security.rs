@@ -1543,7 +1543,7 @@ pub async fn export_compliance(
                 .generate_system_sbom_with_audit()
                 .await
                 .context("Failed to generate compliance scan and SBOM")?;
-            let vuln_count: usize = scan.vulnerabilities.values().map(Vec::len).sum();
+            let vuln_count: usize = scan.vulnerabilities.iter().map(|(_, v)| v.len()).sum();
             crate::core::usage::track_vulnerabilities_found(vuln_count as u64);
             let json = serde_json::to_string_pretty(&scan)?;
             let scan_path = output_dir.join(format!("vulnerability-scan-{timestamp}.json"));

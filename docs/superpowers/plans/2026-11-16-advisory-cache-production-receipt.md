@@ -1,6 +1,6 @@
 # Advisory cache production verification
 
-The [original plan](https://github.com/omg-cli/omg/blob/592abbe96c72559f033c000be7f51cc503cfc957/docs/superpowers/plans/2026-11-16-advisory-cache.md) and [execution ledger](https://github.com/omg-cli/omg/blob/592abbe96c72559f033c000be7f51cc503cfc957/docs/superpowers/plans/2026-11-16-advisory-cache-ledger.md) record the design decisions behind this receipt. The [pagination tests](../../../services/advisories/test/recent.test.ts) and [Worker cache tests](../../../services/advisories/test/cache-worker.test.ts) own the executable checks.
+The [original plan](https://github.com/omg-cli/omg/blob/592abbe96c72559f033c000be7f51cc503cfc957/docs/superpowers/plans/2026-11-16-advisory-cache.md) and [execution ledger](https://github.com/omg-cli/omg/blob/592abbe96c72559f033c000be7f51cc503cfc957/docs/superpowers/plans/2026-11-16-advisory-cache-ledger.md) record the design decisions behind this receipt. The historical pagination and Worker cache tests (`services/advisories/test/recent.test.ts` and `services/advisories/test/cache-worker.test.ts`) were retired in `#1205` after the CVE service cutover.
 
 Verified on 2026-11-16 against the existing OMG account, Worker, D1 database and private R2 bucket. The user supplied current active-credit evidence and explicitly confirmed Workers, D1 and R2 eligibility; no billing credential was needed. Financial account details remain outside Git.
 
