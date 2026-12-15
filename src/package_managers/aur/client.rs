@@ -623,12 +623,13 @@ struct AurDependencyPlan {
     package_outputs: Vec<String>,
 }
 
-fn verify_built_aur_dependency(target: &AurTarget, archives: &[PathBuf]) -> Result<()> {
+fn verify_built_aur_dependency(target: &AurTarget, built: &BuiltPackages) -> Result<()> {
     use crate::package_managers::types::dependency_version_satisfies;
 
-    let built_identities: Vec<(String, String)> = archives
+    let built_identities: Vec<(String, String)> = built
+        .archives
         .iter()
-        .filter_map(|path| AurClient::pkg_name_and_version_from_archive(path))
+        .filter_map(|snapshot| AurClient::pkg_name_and_version_from_archive(&snapshot.path()))
         .collect();
     for relation in &target.relations {
         let req_name = dependency_name(relation);
@@ -2823,7 +2824,7 @@ impl AurClient {
                 continue;
             }
             let filename = entry.file_name().to_string_lossy().into_owned();
-            if archive_reader::is_supported_package_archive_filename(&filename)
+            if super::archive_reader::is_supported_package_archive_filename(&filename)
                 && expected_names.iter().any(|name| {
                     filename.starts_with(name) && filename.chars().nth(name.len()) == Some('-')
                 })
@@ -3570,9 +3571,10 @@ impl AurClient {
         for dependency in other_dependencies {
             let name = dependency_name(&dependency);
             if let Some(pkg_info) = self.info(name).await? {
+                let pkg_ver = pkg_info.version.version_string();
                 if !crate::package_managers::types::dependency_version_satisfies(
                     &dependency,
-                    &pkg_info.version,
+                    &pkg_ver,
                 ) {
                     unresolved.push(dependency);
                     continue;
@@ -11199,7 +11201,12 @@ finally:
             std::fs::write(fixture.directory.path().join(".SRCINFO"), "pkgbase = demo\npkgver = 1\npkgrel = 1\narch = any\npkgname = demo\ndepends = aur-helper\n")?;
             let plan = client.aur_dependency_plan(&ReviewedSource::capture(fixture.directory.path())?, "demo", &["demo".to_owned()]).await?;
             assert!(plan.official_dependencies.is_empty());
-            assert_eq!(plan.aur_dependencies, ["aur-helper"]);
+            let aur_names: Vec<&str> = plan
+                .aur_dependencies
+                .iter()
+                .map(|target| target.name.as_str())
+                .collect();
+            assert_eq!(aur_names, ["aur-helper"]);
             std::fs::write(fixture.directory.path().join(".SRCINFO"), "pkgbase = demo\npkgver = 1\npkgrel = 1\narch = any\npkgname = demo\ndepends = helper<2\ndepends = helper>=2\n")?;
             client.aur_dependency_plan(&ReviewedSource::capture(fixture.directory.path())?, "demo", &["demo".to_owned()]).await
                 .expect_err("contradictory constraints must fail closed before installation");

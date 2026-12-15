@@ -1,5 +1,7 @@
 use semver::Version;
 
+use crate::core::env::distro::Distro;
+
 use super::*;
 
 #[cfg(unix)]

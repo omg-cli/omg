@@ -1752,9 +1752,16 @@ mod tests {
             .expect("isolated fast-status state"),
         );
         let index = state.index_snapshot();
-        write_fast_status_async(status, path.clone(), Arc::clone(&state), Arc::clone(&index))
-            .await
-            .expect("write fast status");
+        let cache_gen = state.cache_generation();
+        write_fast_status_async(
+            status,
+            path.clone(),
+            Arc::clone(&state),
+            Arc::clone(&index),
+            cache_gen,
+        )
+        .await
+        .expect("write fast status");
 
         let persisted =
             crate::core::fast_status::FastStatus::read_from_file(&path).expect("read fast status");
@@ -1775,15 +1782,16 @@ mod tests {
         );
         refresh();
         assert!(
-            !write_fast_status_async(status, path.clone(), Arc::clone(&state), index)
+            !write_fast_status_async(status, path.clone(), Arc::clone(&state), index, cache_gen)
                 .await
                 .expect("check stale writer")
         );
         assert!(!path.exists(), "stale writer recreated the fast status");
         let fresh = crate::core::fast_status::FastStatus::new(11, 4, 1, 3);
         let index = state.index_snapshot();
+        let fresh_gen = state.cache_generation();
         assert!(
-            write_fast_status_async(fresh, path.clone(), Arc::clone(&state), index)
+            write_fast_status_async(fresh, path.clone(), Arc::clone(&state), index, fresh_gen)
                 .await
                 .expect("publish new catalog counts")
         );

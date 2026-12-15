@@ -181,6 +181,7 @@ mod tests {
         let worker = AlpmWorker {
             tx: Some(tx),
             thread: Some(thread),
+            shutdown: Arc::new(AtomicBool::new(false)),
         };
 
         drop(worker);

@@ -40,7 +40,10 @@ EXCLUDE_PARTS = frozenset({
     '.git', '.pi', '.pytest_cache', '__pycache__', 'node_modules', 'target',
     'vendor',
 })
-EXCLUDE_FILES = frozenset({'docs/changelog.md'})
+EXCLUDE_FILES = frozenset({
+    'docs/changelog.md',
+    'docs/benchmarks/agent-instruction-inventory-2026-12-04.tsv',
+})
 ALLOWED_SUFFIXES = frozenset({
     '.bash', '.cfg', '.cjs', '.conf', '.cts', '.js', '.json', '.jsx', '.md',
     '.mjs', '.mts', '.py', '.rs', '.sh', '.toml', '.ts', '.tsv', '.tsx',
