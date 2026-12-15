@@ -389,10 +389,10 @@ mod tests {
     fn current_version_is_none_in_empty_dir() {
         let dir = tempfile::tempdir().unwrap();
         let manager = ZigManager {
-            security: super::security::RuntimeSecurity::default(),
+            security: super::super::security::RuntimeSecurity::default(),
             versions_dir: dir.path().to_path_buf(),
             client: download_client(),
-            publisher_key: ZIG_MINISIGN_PUBLIC_KEY,
+            publisher_key: FIXTURE_KEY,
         };
         assert_eq!(manager.current_version(), None);
     }
