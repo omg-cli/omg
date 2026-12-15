@@ -4,7 +4,13 @@ import type * as Workers from "@cloudflare/workers-types/index.ts";
 import { PayloadTooLarge, readRequestBytes } from "./request-body";
 import { reviewRecords } from "./review-records";
 import { diagnosticsHttp } from "./diagnostics-http";
-import { receiveSentry, sentryRecords, type SentryBindings } from "./sentry-intake";
+import {
+    receiveSentry,
+    sentryRecords,
+    type BucketListOptions,
+    type BucketListResult,
+    type SentryBindings,
+} from "./sentry-intake";
 import { cloudCiChecks, planIdentity } from "../runner/plan.mjs";
 import { testAuditReportNames } from "../runner/test-audit.mjs";
 import {
@@ -46,11 +52,7 @@ type HttpBindings = Omit<SentryBindings, "BACKUP_BUCKET"> & {
     };
     BACKUP_BUCKET: {
         delete?(key: string): Promise<void>;
-        list?(options: {
-            prefix: string;
-            limit: number;
-            cursor?: string;
-        }): Promise<{ objects: { key: string }[]; truncated: boolean; cursor?: string }>;
+        list?(options: BucketListOptions): Promise<BucketListResult>;
         get(key: string): Promise<{ text(): Promise<string>; body: Workers.BodyInit; etag?: string } | null>;
         put(key: string, value: string, options?: R2PutOptions): Promise<object | null>;
     };
@@ -254,7 +256,7 @@ async function routeCi(request: Request, env: HttpBindings): Promise<Response> {
     if (!receipt)
         return json(
             { id, status: state.status, error: "Receipt unavailable" },
-            terminalSuccess(state.status) ? 502 : 202,
+            ["complete", "errored", "terminated"].includes(state.status) ? 502 : 202,
         );
 
     if (suffix === "evidence") {

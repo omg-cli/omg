@@ -14,7 +14,8 @@ const requiredChecks = [
     "Instrumented coverage tests",
     "Generate Coverage Report",
     "Orchestration tests, types and dry builds",
-    "QEMU behavioral verification / QEMU matrix result",
+    "QEMU behavioral verification (non-Fedora) / QEMU matrix result",
+    "QEMU behavioral verification (Fedora) / QEMU matrix result",
 ];
 
 const sha40 = /^[a-f0-9]{40}$/;

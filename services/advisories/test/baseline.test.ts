@@ -1,3 +1,4 @@
+import { object, string, type Json, type JsonObject } from "../src/domain";
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
@@ -55,7 +56,7 @@ function setup() {
     return { db, store, objects };
 }
 
-function request(path: string, body: unknown, token: string) {
+function request(path: string, body: Json, token: string) {
     return new Request(`https://advisories.example${path}`, {
         method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -68,9 +69,8 @@ async function binding(store: Store) {
     }, ingestToken), store, ingestToken, now);
 
     expect(started.status).toBe(200);
-    const value: unknown = await started.json();
-
-    if (!value || typeof value !== "object" || !("session_id" in value)) throw new Error("missing test baseline session");
+    const value = object(await started.json());
+    string(value.session_id);
 
     return value;
 }
@@ -84,7 +84,7 @@ async function publisherFetcher() {
     const calls: string[] = [];
     const entry = (path: string, type: "tree" | "blob", sha: string) => ({ path, type, sha, mode: type === "tree" ? "040000" : "100644" });
 
-    const payloads = new Map<string, unknown>([
+    const payloads = new Map<string, Json>([
         ["/repos/CVEProject/cvelistV5/releases/tags/cve_2026-11-13_0000Z", { tag_name: "cve_2026-11-13_0000Z", assets: [{
             name: "2026-11-13_all_CVEs_at_midnight.zip.zip", digest: `sha256:${archiveDigest}`, size: 100,
         }] }],
@@ -132,18 +132,18 @@ test("authenticated publisher proof enumerates official nonrecursive Git members
     } finally { fixture.db.close(); }
 });
 
-async function verify(store: Store, baseline: object, fetcher: Fetcher, changes: Record<string, unknown> = {}) {
+async function verify(store: Store, baseline: JsonObject, fetcher: Fetcher, changes: JsonObject = {}) {
     return handle(request("/internal/baseline/verify", { ...baseline,
         release_tag: "cve_2026-11-13_0000Z", asset: "2026-11-13_all_CVEs_at_midnight.zip.zip",
         github_token: githubToken, ...changes,
     }, refreshToken), store, ingestToken, now, fetcher, refreshToken);
 }
 
-async function ingest(store: Store, baseline: object, payload = raw) {
+async function ingest(store: Store, baseline: JsonObject, payload = raw) {
     return handle(request("/internal/ingest", { source: "cve", baseline, records: [payload] }, ingestToken), store, ingestToken, now);
 }
 
-async function finish(fixture: ReturnType<typeof setup>, baseline: object) {
+async function finish(fixture: ReturnType<typeof setup>, baseline: JsonObject) {
     fixture.db.query("UPDATE source_checkpoint SET complete=1,error=NULL,checked_at=?,cursor=? WHERE source='cve'").run(now, JSON.stringify({event:now,offset:0}));
 
     return handle(request("/internal/baseline", { ...baseline, baseline_at: "2026-11-13T00:00:00.000Z", finished_at: now, accepted: 1, exhausted: true }, ingestToken), fixture.store, ingestToken, now);

@@ -14,9 +14,18 @@ fn bench_explicit(c: &mut Criterion) {
     let mut group = c.benchmark_group("explicit");
     group.measurement_time(std::time::Duration::from_secs(10));
 
+    let baseline_explicit = package_managers::list_explicit_fast()
+        .expect("list_explicit_fast must succeed before benchmarking");
+    assert!(
+        !baseline_explicit.is_empty(),
+        "list_explicit_fast should return installed packages in benchmark environment"
+    );
+
     group.bench_function("list_explicit_fast", |b| {
         b.iter(|| {
-            let _ = std::hint::black_box(package_managers::list_explicit_fast());
+            let packages = package_managers::list_explicit_fast()
+                .expect("list_explicit_fast failed during benchmark");
+            std::hint::black_box(packages);
         });
     });
 
@@ -37,14 +46,22 @@ fn bench_unified_search(c: &mut Criterion) {
     let search_terms = vec!["rust", "python", "vim"];
 
     for term in search_terms {
+        let baseline = package_managers::search_sync(term).unwrap_or_else(|e| {
+            panic!("search_sync({term:?}) must succeed before benchmarking: {e}")
+        });
+        assert!(
+            !baseline.is_empty(),
+            "search_sync({term:?}) should return at least one result"
+        );
+
         group.bench_with_input(
             criterion::BenchmarkId::new("search_sync", term),
             &term,
             |b, &term| {
                 b.iter(|| {
-                    let _ = std::hint::black_box(package_managers::search_sync(
-                        std::hint::black_box(term),
-                    ));
+                    let results = package_managers::search_sync(std::hint::black_box(term))
+                        .expect("search_sync failed during benchmark");
+                    std::hint::black_box(results);
                 });
             },
         );

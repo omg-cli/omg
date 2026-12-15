@@ -7,13 +7,8 @@ import {
   retainSandboxEvidence,
   retainUnitReport,
   runIdPattern,
+  type SandboxEvidenceMetadata,
 } from "./unit-report-retention";
-
-type RunnerMetadata = {
-  reportRunId?: string;
-  diagnosticRunId?: string;
-  leafStep?: string;
-};
 
 const metadataKey = "omg:runner-metadata";
 
@@ -99,7 +94,7 @@ export class CiSandbox extends NativeCiSandbox {
           (diagnosticRunId && runIdPattern.test(diagnosticRunId) ? diagnosticRunId : undefined)
         : undefined;
 
-    await this.ctx.storage.put<RunnerMetadata>(metadataKey, {
+    await this.ctx.storage.put<SandboxEvidenceMetadata>(metadataKey, {
       reportRunId,
       leafStep: env?.OMG_CI_LEAF_STEP,
       diagnosticRunId,
@@ -169,7 +164,7 @@ export class CiSandbox extends NativeCiSandbox {
     const localBucket = backupTransferMode(this.env) === "binding-rpc" ? true : options.localBucket;
 
     return this.trace("backup", async () => {
-      const metadata = await this.ctx.storage.get<RunnerMetadata>(metadataKey);
+      const metadata = await this.ctx.storage.get<SandboxEvidenceMetadata>(metadataKey);
 
       return super.createBackup({ ...options, localBucket, ...leafSnapshotOptions(metadata?.leafStep) });
     });
@@ -203,7 +198,7 @@ export class CiSandbox extends NativeCiSandbox {
   override async alarm(...args: Parameters<NativeCiSandbox["alarm"]>) {
     try {
       await releaseTerminalOwner({
-        readOwner: async () => (await this.ctx.storage.get<RunnerMetadata>(metadataKey))?.diagnosticRunId,
+        readOwner: async () => (await this.ctx.storage.get<SandboxEvidenceMetadata>(metadataKey))?.diagnosticRunId,
         lookup: async (owner) => {
           const instance = await this.env.CI_WORKFLOW.get(owner);
           const status = await instance.status();
@@ -217,7 +212,7 @@ export class CiSandbox extends NativeCiSandbox {
           this.cleanupOwner = undefined;
         },
         retain: async (owner) => {
-          const metadata = await this.ctx.storage.get<RunnerMetadata>(metadataKey);
+          const metadata = await this.ctx.storage.get<SandboxEvidenceMetadata>(metadataKey);
 
           if (metadata?.diagnosticRunId !== owner)
             return {
@@ -259,7 +254,7 @@ export class CiSandbox extends NativeCiSandbox {
     return this.trace("destroy", async () => {
       try {
         await this.ctx.storage.put(teardownKey, true);
-        const metadata = await this.ctx.storage.get<RunnerMetadata>(metadataKey);
+        const metadata = await this.ctx.storage.get<SandboxEvidenceMetadata>(metadataKey);
         const streams: { stream: string; status: string }[] = [];
 
         if (metadata?.diagnosticRunId && metadata.leafStep) {

@@ -70,7 +70,28 @@ function rustCode(source) {
     return result;
 }
 
-export function validateTestAuditProposal(proposal) {
+function hasParentCfgTestModule(testPath, readSource) {
+    if (!readSource) return false;
+    const match = /^(src(?:\/[A-Za-z0-9_-]+)*)\/([A-Za-z0-9_-]+)\.rs$/.exec(testPath);
+
+    if (!match) return false;
+    const [, dir, stem] = match;
+    const candidates = dir === "src" ? ["src/lib.rs"] : [`${dir}/mod.rs`, `${dir}.rs`];
+
+    const pattern = new RegExp(
+        `#\\s*\\[\\s*cfg\\s*\\(\\s*test\\s*\\)\\s*\\](?:\\s*#\\s*\\[[^\\]]*\\])*\\s*(?:pub(?:\\s*\\([^)]*\\))?\\s+)?mod\\s+${stem}\\s*;`,
+    );
+
+    for (const candidate of candidates) {
+        const parent = readSource(candidate);
+
+        if (isString(parent) && pattern.test(rustCode(parent))) return true;
+    }
+
+    return false;
+}
+
+export function validateTestAuditProposal(proposal, options = {}) {
     const { test, fault } = proposal;
 
     if (!["existing-test-strengthening", "existing-test-sensitivity"].includes(proposal.purpose) || proposal.repository !== "omg-cli/omg" ||
@@ -119,8 +140,12 @@ export function validateTestAuditProposal(proposal) {
 
     while (start >= 0 && end < code.length && depth) { if (code[end] === "{") depth++; else if (code[end] === "}") depth--; end++; }
 
+    const hasCfgTest =
+        /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/.test(code.slice(0, definitions[0].index)) ||
+        hasParentCfgTestModule(test.path, options.readSource);
+
     if (start < 0 || depth || position <= start || position >= end ||
-        (test.target === "lib" && !/#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/.test(code.slice(0, definitions[0].index))))
+        (test.target === "lib" && !hasCfgTest))
         throw new Error("Additional assertion must be inside the designated existing test body");
 
     return proposal;

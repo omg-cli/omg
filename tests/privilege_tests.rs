@@ -46,7 +46,7 @@ impl TestRunner {
     /// `OMG_DATA_DIR` / `OMG_CONFIG_DIR` / `OMG_CACHE_DIR`; the runner's own
     /// `OMG_TEST_MODE` / `OMG_DISABLE_DAEMON` defaults match the values this
     /// suite used to set by hand.
-    fn run(&self, args: &[&str]) -> TestResult {
+    fn run(&self, args: &[&str]) -> common::CommandResult {
         let owned: Vec<(String, String)> = self
             .env_vars
             .iter()
@@ -57,56 +57,13 @@ impl TestRunner {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        let result = common::run_omg_with_options(args, None, &refs);
-        TestResult {
-            success: result.success,
-            stdout: result.stdout,
-            stderr: result.stderr,
-            exit_code: result.exit_code,
-        }
+        common::run_omg_with_options(args, None, &refs)
     }
 }
 
 impl Default for TestRunner {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[derive(Debug)]
-struct TestResult {
-    success: bool,
-    stdout: String,
-    stderr: String,
-    exit_code: i32,
-}
-
-impl TestResult {
-    fn combined_output(&self) -> String {
-        format!("{}{}", self.stdout, self.stderr)
-    }
-
-    fn contains(&self, pattern: &str) -> bool {
-        self.combined_output().contains(pattern)
-    }
-
-    fn assert_success(&self) -> &Self {
-        assert!(
-            self.success,
-            "Command failed with exit code {}. Output:\n{}",
-            self.exit_code,
-            self.combined_output()
-        );
-        self
-    }
-
-    fn assert_failure(&self) -> &Self {
-        assert!(
-            !self.success,
-            "Command unexpectedly succeeded. Output:\n{}",
-            self.combined_output()
-        );
-        self
     }
 }
 

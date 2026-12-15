@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version_with_linked_binary,
-    begin_staged_install, complete_staged_install, download_with_progress, extract_tar_gz,
-    extract_tar_xz, extract_zip, fetch_github_releases, normalize_version, parse_sha256_digest,
+    begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
+    normalize_version, parse_sha256_digest,
     print_already_installed, print_installed, print_using, remove_file_best_effort,
     require_regular_file, validate_download_filename,
 };
@@ -584,8 +584,7 @@ impl GenericToolManager {
         let version_dir = self.versions_dir.join(version);
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         let staging = begin_staged_install(&self.versions_dir)?;
-        self.populate_staging(download_path, kind, staging.path())
-            .await?;
+        let staging = self.populate_staging(download_path, kind, staging).await?;
         let publisher = super::security::record_download(
             self.spec.name,
             version,
@@ -610,17 +609,17 @@ impl GenericToolManager {
         &self,
         download_path: &Path,
         kind: ArchiveKind,
-        staging: &Path,
-    ) -> Result<()> {
+        staging: tempfile::TempDir,
+    ) -> Result<tempfile::TempDir> {
         if kind == ArchiveKind::BareBinary {
-            let bin_dir = staging.join("bin");
+            let bin_dir = staging.path().join("bin");
             fs::create_dir_all(&bin_dir)?;
             let dest = bin_dir.join(self.spec.binary);
             fs::copy(download_path, &dest).with_context(|| {
                 format!("Failed to stage downloaded binary: {}", dest.display())
             })?;
             make_executable(&dest)?;
-            return Ok(());
+            return Ok(staging);
         }
         self.extract_and_link(download_path, kind, staging).await
     }
@@ -630,33 +629,39 @@ impl GenericToolManager {
         &self,
         download_path: &Path,
         kind: ArchiveKind,
-        staging: &Path,
-    ) -> Result<()> {
-        match kind {
-            ArchiveKind::TarGz => extract_tar_gz(download_path, staging, 0).await,
-            ArchiveKind::Zip => extract_zip(download_path, staging, 0).await,
-            ArchiveKind::TarXz => extract_tar_xz(download_path, staging, 0).await,
-            ArchiveKind::BareBinary => Ok(()),
-        }?;
-        let found = self.find_binary(staging).with_context(|| {
+        staging: tempfile::TempDir,
+    ) -> Result<tempfile::TempDir> {
+        let staging = match kind {
+            ArchiveKind::TarGz => {
+                super::common::extract_tar_gz_staged(download_path, staging, 0).await?
+            }
+            ArchiveKind::Zip => {
+                super::common::extract_zip_staged(download_path, staging, None, 0).await?
+            }
+            ArchiveKind::TarXz => {
+                super::common::extract_tar_xz_staged(download_path, staging, 0).await?
+            }
+            ArchiveKind::BareBinary => staging,
+        };
+        let found = self.find_binary(staging.path()).with_context(|| {
             format!(
                 "Installed {} archive but found no `{}` binary inside",
                 self.spec.name, self.spec.binary
             )
         })?;
         make_executable(&found)?;
-        let bin_dir = staging.join("bin");
+        let bin_dir = staging.path().join("bin");
         // The binary already lives exactly at `bin/<binary>`: nothing to do.
         if found.parent() == Some(bin_dir.as_path())
             && found.file_name().and_then(|name| name.to_str()) == Some(self.spec.binary)
         {
-            return Ok(());
+            return Ok(staging);
         }
         fs::create_dir_all(&bin_dir)?;
         let link = bin_dir.join(self.spec.binary);
         if link.exists() {
             require_regular_file(&link)?;
-            return Ok(());
+            return Ok(staging);
         }
         let target = pathdiff_relative(&found, &bin_dir);
         #[cfg(unix)]
@@ -671,7 +676,7 @@ impl GenericToolManager {
             let _ = target;
             anyhow::bail!("Registry tool installs are unsupported on this platform");
         }
-        Ok(())
+        Ok(staging)
     }
 
     /// Find the primary binary below `staging` (shallowest match wins).
@@ -1242,17 +1247,16 @@ mod tests {
         archive.start_file("lib/elixir/ebin/module.beam", options)?;
         archive.write_all(b"library")?;
         archive.finish()?;
-        let staging = dir.path().join("staging");
-        fs::create_dir(&staging)?;
+        let staging = tempfile::tempdir_in(dir.path())?;
         let mut manager = GenericToolManager::for_name("elixir").expect("registered");
         manager.versions_dir = dir.path().join("versions");
         assert!(manager.list_installed()?.is_empty());
-        manager
-            .populate_staging(&archive_path, ArchiveKind::Zip, &staging)
+        let staging = manager
+            .populate_staging(&archive_path, ArchiveKind::Zip, staging)
             .await?;
-        assert!(staging.join("bin/elixir").is_file());
+        assert!(staging.path().join("bin/elixir").is_file());
         assert_eq!(
-            fs::read(staging.join("lib/elixir/ebin/module.beam"))?,
+            fs::read(staging.path().join("lib/elixir/ebin/module.beam"))?,
             b"library"
         );
         Ok(())

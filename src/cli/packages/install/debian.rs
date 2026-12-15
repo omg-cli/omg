@@ -1,9 +1,57 @@
 use anyhow::{Context, Result};
 
 use crate::cli::{modern_ui, style};
-use crate::package_managers::get_package_manager;
+use crate::package_managers::{VersionDisplay, get_package_manager};
 
 use super::enforce_install_policy;
+
+/// Parse `Inst <name> [<old>] (<version> ... [<arch>])` lines from
+/// `apt-get -s install` into exact `SecurityPackage` coordinates covering
+/// both requested packages and their resolved transitive APT dependencies.
+pub(crate) fn parse_apt_simulation_inventory(
+    stdout: &str,
+) -> Vec<crate::package_managers::types::SecurityPackage> {
+    let mut inventory = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("Inst ") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some(raw_name) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let name = raw_name.split_once(':').map_or(raw_name, |(base, _)| base);
+        let Some((_, after_open)) = rest.split_once('(') else {
+            continue;
+        };
+        let Some(raw_version) = after_open.split_whitespace().next() else {
+            continue;
+        };
+        let version = raw_version.trim_end_matches(')');
+        if name.is_empty() || version.is_empty() {
+            continue;
+        }
+        let architecture = after_open
+            .rsplit_once('[')
+            .and_then(|(_, tail)| tail.split_once(']'))
+            .map(|(arch, _)| arch.trim().to_string())
+            .filter(|arch| !arch.is_empty());
+        if !seen.insert((name.to_string(), version.to_string(), architecture.clone())) {
+            continue;
+        }
+        inventory.push(crate::package_managers::types::SecurityPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            description: String::new(),
+            origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
+            architecture,
+            advisory_source: None,
+            licenses: Vec::new(),
+        });
+    }
+    inventory
+}
 
 pub async fn install(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
@@ -12,6 +60,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
         crate::core::security::SecurityPolicy::load_default().map_err(anyhow::Error::from)?;
     let vulnerability_scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
     let mut install_targets = Vec::with_capacity(packages.len());
+    let mut fallback_inventory = Vec::with_capacity(packages.len());
     for package in packages {
         if crate::core::security::is_local_debian_package_file(package) {
             policy.check_package(
@@ -58,22 +107,85 @@ pub async fn install(packages: &[String]) -> Result<()> {
             (info.name, info.version)
         };
         let (selected_name, selected_version) = selected;
-        enforce_install_policy(
-            &policy,
-            &vulnerability_scanner,
-            &selected_name,
-            &selected_version,
-            crate::package_managers::types::SecurityOrigin::DistributionPackage,
-            None,
-        )
-        .await?;
+        if crate::core::paths::test_mode() {
+            enforce_install_policy(
+                &policy,
+                &vulnerability_scanner,
+                &selected_name,
+                &selected_version,
+                crate::package_managers::types::SecurityOrigin::DistributionPackage,
+                None,
+            )
+            .await?;
+        } else {
+            fallback_inventory.push(crate::package_managers::types::SecurityPackage {
+                name: selected_name.clone(),
+                version: selected_version.version_string(),
+                description: String::new(),
+                origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
+                architecture: None,
+                advisory_source: None,
+                licenses: Vec::new(),
+            });
+        }
+        let pinned_name = if name.contains(':') {
+            name
+        } else {
+            selected_name.as_str()
+        };
         install_targets.push(
             if crate::core::paths::test_mode() || requested_version.is_some() {
                 package.clone()
             } else {
-                format!("{selected_name}={selected_version}")
+                format!("{pinned_name}={selected_version}")
             },
         );
+    }
+
+    if !crate::core::paths::test_mode() && !fallback_inventory.is_empty() {
+        if policy.advisory_requirement
+            == crate::core::security::policy::AdvisoryRequirement::FreshSnapshot
+        {
+            return Err(crate::core::security::PolicyError::PreparedAdmissionRequired.into());
+        }
+        let sim_targets = install_targets.clone();
+        let sim_output = tokio::task::spawn_blocking(move || {
+            crate::core::privilege::system_command("apt-get")
+                .and_then(|mut cmd| {
+                    cmd.args(["-s", "install", "--"])
+                        .args(&sim_targets)
+                        .output()
+                        .context("Failed to simulate APT install")
+                })
+        })
+        .await
+        .context("APT simulation task failed")?;
+        let mut gaps = Vec::new();
+        let inventory = match sim_output {
+            Ok(output) if output.status.success() => {
+                let parsed = parse_apt_simulation_inventory(&String::from_utf8_lossy(&output.stdout));
+                if parsed.is_empty() {
+                    fallback_inventory
+                } else {
+                    parsed
+                }
+            }
+            _ => {
+                gaps.push(
+                    "APT dependency simulation unavailable; transitive dependencies unreviewed"
+                        .to_string(),
+                );
+                fallback_inventory
+            }
+        };
+        let context = serde_json::to_string(&("apt-install", &install_targets))?;
+        let _review = crate::core::security::package_review::review_async(
+            &inventory,
+            &context,
+            &gaps,
+            &vulnerability_scanner,
+        )
+        .await?;
     }
 
     modern_ui::print_phase_header(
@@ -112,7 +224,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn install_dry_run(packages: &[String]) -> Result<()> {
+pub async fn install_dry_run(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     if crate::core::paths::test_mode() {
         return install_dry_run_fixture(packages);
@@ -120,11 +232,17 @@ pub fn install_dry_run(packages: &[String]) -> Result<()> {
 
     // Preview the same APT transaction that the live backend requests. The
     // index resolver cannot reproduce preferences, backports, or custom pins.
-    let output = crate::core::privilege::system_command("apt-get")?
-        .args(["-s", "install", "--"])
-        .args(packages)
-        .output()
-        .context("Failed to simulate APT install")?;
+    let sim_packages = packages.to_vec();
+    let output = tokio::task::spawn_blocking(move || {
+        crate::core::privilege::system_command("apt-get").and_then(|mut cmd| {
+            cmd.args(["-s", "install", "--"])
+                .args(&sim_packages)
+                .output()
+                .context("Failed to simulate APT install")
+        })
+    })
+    .await
+    .context("APT dry-run simulation task failed")??;
     if !output.status.success() {
         anyhow::bail!(
             "APT install simulation failed: {}",
@@ -224,4 +342,35 @@ fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
     println!();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_apt_simulation_inventory;
+    use crate::package_managers::types::SecurityOrigin;
+
+    #[test]
+    fn parse_apt_simulation_inventory_extracts_installs_upgrades_and_transitive_deps() {
+        let output = "\
+Reading package lists...
+Building dependency tree...
+Inst libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
+Inst libjq1:amd64 (1.7.1-3ubuntu0.24.04.3 Ubuntu:24.04/noble-security [amd64])
+Inst curl [7.81.0-1ubuntu1.13] (7.81.0-1ubuntu1.14 Ubuntu:22.04/jammy-security [amd64])
+Inst curl [7.81.0-1ubuntu1.13] (7.81.0-1ubuntu1.14 Ubuntu:22.04/jammy-security [amd64])
+Conf libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
+";
+        let inventory = parse_apt_simulation_inventory(output);
+        assert_eq!(inventory.len(), 3);
+        assert_eq!(inventory[0].name, "libonig5");
+        assert_eq!(inventory[0].version, "6.9.9-1build1");
+        assert_eq!(inventory[0].architecture.as_deref(), Some("amd64"));
+        assert_eq!(inventory[0].origin, SecurityOrigin::DistributionPackage);
+
+        assert_eq!(inventory[1].name, "libjq1");
+        assert_eq!(inventory[1].version, "1.7.1-3ubuntu0.24.04.3");
+
+        assert_eq!(inventory[2].name, "curl");
+        assert_eq!(inventory[2].version, "7.81.0-1ubuntu1.14");
+    }
 }

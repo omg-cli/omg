@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "target": "x86_64-unknown-linux-gnu",
+  "cwd": "/tmp/omg-r2-read-probe-v1",
+  "maxOutputBytes": 1048576,
+  "fields": [
+    "schemaVersion",
+    "recipeDigest",
+    "compilerIdentityDigest",
+    "target",
+    "cwd",
+    "sourceDigest",
+    "argumentsDigest",
+    "outputDigest",
+    "outputBytes",
+    "producerSourceSha",
+    "producerRunId",
+    "producerAttempt"
+  ],
+  "digestFields": [
+    "recipeDigest",
+    "compilerIdentityDigest",
+    "sourceDigest",
+    "argumentsDigest",
+    "outputDigest"
+  ]
+}

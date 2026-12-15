@@ -1,10 +1,11 @@
+import { z } from "zod";
 import { satisfies, valid, validRange, compare } from "semver";
 import { parseDocument } from "yaml";
 import { parse as parseToml } from "smol-toml";
 import { ZipReader, Uint8ArrayReader } from "@zip.js/zip.js/lib/zip-core-native.js";
 import { Requirement as RubyRequirement } from "@renovatebot/ruby-semver/dist/ruby/requirement.js";
 import { Version as RubyVersion } from "@renovatebot/ruby-semver/dist/ruby/version.js";
-import { boundedBody, cveId, cveUrl, date, decodeUtf8, isGitHubInstallationToken, object, parseCve, sha256, string } from "./domain";
+import { boundedBody, cveId, cveIdentifier, cveUrl, date, decodeUtf8, isGitHubInstallationToken, jsonValue, object, parseCve, sha256, string, type Json, type JsonObject } from "./domain";
 import { type Fetcher } from "./ingestion";
 import { type Store } from "./storage";
 
@@ -70,15 +71,33 @@ function identity(url: URL): RuntimeIdentity {
     return { runtime, vendor, version, os, arch };
 }
 
-function text(value: unknown, limit = 256): string {
-    return string(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").trim().slice(0, limit);
+const sourceText = z.string();
+
+const versionRequirement = sourceText.max(2048);
+
+const checkedUrl = sourceText.max(1024);
+
+const sourceAssetSize = z.number().min(1).max(SOURCE_BYTES);
+
+function optionalString(value: Json | undefined): string | undefined {
+    return sourceText.safeParse(value).data;
 }
 
-function safeUrl(value: unknown): string | null {
-    if (typeof value !== "string" || value.length > 1024 || /[\u0000-\u0020\u007f-\u009f]/.test(value)) return null;
+function cveAlias(value: Json): value is string {
+    return cveIdentifier.safeParse(value).success;
+}
+
+function text(value: Json | undefined, limit = 256): string {
+    return string(value).replace(/\p{Cc}|[\u202a-\u202e\u2066-\u2069]/gu, " ").trim().slice(0, limit);
+}
+
+function safeUrl(value: Json | undefined): string | null {
+    const checked = checkedUrl.safeParse(value);
+
+    if (!checked.success || /[ \p{Cc}]/u.test(checked.data)) return null;
 
     try {
-        const url = new URL(value);
+        const url = new URL(checked.data);
 
         if (url.protocol !== "https:" || url.username || url.password || url.port || !url.hostname.includes(".") ||
             /^(?:localhost|127\.|10\.|192\.168\.|169\.254\.|\[)/.test(url.hostname)) return null;
@@ -87,7 +106,7 @@ function safeUrl(value: unknown): string | null {
     } catch { return null; }
 }
 
-function findingId(value: unknown): string {
+function findingId(value: Json | undefined): string {
     const id = string(value);
 
     if (!/^(?:CVE-\d{4}-\d{4,19}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|GO-\d{4}-\d{4,8}|RUSTSEC-\d{4}-\d{4,8}|PSF-\d{4}-\d{1,8}|NODE-CORE-\d{1,9}|RUBY-CORE-[A-Za-z0-9._-]{1,100}|DOTNET-SECURITY-[A-Za-z0-9.+_-]{1,80}|MAL-\d{4}-\d{1,10})$/.test(id))
@@ -108,15 +127,17 @@ function reference(id: string): string {
     return `https://osv.dev/vulnerability/${id}`;
 }
 
-function array(value: unknown, limit = 4096): unknown[] {
+function array(value: Json | undefined, limit = 4096): Json[] {
     if (!Array.isArray(value) || value.length > limit) throw new Error("invalid bounded source array");
 
     return value;
 }
 
-function semverMatch(version: string, requirement: unknown): boolean | null {
-    if (typeof requirement !== "string" || !requirement.trim() || requirement.length > 2048 || !valid(version)) return null;
-    const range = validRange(requirement);
+function semverMatch(version: string, requirement: Json | undefined): boolean | null {
+    const checked = versionRequirement.safeParse(requirement);
+
+    if (!checked.success || !checked.data.trim() || !valid(version)) return null;
+    const range = validRange(checked.data);
 
     return range === null ? null : satisfies(version, range, { includePrerelease: true });
 }
@@ -141,9 +162,21 @@ function numericCompare(a: string, b: string): number | null {
     return 0;
 }
 
-function numericRange(version: string, range: unknown): boolean | null {
-    if (typeof range !== "string" || range.length > 2048) return null;
-    const alternatives = range.split("||");
+function matchesComparison(operator: string, comparison: number): boolean {
+    switch (operator) {
+        case ">=": return comparison >= 0;
+        case "<=": return comparison <= 0;
+        case ">": return comparison > 0;
+        case "<": return comparison < 0;
+        default: return comparison === 0;
+    }
+}
+
+function numericRange(version: string, range: Json | undefined): boolean | null {
+    const checked = versionRequirement.safeParse(range);
+
+    if (!checked.success) return null;
+    const alternatives = checked.data.split("||");
 
     if (alternatives.length > 32) return null;
     let unknown = false;
@@ -166,7 +199,7 @@ function numericRange(version: string, range: unknown): boolean | null {
 
             const operator = match[1] ?? "=";
 
-            if (!(operator === ">=" ? compared >= 0 : operator === "<=" ? compared <= 0 : operator === ">" ? compared > 0 : operator === "<" ? compared < 0 : compared === 0)) matched = false;
+            if (!matchesComparison(operator, compared)) matched = false;
         }
 
         if (matched) return true;
@@ -180,17 +213,25 @@ class Assessment {
     readonly gaps = new Set<string>();
     readonly sources = new Map<string, SourceReceipt>();
     gap(value: string) { if (this.gaps.size < 64) this.gaps.add(value.slice(0, 1024)); }
-    add(idValue: unknown, summary: unknown, applicability: "applicable" | "possible", severity: unknown, urls: unknown[] = []) {
+    add(idValue: Json | undefined, summary: Json, applicability: "applicable" | "possible", severity: Json | undefined, urls: (Json | undefined)[] = []) {
         const id = findingId(idValue);
-        const accepted = [...new Set([reference(id), ...urls.map(safeUrl).filter((url): url is string => url !== null)])].slice(0, 4);
+
+        const accepted = [...new Set([reference(id), ...urls.flatMap(item => {
+            const url = safeUrl(item);
+
+            return url === null ? [] : [url];
+        })])].slice(0, 4);
+
         const previous = this.findings.get(id);
 
         if (!previous && this.findings.size >= MAX_FINDINGS) { this.gap("Advisory finding limit reached; coverage remains incomplete");
 
  return; }
 
+        const severityText = optionalString(severity);
+
         this.findings.set(id, { id, summary: text(summary), applicability: previous?.applicability === "applicable" ? "applicable" : applicability,
-            severity: typeof severity === "string" ? text(severity, 64) : previous?.severity ?? null,
+            severity: severityText === undefined ? previous?.severity ?? null : text(severityText, 64),
             urls: [...new Set([...(previous?.urls ?? []), ...accepted])].slice(0, 4) });
     }
     source(receipt: SourceReceipt) {
@@ -214,15 +255,22 @@ class Sources {
             !["raw.githubusercontent.com", "api.github.com", "codeload.github.com", "api.osv.dev", "builds.dotnet.microsoft.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].includes(parsed.hostname))
             throw new Error("unapproved runtime source origin");
 
-        return this.fetcher(url, { ...init, redirect: "manual", signal: this.signal,
-            headers: { "User-Agent": "omg-advisories/1.0", Accept: "application/json", ...(this.force ? { "Cache-Control": "no-cache" } : {}), ...init.headers } });
+        const headers = new Headers(init.headers);
+
+        if (!headers.has("User-Agent")) headers.set("User-Agent", "omg-advisories/1.0");
+
+        if (!headers.has("Accept")) headers.set("Accept", "application/json");
+
+        if (this.force && !headers.has("Cache-Control")) headers.set("Cache-Control", "no-cache");
+
+        return this.fetcher(url, { ...init, redirect: "manual", signal: this.signal, headers });
     }
-    async json(url: string, init?: RequestInit, limit = SOURCE_BYTES): Promise<unknown> {
+    async json(url: string, init?: RequestInit, limit = SOURCE_BYTES): Promise<Json> {
         const response = await this.response(url, init);
 
         if (response.status !== 200) throw this.failure(response, url);
 
-        return JSON.parse(await boundedBody(response.body, limit));
+        return jsonValue.parse(JSON.parse(await boundedBody(response.body, limit)));
     }
     failure(response: Response, url: string): Error {
         void response.body?.cancel().catch(() => undefined);
@@ -308,7 +356,7 @@ class Sources {
                 if (this.credential && incoming.raw.includes(this.credential)) throw new Error("source reflected a refresh credential");
                 JSON.parse(incoming.raw);
 
-                if (incoming.revision !== null && (incoming.revision.length > 256 || /[\u0000-\u001f\u007f]/.test(incoming.revision))) throw new Error("invalid source revision");
+                if (incoming.revision !== null && (incoming.revision.length > 256 || Array.from(incoming.revision).some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127))) throw new Error("invalid source revision");
             } catch (error) {
                 const message = error instanceof Error ? error.message : "unknown source failure";
                 const reason = text(this.credential ? message.replaceAll(this.credential, "[redacted]") : message, 160);
@@ -340,7 +388,7 @@ class Sources {
             return use({ raw: incoming.raw, receipt: { name, url, revision: incoming.revision, payload_sha256: hash, checked_at: this.now, complete: incoming.complete } });
         } finally { await this.store.release(lease, owner); }
     }
-    jsonSource(key: string, name: string, url: string, validate?: (value: unknown) => void) {
+    jsonSource(key: string, name: string, url: string, validate?: (value: Json) => void) {
         return this.read(key, name, url, async (previous) => {
             const response = await this.response(url, { headers: previous?.revision ? { "If-None-Match": previous.revision } : {} });
 
@@ -349,7 +397,7 @@ class Sources {
             if (response.status !== 200) throw this.failure(response, url);
 
             const raw = await boundedBody(response.body, SOURCE_BYTES);
-            const payload: unknown = JSON.parse(raw);
+            const payload = jsonValue.parse(JSON.parse(raw));
             validate?.(payload);
 
             return { raw, revision: response.headers.get("etag"), complete: true };
@@ -485,27 +533,26 @@ async function node(identity: RuntimeIdentity, sources: Sources, result: Assessm
     }
 }
 
-function osvSnapshot(rows: unknown[]): string {
-    // OSV can reorder object keys between otherwise identical responses.
-    // Keep every field and array position in the owned evidence snapshot.
-    return JSON.stringify(rows, (_key: string, value: unknown) => {
-        if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
-        const row = object(value);
+function canonicalOsvValue(value: Json): Json {
+    if (Array.isArray(value)) return value.map(canonicalOsvValue);
 
-        return Object.fromEntries(Object.keys(row).sort().map((key) => [key, row[key]]));
-    });
+    if (!(value instanceof Object)) return value;
+
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalOsvValue(value[key]!)]));
 }
+
+type OsvQuery = { package: { ecosystem: string; name: string }; version: string; page_token?: string };
 
 async function osv(identity: RuntimeIdentity, sources: Sources, result: Assessment, ecosystem: string, packageName: string) {
     const url = "https://api.osv.dev/v1/query";
 
     const loaded = await sources.read(`osv:${ecosystem}:${packageName}:${identity.version}`, `OSV ${ecosystem} ${packageName}`, url, async () => {
         let token: string | null = null;
-        const tokens = new Set<string>(), ids = new Set<string>(), rows: unknown[] = [];
+        const tokens = new Set<string>(), ids = new Set<string>(), rows: JsonObject[] = [];
         let bytes = 2;
 
         for (let page = 0; page < 20; page++) {
-            const body: { package: { ecosystem: string; name: string }; version: string; page_token?: string } = { package: { ecosystem, name: packageName }, version: identity.version };
+            const body: OsvQuery = { package: { ecosystem, name: packageName }, version: identity.version };
 
             if (token !== null) body.page_token = token;
             const response = object(await sources.json(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
@@ -520,7 +567,7 @@ async function osv(identity: RuntimeIdentity, sources: Sources, result: Assessme
                 ids.add(id); rows.push(row);
             }
 
-            if (response.next_page_token === undefined || response.next_page_token === "") return { raw: osvSnapshot(rows.sort((a, b) => string(object(a).id).localeCompare(string(object(b).id)))), revision: null, complete: true };
+            if (response.next_page_token === undefined || response.next_page_token === "") return { raw: JSON.stringify(canonicalOsvValue(rows.sort((a, b) => string(a.id).localeCompare(string(b.id))))), revision: null, complete: true };
             token = string(response.next_page_token);
 
             if (token.length > 4096 || tokens.has(token)) throw new Error("invalid OSV pagination");
@@ -537,7 +584,7 @@ async function osv(identity: RuntimeIdentity, sources: Sources, result: Assessme
 
         if (row.withdrawn !== undefined && date(row.withdrawn) <= sources.now) continue;
         const aliases = row.aliases === undefined ? [] : array(row.aliases, 64);
-        const id = aliases.find((alias) => typeof alias === "string" && /^CVE-\d{4}-\d{4,19}$/.test(alias)) ?? row.id;
+        const id = aliases.find(cveAlias) ?? row.id;
         const refs = row.references === undefined ? [] : array(row.references, 128).map((ref) => object(ref).url);
         const specific = row.database_specific === undefined ? {} : object(row.database_specific);
         result.add(id, row.summary ?? "Published vulnerability affecting this exact runtime version", "applicable", specific.severity, refs);
@@ -548,7 +595,7 @@ async function github(identity: RuntimeIdentity, sources: Sources, result: Asses
     const url = `https://api.github.com/repos/${repo}/security-advisories`;
 
     const loaded = await sources.read(`ghsa:${repo}`, `${repo} publisher advisories`, url, async () => {
-        const rows: unknown[] = [], ids = new Set<string>();
+        const rows: JsonObject[] = [], ids = new Set<string>();
         let bytes = 2;
 
         for (let page = 1; page <= 20; page++) {
@@ -595,7 +642,7 @@ async function github(identity: RuntimeIdentity, sources: Sources, result: Asses
 
             const assessedVersion = componentVersion ?? identity.version;
             let match = identity.runtime === "erlang" ? numericRange(assessedVersion, entry.vulnerable_version_range) : semverMatch(assessedVersion, entry.vulnerable_version_range);
-            const fixes = typeof entry.patched_versions === "string" ? entry.patched_versions.split(",").map((item) => item.trim()).filter(Boolean) : [];
+            const fixes = optionalString(entry.patched_versions)?.split(",").map((item) => item.trim()).filter(Boolean) ?? [];
 
             if (identity.runtime === "erlang") {
                 const version = numeric(assessedVersion);
@@ -612,7 +659,7 @@ async function github(identity: RuntimeIdentity, sources: Sources, result: Asses
                 const selected = numeric(identity.version), parsedFixes = fixes.map(numeric);
                 const same = parsedFixes.some((fix) => fix && selected && fix[0] === selected[0] && fix[1] === selected[1]);
 
-                const hasSameBranchEntry = entries.some((other) => typeof other.patched_versions === "string" && other.patched_versions.split(",").some((fix) => { const parts = numeric(fix.trim());
+                const hasSameBranchEntry = entries.some((other) => optionalString(other.patched_versions)?.split(",").some((fix) => { const parts = numeric(fix.trim());
 
  return parts && selected && parts[0] === selected[0] && parts[1] === selected[1]; }));
 
@@ -630,14 +677,16 @@ async function github(identity: RuntimeIdentity, sources: Sources, result: Asses
     }
 }
 
-function rubyMatch(version: string, requirement: unknown): boolean | null {
-    if (typeof requirement !== "string" || !requirement.trim() || requirement.length > 2048 || requirement.split(",").length > 16) return null;
+function rubyMatch(version: string, requirement: Json | undefined): boolean | null {
+    const checked = versionRequirement.safeParse(requirement);
 
-    try { return new RubyRequirement(...requirement.split(",")).isSatisfiedBy(new RubyVersion(version)); }
+    if (!checked.success || !checked.data.trim() || checked.data.split(",").length > 16) return null;
+
+    try { return new RubyRequirement(...checked.data.split(",")).isSatisfiedBy(new RubyVersion(version)); }
     catch { return null; }
 }
 
-function versionLists(version: string, value: unknown, ruby = false): { matched: boolean; unsupported: boolean } {
+function versionLists(version: string, value: Json | undefined, ruby = false) {
     let matched = false, unsupported = false;
 
     for (const requirement of value === undefined ? [] : array(value, 64)) {
@@ -717,17 +766,19 @@ async function rust(identity: RuntimeIdentity, sources: Sources, result: Assessm
         const uncertain = patched.unsupported || unaffected.unsupported;
 
         if (uncertain) result.gap("Rust toolchain component has an unsupported release range");
-        result.add(advisory.id, heading, uncertain ? "possible" : "applicable", typeof advisory.cvss === "string" ? advisory.cvss : null, [advisory.url, loaded.receipt.url]);
+        result.add(advisory.id, heading, uncertain ? "possible" : "applicable", optionalString(advisory.cvss) ?? null, [advisory.url, loaded.receipt.url]);
     }
 
     result.gap("RustSec toolchain component records are supplemental; complete compiler and bundled-tool applicability is not established by this source");
 }
 
-type CveState = "affected" | "unaffected" | "unknown";
+const cveStatus = z.enum(["affected", "unaffected", "unknown"]).catch("unknown");
+
+type CveState = z.infer<typeof cveStatus>;
 
 type DotnetComponents = { sdk: string; runtime: string; aspnet: string | null };
 
-function cveState(payload: unknown, selected: RuntimeIdentity, dotnet?: DotnetComponents): CveState {
+function cveState(payload: Json, selected: RuntimeIdentity, dotnet?: DotnetComponents): CveState {
     const parsed = parseCve(JSON.stringify(payload));
 
     if (parsed.state === "REJECTED") return "unaffected";
@@ -739,13 +790,12 @@ function cveState(payload: unknown, selected: RuntimeIdentity, dotnet?: DotnetCo
 
     for (const item of rows) {
         const row = object(item);
-        const vendor = typeof row.vendor === "string" ? row.vendor.toLowerCase() : "";
-        const product = typeof row.product === "string" ? row.product.toLowerCase() : "";
+        const vendor = optionalString(row.vendor)?.toLowerCase() ?? "";
+        const product = optionalString(row.product)?.toLowerCase() ?? "";
 
         const productMatches = selected.runtime === "python"
             ? ["python software foundation", "psf", "python"].includes(vendor) && ["python", "cpython"].includes(product)
-            : selected.runtime === "dotnet" ? vendor === "microsoft" && /^(?:\.net|\.net core|asp\.net core|asp\.net|microsoft \.net)/.test(product)
-                : false;
+            : selected.runtime === "dotnet" && vendor === "microsoft" && /^(?:\.net|\.net core|asp\.net core|asp\.net|microsoft \.net)/.test(product);
 
         if (!productMatches) continue;
         matchedProduct = true;
@@ -753,7 +803,7 @@ function cveState(payload: unknown, selected: RuntimeIdentity, dotnet?: DotnetCo
 
         if (assessedVersion === null) { unknown = true; continue; }
 
-        let status: CveState = row.defaultStatus === "affected" ? "affected" : row.defaultStatus === "unaffected" ? "unaffected" : "unknown";
+        let status: CveState = cveStatus.parse(row.defaultStatus);
         let explicit: CveState | null = null;
 
         for (const versionValue of row.versions === undefined ? [] : array(row.versions, 256)) {
@@ -771,7 +821,7 @@ function cveState(payload: unknown, selected: RuntimeIdentity, dotnet?: DotnetCo
             if (matches === null) { unknown = true; continue; }
 
             if (!matches) continue;
-            let current: CveState = version.status === "affected" ? "affected" : version.status === "unaffected" ? "unaffected" : "unknown";
+            let current: CveState = cveStatus.parse(version.status);
             let previousChange: string | null = null;
 
             for (const changeValue of version.changes === undefined ? [] : array(version.changes, 256)) {
@@ -783,7 +833,7 @@ function cveState(payload: unknown, selected: RuntimeIdentity, dotnet?: DotnetCo
 
                 previousChange = at;
 
-                if (order >= 0) current = change.status === "affected" ? "affected" : change.status === "unaffected" ? "unaffected" : "unknown";
+                if (order >= 0) current = cveStatus.parse(change.status);
             }
 
             if (explicit !== null && explicit !== current) { unknown = true; current = "unknown"; }
@@ -802,12 +852,12 @@ function cveState(payload: unknown, selected: RuntimeIdentity, dotnet?: DotnetCo
 }
 
 async function cveRecords(sources: Sources, result: Assessment, ids: string[]) {
-    const allIds = [...new Set(ids.map(cveId))].sort();
+    const allIds = [...new Set(ids.map(value => cveId(value)))].sort();
     const chosen = allIds.slice(0, 512);
     const key = `cve5:${await sha256(chosen.join("\n"))}`;
 
     const loaded = await sources.read(key, "CVEProject vendor applicability records", "https://github.com/CVEProject/cvelistV5", async (previous) => {
-        const records: Record<string, unknown> = previous ? object(JSON.parse(previous.raw)) : {};
+        const records: JsonObject = previous ? object(JSON.parse(previous.raw)) : {};
         let bytes = new TextEncoder().encode(JSON.stringify(records)).length;
         let failures = allIds.length - chosen.length;
 
@@ -858,14 +908,14 @@ async function python(identity: RuntimeIdentity, sources: Sources, result: Asses
 
     if (!loaded) return;
     const records = array(JSON.parse(loaded.raw)).map((file) => object(JSON.parse(string(object(file).raw))));
-    const ids = records.flatMap((row) => row.aliases === undefined ? [] : array(row.aliases, 64).filter((id): id is string => typeof id === "string" && /^CVE-\d{4}-\d{4,19}$/.test(id)));
+    const ids = records.flatMap((row) => row.aliases === undefined ? [] : array(row.aliases, 64).filter(cveAlias));
     const cves = await cveRecords(sources, result, ids);
 
     for (const row of records) {
         if (row.withdrawn !== undefined && date(row.withdrawn) <= sources.now) continue;
         const aliases = row.aliases === undefined ? [] : array(row.aliases, 64);
         const refs = row.references === undefined ? [] : array(row.references, 128).map((value) => object(value).url);
-        const ids = aliases.filter((item): item is string => typeof item === "string" && /^CVE-\d{4}-\d{4,19}$/.test(item));
+        const ids = aliases.filter(cveAlias);
 
         for (const id of ids.length ? ids : [string(row.id)]) {
             const state = cves[id] !== undefined ? cveState(cves[id], identity) : "unknown";
@@ -950,7 +1000,7 @@ async function dotnet(identity: RuntimeIdentity, sources: Sources, result: Asses
     if (!valid(components.runtime) || (components.aspnet !== null && !valid(components.aspnet))) throw new Error("invalid .NET component release identity");
 
     const later = releases.filter((row) => {
-        if (typeof row["release-date"] === "string" && string(row["release-date"]) > sources.now.slice(0, 10)) { result.gap(".NET metadata includes a future release");
+        if ((optionalString(row["release-date"]) ?? "") > sources.now.slice(0, 10)) { result.gap(".NET metadata includes a future release");
 
  return false; }
 
@@ -989,7 +1039,7 @@ async function dotnet(identity: RuntimeIdentity, sources: Sources, result: Asses
 
     const cves = await cveRecords(sources, result, ids);
 
-    for (const id of [...new Set(ids)]) {
+    for (const id of new Set(ids)) {
         const state = cves[id] === undefined ? "unknown" : cveState(cves[id], identity, components);
 
         if (state === "unaffected") continue;
@@ -1018,8 +1068,9 @@ async function java(identity: RuntimeIdentity, sources: Sources, result: Assessm
 
         if (!asset) throw new Error("missing Temurin VDR asset");
         const digest = string(asset.digest).replace(/^sha256:/, "");
+        const size = sourceAssetSize.safeParse(asset.size);
 
-        if (!/^[a-f0-9]{64}$/.test(digest) || typeof asset.size !== "number" || asset.size < 1 || asset.size > SOURCE_BYTES) throw new Error("invalid Temurin VDR asset bounds or digest");
+        if (!/^[a-f0-9]{64}$/.test(digest) || !size.success) throw new Error("invalid Temurin VDR asset bounds or digest");
 
         if (previous?.revision === revision && await sha256(previous.raw) === digest) return { ...previous, complete: true };
         let next = string(asset.browser_download_url);
@@ -1043,7 +1094,7 @@ async function java(identity: RuntimeIdentity, sources: Sources, result: Assessm
             next = redirect.href;
         }
 
-        if (raw === null || new TextEncoder().encode(raw).length !== asset.size || await sha256(raw) !== digest) throw new Error("Temurin VDR bytes do not match the official asset");
+        if (raw === null || new TextEncoder().encode(raw).length !== size.data || await sha256(raw) !== digest) throw new Error("Temurin VDR bytes do not match the official asset");
 
         return { raw, revision, complete: true };
     });
@@ -1064,11 +1115,11 @@ async function java(identity: RuntimeIdentity, sources: Sources, result: Assessm
             if (target.ref !== "pkg:github/openjdk/jdk") { possible = true; continue; }
 
             for (const entry of target.versions === undefined ? [] : array(target.versions, 256)) {
-                const range = object(entry);
+                const range = optionalString(object(entry).range);
 
-                if (typeof range.range !== "string" || !range.range.startsWith("vers:generic/")) { possible = true; continue; }
+                if (!range?.startsWith("vers:generic/")) { possible = true; continue; }
 
-                const versions = range.range.slice("vers:generic/".length).split("|");
+                const versions = range.slice("vers:generic/".length).split("|");
 
                 if (versions.length > 128) throw new Error("Temurin VDR version list exceeds limit");
 
@@ -1095,8 +1146,7 @@ async function java(identity: RuntimeIdentity, sources: Sources, result: Assessm
     result.gap("Temurin VDR enumerates affected upstream releases; omitted builds, older branch versions and bundled components are not established as unaffected");
 }
 
-export async function refreshRuntime(input: unknown, store: Store, now: string, fetcher: Fetcher) {
-    const body = object(input);
+export async function refreshRuntime(body: JsonObject, store: Store, now: string, fetcher: Fetcher) {
 
     if (Object.keys(body).sort().join(",") !== "github_token,runtime") throw new Error("invalid runtime refresh fields");
     const runtime = runtimeName(string(body.runtime));

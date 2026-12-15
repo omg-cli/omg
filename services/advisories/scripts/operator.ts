@@ -1,23 +1,33 @@
-import { boundedBody, date, object } from "../src/domain";
+import { z } from "zod";
+import type { BaselineBinding as ServerBaselineBinding } from "../src/baseline";
+import { boundedBody, date, object, type Json } from "../src/domain";
 import type { ArchiveState } from "./archive";
 
-export type BaselineBinding = { digest:string; endpoint:string; instance_id:string; session_id:string };
+export type BaselineBinding = Omit<ServerBaselineBinding, "baseline_at">;
 
 export type Checkpoint = ArchiveState & { baseline:BaselineBinding };
 
 export type OperatorFetcher = (input:Parameters<typeof fetch>[0],init?:Parameters<typeof fetch>[1])=>ReturnType<typeof fetch>;
 
-export function baselineBinding(value:unknown, digest:string, endpoint:string):BaselineBinding {
-    const input=object(value);
+const publisherIdentity = z.string().regex(/^[a-f0-9]{40}$/);
 
-    if(input.digest!==digest || input.endpoint!==endpoint || !/^[a-f0-9]{64}$/.test(digest)
-        || typeof input.instance_id!=="string" || !/^[a-f0-9]{32}$/.test(input.instance_id)
-        || typeof input.session_id!=="string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(input.session_id)) throw new Error("invalid baseline binding");
+const baselineSession = z.object({
+    digest: z.string().regex(/^[a-f0-9]{64}$/),
+    endpoint: z.string(),
+    instance_id: z.string().regex(/^[a-f0-9]{32}$/),
+    session_id: z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/),
+});
+
+export function baselineBinding(value: Json, digest: string, endpoint: string): BaselineBinding {
+    const binding = baselineSession.safeParse(value);
+
+    if (!binding.success || binding.data.digest !== digest || binding.data.endpoint !== endpoint)
+        throw new Error("invalid baseline binding");
     const url=new URL(endpoint);
 
     if(url.protocol!=="https:" || url.origin!==endpoint) throw new Error("invalid baseline endpoint binding");
 
-    return {digest,endpoint,instance_id:input.instance_id,session_id:input.session_id};
+    return binding.data;
 }
 
 export function recoverCheckpoint(binding:BaselineBinding):Checkpoint {
@@ -26,18 +36,30 @@ export function recoverCheckpoint(binding:BaselineBinding):Checkpoint {
     return {digest:checked.digest,next_entry:0,accepted:0,exhausted:false,finished_at:null,baseline:checked};
 }
 
-export function readCheckpoint(value:unknown, binding:BaselineBinding):Checkpoint {
-    const saved=object(value), baseline=object(saved.baseline);
+const resumePosition = z.object({
+    next_entry: z.number().int().min(0).max(1_000_000),
+    accepted: z.number().int().min(0),
+    exhausted: z.boolean(),
+    finished_at: z.string().nullable(),
+});
 
-    if (saved.digest!==binding.digest || baseline.digest!==binding.digest || baseline.endpoint!==binding.endpoint || baseline.instance_id!==binding.instance_id || baseline.session_id!==binding.session_id)
+export function readCheckpoint(value: Json, binding: BaselineBinding): Checkpoint {
+    const saved = object(value);
+    const baseline = object(saved.baseline);
+
+    if (saved.digest !== binding.digest || baseline.digest !== binding.digest || baseline.endpoint !== binding.endpoint ||
+        baseline.instance_id !== binding.instance_id || baseline.session_id !== binding.session_id)
         throw new Error("invalid resume binding");
+    const position = resumePosition.safeParse(saved);
 
-    if (!Number.isSafeInteger(saved.next_entry) || !Number.isSafeInteger(saved.accepted)
-        || Number(saved.next_entry)<0 || Number(saved.next_entry)>1_000_000 || Number(saved.accepted)<0 || Number(saved.accepted)>Number(saved.next_entry)
-        || typeof saved.exhausted!=="boolean" || !(saved.finished_at===null || typeof saved.finished_at==="string")
-        || (saved.exhausted && (Number(saved.accepted)===0 || saved.finished_at===null)) || (!saved.exhausted && saved.finished_at!==null)) throw new Error("invalid resume position");
+    if (!position.success) throw new Error("invalid resume position");
+    const { next_entry, accepted, exhausted, finished_at } = position.data;
 
-    return {digest:binding.digest,next_entry:Number(saved.next_entry),accepted:Number(saved.accepted),exhausted:saved.exhausted,finished_at:saved.finished_at===null?null:date(saved.finished_at),baseline:baselineBinding(baseline,binding.digest,binding.endpoint)};
+    if (accepted > next_entry || (exhausted && (accepted === 0 || finished_at === null)) ||
+        (!exhausted && finished_at !== null)) throw new Error("invalid resume position");
+
+    return { digest: binding.digest, next_entry, accepted, exhausted, finished_at: finished_at === null ? null : date(finished_at),
+        baseline: baselineBinding(baseline, binding.digest, binding.endpoint) };
 }
 
 export async function operatorPost(options:{endpoint:URL;token:string;path:string;body:string;fetcher?:OperatorFetcher;sleep?:(ms:number)=>Promise<void>}) {
@@ -80,25 +102,35 @@ export async function operatorPost(options:{endpoint:URL;token:string;path:strin
     throw new Error("operator request failed; progress retained");
 }
 
-export function verifyIngestReply(value:unknown,expected:number):void {
+export function verifyIngestReply(value: Json,expected:number):void {
     if(object(value).accepted!==expected) throw new Error("ingest accepted count mismatch; progress retained");
 }
 
-export function proofProgress(value:unknown, expected:{digest:string;release_tag:string;asset:string}) {
-    const reply=object(value);
+const proofReceipt = z.object({
+    schema_version: z.literal(1),
+    phase: z.enum(["traversing", "reconciling", "awaiting_import", "awaiting_catchup", "verified"]),
+    expected_count: z.number().int().min(0).max(1_000_000),
+    verified_count: z.number().int().min(0),
+    pending_trees: z.number().int().min(0).max(1_000_000),
+    archive_verified: z.boolean(),
+});
 
-    if(reply.digest!==expected.digest || reply.release_tag!==expected.release_tag || reply.asset!==expected.asset
-        || typeof reply.commit_sha!=="string" || !/^[a-f0-9]{40}$/.test(reply.commit_sha)) throw new Error("baseline proof publisher binding mismatch");
-    const phase=reply.phase;
+export function proofProgress(value: Json, expected: { digest: string; release_tag: string; asset: string }) {
+    const reply = object(value);
+    const commit = publisherIdentity.safeParse(reply.commit_sha);
 
-    if(reply.schema_version!==1 || (phase!=="traversing" && phase!=="reconciling" && phase!=="awaiting_import" && phase!=="awaiting_catchup" && phase!=="verified")
-        || !Number.isSafeInteger(reply.expected_count) || Number(reply.expected_count)<0 || Number(reply.expected_count)>1_000_000
-        || !Number.isSafeInteger(reply.verified_count) || Number(reply.verified_count)<0 || Number(reply.verified_count)>Number(reply.expected_count)
-        || !Number.isSafeInteger(reply.pending_trees) || Number(reply.pending_trees)<0 || Number(reply.pending_trees)>1_000_000
-        || typeof reply.archive_verified!=="boolean") throw new Error("invalid baseline proof progress");
+    if (reply.digest !== expected.digest || reply.release_tag !== expected.release_tag || reply.asset !== expected.asset || !commit.success)
+        throw new Error("baseline proof publisher binding mismatch");
+    const proof = proofReceipt.safeParse(reply);
 
-    if(reply.archive_verified!==(phase==="verified") || (phase==="verified" && (Number(reply.expected_count)===0 || reply.verified_count!==reply.expected_count || reply.pending_trees!==0)))
+    if (!proof.success || proof.data.verified_count > proof.data.expected_count)
+        throw new Error("invalid baseline proof progress");
+    const { phase, expected_count, verified_count, pending_trees, archive_verified } = proof.data;
+
+    if (archive_verified !== (phase === "verified") || (phase === "verified" &&
+        (expected_count === 0 || verified_count !== expected_count || pending_trees !== 0)))
         throw new Error("inconsistent baseline proof certification");
 
-    return {schema_version:1,phase,expected_count:Number(reply.expected_count),verified_count:Number(reply.verified_count),pending_trees:Number(reply.pending_trees),archive_verified:reply.archive_verified,digest:expected.digest,release_tag:expected.release_tag,asset:expected.asset,commit_sha:reply.commit_sha};
+    return { schema_version: 1, phase, expected_count, verified_count, pending_trees, archive_verified,
+        digest: expected.digest, release_tag: expected.release_tag, asset: expected.asset, commit_sha: commit.data };
 }

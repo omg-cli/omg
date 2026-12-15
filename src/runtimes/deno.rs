@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version, begin_download,
-    begin_staged_install, complete_staged_install, download_with_progress, extract_zip,
+    begin_staged_install, complete_staged_install, download_with_progress,
     fetch_github_releases, normalize_version, parse_sha256_digest, print_already_installed,
     print_installed, print_using, require_regular_file, validate_download_filename, version_cmp,
 };
@@ -26,11 +26,12 @@ const DENO_LIST_MAX_PAGES: u32 = 1;
 /// Upper bound for the official checksum sidecar text asset.
 const MAX_CHECKSUM_SIDECAR_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug, Clone)]
-pub(crate) struct DenoVersion {
-    pub(crate) version: String,
-    pub(crate) prerelease: bool,
-}
+pub(crate) type DenoVersion = super::common::ReleaseVersion;
+
+use super::common::{
+    pick_latest_stable_release as pick_latest_stable,
+    stable_release_names as available_version_names,
+};
 
 pub(crate) struct DenoManager {
     security: super::security::RuntimeSecurity,
@@ -143,8 +144,13 @@ impl DenoManager {
         let staging = begin_staged_install(&self.versions_dir)?;
         // Vendor ZIPs carry `deno` at the archive root, so strip 0 lands it
         // at `<version>/bin/deno` and any future sibling tools beside it.
-        let staging_bin = staging.path().join("bin");
-        extract_zip(download_path, &staging_bin, 0).await?;
+        let staging = super::common::extract_zip_staged(
+            download_path,
+            staging,
+            Some(Path::new("bin")),
+            0,
+        )
+        .await?;
         // Publish only a complete vendor tree: the native command must be a
         // real regular file before the version directory can exist at all.
         require_regular_file(&staging.path().join("bin").join("deno"))?;
@@ -347,23 +353,6 @@ fn parse_deno_versions(releases: Vec<GithubRelease>) -> Vec<DenoVersion> {
     // "latest" and listing output are deterministic.
     versions.sort_by(|a, b| version_cmp(&b.version, &a.version));
     versions
-}
-
-/// Pick the newest non-prerelease version, so `latest` never pins an RC.
-fn pick_latest_stable(versions: Vec<DenoVersion>) -> Option<String> {
-    versions
-        .into_iter()
-        .find(|version| !version.prerelease)
-        .map(|version| version.version)
-}
-
-/// Flatten Deno releases into stable version numbers for partial resolution.
-fn available_version_names(versions: &[DenoVersion]) -> Vec<String> {
-    versions
-        .iter()
-        .filter(|version| !version.prerelease)
-        .map(|version| version.version.clone())
-        .collect()
 }
 
 #[cfg(test)]

@@ -91,36 +91,64 @@ pub async fn clean(
                 println!();
                 return Ok(());
             }
+            let orphan_list =
+                tokio::task::spawn_blocking(crate::package_managers::apt::list_orphans)
+                    .await
+                    .context("APT orphan listing task failed")??;
+            if orphan_list.is_empty() {
+                println!("  {} No orphan packages found", style::positive("✓"));
+                if dry_run {
+                    println!();
+                    println!("  {} No changes made (dry run)", style::info("ℹ"));
+                }
+                return Ok(());
+            }
             if dry_run {
-                // Dry run must never mutate: report candidates from the FFI
-                // status snapshot instead of invoking apt_remove_orphans.
-                let orphan_count =
-                    tokio::task::spawn_blocking(crate::package_managers::apt_get_system_status)
-                        .await
-                        .context("APT status task failed")?
-                        .map(|(_, _, orphan_count, _)| orphan_count)
-                        .context("Failed to inspect orphan packages")?;
-                if orphan_count == 0 {
-                    println!("  {} No orphan packages found", style::positive("✓"));
-                } else {
+                println!(
+                    "  {} Would remove {} orphan packages:",
+                    style::accent("→"),
+                    orphan_list.len()
+                );
+                for pkg in orphan_list.iter().take(10) {
+                    println!("    {} {}", style::dim("·"), pkg);
+                }
+                if orphan_list.len() > 10 {
                     println!(
-                        "  {} Would remove {orphan_count} orphan packages",
-                        style::accent("→")
-                    );
-                    println!(
-                        "    Run: {} without --dry-run to apply",
-                        style::accent("omg clean --orphans")
+                        "    {} and {} more...",
+                        style::dim("·"),
+                        orphan_list.len() - 10
                     );
                 }
+                println!(
+                    "    Run: {} without --dry-run to apply",
+                    style::accent("omg clean --orphans")
+                );
                 println!();
                 println!("  {} No changes made (dry run)", style::info("ℹ"));
                 return Ok(());
             }
-            // APT cleanup runs noninteractively. The QEMU native orphan case
-            // verifies the resulting package state and removal report.
-            // `--yes` remains accepted for CLI parity.
-            let _ = yes;
-            let removed = crate::package_managers::apt_remove_orphans().await?;
+            if !yes {
+                println!(
+                    "  {} Orphan packages to remove ({}):",
+                    style::accent("→"),
+                    orphan_list.len()
+                );
+                for pkg in &orphan_list {
+                    println!("    {} {}", style::dim("·"), pkg);
+                }
+                print!("  Proceed with removal? [y/N] ");
+                use std::io::Write;
+                std::io::stdout().flush().ok();
+                let mut answer = String::new();
+                std::io::stdin()
+                    .read_line(&mut answer)
+                    .context("Failed to read confirmation input")?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    println!("  {} Cancelled orphan removal", style::info("ℹ"));
+                    return Ok(());
+                }
+            }
+            let removed = crate::package_managers::apt::remove_orphan_list(orphan_list).await?;
             let noun = if removed == 1 { "package" } else { "packages" };
             println!("  {} Removed {removed} orphan {noun}", style::positive("✓"));
             return Ok(());
@@ -185,9 +213,53 @@ pub async fn clean(
             return Ok(());
         }
 
+        #[cfg(feature = "arch")]
+        if !dry_run && do_cache {
+            // Warn BEFORE confirmation, and intersect rollback-referenced
+            // versions with the actual archive versions that cleanup will delete.
+            warn_rollback_referenced_cache_deletions(1);
+        }
+
         if !dry_run && !super::common::confirm_cleanup(yes).await? {
             crate::cli::modern_ui::print_warning("Cleanup cancelled");
             return Ok(());
+        }
+
+        // Perform caller-owned AUR cache cleanup in the unprivileged process
+        // before elevating system-scoped orphan/cache operations.
+        if do_aur {
+            #[cfg(feature = "arch")]
+            {
+                if dry_run {
+                    println!(
+                        "  {} Would clean all AUR build directories",
+                        style::accent("→")
+                    );
+                } else {
+                    let aur_client = AurClient::new()?;
+                    aur_client.clean_all()?;
+                }
+            }
+            #[cfg(not(feature = "arch"))]
+            {
+                anyhow::bail!("AUR cleanup is not available without the Arch backend");
+            }
+        }
+
+        #[cfg(feature = "arch")]
+        if !dry_run
+            && (do_orphans || do_cache)
+            && !crate::core::paths::test_mode()
+            && !crate::core::privilege::is_root()
+        {
+            let mut elevated_args = vec!["clean", "--yes"];
+            if do_orphans {
+                elevated_args.push("--orphans");
+            }
+            if do_cache {
+                elevated_args.push("--cache");
+            }
+            return crate::core::privilege::run_self_sudo(&elevated_args).await;
         }
 
         if do_orphans {
@@ -257,30 +329,6 @@ pub async fn clean(
                     }
                 } else {
                     crate::cli::modern_ui::print_info("Clearing package cache...");
-                    // Warn (do not block): cleaning can delete exactly the
-                    // cached versions that update/removal rollback plans from
-                    // the last 30 days depend on.
-                    let rollback_versions: Result<Vec<(String, String)>> =
-                        crate::core::history::HistoryManager::new()
-                            .and_then(|history| history.rollback_referenced_versions(30));
-                    match rollback_versions {
-                        Ok(referenced) if !referenced.is_empty() => {
-                            println!(
-                                "  {} Cleaning will remove cached versions referenced by recent rollback plans:",
-                                style::caution("⚠")
-                            );
-                            for (name, version) in &referenced {
-                                println!("    - {name} {version}");
-                            }
-                            println!("  After this, 'omg rollback' cannot restore those versions.");
-                        }
-                        Ok(_) => {}
-                        Err(history_error) => {
-                            tracing::debug!(
-                                "Could not check history for rollback-referenced versions: {history_error}"
-                            );
-                        }
-                    }
                     match clean_cache(1) {
                         // Keep 1 version by default
                         Ok((removed, freed)) => {
@@ -309,25 +357,6 @@ pub async fn clean(
             }
         }
 
-        if do_aur {
-            #[cfg(feature = "arch")]
-            {
-                if dry_run {
-                    println!(
-                        "  {} Would clean all AUR build directories",
-                        style::accent("→")
-                    );
-                } else {
-                    let aur_client = AurClient::new()?;
-                    aur_client.clean_all()?;
-                }
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("AUR cleanup is not available without the Arch backend");
-            }
-        }
-
         if dry_run {
             println!();
             println!("  {} No changes made (dry run)", style::info("ℹ"));
@@ -337,6 +366,109 @@ pub async fn clean(
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "arch")]
+fn warn_rollback_referenced_cache_deletions(keep_versions: usize) {
+    let rollback_versions = match crate::core::history::HistoryManager::new()
+        .and_then(|history| history.rollback_referenced_versions(30))
+    {
+        Ok(referenced) if !referenced.is_empty() => referenced,
+        Ok(_) => return,
+        Err(history_error) => {
+            tracing::debug!(
+                "Could not check history for rollback-referenced versions: {history_error}"
+            );
+            return;
+        }
+    };
+    let deletion_candidates = match cache_deletion_candidate_versions(keep_versions) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::debug!("Could not inspect cache deletion candidates: {error}");
+            return;
+        }
+    };
+    let impacted: Vec<(String, String)> = rollback_versions
+        .into_iter()
+        .filter(|pair| deletion_candidates.contains(pair))
+        .collect();
+    if impacted.is_empty() {
+        return;
+    }
+    println!(
+        "  {} Cleaning will remove cached versions referenced by recent rollback plans:",
+        style::caution("⚠")
+    );
+    for (name, version) in &impacted {
+        println!("    - {name} {version}");
+    }
+    println!("  After this, 'omg rollback' cannot restore those versions.");
+}
+
+#[cfg(feature = "arch")]
+fn cache_deletion_candidate_versions(
+    keep_versions: usize,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut groups: HashMap<(std::path::PathBuf, String, String), Vec<String>> = HashMap::new();
+    let mut visited_dirs = HashSet::new();
+
+    for cache_dir in crate::core::paths::pacman_cache_dirs_result()? {
+        let cache_dir = match std::fs::canonicalize(&cache_dir) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !visited_dirs.insert(cache_dir.clone()) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&cache_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(stem) = filename
+                .strip_suffix(".sig")
+                .unwrap_or(&filename)
+                .split_once(".pkg.tar")
+                .map(|(stem, _)| stem)
+            else {
+                continue;
+            };
+            let Some((rest, arch)) = stem.rsplit_once('-') else {
+                continue;
+            };
+            let Some((rest, release)) = rest.rsplit_once('-') else {
+                continue;
+            };
+            let Some((name, version)) = rest.rsplit_once('-') else {
+                continue;
+            };
+            if name.is_empty() || version.is_empty() || release.is_empty() || arch.is_empty() {
+                continue;
+            }
+            let full_version = format!("{version}-{release}");
+            groups
+                .entry((cache_dir.clone(), name.to_owned(), arch.to_owned()))
+                .or_default()
+                .push(full_version);
+        }
+    }
+
+    let mut deletions = HashSet::new();
+    for ((_, name, _), mut versions) in groups {
+        versions.sort_by(|a, b| alpm::vercmp(b.as_str(), a.as_str()));
+        versions.dedup();
+        for version in versions.into_iter().skip(keep_versions) {
+            deletions.insert((name.clone(), version));
+        }
+    }
+    Ok(deletions)
 }
 
 fn clean_mock(orphans: bool, cache: bool, aur: bool, all: bool, dry_run: bool) -> Result<()> {

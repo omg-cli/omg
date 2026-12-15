@@ -87,6 +87,10 @@ pub fn set(key: &str, value: &str) -> Result<()> {
     }
 
     settings.save()?;
+    if key == "telemetry.enabled" && !settings.telemetry_enabled {
+        crate::core::telemetry::purge_persisted_queue()
+            .context("Failed to purge queued telemetry after disabling telemetry")?;
+    }
     println!("{} Set {} = {}", style::success("✓"), key, value);
     Ok(())
 }
@@ -166,11 +170,12 @@ pub fn validate() -> Result<()> {
     let config_file = config_path();
     let mut issues = 0;
 
-    // Check if config file exists
-    if !std::path::Path::new(&config_file)
-        .try_exists()
-        .context("Failed to inspect configuration file")?
-    {
+    // Use the same bounded, no-follow reader as Settings::load() so dangling
+    // symlinks, non-regular files, and oversized configs are rejected rather
+    // than misclassified as missing.
+    let Some(content) = Settings::read_config_file(std::path::Path::new(&config_file))
+        .context("Configuration validation failed")?
+    else {
         println!(
             "  {} No config file found (using defaults)",
             style::dim("•")
@@ -182,16 +187,13 @@ pub fn validate() -> Result<()> {
             style::success("✓")
         );
         return Ok(());
-    }
+    };
 
     println!(
         "  {} Found config file: {}",
         style::success("✓"),
         config_file
     );
-
-    // Try to parse the config
-    let content = std::fs::read_to_string(&config_file)?;
 
     // Check TOML syntax
     match toml::from_str::<toml::Value>(&content) {
@@ -272,9 +274,9 @@ pub fn validate() -> Result<()> {
 pub fn reset(yes: bool) -> Result<()> {
     let config_file = config_path();
 
-    if !std::path::Path::new(&config_file)
-        .try_exists()
+    if Settings::read_config_file(std::path::Path::new(&config_file))
         .context("Failed to inspect configuration file")?
+        .is_none()
     {
         println!("{} No config file exists", style::dim("•"));
         return Ok(());

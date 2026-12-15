@@ -11,20 +11,34 @@ pub struct RunCommand {
     pub all: bool,
 }
 
+pub async fn execute_run(
+    task: &str,
+    args: &[String],
+    watch: bool,
+    parallel: bool,
+    using: Option<&str>,
+    all: bool,
+) -> Result<()> {
+    if watch {
+        task_runner::run_task_watch(task, args)?;
+    } else if parallel {
+        task_runner::run_tasks_parallel(task, args).await?;
+    } else {
+        task_runner::run_task_advanced(task, args, using, all)?;
+    }
+    Ok(())
+}
+
 impl LocalCommandRunner for RunCommand {
     async fn execute(&self, _ctx: &CliContext) -> Result<()> {
-        if self.watch {
-            task_runner::run_task_watch(&self.task, &self.args)?;
-        } else if self.parallel {
-            task_runner::run_tasks_parallel(&self.task, &self.args).await?;
-        } else {
-            task_runner::run_task_advanced(
-                &self.task,
-                &self.args,
-                self.using.as_deref(),
-                self.all,
-            )?;
-        }
-        Ok(())
+        execute_run(
+            &self.task,
+            &self.args,
+            self.watch,
+            self.parallel,
+            self.using.as_deref(),
+            self.all,
+        )
+        .await
     }
 }

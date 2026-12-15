@@ -186,6 +186,38 @@ test("inline library audit composes a same-file production fault without losing 
     expect(() => discoverRustTestArtifact(messages, "src/value.rs")).toThrow();
 });
 
+test("split library test module accepts parent #[cfg(test)] mod declaration and rejects ungated parent", () => {
+    const split = {
+        ...proposal,
+        test: {
+            ...proposal.test,
+            path: "src/cli/self_update/tests.rs",
+            target: "lib" as const,
+            testName: "cli::self_update::tests::checks_value",
+        },
+    };
+
+    expect(() => validateTestAuditProposal(split)).toThrow();
+    expect(() =>
+        validateTestAuditProposal(split, {
+            readSource: (rel: string) =>
+                rel === "src/cli/self_update/mod.rs" ? "mod tests;\n" : undefined,
+        }),
+    ).toThrow();
+    expect(() =>
+        validateTestAuditProposal(split, {
+            readSource: (rel: string) =>
+                rel === "src/cli/self_update/mod.rs" ? "// #[cfg(test)]\nmod tests;\n" : undefined,
+        }),
+    ).toThrow();
+    expect(
+        validateTestAuditProposal(split, {
+            readSource: (rel: string) =>
+                rel === "src/cli/self_update/mod.rs" ? "#[cfg(test)]\nmod tests;\n" : undefined,
+        }),
+    ).toEqual(split);
+});
+
 test("real Git admission binds old inline source, restores fault identity, and applies only the stronger test", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "omg-test-audit-"));
     const gitDirectory = path.join(root, "trusted");

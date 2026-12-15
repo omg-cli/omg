@@ -706,6 +706,31 @@ export async function runReviewFlow({ target, io }) {
         return runTestAuditPage({collected,sha,branch,formatting,publishRequested:target.publish,io});
     const partition = partitionReviewSources(collected.entries);
 
+    if (partition.batches.length === 0) {
+        const emptyResult = {
+            repository: SOURCE_REPOSITORY,
+            branch,
+            sha,
+            baseSha: collected.baseSha,
+            sourceRange: collected.sourceRange,
+            status: "no-reviewable-source",
+            formatting,
+            suppliedPaths: [],
+            readPaths: [],
+            unreviewedPaths: [...collected.unreviewedPaths, ...partition.unreviewedPaths],
+            coverageMeaning:
+                "No model inference or native verification was started because no reviewable source remained after partitioning.",
+            batches: [],
+            publications: [],
+            candidateOutcomes: [],
+            publishRequested: target.publish,
+        };
+
+        if (collected.runtimeEvents) emptyResult.runtimeEvents = collected.runtimeEvents;
+
+        return emptyResult;
+    }
+
     const result = {
         repository: SOURCE_REPOSITORY,
         branch,

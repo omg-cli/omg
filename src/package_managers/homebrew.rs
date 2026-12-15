@@ -69,11 +69,11 @@ const INSTALLED_CACHE_TTL_SECS: u64 = 30;
 static INSTALLED_CACHE: LazyLock<RwLock<InstalledCache>> =
     LazyLock::new(|| RwLock::new(InstalledCache::default()));
 
-/// Cache for installed package names with mtime-based invalidation
+/// Cache for installed package identities with mtime-based invalidation
 #[derive(Default)]
 struct InstalledCache {
-    /// Set of installed formula and cask names for O(1) lookup
-    packages: AHashSet<String>,
+    /// Set of installed `(kind, name)` identities for O(1) lookup
+    packages: AHashSet<(BrewKind, String)>,
     /// Cellar directory mtime for invalidation
     cellar_mtime: Option<SystemTime>,
     /// Caskroom directory mtime for invalidation
@@ -225,7 +225,7 @@ struct HomebrewApiEnvelope {
 }
 
 /// Which kind of Homebrew package a name refers to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum BrewKind {
     Formula,
     Cask,
@@ -288,6 +288,10 @@ struct FormulaCache {
     formula_map: HashMap<String, usize>,
     /// Fast cask lookup
     cask_map: HashMap<String, usize>,
+    /// Modification time of the on-disk rkyv cache when loaded/saved
+    disk_mtime: Option<SystemTime>,
+    /// When this in-memory snapshot was loaded
+    loaded_at: Instant,
 }
 
 /// Homebrew package manager implementation
@@ -468,6 +472,8 @@ impl HomebrewPackageManager {
             casks,
             formula_map,
             cask_map,
+            disk_mtime: None,
+            loaded_at: Instant::now(),
         }
     }
 
@@ -526,7 +532,8 @@ impl HomebrewPackageManager {
         let Ok(meta) = fs::metadata(&cache_path).await else {
             return Ok(None);
         };
-        if let Ok(modified) = meta.modified()
+        let disk_mtime = meta.modified().ok();
+        if let Some(modified) = disk_mtime
             && let Ok(elapsed) = modified.elapsed()
             && elapsed.as_secs() > 86400
         {
@@ -541,7 +548,14 @@ impl HomebrewPackageManager {
         validate_formula_catalog(&formulas)?;
         validate_cask_catalog(&casks)?;
 
-        Ok(Some(Self::build_cache(formulas, casks)))
+        let mut cache = Self::build_cache(formulas, casks);
+        cache.disk_mtime = disk_mtime;
+        Ok(Some(cache))
+    }
+
+    async fn binary_cache_mtime() -> Option<SystemTime> {
+        let cache_path = Self::binary_cache_path().ok()?;
+        fs::metadata(&cache_path).await.ok()?.modified().ok()
     }
 
     /// Save formula cache to disk
@@ -592,10 +606,12 @@ impl HomebrewPackageManager {
             casks.len()
         );
 
-        let cache = Self::build_cache(formulas, casks);
+        let mut cache = Self::build_cache(formulas, casks);
 
         if let Err(e) = self.save_cache_to_disk(&cache).await {
             tracing::warn!("Failed to save formula cache: {}", e);
+        } else {
+            cache.disk_mtime = Self::binary_cache_mtime().await;
         }
 
         Ok(cache)
@@ -604,18 +620,23 @@ impl HomebrewPackageManager {
     /// Ensure formula cache is loaded
     ///
     /// Cache loading priority:
-    /// 1. In-memory cache (instant)
+    /// 1. In-memory cache (instant, if on-disk rkyv cache mtime matches and TTL valid)
     /// 2. OMG's rkyv cache (~5ms, zero-copy deserialization)
     /// 3. Homebrew's local JSON cache (~50-100ms, no network)
     /// 4. Homebrew API fetch (2-3s, requires network)
     async fn ensure_cache(&self) -> Result<()> {
-        if self
-            .cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+        let current_disk_mtime = Self::binary_cache_mtime().await;
         {
-            return Ok(());
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.disk_mtime == current_disk_mtime
+                && cached.loaded_at.elapsed().as_secs() <= 86400
+            {
+                return Ok(());
+            }
         }
 
         if let Ok(Some(cache)) = self.load_cache_from_disk().await {
@@ -627,10 +648,12 @@ impl HomebrewPackageManager {
             return Ok(());
         }
 
-        if let Ok(Some(cache)) = self.load_from_homebrew_cache().await {
+        if let Ok(Some(mut cache)) = self.load_from_homebrew_cache().await {
             tracing::debug!("Loaded cache from Homebrew's local cache");
             if let Err(e) = self.save_cache_to_disk(&cache).await {
                 tracing::warn!("Failed to persist Homebrew cache to OMG format: {}", e);
+            } else {
+                cache.disk_mtime = Self::binary_cache_mtime().await;
             }
             *self
                 .cache
@@ -929,7 +952,9 @@ impl HomebrewPackageManager {
                         ),
                         description: formula.desc.clone(),
                         source: PackageSource::Official,
-                        installed: self.is_installed_fast(&formula.name).unwrap_or(false),
+                        installed: self
+                            .is_installed_kind_fast(BrewKind::Formula, &formula.name)
+                            .unwrap_or(false),
                     }
                 } else {
                     let cask = &cache.casks[idx];
@@ -938,16 +963,22 @@ impl HomebrewPackageManager {
                         version: parse_version_or_zero(cask.version.as_deref().unwrap_or("0")),
                         description: cask.desc.clone().unwrap_or_default(),
                         source: PackageSource::Official,
-                        installed: self.is_installed_fast(&cask.token).unwrap_or(false),
+                        installed: self
+                            .is_installed_kind_fast(BrewKind::Cask, &cask.token)
+                            .unwrap_or(false),
                     }
                 }
             })
             .collect()
     }
 
-    fn list_installed_sync(&self) -> Result<Vec<String>> {
-        let mut names = Vec::new();
-        for root in [&self.cellar, &self.caskroom()] {
+    fn list_installed_sync(&self) -> Result<Vec<(BrewKind, String)>> {
+        let mut entries = Vec::new();
+        let caskroom = self.caskroom();
+        for (kind, root) in [
+            (BrewKind::Formula, self.cellar.as_path()),
+            (BrewKind::Cask, caskroom.as_path()),
+        ] {
             if !root.exists() {
                 continue;
             }
@@ -955,13 +986,13 @@ impl HomebrewPackageManager {
                 let entry = entry.context("failed to read Homebrew installed entry")?;
                 let name = entry.file_name().to_string_lossy().to_string();
                 if !name.starts_with('.') {
-                    names.push(name);
+                    entries.push((kind, name));
                 }
             }
         }
-        names.sort_unstable();
-        names.dedup();
-        Ok(names)
+        entries.sort_unstable();
+        entries.dedup();
+        Ok(entries)
     }
 
     fn installed_root_mtimes(&self) -> (Option<SystemTime>, Option<SystemTime>) {
@@ -1001,8 +1032,9 @@ impl HomebrewPackageManager {
         Ok(())
     }
 
-    pub fn is_installed_fast(&self, package: &str) -> Result<bool> {
+    fn is_installed_kind_fast(&self, kind: BrewKind, package: &str) -> Result<bool> {
         let (cellar_mtime, caskroom_mtime) = self.installed_root_mtimes();
+        let key = (kind, package.to_string());
         {
             let cache = crate::core::sync::read_cache(&INSTALLED_CACHE);
             if let Some(last) = cache.last_refreshed
@@ -1010,7 +1042,7 @@ impl HomebrewPackageManager {
                 && cache.cellar_mtime == cellar_mtime
                 && cache.caskroom_mtime == caskroom_mtime
             {
-                return Ok(cache.packages.contains(package));
+                return Ok(cache.packages.contains(&key));
             }
         }
 
@@ -1018,7 +1050,64 @@ impl HomebrewPackageManager {
 
         Ok(crate::core::sync::read_cache(&INSTALLED_CACHE)
             .packages
-            .contains(package))
+            .contains(&key))
+    }
+
+    pub fn is_installed_fast(&self, package: &str) -> Result<bool> {
+        Ok(self.is_installed_kind_fast(BrewKind::Formula, package)?
+            || self.is_installed_kind_fast(BrewKind::Cask, package)?)
+    }
+
+    async fn resolve_removal_kinds(&self, packages: &[String]) -> Result<Vec<BrewKind>> {
+        let installed: AHashSet<(BrewKind, String)> =
+            self.list_installed_sync()?.into_iter().collect();
+        let mut kinds = Vec::with_capacity(packages.len());
+        let mut unresolved = Vec::new();
+        for (idx, name) in packages.iter().enumerate() {
+            let has_formula = installed.contains(&(BrewKind::Formula, name.clone()));
+            let has_cask = installed.contains(&(BrewKind::Cask, name.clone()));
+            if has_formula {
+                kinds.push(BrewKind::Formula);
+            } else if has_cask {
+                kinds.push(BrewKind::Cask);
+            } else {
+                kinds.push(BrewKind::Formula);
+                unresolved.push((idx, name.clone()));
+            }
+        }
+        if !unresolved.is_empty() {
+            let names: Vec<String> = unresolved.iter().map(|(_, n)| n.clone()).collect();
+            let fallback = self.resolve_package_kinds(&names).await?;
+            for ((idx, _), kind) in unresolved.into_iter().zip(fallback) {
+                kinds[idx] = kind;
+            }
+        }
+        Ok(kinds)
+    }
+
+    async fn run_brew_batched(
+        &self,
+        subcommand: &str,
+        packages: &[String],
+        kinds: &[BrewKind],
+    ) -> Result<()> {
+        // brew accepts one kind flag per invocation, so batch by the
+        // resolved kind and pass an explicit flag on every invocation.
+        for kind in [BrewKind::Formula, BrewKind::Cask] {
+            let pkg_refs: Vec<&str> = packages
+                .iter()
+                .zip(kinds)
+                .filter(|(_, resolved)| **resolved == kind)
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if pkg_refs.is_empty() {
+                continue;
+            }
+            let mut args = vec![subcommand, kind.flag()];
+            args.extend_from_slice(&pkg_refs);
+            self.run_brew(&args).await?;
+        }
+        Ok(())
     }
 
     async fn run_brew(&self, args: &[&str]) -> Result<()> {
@@ -1153,24 +1242,7 @@ impl PackageManager for HomebrewPackageManager {
             }
             crate::core::security::validate_package_names(&packages)?;
             let kinds = self.resolve_package_kinds(&packages).await?;
-
-            // brew accepts one kind flag per invocation, so batch by the
-            // resolved kind and pass an explicit flag on every invocation.
-            for kind in [BrewKind::Formula, BrewKind::Cask] {
-                let pkg_refs: Vec<&str> = packages
-                    .iter()
-                    .zip(&kinds)
-                    .filter(|(_, resolved)| **resolved == kind)
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                if pkg_refs.is_empty() {
-                    continue;
-                }
-                let mut args = vec!["install", kind.flag()];
-                args.extend_from_slice(&pkg_refs);
-                self.run_brew(&args).await?;
-            }
-            Ok(())
+            self.run_brew_batched("install", &packages, &kinds).await
         })
     }
 
@@ -1181,25 +1253,8 @@ impl PackageManager for HomebrewPackageManager {
                 return Ok(());
             }
             crate::core::security::validate_package_names(&packages)?;
-            let kinds = self.resolve_package_kinds(&packages).await?;
-
-            // brew accepts one kind flag per invocation, so batch by the
-            // resolved kind and pass an explicit flag on every invocation.
-            for kind in [BrewKind::Formula, BrewKind::Cask] {
-                let pkg_refs: Vec<&str> = packages
-                    .iter()
-                    .zip(&kinds)
-                    .filter(|(_, resolved)| **resolved == kind)
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                if pkg_refs.is_empty() {
-                    continue;
-                }
-                let mut args = vec!["uninstall", kind.flag()];
-                args.extend_from_slice(&pkg_refs);
-                self.run_brew(&args).await?;
-            }
-            Ok(())
+            let kinds = self.resolve_removal_kinds(&packages).await?;
+            self.run_brew_batched("uninstall", &packages, &kinds).await
         })
     }
 
@@ -1227,9 +1282,23 @@ impl PackageManager for HomebrewPackageManager {
             let cache = crate::core::sync::read_cache(&self.cache);
             let cache = cache.as_ref().context("Cache not loaded")?;
 
-            // Check formulas first
-            if let Some(&idx) = cache.formula_map.get(&*package) {
-                let formula = &cache.formulas[idx];
+            let formula_entry = cache.formula_map.get(&*package).map(|&idx| &cache.formulas[idx]);
+            let cask_entry = cache.cask_map.get(&*package).map(|&idx| &cache.casks[idx]);
+
+            let formula_installed = match formula_entry {
+                Some(formula) => self.is_installed_kind_fast(BrewKind::Formula, &formula.name)?,
+                None => false,
+            };
+            let cask_installed = match cask_entry {
+                Some(cask) => self.is_installed_kind_fast(BrewKind::Cask, &cask.token)?,
+                None => false,
+            };
+
+            // Prefer an installed identity over an uninstalled same-name entry
+            // of the other kind so a cask-only install is not shown as an installed formula.
+            if let Some(formula) = formula_entry
+                && (formula_installed || !cask_installed)
+            {
                 return Ok(Some(Package {
                     name: formula.name.clone(),
                     version: parse_version_or_zero(
@@ -1237,19 +1306,17 @@ impl PackageManager for HomebrewPackageManager {
                     ),
                     description: formula.desc.clone(),
                     source: PackageSource::Official,
-                    installed: self.is_installed_fast(&formula.name)?,
+                    installed: formula_installed,
                 }));
             }
 
-            // Check casks
-            if let Some(&idx) = cache.cask_map.get(&*package) {
-                let cask = &cache.casks[idx];
+            if let Some(cask) = cask_entry {
                 return Ok(Some(Package {
                     name: cask.token.clone(),
                     version: parse_version_or_zero(cask.version.as_deref().unwrap_or("0")),
                     description: cask.desc.clone().unwrap_or_default(),
                     source: PackageSource::Official,
-                    installed: self.is_installed_fast(&cask.token)?,
+                    installed: cask_installed,
                 }));
             }
 

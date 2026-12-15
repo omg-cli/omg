@@ -13,12 +13,15 @@ test("all CI-Coder profiles inject only the 168-byte minimal root and issue a co
     skill: {
       async transform() {
         skillTransformCalled = true;
+
         return { dispose: async () => {} };
       },
     },
     session: {
       async hook(kind, callback) {
+        // SAFETY: Test harness registers session hooks whose runtime context matches the typed fixture shape.
         hooks.set(kind, callback as (context: { sessionID: string; system: { type: string; text: string }[] }) => void);
+
         return { dispose: async () => {} };
       },
     },

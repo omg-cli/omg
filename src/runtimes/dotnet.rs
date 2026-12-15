@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     activate_version, begin_staged_install, complete_staged_install, download_with_progress_sha512,
-    extract_tar_gz, normalize_version, parse_sha512_digest, print_already_installed,
+    normalize_version, parse_sha512_digest, print_already_installed,
     print_installed, print_using, remove_file_best_effort,
 };
 use crate::core::http::BoundedResponseExt;
@@ -176,7 +176,7 @@ impl DotnetManager {
         super::security::record_exact_release(&version_dir, &version, &version, components)?;
         let staging = begin_staged_install(&self.versions_dir)?;
         // SDK tarballs extract flat (no top-level directory).
-        extract_tar_gz(&download_path, staging.path(), 0).await?;
+        let staging = super::common::extract_tar_gz_staged(&download_path, staging, 0).await?;
         let binary = staging.path().join("dotnet");
         require_staged_dotnet(&binary)?;
         make_staged_executable(&binary)?;
@@ -360,28 +360,7 @@ fn require_staged_dotnet(binary: &Path) -> Result<()> {
     }
 }
 
-/// Ensure the staged host binary is executable (tarballs may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!(".NET installs are unsupported on this platform")
-}
+use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {

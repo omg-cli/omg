@@ -122,8 +122,7 @@ impl Components {
     ) -> Cmd<M> {
         Cmd::batch([
             Cmd::spacer(),
-            Cmd::error(error.into()),
-            Cmd::info(format!("💡 {}", suggestion.into())),
+            Cmd::error(format!("{}\n💡 {}", error.into(), suggestion.into())),
             Cmd::spacer(),
         ])
     }

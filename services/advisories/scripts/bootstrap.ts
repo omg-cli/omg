@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { scanArchive, fileHash, type ArchiveState } from "./archive";
-import { boundedBody, object, string, date } from "../src/domain";
+import { boundedBody, object, string, date, type JsonObject } from "../src/domain";
 import { baselineBinding, operatorPost, readCheckpoint, recoverCheckpoint, verifyIngestReply, type BaselineBinding } from "./operator";
 
 const { values } = parseArgs({
@@ -236,7 +236,7 @@ async function run() {
             },
             save,
         });
-    let finalized: Record<string,unknown> | undefined;
+    let finalized: JsonObject | undefined;
 
     if (values.finalize) {
         if (!state.exhausted) throw new Error("archive not exhausted");

@@ -1,8 +1,9 @@
 import type { Sql } from "./storage";
+import { canonicalPackageName } from "./version-compare";
 
-type PackageName = { ecosystem: string; name: string };
+export type PackageName = { ecosystem: string; name: string };
 
-type PackageAdvisory = {
+export type PackageAdvisory = {
     id: string;
     ecosystem: string;
     package_name: string;
@@ -20,7 +21,11 @@ type PackageAdvisory = {
 
 export function packageAdvisories(sql: Sql, packages: readonly PackageName[], limit: number) {
     const placeholders = packages.map(() => "(?,?)").join(",");
-    const values = packages.flatMap(({ ecosystem, name }) => [ecosystem, name]);
+
+    const values = packages.flatMap(({ ecosystem, name }) => [
+        ecosystem.trim().toLowerCase(),
+        canonicalPackageName(ecosystem, name),
+    ]);
 
     return sql.all<PackageAdvisory>(
         `SELECT a.id, a.ecosystem, a.package_name, a.is_malware, a.summary, a.severity,
@@ -36,7 +41,10 @@ export function packageAdvisories(sql: Sql, packages: readonly PackageName[], li
              ORDER BY e.epss DESC, e.percentile DESC, e.cve_id
              LIMIT 1
          ) ep ON true
-         WHERE (lower(a.ecosystem), lower(a.package_name)) IN (${placeholders})
+         WHERE (
+             lower(a.ecosystem),
+             CASE WHEN lower(a.ecosystem) = 'pypi' THEN regexp_replace(lower(a.package_name), '[-_.]+', '-', 'g') ELSE lower(a.package_name) END
+         ) IN (${placeholders})
          ORDER BY a.is_malware DESC, in_kev DESC, COALESCE(ep.epss, 0) DESC, a.modified_at DESC,
                   a.id, a.ecosystem, a.package_name
          LIMIT ?`,

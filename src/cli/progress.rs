@@ -20,15 +20,15 @@ use crate::cli::style;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskKind {
     /// Indeterminate work with no figures beyond the label and message.
-    #[cfg_attr(
-        not(feature = "arch"),
-        allow(dead_code, reason = "ALPM download lane is Arch-only")
-    )]
     Spinner,
     /// Byte-oriented work. The total may arrive after the lane starts, so a
     /// pending lane renders as a spinner until the total is known.
     Bytes { total: Option<u64> },
     /// Countable steps.
+    #[cfg_attr(
+        not(any(feature = "arch", feature = "debian-pure")),
+        allow(dead_code, reason = "constructed by Arch and Debian package-transaction lanes")
+    )]
     Items { total: u64 },
 }
 
@@ -241,6 +241,10 @@ impl ProgressTask {
 
     /// Set or promote the total of a byte lane. A lane created without a total
     /// switches from the pending spinner to a determinate meter here.
+    #[cfg_attr(
+        not(any(feature = "arch", feature = "debian-pure")),
+        allow(dead_code, reason = "called by Arch and Debian package download lanes")
+    )]
     pub(crate) fn set_total(&self, total: Option<u64>) {
         let Some(total) = total else { return };
         let bar_guard = lock_bar(&self.inner);
@@ -260,6 +264,10 @@ impl ProgressTask {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "debian-pure"),
+        allow(dead_code, reason = "called by Debian package transaction lanes")
+    )]
     pub(crate) fn inc(&self, delta: u64) {
         let bar_guard = lock_bar(&self.inner);
         if let Some(bar) = bar_guard.as_ref() {
@@ -269,6 +277,10 @@ impl ProgressTask {
 
     /// Clear the lane without printing a durable result line, for callers that
     /// report the outcome through their own summary lines.
+    #[cfg_attr(
+        not(any(feature = "arch", feature = "debian-pure")),
+        allow(dead_code, reason = "called by Arch and Debian package transaction lanes")
+    )]
     pub(crate) fn clear(&self) {
         let taken = lock_bar(&self.inner).take();
         if let Some(bar) = taken {

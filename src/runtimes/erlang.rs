@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     activate_version_with_linked_binary, begin_staged_install, complete_staged_install,
-    download_with_progress, extract_tar_gz, is_valid_version_dir, normalize_version,
+    download_with_progress, is_valid_version_dir, normalize_version,
     parse_sha256_digest, print_already_installed, print_installed, print_using,
     remove_file_best_effort, uninstall_version, validate_download_filename,
 };
@@ -356,13 +356,21 @@ impl ErlangManager {
         Ok(super::resolve_version_request(&names, version))
     }
 
-    /// Find the index checksum for one resolved version.
-    async fn checksum_for_version(&self, version: &str) -> Result<String> {
+    /// Resolve one publisher entry (canonical version + checksum) for a requested version.
+    /// Accepts both exact matches and trailing-`.0` aliases (`28.2.0` ↔ `28.2`) so
+    /// checksum lookup and tarball URL construction always refer to the same row.
+    async fn release_entry_for_version(&self, version: &str) -> Result<ErlangVersion> {
         let available = self.list_available().await?;
+        let target_upstream = upstream_version(version);
         available
-            .into_iter()
+            .iter()
             .find(|candidate| candidate.version == version)
-            .map(|candidate| candidate.checksum)
+            .or_else(|| {
+                available
+                    .iter()
+                    .find(|candidate| upstream_version(&candidate.version) == target_upstream)
+            })
+            .cloned()
             .with_context(|| {
                 format!(
                     "Version {version} not found for Erlang/OTP. Check available versions with: omg list erlang --available"
@@ -391,8 +399,9 @@ impl ErlangManager {
             style::caution(&version)
         );
 
-        let checksum = self.checksum_for_version(&version).await?;
-        let url = tarball_url(&version)?;
+        let entry = self.release_entry_for_version(&version).await?;
+        let checksum = entry.checksum;
+        let url = tarball_url(&entry.version)?;
         let filename = url
             .rsplit('/')
             .next()
@@ -424,7 +433,7 @@ impl ErlangManager {
         let publisher =
             super::security::record_download("erlang", version, &version_dir, download_path, url)?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        extract_tar_gz(download_path, staging.path(), 1).await?;
+        let staging = super::common::extract_tar_gz_staged(download_path, staging, 1).await?;
         if std::env::consts::OS == "linux" {
             require_staged_install_script(&staging.path().join("Install"))?;
         }
@@ -442,7 +451,7 @@ impl ErlangManager {
         if std::env::consts::OS == "linux" {
             admission.before_execution(&version_dir)?;
             println!("{} Running OTP Install script...", style::informative("→"));
-            if let Err(error) = run_install_script(&version_dir) {
+            if let Err(error) = run_install_script(&version_dir).await {
                 cleanup_broken_install(&version_dir);
                 return Err(error);
             }
@@ -453,7 +462,7 @@ impl ErlangManager {
                 .prepare_staged("erlang", version, &version_dir, &version_dir)?;
         after_setup.before_execution(&version_dir)?;
         println!("{} Verifying installation...", style::informative("→"));
-        if let Err(error) = smoke_erl(&version_dir) {
+        if let Err(error) = smoke_erl(&version_dir).await {
             cleanup_broken_install(&version_dir);
             return Err(error.context(
                 "The prebuilt Erlang/OTP binary does not run here (likely glibc \
@@ -517,7 +526,7 @@ fn require_staged_install_script(script: &Path) -> Result<()> {
 /// Run OTP's `Install -minimal <dir>` in the published directory. The script
 /// travels as argv (never interpolated) and runs under `sh` so a missing
 /// executable bit on the script itself cannot break the install.
-fn run_install_script(version_dir: &Path) -> Result<()> {
+async fn run_install_script(version_dir: &Path) -> Result<()> {
     let mut command = std::process::Command::new("sh");
     super::common::harden_untrusted_runtime_command(&mut command, version_dir);
     command
@@ -525,27 +534,29 @@ fn run_install_script(version_dir: &Path) -> Result<()> {
         .arg("-minimal")
         .arg(version_dir)
         .current_dir(version_dir);
-    super::tool_artifacts::run_with_timeout(
+    super::tool_artifacts::run_with_timeout_async(
         command,
         "OTP Install script",
         std::time::Duration::from_mins(2),
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
 /// Smoke-test the installed runtime: `erl` must start and halt cleanly.
 /// This is also the glibc-compatibility probe (same check the asdf
 /// installer runs before falling back to a source build).
-fn smoke_erl(version_dir: &Path) -> Result<()> {
+async fn smoke_erl(version_dir: &Path) -> Result<()> {
     let erl = version_dir.join("bin/erl");
     let mut command = std::process::Command::new(&erl);
     super::common::harden_untrusted_runtime_command(&mut command, version_dir);
     command.args(["-noshell", "-eval", "halt()."]);
-    super::tool_artifacts::run_with_timeout(
+    super::tool_artifacts::run_with_timeout_async(
         command,
         "Erlang/OTP smoke test",
         std::time::Duration::from_secs(30),
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
@@ -560,28 +571,7 @@ fn cleanup_broken_install(version_dir: &Path) {
     }
 }
 
-/// Ensure the installed `erl` is executable (tarballs may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("Erlang/OTP installs are unsupported on this platform")
-}
+use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {

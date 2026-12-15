@@ -27,21 +27,17 @@ export type JsonObject = z.infer<typeof jsonObject>;
 
 export const object = jsonObject.parse;
 
-export function string(value: unknown): string {
-    if (typeof value !== "string") throw new Error("expected string");
+const text = z.string({ error: "expected string" });
 
-    return value;
-}
+export const string = text.parse;
+
+const githubInstallationToken = z.string().min(24).max(2048).startsWith("ghs_").refine(value => !/[^A-Za-z0-9._-]/.test(value));
 
 export function isGitHubInstallationToken(value: unknown): value is string {
-    // Keep space for the other fields in the private routes' 4 KiB bodies.
-    return typeof value === "string" && value.length >= 24 && value.length <= 2048 &&
-        value.startsWith("ghs_") && !/[^A-Za-z0-9._-]/.test(value);
+    return githubInstallationToken.safeParse(value).success;
 }
 
-export function date(value: unknown): string {
-    const text = string(value);
-
+export const date = text.transform((text) => {
     const match =
         /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)?$/.exec(
             text,
@@ -68,15 +64,11 @@ export function date(value: unknown): string {
     if (!Number.isFinite(parsed.getTime())) throw new Error("invalid date");
 
     return parsed.toISOString();
-}
+}).parse;
 
-export function cveId(value: unknown): string {
-    const id = string(value);
+export const cveIdentifier = text.regex(/^CVE-\d{4}-\d{4,19}$/, "invalid CVE id");
 
-    if (!/^CVE-\d{4}-\d{4,19}$/.test(id)) throw new Error("invalid CVE id");
-
-    return id;
-}
+export const cveId = cveIdentifier.parse;
 
 export function cveUrl(id: string): string {
     cveId(id);
@@ -89,9 +81,9 @@ export function cveUrl(id: string): string {
 
 export async function sha256(value: string | Uint8Array): Promise<string> {
     const bytes =
-        typeof value === "string"
-            ? new TextEncoder().encode(value)
-            : Uint8Array.from(value);
+        value instanceof Uint8Array
+            ? Uint8Array.from(value)
+            : new TextEncoder().encode(value);
 
     return Array.from(
         new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
@@ -180,43 +172,21 @@ export function parseCve(raw: string, expectedId?: string) {
     return { id, schema, state, modified, published, supported, payload };
 }
 
-export function parseArch(raw: string): unknown[] {
-    const value: unknown = JSON.parse(raw);
+const archIssue = z.looseObject({
+    name: z.string().regex(/^AVG-\d+$/),
+    packages: z.array(z.string().min(1)).min(1),
+    issues: z.array(cveIdentifier),
+    status: z.enum(["Fixed", "Not affected", "Unknown", "Vulnerable"]),
+    severity: text,
+    type: text,
+    affected: text.nullable(),
+    fixed: text.nullable(),
+});
 
-    if (!Array.isArray(value) || value.length > 50_000)
-        throw new Error("invalid Arch snapshot");
+const archSnapshot = z.array(archIssue).max(50_000);
 
-    for (const item of value) {
-        const issue = object(item);
-
-        if (
-            !/^AVG-\d+$/.test(string(issue.name)) ||
-            !Array.isArray(issue.packages) ||
-            issue.packages.length === 0 ||
-            !issue.packages.every(
-                (v) => typeof v === "string" && v.length > 0,
-            ) ||
-            !Array.isArray(issue.issues) ||
-            !issue.issues.every(
-                (v) => typeof v === "string" && /^CVE-\d{4}-\d{4,19}$/.test(v),
-            )
-        )
-            throw new Error("invalid Arch issue");
-
-        for (const key of ["status", "severity", "type"]) string(issue[key]);
-
-        if (
-            !["Fixed", "Not affected", "Unknown", "Vulnerable"].includes(
-                string(issue.status),
-            )
-        )
-            throw new Error("invalid Arch status");
-
-        for (const key of ["affected", "fixed"])
-            if (issue[key] !== null) string(issue[key]);
-    }
-
-    return value;
+export function parseArch(raw: string) {
+    return archSnapshot.parse(JSON.parse(raw));
 }
 
 export function parseKev(raw: string) {
@@ -241,14 +211,17 @@ export function parseKev(raw: string) {
     return { revision, entries };
 }
 
-export type DeltaItem = { event: string; id: string; url: string };
+export type DeltaItem = { event: string; id: string; url: string; updated: string };
 
-export function parseDelta(raw: string): DeltaItem[] {
+export type DeltaEvent = { event: string; entries: DeltaItem[] };
+
+export function parseDeltaEvents(raw: string): DeltaEvent[] {
     const value: unknown = JSON.parse(raw);
 
     if (!Array.isArray(value) || value.length > LIMITS.entries)
         throw new Error("invalid delta log");
-    const entries: DeltaItem[] = [];
+    const events: DeltaEvent[] = [];
+    let totalEntries = 0;
 
     for (const item of value) {
         const event = object(item);
@@ -264,6 +237,8 @@ export function parseDelta(raw: string): DeltaItem[] {
         )
             throw new Error("delta count mismatch");
 
+        const entries: DeltaItem[] = [];
+
         for (const change of [...event.new, ...event.updated]) {
             const record = object(change);
             const id = cveId(record.cveId);
@@ -271,13 +246,23 @@ export function parseDelta(raw: string): DeltaItem[] {
 
             if (record.githubLink !== url)
                 throw new Error("untrusted delta URL");
-            date(record.dateUpdated);
-            entries.push({ event: time, id, url });
+            const updated = date(record.dateUpdated);
+            entries.push({ event: time, id, url, updated });
+            totalEntries++;
 
-            if (entries.length > LIMITS.entries)
+            if (totalEntries > LIMITS.entries)
                 throw new Error("too many delta records");
         }
+
+        entries.sort((a, b) => a.id.localeCompare(b.id));
+        events.push({ event: time, entries });
     }
+
+    return events;
+}
+
+export function parseDelta(raw: string): DeltaItem[] {
+    const entries = parseDeltaEvents(raw).flatMap((event) => event.entries);
 
     return entries.sort(
         (a, b) => a.event.localeCompare(b.event) || a.id.localeCompare(b.id),

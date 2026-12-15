@@ -15,5 +15,8 @@
     "test/**/*.ts",
     "scripts/**/*.ts",
     "worker-configuration.d.ts"
+  ],
+  "exclude": [
+    "src/index.pg.ts"
   ]
 }

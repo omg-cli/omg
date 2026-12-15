@@ -42,8 +42,9 @@ EXCLUDE_PARTS = frozenset({
 })
 EXCLUDE_FILES = frozenset({'docs/changelog.md'})
 ALLOWED_SUFFIXES = frozenset({
-    '.bash', '.cfg', '.conf', '.json', '.md', '.py', '.rs', '.sh', '.toml',
-    '.tsv', '.txt', '.xml', '.yaml', '.yml', '.zsh',
+    '.bash', '.cfg', '.cjs', '.conf', '.cts', '.js', '.json', '.jsx', '.md',
+    '.mjs', '.mts', '.py', '.rs', '.sh', '.toml', '.ts', '.tsv', '.tsx',
+    '.txt', '.xml', '.yaml', '.yml', '.zsh',
 })
 ALLOWED_NAMES = frozenset({'Makefile', 'Dockerfile'})
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -285,16 +286,20 @@ def candidate_files(root):
 
 def count_matches(root, files, pattern):
     counts = {}
+    read_errors = []
     for relative in files:
         if pattern is count_rust_lint_attributes and relative.suffix != '.rs':
             continue
         try:
             text = (root / relative).read_text(encoding='utf-8')
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as error:
+            read_errors.append(f'{relative.as_posix()}: {error}')
             continue
         found = pattern(text) if callable(pattern) else len(pattern.findall(text))
         if found:
             counts[relative.as_posix()] = found
+    if read_errors:
+        raise ValueError('unreadable debt scan inputs: ' + '; '.join(read_errors))
     return counts
 
 
@@ -469,7 +474,11 @@ def main(argv=None):
         print(f'configuration error: cannot list debt scan files: {error}', file=sys.stderr)
         return 4
     for name, pattern in RATCHETS.items():
-        counts = count_matches(root, files, pattern)
+        try:
+            counts = count_matches(root, files, pattern)
+        except ValueError as error:
+            print(f'configuration error: {error}', file=sys.stderr)
+            return 4
         path = baseline_path(baseline_dir, name)
         baseline = read_baseline(path)
         seeding = baseline is None
@@ -488,6 +497,12 @@ def main(argv=None):
 
         for offender, previous, count in fixed:
             print(f'{name}: improved: {offender} {previous} -> {count}')
+        if args.report:
+            for offender in sorted(set(counts) | set(baseline)):
+                current = counts.get(offender, 0)
+                previous = baseline.get(offender)
+                label = f'baseline {previous}' if previous is not None else 'unlisted'
+                print(f'{name}: report: {offender} = {current} ({label})')
         if args.refresh:
             if seeding:
                 baseline_dir.mkdir(parents=True, exist_ok=True)

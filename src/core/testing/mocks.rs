@@ -162,7 +162,20 @@ impl PackageManager for TestPackageManager {
     }
 
     fn update(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async move { self.ensure_operation_succeeds("Update") })
+        Box::pin(async move {
+            self.ensure_operation_succeeds("Update")?;
+            let pending = std::mem::take(&mut *self.updates.lock().expect("lock poisoned"));
+            let mut pkgs = self.packages.lock().expect("lock poisoned");
+            let installed = self.installed.lock().expect("lock poisoned");
+            for update in pending {
+                if installed.contains(&update.name)
+                    && let Some(pkg) = pkgs.get_mut(&update.name)
+                {
+                    pkg.version = parse_version_or_zero(&update.new_version);
+                }
+            }
+            Ok(())
+        })
     }
 
     fn sync(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
@@ -204,10 +217,9 @@ impl PackageManager for TestPackageManager {
     ) -> Pin<Box<dyn Future<Output = Result<(usize, usize, usize, usize)>> + Send + '_>> {
         Box::pin(async move {
             self.ensure_operation_succeeds("Get status")?;
-            let total = self.packages.lock().expect("lock poisoned").len();
-            let explicit = self.installed.lock().expect("lock poisoned").len();
+            let installed_count = self.installed.lock().expect("lock poisoned").len();
             let updates_count = self.updates.lock().expect("lock poisoned").len();
-            Ok((total, explicit, 0, updates_count))
+            Ok((installed_count, installed_count, 0, updates_count))
         })
     }
 

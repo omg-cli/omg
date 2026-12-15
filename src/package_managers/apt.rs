@@ -430,19 +430,23 @@ fn get_sync_pkg_info_selected(
         return Ok(None);
     };
 
-    Ok(Some(PackageInfo {
+    Ok(Some(map_package_info(&pkg, &version)))
+}
+
+fn map_package_info(pkg: &rust_apt::Package<'_>, version: &rust_apt::Version<'_>) -> PackageInfo {
+    PackageInfo {
         name: pkg.name().to_string(),
         version: parse_version_or_zero(version.version()),
-        description: selected_summary(&version),
+        description: selected_summary(version),
         url: None,
         size: version.size(),
         install_size: Some(i64::try_from(version.installed_size()).unwrap_or(i64::MAX)),
         download_size: Some(version.size()),
         repo: "apt".to_string(),
-        depends: collect_depends(&version),
+        depends: collect_depends(version),
         licenses: Vec::new(),
         installed: pkg.is_installed(),
-    }))
+    }
 }
 
 fn candidate_packages_for_names(matches: Vec<Package>) -> Result<Vec<Package>> {
@@ -485,24 +489,7 @@ pub(crate) fn candidate_index_packages() -> Result<Vec<PackageInfo>> {
     selected.sort_by_key(|(location, ..)| *location);
     let mut packages: Vec<_> = selected
         .into_iter()
-        .map(|(_, ordinal, pkg, version)| {
-            (
-                ordinal,
-                PackageInfo {
-                    name: pkg.name().to_string(),
-                    version: parse_version_or_zero(version.version()),
-                    description: selected_summary(&version),
-                    url: None,
-                    size: version.size(),
-                    install_size: Some(i64::try_from(version.installed_size()).unwrap_or(i64::MAX)),
-                    download_size: Some(version.size()),
-                    repo: "apt".to_string(),
-                    depends: collect_depends(&version),
-                    licenses: Vec::new(),
-                    installed: pkg.is_installed(),
-                },
-            )
-        })
+        .map(|(_, ordinal, pkg, version)| (ordinal, map_package_info(&pkg, &version)))
         .collect();
     // Preserve the original native iteration order used by index tie breakers.
     packages.sort_unstable_by_key(|(ordinal, _)| *ordinal);
@@ -562,20 +549,18 @@ pub fn list_orphans() -> Result<Vec<String>> {
     let mut orphans = Vec::with_capacity(32);
     for pkg in cache.packages(&PackageSort::default()) {
         if pkg.is_auto_removable() {
-            orphans.push(pkg.name().to_string());
+            orphans.push(pkg.fullname(false));
         }
     }
     Ok(orphans)
 }
 
-/// Remove all auto-removable orphan packages through the normal APT elevation path.
+/// Remove a specific approved list of orphan package selectors (`name:arch`)
+/// through the normal APT elevation path.
 ///
 /// Returns the count only after a fresh native APT cache confirms that every
 /// selected package is absent.
-pub async fn remove_orphans() -> Result<usize> {
-    let orphans = tokio::task::spawn_blocking(list_orphans)
-        .await
-        .context("APT orphan listing task failed")??;
+pub async fn remove_orphan_list(orphans: Vec<String>) -> Result<usize> {
     if orphans.is_empty() {
         return Ok(0);
     }
@@ -585,7 +570,10 @@ pub async fn remove_orphans() -> Result<usize> {
             .await
             .context("APT orphan removal task failed")??;
     } else {
-        crate::core::privilege::run_privileged_program("apt-get", &["autoremove", "-y"]).await?;
+        let mut args: Vec<&str> = Vec::with_capacity(orphans.len() + 3);
+        args.extend(["remove", "-y", "--"]);
+        args.extend(orphans.iter().map(String::as_str));
+        crate::core::privilege::run_privileged_program("apt-get", &args).await?;
     }
 
     tokio::task::spawn_blocking(move || {
@@ -602,6 +590,14 @@ pub async fn remove_orphans() -> Result<usize> {
     })
     .await
     .context("APT orphan verification task failed")?
+}
+
+/// Remove all auto-removable orphan packages through the normal APT elevation path.
+pub async fn remove_orphans() -> Result<usize> {
+    let orphans = tokio::task::spawn_blocking(list_orphans)
+        .await
+        .context("APT orphan listing task failed")??;
+    remove_orphan_list(orphans).await
 }
 
 /// Upgradable packages as `(name, installed_version, candidate_version)`.
@@ -666,7 +662,7 @@ pub fn get_system_status() -> Result<(usize, usize, usize, usize)> {
 }
 
 fn open_cache(local_files: &[String]) -> Result<(MutexGuard<'static, ()>, Cache)> {
-    open_cache_inner(local_files, true)
+    open_cache_inner(local_files, false)
 }
 
 fn open_cache_inner(
@@ -712,12 +708,15 @@ fn ensure_fetch_dirs(dirs: &[&str]) {
     }
 }
 
-fn install_blocking(packages: &[String]) -> Result<()> {
-    crate::core::security::audit::record_operation("install_blocking", packages, "attempt")?;
-    let result = install_blocking_inner(packages);
+fn run_audited_operation<F>(operation: &str, targets: &[String], work: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    crate::core::security::audit::record_operation(operation, targets, "attempt")?;
+    let result = work();
     crate::core::security::audit::record_operation(
-        "install_blocking",
-        packages,
+        operation,
+        targets,
         if result.is_ok() {
             "succeeded"
         } else {
@@ -725,6 +724,12 @@ fn install_blocking(packages: &[String]) -> Result<()> {
         },
     )?;
     result
+}
+
+fn install_blocking(packages: &[String]) -> Result<()> {
+    run_audited_operation("install_blocking", packages, || {
+        install_blocking_inner(packages)
+    })
 }
 
 fn install_blocking_inner(packages: &[String]) -> Result<()> {
@@ -861,22 +866,13 @@ fn apt_install_error(output: &std::process::Output) -> anyhow::Error {
 }
 
 fn remove_blocking(packages: &[String]) -> Result<()> {
-    crate::core::security::audit::record_operation("remove_blocking", packages, "attempt")?;
-    let result = remove_blocking_inner(packages);
-    crate::core::security::audit::record_operation(
-        "remove_blocking",
-        packages,
-        if result.is_ok() {
-            "succeeded"
-        } else {
-            "failed"
-        },
-    )?;
-    result
+    run_audited_operation("remove_blocking", packages, || {
+        remove_blocking_inner(packages)
+    })
 }
 
 fn remove_blocking_inner(packages: &[String]) -> Result<()> {
-    let (_apt_guard, cache) = open_cache(&[])?;
+    let (_apt_guard, _native_lock, cache) = open_transaction_cache()?;
     plan_removal_in_cache(&cache, packages)?;
 
     let mut acquire_progress = AcquireProgress::apt();
@@ -928,18 +924,7 @@ fn plan_removal_in_cache(
 }
 
 fn update_blocking() -> Result<()> {
-    crate::core::security::audit::record_operation("update_blocking", &[], "attempt")?;
-    let result = update_blocking_inner();
-    crate::core::security::audit::record_operation(
-        "update_blocking",
-        &[],
-        if result.is_ok() {
-            "succeeded"
-        } else {
-            "failed"
-        },
-    )?;
-    result
+    run_audited_operation("update_blocking", &[], update_blocking_inner)
 }
 
 fn update_blocking_inner() -> Result<()> {
@@ -1149,7 +1134,7 @@ fn apt_transaction_evidence(cache: &Cache) -> Result<AptTransactionEvidence> {
 }
 
 fn sync_databases_blocking() -> Result<()> {
-    let (_apt_guard, cache) = open_cache(&[])?;
+    let (_apt_guard, cache) = open_cache_inner(&[], true)?;
     let mut progress = AcquireProgress::apt();
     cache
         .update(&mut progress)

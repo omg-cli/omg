@@ -19329,9 +19329,11 @@ def require_diff_coverage(base, head, repo, base_sha, head_sha):
     checked_files = 0
     checked_lines = 0
     uncovered = []
+    uninstrumented_changed_files = []
     for path in sorted(changed):
         counts = head_by_rel.get(path)
         if counts is None:
+            uninstrumented_changed_files.append(path)
             continue
         checked_files += 1
         for line in sorted(changed[path]):
@@ -19347,6 +19349,7 @@ def require_diff_coverage(base, head, repo, base_sha, head_sha):
         "mode": "diff-coverage",
         "checked_files": checked_files,
         "checked_changed_instrumented_lines": checked_lines,
+        "uninstrumented_changed_files": uninstrumented_changed_files,
     }
 
 
@@ -19368,6 +19371,8 @@ def main():
     print(json.dumps({"base": {k: v for k, v in vars(base).items() if k != "sections"},
                       "head": {k: v for k, v in vars(head).items() if k != "sections"}}, sort_keys=True))
     if args.diff_coverage:
+        if args.base_regions or args.head_regions:
+            raise ValueError("Diff coverage does not compare region files; omit --base-regions and --head-regions")
         if not all((args.source_repo, args.base_sha, args.head_sha)):
             raise ValueError("Diff coverage requires --source-repo, --base-sha, and --head-sha")
         receipt = require_diff_coverage(base, head, args.source_repo, args.base_sha, args.head_sha)

@@ -294,7 +294,6 @@ def main():
     result = subprocess.run([sys.executable, str(Path(__file__).with_name("check-line-coverage.py")),
                              "--diff-coverage",
                              "--base", str(base_report), "--head", str(head_report),
-                             "--base-regions", str(base_regions), "--head-regions", str(head_regions),
                              "--source-repo", str(Path.cwd()), "--base-sha", base_sha, "--head-sha", head_sha],
                             capture_output=True, text=True, timeout=60)
     (root / "comparison.log").write_text(result.stdout + result.stderr, encoding="utf-8")

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type * as Workers from "@cloudflare/workers-types/index.ts";
+import type { BucketListOptions, BucketListResult } from "./sentry-intake";
 
 type Request = globalThis.Request | Workers.Request;
 
@@ -9,11 +10,7 @@ declare const Response: typeof Workers.Response;
 
 type DiagnosticBucket = {
   get(key: string): Promise<{ text(): Promise<string>; size?: number } | null>;
-  list?(options: {
-    prefix: string;
-    limit: number;
-    cursor?: string;
-  }): Promise<{ objects: { key: string }[]; truncated: boolean; cursor?: string }>;
+  list?(options: BucketListOptions): Promise<BucketListResult>;
 };
 
 export const stableInterruptionReasons = [

@@ -173,7 +173,6 @@ zerocopy = { version = "0.8", features = ["derive"] }
 dashmap = "6.1.0"
 moka = { version = "0.12", features = ["sync"] }
 memchr = "2.7" # SIMD-accelerated string search
-memmap2 = "0.9.11"
 mimalloc = { version = "0.1", default-features = false, features = [
   "v3",
 ] } # v3: lock-free, lower memory
@@ -209,6 +208,7 @@ home = "0.5.12"
 sha2 = "=0.10.9"
 hex = "0.4.3"
 base64 = "0.23"
+minisign-verify = "0.3.0"
 # SLSA/Sigstore verification: RSA (PKCS#1 v1.5, SPKI keys) and P-256 ECDSA
 rsa = { version = "0.10", features = ["pkcs1v15"] } # RUSTSEC-2023-0071
 p256 = { version = "=0.14.0", features = ["ecdsa", "pkcs8"] }
@@ -315,6 +315,7 @@ serial_test = "4.0.1"                                          # Serialize tests
 scopeguard = "1.2"
 temp-env = "0.3"
 zstd = "0.14.3"                                                # For decompression benchmarks
+memmap2 = "0.9.11"                                             # Used by tests/coverage_18.rs and benches/io_bench.rs
 
 # Maximum optimization for production releases
 [profile.release]
@@ -427,10 +428,10 @@ docker_tests = [] # Enable tests that require running as root (e.g. in Docker)
 # ============================================================================
 [lints.rust]
 # Kept at "warn" instead of "forbid": src/ contains a small amount of reviewed
-# unsafe (memmap2 Mmap::map in package_managers/debian_db/db.rs and similar
-# zero-copy read paths). Each site carries a SAFETY contract; raising to
-# "forbid" requires isolating that unsafe behind a dedicated low-level module
-# (RUST-CODING-STANDARDS §7) and is tracked for a source-scope wave.
+# unsafe (e.g., POSIX/libc FFI calls such as signal setup and process controls).
+# Each site carries a SAFETY contract; raising to "forbid" requires isolating
+# that unsafe behind a dedicated low-level module (RUST-CODING-STANDARDS §7)
+# and is tracked for a source-scope wave.
 unsafe_code = "warn"
 
 [lints.clippy]

@@ -105,33 +105,53 @@ impl AurIndex {
 
     /// Search for packages matching a query (substring match in name or description).
     ///
-    /// Case-insensitive comparison reuses a single scratch buffer instead of
-    /// allocating two lowercase copies per entry (the index holds ~90k rows).
+    /// Normalizes the query once and ranks exact-name matches ahead of name
+    /// substring matches and description matches before truncating to `limit`,
+    /// so earlier description matches cannot crowd out an exact package name.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&ArchivedAurEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let archive = self.archive();
         let query_lower = query.to_lowercase();
         let mut lower_buf = String::new();
+        let mut exact_matches = Vec::new();
+        let mut name_matches = Vec::new();
+        let mut desc_matches = Vec::new();
 
-        archive
-            .entries
-            .iter()
-            .filter(|e| {
+        for entry in archive.entries.iter() {
+            lower_buf.clear();
+            lower_buf.extend(entry.name.as_str().chars().flat_map(char::to_lowercase));
+            if lower_buf == query_lower {
+                exact_matches.push(entry);
+            } else if lower_buf.contains(&query_lower) {
+                if name_matches.len() < limit {
+                    name_matches.push(entry);
+                }
+            } else if let Some(desc) = entry.description.as_ref()
+                && desc_matches.len() < limit
+            {
                 lower_buf.clear();
-                lower_buf.extend(e.name.as_str().chars().flat_map(char::to_lowercase));
+                lower_buf.extend(desc.as_str().chars().flat_map(char::to_lowercase));
                 if lower_buf.contains(&query_lower) {
-                    return true;
+                    desc_matches.push(entry);
                 }
-                match e.description.as_ref() {
-                    Some(desc) => {
-                        lower_buf.clear();
-                        lower_buf.extend(desc.as_str().chars().flat_map(char::to_lowercase));
-                        lower_buf.contains(&query_lower)
-                    }
-                    None => false,
-                }
-            })
-            .take(limit)
-            .collect()
+            }
+        }
+
+        let mut results = Vec::with_capacity(limit.min(
+            exact_matches.len() + name_matches.len() + desc_matches.len(),
+        ));
+        results.extend(exact_matches.into_iter().take(limit));
+        if results.len() < limit {
+            let remaining = limit - results.len();
+            results.extend(name_matches.into_iter().take(remaining));
+        }
+        if results.len() < limit {
+            let remaining = limit - results.len();
+            results.extend(desc_matches.into_iter().take(remaining));
+        }
+        results
     }
 
     /// Batch update check against the index.

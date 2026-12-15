@@ -1,10 +1,11 @@
+import type { Json, JsonObject } from "../src/domain";
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { URL as NodeURL } from "node:url";
 import { Store, type Sql, type Command } from "../src/storage";
 import { handle } from "../src/service";
-import { object } from "../src/domain";
+import { object, string } from "../src/domain";
 import { sha256 } from "../src/domain";
 import { ZipWriter, Uint8ArrayWriter, TextReader } from "@zip.js/zip.js/lib/zip-core-native.js";
 
@@ -35,6 +36,12 @@ function setup() {
 
 function request(runtime = "node", version = "20.10.0", vendor = "nodejs", headers?: HeadersInit) {
     return new Request(`https://advisories.example/v1/runtimes/${runtime}?version=${encodeURIComponent(version)}&vendor=${vendor}&os=linux&arch=x86_64`, { headers });
+}
+
+function testArray(value: Json | undefined): Json[] {
+    if (!Array.isArray(value)) throw new Error("Expected an array in the fixture response");
+
+    return value;
 }
 
 test("runtime Node route reports affected and fixed versions with source provenance", async () => {
@@ -137,19 +144,19 @@ test("source hashes remain stable on revalidation and change only with content; 
 
     try {
         const first = await report(store, "node", "20.10.0", "nodejs", fetcher);
-        const hash = object((first.sources as unknown[])[0]).payload_sha256;
+        const hash = object(testArray(first.sources)[0]).payload_sha256;
         const later = "2026-11-17T02:01:00.000Z"; setClock(later);
         const refreshed = await report(store, "node", "20.10.0", "nodejs", fetcher, later, true);
-        expect(object((refreshed.sources as unknown[])[0]).payload_sha256).toBe(hash);
-        expect(object((refreshed.sources as unknown[])[0]).checked_at).toBe(later);
+        expect(object(testArray(refreshed.sources)[0]).payload_sha256).toBe(hash);
+        expect(object(testArray(refreshed.sources)[0]).checked_at).toBe(later);
         payload = { "1": { ...nodePayload["1"], description: "changed disclosure" } };
         const changed = await report(store, "node", "20.10.0", "nodejs", fetcher, later, true);
-        expect(object((changed.sources as unknown[])[0]).payload_sha256).not.toBe(hash);
+        expect(object(testArray(changed.sources)[0]).payload_sha256).not.toBe(hash);
         const row = db.query<{ object_key: string }, []>("SELECT object_key FROM runtime_source").get();
         fail = true; const stale = "2026-11-17T03:00:00.000Z"; setClock(stale);
         const failed = await handle(request(), store, undefined, stale, fetcher); const body = object(await failed.json());
         expect(body.coverage).toBe("partial"); expect(body.findings).toMatchObject([{ id: "CVE-2026-12345" }]);
-        expect(object((body.sources as unknown[])[0]).complete).toBe(false); expect(failed.headers.get("cache-control")).toBe("no-store");
+        expect(object(testArray(body.sources)[0]).complete).toBe(false); expect(failed.headers.get("cache-control")).toBe("no-store");
         expect(db.query<{ object_key: string }, []>("SELECT object_key FROM runtime_source").get()?.object_key).toBe(row?.object_key);
     } finally { db.close(); }
 });
@@ -328,7 +335,7 @@ test("busy runtime refresh never certifies stale failed missing or corrupt prior
 });
 
 test("Go uses both exact OSV standard-library and toolchain coordinates with full pagination", async () => {
-    const { store, db } = setup(); const queries: Record<string, unknown>[] = [];
+    const { store, db } = setup(); const queries: JsonObject[] = [];
 
     try {
         const body = await report(store, "go", "1.24.0", "golang", async (url, init) => {
@@ -339,7 +346,7 @@ test("Go uses both exact OSV standard-library and toolchain coordinates with ful
             return Response.json({ vulns: [{ id: "GO-2026-1111", aliases: ["CVE-2026-12345"], summary: "page one" }], next_page_token: "next" });
         });
 
-        expect(body.coverage).toBe("assessed"); expect((body.sources as unknown[]).length).toBe(2); expect(queries.length).toBe(4);
+        expect(body.coverage).toBe("assessed"); expect(testArray(body.sources).length).toBe(2); expect(queries.length).toBe(4);
         expect(queries.map((query) => object(query.package).name)).toEqual(["stdlib", "stdlib", "toolchain", "toolchain"]);
         expect(queries.every((query) => query.version === "1.24.0" && object(query.package).ecosystem === "Go")).toBe(true);
     } finally { db.close(); }
@@ -348,10 +355,10 @@ test("Go uses both exact OSV standard-library and toolchain coordinates with ful
 test("fresh Go OSV evidence ignores object key order but binds every field and ordered array", async () => {
     const { store, db } = setup();
 
-    const reverseKeys=(value:unknown):unknown=>{
+    const reverseKeys=(value: Json): Json =>{
         if(Array.isArray(value))return value.map(reverseKeys);
 
-        if(value!==null && typeof value==="object")return Object.fromEntries(Object.entries(object(value)).reverse().map(([key,item])=>[key,reverseKeys(item)]));
+        if(value instanceof Object)return Object.fromEntries(Object.entries(object(value)).reverse().map(([key,item])=>[key,reverseKeys(item)]));
 
         return value;
     };
@@ -360,9 +367,9 @@ test("fresh Go OSV evidence ignores object key order but binds every field and o
 
     const fetcher=async(url:string,init?:RequestInit)=>{
         expect(url).toBe("https://api.osv.dev/v1/query");
-        const query=object(JSON.parse(String(init?.body))),name=object(query.package).name;
+        const query=object(JSON.parse(String(init?.body))),name=string(object(query.package).name);
 
-        const record={id:name==="stdlib"?"GO-2026-1111":"GO-2026-1112",summary:"Exact Go disclosure",modified:now,
+        const record: JsonObject = {id:name==="stdlib"?"GO-2026-1111":"GO-2026-1112",summary:"Exact Go disclosure",modified:now,
             aliases:[name==="stdlib"?"CVE-2026-12345":"CVE-2026-12346"],database_specific:{severity:"HIGH"},
             affected:[{package:{ecosystem:"Go",name},ranges:[{type:"SEMVER",events:[{introduced:"0"},{fixed:variant==="field"?"1.29.0":"1.28.0"}]}],
                 ecosystem_specific:{imports:[{path:"net/http",symbols:variant==="array"?["Server.Serve","Serve"]:["Serve","Server.Serve"]}]}}]};
@@ -370,7 +377,7 @@ test("fresh Go OSV evidence ignores object key order but binds every field and o
         return Response.json({vulns:[variant==="keys"?reverseKeys(record):record]});
     };
 
-    const hashes=(value:Record<string,unknown>)=>{
+    const hashes=(value:JsonObject)=>{
         const sources=value.sources;
 
 if(!Array.isArray(sources))throw new Error("missing controlled OSV source receipts");
@@ -517,7 +524,7 @@ test("CPython Git-only records use vendor CVE numeric applicability and preserve
         expect(affected.findings).toMatchObject([{ id: "CVE-2026-12345", applicability: "applicable" }, { id: "CVE-2026-12346", applicability: "possible" }]);
         const fixed = await report(store, "python", "3.12.9", "cpython", fetcher);
         expect(fixed.findings).toMatchObject([{ id: "CVE-2026-12346", applicability: "possible" }]);
-        expect((fixed.findings as unknown[]).length).toBe(1);
+        expect(testArray(fixed.findings).length).toBe(1);
     } finally { db.close(); }
 });
 
@@ -612,15 +619,15 @@ test("trusted 304 revalidation retains source content hash and malformed replace
 
     try {
         const first = await report(store, "node", "20.10.0", "nodejs", async () => Response.json(nodePayload, { headers: { etag: '"a"' } }));
-        const hash = object((first.sources as unknown[])[0]).payload_sha256;
+        const hash = object(testArray(first.sources)[0]).payload_sha256;
 
         const checked = await report(store, "node", "20.10.0", "nodejs", async (_url, init) => { expect(new Headers(init?.headers).get("if-none-match")).toBe('"a"');
 
  return new Response(null, { status: 304 }); }, now, true);
 
-        expect(checked.coverage).toBe("assessed"); expect(object((checked.sources as unknown[])[0]).payload_sha256).toBe(hash);
+        expect(checked.coverage).toBe("assessed"); expect(object(testArray(checked.sources)[0]).payload_sha256).toBe(hash);
         const failed = await report(store, "node", "20.10.0", "nodejs", async () => Response.json({ "1": { vulnerable: "*" } }), now, true);
-        expect(failed.coverage).toBe("partial"); expect(object((failed.sources as unknown[])[0]).payload_sha256).toBe(hash);
+        expect(failed.coverage).toBe("partial"); expect(object(testArray(failed.sources)[0]).payload_sha256).toBe(hash);
         expect(failed.findings).toMatchObject([{ id: "CVE-2026-12345" }]);
     } finally { db.close(); }
 });
@@ -639,7 +646,7 @@ test("incomplete CVE applicability refresh cannot replace a previously complete 
         await report(store, "python", "3.12.8", "cpython", fetcher);
         const first = db.query<{ object_key: string }, []>("SELECT object_key FROM runtime_source WHERE cache_key LIKE 'v1:cve5:%'").get();
         fail = true; const partial = await report(store, "python", "3.12.8", "cpython", fetcher, now, true);
-        expect(partial.coverage).toBe("partial"); expect((partial.sources as unknown[]).some((value) => object(value).complete === false)).toBe(true);
+        expect(partial.coverage).toBe("partial"); expect(testArray(partial.sources).some((value) => object(value).complete === false)).toBe(true);
         expect(db.query<{ object_key: string }, []>("SELECT object_key FROM runtime_source WHERE cache_key LIKE 'v1:cve5:%'").get()?.object_key).toBe(first?.object_key);
     } finally { db.close(); }
 });
@@ -660,7 +667,7 @@ const refreshSecret = "runtime-refresh-only-fixture-secret-at-least-32";
 
 const jobToken = `ghs_${"a".repeat(36)}`;
 
-function refreshRequest(body: unknown, secret = refreshSecret) {
+function refreshRequest(body: Json, secret = refreshSecret) {
     return new Request("https://advisories.example/internal/runtime-refresh", { method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" }, body: JSON.stringify(body) });
 }
 
@@ -696,7 +703,9 @@ test("runtime refresh refuses arbitrary URLs, personal tokens and unsupported ru
     expect(personalTokenFixture).toMatch(/^ghp_[A-Za-z0-9]{36}$/);
 
     try {
-        for (const body of [{ runtime: "bun", github_token: jobToken, url: "https://example.com" }, { runtime: "bun", github_token: personalTokenFixture }, { runtime: "../node", github_token: jobToken }]) {
+        const invalidBodies: Json[] = [{ runtime: "bun", github_token: jobToken, url: "https://example.com" }, { runtime: "bun", github_token: personalTokenFixture }, { runtime: "../node", github_token: jobToken }];
+
+        for (const body of invalidBodies) {
             const response = await handle(refreshRequest(body), store, undefined, now, async () => { calls++;
 
  return Response.json([]); }, refreshSecret);

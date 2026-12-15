@@ -39,7 +39,7 @@ allocated = module('windows_storage', ROOT / 'scripts/windows_storage.py').alloc
 IMAGES = module('image_verifier', ROOT / 'scripts/verify-qemu-image.py')
 SMOKE_TESTS = {
     'arch': ['package_managers::pacman_db::db::tests::parse_sync_db_handles_gzip_and_zstd_after_magic_probe',
-             'package_managers::pacman_db::db::tests::malformed_sync_package_does_not_hide_valid_repository_entries'],
+             'package_managers::pacman_db::db::tests::malformed_sync_package_rejects_incomplete_repository'],
     'debian': ['package_managers::debian_db::db::tests::parse_packages_file_sync_reads_valid_packages',
                'package_managers::debian_db::db::tests::installed_status_accepts_held_packages_but_not_partial_states'],
     'fedora': ['package_managers::dnf::tests::installed_details_preserve_canonical_names_and_native_versions',
@@ -246,7 +246,9 @@ class Guest:
 
     def phase(self, mode, distro, source, jobs):
         remote = shlex.join(['bash', '-se', '--', mode, distro, source['archiveSha256'], str(jobs)])
-        return self.monitored([*self.ssh, remote], mode, 5400, self.run / 'guest-recipe.sh')
+        test_count = len(SMOKE_TESTS.get(distro, SMOKE_TESTS['debian']))
+        deadline = (5400 + test_count * 2700 + 600) if mode == 'build' else 5400
+        return self.monitored([*self.ssh, remote], mode, deadline, self.run / 'guest-recipe.sh')
 
     def diagnostics(self):
         script = '''python3 - <<'PY'

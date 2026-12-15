@@ -105,6 +105,18 @@ pub(super) fn decode(mut file: File, limit: u64) -> Result<Box<dyn Read>> {
     }
 }
 
+/// Package archive filename suffixes supported by `open_archive_decoder`.
+pub(super) const SUPPORTED_PACKAGE_ARCHIVE_SUFFIXES: &[&str] =
+    &[".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz", ".pkg.tar"];
+
+/// Returns true when `filename` uses one of the package archive suffixes
+/// supported by `open_archive_decoder`.
+pub(super) fn is_supported_package_archive_filename(filename: &str) -> bool {
+    SUPPORTED_PACKAGE_ARCHIVE_SUFFIXES
+        .iter()
+        .any(|suffix| filename.ends_with(suffix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

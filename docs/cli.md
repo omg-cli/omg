@@ -1530,6 +1530,8 @@ omg env <SUBCOMMAND>
 | ------------ | ------------- |
 | `capture` | Capture current state to `omg.lock` |
 | `check` | Check for drift against `omg.lock` |
+| `export` | Export `omg.lock` to a portable format |
+| `plan` | Preview changes needed to match `omg.lock` |
 | `share` | Share via GitHub Gist |
 | `sync <url>` | Sync from a shared Gist |
 
@@ -1546,8 +1548,8 @@ omg env check
 # never store a literal token in shell history or startup files)
 omg env share
 
-# Sync from shared environment
-omg env sync https://gist.github.com/user/abc123
+# Sync from shared environment (32-character hex Gist ID placeholder)
+omg env sync https://gist.github.com/user/0123456789abcdef0123456789abcdef
 ```
 
 ---
@@ -1569,7 +1571,7 @@ omg team <SUBCOMMAND>
 | `init <team-id>` | Initialize team workspace |
 | `join <url>` | Join existing team |
 | `status` | Show team sync status |
-| `push` | Push local environment to team |
+| `push` | Update local team lockfile (and optionally commit); push to remote separately (see [Team workflow](./team.md)) |
 | `pull` | Pull team environment |
 | `members` | List team members |
 | `dashboard` | Interactive team TUI |
@@ -1584,13 +1586,13 @@ omg team <SUBCOMMAND>
 # Initialize team workspace
 omg team init mycompany/frontend --name "Frontend Team"
 
-# Join existing team (gist.github.com URL with a Gist ID)
-omg team join https://gist.github.com/mycompany/abc123def456
+# Join existing team (gist.github.com URL with a valid Gist ID)
+omg team join https://gist.github.com/mycompany/0123456789abcdef0123456789abcdef
 
 # Check status
 omg team status
 
-# Push changes
+# Update local team lockfile (publish to remote separately via git push; see docs/team.md)
 omg team push
 
 # Pull updates
@@ -1602,8 +1604,8 @@ omg team members
 # Create golden path template
 omg team golden-path create frontend-setup --node 20 --packages eslint,prettier
 
-# Check compliance and export a report file
-omg team compliance --export compliance-report.json
+# Check compliance status
+omg team compliance
 
 # View activity
 omg team activity --days 30
@@ -1701,6 +1703,8 @@ omg ci validate
 omg ci cache
 ```
 
+> **Security note:** Cache only rebuildable cache paths (such as `$OMG_CACHE_DIR` / `$XDG_CACHE_HOME/omg`). Explicitly exclude user data directories, account identity/license material, and command history from shared CI caches.
+
 **Generated config:** GitHub Actions checks for `gh`, downloads the official OMG installer from the release tag matching the generating CLI, and pins `OMG_VERSION` to that tag. The installer verifies the release archive checksum and GitHub build attestation. GitLab and CircleCI expect OMG to be installed by the runner operator; their preflight checks that the binary exists and runs `--version`, but does not verify provenance. Build those runner images from a release whose provenance you verified separately. All templates check `omg.lock` when present, then run `omg run build` and `omg run test`. The advanced Rust-only security job also runs `cargo audit` and creates CycloneDX Cargo-dependency SBOMs with `cargo-cyclonedx --all`, collecting every workspace member's output in the `security-sboms` artifact. These include transitive dependencies for the runner's host target and the project's default Cargo features; they do not describe packages installed on the CI runner or all target and feature combinations.
 
 ---
@@ -1764,8 +1768,7 @@ omg fleet status
 
 **Status shows:**
 
-- Compliance percentage
-- Machines by state (compliant, drifted, offline)
+- Recent fleet activity and machine summary (not live verified compliance or cross-machine environment comparison)
 - Team breakdown
 
 ---

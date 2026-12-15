@@ -81,7 +81,14 @@ function fixture() {
     const baseTree = { truncated: false, tree: [{ path: finding.path, type: "blob", mode: "100644", sha: gitBlobSha(source) }] };
     const headTree = { truncated: false, tree: proposal.changes.map((file) => ({ path: file.path, type: "blob", mode: "100644", sha: gitBlobSha(file.newContent) })) };
 
-    const ciChecks = ["CI Success", "Instrumented coverage tests", "Generate Coverage Report", "Orchestration tests, types and dry builds", "QEMU behavioral verification / QEMU matrix result"].map((name) => ({ name,
+    const ciChecks = [
+        "CI Success",
+        "Instrumented coverage tests",
+        "Generate Coverage Report",
+        "Orchestration tests, types and dry builds",
+        "QEMU behavioral verification (non-Fedora) / QEMU matrix result",
+        "QEMU behavioral verification (Fedora) / QEMU matrix result",
+    ].map((name) => ({ name,
         head_sha: head, status: "completed", conclusion: "success", app: { id: 15368, slug: "github-actions" } }));
 
     const originalRun = { id: 42, repository: { full_name: proposal.repository }, head_branch: "main",
@@ -196,12 +203,13 @@ for (const [name, mutate] of [
     assert.equal(input.state.posts.length, 0);
 });
 
-test("QEMU run admission rejects a different source and non-CI producer", () => {
+test("QEMU run admission rejects a different source, non-dispatch event and non-CI producer", () => {
     const run = { id: 42, run_attempt: 1, repository: { full_name: "omg-cli/omg" }, path: ".github/workflows/ci.yml",
-        event: "pull_request", head_sha: "a".repeat(40), status: "completed", conclusion: "success" };
+        event: "workflow_dispatch", head_sha: "a".repeat(40), status: "completed", conclusion: "success" };
 
     admitQemuRun(run, run.head_sha);
     assert.throws(() => admitQemuRun(run, "b".repeat(40)));
+    assert.throws(() => admitQemuRun({ ...run, event: "pull_request" }, run.head_sha));
     assert.throws(() => admitQemuRun({ ...run, path: ".github/workflows/evil.yml" }, run.head_sha));
 });
 

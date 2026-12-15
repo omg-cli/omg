@@ -330,6 +330,10 @@ pub(crate) fn parse_sync_db_package(
     repo_name: &str,
     name: &str,
 ) -> Result<Option<SyncDbPackage>> {
+    let (target_repo, target_name) = name
+        .split_once('/')
+        .map_or((None, name), |(repo, pkg)| (Some(repo), pkg));
+    let repo_matches = target_repo.is_none_or(|repo| repo == repo_name);
     let mut names = std::collections::HashSet::new();
     let mut selected = None;
     parse_sync_db_into(
@@ -337,7 +341,8 @@ pub(crate) fn parse_sync_db_package(
         repo_name,
         &|desc| {
             let identity = desc.name().to_owned();
-            let package = (identity == name).then(|| desc.into_package(repo_name));
+            let package =
+                (repo_matches && identity == target_name).then(|| desc.into_package(repo_name));
             (identity, package)
         },
         &mut |entry, (identity, package)| {
@@ -1374,6 +1379,7 @@ fn parse_local_desc_manual(content: &str) -> Result<LocalDbPackage> {
 }
 
 /// Save cache to disk in binary format
+#[cfg(test)]
 fn save_cache_to_disk<T: Serialize>(cache: &T, name: &str) -> Result<()> {
     save_cache_to_disk_in(cache, &paths::cache_dir(), name)
 }
@@ -1428,11 +1434,16 @@ fn open_package_cache_directory(path: &Path, create: bool) -> Result<fs::File> {
     Ok(directory)
 }
 
+#[cfg(test)]
 fn save_cache_to_disk_in<T: Serialize>(cache: &T, cache_dir: &Path, name: &str) -> Result<()> {
+    let data = bitcode::serialize(cache)?;
+    save_encoded_cache_to_disk_in(&data, cache_dir, name)
+}
+
+fn save_encoded_cache_to_disk_in(data: &[u8], cache_dir: &Path, name: &str) -> Result<()> {
     use rustix::fs::{Mode, OFlags, openat, renameat};
 
     let directory = open_package_cache_directory(cache_dir, true)?;
-    let data = bitcode::serialize(cache)?;
     anyhow::ensure!(
         data.len() as u64 <= MAX_DERIVED_CACHE_BYTES,
         "Package cache exceeds size limit"
@@ -1445,7 +1456,7 @@ fn save_cache_to_disk_in<T: Serialize>(cache: &T, cache_dir: &Path, name: &str) 
         Mode::RUSR | Mode::WUSR,
     )?);
     let result = (|| {
-        file.write_all(&data)?;
+        file.write_all(data)?;
         file.sync_all()?;
         renameat(&directory, &temporary, &directory, format!("{name}.bin"))?;
         directory.sync_all()?;
@@ -1465,8 +1476,8 @@ fn remove_temporary_package_cache(directory: &fs::File, temporary: &str) {
     }
 }
 
-fn persist_cache_best_effort<T: Serialize>(cache: &T, name: &str) {
-    if let Err(error) = save_cache_to_disk(cache, name) {
+fn persist_encoded_cache_best_effort(data: &[u8], name: &str) {
+    if let Err(error) = save_encoded_cache_to_disk_in(data, &paths::cache_dir(), name) {
         tracing::warn!("Failed to persist {name} package cache: {error}");
     }
 }
@@ -1539,7 +1550,7 @@ fn is_cache_reusable<E: Copy + Eq>(
 /// Shared access to the fields that both on-disk caches serialize, so a
 /// single generic loader serves both timestamp and metadata identities.
 /// Each cache's disk namespace identifies its persisted representation.
-trait PackageCache: Serialize + for<'de> Deserialize<'de> {
+trait PackageCache: Default + Serialize + for<'de> Deserialize<'de> {
     type Packages;
 
     fn has_packages(&self) -> bool;
@@ -1678,20 +1689,30 @@ fn ensure_cache_loaded<C: PackageCache>(
     // Cache miss or stale - need to reload/parse
     let packages = load_fresh()?;
 
-    let mut cache = write_lock(cache_lock);
-    // Re-check: another thread may have loaded while we were parsing.
-    if reusable(&cache) {
-        cache.set_last_accessed(now());
-        return Ok(());
-    }
+    // Build and serialize the immutable snapshot off the write lock so readers
+    // never block on bitcode serialization or filesystem fsyncs.
+    let mut fresh_cache = C::default();
+    *fresh_cache.packages_mut() = packages;
+    fresh_cache.set_last_modified(Some(current_epoch));
+    fresh_cache.set_last_accessed(now());
+    let encoded = bitcode::serialize(&fresh_cache);
 
-    *cache.packages_mut() = packages;
-    cache.set_last_modified(Some(current_epoch));
-    cache.set_last_accessed(now());
+    {
+        let mut cache = write_lock(cache_lock);
+        // Re-check: another thread may have loaded while we were parsing.
+        if reusable(&cache) {
+            cache.set_last_accessed(now());
+            return Ok(());
+        }
+        *cache = fresh_cache;
+    }
 
     // Persist for faster restarts; the in-memory cache is authoritative
     // for this process, so a disk write failure is logged, not fatal.
-    persist_cache_best_effort(&*cache, disk_name);
+    match encoded {
+        Ok(bytes) => persist_encoded_cache_best_effort(&bytes, disk_name),
+        Err(error) => tracing::warn!("Failed to serialize {disk_name} package cache: {error}"),
+    }
 
     Ok(())
 }
@@ -1984,6 +2005,10 @@ pub fn get_detailed_packages() -> Result<Vec<SyncDbPackage>> {
     ensure_sync_cache_loaded_at(&sync_dir, epoch)?;
 
     let cache = read_lock(&SYNC_DB_CACHE);
+    anyhow::ensure!(
+        cache.last_modified == Some(epoch),
+        "Package cache was invalidated while querying; retry the operation"
+    );
     let packages = cache
         .select(RepoUsage::SEARCH)?
         .into_values()
@@ -2023,6 +2048,11 @@ pub fn check_updates_cached() -> Result<Vec<CachedUpdate>> {
     // Hold both cache locks simultaneously - no cloning or 20k-entry map rebuild!
     let sync_cache = read_lock(&SYNC_DB_CACHE);
     let local_cache = read_lock(&LOCAL_DB_CACHE);
+    anyhow::ensure!(
+        sync_cache.last_modified == Some(before.sync)
+            && local_cache.last_modified == Some(before.local),
+        "Package caches were invalidated while checking updates; retry the operation"
+    );
     sync_cache.validate_usage(RepoUsage::UPGRADE)?;
 
     // Compare versions - Parallelized with Rayon for <1ms update check on 2000+ pkgs
@@ -2374,6 +2404,11 @@ pub(crate) fn get_potential_aur_package_records() -> Result<Vec<LocalDbPackage>>
 
     let sync_cache = read_lock(&SYNC_DB_CACHE);
     let local_cache = read_lock(&LOCAL_DB_CACHE);
+    anyhow::ensure!(
+        sync_cache.last_modified == Some(before.sync)
+            && local_cache.last_modified == Some(before.local),
+        "Package caches were invalidated while classifying foreign packages; retry the operation"
+    );
 
     sync_cache.validate_usage(RepoUsage::ALL)?;
     let mut potential = Vec::with_capacity(local_cache.packages.len() / 10);

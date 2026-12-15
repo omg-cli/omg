@@ -80,6 +80,9 @@ export async function handleSourceReview(
     )
       throw new Error("Invalid source read receipt");
 
+    if (input.diff.length > 0 && !result.readDiff)
+      throw new Error("Supplied diff was not read");
+
     const proposal = validateReviewProposal(input, result.proposal);
 
     if (

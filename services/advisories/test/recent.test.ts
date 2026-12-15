@@ -64,7 +64,7 @@ test("recent CVEs paginate tied revisions in a fixed rolling window and retain o
     const body = object(await first.json());
     expect(body).toMatchObject({ complete: true, as_of: now, window_start: "2026-10-17T12:00:00.000Z" });
     expect(body.records).toMatchObject([{ id: "CVE-2026-1002" }, { id: "CVE-2026-1001" }]);
-    expect(typeof body.next_cursor).toBe("string");
+    expect(body.next_cursor).toEqual(expect.any(String));
     const next = object(await (await get(`/v1/cves/recent?limit=2&cursor=${encodeURIComponent(String(body.next_cursor))}`, undefined, "2026-11-16T12:01:00.000Z")).json());
     expect(next.as_of).toBe(now);
     expect(next.records).toMatchObject([{ id: "CVE-2026-1000" }, { id: "CVE-2026-1003", state: "REJECTED" }]);

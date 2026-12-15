@@ -1,7 +1,7 @@
 import { codingPolicySha256, instructionManifest } from "./instruction-profiles.js";
 import { z } from "zod";
 import type { CodingRequest } from "./request";
-import type { CodingState } from "./tools";
+import type { CodingState, ToolContext } from "./tools";
 import { parseRuntimeIdentity } from "./runtime";
 
 const version = z
@@ -204,10 +204,7 @@ export function admitDependencyResult(
 }
 
 export function createDependencyTool(
-    enter: (context: {
-        sessionID: string;
-        signal: AbortSignal;
-    }) => Promise<CodingRequest>,
+    enter: (context: ToolContext) => Promise<CodingRequest>,
     update: (
         change: (state: CodingState) => CodingState,
     ) => Promise<CodingState>,
@@ -218,7 +215,7 @@ export function createDependencyTool(
             "Select one supplied stable compatible upgrade per failed dependency after reading lockfile evidence and manifest. Exports a plan only; separate trusted hosted verification and publication are required.",
         async execute(
             input: z.infer<typeof dependencyPlanSchema>,
-            context: { sessionID: string; signal: AbortSignal },
+            context: ToolContext,
         ) {
             const request = await enter(context);
 

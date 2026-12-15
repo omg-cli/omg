@@ -361,6 +361,13 @@ async fn info_json(package: &str) -> Result<()> {
             "name": name,
             "version": version,
             "description": description,
+            "url": "",
+            "size": 0u64,
+            "download_size": 0u64,
+            "repo": "",
+            "depends": Vec::<String>::new(),
+            "licenses": Vec::<String>::new(),
+            "source": "apt",
             "installed": installed,
         });
         println!(
@@ -388,6 +395,7 @@ async fn info_json(package: &str) -> Result<()> {
                 "repo": info.repo,
                 "depends": info.depends,
                 "licenses": info.licenses,
+                "source": "official",
                 "installed": info.installed,
             });
             println!(
@@ -396,6 +404,44 @@ async fn info_json(package: &str) -> Result<()> {
                     .context("Failed to serialize package info as JSON")?
             );
             return Ok(());
+        }
+
+        // Fall back to AUR in JSON mode just like text mode when the daemon is
+        // unavailable and the package is not in official Arch repositories.
+        #[cfg(feature = "arch")]
+        {
+            let details =
+                tokio::time::timeout(AUR_INFO_TIMEOUT, info_detailed_at(AUR_RPC_URL, package))
+                    .await
+                    .with_context(|| format!("Timed out looking up {package} on the AUR"))?
+                    .with_context(|| format!("Failed to look up {package} on the AUR"))?;
+            if let Some(pkg) = details {
+                let installed =
+                    crate::package_managers::is_installed_fast(&pkg.name).unwrap_or(false);
+                let json_obj = serde_json::json!({
+                    "name": pkg.name,
+                    "version": pkg.version,
+                    "description": pkg.description.unwrap_or_default(),
+                    "url": "",
+                    "size": 0u64,
+                    "download_size": 0u64,
+                    "repo": "aur",
+                    "depends": Vec::<String>::new(),
+                    "licenses": Vec::<String>::new(),
+                    "source": "aur",
+                    "maintainer": pkg.maintainer,
+                    "votes": pkg.num_votes,
+                    "popularity": pkg.popularity,
+                    "out_of_date": pkg.out_of_date.is_some(),
+                    "installed": installed,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json_obj)
+                        .context("Failed to serialize package info as JSON")?
+                );
+                return Ok(());
+            }
         }
     }
 

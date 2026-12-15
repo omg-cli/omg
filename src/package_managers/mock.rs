@@ -339,7 +339,22 @@ impl PackageManager for MockPackageManager {
     }
 
     fn update(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            let mut state = self.load_state()?;
+            let mut changed = false;
+            for (pkg_name, installed_ver) in &mut state.installed {
+                if let Some(available_ver) = state.available.get(pkg_name)
+                    && parse_version_or_zero(available_ver) > parse_version_or_zero(installed_ver)
+                {
+                    *installed_ver = available_ver.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_state(&state)?;
+            }
+            Ok(())
+        })
     }
 
     fn removal_plan<'a>(

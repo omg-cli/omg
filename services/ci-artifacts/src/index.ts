@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 
+import cacheSeedContract from '../cache-seed-contract.json';
 import { isJsonObject, numberField, parseJson, stringField, type JsonFields, type JsonValue } from '../../ci/src/json';
 
 export const POLICY = {
@@ -58,19 +59,18 @@ export function parseSeed(raw: string) {
   if (raw.length > 8192) throw new Refusal(503);
   const seed = record(parseJson(raw));
 
-  const names = ['schemaVersion', 'recipeDigest', 'compilerIdentityDigest', 'target', 'cwd',
-    'sourceDigest', 'argumentsDigest', 'outputDigest', 'outputBytes', 'producerSourceSha',
-    'producerRunId', 'producerAttempt'];
+  const names = cacheSeedContract.fields;
 
   if (Object.keys(seed).length !== names.length || names.some(name => !(name in seed))
-      || seed.schemaVersion !== 1 || seed.target !== 'x86_64-unknown-linux-gnu'
-      || seed.cwd !== '/tmp/omg-r2-read-probe-v1') throw new Refusal(503);
+      || seed.schemaVersion !== cacheSeedContract.schemaVersion
+      || seed.target !== cacheSeedContract.target
+      || seed.cwd !== cacheSeedContract.cwd) throw new Refusal(503);
 
-  return { schemaVersion: 1, recipeDigest: text(seed.recipeDigest, digestPattern),
+  return { schemaVersion: cacheSeedContract.schemaVersion, recipeDigest: text(seed.recipeDigest, digestPattern),
     compilerIdentityDigest: text(seed.compilerIdentityDigest, digestPattern),
     target: seed.target, cwd: seed.cwd, sourceDigest: text(seed.sourceDigest, digestPattern),
     argumentsDigest: text(seed.argumentsDigest, digestPattern), outputDigest: text(seed.outputDigest, digestPattern),
-    outputBytes: integer(seed.outputBytes, 1, 1024 * 1024),
+    outputBytes: integer(seed.outputBytes, 1, cacheSeedContract.maxOutputBytes),
     producerSourceSha: text(seed.producerSourceSha, sourcePattern),
     producerRunId: text(seed.producerRunId, integerPattern), producerAttempt: integer(seed.producerAttempt, 1) };
 }

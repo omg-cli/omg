@@ -1,12 +1,13 @@
-import { boundedBody, cveId, isGitHubInstallationToken, object, sha256 } from "./domain";
+import { z } from "zod";
+import { boundedBody, cveId, isGitHubInstallationToken, object, sha256, type JsonObject } from "./domain";
 import type { Fetcher } from "./ingestion";
-import { Store, type Command } from "./storage";
+import { Store, type Checkpoint, type Command } from "./storage";
 
 export type BaselineBinding = { digest: string; instance_id: string; session_id: string; endpoint: string; baseline_at: string };
 
 export class BaselineBusyError extends Error {}
 
-type Receipt = BaselineBinding & { exhausted: number; caught_up: number; completed_at: string | null; accepted: number };
+export type BaselineReceipt = BaselineBinding & { exhausted: number; caught_up: number; completed_at: string | null; accepted: number };
 
 type Proof = { session_id: string; release_tag: string; asset_name: string; asset_size: number; archive_digest: string;
     commit_sha: string; root_tree_sha: string; cves_tree_sha: string; phase: "traversing" | "reconciling" | "verified";
@@ -18,13 +19,11 @@ type Entry = { path: string; sha: string; type: "tree" | "blob"; mode: "040000" 
 
 const prefix = "/repos/CVEProject/cvelistV5/";
 
-const hashPattern = /^[a-f0-9]{40}$/;
+const gitHash = z.string().regex(/^[a-f0-9]{40}$/, "invalid publisher Git identity").parse;
 
-function gitHash(value: unknown): string {
-    if (typeof value !== "string" || !hashPattern.test(value)) throw new Error("invalid publisher Git identity");
+const treePath = z.string().regex(/^[A-Za-z0-9_.-]{1,200}$/);
 
-    return value;
-}
+const assetBytes = z.number().int().min(1).max(1024 ** 3);
 
 export async function gitBlobSha1(raw: string): Promise<string> {
     const payload = new TextEncoder().encode(raw);
@@ -53,8 +52,7 @@ export async function baselineImportCommands(store: Store, session: string, reco
     ];
 }
 
-function entries(value: unknown, sha: string): Entry[] {
-    const data = object(value);
+function entries(data: JsonObject, sha: string): Entry[] {
 
     if (data.sha !== sha || data.truncated !== false || !Array.isArray(data.tree) || data.tree.length > 4096)
         throw new Error("invalid or truncated publisher tree");
@@ -63,35 +61,42 @@ function entries(value: unknown, sha: string): Entry[] {
     return data.tree.map((item) => {
         const row = object(item);
 
-        if (typeof row.path !== "string" || !/^[A-Za-z0-9_.-]{1,200}$/.test(row.path) || row.path === "." || row.path === ".." || paths.has(row.path))
+        const path = treePath.safeParse(row.path);
+
+        if (!path.success || path.data === "." || path.data === ".." || paths.has(path.data))
             throw new Error("invalid duplicate publisher tree path");
-        paths.add(row.path);
+        paths.add(path.data);
 
         if (!((row.type === "tree" && row.mode === "040000") || (row.type === "blob" && row.mode === "100644")))
             throw new Error("invalid publisher tree mode");
 
-        return { path: row.path, sha: gitHash(row.sha), type: row.type, mode: row.mode };
+        return { path: path.data, sha: gitHash(row.sha), type: row.type, mode: row.mode };
     });
 }
 
-async function activeReceipt(store: Store, input: Record<string, unknown>, endpoint: string): Promise<Receipt> {
-    const receipt = await store.sql.first<Receipt>("SELECT * FROM baseline_receipt WHERE digest=?", [typeof input.digest === "string" ? input.digest : ""]);
+export async function activeBaselineReceipt(
+    store: Store,
+    input: JsonObject,
+    endpoint: string,
+): Promise<{ receipt: BaselineReceipt; checkpoint: Checkpoint }> {
+    const digest = z.string().safeParse(input.digest);
+    const receipt = await store.sql.first<BaselineReceipt>("SELECT * FROM baseline_receipt WHERE digest=?", [digest.data ?? ""]);
     const checkpoint = await store.checkpoint("cve");
 
     if (!receipt || receipt.endpoint !== endpoint || input.endpoint !== endpoint || receipt.instance_id !== input.instance_id ||
-        receipt.session_id !== input.session_id || checkpoint?.baseline_digest !== receipt.digest) throw new Error("invalid baseline session binding");
+        receipt.session_id !== input.session_id || !checkpoint || checkpoint.baseline_digest !== receipt.digest)
+        throw new Error("invalid baseline session binding");
 
-    return receipt;
+    return { receipt, checkpoint };
 }
 
-export async function verifyBaseline(value: unknown, store: Store, endpoint: string, now: string, fetcher: Fetcher) {
-    const input = object(value);
+export async function verifyBaseline(input: JsonObject, store: Store, endpoint: string, now: string, fetcher: Fetcher) {
     const allowed = new Set(["digest", "instance_id", "session_id", "endpoint", "release_tag", "asset", "github_token", "started", "baseline_at"]);
 
     if (Object.keys(input).some((key) => !allowed.has(key)) || !isGitHubInstallationToken(input.github_token))
         throw new Error("invalid baseline verification credential or fields");
     const token = input.github_token;
-    const initial = await activeReceipt(store, input, endpoint);
+    const { receipt: initial } = await activeBaselineReceipt(store, input, endpoint);
     const day = initial.baseline_at.slice(0, 10);
 
     if (initial.baseline_at !== `${day}T00:00:00.000Z` || input.release_tag !== `cve_${day}_0000Z` ||
@@ -126,7 +131,7 @@ export async function verifyBaseline(value: unknown, store: Store, endpoint: str
     }
 
     try {
-        const receipt = await activeReceipt(writer, input, endpoint);
+        const { receipt } = await activeBaselineReceipt(writer, input, endpoint);
         let proof = await writer.sql.first<Proof>("SELECT * FROM baseline_publisher_proof WHERE session_id=?", [receipt.session_id]);
 
         if (!proof) {
@@ -135,8 +140,9 @@ export async function verifyBaseline(value: unknown, store: Store, endpoint: str
             if (release.data.tag_name !== releaseTag || !Array.isArray(release.data.assets)) throw new Error("invalid publisher release metadata");
             const assets = release.data.assets.map(value => object(value)).filter((asset) => asset.name === assetName);
             const asset = assets[0];
+            const size = assetBytes.safeParse(asset?.size);
 
-            if (assets.length !== 1 || !asset || asset.digest !== `sha256:${receipt.digest}` || typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > 1024 ** 3)
+            if (assets.length !== 1 || !asset || asset.digest !== `sha256:${receipt.digest}` || !size.success)
                 throw new Error("baseline publisher archive digest mismatch");
             const ref = await read(`${prefix}git/ref/tags/${releaseTag}`);
             const target = object(ref.data.object);
@@ -155,7 +161,7 @@ export async function verifyBaseline(value: unknown, store: Store, endpoint: str
             const provenanceHash = await sha256(provenance), provenanceKey = `baseline-proof/${receipt.session_id}/${provenanceHash}.json`;
             await writer.raw.put(provenanceKey, provenance);
             await writer.sql.batch([
-                { sql: "INSERT INTO baseline_publisher_proof(session_id,release_tag,asset_name,asset_size,archive_digest,commit_sha,root_tree_sha,cves_tree_sha,provenance_key,provenance_sha256,phase,checked_at) VALUES(?,?,?,?,?,?,?,?,?,?,'traversing',?)", values: [receipt.session_id, releaseTag, assetName, asset.size, receipt.digest, commitSha, rootSha, cves.sha, provenanceKey, provenanceHash, now] },
+                { sql: "INSERT INTO baseline_publisher_proof(session_id,release_tag,asset_name,asset_size,archive_digest,commit_sha,root_tree_sha,cves_tree_sha,provenance_key,provenance_sha256,phase,checked_at) VALUES(?,?,?,?,?,?,?,?,?,?,'traversing',?)", values: [receipt.session_id, releaseTag, assetName, size.data, receipt.digest, commitSha, rootSha, cves.sha, provenanceKey, provenanceHash, now] },
                 { sql: "INSERT INTO baseline_publisher_tree(session_id,path,tree_sha) VALUES(?,'cves',?)", values: [receipt.session_id, cves.sha] },
             ]);
             proof = await writer.sql.first<Proof>("SELECT * FROM baseline_publisher_proof WHERE session_id=?", [receipt.session_id]);

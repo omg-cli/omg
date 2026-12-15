@@ -232,7 +232,9 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
         println!();
     }
 
-    if !skip_daemon {
+    if skip_daemon {
+        state.daemon_startup = DaemonStartup::Manual;
+    } else {
         state.daemon_startup = effective_daemon_startup(
             select_daemon_startup(&mut stdout)?,
             crate::core::client::DaemonClient::daemon_disabled(),
@@ -268,7 +270,9 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
     }
 
     // Configure daemon startup
-    configure_daemon_startup(&mut stdout, state.daemon_startup).await?;
+    if !skip_daemon {
+        configure_daemon_startup(&mut stdout, state.daemon_startup).await?;
+    }
 
     // Configure telemetry
     apply_telemetry_config(&mut stdout, state.telemetry_enabled)?;
@@ -331,6 +335,10 @@ fn apply_telemetry_config(stdout: &mut io::Stdout, enabled: bool) -> Result<()> 
     settings
         .save()
         .context("Failed to persist telemetry configuration")?;
+    if !enabled {
+        crate::core::telemetry::purge_persisted_queue()
+            .context("Failed to purge queued telemetry after disabling telemetry")?;
+    }
     let status = if enabled { "enabled" } else { "disabled" };
     execute!(
         stdout,
@@ -656,7 +664,11 @@ fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> 
     }
     settings.aur.enable_ccache = config.enable_ccache;
     settings.aur.enable_sccache = config.enable_sccache;
-    settings.aur.secure_makepkg = !config.disable_secure_makepkg;
+    // Respect hardened AUR security profile: do not disable secure_makepkg
+    // when the active profile requires it.
+    let allow_disable_secure_makepkg =
+        settings.aur.security_profile != crate::config::AurSecurityProfile::Hardened;
+    settings.aur.secure_makepkg = !(config.disable_secure_makepkg && allow_disable_secure_makepkg);
     settings.aur.build_concurrency = config.build_concurrency;
 
     if let Err(e) = settings.save() {
@@ -666,14 +678,14 @@ fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> 
             Print(format!(" (failed: {e})\n")),
             ResetColor
         )?;
-    } else {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Green),
-            Print(" ✓\n"),
-            ResetColor
-        )?;
+        return Err(e).context("Failed to save build settings");
     }
+    execute!(
+        stdout,
+        SetForegroundColor(Color::Green),
+        Print(" ✓\n"),
+        ResetColor
+    )?;
 
     Ok(())
 }
@@ -756,6 +768,14 @@ pub(crate) fn shell_from_env() -> Option<Shell> {
     parse_shell_path(&std::env::var("SHELL").ok()?)
 }
 
+/// Whether shell rc content contains an active (uncommented) `omg hook` invocation.
+fn content_has_active_hook(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.contains("omg hook")
+    })
+}
+
 /// Whether `shell`'s rc file already contains the OMG hook line.
 ///
 /// Used by `omg init` for idempotent installs and by `omg doctor` to verify
@@ -765,7 +785,7 @@ pub(crate) fn shell_rc_has_hook(shell: Shell) -> bool {
         .ok()
         .and_then(|path| read_optional_shell_rc(&path.to_string_lossy()).ok())
         .flatten()
-        .is_some_and(|content| content.contains("omg hook"))
+        .is_some_and(|content| content_has_active_hook(&content))
 }
 
 fn ensure_shell_config_parent(config_path: &Path) -> Result<()> {
@@ -794,7 +814,7 @@ fn install_shell_hook(stdout: &mut io::Stdout, shell: Shell, start_daemon: bool)
     write!(stdout, " Installing {} hook...", shell.name())?;
 
     if let Some(content) = read_optional_shell_rc(&config_path.to_string_lossy())?
-        && content.contains("omg hook")
+        && content_has_active_hook(&content)
     {
         writeln!(stdout, " (already installed)")?;
         return Ok(());
@@ -983,21 +1003,22 @@ async fn capture_environment(stdout: &mut io::Stdout) -> Result<()> {
     write!(stdout, " Capturing environment...")?;
     stdout.flush()?;
 
-    // Use the existing env capture function
-    match crate::core::env::fingerprint::EnvironmentState::capture().await {
-        Ok(state) => {
-            if let Err(e) = state.save("omg.lock") {
-                writeln!(stdout, " (failed: {e})")?;
-            } else {
-                write!(stdout, " ")?;
-                write_styled(stdout, Color::Green, "✓")?;
-                writeln!(stdout)?;
-            }
-        }
-        Err(e) => {
-            writeln!(stdout, " (skipped: {e})")?;
-        }
+    if std::path::Path::new("omg.lock").exists() {
+        write!(stdout, " ")?;
+        write_styled(stdout, Color::Green, "✓")?;
+        writeln!(stdout, " (preserved existing omg.lock)")?;
+        return Ok(());
     }
+
+    let state = crate::core::env::fingerprint::EnvironmentState::capture()
+        .await
+        .context("Failed to capture environment fingerprint")?;
+    state
+        .save("omg.lock")
+        .context("Failed to write environment baseline omg.lock")?;
+    write!(stdout, " ")?;
+    write_styled(stdout, Color::Green, "✓")?;
+    writeln!(stdout)?;
 
     Ok(())
 }

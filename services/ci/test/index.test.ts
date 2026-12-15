@@ -173,11 +173,17 @@ describe('native CI lifecycle', () => {
     expect(f.container.running).toBe(false);
   });
 
-  test('output overflow destroys the whole container and fails', async () => {
-    const f = fixture({ output: 'x'.repeat(8 * 1024 * 1024 + 1) });
+  test('output overflow destroys the whole container, fails, and preserves a bounded tail', async () => {
+    const marker = 'ERROR_TAIL_MARKER';
+    const f = fixture({ output: 'x'.repeat(8 * 1024 * 1024) + marker });
     await f.ready();
     expect((await f.runner.run({ input, mode: 'run' })).accepted).toBe(false);
-    expect(f.evidence().error).toContain('output limit');
+    const evidence = f.evidence();
+    expect(evidence.error).toContain('output limit');
+    expect(evidence.logs.stdout.bytes).toBeGreaterThan(0);
+    expect(evidence.logs.stdout.bytes).toBeLessThanOrEqual(64 * 1024);
+    const savedStdout = f.objects.get(evidence.logs.stdout.key);
+    expect(new TextDecoder().decode(savedStdout instanceof Uint8Array ? savedStdout : new Uint8Array())).toContain(marker);
     expect(f.container.running).toBe(false);
   });
 
@@ -244,6 +250,7 @@ describe('native CI lifecycle', () => {
     const id = `run-123-1-${input.sourceSha}`;
     expect(f.data.get(id)).toMatchObject({ kind: 'closing' });
     expect(f.data.get('active')).toBe(id);
+    expect(f.objects.has(`${id}/evidence.json`)).toBe(false);
     const restarted = new NativeRunner(f.ctx, f.env);
     await f.ready();
     expect(f.evidence()).toMatchObject({ accepted: false, error: 'invocation interrupted' });

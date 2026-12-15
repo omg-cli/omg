@@ -12,8 +12,10 @@ test("baseline scans honor the bounded batch size and reject invalid budgets", a
     const digest = await fileHash(path);
     const sizes: number[] = [];
 
+    const state: ArchiveState = { digest, next_entry: 0, accepted: 0, exhausted: false, finished_at: null };
+
     const options = {
-        path, digest, state: { digest, next_entry: 0, accepted: 0, exhausted: false, finished_at: null } as ArchiveState,
+        path, digest, state,
         maxRecords: 100, batchSize: 2, encodeBatch,
         send: async (body: string) => { sizes.push(JSON.parse(body).records.length); },
         save: async () => {},

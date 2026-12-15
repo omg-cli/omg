@@ -33,7 +33,7 @@ export async function packRecords(records: readonly string[]): Promise<{key:stri
 
 export function r2Raw(bucket: Pick<R2Bucket, "get" | "put">): RawStore {
     return {
-        put: (key, value) => bucket.put(key, value),
+        async put(key, value) { await bucket.put(key, value); },
         get: async (key) => {
             if (!key.startsWith("cve-pack-")) return bucket.get(key);
             const match = pointerPattern.exec(key);

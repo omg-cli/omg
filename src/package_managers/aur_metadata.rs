@@ -239,46 +239,53 @@ async fn sync_aur_metadata_at(
     }
 
     let root = location.path();
-    let publication_lock =
-        tokio::task::spawn_blocking(move || lock_metadata(&location, MetadataAccess::Exclusive))
-            .await??;
-    let current = current_generation(&root).unwrap_or_else(|error| {
-        tracing::warn!("Ignoring incomplete AUR metadata generation: {error}");
-        None
-    });
-    if !force && current.is_some() {
-        let fresh = std::fs::metadata(root.join("manifest.json"))
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| {
-                modified_within_ttl(
-                    modified,
-                    Duration::from_secs(settings.aur.metadata_cache_ttl_secs),
-                )
-            });
-        if fresh {
-            return Ok(());
-        }
+    let read_location = location.clone();
+    let read_root = root.clone();
+    let ttl = Duration::from_secs(settings.aur.metadata_cache_ttl_secs);
+    let current = tokio::task::spawn_blocking(move || -> Result<Option<(Manifest, bool)>> {
+        let _shared_lock = match lock_metadata(&read_location, MetadataAccess::Shared) {
+            Ok(lock) => lock,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let current = current_generation(&read_root).unwrap_or_else(|error| {
+            tracing::warn!("Ignoring incomplete AUR metadata generation: {error}");
+            None
+        });
+        let fresh = current.is_some()
+            && std::fs::metadata(read_root.join("manifest.json"))
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified_within_ttl(modified, ttl));
+        Ok(current.map(|(manifest, _)| (manifest, fresh)))
+    })
+    .await??;
+
+    if !force && current.as_ref().is_some_and(|(_, fresh)| *fresh) {
+        return Ok(());
     }
     if current.is_none() && !force {
         let legacy = root.join("packages-meta-ext-v1.json.gz");
         let fresh = std::fs::metadata(&legacy)
             .and_then(|m| m.modified())
-            .is_ok_and(|modified| {
-                modified_within_ttl(
-                    modified,
-                    Duration::from_secs(settings.aur.metadata_cache_ttl_secs),
-                )
-            });
+            .is_ok_and(|modified| modified_within_ttl(modified, ttl));
         if fresh {
-            let root = root.clone();
-            tokio::task::spawn_blocking(move || {
-                let _publication_lock = publication_lock;
+            let root_for_legacy = root.clone();
+            let loc_for_legacy = location.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
                 anyhow::ensure!(
                     std::fs::metadata(&legacy)?.len() <= MAX_AUR_METADATA_BYTES,
                     "legacy AUR metadata exceeds size limit"
                 );
                 let bytes = std::fs::read(legacy)?;
-                publish_generation(&root, &bytes, AurMetaCache::default())
+                let staged = stage_generation(&root_for_legacy, &bytes)?;
+                let _publication_lock = lock_metadata(&loc_for_legacy, MetadataAccess::Exclusive)?;
+                commit_staged_generation(&root_for_legacy, staged, AurMetaCache::default())
             })
             .await??;
             return Ok(());
@@ -297,10 +304,11 @@ async fn sync_aur_metadata_at(
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         let (manifest, _) =
             current.context("AUR metadata server returned 304 without a complete generation")?;
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || {
-            let _publication_lock = publication_lock;
-            commit_manifest(&root, &manifest)
+        let root_for_304 = root.clone();
+        let loc_for_304 = location.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _publication_lock = lock_metadata(&loc_for_304, MetadataAccess::Exclusive)?;
+            commit_manifest(&root_for_304, &manifest)
         })
         .await??;
         return Ok(());
@@ -344,9 +352,10 @@ async fn sync_aur_metadata_at(
         etag,
         last_modified,
     };
-    tokio::task::spawn_blocking(move || {
-        let _publication_lock = publication_lock;
-        publish_generation(&root, &bytes, validators)
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let staged = stage_generation(&root, &bytes)?;
+        let _publication_lock = lock_metadata(&location, MetadataAccess::Exclusive)?;
+        commit_staged_generation(&root, staged, validators)
     })
     .await??;
 
@@ -381,7 +390,7 @@ fn commit_manifest(root: &Path, manifest: &Manifest) -> Result<()> {
     persist_file_atomically(&root.join("manifest.json"), &serde_json::to_vec(manifest)?)
 }
 
-fn publish_generation(root: &Path, bytes: &[u8], validators: AurMetaCache) -> Result<()> {
+fn stage_generation(root: &Path, bytes: &[u8]) -> Result<tempfile::TempDir> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     std::fs::create_dir_all(root)?;
@@ -400,6 +409,29 @@ fn publish_generation(root: &Path, bytes: &[u8], validators: AurMetaCache) -> Re
     file.sync_all()?;
     build_index(&archive, &index)?;
     File::open(generation.path())?.sync_all()?;
+    Ok(generation)
+}
+
+fn prune_old_generations(root: &Path, active_generation: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with("gen-") && name_str != active_generation {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn commit_staged_generation(
+    root: &Path,
+    generation: tempfile::TempDir,
+    validators: AurMetaCache,
+) -> Result<()> {
     let name = generation
         .path()
         .file_name()
@@ -407,14 +439,21 @@ fn publish_generation(root: &Path, bytes: &[u8], validators: AurMetaCache) -> Re
         .to_str()
         .context("invalid generation name")?
         .to_owned();
-    let _persisted = generation.keep();
     File::open(root)?.sync_all()?;
     let manifest = Manifest {
-        generation: name,
+        generation: name.clone(),
         validators,
     };
     commit_manifest(root, &manifest).context("Failed to publish AUR metadata generation")?;
+    let _persisted = generation.keep();
+    prune_old_generations(root, &name);
     Ok(())
+}
+
+#[cfg(test)]
+fn publish_generation(root: &Path, bytes: &[u8], validators: AurMetaCache) -> Result<()> {
+    let staged = stage_generation(root, bytes)?;
+    commit_staged_generation(root, staged, validators)
 }
 
 #[cfg(test)]

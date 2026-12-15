@@ -346,17 +346,56 @@ impl FstIndex {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn snapshot_file_identity(path: &Path) -> Option<SnapshotFileIdentity> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(SnapshotFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(SnapshotFileIdentity {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 /// Owned snapshot of the mmap-format Debian index, with zero-copy package access.
 pub struct DebianMmapIndex {
     bytes: AlignedVec,
     fst_mapping: FstMappingId,
+    file_identity: Option<SnapshotFileIdentity>,
     last_accessed: AtomicU64,
 }
 
 impl DebianMmapIndex {
     /// Open and validate an existing read-only package index.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::from_bytes(read_index_snapshot(path, MAX_INDEX_SNAPSHOT_BYTES)?)
+        let identity = snapshot_file_identity(path);
+        let mut index = Self::from_bytes(read_index_snapshot(path, MAX_INDEX_SNAPSHOT_BYTES)?)?;
+        index.file_identity = identity;
+        Ok(index)
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        self.file_identity.is_some() && self.file_identity == snapshot_file_identity(path)
     }
 
     fn from_file(file: &fs::File) -> Result<Self> {
@@ -376,6 +415,7 @@ impl DebianMmapIndex {
         Ok(Self {
             bytes,
             fst_mapping,
+            file_identity: None,
             last_accessed: AtomicU64::new(unix_now_secs()),
         })
     }
@@ -459,6 +499,7 @@ pub struct DebianPackage {
     pub description: String,
     pub section: String,
     pub priority: String,
+    /// Installed size in bytes (converted from Debian `Packages` KiB at ingestion).
     pub installed_size: u64,
     pub maintainer: String,
     pub architecture: String,
@@ -564,8 +605,21 @@ impl DebianPackageIndex {
         }
 
         let name_arch_component_key = format!("{name}:{arch}:{component}");
-        self.name_arch_component_to_idx
-            .insert(name_arch_component_key, idx);
+        if let Some(existing_idx) = self
+            .name_arch_component_to_idx
+            .get(&name_arch_component_key)
+            .copied()
+        {
+            if let Some(existing_pkg) = self.packages.get(existing_idx)
+                && is_better_arch_candidate(&pkg, existing_pkg)
+            {
+                self.name_arch_component_to_idx
+                    .insert(name_arch_component_key, idx);
+            }
+        } else {
+            self.name_arch_component_to_idx
+                .insert(name_arch_component_key, idx);
+        }
         self.packages.push(pkg);
     }
 
@@ -1009,11 +1063,11 @@ pub fn ensure_mmap_loaded() -> bool {
         return false;
     }
 
-    // Check if already loaded
+    // Check if already loaded and still matches the current on-disk file identity
     {
         let guard = crate::core::sync::read_cache(&DEBIAN_MMAP_INDEX);
         if let Some(ref mmap) = *guard {
-            if mmap.is_expired() {
+            if mmap.is_expired() || !mmap.matches_path(&mmap_path) {
                 drop(guard);
                 let mut write_guard = crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX);
                 *write_guard = None;
@@ -1325,6 +1379,7 @@ fn validate_native_packages_with_limit(lists: &Path, limit: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn parse_minimal_package_info(paragraph: &str, expected_name: &str) -> Option<(String, String)> {
     let mut name_matches = false;
     let mut version = String::new();
@@ -1440,6 +1495,8 @@ fn find_info_from_apt_lists_fast(name: &str) -> Result<Option<Package>> {
         return Ok(None);
     };
 
+    let mut best: Option<DebianPackage> = None;
+
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1458,44 +1515,63 @@ fn find_info_from_apt_lists_fast(name: &str) -> Result<Option<Package>> {
             continue;
         };
         let bytes = content.as_bytes();
+        let component = extract_component_from_path(&path);
+        let suite = extract_suite_from_path(&path);
+        let source_key = extract_source_key_from_path(&path);
 
-        let match_pos = if bytes.starts_with(start_pattern.as_bytes()) {
-            Some(0usize)
-        } else {
-            memmem::find(bytes, mid_pattern.as_bytes()).map(|pos| pos + 1)
-        };
+        let mut search_offset = 0usize;
+        while search_offset < bytes.len() {
+            let match_pos = if search_offset == 0 && bytes.starts_with(start_pattern.as_bytes()) {
+                Some(0usize)
+            } else {
+                memmem::find(&bytes[search_offset..], mid_pattern.as_bytes())
+                    .map(|rel| search_offset + rel + 1)
+            };
 
-        let Some(match_pos) = match_pos else {
-            continue;
-        };
-
-        let mut paragraph_start = match_pos;
-        while paragraph_start >= 2 {
-            if bytes[paragraph_start - 2] == b'\n' && bytes[paragraph_start - 1] == b'\n' {
+            let Some(match_pos) = match_pos else {
                 break;
+            };
+
+            let mut paragraph_start = match_pos;
+            while paragraph_start >= 2 {
+                if bytes[paragraph_start - 2] == b'\n' && bytes[paragraph_start - 1] == b'\n' {
+                    break;
+                }
+                paragraph_start -= 1;
             }
-            paragraph_start -= 1;
-        }
-        if paragraph_start < 2 {
-            paragraph_start = 0;
-        }
+            if paragraph_start < 2 {
+                paragraph_start = 0;
+            }
 
-        let paragraph_end =
-            memmem::find(&bytes[match_pos..], b"\n\n").map_or(bytes.len(), |rel| match_pos + rel);
+            let paragraph_end = memmem::find(&bytes[match_pos..], b"\n\n")
+                .map_or(bytes.len(), |rel| match_pos + rel);
 
-        let paragraph = &content[paragraph_start..paragraph_end];
-        if let Some((version, description)) = parse_minimal_package_info(paragraph, name) {
-            return Ok(Some(Package {
-                name: name.to_string(),
-                version: parse_version_or_zero(&version),
-                description,
-                source: PackageSource::Official,
-                installed: is_installed_fast(name)?,
-            }));
+            let paragraph = &content[paragraph_start..paragraph_end];
+            if let Ok(candidate) = parse_paragraph_str(paragraph, &component, &suite, &source_key)
+                && candidate.name == name
+            {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|existing| is_better_name_candidate(&candidate, existing));
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+
+            search_offset = paragraph_end.saturating_add(1);
         }
     }
 
-    Ok(None)
+    match best {
+        Some(pkg) => Ok(Some(Package {
+            name: pkg.name,
+            version: parse_version_or_zero(&pkg.version),
+            description: pkg.description,
+            source: PackageSource::Official,
+            installed: is_installed_fast(name)?,
+        })),
+        None => Ok(None),
+    }
 }
 
 fn append_dependencies(value: &str, dependencies: &mut Vec<String>) {
@@ -1563,9 +1639,13 @@ fn parse_paragraph_str(
             b"Section" => section = value.to_string(),
             b"Priority" => priority = value.to_string(),
             b"Installed-Size" => {
-                installed_size = value
+                // Debian `Packages` records `Installed-Size` in KiB; normalize to bytes at ingestion.
+                let kib: u64 = value
                     .parse()
                     .with_context(|| format!("Invalid Installed-Size value: {value}"))?;
+                installed_size = kib
+                    .checked_mul(1024)
+                    .with_context(|| format!("Installed-Size overflow: {value}"))?;
             }
             b"Maintainer" => maintainer = value.to_string(),
             b"Architecture" => architecture = value.to_string(),
@@ -2771,6 +2851,43 @@ fn status_paragraphs(mut content: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn lookup_dependencies_from_status(
+    content: &str,
+    package_name: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut found_target = false;
+    let mut dependencies = Vec::new();
+    let mut seen_deps = HashSet::new();
+    let mut reverse_deps = Vec::new();
+    let mut seen_reverse = HashSet::new();
+
+    for paragraph in status_paragraphs(content) {
+        if !status_paragraph_is_installed(paragraph) {
+            continue;
+        }
+
+        let Some(current_pkg) = control_field(paragraph, "Package") else {
+            continue;
+        };
+        let current_deps = status_dependency_names(paragraph, &["Depends", "Pre-Depends"]);
+
+        if current_pkg == package_name {
+            found_target = true;
+            for dep in current_deps {
+                if seen_deps.insert(dep.clone()) {
+                    dependencies.push(dep);
+                }
+            }
+        } else if current_deps.iter().any(|dep| dep == package_name)
+            && seen_reverse.insert(current_pkg.to_string())
+        {
+            reverse_deps.push(current_pkg.to_string());
+        }
+    }
+
+    found_target.then_some((dependencies, reverse_deps))
+}
+
 fn dependencies_from_status(content: &str, package_name: &str) -> (Vec<String>, Vec<String>) {
     let mut dependencies = Vec::new();
     let mut reverse_deps = Vec::new();
@@ -2845,6 +2962,29 @@ fn append_dependency_names(value: &str, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Look up dependencies and reverse dependencies for an installed package from
+/// `/var/lib/dpkg/status`.
+///
+/// Distinguishes database read errors (`Err`), uninstalled packages (`Ok(None)`),
+/// and installed packages with or without edges (`Ok(Some((deps, reverse_deps)))`).
+///
+/// # Errors
+pub fn lookup_package_dependencies(
+    package_name: &str,
+) -> Result<Option<(Vec<String>, Vec<String>)>> {
+    if crate::core::paths::test_mode() {
+        return Ok(Some((vec!["libc6".to_string()], vec![])));
+    }
+
+    let status_path = Path::new("/var/lib/dpkg/status");
+    if !status_path.exists() {
+        anyhow::bail!("dpkg status file not found: {}", status_path.display());
+    }
+
+    let content = read_native_text(status_path)?;
+    Ok(lookup_dependencies_from_status(&content, package_name))
 }
 
 /// Get package dependencies from `/var/lib/dpkg/status`.
@@ -2935,6 +3075,84 @@ fn installed_size_status(admin_dir: &Path) -> Result<String> {
         std::time::Duration::from_secs(30),
     )?;
     String::from_utf8(output).context("Invalid UTF-8 in dpkg size inventory")
+}
+
+fn package_size_tree_from_status(
+    content: &str,
+    package_name: &str,
+) -> Result<Option<(i64, Vec<(String, i64)>)>> {
+    let host_arch = debian_arch();
+    let mut size_by_identity: HashMap<(&str, &str), i64> = HashMap::new();
+    let mut size_by_name: HashMap<&str, i64> = HashMap::new();
+    let mut target_size: Option<i64> = None;
+    let mut target_deps: Vec<String> = Vec::new();
+    let mut seen_deps: HashSet<String> = HashSet::new();
+
+    for paragraph in status_paragraphs(content) {
+        if !status_paragraph_is_installed(paragraph) {
+            continue;
+        }
+        let Some(pkg) = control_field(paragraph, "Package") else {
+            continue;
+        };
+        let arch = control_field(paragraph, "Architecture").unwrap_or("all");
+        let parsed_size = control_field(paragraph, "Installed-Size")
+            .map(|size| status_size_bytes(size, pkg))
+            .transpose()?;
+
+        if let Some(size) = parsed_size {
+            size_by_identity.insert((pkg, arch), size);
+            if arch == host_arch || !size_by_name.contains_key(pkg) {
+                size_by_name.insert(pkg, size);
+            }
+        }
+
+        if pkg == package_name {
+            if let Some(size) = parsed_size
+                && (arch == host_arch || target_size.is_none())
+            {
+                target_size = Some(size);
+            }
+            for dep in status_dependency_names(paragraph, &["Depends", "Pre-Depends"]) {
+                if seen_deps.insert(dep.clone()) {
+                    target_deps.push(dep);
+                }
+            }
+        }
+    }
+
+    let Some(pkg_size) = target_size else {
+        return Ok(None);
+    };
+
+    let dep_sizes = target_deps
+        .into_iter()
+        .filter_map(|dep_name| {
+            let dep_size = size_by_identity
+                .get(&(dep_name.as_str(), host_arch))
+                .or_else(|| size_by_identity.get(&(dep_name.as_str(), "all")))
+                .or_else(|| size_by_name.get(dep_name.as_str()))
+                .copied()?;
+            Some((dep_name, dep_size))
+        })
+        .collect();
+
+    Ok(Some((pkg_size, dep_sizes)))
+}
+
+/// Get package size and deduplicated direct dependency sizes from a single
+/// snapshot of the current dpkg status database.
+/// Returns `Ok(None)` if the package is not installed.
+pub fn get_package_size_tree(package_name: &str) -> Result<Option<(i64, Vec<(String, i64)>)>> {
+    if crate::core::paths::test_mode() {
+        return Ok(Some((
+            1024 * 1024,
+            vec![("libc6".to_string(), 1024 * 1024)],
+        )));
+    }
+
+    let content = installed_size_status(Path::new("/var/lib/dpkg"))?;
+    package_size_tree_from_status(&content, package_name)
 }
 
 /// Get package size from the current dpkg database.
@@ -3844,7 +4062,7 @@ mod tests {
         assert_eq!(package.source_key, "deb.example_debian");
         assert_eq!(package.version, "2:9.1.0-1");
         assert_eq!(package.description, "Vi IMproved - enhanced vi editor");
-        assert_eq!(package.installed_size, 3500);
+        assert_eq!(package.installed_size, 3500 * 1024);
         Ok(())
     }
 

@@ -100,6 +100,25 @@ async fn wait_for_termination_signal() -> Result<()> {
     Ok(())
 }
 
+fn fast_status_path_for_socket(socket_path: &Path) -> Result<PathBuf> {
+    let file_name = socket_path
+        .file_name()
+        .context("Daemon socket path must have a file name")?;
+    let status_path = if file_name == std::ffi::OsStr::new("omg.sock") {
+        socket_path.with_file_name("omg.status")
+    } else {
+        let mut status_name = file_name.to_os_string();
+        status_name.push(".status");
+        socket_path.with_file_name(status_name)
+    };
+    anyhow::ensure!(
+        status_path != socket_path,
+        "Fast-status path {} collides with daemon socket path",
+        status_path.display()
+    );
+    Ok(status_path)
+}
+
 /// Run the daemon server
 pub async fn run(
     listener: UnixListener,
@@ -107,7 +126,7 @@ pub async fn run(
     socket_path: PathBuf,
 ) -> Result<()> {
     crate::core::security::audit::init_audit_logger_in(&state.audit_log_path)?;
-    let fast_status_path = socket_path.with_file_name("omg.status");
+    let fast_status_path = fast_status_path_for_socket(&socket_path)?;
     run_with_status_path(listener, state, socket_path, fast_status_path).await
 }
 
@@ -116,10 +135,11 @@ async fn write_fast_status_async(
     path: PathBuf,
     state: Arc<DaemonState>,
     index: Arc<super::index::PackageIndex>,
+    cache_gen: u64,
 ) -> Result<bool> {
     let published = tokio::task::spawn_blocking(move || {
         let mut result = Ok(());
-        let published = state.with_current_index(&index, || {
+        let published = state.with_current_index_at(&index, cache_gen, || {
             result = status.write_to_file(state.remember_fast_status_path(path));
         });
         result.map(|()| published)
@@ -140,6 +160,10 @@ fn daemon_shutdown_result(internal_failure: Option<String>) -> Result<()> {
     }
 }
 
+/// Common queries pre-warmed into the search cache on startup and maintenance.
+/// Empty queries are short-circuited in `handle_request` and never read from cache.
+const PREWARM_SEARCH_QUERIES: &[&str] = &["linux", "python", "node", "firefox", "git"];
+
 /// Pre-compute caches for instant first queries.
 ///
 /// Independent of status publication while the daemon is active:
@@ -153,9 +177,10 @@ async fn prewarm_caches(state: &Arc<DaemonState>, shutdown: &CancellationToken) 
     // fall through to a host package database.
     if state.caches_explicit_packages() {
         let explicit_index = state.index_snapshot();
+        let explicit_cache_gen = state.cache_generation();
         match state.explicit_packages().await {
             Ok(packages) => {
-                state.with_current_index(&explicit_index, || {
+                state.with_current_index_at(&explicit_index, explicit_cache_gen, || {
                     state.cache.update_explicit(packages);
                 });
                 tracing::debug!("Pre-warmed explicit package cache");
@@ -167,7 +192,8 @@ async fn prewarm_caches(state: &Arc<DaemonState>, shutdown: &CancellationToken) 
     }
 
     let index = state.index_snapshot();
-    for query in ["", "linux", "python", "node", "firefox", "git"] {
+    let cache_gen = state.cache_generation();
+    for query in PREWARM_SEARCH_QUERIES {
         if shutdown.is_cancelled() {
             return;
         }
@@ -181,7 +207,7 @@ async fn prewarm_caches(state: &Arc<DaemonState>, shutdown: &CancellationToken) 
                     return;
                 }
             };
-        if !state.with_current_index(&index, || {
+        if !state.with_current_index_at(&index, cache_gen, || {
             state.cache.insert_arc(query.to_string(), results);
         }) {
             return;
@@ -226,6 +252,7 @@ async fn run_with_status_path(
                 return;
             }
             let index = state.index_snapshot();
+            let cache_gen = state.cache_generation();
             let data_dir = state.runtime_data_dir.clone();
             let versions = match tokio::task::spawn_blocking(move || {
                 match crate::cli::runtimes::active_versions_in(&data_dir) {
@@ -281,6 +308,7 @@ async fn run_with_status_path(
                     fast_status_path.to_path_buf(),
                     Arc::clone(state),
                     Arc::clone(&index),
+                    cache_gen,
                 )
                 .await
                 {
@@ -337,12 +365,23 @@ async fn run_with_status_path(
                 return;
             }
             // The in-memory cache is authoritative, so persistence is best-effort.
-            state.with_current_index(&index, || {
-                if let Err(error) = state.persistent.set_status(&res_arc) {
-                    tracing::warn!("Failed to persist status cache: {error}");
-                }
-                state.cache.update_status(res_arc);
-            });
+            // Run the synchronous disk write (read + serialize + fsync + rename)
+            // on the blocking pool so it never stalls the async executor while
+            // holding the index read lock.
+            let state_persist = Arc::clone(state);
+            let index_persist = Arc::clone(&index);
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                state_persist.with_current_index_at(&index_persist, cache_gen, || {
+                    if let Err(error) = state_persist.persistent.set_status(&res_arc) {
+                        tracing::warn!("Failed to persist status cache: {error}");
+                    }
+                    state_persist.cache.update_status(res_arc);
+                });
+            })
+            .await
+            {
+                tracing::error!("Status persistence task panicked: {error}");
+            }
         }
 
         async fn maintain(
@@ -666,6 +705,24 @@ fn encode_bounded_response(response: &Response, request_id: u64) -> Result<Vec<u
     })?)
 }
 
+async fn send_response_frame_with_timeout<W>(
+    framed: &mut FramedWrite<W, LengthDelimitedCodec>,
+    response_bytes: Vec<u8>,
+    write_timeout: Duration,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let response_len = response_bytes.len();
+    if let Err(error) = await_client_write(framed.send(response_bytes.into()), write_timeout).await
+    {
+        GLOBAL_METRICS.inc_requests_failed();
+        return Err(error);
+    }
+    GLOBAL_METRICS.add_bytes_sent(response_len as u64);
+    Ok(())
+}
+
 async fn send_response_frame<W>(
     framed: &mut FramedWrite<W, LengthDelimitedCodec>,
     response_bytes: Vec<u8>,
@@ -673,15 +730,7 @@ async fn send_response_frame<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let response_len = response_bytes.len();
-    if let Err(error) =
-        await_client_write(framed.send(response_bytes.into()), CLIENT_WRITE_TIMEOUT).await
-    {
-        GLOBAL_METRICS.inc_requests_failed();
-        return Err(error);
-    }
-    GLOBAL_METRICS.add_bytes_sent(response_len as u64);
-    Ok(())
+    send_response_frame_with_timeout(framed, response_bytes, CLIENT_WRITE_TIMEOUT).await
 }
 
 /// Encode and send one error frame, accounting bytes sent. The shared tail
@@ -853,30 +902,37 @@ async fn handle_client_with_idle_timeout(
             continue;
         }
 
-        // Handle request with timeout to prevent hung clients
-        let response =
-            tokio::time::timeout(REQUEST_TIMEOUT, handle_request(Arc::clone(&state), request))
-                .await
-                .unwrap_or_else(|_| {
-                    tracing::warn!(
-                        "Request {} timed out after {:?}",
-                        request_id,
-                        REQUEST_TIMEOUT
-                    );
-                    GLOBAL_METRICS.inc_requests_failed();
-                    Response::Error {
-                        id: request_id,
-                        code: error_codes::INTERNAL_ERROR,
-                        message: format!(
-                            "Request timed out after {} seconds",
-                            REQUEST_TIMEOUT.as_secs()
-                        ),
-                    }
-                });
+        // Handle request and write response within one combined REQUEST_TIMEOUT
+        // budget so handler + slow-client write cannot exceed the drain deadline.
+        let request_deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        let response = tokio::time::timeout_at(
+            request_deadline,
+            handle_request(Arc::clone(&state), request),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                "Request {} timed out after {:?}",
+                request_id,
+                REQUEST_TIMEOUT
+            );
+            GLOBAL_METRICS.inc_requests_failed();
+            Response::Error {
+                id: request_id,
+                code: error_codes::INTERNAL_ERROR,
+                message: format!(
+                    "Request timed out after {} seconds",
+                    REQUEST_TIMEOUT.as_secs()
+                ),
+            }
+        });
 
-        // Encode and send response
+        // Encode and send response within the remaining request budget (capped at CLIENT_WRITE_TIMEOUT)
+        let remaining = request_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(CLIENT_WRITE_TIMEOUT);
         let response_bytes = encode_bounded_response(&response, request_id)?;
-        send_response_frame(&mut framed_write, response_bytes).await?;
+        send_response_frame_with_timeout(&mut framed_write, response_bytes, remaining).await?;
     }
 
     tracing::debug!("Client disconnected");
@@ -1987,7 +2043,7 @@ mod tests {
                 Some(["git".to_string()].as_slice())
             );
             assert_eq!(state.cache.get_explicit_count(), Some(1));
-            for query in ["", "linux", "python", "node", "firefox", "git"] {
+            for query in PREWARM_SEARCH_QUERIES {
                 if cancel_after_inventory {
                     assert!(
                         state.cache.get(query).is_none(),
@@ -2031,7 +2087,7 @@ mod tests {
         cancellation.cancel();
         prewarm_caches(&state, &cancellation).await;
         assert!(state.cache.get_explicit().is_none());
-        for query in ["", "linux", "python", "node", "firefox", "git"] {
+        for query in PREWARM_SEARCH_QUERIES {
             assert!(
                 state.cache.get(query).is_none(),
                 "cancelled query {query} warmed"
@@ -2079,9 +2135,11 @@ mod tests {
             socket_path,
             directory.path().join("omg.status"),
         ));
-        let queries = ["", "linux", "python", "node", "firefox", "git"];
         let warmed = tokio::time::timeout(Duration::from_secs(5), async {
-            while !queries.iter().all(|query| state.cache.get(query).is_some()) {
+            while !PREWARM_SEARCH_QUERIES
+                .iter()
+                .all(|query| state.cache.get(query).is_some())
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -2148,11 +2206,12 @@ mod tests {
             fast_status_path.clone(),
         ));
 
-        let queries = ["", "linux", "python", "node", "firefox", "git"];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if fast_status_path.is_file()
-                && queries.iter().all(|query| state.cache.get(query).is_some())
+                && PREWARM_SEARCH_QUERIES
+                    .iter()
+                    .all(|query| state.cache.get(query).is_some())
             {
                 break;
             }
@@ -2162,6 +2221,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(
+            state.cache.get("").is_none(),
+            "empty queries are short-circuited and must not occupy cache capacity"
+        );
 
         let response = tokio::time::timeout(Duration::from_secs(5), async {
             let stream = tokio::net::UnixStream::connect(&socket_path).await?;

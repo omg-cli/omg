@@ -12,10 +12,12 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+use super::common::extract_zip;
 use super::common::{
     GITHUB_USER_AGENT, GithubRelease, activate_version, begin_download, begin_staged_install,
-    complete_staged_install, download_with_progress, extract_zip, normalize_version,
-    parse_sha256_digest, print_already_installed, print_installed, print_using, version_cmp,
+    complete_staged_install, download_with_progress, normalize_version, parse_sha256_digest,
+    print_already_installed, print_installed, print_using, version_cmp,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -23,11 +25,12 @@ const BUN_RELEASES_URL: &str = "https://github.com/oven-sh/bun/releases/download
 const BUN_API_URL: &str = "https://api.github.com/repos/oven-sh/bun/releases";
 
 /// Bun version info
-#[derive(Debug, Clone)]
-pub(crate) struct BunVersion {
-    pub(crate) version: String,
-    pub(crate) prerelease: bool,
-}
+pub(crate) type BunVersion = super::common::ReleaseVersion;
+
+use super::common::{
+    pick_latest_stable_release as pick_latest_stable,
+    stable_release_names as available_version_names,
+};
 
 pub(crate) struct BunManager {
     security: super::security::RuntimeSecurity,
@@ -122,7 +125,7 @@ impl BunManager {
         let publisher =
             super::security::record_download("bun", version, &version_dir, download_path, url)?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        extract_zip(download_path, staging.path(), 1).await?;
+        let staging = super::common::extract_zip_staged(download_path, staging, None, 1).await?;
         self.publish_install(&staging, version)?;
         publisher.commit();
         Ok(())
@@ -230,23 +233,6 @@ fn parse_bun_versions(releases: Vec<GithubRelease>) -> Vec<BunVersion> {
     // "latest" and listing output are deterministic.
     versions.sort_by(|a, b| version_cmp(&b.version, &a.version));
     versions
-}
-
-/// Pick the newest non-prerelease version, so `latest` never pins an RC.
-fn pick_latest_stable(versions: Vec<BunVersion>) -> Option<String> {
-    versions
-        .into_iter()
-        .find(|version| !version.prerelease)
-        .map(|version| version.version)
-}
-
-/// Flatten Bun releases into stable version numbers for partial resolution.
-fn available_version_names(versions: &[BunVersion]) -> Vec<String> {
-    versions
-        .iter()
-        .filter(|version| !version.prerelease)
-        .map(|version| version.version.clone())
-        .collect()
 }
 
 fn bun_platform() -> Result<String> {

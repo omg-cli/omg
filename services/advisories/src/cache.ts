@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { object, sha256 } from "./domain";
 
 const MAX_CACHE_URL_LENGTH = 8 * 1024;
@@ -5,6 +6,10 @@ const MAX_CACHE_URL_LENGTH = 8 * 1024;
 const CACHE_ORIGIN = /^https?:\/\/(?:[a-z0-9.-]{1,253}|\[[a-f0-9:]{2,39}\])(?::[0-9]{1,5})?$/;
 
 const CACHE_DIGEST = /^[a-f0-9]{64}$/;
+
+const freshnessTimestamp = z.string().transform(value => Date.parse(value));
+
+const epssScoreTimestamp = z.string().transform(value => Date.parse(`${value}T00:00:00Z`));
 
 function publicRead(request: Request): boolean {
     return request.method === "GET" && !request.headers.has("authorization") &&
@@ -43,7 +48,7 @@ export async function publicResponse(request: Request, response: Response, now: 
     const text = await response.text();
     const body = object(JSON.parse(text));
 
-    const checked: unknown[] = [body.checked_at, body.cve_checked_at, body.kev_checked_at]
+    const checked = [body.checked_at, body.cve_checked_at, body.kev_checked_at]
         .filter((value) => value !== undefined);
 
     const milliseconds = Date.parse(now);
@@ -52,9 +57,9 @@ export async function publicResponse(request: Request, response: Response, now: 
 
     if (runtime) {
         if (body.coverage !== "assessed" || !Array.isArray(body.sources) || body.sources.length === 0 ||
-            body.sources.some((source: unknown) => object(source).complete !== true))
+            body.sources.some(source => object(source).complete !== true))
             return new Response(text, { status: response.status, headers: response.headers });
-        checked.push(...body.sources.map((source: unknown) => object(source).checked_at));
+        checked.push(...body.sources.map(source => object(source).checked_at ?? null));
     }
 
     if (epss && body.status === "unavailable")
@@ -63,14 +68,14 @@ export async function publicResponse(request: Request, response: Response, now: 
     let ttl = checked.length ? 60 : 0;
 
     for (const value of checked) {
-        const at = typeof value === "string" ? Date.parse(value) : NaN;
+        const at = freshnessTimestamp.safeParse(value).data ?? NaN;
         ttl = Math.min(ttl, Number.isFinite(at) && at <= milliseconds
             ? Math.max(0, Math.floor((at + freshness - milliseconds) / 1000)) : 0);
     }
 
     if (epss && body.status === "scored") {
         const day = object(body.score).date;
-        const at = typeof day === "string" ? Date.parse(`${day}T00:00:00Z`) : NaN;
+        const at = epssScoreTimestamp.safeParse(day).data ?? NaN;
         ttl = Math.min(ttl, Number.isFinite(at) ? Math.max(0, Math.floor((at + 2 * 24 * 60 * 60_000 - milliseconds) / 1000)) : 0);
     }
 

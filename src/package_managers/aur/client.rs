@@ -367,6 +367,13 @@ impl BuiltPackages {
         self.archives.len()
     }
 
+    /// Preserve each package's existing ALPM installation reason during bulk
+    /// upgrades so previously automatic dependencies are not promoted to
+    /// explicit packages.
+    pub(crate) fn preserve_installed_reasons(&mut self) {
+        self.requested_outputs.clear();
+    }
+
     fn require_profile(&self, current: AurSecurityProfile) -> Result<()> {
         anyhow::ensure!(
             current != AurSecurityProfile::Hardened || self.profile == AurSecurityProfile::Hardened,
@@ -478,6 +485,36 @@ impl ReviewedSource {
         })
     }
 
+    /// Restore reviewed file bytes (for example after `makepkg` `pkgver()` updates
+    /// `PKGBUILD` during the primary build) while keeping file permissions intact.
+    fn restore_reviewed_files(&self, directory: &Path) -> Result<()> {
+        for (rel_path, expected_bytes) in &self.files {
+            let target = directory.join(rel_path);
+            let current = std::fs::read(&target).ok();
+            if current.as_deref() != Some(expected_bytes.as_slice()) {
+                let mode = std::fs::symlink_metadata(&target)
+                    .ok()
+                    .map(|meta| meta.permissions());
+                crate::core::safe_ops::atomic_write_file_sync(&target, expected_bytes)
+                    .with_context(|| {
+                        format!(
+                            "Failed to restore reviewed AUR input {}",
+                            rel_path.display()
+                        )
+                    })?;
+                if let Some(perms) = mode {
+                    std::fs::set_permissions(&target, perms).with_context(|| {
+                        format!(
+                            "Failed to restore permissions on reviewed AUR input {}",
+                            rel_path.display()
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn optional_srcinfo(&self) -> Result<Option<Arc<alpm_srcinfo::SourceInfoV1>>> {
         if let Some(parsed) = self.parsed_srcinfo.get() {
             return Ok(Some(Arc::clone(parsed)));
@@ -574,10 +611,38 @@ fn contained_aur_symlink_target(root: &Path, link_path: &Path, target: &Path) ->
 }
 
 #[derive(Debug)]
+struct AurTarget {
+    name: String,
+    relations: Vec<String>,
+}
+
+#[derive(Debug)]
 struct AurDependencyPlan {
-    aur_dependencies: Vec<String>,
+    aur_dependencies: Vec<AurTarget>,
     official_dependencies: Vec<OfficialTarget>,
     package_outputs: Vec<String>,
+}
+
+fn verify_built_aur_dependency(target: &AurTarget, archives: &[PathBuf]) -> Result<()> {
+    use crate::package_managers::types::dependency_version_satisfies;
+
+    let built_identities: Vec<(String, String)> = archives
+        .iter()
+        .filter_map(|path| AurClient::pkg_name_and_version_from_archive(path))
+        .collect();
+    for relation in &target.relations {
+        let req_name = dependency_name(relation);
+        let satisfied = built_identities.iter().any(|(pkg_name, pkg_ver)| {
+            pkg_name == req_name && dependency_version_satisfies(relation, pkg_ver)
+        });
+        anyhow::ensure!(
+            satisfied,
+            "Built AUR dependency '{}' does not satisfy required relation '{}'",
+            target.name,
+            relation
+        );
+    }
+    Ok(())
 }
 
 fn resolve_official_dependency(
@@ -1473,15 +1538,27 @@ impl AurClient {
             let query_owned = query.to_string();
             let packages = tokio::task::spawn_blocking(move || -> Vec<Package> {
                 // Install resolution consumes this bounded search: reserve its
-                // exact source/binary identities before substring matches fill it.
-                let binary_name = format!("{query_owned}-bin");
+                // exact source/binary identities (case-insensitively) before
+                // substring matches fill it.
+                let query_lower = query_owned.to_lowercase();
+                let binary_name = format!("{query_lower}-bin");
                 let mut entries = Vec::with_capacity(50);
-                for name in [query_owned.as_str(), binary_name.as_str()] {
-                    if let Some(entry) = index.get(name) {
+                for name in [
+                    query_owned.as_str(),
+                    query_lower.as_str(),
+                    binary_name.as_str(),
+                ] {
+                    if let Some(entry) = index.get(name)
+                        && !entries.iter().any(
+                            |selected: &&crate::package_managers::aur_index::ArchivedAurEntry| {
+                                selected.name.as_str() == entry.name.as_str()
+                            },
+                        )
+                    {
                         entries.push(entry);
                     }
                 }
-                for entry in index.search(&query_owned, 50) {
+                for entry in index.search(&query_lower, 50) {
                     if entries.len() == 50 {
                         break;
                     }
@@ -2310,27 +2387,8 @@ impl AurClient {
                 crate::cli::modern_ui::modern_spinner("Updating", &format!("{package} source"));
             if let Err(error) = self.git_pull(&pkg_dir).await {
                 crate::cli::modern_ui::finish_clear(&pull_pb);
-                tracing::warn!(
-                    "Git pull failed for {package}: {error}. Recovering by recloning package repository."
-                );
-                remove_dir_as_user(&pkg_dir)
-                    .await
-                    .map_err(|cleanup_error| {
-                        tracing::warn!(
-                            "Failed to remove stale AUR cache for {package}: {cleanup_error}"
-                        );
-                        AurError::GitPullFailed(package.to_string())
-                    })?;
-                let recover_pb = crate::cli::modern_ui::modern_spinner(
-                    "Recovering",
-                    &format!("{package} source checkout"),
-                );
-                self.git_clone(package).await.map_err(|clone_error| {
-                    crate::cli::modern_ui::finish_clear(&recover_pb);
-                    tracing::warn!("Recovery clone failed for {package}: {clone_error}");
-                    AurError::GitPullFailed(package.to_string())
-                })?;
-                crate::cli::modern_ui::finish_success(&recover_pb, "Recovered", "source checkout");
+                tracing::warn!("Git checkout refresh failed for {package}: {error}");
+                return Err(AurError::GitPullFailed(package.to_string()).into());
             } else {
                 crate::cli::modern_ui::finish_success(
                     &pull_pb,
@@ -2435,13 +2493,15 @@ impl AurClient {
         Self::install_official_dependencies(&dependency_plan.official_dependencies).await?;
         for dep in dependency_plan.aur_dependencies {
             crate::cli::modern_ui::print_info(&format!(
-                "Installing AUR dependency for {package}: {dep}"
+                "Installing AUR dependency for {package}: {}",
+                dep.name
             ));
             let dep_packages = self
-                .build_only(&dep, &mut dependency_builds, sudoloop)
+                .build_only(&dep.name, &mut dependency_builds, sudoloop)
                 .await?;
+            verify_built_aur_dependency(&dep, &dep_packages)?;
             Self::install_built_packages(std::slice::from_ref(&dep_packages), sudoloop).await?;
-            crate::cli::modern_ui::print_success(&format!("Installed dependency: {dep}"));
+            crate::cli::modern_ui::print_success(&format!("Installed dependency: {}", dep.name));
         }
         self.ensure_dependencies_satisfied(&reviewed_digest, &package_outputs)
             .await?;
@@ -2449,26 +2509,30 @@ impl AurClient {
         let _package_build_guard = package_lock.lock().await;
         let _package_build_file_guard = self.acquire_package_base_file_lock(&package).await?;
 
-        // Best-effort pre-download: makepkg still fetches anything we miss.
-        match reviewed_digest
-            .optional_srcinfo()
-            .map(|metadata| metadata.map_or_else(Vec::new, |info| http_sources(&info)))
-        {
-            Ok(sources) if sources.is_empty() => {}
-            Ok(sources) => {
-                let summary = download_sources(sources, &env.srcdest).await;
-                if summary.failed > 0 {
+        // Best-effort pre-download only when build networking is enabled;
+        // offline builds (`!allow_network`) run strict source prefetch once
+        // inside `run_build` so sources are not fetched twice.
+        if self.settings.aur.allow_network {
+            match reviewed_digest
+                .optional_srcinfo()
+                .map(|metadata| metadata.map_or_else(Vec::new, |info| http_sources(&info)))
+            {
+                Ok(sources) if sources.is_empty() => {}
+                Ok(sources) => {
+                    let summary = download_sources(sources, &env.srcdest).await;
+                    if summary.failed > 0 {
+                        tracing::warn!(
+                            "Pre-downloaded {}/{} AUR sources for {package}; makepkg will retry the rest",
+                            summary.succeeded,
+                            summary.succeeded + summary.failed
+                        );
+                    }
+                }
+                Err(error) => {
                     tracing::warn!(
-                        "Pre-downloaded {}/{} AUR sources for {package}; makepkg will retry the rest",
-                        summary.succeeded,
-                        summary.succeeded + summary.failed
+                        "Failed to parse AUR sources for {package}: {error}; makepkg will fetch them"
                     );
                 }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    "Failed to parse AUR sources for {package}: {error}; makepkg will fetch them"
-                );
             }
         }
 
@@ -2596,23 +2660,8 @@ impl AurClient {
 
         if pkg_dir.exists() && pkgbuild_path.exists() {
             if let Err(e) = self.git_pull(&pkg_dir).await {
-                tracing::warn!(
-                    "Git pull failed for {}: {}. Recovering by recloning package repository.",
-                    package_base,
-                    e
-                );
-                remove_dir_as_user(&pkg_dir).await.map_err(|cleanup_err| {
-                    tracing::warn!(
-                        "Failed to remove stale AUR cache for {}: {}",
-                        package_base,
-                        cleanup_err
-                    );
-                    AurError::GitPullFailed(package_base.to_string())
-                })?;
-                self.git_clone(package_base).await.map_err(|clone_err| {
-                    tracing::warn!("Recovery clone failed for {}: {}", package_base, clone_err);
-                    AurError::GitPullFailed(package_base.to_string())
-                })?;
+                tracing::warn!("Git checkout refresh failed for {package_base}: {e}");
+                return Err(AurError::GitPullFailed(package_base.to_string()).into());
             }
         } else {
             if pkg_dir.exists() {
@@ -2659,11 +2708,18 @@ impl AurClient {
         Self::install_official_dependencies(&dependency_plan.official_dependencies).await?;
         for dependency in dependency_plan.aur_dependencies {
             crate::cli::modern_ui::print_info(&format!(
-                "Installing AUR dependency for {package}: {dependency}"
+                "Installing AUR dependency for {package}: {}",
+                dependency.name
             ));
-            let archives = self.build_only(&dependency, in_flight, sudoloop).await?;
+            let archives = self
+                .build_only(&dependency.name, in_flight, sudoloop)
+                .await?;
+            verify_built_aur_dependency(&dependency, &archives)?;
             Self::install_built_packages(std::slice::from_ref(&archives), sudoloop).await?;
-            crate::cli::modern_ui::print_success(&format!("Installed dependency: {dependency}"));
+            crate::cli::modern_ui::print_success(&format!(
+                "Installed dependency: {}",
+                dependency.name
+            ));
         }
         self.ensure_dependencies_satisfied(&reviewed_digest, &package_outputs)
             .await?;
@@ -2767,7 +2823,7 @@ impl AurClient {
                 continue;
             }
             let filename = entry.file_name().to_string_lossy().into_owned();
-            if (filename.ends_with(".pkg.tar.zst") || filename.ends_with(".pkg.tar.xz"))
+            if archive_reader::is_supported_package_archive_filename(&filename)
                 && expected_names.iter().any(|name| {
                     filename.starts_with(name) && filename.chars().nth(name.len()) == Some('-')
                 })
@@ -3079,6 +3135,10 @@ impl AurClient {
         crate::cli::modern_ui::print_info(&format!(
             "Rebuilding AUR package {base} with separate output storage for exact comparison"
         ));
+        // Restore the exact reviewed input snapshot before verification and the
+        // secondary build so `pkgver()` mutations to `PKGBUILD` during the first
+        // build do not cause the paired build to reject its own source tree.
+        source.restore_reviewed_files(pkg_dir)?;
         source.verify(pkg_dir)?;
         let mut secondary_env = self.makepkg_env(pkg_dir).await?;
         set_reproducible_source_epoch(&mut secondary_env, source)?;
@@ -3504,12 +3564,27 @@ impl AurClient {
         .await
         .context("Official dependency classification task failed")??;
 
-        let mut aur_dependencies = Vec::new();
+        let mut aur_targets: std::collections::BTreeMap<String, AurTarget> =
+            std::collections::BTreeMap::new();
         let mut unresolved = Vec::new();
         for dependency in other_dependencies {
             let name = dependency_name(&dependency);
-            if self.info(name).await?.is_some() {
-                aur_dependencies.push(name.to_string());
+            if let Some(pkg_info) = self.info(name).await? {
+                if !crate::package_managers::types::dependency_version_satisfies(
+                    &dependency,
+                    &pkg_info.version,
+                ) {
+                    unresolved.push(dependency);
+                    continue;
+                }
+                aur_targets
+                    .entry(name.to_string())
+                    .or_insert_with(|| AurTarget {
+                        name: name.to_string(),
+                        relations: Vec::new(),
+                    })
+                    .relations
+                    .push(dependency);
             } else {
                 unresolved.push(dependency);
             }
@@ -3520,8 +3595,7 @@ impl AurClient {
             "Unresolvable dependencies for '{package}': {}",
             unresolved.join(", ")
         );
-        aur_dependencies.sort();
-        aur_dependencies.dedup();
+        let aur_dependencies = aur_targets.into_values().collect();
         Ok(AurDependencyPlan {
             aur_dependencies,
             official_dependencies,
@@ -3589,17 +3663,22 @@ impl AurClient {
     async fn git_clone_from(&self, package: &str, url: &str) -> Result<()> {
         let safe_url = crate::core::http::redact_url(url);
         let dest = self.build_dir.join(package);
+        let limits = super::git_process::GitLimits {
+            stdout_bytes: 8 * 1024 * 1024,
+            stderr_bytes: 8 * 1024 * 1024,
+            staging_bytes: 256 * 1024 * 1024,
+            staging_entries: 25_000,
+            poll_interval: std::time::Duration::from_millis(250),
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 
-        if let Some(user) = original_user() {
+        let mut command = if let Some(user) = original_user() {
             let home = original_user_home()?;
             let dest_str = dest.to_string_lossy();
-
             let mut cmd = Command::from(sudo_as_user_program(&user, "git")?);
-
             if let Some(ref home_path) = home {
                 cmd.env("HOME", home_path);
             }
-
             cmd.args([
                 "clone",
                 "--depth=1",
@@ -3608,35 +3687,22 @@ impl AurClient {
                 url,
                 dest_str.as_ref(),
             ]);
-
-            cmd.env("GIT_TERMINAL_PROMPT", "0");
-            configure_auxiliary_output(&mut cmd);
-
-            let status = cmd
-                .stdin(std::process::Stdio::null())
-                .status()
-                .await
-                .with_context(|| format!("Failed to run git clone as user '{user}'"))?;
-
-            if !status.success() {
-                anyhow::bail!("git clone failed for {safe_url}");
-            }
+            cmd
         } else {
-            let mut command = Command::new("git");
-            command
-                .args(["clone", "--depth=1", "--filter=blob:none", "--"])
+            let mut cmd = Command::new("git");
+            cmd.args(["clone", "--depth=1", "--filter=blob:none", "--"])
                 .arg(url)
-                .arg(&dest)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(std::process::Stdio::null());
-            configure_auxiliary_output(&mut command);
-            let status = command
-                .status()
-                .await
-                .with_context(|| format!("Failed to run git clone for {safe_url}"))?;
-            if !status.success() {
-                anyhow::bail!("git clone failed for {safe_url}");
-            }
+                .arg(&dest);
+            cmd
+        };
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null());
+        let output = super::git_process::run_bounded_git(&mut command, &dest, limits, deadline)
+            .await
+            .with_context(|| format!("Failed to run bounded git clone for {safe_url}"))?;
+        if !output.status.success() {
+            anyhow::bail!("git clone failed for {safe_url}");
         }
         Ok(())
     }
@@ -3683,7 +3749,8 @@ impl AurClient {
             let summary = download_sources(sources, &env.srcdest).await;
             anyhow::ensure!(
                 summary.failed == 0,
-                "AUR source prefetch failed; build networking is disabled. Cache the declared sources before retrying."
+                "AUR source prefetch failed while build networking is disabled. \
+                 Enable 'aur.allow_network = true' in settings or retry when upstream sources are reachable."
             );
 
             // VCS sources (git+, svn+, …) are fetched by makepkg with a VCS
@@ -3697,8 +3764,8 @@ impl AurClient {
                 anyhow::ensure!(
                     vcs.needs_network.is_empty(),
                     "AUR package '{package}' declares VCS sources that must be fetched while building, \
-                     but build networking is disabled and no cached copy exists in SRCDEST: {}. \
-                     Set 'aur.allow_network = true' (or pre-populate SRCDEST) and retry.",
+                     but build networking is disabled: {}. \
+                     Set 'aur.allow_network = true' in settings and retry.",
                     vcs.needs_network.join(", ")
                 );
             }
@@ -4517,20 +4584,6 @@ impl AurClient {
             .join(format!("{package}.hash"))
     }
 
-    /// Legacy hash markers bind source text only, not the complete archive.
-    /// Do not promote recipe-writable payloads into trusted cache entries.
-    /// Reuse stays disabled until controller-owned archive provenance exists.
-    #[cfg(test)]
-    fn cached_artifacts(
-        _cache_name: &str,
-        _artifacts: &[String],
-        _pkg_dir: &Path,
-        _pkgdest: &Path,
-        _cache_key: &str,
-    ) -> Option<Vec<PathBuf>> {
-        None
-    }
-
     /// Install the built package via direct ALPM or elevated OMG transaction.
     pub(crate) async fn install_built_packages(
         batches: &[BuiltPackages],
@@ -4543,15 +4596,34 @@ impl AurClient {
         let settings = Settings::load()?;
         settings.aur.validate_security_profile()?;
         let profile = settings.aur.security_profile;
-        let mut inspections = Vec::new();
-        let mut items = Vec::new();
+        let mut archive_paths = Vec::new();
         for batch in batches {
             batch.require_profile(profile)?;
             for snapshot in &batch.archives {
-                let inspection =
-                    artifact_inspector::inspect_archive(&snapshot.path())?.into_inspection();
+                archive_paths.push(snapshot.path());
+            }
+        }
+        let inspections = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+            archive_paths
+                .into_iter()
+                .map(|path| {
+                    let inspection = artifact_inspector::inspect_archive(&path)?.into_inspection();
+                    inspection.enforce_profile(profile)?;
+                    Ok(inspection)
+                })
+                .collect()
+        })
+        .await
+        .context("AUR archive inspection worker failed")??;
+
+        let mut items = Vec::with_capacity(inspections.len());
+        let mut inspection_iter = inspections.iter();
+        for batch in batches {
+            for snapshot in &batch.archives {
+                let inspection = inspection_iter
+                    .next()
+                    .context("Missing archive inspection result")?;
                 snapshot.verify_sha256(&inspection.archive_sha256)?;
-                inspection.enforce_profile(profile)?;
                 items.push(InstallItem {
                     target: InstallTarget::Archive(snapshot.handoff()),
                     intent: if batch.requested_outputs.contains(&inspection.package_name) {
@@ -4560,7 +4632,6 @@ impl AurClient {
                         InstallIntent::Automatic
                     },
                 });
-                inspections.push(inspection);
             }
         }
         if let Some(prompt) = approval::exception_prompt(&inspections)? {
@@ -8998,12 +9069,18 @@ mod tests {
         let outputs = ["app".to_string(), "libs".to_string()];
 
         assert_eq!(
-            AurClient::cached_artifacts("shared", &outputs, &pkg_dir, dir.path(), "matching-key"),
-            None,
+            AurClient::select_cached_artifacts(
+                vec![app.clone(), libs.clone()],
+                &outputs,
+                &pkg_dir,
+                "shared"
+            ),
+            Some(vec![app.clone(), libs.clone()]),
+            "valid split outputs matching the reviewed checkout must be accepted",
         );
         assert!(
             AurClient::select_cached_artifacts(
-                vec![libs.clone(), app],
+                vec![libs.clone(), app.clone()],
                 &outputs,
                 &pkg_dir,
                 "shared"
@@ -9018,13 +9095,13 @@ mod tests {
 
         std::fs::remove_file(&libs).unwrap();
         assert!(
-            AurClient::cached_artifacts("shared", &outputs, &pkg_dir, dir.path(), "matching-key")
+            AurClient::select_cached_artifacts(vec![app.clone()], &outputs, &pkg_dir, "shared")
                 .is_none(),
             "a missing split output must reject the whole cached build",
         );
         write_split_archive(&libs, "pkgname = libs\npkgver = 9.9-1\npkgbase = shared\n");
         assert!(
-            AurClient::cached_artifacts("shared", &outputs, &pkg_dir, dir.path(), "matching-key")
+            AurClient::select_cached_artifacts(vec![app, libs], &outputs, &pkg_dir, "shared")
                 .is_none(),
             "a matching hash and filename must not hide one poisoned split output",
         );

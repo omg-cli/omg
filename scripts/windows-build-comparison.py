@@ -101,7 +101,7 @@ def execute(args):
     host = {'status': 'running', 'sourceSha': args.source_sha, 'templateSha256': record['templateSha256'],
             'sourceManifestSha256': identity['sourceManifestSha256'], 'guestMemoryMiB': args.memory_mib,
             'guestCpuCount': 4, 'jobs': 4, 'expectedGuest': expected}
-    guest, succeeded = QEMU.Guest(args, run, args.template, False, host), False
+    guest, succeeded, shutdown_ok = QEMU.Guest(args, run, args.template, False, host), False, False
     try:
         entry = json.loads(QEMU.MANIFEST.read_text(encoding='utf-8'))['images']['ubuntu-x86_64']
         original = os.environ.copy()
@@ -144,15 +144,21 @@ def execute(args):
                     host['collectionError'] = str(error)
                     succeeded = False
                 guest.poweroff()
+                shutdown_ok = True
             QEMU.require(QEMU.digest(args.template) == record['templateSha256'] and
                          QEMU.digest(args.image) == record['baseDigest'], 'immutable guest backing changed')
         finally:
             try:
-                if not host.get('evidenceArchiveSha256'):
+                if not host.get('evidenceArchiveSha256') or not shutdown_ok:
                     guest.preserve_disk = True
                 guest.close()
             finally:
-                host['status'] = 'complete' if succeeded and sys.exc_info()[0] is None else 'failed'
+                host['shutdownComplete'] = shutdown_ok
+                host['status'] = (
+                    'complete'
+                    if succeeded and shutdown_ok and bool(host.get('evidenceArchiveSha256')) and sys.exc_info()[0] is None
+                    else 'failed'
+                )
                 QEMU.write_json(run / 'receipt.json', host)
                 print(json.dumps({'status': host['status'], 'receipt': str(run / 'receipt.json')}), flush=True)
     QEMU.require(host['status'] == 'complete', 'comparison evidence collection did not complete')

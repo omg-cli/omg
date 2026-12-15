@@ -9,11 +9,14 @@ const command = promisify(execFile);
 
 const prefix = "/repos/omg-cli/omg";
 
-const distros = ["arch", "debian", "debian-trixie", "ubuntu", "fedora"];
+const qemuPartitions = [
+    { checkName: "QEMU behavioral verification (non-Fedora) / QEMU matrix result", distros: ["arch", "debian", "debian-trixie", "ubuntu"] },
+    { checkName: "QEMU behavioral verification (Fedora) / QEMU matrix result", distros: ["fedora"] },
+];
 
 export function admitQemuRun(run, headSha) {
     if (run.repository?.full_name !== "omg-cli/omg" || run.path !== ".github/workflows/ci.yml" ||
-        run.event !== "pull_request" || run.head_sha !== headSha || run.conclusion !== "success" ||
+        run.event !== "workflow_dispatch" || run.head_sha !== headSha || run.conclusion !== "success" ||
         run.status !== "completed" || !Number.isSafeInteger(run.id) || run.id < 1 ||
         !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1)
         throw new Error("QEMU CI producer does not bind this exact PR head.");
@@ -75,48 +78,62 @@ export async function inspectQemuArchive({ file, distro, headSha, runId }) {
 }
 
 export async function admitQemuArtifacts({ github, checks, headSha, baseSha, headTreeSha }) {
-    const check = checks.find((check) => check.name === "QEMU behavioral verification / QEMU matrix result");
-    const identity = /^https:\/\/github\.com\/omg-cli\/omg\/actions\/runs\/([1-9][0-9]*)\/job\/[1-9][0-9]*$/.exec(check?.details_url ?? "");
-
-    if (!identity) throw new Error("QEMU check lacks a trusted Actions run identity.");
-    const route = `${prefix}/actions/runs/${identity[1]}`;
-    const run = await github.request("GET", route);
-    admitQemuRun(run, headSha);
-    const artifacts = await github.request("GET", `${route}/artifacts?per_page=100`);
-
-    if (!Array.isArray(artifacts.artifacts) || artifacts.total_count !== artifacts.artifacts.length)
-        throw new Error("Incomplete QEMU artifact inventory.");
     const directory = await mkdtemp(path.join(tmpdir(), "omg-fix-review-qemu-"));
 
     if (path.dirname(directory) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith("omg-fix-review-qemu-"))
         throw new Error("Refusing to retire a directory outside the owned QEMU review scratch.");
 
     try {
-        for (const distro of distros) {
-            const matches = artifacts.artifacts.filter((artifact) => artifact.name === `qemu-evidence-${distro}`);
+        const admittedRuns = new Map();
 
-            if (matches.length !== 1 || matches[0].expired || !Number.isSafeInteger(matches[0].id) ||
-                matches[0].size_in_bytes > 16 * 1024 * 1024)
-                throw new Error("Missing, expired or oversized QEMU guest artifact.");
-            const artifact = matches[0];
+        for (const partition of qemuPartitions) {
+            const check = checks.find((entry) => entry.name === partition.checkName);
+            const identity = /^https:\/\/github\.com\/omg-cli\/omg\/actions\/runs\/([1-9][0-9]*)\/job\/[1-9][0-9]*$/.exec(check?.details_url ?? "");
 
-            const { stdout } = await command("gh", ["api", "--hostname", "github.com", `${prefix}/actions/artifacts/${artifact.id}/zip`],
-                { encoding: "buffer", timeout: 60000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+            if (!identity) throw new Error("QEMU check lacks a trusted Actions run identity.");
+            const runId = identity[1];
+            const route = `${prefix}/actions/runs/${runId}`;
+            let state = admittedRuns.get(runId);
 
-            const digest = `sha256:${createHash("sha256").update(stdout).digest("hex")}`;
+            if (!state) {
+                const run = await github.request("GET", route);
+                admitQemuRun(run, headSha);
+                const artifacts = await github.request("GET", `${route}/artifacts?per_page=100`);
 
-            if (digest !== artifact.digest) throw new Error("QEMU artifact digest mismatch.");
-            const file = path.join(directory, `${distro}.zip`);
-            await writeFile(file, stdout, { flag: "wx", mode: 0o600 });
-            const sourceSha = await inspectQemuArchive({ file, distro, headSha, runId: run.id });
-            const source = await github.request("GET", `${prefix}/git/commits/${sourceSha}`);
-            admitQemuSource(source, { headSha, baseSha, headTreeSha });
+                if (!Array.isArray(artifacts.artifacts) || artifacts.total_count !== artifacts.artifacts.length)
+                    throw new Error("Incomplete QEMU artifact inventory.");
+                state = { route, run, artifacts: artifacts.artifacts };
+                admittedRuns.set(runId, state);
+            }
+
+            for (const distro of partition.distros) {
+                const matches = state.artifacts.filter((artifact) => artifact.name === `qemu-evidence-${distro}`);
+
+                if (matches.length !== 1 || matches[0].expired || !Number.isSafeInteger(matches[0].id) ||
+                    matches[0].size_in_bytes > 16 * 1024 * 1024)
+                    throw new Error("Missing, expired or oversized QEMU guest artifact.");
+                const artifact = matches[0];
+
+                const { stdout } = await command("gh", ["api", "--hostname", "github.com", `${prefix}/actions/artifacts/${artifact.id}/zip`],
+                    { encoding: "buffer", timeout: 60000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+
+                const digest = `sha256:${createHash("sha256").update(stdout).digest("hex")}`;
+
+                if (digest !== artifact.digest) throw new Error("QEMU artifact digest mismatch.");
+                const file = path.join(directory, `${distro}.zip`);
+                await writeFile(file, stdout, { flag: "wx", mode: 0o600 });
+                const sourceSha = await inspectQemuArchive({ file, distro, headSha, runId: state.run.id });
+                const source = await github.request("GET", `${prefix}/git/commits/${sourceSha}`);
+                admitQemuSource(source, { headSha, baseSha, headTreeSha });
+            }
         }
 
-        const fresh = await github.request("GET", route);
-        admitQemuRun(fresh, headSha);
+        for (const { route, run } of admittedRuns.values()) {
+            const fresh = await github.request("GET", route);
+            admitQemuRun(fresh, headSha);
 
-        if (fresh.run_attempt !== run.run_attempt) throw new Error("QEMU producer attempt changed during admission.");
+            if (fresh.run_attempt !== run.run_attempt) throw new Error("QEMU producer attempt changed during admission.");
+        }
     } finally {
         await rm(directory, { recursive: true, force: true });
     }

@@ -275,7 +275,7 @@ pub fn run(
     let config = ContainerConfig {
         image: image.to_string(),
         name,
-        interactive: interactive || !detach,
+        interactive: interactive && !detach,
         rm: !detach,
         env: env_pairs,
         volumes: volume_pairs,
@@ -565,7 +565,11 @@ pub fn exec(container: &str, command: &[String]) -> Result<()> {
     let manager = ContainerManager::new()?;
 
     let cmd_refs: Vec<&str> = command.iter().map(String::as_str).collect();
-    let exit_code = manager.exec(container, &cmd_refs, true)?;
+    let interactive = {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    };
+    let exit_code = manager.exec(container, &cmd_refs, interactive)?;
 
     if exit_code != 0 {
         std::process::exit(exit_code);
@@ -616,8 +620,8 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
 
     let runtimes = project_container_runtimes(&cwd)?;
 
-    let manager = ContainerManager::new()
-        .unwrap_or_else(|_| ContainerManager::with_runtime(ContainerRuntime::Docker));
+    // Dockerfile generation is pure; avoid probing container engines.
+    let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
 
     let runtime_refs: Vec<(&str, &str)> = runtimes
         .iter()
@@ -682,8 +686,11 @@ fn create_new_dockerfile(path: &std::path::Path, contents: &[u8]) -> Result<()> 
         .create_new(true)
         .open(path)
         .with_context(|| format!("Refusing to overwrite existing {}", path.display()))?;
-    file.write_all(contents)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err.into());
+    }
     Ok(())
 }
 

@@ -34,7 +34,7 @@ Binaries through v0.1.221 pin the old signing repository in their compiled code.
 They cannot automatically trust the organization's future signatures. Moving
 across that boundary requires a one-time verified in-place upgrade using the
 organization-aware installer or the distribution's package manager. Inspect the
-canonical installer from `https://getomg.xyz/install.sh` before running it; it must
+canonical installer from `https://getomg.dev/install.sh` before running it; it must
 contain the organization-aware signer selection before using it for this step.
 After that upgrade, use `omg self-update` normally. Do not disable provenance
 verification to work around the repository transfer.

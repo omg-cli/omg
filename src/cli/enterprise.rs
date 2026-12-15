@@ -315,6 +315,19 @@ async fn generate_report(report_type: &str) -> Result<Report> {
         .context("Failed to fetch team members for enterprise report")?;
     let machine_count = members.len();
 
+    // Prefer live daemon metrics (which track requests across CLI invocations)
+    // over process-local counters that start at zero in a fresh CLI process.
+    #[cfg(unix)]
+    let metrics = match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut client = crate::core::client::DaemonClient::connect().await?;
+        client.metrics().await
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => snapshot,
+        _ => crate::core::metrics::GLOBAL_METRICS.snapshot(),
+    };
+    #[cfg(not(unix))]
     let metrics = crate::core::metrics::GLOBAL_METRICS.snapshot();
 
     Ok(Report {

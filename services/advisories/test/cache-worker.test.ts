@@ -12,23 +12,34 @@ test("real Worker caches public reads, isolates private reads and uses indexed r
     const build = await Bun.build({
         entrypoints: [fileURLToPath(new NodeURL("../src/index.ts", import.meta.url))], target: "browser",
     });
+
     expect(build.success).toBe(true);
     const output = build.outputs[0];
+
     if (!output) throw new Error("missing Worker bundle");
+
     const runtime = new Miniflare(convertV4MiniflareOptions({
         modules: true, script: await output.text(), compatibilityDate: "2026-11-13",
         d1Databases: ["DB"], r2Buckets: ["RAW"],
         bindings: { CVE_BATCH_SIZE: "32" },
     }));
+
     try {
         const db = await runtime.getD1Database("DB");
+
         for (const name of ["0001_advisories.sql", "0002_baseline_member_counter.sql", "0004_epss_cache.sql", "0006_baseline_publisher_proof.sql"]) {
             const source = await readFile(new NodeURL(`../migrations/${name}`, import.meta.url), "utf8");
             await db.batch(unstable_splitSqlQuery(source).map((query) => db.prepare(query)));
         }
+
         const raw = await runtime.getR2Bucket("RAW");
         const sql = d1Sql(db);
-        const store = new Store(sql, raw);
+
+        const store = new Store(sql, {
+            get: key => raw.get(key),
+            async put(key, value) { await raw.put(key, value); },
+        });
+
         const now = new Date().toISOString();
         await db.prepare("UPDATE source_checkpoint SET checked_at=?,complete=1,bootstrap_complete=1").bind(now).run();
         const id = "CVE-2026-9999";
@@ -56,6 +67,28 @@ test("real Worker caches public reads, isolates private reads and uses indexed r
         expect(refreshed.headers.get("etag")).not.toBe(tag);
         expect((await worker.fetch("https://advisories.example/v1/status")).headers.get("cache-control")).toBe("no-store");
 
+        const summaryUrl = `${url}?view=summary`;
+
+        const summary = await worker.fetch(summaryUrl, {
+            headers: { "if-none-match": String(refreshed.headers.get("etag")) },
+        });
+
+        const summaryTag = summary.headers.get("etag");
+
+        expect(summary.status).toBe(200);
+        expect(summaryTag).not.toBe(refreshed.headers.get("etag"));
+        expect(object(await summary.json())).not.toHaveProperty("payload_json");
+        expect((await worker.fetch(summaryUrl, {
+            headers: { "if-none-match": String(summaryTag) },
+        })).status).toBe(304);
+
+        const stillExact = await worker.fetch(url, {
+            headers: { "if-none-match": String(summaryTag) },
+        });
+
+        expect(stillExact.status).toBe(200);
+        expect(object(await stillExact.json())).toHaveProperty("payload_json");
+
         await db.prepare("INSERT INTO epss_cache VALUES(?,?,?,?,0)").bind(id, now, now, JSON.stringify({
             status: "OK", "status-code": 200, total: 1, offset: 0,
             data: [{ cve: id, epss: "0.25", percentile: "0.9", date: now.slice(0, 10), "time-series": [] }],
@@ -77,11 +110,14 @@ test("real Worker caches public reads, isolates private reads and uses indexed r
         const migration = await readFile(new NodeURL("../migrations/0003_recent_cves.sql", import.meta.url), "utf8");
         const index = await db.prepare(migration).run();
         let rowsRead = 0;
+
         const measured: Sql = { ...sql, all: async <T>(query: string, values: (string | number | null)[] = []) => {
             const result = await db.prepare(query).bind(...values).all<T>();
             rowsRead += result.meta.rows_read;
+
             return result.results;
         } };
+
         const page = await recentCves(new URL("https://advisories.example/v1/cves/recent?limit=2"), measured, now);
         expect(page.records.map((record) => record.id)).toEqual([id]);
         expect(rowsRead).toBeLessThanOrEqual(12);
@@ -103,9 +139,11 @@ test("real Worker caches public reads, isolates private reads and uses indexed r
         expect(narrower.status).toBe(200);
         expect(narrower.headers.get("etag")).not.toBe(recent.headers.get("etag"));
         expect(object(await narrower.json())).toMatchObject({ records: [{ id }] });
+
         const conditional = await worker.fetch(narrowerUrl, {
             headers: { "if-none-match": String(narrower.headers.get("etag")) },
         });
+
         expect(conditional.status).toBe(304);
         const invalidPage = await worker.fetch(`${recentUrl}?limit=0`);
         expect(invalidPage.status).toBe(400);

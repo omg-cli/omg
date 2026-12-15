@@ -207,21 +207,10 @@ async fn download_db(
         PathBuf::from(path)
     };
 
-    let existing_mtime = if live_dest.exists() {
-        tokio::fs::metadata(live_dest)
-            .await
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|d| httpdate::fmt_http_date(std::time::UNIX_EPOCH + d))
-            })
-    } else {
-        None
-    };
-
-    let urls = if existing_mtime.is_some() || urls.len() <= 1 {
+    // Do not send the local file's download mtime as `If-Modified-Since`:
+    // a lagging mirror whose snapshot is newer than our previous sync but
+    // older than our local download clock could answer 304 Not Modified.
+    let urls = if urls.len() <= 1 {
         urls
     } else {
         task.set_message("racing mirrors...");
@@ -257,12 +246,7 @@ async fn download_db(
                 tokio::time::sleep(backoff).await;
             }
 
-            let mut req = client.get(url);
-            if let Some(ref mtime) = existing_mtime {
-                req = req.header(reqwest::header::IF_MODIFIED_SINCE, mtime);
-            }
-
-            let response = match req.send().await {
+            let response = match client.get(url).send().await {
                 Ok(resp) => resp,
                 Err(e) => {
                     last_error = Some(anyhow::anyhow!("Failed to connect to {safe_url}: {e}"));
@@ -272,32 +256,6 @@ async fn download_db(
                     break;
                 }
             };
-
-            if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-                tokio::fs::copy(live_dest, staged_dest)
-                    .await
-                    .with_context(|| {
-                        format!("Failed to stage unchanged database {}", live_dest.display())
-                    })?;
-                match download_database_signature(
-                    client,
-                    url,
-                    staged_signature,
-                    &live_signature,
-                    siglevel,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        task.finish(Outcome::Done);
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        last_error = Some(error);
-                        continue;
-                    }
-                }
-            }
 
             if crate::core::http::is_retryable_status(response.status()) {
                 last_error = Some(anyhow::anyhow!("HTTP {}: {safe_url}", response.status()));
@@ -440,11 +398,34 @@ fn commit_staged_databases(
     commit_staged_files(&files, failed_downloads, database_root, staging)
 }
 
+type LiveFileStamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn observe_live_file_stamps(paths: &[PathBuf]) -> Vec<LiveFileStamp> {
+    paths
+        .iter()
+        .map(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+        })
+        .collect()
+}
+
 fn commit_staged_files(
     files: &[StagedFile],
     failed_downloads: usize,
     database_root: &Path,
     staging: &mut tempfile::TempDir,
+) -> Result<()> {
+    commit_staged_files_checked(files, failed_downloads, database_root, staging, None)
+}
+
+fn commit_staged_files_checked(
+    files: &[StagedFile],
+    failed_downloads: usize,
+    database_root: &Path,
+    staging: &mut tempfile::TempDir,
+    expected_live_stamps: Option<&[LiveFileStamp]>,
 ) -> Result<()> {
     anyhow::ensure!(
         failed_downloads == 0,
@@ -466,6 +447,16 @@ fn commit_staged_files(
             database_root.display()
         )
     })?;
+    if let Some(expected) = expected_live_stamps {
+        let dest_paths: Vec<PathBuf> = files.iter().map(|f| f.destination.clone()).collect();
+        let current = observe_live_file_stamps(&dest_paths);
+        if current != expected {
+            let _ = alpm.trans_release();
+            anyhow::bail!(
+                "Package databases changed concurrently while downloading; refusing to publish stale view"
+            );
+        }
+    }
     let mut publications = files
         .iter()
         .map(|file| DatabasePublication {
@@ -657,6 +648,17 @@ pub async fn sync_databases_parallel() -> Result<()> {
             .with_context(|| format!("Failed to create {}", sync_dir.display()))?;
     }
 
+    let initial_live_destinations: Vec<PathBuf> = repository_urls
+        .iter()
+        .flat_map(|(name, _)| {
+            [
+                sync_dir.join(format!("{name}.db")),
+                sync_dir.join(format!("{name}.db.sig")),
+            ]
+        })
+        .collect();
+    let initial_live_stamps = observe_live_file_stamps(&initial_live_destinations);
+
     // Download the complete repository set into a same-filesystem staging
     // directory. A failed mirror must not leave a mix of old and new live DBs.
     let staging = tempfile::Builder::new()
@@ -799,11 +801,12 @@ pub async fn sync_databases_parallel() -> Result<()> {
     let failed_downloads = errors.len();
     tokio::task::spawn_blocking(move || {
         let mut staging = staging;
-        let result = commit_staged_files(
+        let result = commit_staged_files_checked(
             &staged_files,
             failed_downloads,
             &database_root,
             &mut staging,
+            Some(&initial_live_stamps),
         );
         crate::package_managers::alpm_direct::clear_alpm_cache();
         result

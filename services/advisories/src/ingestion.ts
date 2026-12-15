@@ -140,13 +140,13 @@ export async function refreshCves(
 
     if (!checkpoint) throw new Error("missing migration");
 
-    const response = await upstream(
-        SOURCES.cve,
-        checkpoint.complete ? checkpoint.etag : null,
-        fetcher,
-    );
+    const validator = checkpoint.complete && checkpoint.revision ? checkpoint.etag : null;
+
+    const response = await upstream(SOURCES.cve, validator, fetcher);
 
     if (response.status === 304) {
+        if (!validator) throw new Error("unexpected CVE delta revalidation");
+
         await store.sql.batch([
             {
                 sql: "UPDATE source_checkpoint SET checked_at=?,error=NULL WHERE source=?",
@@ -159,11 +159,19 @@ export async function refreshCves(
 
     const cursor = checkpoint.cursor ? readDeltaCursor(checkpoint.cursor) : null;
 
-    const { batch, caughtUp, nextCursor } = await deltaBatch(
+    const { batch, caughtUp, nextCursor, latestCursor } = await deltaBatch(
         response.body,
         cursor,
         batchSize,
     );
+
+    if (checkpoint.revision) {
+        const completed = readDeltaCursor(checkpoint.revision);
+
+        if (latestCursor.event < completed.event ||
+            (latestCursor.event === completed.event && latestCursor.offset < completed.offset))
+            throw new Error("CVE delta publisher watermark moved backwards");
+    }
 
     await ingestCveGroups(batch.map(({ item }) => item), async (item) => {
         const record = await upstream(item.url, null, fetcher);
@@ -171,17 +179,19 @@ export async function refreshCves(
             await boundedBody(record.body, LIMITS.cveRecord),
             now,
             item.id,
+            item.updated,
         );
     });
     await store.sql.batch([
         {
-            sql: "UPDATE source_checkpoint SET cursor=?,checked_at=?,fetched_at=?,etag=?,complete=?,error=NULL WHERE source=?",
+            sql: "UPDATE source_checkpoint SET cursor=?,checked_at=?,fetched_at=?,etag=CASE WHEN EXISTS(SELECT 1 FROM source_record WHERE supported=0) THEN NULL ELSE ? END,complete=CASE WHEN EXISTS(SELECT 1 FROM source_record WHERE supported=0) THEN 0 ELSE ? END,revision=?,error=CASE WHEN EXISTS(SELECT 1 FROM source_record WHERE supported=0) THEN 'unsupported CVE schema or state' ELSE NULL END WHERE source=?",
             values: [
                 nextCursor ? JSON.stringify(nextCursor) : checkpoint.cursor,
                 now,
                 now,
                 caughtUp ? response.headers.get("etag") : null,
                 Number(caughtUp),
+                caughtUp ? JSON.stringify(latestCursor) : checkpoint.revision,
                 "cve",
             ],
         },
@@ -199,14 +209,17 @@ export async function refreshSource(
 
     if (!(await store.lease(source, owner, now))) return false;
     const writer = store.writer(source, owner);
-    await writer.sql.batch([
-        {
-            sql: "INSERT INTO ingestion_run(id,source,started_at) VALUES(?,?,?)",
-            values: [owner, source, now],
-        },
-    ]);
+    let runRecorded = false;
 
     try {
+        await writer.sql.batch([
+            {
+                sql: "INSERT INTO ingestion_run(id,source,started_at) VALUES(?,?,?)",
+                values: [owner, source, now],
+            },
+        ]);
+        runRecorded = true;
+
         if (source === "cve")
             await refreshCves(writer, fetcher, now, batchSize);
         else await refreshSnapshot(writer, source, fetcher, now);
@@ -222,16 +235,21 @@ export async function refreshSource(
                 ? error.message.slice(0, 200)
                 : "ingestion failed";
 
-        await writer.sql.batch([
+        const failureCommands: Command[] = [
             {
                 sql: "UPDATE source_checkpoint SET error=?,complete=0 WHERE source=?",
                 values: [message, source],
             },
-            {
+        ];
+
+        if (runRecorded) {
+            failureCommands.push({
                 sql: "UPDATE ingestion_run SET finished_at=?,error=? WHERE id=?",
                 values: [now, message, owner],
-            },
-        ]);
+            });
+        }
+
+        await writer.sql.batch(failureCommands);
         console.error(
             JSON.stringify({
                 event: "ingestion_failed",
@@ -253,7 +271,17 @@ export async function refresh(
     batchSize = LIMITS.deltaRecords,
 ) {
     for (const source of ["arch", "kev", "cve"] satisfies Feed[]) {
-        await refreshSource(store, source, fetcher, now, batchSize);
+        try {
+            await refreshSource(store, source, fetcher, now, batchSize);
+        } catch (error) {
+            console.error(
+                JSON.stringify({
+                    event: "ingestion_source_failed",
+                    source,
+                    error: error instanceof Error ? error.message.slice(0, 200) : "ingestion failed",
+                }),
+            );
+        }
     }
 
     await store.sql.batch([

@@ -141,14 +141,16 @@ impl SudoLoop {
         tracing::debug!("Sudoloop: immediate credential refresh requested");
 
         let result = async {
-            let output = crate::core::privilege::sudo_command()?
-                .arg("-v")
+            let mut cmd = crate::core::privilege::sudo_command()?;
+            cmd.arg("-v")
+                .arg("-n")
+                .kill_on_drop(true)
                 .stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::inherit())
-                .arg("-n")
-                .status()
-                .await?;
+                .stderr(std::process::Stdio::inherit());
+            let output = tokio::time::timeout(Duration::from_secs(5), cmd.status())
+                .await
+                .map_err(|_| anyhow::anyhow!("sudo -v -n timed out after 5s"))??;
             Ok::<_, anyhow::Error>(output)
         }
         .await;

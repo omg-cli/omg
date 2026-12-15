@@ -20,10 +20,19 @@ describe("translateSqlForPostgres", () => {
 
     test("translates aliased json_each and json_extract in baseline conflict check", () => {
         const sql =
-            "SELECT b.cve_id FROM json_each(?) j CROSS JOIN baseline_member b ON b.session_id=? AND b.cve_id=json_extract(j.value,'$.id') WHERE b.payload_sha256<>json_extract(j.value,'$.hash') LIMIT 1";
+            "SELECT b.cve_id FROM json_each(?) j INNER JOIN baseline_member b ON b.session_id=? AND b.cve_id=json_extract(j.value,'$.id') WHERE b.payload_sha256<>json_extract(j.value,'$.hash') LIMIT 1";
 
         expect(translateSqlForPostgres(sql)).toBe(
-            "SELECT b.cve_id FROM jsonb_array_elements($1::jsonb) AS j(value) CROSS JOIN baseline_member b ON b.session_id=$2 AND b.cve_id=(j.value->>'id') WHERE b.payload_sha256<>(j.value->>'hash') LIMIT 1",
+            "SELECT b.cve_id FROM jsonb_array_elements($1::jsonb) AS j(value) INNER JOIN baseline_member b ON b.session_id=$2 AND b.cve_id=(j.value->>'id') WHERE b.payload_sha256<>(j.value->>'hash') LIMIT 1",
+        );
+    });
+
+    test("rewrites legacy SQLite CROSS JOIN ... ON into PostgreSQL INNER JOIN ... ON", () => {
+        const sql =
+            "SELECT b.cve_id FROM json_each(?) j CROSS JOIN baseline_member b ON b.session_id=? AND b.cve_id=json_extract(j.value,'$.id') LIMIT 1";
+
+        expect(translateSqlForPostgres(sql)).toBe(
+            "SELECT b.cve_id FROM jsonb_array_elements($1::jsonb) AS j(value) INNER JOIN baseline_member b ON b.session_id=$2 AND b.cve_id=(j.value->>'id') LIMIT 1",
         );
     });
 
@@ -42,6 +51,15 @@ describe("translateSqlForPostgres", () => {
 
         expect(translateSqlForPostgres(sql)).toBe(
             "INSERT INTO kev_annotation(cve_id,payload_json,catalog_sha256) SELECT (_je.value->>'cveID'),_je.value::text,$1 FROM jsonb_array_elements($2::jsonb) AS _je(value)",
+        );
+    });
+
+    test("casts TEXT payload_json to jsonb when translating json_extract for KEV ordering", () => {
+        const sql =
+            "SELECT cve_id,payload_json FROM kev_annotation ORDER BY COALESCE(json_extract(payload_json,'$.dateAdded'),'') DESC, cve_id DESC LIMIT 200";
+
+        expect(translateSqlForPostgres(sql)).toBe(
+            "SELECT cve_id,payload_json FROM kev_annotation ORDER BY COALESCE(((payload_json::jsonb)->>'dateAdded'),'') DESC, cve_id DESC LIMIT 200",
         );
     });
 });

@@ -20,7 +20,7 @@ You usually do not download OMG by hand. The installer script works out which re
 
 | Your computer | What OMG uses there | Release file the installer downloads |
 | --- | --- | --- |
-| Arch Linux (64-bit Intel or AMD) | Arch packages (ALPM) and the AUR | `omg-v<version>-x86_64-linux-arch.tar.gz` |
+| Arch Linux (64-bit Intel or AMD, `x86-64-v2` or newer) | Arch packages (ALPM) and the AUR | `omg-v<version>-x86_64-linux-arch.tar.gz` |
 | Debian 12 or Ubuntu 24.04 (64-bit Intel or AMD) | Debian packages (APT 6) | `omg-v<version>-x86_64-linux-debian.tar.gz` or `omg-v<version>-x86_64-linux-ubuntu.tar.gz` |
 | Debian 13 or Ubuntu 26.04 (64-bit Intel or AMD) | Debian packages (APT 7) | `omg-v<version>-x86_64-linux-debian-trixie.tar.gz` |
 | Fedora (64-bit Intel or AMD) | RPM packages (DNF) | `omg-v<version>-x86_64-linux-fedora.tar.gz` |
@@ -78,7 +78,7 @@ Before replacing an installed pair, the installer and self-updater verify that b
 > **Warning:** the installer changes your computer. It copies the OMG programs into your home folder and, unless you set `OMG_SKIP_SHELL=1`, it can also add lines to your shell start-up files. Read it before you run it.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
 less omg-install.sh
 ```
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 
@@ -18,6 +20,7 @@ type UpdateReply = oneshot::Sender<Result<Vec<UpdateInfo>>>;
 
 pub struct AlpmWorker {
     tx: Option<tokio::sync::mpsc::Sender<UpdateReply>>,
+    shutdown: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -49,6 +52,8 @@ impl AlpmWorker {
     pub fn new() -> Result<Self> {
         let (tx, mut rx) = request_channel();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
 
         let thread = thread::spawn(move || {
             let mut loaded = match load_alpm_worker() {
@@ -70,6 +75,12 @@ impl AlpmWorker {
             }
 
             while let Some(reply) = rx.blocking_recv() {
+                if worker_shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if reply.is_closed() {
+                    continue;
+                }
                 let result = match refresh_if_catalog_changed(&mut loaded) {
                     Ok(()) => collect_updates(&loaded.handle),
                     Err(error) => Err(error),
@@ -85,11 +96,15 @@ impl AlpmWorker {
             .map_err(anyhow::Error::msg)?;
         Ok(Self {
             tx: Some(tx),
+            shutdown,
             thread: Some(thread),
         })
     }
 
     pub async fn list_updates(&self) -> Result<Vec<UpdateInfo>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            anyhow::bail!("ALPM worker is shutting down");
+        }
         let (tx, rx) = oneshot::channel();
         self.tx
             .as_ref()
@@ -105,6 +120,9 @@ impl AlpmWorker {
 
 impl Drop for AlpmWorker {
     fn drop(&mut self) {
+        // Signal immediate shutdown before dropping the sender so queued
+        // requests are not scanned after Drop begins.
+        self.shutdown.store(true, Ordering::Release);
         // Closing the last request sender lets the owner thread leave
         // blocking_recv and destroy its native libalpm handle. Join before
         // process/runtime teardown so native destruction cannot race exit.
@@ -124,14 +142,21 @@ pub(crate) fn worker_with_shutdown_gate(
     release: std_mpsc::Receiver<()>,
 ) -> AlpmWorker {
     let (tx, mut rx) = request_channel();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = Arc::clone(&shutdown);
     let thread = thread::spawn(move || {
-        while rx.blocking_recv().is_some() {}
+        while rx.blocking_recv().is_some() {
+            if worker_shutdown.load(Ordering::Acquire) {
+                break;
+            }
+        }
         started.send(()).expect("fixture controller is alive");
         shutdown_started.notify_one();
         release.recv().expect("fixture releases native shutdown");
     });
     AlpmWorker {
         tx: Some(tx),
+        shutdown,
         thread: Some(thread),
     }
 }

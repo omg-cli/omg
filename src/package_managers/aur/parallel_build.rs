@@ -305,6 +305,7 @@ impl ParallelBuilder {
         let mut in_flight_jobs = HashMap::new();
         let mut package_iter = packages.iter();
         let mut wave_archives = Vec::new();
+        let mut built_jobs = Vec::new();
 
         // Drain the independent wave even after a failure; aborting a native
         // build's setsid waiter can leave its compiler process group running.
@@ -346,9 +347,13 @@ impl ParallelBuilder {
                 .with_context(|| format!("Missing build job for completed task {task_id}"))?;
             let failed = build_result.is_err();
             match build_result {
-                Ok(archives) => {
+                Ok(mut archives) => {
+                    // Bulk upgrades must preserve each package's existing ALPM
+                    // installation reason instead of promoting dependencies to
+                    // explicit packages.
+                    archives.preserve_installed_reasons();
                     wave_archives.push(archives);
-                    summary.record_job_result(job, Ok(()));
+                    built_jobs.push(job);
                 }
                 Err(error) => summary.record_job_result(job, Err(error)),
             }
@@ -372,7 +377,19 @@ impl ParallelBuilder {
                 archive_count,
                 if archive_count == 1 { "" } else { "s" }
             ));
-            AurClient::install_built_packages(&wave_archives, None).await?;
+            match AurClient::install_built_packages(&wave_archives, None).await {
+                Ok(()) => {
+                    for job in built_jobs {
+                        summary.record_job_result(job, Ok(()));
+                    }
+                }
+                Err(error) => {
+                    let message = format!("Built archive installation failed: {error:#}");
+                    for job in built_jobs {
+                        summary.record_job_result(job, Err(anyhow::anyhow!("{message}")));
+                    }
+                }
+            }
         }
 
         Ok(summary)

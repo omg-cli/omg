@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     activate_version_with_lease, begin_download, begin_staged_install, complete_staged_install,
-    download_with_progress, extract_tar_xz, normalize_version, print_already_installed,
-    print_installed, print_using,
+    download_with_progress, normalize_version, print_already_installed, print_installed,
+    print_using,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -215,7 +215,7 @@ impl NodeManager {
         let publisher =
             super::security::record_download("node", &version, &version_dir, &download_path, &url)?;
         let staging = begin_staged_install(&self.versions_dir)?;
-        extract_tar_xz(&download_path, staging.path(), 1).await?;
+        let staging = super::common::extract_tar_xz_staged(&download_path, staging, 1).await?;
         self.publish_install(&staging, &version)?;
         publisher.commit();
 
@@ -242,19 +242,35 @@ impl NodeManager {
     }
 
     /// Resolve a partial version request (`20`, `20.1`) to the newest matching
-    /// nodejs.org release. This must happen before any download URL is built;
-    /// the interpolation is exact-string, so an unresolved partial would 404.
+    /// nodejs.org release, falling back to the best matching locally installed
+    /// version when upstream metadata is unreachable (offline selection).
     /// Exact and non-numeric requests pass through unchanged, preserving the
     /// already-installed fast path and the existing not-found UX.
     async fn resolve_requested_version(&self, version: &str) -> Result<String> {
         if !crate::runtimes::common::is_partial_version(version) {
             return Ok(version.to_owned());
         }
-        let available = self.list_available().await?;
-        Ok(crate::runtimes::resolve_version_request(
-            &available_version_names(&available),
-            version,
-        ))
+        match self.list_available().await {
+            Ok(available) => Ok(crate::runtimes::resolve_version_request(
+                &available_version_names(&available),
+                version,
+            )),
+            Err(upstream_err) => {
+                if let Ok(installed) = self.list_installed() {
+                    let matched = crate::runtimes::resolve_version_request(&installed, version);
+                    if matched != version && installed.iter().any(|v| v == &matched) {
+                        tracing::warn!(
+                            requested = version,
+                            selected = %matched,
+                            error = %upstream_err,
+                            "Upstream Node.js index unavailable; using best locally installed match"
+                        );
+                        return Ok(matched);
+                    }
+                }
+                Err(upstream_err)
+            }
+        }
     }
 
     /// Authenticate the publisher before selecting its exact archive checksum.

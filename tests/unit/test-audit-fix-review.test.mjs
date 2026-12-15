@@ -25,7 +25,16 @@ async function fixture(options) {
     const baseTree = { truncated: false, tree: [...files].map(([path,content]) => ({ path,mode:"100644",type:"blob",sha:gitBlobSha(content) })) };
     const headTree = structuredClone(baseTree);
     headTree.tree.find((file) => file.path===proof.proposal.test.path).sha=gitBlobSha(proof.proposal.test.newContent);
-    const checks=["CI Success","Instrumented coverage tests","Generate Coverage Report","Orchestration tests, types and dry builds","QEMU behavioral verification / QEMU matrix result"].map(name=>({ name,head_sha:head,status:"completed",conclusion:"success",app:{id:15368,slug:"github-actions"} }));
+
+    const checks=[
+        "CI Success",
+        "Instrumented coverage tests",
+        "Generate Coverage Report",
+        "Orchestration tests, types and dry builds",
+        "QEMU behavioral verification (non-Fedora) / QEMU matrix result",
+        "QEMU behavioral verification (Fedora) / QEMU matrix result",
+    ].map(name=>({ name,head_sha:head,status:"completed",conclusion:"success",app:{id:15368,slug:"github-actions"} }));
+
     const state={posts:[],saved:[],inspected:[],verdict:"approved",pullReads:0,mutateFresh:false};
 
     const github={async request(method,route,data){

@@ -1,5 +1,5 @@
 import { JSONParser } from "@streamparser/json";
-import { LIMITS, date, object, parseDelta, type DeltaItem } from "./domain";
+import { LIMITS, date, object, parseDeltaEvents, type DeltaItem } from "./domain";
 
 type Cursor = { event: string; offset: number; feedOrder?: boolean };
 
@@ -7,6 +7,7 @@ type Pending = { item: DeltaItem; offset: number };
 
 interface DeltaRange {
     oldest: string | null;
+    latest: string | null;
 }
 
 export function readDeltaCursor(raw: string): Cursor {
@@ -42,7 +43,7 @@ export async function deltaBatch(
     let skippedLegacy = 0;
     let count = 0;
     let events = 0;
-    const range: DeltaRange = { oldest: null };
+    const range: DeltaRange = { oldest: null, latest: null };
     let total = 0;
     let eventBytes = 0;
     parser.onValue = ({ value, parent, key }) => {
@@ -52,16 +53,18 @@ export async function deltaBatch(
         events++;
 
         if (events > 100_000) throw new Error("too many delta events");
-        const entries = parseDelta(JSON.stringify([value]));
-        const event = entries[0]?.event;
+        const [parsedEvent] = parseDeltaEvents(JSON.stringify([value]));
 
-        if (!event) return;
+        if (!parsedEvent) return;
+        const { event, entries } = parsedEvent;
 
         if (range.oldest === null || event < range.oldest) range.oldest = event;
 
+        if (range.latest === null || event > range.latest) range.latest = event;
+
         const previousOffset = offsets.get(event) ?? 0;
 
-        if (previousOffset > 0) splitEvents.add(event);
+        if (previousOffset > 0 && entries.length > 0) splitEvents.add(event);
         offsets.set(event, previousOffset + entries.length);
         let offset = previousOffset;
 
@@ -115,8 +118,12 @@ export async function deltaBatch(
         reader.releaseLock();
     }
 
-    if (range.oldest === null)
+    if (range.oldest === null || range.latest === null)
         throw new Error("empty delta log cannot prove continuity");
+
+    const latestOffset = offsets.get(range.latest);
+
+    if (latestOffset === undefined) throw new Error("missing latest delta event offset");
 
     if (cursor && cursor.event < range.oldest)
         throw new Error(
@@ -135,5 +142,5 @@ export async function deltaBatch(
 
     if (nextCursor && splitEvents.has(nextCursor.event)) nextCursor.feedOrder = true;
 
-    return { batch: candidates, caughtUp: count <= limit, nextCursor };
+    return { batch: candidates, caughtUp: count <= limit, nextCursor, latestCursor: { event: range.latest, offset: latestOffset } };
 }

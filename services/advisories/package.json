@@ -4,12 +4,15 @@
   "type": "module",
   "scripts": {
     "test": "bun test test",
-    "check": "tsc --noEmit",
-    "types": "wrangler types --include-runtime=false",
+    "check": "tsc --noEmit && tsc -p tsconfig.pg.json --noEmit",
+    "types": "wrangler types --include-runtime=false && wrangler types -c wrangler.pg.jsonc worker-configuration.pg.d.ts --env-interface PgEnv --include-runtime=false --include-main-module=false",
+    "types:pg": "wrangler types -c wrangler.pg.jsonc worker-configuration.pg.d.ts --env-interface PgEnv --include-runtime=false --include-main-module=false",
     "bootstrap": "bun scripts/bootstrap.ts",
-    "dry-run": "wrangler deploy --dry-run"
+    "dry-run": "wrangler deploy --dry-run",
+    "dry-run:pg": "wrangler deploy -c wrangler.pg.jsonc --dry-run"
   },
   "dependencies": {
+    "@renovatebot/pep440": "6.0.0",
     "@renovatebot/ruby-semver": "6.0.0",
     "@streamparser/json": "0.0.26",
     "@zip.js/zip.js": "2.25.0",

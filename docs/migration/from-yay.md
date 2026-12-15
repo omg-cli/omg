@@ -23,7 +23,7 @@ workflows are validated on your own machine.
 Use the reviewed installer from [installation](../installation.md):
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
 less omg-install.sh
 OMG_NO_TELEMETRY=1 OMG_SKIP_SHELL=1 bash omg-install.sh
 export PATH="$HOME/.local/bin:$PATH"

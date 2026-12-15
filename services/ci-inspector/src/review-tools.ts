@@ -25,7 +25,7 @@ export function sourceReviewTools(
   function admit() {
     calls++;
 
-    if (calls > 18) throw new Error("Tool call limit");
+    if (calls > 24) throw new Error("Tool call limit");
   }
 
   return {

@@ -1,31 +1,35 @@
 import { parseCve, sha256, cveUrl } from "./domain";
 import { packRecords } from "./raw-pack";
 
-export type Command = { sql: string; values: (string | number | null)[] };
+export type SqlValue = string | number | null;
+
+export type Command = { sql: string; values: SqlValue[] };
 
 export interface Sql {
     readonly inlinePayloads?: boolean;
+    readonly dialect?: "d1" | "postgres";
     first<T>(
         sql: string,
-        values?: (string | number | null)[],
+        values?: SqlValue[],
     ): Promise<T | null>;
-    all<T>(sql: string, values?: (string | number | null)[]): Promise<T[]>;
+    all<T>(sql: string, values?: SqlValue[]): Promise<T[]>;
     batch(commands: Command[]): Promise<void>;
 }
 
 export interface RawStore {
-    put(key: string, value: string): Promise<unknown>;
+    put(key: string, value: string): Promise<void>;
     get(key: string): Promise<{ text(): Promise<string> } | null>;
 }
 
 export function d1Sql(db: Pick<D1Database, "prepare" | "batch">): Sql {
     return {
+        dialect: "d1",
         first: (sql, values = []) =>
             db
                 .prepare(sql)
                 .bind(...values)
                 .first(),
-        all: async <T>(sql: string, values: (string | number | null)[] = []) =>
+        all: async <T>(sql: string, values: SqlValue[] = []) =>
             (
                 await db
                     .prepare(sql)
@@ -91,6 +95,8 @@ function cveChanged(record: CveRecord, hash: string, old: CveRevision | undefine
 
 const MAX_INLINE_PAYLOAD_BYTES = 256 * 1024;
 
+const utf8Encoder = new TextEncoder();
+
 function cveCommands(
     record: CveRecord,
     hash: string,
@@ -101,7 +107,7 @@ function cveCommands(
     const useInline = inlineRaw !== undefined;
 
     const inlineValue =
-        useInline && inlineRaw !== null && inlineRaw.length <= MAX_INLINE_PAYLOAD_BYTES
+        useInline && inlineRaw !== null && utf8Encoder.encode(inlineRaw).byteLength <= MAX_INLINE_PAYLOAD_BYTES
             ? inlineRaw
             : null;
 
@@ -216,7 +222,7 @@ export class Store {
         let bytes=0;
 
         const parsed=records.map(({id,raw})=>{
-            bytes+=new TextEncoder().encode(raw).byteLength;
+            bytes+=utf8Encoder.encode(raw).byteLength;
 
             if(bytes>4*1024*1024)throw new Error("bulk CVE records exceed the batch byte bound");
             const record=parseCve(raw,id);
@@ -277,6 +283,7 @@ export class Store {
         raw: string,
         fetchedAt: string,
         expectedId?: string,
+        minModifiedAt?: string,
     ): Promise<void> {
         const record = parseCve(raw, expectedId);
         const hash = await sha256(raw);
@@ -286,18 +293,29 @@ export class Store {
             [record.id],
         );
 
+        if (
+            minModifiedAt !== undefined &&
+            record.modified < minModifiedAt &&
+            (!old || old.modified_at < minModifiedAt)
+        ) {
+            throw new Error("fetched CVE revision older than delta advertisement");
+        }
+
         if(!cveChanged(record,hash,old))return;
         const key = `cve/${record.id}/${hash}.json`;
         await this.raw.put(key, raw);
-        await this.sql.batch(cveCommands(record,hash,key,fetchedAt,this.sql.inlinePayloads ? raw : undefined));
+        const commands = cveCommands(record,hash,key,fetchedAt,this.sql.inlinePayloads ? raw : undefined);
 
         if (!record.supported) {
-            await this.sql.batch([
-                {
-                    sql: "UPDATE source_checkpoint SET complete=0,error=? WHERE source=?",
-                    values: ["unsupported CVE schema or state", "cve"],
-                },
-            ]);
+            commands.push({
+                sql: "UPDATE source_checkpoint SET complete=0,error=? WHERE source=?",
+                values: ["unsupported CVE schema or state", "cve"],
+            });
+        }
+
+        await this.sql.batch(commands);
+
+        if (!record.supported) {
             throw new Error(
                 "unsupported CVE schema or state preserved as partial",
             );

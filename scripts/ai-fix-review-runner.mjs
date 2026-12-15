@@ -8,9 +8,16 @@ import { admitQemuArtifacts } from "./ai-fix-review-qemu.mjs";
 
 const command = promisify(execFile);
 
-const ci = "https://omg-cloud-ci.latham.workers.dev";
+function requireServiceUrl(name) {
+    const raw = process.env[name]?.trim();
 
-const inspector = "https://omg-ci-inspector.latham.workers.dev";
+    if (!raw) throw new Error(`Required review service route ${name} is not configured.`);
+    const parsed = new URL(raw);
+
+    if (parsed.protocol !== "https:") throw new Error(`Review service route ${name} must use https.`);
+
+    return parsed.origin;
+}
 
 async function service(url, token, body) {
     if (!/^[^\s]{32,512}$/.test(token ?? "")) throw new Error("Dedicated review service credential missing.");
@@ -65,6 +72,8 @@ export async function main() {
     const { stdout } = await command("git", ["rev-parse", "HEAD"], { encoding: "utf-8", windowsHide: true });
 
     if (stdout.trim() !== revision) throw new Error("Review controller checkout is not this default-branch workflow commit.");
+    const ci = requireServiceUrl("OMG_CLOUD_CI_URL");
+    const inspector = requireServiceUrl("OMG_CI_INSPECTOR_URL");
     const github = createGhClient();
     const main = await github.request("GET", "/repos/omg-cli/omg/git/ref/heads/main");
 

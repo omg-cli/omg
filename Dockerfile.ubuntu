@@ -9,8 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libapt-pkg-dev \
     libssl-dev \
     bc \
-    cmake \
-    && rm -rf /var/lib/apt/lists/*
+    cmake
 
 # Create non-root user
 RUN useradd -m -s /bin/bash omguser
@@ -33,12 +32,12 @@ WORKDIR /home/omguser/omg
 # Copy source (including .cargo/config.toml for linker fix)
 COPY --chown=omguser:omguser . .
 
-# Build with debian feature
-RUN cargo build --release --no-default-features --features debian --locked
+# Build with Debian/Ubuntu release feature set
+RUN cargo build --release --no-default-features --features debian,pgp,license --locked
 
 # Ensure scripts are executable
 RUN chmod +x scripts/*.sh
 
 # Set PATH and run without daemon (direct commands work without IPC)
 ENV PATH="/home/omguser/omg/.cargo/bin:/home/omguser/omg/target/release:/home/omguser/.cargo/bin:${PATH}"
-CMD ["/bin/bash", "-c", "omg search vim && echo 'Ubuntu search: SUCCESS' && /home/omguser/omg/target/release/omg --version"]
+CMD ["/bin/bash", "-euo", "pipefail", "-c", "omg search vim --json | grep -Eq '\"name\"[[:space:]]*:[[:space:]]*\"vim\"' && echo 'Ubuntu search: SUCCESS' && /home/omguser/omg/target/release/omg --version"]

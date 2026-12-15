@@ -437,6 +437,9 @@ const DOWNLOAD_HEARTBEAT_PERIOD: std::time::Duration = std::time::Duration::from
 /// 256 KiB per 30s (~8.5 KiB/s) catches degraded CDN trickles while leaving
 /// small downloads unaffected.
 const DOWNLOAD_LOW_SPEED_MIN_BYTES: u64 = 256 * 1024;
+/// Overall wall-clock budget for a single runtime artifact download across
+/// all attempts, redirects, and retries so a slow trickle cannot hang forever.
+const DOWNLOAD_OVERALL_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
 
 /// Stream a runtime artifact body into a same-filesystem temporary file with
 /// bounded retry for transient mid-stream failures and low-speed stalls.
@@ -453,22 +456,24 @@ where
     F: FnMut(Option<ResumeRequest>) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response>>,
 {
-    stream_runtime_download_to_temp_with_low_speed::<D, F, Fut>(
+    stream_runtime_download_to_temp_with_limits::<D, F, Fut>(
         host,
         request,
         dest,
         DOWNLOAD_HEARTBEAT_PERIOD,
         DOWNLOAD_LOW_SPEED_MIN_BYTES,
+        DOWNLOAD_OVERALL_TIMEOUT,
     )
     .await
 }
 
-async fn stream_runtime_download_to_temp_with_low_speed<D, F, Fut>(
+async fn stream_runtime_download_to_temp_with_limits<D, F, Fut>(
     host: &str,
     mut request: F,
     dest: &Path,
     heartbeat_period: std::time::Duration,
     low_speed_min_bytes: u64,
+    overall_timeout: std::time::Duration,
 ) -> Result<(tempfile::TempPath, String)>
 where
     D: Digest + Default,
@@ -477,6 +482,19 @@ where
 {
     use futures::StreamExt;
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    let overall_deadline = tokio::time::Instant::now() + overall_timeout;
+    let remaining_budget = || -> Result<std::time::Duration> {
+        overall_deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Runtime download from {host} exceeded the {}s overall deadline",
+                    overall_timeout.as_secs()
+                )
+            })
+    };
 
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(parent)
@@ -499,6 +517,7 @@ where
     let mut resume: Option<ResumeRequest> = None;
 
     for attempt in 0..MAX_DOWNLOAD_ATTEMPTS {
+        let attempt_budget = remaining_budget()?;
         let requested = resume.clone();
         let started = tokio::time::Instant::now();
         tracing::info!(
@@ -506,9 +525,16 @@ where
             host,
             "Runtime download request started"
         );
-        let response = match request(requested.clone()).await {
-            Ok(response) => response,
-            Err(error) => {
+        let response = match tokio::time::timeout(attempt_budget, request(requested.clone())).await
+        {
+            Ok(Ok(response)) => response,
+            Err(_) => {
+                anyhow::bail!(
+                    "Runtime download from {host} exceeded the {}s overall deadline",
+                    overall_timeout.as_secs()
+                );
+            }
+            Ok(Err(error)) => {
                 if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS && is_retryable_connect_error(&error) {
                     // Local Debian sweep lane (run-mfY0GF) failed the Go row with
                     // "Failed to connect to go.dev: deadline has elapsed" while the
@@ -664,6 +690,12 @@ where
         loop {
             let item = tokio::select! {
                 item = stream.next() => item,
+                _ = tokio::time::sleep_until(overall_deadline) => {
+                    anyhow::bail!(
+                        "Runtime download from {host} exceeded the {}s overall deadline",
+                        overall_timeout.as_secs()
+                    );
+                }
                 _ = heartbeat.tick() => {
                     let window_bytes = received_this_attempt.saturating_sub(last_heartbeat_bytes);
                     last_heartbeat_bytes = received_this_attempt;
@@ -671,7 +703,6 @@ where
                     let remaining_exceeds_floor = total_size == 0
                         || total_size.saturating_sub(downloaded) > low_speed_min_bytes;
                     if low_speed_min_bytes > 0
-                        && attempt + 1 < MAX_DOWNLOAD_ATTEMPTS
                         && remaining_exceeds_floor
                         && window_bytes < low_speed_min_bytes
                     {
@@ -709,6 +740,17 @@ where
 
         if stalled {
             drop(stream);
+            if attempt + 1 >= MAX_DOWNLOAD_ATTEMPTS {
+                anyhow::bail!(
+                    "Runtime download from {host} stalled below minimum throughput ({low_speed_min_bytes} bytes per {}s)",
+                    heartbeat_period.as_secs()
+                );
+            }
+            let backoff = crate::core::http::retry_backoff(
+                std::time::Duration::from_millis(100),
+                u32::try_from(attempt).unwrap_or(u32::MAX),
+            );
+            let _ = remaining_budget()?;
             resume = representation.as_ref().and_then(|(total, validator)| {
                 (downloaded > 0 && downloaded < *total).then(|| ResumeRequest {
                     offset: downloaded,
@@ -725,11 +767,7 @@ where
                 retained_bytes,
                 "Runtime download stalled below minimum throughput; retrying bounded download"
             );
-            tokio::time::sleep(crate::core::http::retry_backoff(
-                std::time::Duration::from_millis(100),
-                u32::try_from(attempt).unwrap_or(u32::MAX),
-            ))
-            .await;
+            tokio::time::sleep(backoff.min(remaining_budget()?)).await;
             continue;
         }
 
@@ -1065,17 +1103,41 @@ fn extract_tar_entries<R: std::io::Read>(
     create_archive_links(pending_links, dest_dir)
 }
 
+struct ExtractTaskGuard(Option<ProgressTask>);
+
+impl ExtractTaskGuard {
+    fn start(archive_path: &Path) -> Self {
+        Self(Some(extract_task(archive_path)))
+    }
+
+    fn task(&self) -> &ProgressTask {
+        self.0.as_ref().expect("extract task guard active")
+    }
+
+    fn finish_done(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.finish(Outcome::Done);
+        }
+    }
+}
+
+impl Drop for ExtractTaskGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.finish(Outcome::Failed);
+        }
+    }
+}
+
 /// Synchronously extract selected entries from a .tar.gz component archive
 /// with a bounded decompression budget.
-///
-/// Also backs whole-runtime extraction: [`extract_tar_gz`] calls this with the
-/// default strip selector and [`MAX_DECOMPRESSED_BYTES`].
 pub(crate) fn extract_component_tar_gz(
     archive_path: &Path,
     dest_dir: &Path,
     budget: u64,
     select: TarEntrySelector<'_>,
 ) -> Result<()> {
+    let mut task_guard = ExtractTaskGuard::start(archive_path);
     let file = File::open(archive_path)
         .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
 
@@ -1083,18 +1145,17 @@ pub(crate) fn extract_component_tar_gz(
     let bounded = BudgetedReader::new(decoder, budget);
     let mut archive = tar::Archive::new(bounded);
 
-    let task = extract_task(archive_path);
-
     fs::create_dir_all(dest_dir)?;
-    extract_tar_entries(&mut archive, dest_dir, select, &task)?;
+    extract_tar_entries(&mut archive, dest_dir, select, task_guard.task())?;
     std::io::copy(&mut archive.into_inner(), &mut std::io::sink())
         .context("Failed to finalize gzip archive")?;
 
-    task.finish(Outcome::Done);
+    task_guard.finish_done();
     Ok(())
 }
 
 /// Extract a .tar.gz archive with progress
+#[cfg(test)]
 pub(crate) async fn extract_tar_gz(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1111,6 +1172,7 @@ pub(crate) async fn extract_tar_gz(
 
 /// Extract through the same bounded archive owner with an explicit expansion limit.
 /// Callers selecting a larger limit must authenticate the archive first.
+#[cfg(test)]
 pub(crate) async fn extract_tar_gz_with_budget(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1124,10 +1186,43 @@ pub(crate) async fn extract_tar_gz_with_budget(
         let select = |path: &Path| -> Result<Option<PathBuf>> {
             stripped_archive_path(path, strip_components)
         };
-        let task = extract_task(&archive_path);
-        let result = extract_component_tar_gz(&archive_path, &dest_dir, max_bytes, &select);
-        task.finish(Outcome::Done);
-        result
+        extract_component_tar_gz(&archive_path, &dest_dir, max_bytes, &select)
+    })
+    .await?
+}
+
+/// Extract a .tar.gz archive into an owned staging directory, transferring
+/// ownership of `staging` into `spawn_blocking` so cancelling the async task
+/// cannot remove the directory while extraction is still writing to it.
+pub(crate) async fn extract_tar_gz_staged(
+    archive_path: &Path,
+    staging: tempfile::TempDir,
+    strip_components: usize,
+) -> Result<tempfile::TempDir> {
+    extract_tar_gz_staged_with_budget(
+        archive_path,
+        staging,
+        strip_components,
+        MAX_DECOMPRESSED_BYTES,
+    )
+    .await
+}
+
+/// Extract into owned staging with an explicit decompression budget.
+pub(crate) async fn extract_tar_gz_staged_with_budget(
+    archive_path: &Path,
+    staging: tempfile::TempDir,
+    strip_components: usize,
+    max_bytes: u64,
+) -> Result<tempfile::TempDir> {
+    let archive_path = archive_path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let select = |path: &Path| -> Result<Option<PathBuf>> {
+            stripped_archive_path(path, strip_components)
+        };
+        extract_component_tar_gz(&archive_path, staging.path(), max_bytes, &select)?;
+        Ok(staging)
     })
     .await?
 }
@@ -1170,7 +1265,7 @@ fn archive_identity(archive_path: &Path) -> (u64, String) {
 /// The bounded output is kept in a same-filesystem temporary file: a valid
 /// archive never needs its whole decompressed tar payload on the heap, and an
 /// over-budget archive aborts before any output is published. Also backs
-/// whole-runtime extraction: [`extract_tar_xz`] calls this with the default
+/// whole-runtime extraction: [`extract_tar_xz_staged`] calls this with the default
 /// strip selector and [`MAX_DECOMPRESSED_BYTES`].
 pub(crate) fn extract_component_tar_xz(
     archive_path: &Path,
@@ -1178,11 +1273,11 @@ pub(crate) fn extract_component_tar_xz(
     budget: u64,
     select: TarEntrySelector<'_>,
 ) -> Result<()> {
+    let mut task_guard = ExtractTaskGuard::start(archive_path);
     let file = File::open(archive_path)
         .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
 
-    let task = extract_task(archive_path);
-    task.set_message("Decompressing XZ...");
+    task_guard.task().set_message("Decompressing XZ...");
 
     fs::create_dir_all(dest_dir)?;
     let output = tempfile::tempfile_in(dest_dir).with_context(|| {
@@ -1208,13 +1303,14 @@ pub(crate) fn extract_component_tar_xz(
     output.seek(SeekFrom::Start(0))?;
 
     let mut archive = tar::Archive::new(output);
-    extract_tar_entries(&mut archive, dest_dir, select, &task)?;
+    extract_tar_entries(&mut archive, dest_dir, select, task_guard.task())?;
 
-    task.finish(Outcome::Done);
+    task_guard.finish_done();
     Ok(())
 }
 
 /// Extract a .tar.xz archive with progress (pure Rust)
+#[cfg(test)]
 pub(crate) async fn extract_tar_xz(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1227,17 +1323,107 @@ pub(crate) async fn extract_tar_xz(
         let select = |path: &Path| -> Result<Option<PathBuf>> {
             stripped_archive_path(path, strip_components)
         };
-        let task = extract_task(&archive_path);
-        task.set_message("Decompressing XZ...");
-        let result =
-            extract_component_tar_xz(&archive_path, &dest_dir, MAX_DECOMPRESSED_BYTES, &select);
-        task.finish(Outcome::Done);
-        result
+        extract_component_tar_xz(&archive_path, &dest_dir, MAX_DECOMPRESSED_BYTES, &select)
     })
     .await?
 }
 
+/// Extract a .tar.xz archive into an owned staging directory, transferring
+/// ownership of `staging` into `spawn_blocking` so cancelling the async task
+/// cannot remove the directory while extraction is still writing to it.
+pub(crate) async fn extract_tar_xz_staged(
+    archive_path: &Path,
+    staging: tempfile::TempDir,
+    strip_components: usize,
+) -> Result<tempfile::TempDir> {
+    let archive_path = archive_path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let select = |path: &Path| -> Result<Option<PathBuf>> {
+            stripped_archive_path(path, strip_components)
+        };
+        extract_component_tar_xz(
+            &archive_path,
+            staging.path(),
+            MAX_DECOMPRESSED_BYTES,
+            &select,
+        )?;
+        Ok(staging)
+    })
+    .await?
+}
+
+fn extract_zip_sync(archive_path: &Path, dest_dir: &Path, strip_components: usize) -> Result<()> {
+    let mut task_guard = ExtractTaskGuard::start(archive_path);
+    let file = File::open(archive_path)
+        .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
+
+    let mut archive = zip::ZipArchive::new(file).context("Failed to read ZIP archive")?;
+    task_guard.task().set_message("Extracting...");
+
+    fs::create_dir_all(dest_dir)?;
+    let mut remaining_budget = MAX_DECOMPRESSED_BYTES;
+
+    let mut entry_budget = ArchiveEntryBudget::default();
+    anyhow::ensure!(
+        archive.len() <= MAX_ARCHIVE_ENTRIES,
+        "Archive contains too many entries"
+    );
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i)?;
+        let entry_name = file.name()?;
+        let path = file
+            .enclosed_name()
+            .ok_or_else(|| anyhow::anyhow!("Unsafe path in runtime ZIP archive: {entry_name}"))?;
+        entry_budget.charge(&path)?;
+        let Some(stripped) = stripped_archive_path(&path, strip_components)? else {
+            continue;
+        };
+        if file.is_symlink() {
+            anyhow::bail!(
+                "Unsupported symlink entry in runtime ZIP archive: {}",
+                path.display()
+            );
+        }
+
+        let dest_path = dest_dir.join(&stripped);
+        task_guard
+            .task()
+            .set_message(&format!("Extracting: {}", stripped.display()));
+
+        if file.is_dir() {
+            fs::create_dir_all(&dest_path)?;
+        } else {
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            anyhow::ensure!(
+                file.size() <= remaining_budget,
+                "decompressed ZIP data exceeds the maximum supported size of {MAX_DECOMPRESSED_BYTES} bytes"
+            );
+            let mut outfile = File::create(&dest_path)?;
+            if let Err(error) = copy_with_budget(&mut file, &mut outfile, &mut remaining_budget) {
+                drop(outfile);
+                let _ = fs::remove_file(&dest_path);
+                return Err(error).context("Runtime ZIP exceeded decompression budget");
+            }
+
+            // Preserve ordinary permission bits on Unix; never restore
+            // setuid, setgid, or sticky bits from an untrusted archive.
+            #[cfg(unix)]
+            if let Some(mode) = file.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode & 0o777))?;
+            }
+        }
+    }
+
+    task_guard.finish_done();
+    Ok(())
+}
+
 /// Extract a .zip archive with progress
+#[cfg(test)]
 pub(crate) async fn extract_zip(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1246,86 +1432,30 @@ pub(crate) async fn extract_zip(
     let archive_path = archive_path.to_path_buf();
     let dest_dir = dest_dir.to_path_buf();
 
+    tokio::task::spawn_blocking(move || extract_zip_sync(&archive_path, &dest_dir, strip_components))
+        .await?
+}
+
+/// Extract a .zip archive into an owned staging directory (or a relative
+/// subdirectory within it), transferring ownership of `staging` into
+/// `spawn_blocking` so cancelling the async task cannot remove the directory
+/// while extraction is still writing to it.
+pub(crate) async fn extract_zip_staged(
+    archive_path: &Path,
+    staging: tempfile::TempDir,
+    subdir: Option<&Path>,
+    strip_components: usize,
+) -> Result<tempfile::TempDir> {
+    let archive_path = archive_path.to_path_buf();
+    let subdir = subdir.map(Path::to_path_buf);
+
     tokio::task::spawn_blocking(move || {
-        let file = File::open(&archive_path)
-            .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
-
-        let mut archive = zip::ZipArchive::new(file).context("Failed to read ZIP archive")?;
-
-        struct ExtractTaskGuard(Option<ProgressTask>);
-        impl Drop for ExtractTaskGuard {
-            fn drop(&mut self) {
-                if let Some(task) = self.0.take() {
-                    task.finish(Outcome::Failed);
-                }
-            }
-        }
-        let mut task_guard = ExtractTaskGuard(Some(extract_task(&archive_path)));
-        let task = task_guard.0.as_ref().expect("task guard initialized");
-        task.set_message("Extracting...");
-
-        fs::create_dir_all(&dest_dir)?;
-        let mut remaining_budget = MAX_DECOMPRESSED_BYTES;
-
-        let mut entry_budget = ArchiveEntryBudget::default();
-        anyhow::ensure!(
-            archive.len() <= MAX_ARCHIVE_ENTRIES,
-            "Archive contains too many entries"
-        );
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i)?;
-            let entry_name = file.name()?;
-            let path = file.enclosed_name().ok_or_else(|| {
-                anyhow::anyhow!("Unsafe path in runtime ZIP archive: {entry_name}")
-            })?;
-            entry_budget.charge(&path)?;
-            let Some(stripped) = stripped_archive_path(&path, strip_components)? else {
-                continue;
-            };
-            if file.is_symlink() {
-                anyhow::bail!(
-                    "Unsupported symlink entry in runtime ZIP archive: {}",
-                    path.display()
-                );
-            }
-
-            let dest_path = dest_dir.join(&stripped);
-            task.set_message(&format!("Extracting: {}", stripped.display()));
-
-            if file.is_dir() {
-                fs::create_dir_all(&dest_path)?;
-            } else {
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                anyhow::ensure!(
-                    file.size() <= remaining_budget,
-                    "decompressed ZIP data exceeds the maximum supported size of {MAX_DECOMPRESSED_BYTES} bytes"
-                );
-                let mut outfile = File::create(&dest_path)?;
-                if let Err(error) = copy_with_budget(&mut file, &mut outfile, &mut remaining_budget)
-                {
-                    drop(outfile);
-                    let _ = fs::remove_file(&dest_path);
-                    return Err(error).context("Runtime ZIP exceeded decompression budget");
-                }
-
-                // Preserve ordinary permission bits on Unix; never restore
-                // setuid, setgid, or sticky bits from an untrusted archive.
-                #[cfg(unix)]
-                if let Some(mode) = file.unix_mode() {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode & 0o777))?;
-                }
-            }
-        }
-
-        task_guard
-            .0
-            .take()
-            .expect("task guard active")
-            .finish(Outcome::Done);
-        Ok(())
+        let dest_dir = match subdir {
+            Some(rel) => staging.path().join(rel),
+            None => staging.path().to_path_buf(),
+        };
+        extract_zip_sync(&archive_path, &dest_dir, strip_components)?;
+        Ok(staging)
     })
     .await?
 }
@@ -1740,6 +1870,67 @@ fn has_legacy_runtime_launcher(version_dir: &Path) -> bool {
         })
 }
 
+/// Shared version/prerelease record for runtimes whose upstream release list
+/// only carries a version string and a prerelease flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseVersion {
+    pub(crate) version: String,
+    pub(crate) prerelease: bool,
+}
+
+/// Pick the newest non-prerelease version, so `latest` never pins an RC.
+pub(crate) fn pick_latest_stable_release(versions: Vec<ReleaseVersion>) -> Option<String> {
+    versions
+        .into_iter()
+        .find(|version| !version.prerelease)
+        .map(|version| version.version)
+}
+
+/// Flatten releases into stable version numbers for partial resolution.
+pub(crate) fn stable_release_names(versions: &[ReleaseVersion]) -> Vec<String> {
+    versions
+        .iter()
+        .filter(|version| !version.prerelease)
+        .map(|version| version.version.clone())
+        .collect()
+}
+
+/// Ensure a staged runtime binary is executable (archives may drop mode bits).
+#[cfg(unix)]
+pub(crate) fn make_staged_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut permissions = fs::metadata(path)
+        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
+        .permissions();
+    permissions.set_mode(permissions.mode() | 0o755);
+    fs::set_permissions(path, permissions).with_context(|| {
+        format!(
+            "Failed to mark staged binary executable: {}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn make_staged_executable(_path: &Path) -> Result<()> {
+    anyhow::bail!("Runtime installs are unsupported on this platform")
+}
+
+/// True when `version_dir` is a real (non-symlink) directory carrying OMG's
+/// pending-install marker (and no completed install marker), left behind by an
+/// interrupted post-setup step. Safe to reclaim only while holding the install
+/// or mutation lease.
+pub(super) fn is_recoverable_pending_install_dir(version_dir: &Path) -> bool {
+    fs::symlink_metadata(version_dir).is_ok_and(|metadata| metadata.is_dir())
+        && fs::symlink_metadata(version_dir.join(INSTALL_PENDING_MARKER))
+            .is_ok_and(|metadata| metadata.is_file())
+        && matches!(
+            fs::symlink_metadata(version_dir.join(INSTALL_MARKER)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
+}
+
 pub(super) fn blocked_install_destination(version_dir: &Path) -> String {
     format!(
         "Runtime path {} was left untouched. Inspect it and, if you own it, move it aside before retrying the install",
@@ -1751,6 +1942,15 @@ pub(super) fn require_unoccupied_install_destination(version_dir: &Path) -> Resu
     match fs::symlink_metadata(version_dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| blocked_install_destination(version_dir)),
+        Ok(_) if is_recoverable_pending_install_dir(version_dir) => {
+            fs::remove_dir_all(version_dir).with_context(|| {
+                format!(
+                    "Failed to clean up interrupted runtime installation: {}",
+                    version_dir.display()
+                )
+            })?;
+            Ok(())
+        }
         Ok(_) => anyhow::bail!("{}", blocked_install_destination(version_dir)),
     }
 }
@@ -1941,7 +2141,7 @@ pub(crate) fn uninstall_version_with_lease(
     // is_valid_version_dir rejects symlinks, so the removal below cannot
     // escape the versions tree through a linked version path.
     let version_dir = versions_dir.join(version);
-    if !is_valid_version_dir(&version_dir) {
+    if !is_valid_version_dir(&version_dir) && !is_recoverable_pending_install_dir(&version_dir) {
         if fs::symlink_metadata(&version_dir).is_ok() {
             anyhow::bail!(
                 "Version {version} is not installed; nothing to remove. {}",
@@ -2709,7 +2909,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let dest = directory.path().join("go.tar.gz");
-        let (temporary, digest) = stream_runtime_download_to_temp_with_low_speed::<Sha256, _, _>(
+        let (temporary, digest) = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
             "go.dev",
             |resume| {
                 let client = client.clone();
@@ -2727,6 +2927,7 @@ mod tests {
             &dest,
             std::time::Duration::from_millis(80),
             64,
+            DOWNLOAD_OVERALL_TIMEOUT,
         )
         .await?;
         server.await??;
@@ -5859,6 +6060,111 @@ mod entry_budget_tests {
             archive.finish()?;
         }
         assert!(extract_zip(&sym_zip, &dest, 0).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn extract_tar_gz_staged_transfers_ownership_and_cleans_up_on_cancel() -> Result<()> {
+        let versions = tempfile::tempdir()?;
+        let archive_path = versions.path().join("sample.tar.gz");
+        {
+            let file = File::create(&archive_path)?;
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(encoder);
+            let payload = b"hello staged runtime";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/bin/tool", &payload[..])?;
+            tar.into_inner()?.finish()?;
+        }
+
+        // Normal path returns the owned staging directory intact.
+        let staging = begin_staged_install(versions.path())?;
+        let staging = extract_tar_gz_staged(&archive_path, staging, 1).await?;
+        assert_eq!(
+            fs::read(staging.path().join("bin/tool"))?,
+            b"hello staged runtime"
+        );
+        drop(staging);
+
+        // Cancelled future transfers TempDir ownership to spawn_blocking so
+        // cleanup happens cleanly after the blocking task exits with no orphan.
+        let staging = begin_staged_install(versions.path())?;
+        let staged_path = staging.path().to_path_buf();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_nanos(1),
+            extract_tar_gz_staged(&archive_path, staging, 1),
+        )
+        .await;
+        for _ in 0..500 {
+            if !staged_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !staged_path.exists(),
+            "cancelled staged extraction must not leak {}",
+            staged_path.display()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_runtime_download_enforces_overall_deadline_on_trickle() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(headers.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for _ in 0..64 {
+                        if stream.write_all(&[b'x'; 64]).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("slow.tar.xz");
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/slow.tar.xz");
+        let result = stream_runtime_download_to_temp_with_limits::<Sha256, _, _>(
+            "127.0.0.1",
+            |_resume| {
+                let client = client.clone();
+                let url = url.clone();
+                async move { client.get(url).send().await.map_err(Into::into) }
+            },
+            &dest,
+            std::time::Duration::from_secs(30),
+            0,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+
+        let error = result
+            .err()
+            .expect("trickling artifact must fail once overall deadline expires");
+        assert!(
+            error.to_string().contains("overall deadline"),
+            "unexpected error: {error:#}"
+        );
         Ok(())
     }
 }

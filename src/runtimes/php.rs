@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GithubAsset, GithubRelease, activate_version_with_linked_binary, begin_staged_install,
-    clear_dir_contents, complete_staged_install, download_with_progress, extract_tar_xz,
+    clear_dir_contents, complete_staged_install, download_with_progress,
     fetch_github_releases, is_valid_version_dir, normalize_version, parse_sha256_digest,
     print_installed, print_using, remove_file_best_effort, replace_staged_install,
     uninstall_version, validate_download_filename,
@@ -400,6 +400,7 @@ impl PhpManager {
     }
 
     /// Resolve a partial version against the upstream channel list.
+    /// Excludes prerelease channels consistently with `resolve_alias("latest")`.
     async fn resolve_requested_version(&self, version: &str) -> Result<String> {
         if !super::common::is_partial_version(version) {
             return Ok(version.to_owned());
@@ -407,6 +408,7 @@ impl PhpManager {
         let available = self.list_available().await?;
         let names: Vec<String> = available
             .iter()
+            .filter(|version| !version.prerelease)
             .map(|version| version.version.clone())
             .collect();
         Ok(super::resolve_version_request(&names, version))
@@ -497,11 +499,11 @@ impl PhpManager {
         let staging = begin_staged_install(&self.versions_dir)?;
         // System-root tarballs unwrap one level (`usr/bin/php8.5` becomes
         // `bin/php8.5`); flat archives fall back to strip 0.
-        extract_tar_xz(download_path, staging.path(), 1).await?;
+        let mut staging = super::common::extract_tar_xz_staged(download_path, staging, 1).await?;
         let mut found = find_php_binary(staging.path(), version);
         if found.is_none() {
             clear_dir_contents(staging.path())?;
-            extract_tar_xz(download_path, staging.path(), 0).await?;
+            staging = super::common::extract_tar_xz_staged(download_path, staging, 0).await?;
             found = find_php_binary(staging.path(), version);
         }
         let found = found.with_context(|| {
@@ -516,7 +518,7 @@ impl PhpManager {
                 .prepare_staged("php", version, staging.path(), &version_dir)?;
         admission.before_execution(staging.path())?;
         println!("{} Verifying installation...", style::informative("→"));
-        if let Err(error) = smoke_php(staging.path()) {
+        if let Err(error) = smoke_php(staging.path()).await {
             return Err(error.context(format!(
                 "The prebuilt PHP {version} binary does not run here (likely a foreign distro build); try OMG_PHP_DISTRO=<distro>"
             )));
@@ -563,47 +565,27 @@ super::common::impl_runtime_common!(PhpManager);
 /// Smoke-test the installed runtime: the interpreter must start and report
 /// its version. This is also the distro-compatibility probe: a build for a
 /// foreign distro fails here and the install is removed.
-fn smoke_php(version_dir: &Path) -> Result<()> {
+async fn smoke_php(version_dir: &Path) -> Result<()> {
     let php = version_dir.join("bin/php");
     let mut command = std::process::Command::new(&php);
     super::common::harden_untrusted_runtime_command(&mut command, version_dir);
     command.arg("-v");
-    super::tool_artifacts::run_with_timeout(
+    super::tool_artifacts::run_with_timeout_async(
         command,
         "PHP smoke test (`php -v`)",
         std::time::Duration::from_secs(30),
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
-/// Ensure the installed `php` is executable (tarballs may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("PHP installs are unsupported on this platform")
-}
+use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    #[test]
-    fn smoke_php_refuses_excessive_output() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn smoke_php_refuses_excessive_output() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
 
         let fixture = tempfile::tempdir()?;
@@ -612,7 +594,9 @@ mod tests {
         let php = bin.join("php");
         std::fs::write(&php, b"#!/bin/sh\nhead -c 1100000 /dev/zero >&2\n")?;
         std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o700))?;
-        let error = super::smoke_php(fixture.path()).expect_err("probe output must be bounded");
+        let error = super::smoke_php(fixture.path())
+            .await
+            .expect_err("probe output must be bounded");
         assert!(error.to_string().contains("output"));
         Ok(())
     }

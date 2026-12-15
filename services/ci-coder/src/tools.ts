@@ -52,7 +52,7 @@ export type CodingState = {
   sessionId?: string;
 };
 
-type ToolContext = { signal: AbortSignal; sessionID: string };
+export type ToolContext = { signal: AbortSignal; sessionID: string };
 
 type ActionsOptions = {
   getRequest: () => Promise<CodingRequest>;

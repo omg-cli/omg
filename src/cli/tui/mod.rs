@@ -144,19 +144,31 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     }
 }
 
+/// Restore terminal state, attempting every cleanup step and returning the first error.
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
+    if let Err(err) = disable_raw_mode() {
+        first_err.get_or_insert_with(|| err.into());
+    }
+    if let Err(err) = execute!(terminal.backend_mut(), LeaveAlternateScreen) {
+        first_err.get_or_insert_with(|| err.into());
+    }
+    if let Err(err) = terminal.show_cursor() {
+        first_err.get_or_insert_with(|| err.into());
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Cleanup terminal state - extracted to ensure consistent cleanup
 fn cleanup_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
+    restore_terminal(terminal)
 }
 
 fn suspend_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
+    restore_terminal(terminal)
 }
 
 fn resume_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
@@ -515,10 +527,15 @@ fn handle_special_key_actions(
             spawn_action(app, "security audit", action_tx, async {
                 let vulns = app::App::run_security_audit().await?;
                 match vulns {
-                    0 => tracing::info!("No vulnerabilities found!"),
-                    found => tracing::warn!("Found {found} vulnerabilities"),
+                    0 => {
+                        tracing::info!("No vulnerabilities found!");
+                        Ok("0 vulnerabilities found".to_string())
+                    }
+                    found => {
+                        tracing::warn!("Found {found} vulnerabilities");
+                        Ok(format!("{found} vulnerabilities found"))
+                    }
                 }
-                Ok(String::new())
             });
         }
         _ => app.handle_key(key_code),

@@ -156,6 +156,7 @@ jobs:
         run: |
           bun install --frozen-lockfile --ignore-scripts
           bun test tools/oxlint/repository.test.mjs
+          bun run lint
           git ls-files -z -- '*.js' '*.jsx' '*.mjs' '*.cjs' '*.ts' '*.tsx' '*.mts' '*.cts' \
             ':(exclude)tools/oxlint/anti-slop/**' ':(exclude)vendor/**' |
             xargs -0 -r bun run oxlint --config tools/oxlint/repository.json --disable-nested-config -A correctness --
@@ -261,6 +262,7 @@ jobs:
           bun run --cwd services/advisories test
           bun run --cwd services/advisories check
           bun run --cwd services/advisories dry-run
+          bun --cwd services/advisories wrangler deploy --dry-run --config wrangler.pg.jsonc
 
       - name: Verify isolated advisory staging
         if: matrix.shard == 0 && (github.event_name == 'push' || needs.quick-gate.outputs.checks-required == 'true')

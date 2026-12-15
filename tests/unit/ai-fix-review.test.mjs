@@ -11,7 +11,14 @@ const key = "c".repeat(64);
 
 const repository = { full_name: "omg-cli/omg" };
 
-const names = ["CI Success", "Instrumented coverage tests", "Generate Coverage Report", "Orchestration tests, types and dry builds", "QEMU behavioral verification / QEMU matrix result"];
+const names = [
+    "CI Success",
+    "Instrumented coverage tests",
+    "Generate Coverage Report",
+    "Orchestration tests, types and dry builds",
+    "QEMU behavioral verification (non-Fedora) / QEMU matrix result",
+    "QEMU behavioral verification (Fedora) / QEMU matrix result",
+];
 
 function fixture() {
     return {

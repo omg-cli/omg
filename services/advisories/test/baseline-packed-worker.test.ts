@@ -27,7 +27,11 @@ if(!bundle)throw new Error("missing controlled Worker bundle");
             await db.batch(unstable_splitSqlQuery(source).map(query=>db.prepare(query)));
         }
 
-        const store=new Store(d1Sql(db),raw),now=new Date().toISOString();
+        const store=new Store(d1Sql(db), {
+            get: key => raw.get(key),
+            async put(key, value) { await raw.put(key, value); },
+        }),now=new Date().toISOString();
+
         const first=payload("CVE-2026-6000","café ☕"),second=payload("CVE-2026-6001","second original record"),legacy=payload("CVE-2026-6002","legacy individual object");
 
         for(const value of [first,second,legacy])await store.cve(value,now);

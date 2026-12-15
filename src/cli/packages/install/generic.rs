@@ -1,14 +1,25 @@
 use anyhow::{Context, Result};
 
 use crate::cli::{modern_ui, style};
-use crate::package_managers::{PackageManager, get_package_manager};
+use crate::package_managers::{PackageManager, VersionDisplay, get_package_manager};
 
 use super::enforce_install_policy;
 
+fn origin_for_backend(
+    backend: crate::package_managers::Backend,
+) -> crate::package_managers::types::SecurityOrigin {
+    if backend == crate::package_managers::Backend::MacOS {
+        crate::package_managers::types::SecurityOrigin::DistributionPackage
+    } else {
+        crate::package_managers::types::SecurityOrigin::Unknown
+    }
+}
+
 pub async fn install(packages: &[String]) -> Result<()> {
     let pm = get_package_manager()?;
+    let backend = crate::package_managers::resolve_backend()?;
     #[cfg(feature = "fedora")]
-    if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Fedora {
+    if backend == crate::package_managers::Backend::Fedora {
         // DNF reviews the complete stored transaction, including capability providers.
         return apply_install(pm.as_ref(), packages, "Install request complete for").await;
     }
@@ -16,18 +27,47 @@ pub async fn install(packages: &[String]) -> Result<()> {
     let policy =
         crate::core::security::SecurityPolicy::load_default().map_err(anyhow::Error::from)?;
     let vulnerability_scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
+    let origin = origin_for_backend(backend);
+    let mut inventory = Vec::with_capacity(packages.len());
     for package in packages {
         let info = pm
             .info(package)
             .await?
             .with_context(|| format!("Package not found: {package}"))?;
-        enforce_install_policy(
-            &policy,
+        if crate::core::paths::test_mode() {
+            enforce_install_policy(
+                &policy,
+                &vulnerability_scanner,
+                &info.name,
+                &info.version,
+                origin.clone(),
+                None,
+            )
+            .await?;
+        } else {
+            inventory.push(crate::package_managers::types::SecurityPackage {
+                name: info.name,
+                version: info.version.version_string(),
+                description: info.description,
+                origin: origin.clone(),
+                architecture: None,
+                advisory_source: None,
+                licenses: Vec::new(),
+            });
+        }
+    }
+    if !crate::core::paths::test_mode() && !inventory.is_empty() {
+        if policy.advisory_requirement
+            == crate::core::security::policy::AdvisoryRequirement::FreshSnapshot
+        {
+            return Err(crate::core::security::PolicyError::PreparedAdmissionRequired.into());
+        }
+        let context = serde_json::to_string(&("generic-install", packages))?;
+        let _review = crate::core::security::package_review::review_async(
+            &inventory,
+            &context,
+            &[],
             &vulnerability_scanner,
-            &info.name,
-            &info.version,
-            crate::package_managers::types::SecurityOrigin::Unknown,
-            None,
         )
         .await?;
     }
@@ -235,5 +275,17 @@ mod tests {
         );
         assert_eq!(std::fs::read(path)?, b"not json");
         Ok(())
+    }
+
+    #[test]
+    fn homebrew_uses_distribution_origin_for_advisory_screening() {
+        assert_eq!(
+            super::origin_for_backend(crate::package_managers::Backend::MacOS),
+            crate::package_managers::types::SecurityOrigin::DistributionPackage
+        );
+        assert_eq!(
+            super::origin_for_backend(crate::package_managers::Backend::Arch),
+            crate::package_managers::types::SecurityOrigin::Unknown
+        );
     }
 }

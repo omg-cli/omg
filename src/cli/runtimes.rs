@@ -117,13 +117,27 @@ impl_runtime_install_use!(
 );
 
 /// Use an already-installed version, or install it first if missing.
-async fn install_or_use<M: RuntimeInstallUse + Sync>(mgr: &M, version: &str) -> Result<()> {
-    let installed = mgr
-        .list_installed()
-        .context("Failed to list installed runtime versions")?;
-    if installed.iter().any(|v| v == version) {
-        mgr.use_version(version)?;
-    } else {
+/// Synchronous directory listing and activation run on a blocking worker so
+/// tree hashing and advisory verification never block the async executor.
+async fn install_or_use<M: RuntimeInstallUse + Send + Sync + 'static>(
+    mgr: M,
+    version: &str,
+) -> Result<()> {
+    let version_owned = version.to_string();
+    let (mgr, already_used) = tokio::task::spawn_blocking(move || -> Result<(M, bool)> {
+        let installed = mgr
+            .list_installed()
+            .context("Failed to list installed runtime versions")?;
+        if installed.iter().any(|v| v == &version_owned) {
+            mgr.use_version(&version_owned)?;
+            Ok((mgr, true))
+        } else {
+            Ok((mgr, false))
+        }
+    })
+    .await
+    .context("Runtime selection worker failed")??;
+    if !already_used {
         mgr.install(version).await?;
     }
     Ok(())
@@ -203,52 +217,55 @@ async fn select_version(runtime: &str, version: Option<&str>, restoring: bool) -
 
     match runtime.as_str() {
         "node" => {
-            install_or_use(&NodeManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(NodeManager::new(), strip_version_prefix(&version)).await?;
         }
         "python" => {
-            install_or_use(&PythonManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(PythonManager::new(), strip_version_prefix(&version)).await?;
         }
         "rust" => {
-            // Rust manager handles toolchains internally; always delegates to install
-            RustManager::new().install(&version).await?;
+            if restoring {
+                RustManager::new().restore(&version).await?;
+            } else {
+                RustManager::new().install(&version).await?;
+            }
         }
         "go" => {
-            install_or_use(&GoManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(GoManager::new(), strip_version_prefix(&version)).await?;
         }
         "ruby" => {
-            install_or_use(&RubyManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(RubyManager::new(), strip_version_prefix(&version)).await?;
         }
         "java" => {
-            install_or_use(&JavaManager::new(), &version).await?;
+            install_or_use(JavaManager::new(), &version).await?;
         }
         "bun" => {
-            install_or_use(&BunManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(BunManager::new(), strip_version_prefix(&version)).await?;
         }
         "pi" => {
-            install_or_use(&PiManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(PiManager::new(), strip_version_prefix(&version)).await?;
         }
         "deno" => {
-            install_or_use(&DenoManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(DenoManager::new(), strip_version_prefix(&version)).await?;
         }
         "zig" => {
-            install_or_use(&ZigManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(ZigManager::new(), strip_version_prefix(&version)).await?;
         }
         "dotnet" => {
-            install_or_use(&DotnetManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(DotnetManager::new(), strip_version_prefix(&version)).await?;
         }
         "erlang" => {
-            install_or_use(&ErlangManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(ErlangManager::new(), strip_version_prefix(&version)).await?;
         }
         "php" => {
             let manager = PhpManager::new();
             if restoring {
-                install_or_use(&manager, strip_version_prefix(&version)).await?;
+                install_or_use(manager, strip_version_prefix(&version)).await?;
             } else {
                 manager.install(strip_version_prefix(&version)).await?;
             }
         }
         "swift" => {
-            install_or_use(&SwiftManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(SwiftManager::new(), strip_version_prefix(&version)).await?;
         }
         other => {
             let Some(manager) = GenericToolManager::for_name(other) else {
@@ -257,7 +274,7 @@ async fn select_version(runtime: &str, version: Option<&str>, restoring: bool) -
                     known_runtimes().unwrap_or_default().join(", ")
                 );
             };
-            install_or_use(&manager, strip_version_prefix(&version)).await?;
+            install_or_use(manager, strip_version_prefix(&version)).await?;
         }
     }
 
@@ -271,25 +288,30 @@ pub fn uninstall_version(runtime: &str, version: &str) -> Result<()> {
     crate::core::security::validate_package_name(runtime)?;
     let runtime = canonical_runtime_name(runtime);
     crate::core::security::validate_runtime_version(version)?;
+    let normalized = strip_version_prefix(version);
+    anyhow::ensure!(
+        !normalized.starts_with(['v', 'V']),
+        "Invalid runtime version '{version}': repeated version prefix"
+    );
 
     ui::print_header("OMG", &format!("Removing {runtime} version {version}"));
     ui::print_spacer();
 
     match runtime.as_str() {
-        "node" => NodeManager::new().uninstall(strip_version_prefix(version))?,
-        "python" => PythonManager::new().uninstall(strip_version_prefix(version))?,
+        "node" => NodeManager::new().uninstall(normalized)?,
+        "python" => PythonManager::new().uninstall(normalized)?,
         "rust" => RustManager::new().uninstall(version)?,
-        "go" => GoManager::new().uninstall(strip_version_prefix(version))?,
-        "ruby" => RubyManager::new().uninstall(strip_version_prefix(version))?,
+        "go" => GoManager::new().uninstall(normalized)?,
+        "ruby" => RubyManager::new().uninstall(normalized)?,
         "java" => JavaManager::new().uninstall(version)?,
-        "bun" => BunManager::new().uninstall(strip_version_prefix(version))?,
-        "pi" => PiManager::new().uninstall(strip_version_prefix(version))?,
-        "deno" => DenoManager::new().uninstall(strip_version_prefix(version))?,
-        "zig" => ZigManager::new().uninstall(strip_version_prefix(version))?,
-        "dotnet" => DotnetManager::new().uninstall(strip_version_prefix(version))?,
-        "erlang" => ErlangManager::new().uninstall(strip_version_prefix(version))?,
-        "php" => PhpManager::new().uninstall(strip_version_prefix(version))?,
-        "swift" => SwiftManager::new().uninstall(strip_version_prefix(version))?,
+        "bun" => BunManager::new().uninstall(normalized)?,
+        "pi" => PiManager::new().uninstall(normalized)?,
+        "deno" => DenoManager::new().uninstall(normalized)?,
+        "zig" => ZigManager::new().uninstall(normalized)?,
+        "dotnet" => DotnetManager::new().uninstall(normalized)?,
+        "erlang" => ErlangManager::new().uninstall(normalized)?,
+        "php" => PhpManager::new().uninstall(normalized)?,
+        "swift" => SwiftManager::new().uninstall(normalized)?,
         other => {
             let Some(manager) = GenericToolManager::for_name(other) else {
                 anyhow::bail!(
@@ -432,64 +454,17 @@ pub async fn list_versions(runtime: Option<&str>, available: bool, json: bool) -
     }
 
     let Some(rt) = runtime else {
-        // List all installed runtimes (parallel probe)
-        ui::print_header("OMG", "Installed runtime versions");
+        // Without a runtime argument, list the supported runtimes that can be
+        // queried for remote releases instead of probing local installations.
+        ui::print_header("OMG", "Available runtimes");
         ui::print_spacer();
-
-        let (
-            node_res,
-            py_res,
-            rust_res,
-            go_res,
-            ruby_res,
-            java_res,
-            bun_res,
-            pi_res,
-            deno_res,
-            zig_res,
-            dotnet_res,
-            erlang_res,
-            php_res,
-            swift_res,
-        ) = tokio::join!(
-            tokio::task::spawn_blocking(|| NodeManager::new().current_version()),
-            tokio::task::spawn_blocking(|| PythonManager::new().current_version()),
-            tokio::task::spawn_blocking(|| RustManager::new().current_version()),
-            tokio::task::spawn_blocking(|| GoManager::new().current_version()),
-            tokio::task::spawn_blocking(|| RubyManager::new().current_version()),
-            tokio::task::spawn_blocking(|| JavaManager::new().current_version()),
-            tokio::task::spawn_blocking(|| BunManager::new().current_version()),
-            tokio::task::spawn_blocking(|| PiManager::new().current_version()),
-            tokio::task::spawn_blocking(|| DenoManager::new().current_version()),
-            tokio::task::spawn_blocking(|| ZigManager::new().current_version()),
-            tokio::task::spawn_blocking(|| DotnetManager::new().current_version()),
-            tokio::task::spawn_blocking(|| ErlangManager::new().current_version()),
-            tokio::task::spawn_blocking(|| PhpManager::new().current_version()),
-            tokio::task::spawn_blocking(|| SwiftManager::new().current_version()),
+        println!(
+            "{} Specify a runtime to list remote releases (for example: `omg list node --available`):",
+            style::informative("→")
         );
-
-        for (name, res) in [
-            ("Node.js", node_res),
-            ("Python", py_res),
-            ("Rust", rust_res),
-            ("Go", go_res),
-            ("Ruby", ruby_res),
-            ("Java", java_res),
-            ("Bun", bun_res),
-            ("Pi", pi_res),
-            ("Deno", deno_res),
-            ("Zig", zig_res),
-            (".NET", dotnet_res),
-            ("Erlang/OTP", erlang_res),
-            ("PHP", php_res),
-            ("Swift", swift_res),
-        ] {
-            let version = res.with_context(|| format!("Failed to inspect {name} versions"))?;
-            if let Some(v) = version {
-                ui::print_list_item(name, Some(&v));
-            }
+        for name in SUPPORTED_RUNTIMES {
+            ui::print_list_item(name, Some(&format!("omg list {name} --available")));
         }
-
         ui::print_spacer();
         return Ok(());
     };

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { CodingRequest } from "./request";
+import type { ToolContext } from "./tools";
 import {designatedRegressionPath} from "../../ci-inspector/src/review-contract";
 import {verificationSchema} from "../../cloud-ci/src/verification-schema";
 
@@ -96,10 +97,7 @@ const searchInput = z.strictObject({
 });
 
 export function createSourceSearch(
-    enter: (context: {
-        sessionID: string;
-        signal: AbortSignal;
-    }) => Promise<CodingRequest>,
+    enter: (context: ToolContext) => Promise<CodingRequest>,
 ) {
     return {
         input: searchInput,
@@ -107,7 +105,7 @@ export function createSourceSearch(
             "Find literal text in one supplied immutable source file. Returns at most twenty line numbers, not source-read evidence. Read matched ranges with read_source before citing or proposing a change.",
         async execute(
             raw: z.infer<typeof searchInput>,
-            context: { sessionID: string; signal: AbortSignal },
+            context: ToolContext,
         ) {
             const request = await enter(context),
                 input = searchInput.parse(raw);

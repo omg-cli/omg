@@ -1207,7 +1207,10 @@ fn draw_activity(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_team(f: &mut Frame, area: Rect, app: &App) {
     if let Some(status) = &app.team_status {
-        let all_in_sync = status.in_sync_count() == status.members.len();
+        let has_members = !status.members.is_empty();
+        let has_baseline = !status.lock_hash.is_empty();
+        let all_in_sync =
+            has_members && has_baseline && status.in_sync_count() == status.members.len();
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
@@ -1260,13 +1263,19 @@ fn draw_team(f: &mut Frame, area: Rect, app: &App) {
             Line::from(vec![
                 Span::styled("  Status: ", Style::default().fg(colors::FG_MUTED)),
                 Span::styled(
-                    if all_in_sync {
+                    if !has_members {
+                        "No Members Reported"
+                    } else if !has_baseline {
+                        "Activity Only (No Baseline)"
+                    } else if all_in_sync {
                         "All Systems Operational"
                     } else {
                         "Drift Detected"
                     },
                     Style::default().fg(if all_in_sync {
                         colors::ACCENT_GREEN
+                    } else if !has_members || !has_baseline {
+                        colors::FG_MUTED
                     } else {
                         colors::ACCENT_YELLOW
                     }),

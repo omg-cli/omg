@@ -31,6 +31,19 @@ export interface Env {
 
 const LIMIT = 8 * 1024 * 1024;
 
+const OVERFLOW_TAIL_LIMIT = 64 * 1024;
+
+class OutputLimitError extends Error {
+  readonly stdout: Uint8Array;
+  readonly stderr: Uint8Array;
+
+  constructor(stdout: Uint8Array, stderr: Uint8Array) {
+    super('combined output limit exceeded');
+    this.stdout = stdout;
+    this.stderr = stderr;
+  }
+}
+
 const decoder = new TextDecoder();
 
 const inputSchema = z.strictObject({
@@ -64,32 +77,53 @@ function join(parts: Uint8Array[], size: number): Uint8Array {
   return result;
 }
 
+function tailBytes(parts: Uint8Array[], totalSize: number, maxBytes: number): Uint8Array {
+  if (totalSize <= maxBytes) return join(parts, totalSize);
+  const full = join(parts, totalSize);
+
+  return full.slice(full.byteLength - maxBytes);
+}
+
 export async function readOutput(process: Pick<ExecProcess, 'stdout' | 'stderr'>, limit = LIMIT) {
   let used = 0;
+  let overflowed = false;
+  const captured = { stdout: Array<Uint8Array>(), stderr: Array<Uint8Array>() };
+  const sizes = { stdout: 0, stderr: 0 };
+  const tailCap = Math.min(limit, OVERFLOW_TAIL_LIMIT);
 
-  async function drain(stream: ReadableStream | null): Promise<Uint8Array> {
+  async function drain(stream: ReadableStream | null, name: 'stdout' | 'stderr'): Promise<Uint8Array> {
     if (!stream) throw new Error('missing output stream');
     const reader = stream.getReader();
-    const parts: Uint8Array[] = [];
-    let size = 0;
 
     try {
       for (;;) {
         const item = await reader.read();
 
-        if (item.done) return join(parts, size);
+        if (item.done) return join(captured[name], sizes[name]);
 
         if (!(item.value instanceof Uint8Array)) throw new Error('invalid output chunk');
         used += item.value.byteLength;
 
-        if (used > limit) throw new Error('combined output limit exceeded');
-        parts.push(item.value);
-        size += item.value.byteLength;
+        if (used > limit) {
+          overflowed = true;
+          const keep = item.value.byteLength > tailCap ? item.value.slice(item.value.byteLength - tailCap) : item.value;
+          captured[name].push(keep);
+          sizes[name] += keep.byteLength;
+
+          throw new OutputLimitError(
+            tailBytes(captured.stdout, sizes.stdout, tailCap),
+            tailBytes(captured.stderr, sizes.stderr, tailCap),
+          );
+        }
+
+        if (overflowed) return join(captured[name], sizes[name]);
+        captured[name].push(item.value);
+        sizes[name] += item.value.byteLength;
       }
     } finally { reader.releaseLock(); }
   }
 
-  const [stdout, stderr] = await Promise.all([drain(process.stdout), drain(process.stderr)]);
+  const [stdout, stderr] = await Promise.all([drain(process.stdout, 'stdout'), drain(process.stderr, 'stderr')]);
 
   return { stdout, stderr };
 }
@@ -262,13 +296,13 @@ export class NativeRunner extends DurableObject<Env> {
       exitCode, containerDestroyed: true, accepted, report, logs: { stdout: out, stderr: err }, error };
 
     const key = `${id}/evidence.json`;
-    await this.env.CI_BUCKET.put(key, JSON.stringify(evidence), { httpMetadata: { contentType: 'application/json' } });
     await this.ctx.storage.transaction(async transaction => {
       if (await transaction.get('active') !== id) throw new Error('job reservation changed');
       await transaction.put(id, { kind: 'terminal', accepted } satisfies State);
       await transaction.delete('active');
       await transaction.deleteAlarm();
     });
+    await this.env.CI_BUCKET.put(key, JSON.stringify(evidence), { httpMetadata: { contentType: 'application/json' } });
 
     return { key, accepted };
   }
@@ -314,7 +348,14 @@ export class NativeRunner extends DurableObject<Env> {
       report = parseReport(stdout);
 
       if (!acceptedReport(report, job)) throw new Error('trusted report rejected job');
-    } catch (failure) { error = message(failure); }
+    } catch (failure) {
+      if (failure instanceof OutputLimitError) {
+        stdout = failure.stdout;
+        stderr = failure.stderr;
+      }
+
+      error = message(failure);
+    }
     finally { if (timer !== undefined) clearTimeout(timer); }
 
     try {

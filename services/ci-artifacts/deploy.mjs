@@ -11,6 +11,8 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 
 const policy = 'portable-read-v1';
 
+const cacheSeedContract = JSON.parse(readFileSync(path.join(here, 'cache-seed-contract.json'), 'utf8'));
+
 class DeploymentFailure extends Error {}
 
 const require = (condition, message) => { if (!condition) throw new DeploymentFailure(message); };
@@ -33,14 +35,14 @@ export function deploymentConfiguration(config, env, seed) {
     isDeepStrictEqual(config.exports, { CacheMintBudget: { type: 'durable-object', storage: 'sqlite' } }),
   'unexpected deployment target or bindings');
 
-  const fields = ['schemaVersion', 'recipeDigest', 'compilerIdentityDigest', 'target', 'cwd', 'sourceDigest',
-    'argumentsDigest', 'outputDigest', 'outputBytes', 'producerSourceSha', 'producerRunId', 'producerAttempt'];
+  const fields = [...cacheSeedContract.fields];
 
-  require(seed && isDeepStrictEqual(Object.keys(seed).sort(), fields.sort()) && seed.schemaVersion === 1 &&
-    ['recipeDigest', 'compilerIdentityDigest', 'sourceDigest', 'argumentsDigest', 'outputDigest'].every(
-      name => /^[a-f0-9]{64}$/.test(seed[name] ?? '')) && seed.target === 'x86_64-unknown-linux-gnu' &&
-    seed.cwd === '/tmp/omg-r2-read-probe-v1' && Number.isSafeInteger(seed.outputBytes) &&
-    seed.outputBytes > 0 && seed.outputBytes <= 1024 * 1024 && seed.producerSourceSha === env.GITHUB_SHA &&
+  require(seed && isDeepStrictEqual(Object.keys(seed).sort(), fields.sort())
+    && seed.schemaVersion === cacheSeedContract.schemaVersion &&
+    cacheSeedContract.digestFields.every(
+      name => /^[a-f0-9]{64}$/.test(seed[name] ?? '')) && seed.target === cacheSeedContract.target &&
+    seed.cwd === cacheSeedContract.cwd && Number.isSafeInteger(seed.outputBytes) &&
+    seed.outputBytes > 0 && seed.outputBytes <= cacheSeedContract.maxOutputBytes && seed.producerSourceSha === env.GITHUB_SHA &&
     seed.producerRunId === env.GITHUB_RUN_ID && seed.producerAttempt === Number(env.GITHUB_RUN_ATTEMPT),
   'seed does not belong to this successful trusted producer');
 

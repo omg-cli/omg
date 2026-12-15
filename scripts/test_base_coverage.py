@@ -406,5 +406,50 @@ class DiffCoverageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Line coverage decreased", result.stderr)
 
+    def test_diff_coverage_records_uninstrumented_changed_files_and_rejects_region_flags(self):
+        base_lcov = "SF:/repo/src/other.rs\nDA:1,1\nLF:1\nLH:1\nend_of_record\n"
+        head_lcov = "SF:/repo/src/other.rs\nDA:1,1\nLF:1\nLH:1\nend_of_record\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(repo), *args],
+                    stderr=subprocess.DEVNULL,
+                ).decode().strip()
+            git("init")
+            (repo / "src").mkdir()
+            (repo / "src/other.rs").write_text("pub fn keep() {}\n", encoding="utf-8")
+            (repo / "src/lib.rs").write_text("pub fn a() {}\n", encoding="utf-8")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+            (repo / "src/lib.rs").write_text("pub fn a() {}\npub fn b() {}\n", encoding="utf-8")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "head")
+            head_sha = git("rev-parse", "HEAD")
+            base_file = root / "base.info"
+            head_file = root / "head.info"
+            base_file.write_text(base_lcov, encoding="utf-8")
+            head_file.write_text(head_lcov, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("check-line-coverage.py")),
+                 "--diff-coverage", "--base", str(base_file), "--head", str(head_file),
+                 "--source-repo", str(repo), "--base-sha", base_sha, "--head-sha", head_sha],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"uninstrumented_changed_files": ["src/lib.rs"]', result.stdout)
+            bad = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("check-line-coverage.py")),
+                 "--diff-coverage", "--base", str(base_file), "--head", str(head_file),
+                 "--base-regions", str(root / "base.json.gz"), "--head-regions", str(root / "head.json.gz"),
+                 "--source-repo", str(repo), "--base-sha", base_sha, "--head-sha", head_sha],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("Diff coverage does not compare region files", bad.stderr)
+
 if __name__ == "__main__":
     unittest.main()

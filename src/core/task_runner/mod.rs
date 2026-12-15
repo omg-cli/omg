@@ -1,0 +1,495 @@
+//! Polyglot task runner: detection, runtime admission, execution, watch, and parallel modes.
+
+mod detect;
+mod modes;
+mod runtime;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result};
+
+#[cfg(test)]
+use self::detect::parse_package_manager_name;
+use self::detect::{detect_js_package_manager, detect_js_runtime, load_native_mise_tasks};
+#[cfg(test)]
+use self::modes::{
+    MAX_PARALLEL_TASKS, is_ignored_watch_path, parse_parallel_task_names, process_watch_events,
+    run_on_blocking_worker,
+};
+#[cfg(test)]
+use self::runtime::{
+    resolve_nvm_alias, runtime_version_satisfies, same_executable_file, system_runtime_satisfies,
+};
+use self::runtime::{
+    admitted_runtime_for_command, confirm_interactively, ensure_bun_runtime, ensure_go_runtime,
+    ensure_java_runtime, ensure_js_package_manager, ensure_node_runtime, ensure_python_runtime,
+    ensure_ruby_runtime, find_rust_toolchain_file, run_async, rustup_controls_system_rust,
+    validate_venv_python,
+};
+use crate::cli::style;
+use crate::hooks;
+use crate::runtimes::rust::RustManager;
+
+pub use self::detect::{Ecosystem, OmgProjectConfig, Task, TaskDetector, detect_tasks};
+pub use self::modes::{run_task_watch, run_tasks_parallel};
+
+static TASK_SETUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_task_setup() -> std::sync::MutexGuard<'static, ()> {
+    TASK_SETUP_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Package managers that consume flags meant for the underlying script unless
+/// the flags follow a `--` separator.
+fn needs_arg_separator(command: &str) -> bool {
+    ["npm", "pnpm", "yarn", "composer"]
+        .iter()
+        .any(|manager| command.eq_ignore_ascii_case(manager))
+}
+
+fn validate_task_name(task_name: &str) -> Result<()> {
+    if task_name.is_empty()
+        || task_name.starts_with('-')
+        || task_name
+            .chars()
+            .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | ':' | '.'))
+    {
+        anyhow::bail!("Invalid task name: {task_name}");
+    }
+    Ok(())
+}
+
+/// Execute a task with advanced options.
+///
+/// Task resolution order:
+/// 1. Detected tasks from project manifests (`package.json`, `Cargo.toml`, …).
+/// 2. Ordered manifest-driven fallbacks (`make`, `npm run`, `task`, …).
+/// 3. As a final resort, `task_name` itself is executed as a command resolved
+///    from `PATH`. This passthrough is intentional and bounded: the name was
+///    validated against `[A-Za-z0-9._:-]` up front, so `omg run <tool>` behaves
+///    like invoking `<tool>` directly.
+pub fn run_task_advanced(
+    task_name: &str,
+    extra_args: &[String],
+    using: Option<&str>,
+    all: bool,
+) -> Result<()> {
+    // SECURITY: Validate task name
+    validate_task_name(task_name)?;
+
+    let current_dir = std::env::current_dir()?;
+    let detector = TaskDetector::new(current_dir.clone())?;
+    let matches = detector.resolve(task_name, using, all)?;
+
+    if matches.is_empty() {
+        // Ordered fallback table: (marker_files, command, args_before_task).
+        // Reuse the package-manager detector so known and fallback scripts
+        // cannot diverge merely because the requested script was not listed.
+        let js_package_manager =
+            detect_js_package_manager(&current_dir)?.unwrap_or_else(|| "npm".to_string());
+        let fallbacks: &[(&[&str], &str, &[&str])] = &[
+            (&["Makefile"], "make", &[]),
+            (&["package.json"], js_package_manager.as_str(), &["run"]),
+            (&["Taskfile.yml", "Taskfile.yaml"], "task", &[]),
+            (&["Rakefile"], "rake", &[]),
+            (&["Pipfile"], "pipenv", &["run"]),
+            (&["deno.json"], "deno", &["task"]),
+            (&["composer.json"], "composer", &["run-script"]),
+        ];
+
+        for (markers, cmd, prefix_args) in fallbacks {
+            if markers.iter().any(|f| current_dir.join(f).exists()) {
+                let display_cmd = if prefix_args.is_empty() {
+                    format!("{cmd} {task_name}")
+                } else {
+                    format!("{cmd} {} {task_name}", prefix_args.join(" "))
+                };
+                println!(
+                    "{} Task '{task_name}' not found, trying '{display_cmd}'...",
+                    style::caution("→")
+                );
+                let mut args: Vec<String> = prefix_args
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect();
+                args.push(task_name.to_string());
+                return execute_process(
+                    cmd,
+                    &with_arg_separator(cmd, args, extra_args),
+                    extra_args,
+                    None,
+                );
+            }
+        }
+
+        return execute_process(task_name, &[], extra_args, None);
+    }
+
+    for task in matches {
+        println!(
+            "{} Running task '{}' via {} ({})...",
+            style::runtime("OMG"),
+            style::package(&task.name),
+            style::community(&task.ecosystem.to_string()),
+            style::accent(&task.source)
+        );
+
+        if task.ecosystem == Ecosystem::Mise {
+            execute_native_mise_task(&current_dir, &task.name, extra_args)?;
+        } else {
+            execute_process(
+                &task.command,
+                &with_arg_separator(&task.command, task.args, extra_args),
+                extra_args,
+                None,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn run_task(task_name: &str, extra_args: &[String]) -> Result<()> {
+    run_task_advanced(task_name, extra_args, None, false)
+}
+
+/// Prepend a `--` separator before user extra args for package managers that
+/// would otherwise swallow script-intended flags (e.g. `npm run build --minify`
+/// is consumed by npm itself).
+fn with_arg_separator(
+    command: &str,
+    mut task_args: Vec<String>,
+    extra_args: &[String],
+) -> Vec<String> {
+    if needs_arg_separator(command) && !extra_args.is_empty() {
+        task_args.push("--".to_string());
+    }
+    task_args
+}
+
+/// Validate an executable command spawned argv-directly (no shell).
+fn validate_executable_command(cmd: &str) -> Result<()> {
+    if cmd.is_empty() {
+        anyhow::bail!("Command must not be empty");
+    }
+    if let Some(c) = cmd.chars().find(|c| c.is_control()) {
+        anyhow::bail!("Invalid control character {c:?} in command");
+    }
+    Ok(())
+}
+
+fn command_environment(command: &Command) -> Result<HashMap<String, String>> {
+    let mut effective: HashMap<String, String> = std::env::vars().collect();
+    for (key, value) in command.get_envs() {
+        let key = key.to_str().context("Environment name is not UTF-8")?;
+        if let Some(value) = value {
+            effective.insert(
+                key.to_string(),
+                value
+                    .to_str()
+                    .context("Environment value is not UTF-8")?
+                    .to_string(),
+            );
+        } else {
+            effective.remove(key);
+        }
+    }
+    Ok(effective)
+}
+
+fn apply_resolved_environment(
+    command: &mut Command,
+    resolved: &crate::config::mise_env::ResolvedEnv,
+) -> Result<()> {
+    let mut effective = command_environment(command)?;
+    if !resolved.path_additions.is_empty() {
+        effective =
+            crate::config::mise_env::with_path_overlay(&effective, &resolved.path_additions);
+        if let Some(path) = effective.get("PATH") {
+            command.env("PATH", path);
+        }
+    }
+    for (key, value) in &resolved.set {
+        command.env(key, value);
+        effective.insert(key.clone(), value.clone());
+    }
+    for key in &resolved.unset {
+        command.env_remove(key);
+        effective.remove(key);
+    }
+    #[cfg(unix)]
+    for script in &resolved.sources {
+        let sourced = crate::config::mise_env::eval_sourced_file(script, &effective)?;
+        for (key, value) in sourced.set {
+            command.env(&key, &value);
+            effective.insert(key, value);
+        }
+        for key in sourced.unset {
+            command.env_remove(&key);
+            effective.remove(&key);
+        }
+    }
+    #[cfg(not(unix))]
+    anyhow::ensure!(
+        resolved.sources.is_empty(),
+        "_.source scripts require a Unix shell"
+    );
+    Ok(())
+}
+
+fn execute_native_mise_task(directory: &Path, name: &str, extra_args: &[String]) -> Result<()> {
+    // Use one fresh declaration snapshot for both commands and env.
+    // Validate the entire graph before any dependency can execute.
+    let declarations = load_native_mise_tasks(directory)?;
+    let plan = crate::config::mise_tasks::plan(&declarations, name)?;
+    for native in plan {
+        if native.runs.is_empty() {
+            continue;
+        }
+        let args = vec!["-c".to_string(), native.script(), native.name.clone()];
+        let forwarded = if native.name == name { extra_args } else { &[] };
+        execute_process_in(
+            "sh",
+            &args,
+            forwarded,
+            Some(&native.env),
+            directory,
+            &native.directory,
+            &native.root,
+        )
+        .with_context(|| format!("Mise task {:?} failed", native.name))?;
+    }
+    Ok(())
+}
+
+fn execute_process(
+    cmd: &str,
+    args: &[String],
+    extra_args: &[String],
+    task_env: Option<&crate::config::mise_env::MiseEnv>,
+) -> Result<()> {
+    let directory = std::env::current_dir()?;
+    execute_process_in(
+        cmd, args, extra_args, task_env, &directory, &directory, &directory,
+    )
+}
+
+fn execute_process_in(
+    cmd: &str,
+    args: &[String],
+    extra_args: &[String],
+    task_env: Option<&crate::config::mise_env::MiseEnv>,
+    current_dir: &Path,
+    working_dir: &Path,
+    task_root: &Path,
+) -> Result<()> {
+    // Project selection remains tied to the invocation directory. Each task
+    // gets its own cwd and declaring root without changing process-global cwd.
+    anyhow::ensure!(
+        working_dir.is_dir(),
+        "Task directory does not exist: {}",
+        working_dir.display()
+    );
+    // Parallel tasks share one terminal and one managed-runtime store. Keep
+    // prompts and runtime/corepack installation inside a single setup owner,
+    // then release the lock before running the actual task processes.
+    let setup_guard = lock_task_setup();
+    if let Some(toolchain_file) = find_rust_toolchain_file(current_dir) {
+        // Only rustup proxy executables honor rust-toolchain files. A distro
+        // rustc/cargo on PATH must not silently bypass the project pin.
+        if !rustup_controls_system_rust() {
+            let rust_manager = RustManager::new();
+            let request = RustManager::parse_toolchain_file(&toolchain_file)?;
+            let status = rust_manager.toolchain_status(&request)?;
+
+            if status.needs_install
+                || !status.missing_components.is_empty()
+                || !status.missing_targets.is_empty()
+            {
+                let prompt = format!("Rust toolchain '{}' is missing. Install now?", status.name);
+                if confirm_interactively(&prompt)? {
+                    run_async(rust_manager.ensure_toolchain(&request))?;
+                } else {
+                    anyhow::bail!("Rust toolchain setup cancelled");
+                }
+            }
+        }
+        // Runtime selection below still requires reviewed managed bytes when
+        // rustup owns PATH; do not silently install a competing toolchain here.
+    }
+    let mut versions = hooks::detect_versions(current_dir)?;
+    if let Some((runtime, default_version)) = detect_js_runtime(current_dir)? {
+        versions.entry(runtime).or_insert(default_version);
+    }
+    ensure_js_package_manager(cmd)?;
+    // Resolve all required runtimes. Sequential processing is required because
+    // individual resolvers may ask the user to confirm an installation.
+    let runtime_resolvers: &[(&str, fn(&str) -> Result<String>)] = &[
+        ("node", ensure_node_runtime),
+        ("bun", ensure_bun_runtime),
+        ("python", ensure_python_runtime),
+        ("go", ensure_go_runtime),
+        ("ruby", ensure_ruby_runtime),
+        ("java", ensure_java_runtime),
+    ];
+
+    for (runtime_name, resolver) in runtime_resolvers {
+        if let Some(version) = versions.get(*runtime_name).cloned() {
+            let resolved = resolver(&version)?;
+            versions.insert((*runtime_name).to_string(), resolved);
+        }
+    }
+    let mut selected_paths = hooks::selected_runtime_paths(&versions)?;
+    for runtime in versions.keys() {
+        anyhow::ensure!(
+            !crate::runtimes::SUPPORTED_RUNTIMES.contains(&runtime.as_str())
+                || selected_paths
+                    .iter()
+                    .any(|(selected, _)| selected == runtime),
+            "Requested {runtime} has no selected installation with advisory authority; run omg use {runtime} <version> before this task"
+        );
+    }
+    let mut runtime_admissions = Vec::with_capacity(selected_paths.len());
+    let mut path_additions = Vec::with_capacity(selected_paths.len());
+    for (runtime, bin_path) in &selected_paths {
+        runtime_admissions.push(crate::runtimes::security::admit_selected_path(
+            runtime,
+            bin_path,
+            crate::runtimes::security::ReviewMode::FreshAttended,
+        )?);
+        path_additions.push(bin_path.display().to_string());
+    }
+
+    // Auto-activate python virtual environment if present
+    // Check for .venv or venv in current directory
+    let venv_path = [".venv", "venv"]
+        .into_iter()
+        .map(|name| current_dir.join(name))
+        .find(|path| path.exists());
+
+    let mut command = Command::new(cmd);
+    command.current_dir(working_dir);
+    // SECURITY: cmd is spawned argv-directly (no shell), so metacharacters are
+    // inert. Reject only what makes an executable path unusable: emptiness and
+    // control characters (including NUL). Package-name rules would wrongly
+    // reject legitimate relative-path tools like `./gradlew` or `./mvnw`.
+    validate_executable_command(cmd)?;
+
+    // Arguments are passed directly to `Command::args` without a shell.
+    // Preserve metacharacters verbatim for filters, regular expressions, and
+    // literal values such as `$HOME`.
+
+    command.args(args);
+    command.args(extra_args);
+
+    // Inject virtual env
+    if let Some(venv) = &venv_path {
+        let bin_path = venv.join("bin");
+        if bin_path.is_dir() {
+            let selected = selected_paths
+                .iter()
+                .find(|(runtime, _)| runtime == "python");
+            let base = validate_venv_python(venv, selected.map(|(_, bin)| bin.as_path()))?;
+            runtime_admissions.push(crate::runtimes::security::admit_selected_path(
+                "python",
+                &base,
+                crate::runtimes::security::ReviewMode::FreshAttended,
+            )?);
+            if selected.is_none() {
+                selected_paths.push(("python".to_owned(), base));
+            }
+            // Prepend venv/bin to path additions (higher priority)
+            path_additions.insert(0, bin_path.display().to_string());
+
+            // Set VIRTUAL_ENV
+            command.env("VIRTUAL_ENV", venv.display().to_string());
+            // Unset PYTHONHOME if set, to ensure venv is used correctly
+            command.env_remove("PYTHONHOME");
+        }
+    }
+
+    // mise `[env]` parity (strict: tasks fail closed on missing files and
+    // unmet `required` entries). Resolved against the tool-augmented PATH so
+    // `tools = true` entries see their final value; `_.path` dirs slot after
+    // the tool bin dirs above.
+    let base_env = command_environment(&command)?;
+    let overlaid = crate::config::mise_env::with_path_overlay(&base_env, &path_additions);
+    let mise_env = crate::config::mise_env::load_mise_env_chain(
+        current_dir,
+        &overlaid,
+        crate::config::mise_env::Strictness::Strict,
+    )?;
+
+    if !path_additions.is_empty()
+        && let Some(new_path) = overlaid.get("PATH")
+    {
+        command.env("PATH", new_path);
+    }
+
+    apply_resolved_environment(&mut command, &mise_env)?;
+
+    if let Some(parsed) = task_env {
+        let effective = command_environment(&command)?;
+        let resolved = crate::config::mise_env::resolve_task_env(parsed, &effective, task_root)?;
+        apply_resolved_environment(&mut command, &resolved)?;
+    }
+
+    if let Some(venv) = venv_path.as_ref().filter(|path| path.join("bin").is_dir()) {
+        let selected = selected_paths
+            .iter()
+            .find(|(runtime, _)| runtime == "python");
+        validate_venv_python(venv, selected.map(|(_, bin)| bin.as_path()))?;
+    }
+    if let Some((executable, argv0, admission)) =
+        admitted_runtime_for_command(&command, &selected_paths, venv_path.as_deref())?
+    {
+        let mut pinned = Command::new(executable);
+        #[cfg(unix)]
+        if let Some(argv0) = argv0 {
+            use std::os::unix::process::CommandExt as _;
+            pinned.arg0(argv0);
+        }
+        #[cfg(not(unix))]
+        anyhow::ensure!(
+            argv0.is_none(),
+            "Virtualenv invocation requires Unix argument support"
+        );
+        pinned.args(command.get_args());
+        if let Some(directory) = command.get_current_dir() {
+            pinned.current_dir(directory);
+        }
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                pinned.env(key, value);
+            } else {
+                pinned.env_remove(key);
+            }
+        }
+        command = pinned;
+        runtime_admissions.push(admission);
+    }
+    for admission in &runtime_admissions {
+        admission.verify_before_execution()?;
+    }
+    drop(setup_guard);
+    let status = command
+        .status()
+        .with_context(|| format!("Failed to execute '{cmd}'"))?;
+
+    if !status.success() {
+        anyhow::bail!("Task failed with exit code: {:?}", status.code());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)] // Idiomatic in tests: panics on failure with clear error context
+mod tests;
+
+#[cfg(test)]
+mod wave3_tests;

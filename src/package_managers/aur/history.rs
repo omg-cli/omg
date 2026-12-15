@@ -167,7 +167,14 @@ async fn checkout_version_with_limits(
             )
             .context("AUR history cumulative metadata size overflowed")?;
         if !show.status.success() {
-            continue;
+            let stderr = stderr_text(&show);
+            if is_missing_srcinfo_in_commit(&stderr) {
+                continue;
+            }
+            anyhow::bail!(
+                "Failed to read .SRCINFO at commit {sha} of '{base}': {}",
+                stderr.trim()
+            );
         }
         let content = String::from_utf8_lossy(&show.stdout);
         if srcinfo_version(&content).as_deref() == Some(version) {
@@ -191,6 +198,10 @@ async fn checkout_version_with_limits(
         stderr_text(&checkout).trim()
     );
     Ok(())
+}
+
+fn is_missing_srcinfo_in_commit(stderr: &str) -> bool {
+    stderr.contains("does not exist in") || stderr.contains("exists on disk, but not in")
 }
 
 pub(super) fn historical_version_not_found_message(base: &str, version: &str) -> String {

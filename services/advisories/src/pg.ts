@@ -1,5 +1,6 @@
+import { z } from "zod";
 import postgres from "postgres";
-import type { Command, Sql } from "./storage";
+import type { Command, Sql, SqlValue } from "./storage";
 
 /**
  * Translates the bounded SQLite/D1 SQL subset used by omg-advisories into
@@ -59,7 +60,12 @@ export function translateSqlForPostgres(input: string): string {
     out = out.replace(
         /json_extract\(\s*([a-zA-Z_][a-zA-Z0-9_.]*)\s*,\s*'\$\.([a-zA-Z0-9_]+)'\s*\)/gi,
         (_m, target: string, field: string) => {
-            const col = target === "value" ? "_je.value" : target;
+            const col =
+                target === "value"
+                    ? "_je.value"
+                    : target === "payload_json" || target.endsWith(".payload_json")
+                      ? `(${target}::jsonb)`
+                      : target;
 
             return `(${col}->>'${field}')`;
         },
@@ -71,6 +77,12 @@ export function translateSqlForPostgres(input: string): string {
     // 6. SQLite disambiguation clause "WHERE 1 ON CONFLICT"
     out = out.replace(/\bWHERE\s+1\s+ON\s+CONFLICT\b/gi, "WHERE true ON CONFLICT");
 
+    // 6b. PostgreSQL forbids ON clauses on CROSS JOIN; convert qualified CROSS JOIN ... ON to INNER JOIN ... ON
+    out = out.replace(
+        /\bCROSS\s+JOIN\s+([a-zA-Z_][a-zA-Z0-9_."]*(?:\s+(?:AS\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?)\s+ON\b/gi,
+        "INNER JOIN $1 ON",
+    );
+
     // 7. Avoid transferring duplicate payload_jsonb over the wire on /v1/cves/:id (payload_raw is used)
     out = out.replace(
         "SELECT r.*, k.payload_json AS kev_payload_json FROM source_record r",
@@ -80,20 +92,23 @@ export function translateSqlForPostgres(input: string): string {
     return out;
 }
 
-function normalizeRow<T>(row: Record<string, unknown> | undefined): T | null {
-    if (!row) return null;
-    const out: Record<string, unknown> = {};
+const pgIntegerColumns = ["count", "members", "blobs", "unsupported", "asset_size"];
 
-    for (const [k, v] of Object.entries(row)) {
-        // postgres.js returns int8 (e.g. COUNT(*), BIGINT) as string when fetch_types=false
-        if (typeof v === "string" && /^-?\d+$/.test(v) && (k === "count" || k === "members" || k === "blobs" || k === "unsupported" || k === "asset_size")) {
-            out[k] = Number(v);
-        } else {
-            out[k] = v;
-        }
+const pgInteger = z.string().regex(/^-?\d+$/).transform(Number);
+
+function normalizeRow<T>(row: T | undefined): T | null {
+    if (!row) return null;
+    const result = { ...row };
+
+    // postgres.js delivers int8 aggregates as strings with fetch_types=false.
+    for (const [key, value] of Object.entries(result)) {
+        if (!pgIntegerColumns.includes(key)) continue;
+        const number = pgInteger.safeParse(value);
+
+        if (number.success) Object.assign(result, { [key]: number.data });
     }
 
-    return out as T;
+    return result;
 }
 
 export interface QueryTags {
@@ -126,15 +141,16 @@ export function pgSql(connectionString: string, tags?: QueryTags): Sql & { close
 
     return {
         inlinePayloads: true,
-        async first<T>(sql: string, values: (string | number | null)[] = []): Promise<T | null> {
-            const rows = await client.unsafe(translateSqlForPostgres(sql) + suffix, values);
+        dialect: "postgres",
+        async first<T>(sql: string, values: SqlValue[] = []): Promise<T | null> {
+            const rows = await client.unsafe<T[]>(translateSqlForPostgres(sql) + suffix, values);
 
-            return normalizeRow<T>(rows[0] as Record<string, unknown> | undefined);
+            return normalizeRow(rows[0]);
         },
-        async all<T>(sql: string, values: (string | number | null)[] = []): Promise<T[]> {
-            const rows = await client.unsafe(translateSqlForPostgres(sql) + suffix, values);
+        async all<T>(sql: string, values: SqlValue[] = []): Promise<T[]> {
+            const rows = await client.unsafe<T[]>(translateSqlForPostgres(sql) + suffix, values);
 
-            return rows.map((r) => normalizeRow<T>(r as Record<string, unknown>)!);
+            return rows.map((r) => normalizeRow(r)!);
         },
         async batch(commands: Command[]): Promise<void> {
             if (!commands.length) return;

@@ -71,11 +71,11 @@ pub async fn complete(_shell: &str, current: &str, last: &str, full: Option<&str
             results.truncate(limit);
             results
         }
-        "use" | "sy" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
+        "use" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
         "tool" => complete_static_candidates(&engine, current, TOOL_COMMANDS),
         "env" => complete_static_candidates(&engine, current, ENV_COMMANDS),
         "run" => complete_task_names(&engine, current)?,
-        "new" => complete_static_candidates(&engine, current, NEW_TEMPLATES),
+        "new" | "create" => complete_static_candidates(&engine, current, NEW_TEMPLATES),
         "completions" => complete_static_candidates(&engine, current, SHELL_COMPLETIONS),
         _ => {
             let mut results = complete_fallback(&engine, current, last, in_tool, in_env)?;
@@ -1414,7 +1414,6 @@ async fn rollback_with_aur_rebuild(
         }
         RollbackAction::Restore {
             official: packages,
-            #[cfg_attr(not(feature = "arch"), allow(unused_variables))]
             rebuild_from_aur,
         } if packages.is_empty() && rebuild_from_aur.is_empty() => {
             println!("{}", style::success("Nothing to roll back"));

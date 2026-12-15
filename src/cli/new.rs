@@ -13,14 +13,7 @@ fn require_command_success(status: std::process::ExitStatus, operation: &str) ->
 }
 
 fn canonical_stack(stack: &str) -> Option<ProjectStack> {
-    match stack.to_ascii_lowercase().as_str() {
-        "rs" => Some(ProjectStack::Rust),
-        "react-ts" => Some(ProjectStack::React),
-        "ts" | "typescript" => Some(ProjectStack::Node),
-        "py" => Some(ProjectStack::Python),
-        "golang" => Some(ProjectStack::Go),
-        canonical => <ProjectStack as clap::ValueEnum>::from_str(canonical, false).ok(),
-    }
+    <ProjectStack as clap::ValueEnum>::from_str(stack, true).ok()
 }
 
 fn validate_manifest_name(stack: ProjectStack, name: &str, path: &str) -> Result<()> {

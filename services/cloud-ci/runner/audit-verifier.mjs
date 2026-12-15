@@ -13,8 +13,6 @@ const { executeRustRegression, git, confinedFile } = await import(new URL(verifi
 const blob = (value) => createHash("sha1").update(`blob ${Buffer.byteLength(value)}\0`).update(value).digest("hex");
 
 export async function inspectAuditSource(proposal, context) {
-    validateTestAuditProposal(proposal);
-
     if (context.repository !== proposal.repository || context.branch !== proposal.branch || context.baseSha !== proposal.baseSha ||
         !/^[a-f0-9]{40}$/.test(context.verifierRevision) || !Number.isSafeInteger(context.runId) || context.runId <= 0 ||
         !Number.isSafeInteger(context.runAttempt) || context.runAttempt <= 0 ||
@@ -27,6 +25,14 @@ export async function inspectAuditSource(proposal, context) {
 
         return { path: file, mode, type, sha };
     });
+
+    const readSource = (relative) => {
+        const entry = tracked.find((row) => row.path === relative && row.mode === "100644" && row.type === "blob");
+
+        return entry ? git(context.gitDirectory, ["show", `${proposal.baseSha}:${relative}`]) : undefined;
+    };
+
+    validateTestAuditProposal(proposal, { readSource });
 
     for (const file of [proposal.test, proposal.fault]) {
         const entry = tracked.find((row) => row.path === file.path);

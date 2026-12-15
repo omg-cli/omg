@@ -12,9 +12,9 @@ assemble a different toolchain on every machine.
 [![CI](https://github.com/omg-cli/omg/actions/workflows/ci.yml/badge.svg)](https://github.com/omg-cli/omg/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/omg-cli/omg)](https://github.com/omg-cli/omg/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb)](LICENSE)
-[![Docs](https://img.shields.io/badge/docs-getomg.xyz-7c3aed)](https://getomg.xyz/docs)
+[![Docs](https://img.shields.io/badge/docs-getomg.dev-7c3aed)](https://getomg.dev/docs)
 
-[Install](#install) · [Why OMG](#why-omg) · [Security](#security-is-part-of-the-workflow) · [Platforms](#supported-platforms) · [Docs](https://getomg.xyz/docs)
+[Install](#install) · [Why OMG](#why-omg) · [Security](#security-is-part-of-the-workflow) · [Platforms](#supported-platforms) · [Docs](https://getomg.dev/docs)
 
 </div>
 
@@ -115,7 +115,7 @@ release pair, verifies its digest and build provenance, and then installs into y
 home directory.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://getomg.xyz/install.sh -o omg-install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
 less omg-install.sh
 OMG_NO_TELEMETRY=1 OMG_SKIP_SHELL=1 bash omg-install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -198,8 +198,7 @@ actually exercised. See [QEMU evidence](docs/qemu-local.md) and
 
 ## Release status
 
-OMG is approaching beta. The latest published release predates beta, and command
-surfaces, configuration keys, and on-disk formats may change. Keep the native
+OMG is in pre-beta (approaching beta). Check [GitHub Releases](https://github.com/omg-cli/omg/releases) for the latest published release; command surfaces, configuration keys, and on-disk formats may change. Keep the native
 package tool available as a recovery path. See [security](docs/security.md) and
 [release readiness](docs/release-readiness.md) for current guarantees and limits.
 

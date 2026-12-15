@@ -547,23 +547,8 @@ pub(crate) const DNF_SYSTEM_REPO: &str = "@System";
 
 pub use crate::core::security::scan::{SecurityAuditResult, Vulnerability};
 
-/// System metrics snapshot
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetricsSnapshot {
-    pub requests_total: u64,
-    pub requests_failed: u64,
-    pub rate_limit_hits: u64,
-    pub validation_failures: u64,
-    pub active_connections: i64,
-    pub security_audit_requests: u64,
-    pub bytes_received: u64,
-    pub bytes_sent: u64,
-    pub cache_hits: u64,
-    pub cache_misses: u64,
-    pub search_requests: u64,
-    pub info_requests: u64,
-    pub status_requests: u64,
-}
+/// System metrics snapshot (shared with `core::metrics::MetricsSnapshot`)
+pub use crate::core::metrics::MetricsSnapshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthStatus {

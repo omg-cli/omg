@@ -138,3 +138,29 @@ test("malformed streams and missing replay history fail closed", async () => {
         deltaBatch(new Response('{"wrong":{}}').body, null),
     ).rejects.toThrow("root");
 });
+
+test("zero-change delta events preserve continuity timestamps without false reconciliation", async () => {
+    const t0 = "2026-11-13T00:00:00.000Z";
+    const t1 = "2026-11-13T01:00:00.000Z";
+
+    const zeroOnly = JSON.stringify([
+        { fetchTime: t0, numberOfChanges: 0, new: [], updated: [], error: [] },
+        { fetchTime: t1, numberOfChanges: 0, new: [], updated: [], error: [] },
+    ]);
+
+    const emptyWindow = await deltaBatch(new Response(zeroOnly).body, { event: t0, offset: 0 });
+    expect(emptyWindow.batch).toEqual([]);
+    expect(emptyWindow.caughtUp).toBe(true);
+    expect(emptyWindow.nextCursor).toBeNull();
+    expect(emptyWindow.latestCursor).toEqual({ event: t1, offset: 0 });
+
+    const mixed = JSON.stringify([
+        { fetchTime: t0, numberOfChanges: 0, new: [], updated: [], error: [] },
+        event(["CVE-2026-1234"]),
+    ]);
+
+    const resumed = await deltaBatch(new Response(mixed).body, { event: t0, offset: 0 });
+    expect(resumed.batch.map(({ item }) => item.id)).toEqual(["CVE-2026-1234"]);
+    expect(resumed.caughtUp).toBe(true);
+    expect(resumed.latestCursor).toEqual({ event: time, offset: 1 });
+});

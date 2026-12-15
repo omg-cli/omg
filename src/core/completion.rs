@@ -133,7 +133,7 @@ impl CompletionEngine {
             })
             .collect();
 
-        matches.sort_by(|a, b| {
+        let cmp = |a: &(usize, u32, bool), b: &(usize, u32, bool)| {
             let a_prefix = a.2;
             let b_prefix = b.2;
             let a_name = candidates[a.0].as_ref();
@@ -149,11 +149,16 @@ impl CompletionEngine {
                 })
                 .then_with(|| a_name.len().cmp(&b_name.len()))
                 .then_with(|| a_name.cmp(b_name))
-        });
+                .then_with(|| a.0.cmp(&b.0))
+        };
+        if matches.len() > limit {
+            matches.select_nth_unstable_by(limit, cmp);
+            matches.truncate(limit);
+        }
+        matches.sort_by(cmp);
 
         matches
             .into_iter()
-            .take(limit)
             .map(|(index, _, _)| index)
             .collect()
     }
@@ -173,6 +178,15 @@ impl CompletionEngine {
             let probe_result = (|| -> Result<bool> {
                 match runtime {
                     "node" => {
+                        for name in [".node-version", ".nvmrc"] {
+                            let pin = path.join(name);
+                            if let Some(content) = read_optional_file(&pin)? {
+                                let trimmed = content.trim();
+                                if !trimmed.is_empty() {
+                                    suggestions.push(trimmed.to_string());
+                                }
+                            }
+                        }
                         let pkg_json = path.join("package.json");
                         if let Some(content) = read_optional_file(&pkg_json)? {
                             let value: serde_json::Value = serde_json::from_str(&content)
@@ -186,10 +200,6 @@ impl CompletionEngine {
                             {
                                 suggestions.push(s.to_string());
                             }
-                        }
-                        let nvmrc = path.join(".nvmrc");
-                        if let Some(content) = read_optional_file(&nvmrc)? {
-                            suggestions.push(content.trim().to_string());
                         }
                     }
                     "python" => {
@@ -344,11 +354,8 @@ fn decode_aur_names(compressed: &[u8], decompressed_limit: u64) -> Result<Vec<St
 }
 
 fn read_optional_file(path: &Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
-    }
+    crate::config::mise_env::read_bounded_regular_file(path)
+        .with_context(|| format!("Failed to read {}", path.display()))
 }
 
 #[cfg(test)]

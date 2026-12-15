@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::style;
 use crate::core::env::files::{self, Symlinks};
-use crate::core::env::fingerprint::EnvironmentState;
+use crate::core::env::fingerprint::{DriftReport, EnvironmentState};
 use crate::core::paths;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +290,7 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
     let current = EnvironmentState::capture()
         .await
         .context("Failed to inspect the current environment for snapshot restore")?;
+    let drift = DriftReport::compare(&snapshot.state, &current);
     let runtime_changes: Vec<_> = snapshot
         .state
         .runtimes
@@ -299,6 +300,7 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
             (current_ver != Some(target_ver)).then_some((runtime, current_ver, target_ver))
         })
         .collect();
+    let extra_runtimes = &drift.extra_runtimes;
 
     let current_pkgs: BTreeSet<_> = current.packages.iter().collect();
     let target_pkgs: BTreeSet<_> = snapshot.state.packages.iter().collect();
@@ -357,11 +359,36 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         println!();
     }
 
+    if !extra_runtimes.is_empty() {
+        println!("  Runtimes retained (not in snapshot):");
+        for runtime in extra_runtimes {
+            let ver = current
+                .runtimes
+                .get(runtime)
+                .map_or("unknown", String::as_str);
+            println!(
+                "    {} {} {}",
+                style::dim("~"),
+                style::sanitize_terminal_text(runtime),
+                style::dim(&style::sanitize_terminal_text(ver))
+            );
+        }
+        println!();
+    }
+
     if runtime_changes.is_empty() && to_install.is_empty() && to_remove.is_empty() {
-        println!(
-            "  {} Environment already matches snapshot!",
-            style::positive("✓")
-        );
+        if extra_runtimes.is_empty() {
+            println!(
+                "  {} Environment already matches snapshot!",
+                style::positive("✓")
+            );
+        } else {
+            println!(
+                "  {} Snapshot targets are already satisfied ({} extra runtime(s) retained; run 'omg env check' for full drift).",
+                style::positive("✓"),
+                extra_runtimes.len()
+            );
+        }
         return Ok(());
     }
 
@@ -441,9 +468,10 @@ fn short_hash(hash: &str) -> String {
 
 /// Delete a snapshot
 pub fn delete(id: &str) -> Result<()> {
-    // SECURITY: Validate snapshot ID
+    // SECURITY: Validate snapshot ID and refuse reserved catalog names.
     if id.is_empty()
         || id.starts_with('-')
+        || id.eq_ignore_ascii_case("index")
         || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')
     {
         anyhow::bail!("Invalid snapshot ID: {id}");
@@ -451,6 +479,10 @@ pub fn delete(id: &str) -> Result<()> {
 
     let (_index_lock, mut index) = load_index_for_update()?;
     let snapshot_path = snapshots_dir().join(format!("{id}.json"));
+    anyhow::ensure!(
+        snapshot_path != index_path(),
+        "Refusing to delete snapshot catalog via ID '{id}'"
+    );
     let has_payload = match fs::symlink_metadata(&snapshot_path) {
         Ok(metadata) => {
             anyhow::ensure!(!metadata.is_dir(), "Snapshot '{id}' path is a directory");

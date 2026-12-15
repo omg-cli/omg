@@ -1,8 +1,10 @@
+import { z } from "zod";
+import type { Json } from "../src/domain";
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { handle } from "../src/service";
 import { Store, type Sql, type Command } from "../src/storage";
-import { refresh, refreshCves, refreshSnapshot } from "../src/ingestion";
+import { refresh, refreshCves, refreshSnapshot, refreshSource } from "../src/ingestion";
 import {
     SOURCES,
     cveUrl,
@@ -12,8 +14,11 @@ import {
     parseDelta,
     object,
 } from "../src/domain";
+
 const now = "2026-11-13T02:00:00.000Z";
+
 const token = "test-ingest-token-at-least-32-characters";
+
 function setup(counterMigration = true) {
     const db = new Database(":memory:");
     db.exec(
@@ -22,6 +27,7 @@ function setup(counterMigration = true) {
             "utf8",
         ),
     );
+
     if (counterMigration)
         db.exec(
             require("fs").readFileSync(
@@ -30,6 +36,7 @@ function setup(counterMigration = true) {
             ),
         );
     db.exec(require("fs").readFileSync(new URL("../migrations/0006_baseline_publisher_proof.sql", import.meta.url), "utf8"));
+
     const sql: Sql = {
         first: async <T>(
             text: string,
@@ -44,18 +51,23 @@ function setup(counterMigration = true) {
             })();
         },
     };
+
     const objects = new Map<string, string>();
+
     const raw = {
         put: async (key: string, value: string) => {
             objects.set(key, value);
         },
         get: async (key: string) => {
             const value = objects.get(key);
+
             return value === undefined ? null : { text: async () => value };
         },
     };
+
     return { store: new Store(sql, raw, () => now), objects, db };
 }
+
 function cve(
     state = "PUBLISHED",
     modified = "2026-11-12T00:00:00.000Z",
@@ -77,6 +89,134 @@ function cve(
         },
     });
 }
+
+test("CVE summary reads one committed projection without fetching the raw payload", async () => {
+    const { store } = setup();
+    const raw = cve().replace('"original"', JSON.stringify("x".repeat(32 * 1024)));
+
+    await store.cve(raw, now);
+    await store.sql.batch([
+        {
+            sql: "UPDATE source_checkpoint SET checked_at=?, complete=1, bootstrap_complete=1 WHERE source IN ('cve','kev')",
+            values: [now],
+        },
+        {
+            sql: "INSERT INTO kev_annotation(cve_id, payload_json, catalog_sha256) VALUES(?,?,?)",
+            values: [
+                "CVE-2026-1234",
+                JSON.stringify({ cveID: "CVE-2026-1234", dateAdded: "2026-11-12" }),
+                "0".repeat(64),
+            ],
+        },
+    ]);
+
+    const exact = await handle(req("/v1/cves/CVE-2026-1234"), store, undefined, now);
+    expect(exact.status).toBe(200);
+
+    const exactBody = await exact.text();
+    const { payload_json, ...expected } = object(JSON.parse(exactBody));
+
+    expect(payload_json).toBe(raw);
+    expect(expected.cve_complete).toBe(true);
+    expect(expected.kev_complete).toBe(true);
+
+    const statements: string[] = [];
+
+    const readModel = new Store({
+        ...store.sql,
+        first: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.first<T>(query, values);
+        },
+        all: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.all<T>(query, values);
+        },
+    }, {
+        put: async () => { throw new Error("unexpected raw write"); },
+        get: async () => { throw new Error("unexpected raw read"); },
+    });
+
+    const summary = await handle(
+        req("/v1/cves/CVE-2026-1234?view=summary"), readModel, undefined, now,
+    );
+
+    expect(summary.status).toBe(200);
+
+    const summaryBody = await summary.text();
+
+    expect(JSON.parse(summaryBody)).toEqual(expected);
+    expect(summaryBody.length).toBeLessThan(exactBody.length / 10);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).not.toMatch(/payload_raw|payload_jsonb|r\.\*/i);
+});
+
+test("dashboard reads status and the first recent page in one consistent projection", async () => {
+    const { store } = setup();
+    await store.cve(cve(), now);
+
+    for (let id = 2000; id < 2101; id++) await store.cve(cve("PUBLISHED", now, "5.2", `CVE-2026-${id}`), now);
+
+    await store.sql.batch([{
+        sql: "UPDATE source_checkpoint SET checked_at=?, complete=1, bootstrap_complete=1 WHERE source='cve'",
+        values: [now],
+    }]);
+
+    const status = await (await handle(req("/v1/status"), store, undefined, now)).json();
+    const recent = await (await handle(req("/v1/cves/recent"), store, undefined, now)).json();
+    const statements: string[] = [];
+
+    const readOnly = new Store({
+        ...store.sql,
+        first: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.first<T>(query, values);
+        },
+        all: <T>(query: string, values?: (string | number | null)[]) => {
+            statements.push(query);
+
+            return store.sql.all<T>(query, values);
+        },
+    }, {
+        put: async () => { throw new Error("unexpected raw write"); },
+        get: async () => { throw new Error("unexpected raw read"); },
+    });
+
+    const response = await handle(req("/v1/cves/dashboard"), readOnly, undefined, now);
+
+    expect(response.status).toBe(200);
+    const data = object(await response.json());
+    const statusModel = object(data.status);
+    const recentModel = object(data.recent);
+    expect(statusModel.baseline).toEqual(object(status).baseline);
+    expect(statusModel.bootstrap_complete).toBe(true);
+    const feeds = object(status).feeds;
+
+    if (!Array.isArray(feeds)) throw new Error("expected status feeds");
+    expect(statusModel.feeds).toEqual(feeds.map(value => object(value)).map(
+        ({ source, checked_at, fetched_at, complete, fresh, error }) => object({
+            source, checked_at, fetched_at, complete, fresh, error,
+        }),
+    ));
+    const records = object(recent).records;
+
+    if (!Array.isArray(records)) throw new Error("expected recent revisions");
+    expect(recentModel.records).toEqual(records.map(value => object(value)).map(
+        ({ id, state, published_at, modified_at, fetched_at }) => object({
+            id, state, published_at, modified_at, fetched_at,
+        }),
+    ));
+    expect(recentModel.checked_at).toBe(now);
+    expect(recentModel.complete).toBe(true);
+    expect(recentModel.next_cursor).toEqual(expect.any(String));
+    expect(recentModel.next_cursor).toBe(object(recent).next_cursor);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).not.toMatch(/payload_raw|payload_jsonb|payload_sha256|object_key/i);
+});
+
 const arch = JSON.stringify([
     {
         name: "AVG-1",
@@ -91,15 +231,19 @@ const arch = JSON.stringify([
         ticket: null,
     },
 ]);
+
 const req = (path: string, method = "GET", body?: string, auth?: string) =>
     new Request(`https://advisories.example${path}`, {
         method,
         body,
         headers: auth ? { authorization: `Bearer ${auth}` } : {},
     });
+
 function gate() {
     let release: () => void = () => { throw new Error("gate not initialized"); };
+
     const blocked = new Promise<void>((resolve) => { release = resolve; });
+
     return { blocked, release: () => release() };
 }
 
@@ -115,15 +259,19 @@ test("independent CVE imports use at most four concurrent fenced writes", async 
             active++;
             peak = Math.max(peak, active);
             started.release();
+
             try {
                 await finish.blocked;
                 await write(...values);
             } finally { active--; }
         };
+
         return writer;
     };
+
     const records = Array.from({ length: 8 }, (_, i) => cve("PUBLISHED", now, "5.2", `CVE-2026-${2000+i}`));
     const pending = handle(req("/internal/ingest", "POST", JSON.stringify({ source: "cve", records }), token), store, token, now);
+
     try {
         await started.blocked;
         expect(launched).toBe(4);
@@ -154,16 +302,22 @@ test("failed CVE groups drain started writes before releasing the lease", async 
                     await fail.blocked;
                     throw new Error("R2 failure");
                 }
+
                 await finish.blocked;
                 await write(...values);
             })();
+
             writes.push(pending);
+
             return pending;
         };
+
         return writer;
     };
+
     const records = [2000, 2001].map((id) => cve("PUBLISHED", now, "5.2", `CVE-2026-${id}`));
     const pending = handle(req("/internal/ingest", "POST", JSON.stringify({ source: "cve", records }), token), store, token, now);
+
     try {
         await started.blocked;
         fail.release();
@@ -192,13 +346,17 @@ test("concurrent imports preserve serial revision checks for each CVE identity",
             const id = parseCve(values[0]).id;
             overlap ||= active.has(id);
             active.add(id);
+
             try { await write(...values); }
             finally { active.delete(id); }
         };
+
         return writer;
     };
+
     const records = [2000, 2001].map((id) => cve("PUBLISHED", "2026-11-12T00:00:00Z", "5.2", `CVE-2026-${id}`));
     records.push(...[2000, 2001].map((id) => cve("REJECTED", now, "5.2", `CVE-2026-${id}`)), ...records);
+
     try {
         const response = await handle(req("/internal/ingest", "POST", JSON.stringify({ source: "cve", records }), token), store, token, now);
         expect(response.status).toBe(200);
@@ -212,8 +370,10 @@ test("concurrent imports preserve serial revision checks for each CVE identity",
 test("conflicting equal revisions still refuse within a concurrent import", async () => {
     const { store, db } = setup();
     const original = cve();
+
     const records = [original, cve("PUBLISHED", now, "5.2", "CVE-2026-2000"),
         original.replace('"original"', '"different"')];
+
     try {
         const response = await handle(req("/internal/ingest", "POST", JSON.stringify({ source: "cve", records }), token), store, token, now);
         expect(response.status).toBe(503);
@@ -226,6 +386,7 @@ test("conflicting equal revisions still refuse within a concurrent import", asyn
 async function json(response: Response) {
     return object(await response.json());
 }
+
 test("public status is readable before bootstrap and never claims completeness", async () => {
     const { store, db } = setup();
     const response = await handle(req("/v1/status"), store, undefined, now);
@@ -233,17 +394,20 @@ test("public status is readable before bootstrap and never claims completeness",
     expect((await json(response)).bootstrap_complete).toBe(false);
     db.close();
 });
+
 test("CNA and ADP survive ingest and rejected updates cannot be resurrected by old revisions", async () => {
     const { store, db } = setup();
     await store.cve(cve(), now);
     await store.cve(cve("REJECTED", now), now);
     await store.cve(cve(), now);
+
     const response = await handle(
         req("/v1/cves/CVE-2026-1234"),
         store,
         undefined,
         now,
     );
+
     const body = await json(response);
     expect(object(object(JSON.parse(String(body.payload_json))).cveMetadata).state).toBe("REJECTED");
     expect(object(JSON.parse(String(body.payload_json))).containers).toEqual(
@@ -251,6 +415,7 @@ test("CNA and ADP survive ingest and rejected updates cannot be resurrected by o
     );
     db.close();
 });
+
 test("idempotent hashes do not rewrite objects and conflicting equal revisions fail closed", async () => {
     const { store, objects, db } = setup();
     await store.cve(cve(), now);
@@ -261,6 +426,7 @@ test("idempotent hashes do not rewrite objects and conflicting equal revisions f
     );
     db.close();
 });
+
 test("unknown schema is retained but cannot become complete on replay", async () => {
     const { store, db } = setup();
     await expect(store.cve(cve("PUBLISHED", now, "99"), now)).rejects.toThrow(
@@ -276,18 +442,22 @@ test("unknown schema is retained but cannot become complete on replay", async ()
     ).toEqual({ supported: 0 });
     db.close();
 });
+
 test("raw persistence failure never commits an index pointer", async () => {
     const { store, db } = setup();
+
     const broken = new Store(store.sql, {
         get: store.raw.get,
         put: async () => {
             throw new Error("R2 failure");
         },
     });
+
     await expect(broken.cve(cve(), now)).rejects.toThrow("R2 failure");
     expect(await store.sql.first("SELECT * FROM cve")).toBe(null);
     db.close();
 });
+
 test("expired leases can be recovered and active leases prevent concurrent writers", async () => {
     const { store, db } = setup();
     expect(await store.lease("cve", "one", now)).toBe(true);
@@ -301,6 +471,7 @@ test("expired leases can be recovered and active leases prevent concurrent write
     );
     db.close();
 });
+
 test("public routes cannot mutate and private authorization happens before body parsing", async () => {
     const { store, objects, db } = setup();
     expect(
@@ -335,6 +506,7 @@ test("public routes cannot mutate and private authorization happens before body 
     expect(objects.size).toBe(1);
     db.close();
 });
+
 test("oversize bodies cancel and CVE IDs and filenames must match", async () => {
     await expect(boundedBody(new Response("12345").body, 4)).rejects.toThrow(
         "exceeds",
@@ -360,6 +532,7 @@ test("oversize bodies cancel and CVE IDs and filenames must match", async () => 
         ),
     ).toThrow("untrusted");
 });
+
 test("Arch envelope retains upstream issues and 304 revalidation updates freshness", async () => {
     const { store, db } = setup();
     await refreshSnapshot(
@@ -368,12 +541,14 @@ test("Arch envelope retains upstream issues and 304 revalidation updates freshne
         async () => new Response(arch, { headers: { etag: '"1"' } }),
         now,
     );
+
     let response = await handle(
         req("/v1/arch/advisories"),
         store,
         undefined,
         now,
     );
+
     let body = await json(response);
     expect(body.complete).toBe(true);
     expect(JSON.parse(String(body.payload_json))).toEqual(JSON.parse(arch));
@@ -391,6 +566,7 @@ test("Arch envelope retains upstream issues and 304 revalidation updates freshne
         "arch",
         async (_url, init) => {
             expect(new Headers(init?.headers).get("if-none-match")).toBe('"1"');
+
             return new Response(null, { status: 304 });
         },
         later,
@@ -402,25 +578,33 @@ test("Arch envelope retains upstream issues and 304 revalidation updates freshne
     expect(body.fetched_at).toBe(now);
     db.close();
 });
+
 test("delta ingestion bounds independent downloads and writes to four CVEs", async () => {
     const { store, db } = setup();
     const started = gate(), finish = gate();
     const ids = Array.from({ length: 8 }, (_, index) => `CVE-2026-${3000 + index}`);
     const payloads = new Map(ids.map((id) => [cveUrl(id), cve("PUBLISHED", now, "5.2", id)]));
+
     const delta = JSON.stringify([{ fetchTime: now, numberOfChanges: ids.length,
         new: ids.map((id) => ({ cveId: id, githubLink: cveUrl(id), dateUpdated: now })),
         updated: [], error: [] }]);
+
     let active = 0, peak = 0, launched = 0;
+
     const pending = refreshCves(store, async (url) => {
         if (url === SOURCES.cve) return new Response(delta);
         const payload = payloads.get(url);
+
         if (payload === undefined) throw new Error("unexpected CVE URL");
         launched++; active++; peak = Math.max(peak, active); started.release();
+
         try {
             await finish.blocked;
+
             return new Response(payload);
         } finally { active--; }
     }, now, 8);
+
     try {
         await started.blocked;
         expect(launched).toBe(4);
@@ -442,22 +626,31 @@ test("failed scheduled delta groups drain before releasing the writer lease or a
     const { store, db } = setup();
     const started = gate(), fail = gate(), finish = gate();
     const ids = ["CVE-2026-3000", "CVE-2026-3001"];
+
     const delta = JSON.stringify([{ fetchTime: now, numberOfChanges: ids.length,
         new: ids.map((id) => ({ cveId: id, githubLink: cveUrl(id), dateUpdated: now })),
         updated: [], error: [] }]);
+
     const pending = refresh(store, async (url) => {
         if (url === SOURCES.arch) return new Response("[]");
+
         if (url === SOURCES.kev) return new Response(JSON.stringify({ catalogVersion: "2026.11.13", dateReleased: now, count: 0, vulnerabilities: [] }));
+
         if (url === SOURCES.cve) return new Response(delta);
+
         if (url === cveUrl("CVE-2026-3000")) {
             started.release();
             await fail.blocked;
+
             return new Response("unavailable", { status: 503 });
         }
+
         if (url !== cveUrl("CVE-2026-3001")) throw new Error("unexpected CVE URL");
         await finish.blocked;
+
         return new Response(cve("PUBLISHED", now, "5.2", "CVE-2026-3001"));
     }, now, 8);
+
     try {
         await started.blocked;
         fail.release();
@@ -472,10 +665,14 @@ test("failed scheduled delta groups drain before releasing the writer lease or a
         expect(db.query("SELECT COUNT(*) AS count FROM ingestion_lease").get()).toEqual({ count: 0 });
         await refresh(store, async (url) => {
             if (url === SOURCES.arch) return new Response("[]");
+
             if (url === SOURCES.kev) return new Response(JSON.stringify({ catalogVersion: "2026.11.13", dateReleased: now, count: 0, vulnerabilities: [] }));
+
             if (url === SOURCES.cve) return new Response(delta);
             const id = ids.find((candidate) => cveUrl(candidate) === url);
+
             if (id === undefined) throw new Error("unexpected CVE URL");
+
             return new Response(cve("PUBLISHED", now, "5.2", id));
         }, now, 8);
         expect(db.query("SELECT COUNT(*) AS count FROM source_record").get()).toEqual({ count: 2 });
@@ -493,22 +690,30 @@ test("repeated delta CVEs remain serial and an older publication cannot resurrec
     const { store, db } = setup();
     const started = gate(), finish = gate();
     const id = "CVE-2026-3000";
+
     const delta = JSON.stringify(["2026-11-13T01:59:00.000Z", now].map((event) => ({
         fetchTime: event, numberOfChanges: 1,
         new: [], updated: [{ cveId: id, githubLink: cveUrl(id), dateUpdated: event }], error: [],
     })));
+
     let launched = 0;
+
     const pending = refreshCves(store, async (url) => {
         if (url === SOURCES.cve) return new Response(delta);
+
         if (url !== cveUrl(id)) throw new Error("unexpected CVE URL");
         launched++;
+
         if (launched === 1) {
             started.release();
             await finish.blocked;
+
             return new Response(cve("REJECTED", now, "5.2", id));
         }
+
         return new Response(cve("PUBLISHED", "2026-11-12T00:00:00.000Z", "5.2", id));
     }, now, 8);
+
     try {
         await started.blocked;
         expect(launched).toBe(1);
@@ -526,6 +731,7 @@ test("repeated delta CVEs remain serial and an older publication cannot resurrec
 
 test("delta checkpoint stays unchanged after a bounded batch fails and succeeds on replay", async () => {
     const { store, db } = setup();
+
     const delta = JSON.stringify([
         {
             fetchTime: now,
@@ -541,6 +747,7 @@ test("delta checkpoint stays unchanged after a bounded batch fails and succeeds 
             error: [],
         },
     ]);
+
     await expect(
         refreshCves(
             store,
@@ -554,7 +761,7 @@ test("delta checkpoint stays unchanged after a bounded batch fails and succeeds 
     expect((await store.checkpoint("cve"))?.cursor).toBe(null);
     await refreshCves(
         store,
-        async (url) => new Response(url === SOURCES.cve ? delta : cve()),
+        async (url) => new Response(url === SOURCES.cve ? delta : cve("PUBLISHED", now)),
         now,
     );
     const checkpoint = await store.checkpoint("cve");
@@ -562,8 +769,10 @@ test("delta checkpoint stays unchanged after a bounded batch fails and succeeds 
     expect(checkpoint?.bootstrap_complete).toBe(0);
     db.close();
 });
+
 test("incomplete baseline cannot finalize", async () => {
     const { store, db } = setup();
+
     const response = await handle(
         req(
             "/internal/baseline",
@@ -580,14 +789,17 @@ test("incomplete baseline cannot finalize", async () => {
         token,
         now,
     );
+
     expect(response.status).toBe(400);
     expect((await store.checkpoint("cve"))?.bootstrap_complete).toBe(0);
     db.close();
 });
+
 test("baseline tracks imported members and catchup without claiming archive completeness", async () => {
     const { store, db } = setup();
     const digest = "b".repeat(64);
     const baseline = "2026-11-13T00:00:00.000Z";
+
     const start = () =>
         handle(
             req(
@@ -600,11 +812,13 @@ test("baseline tracks imported members and catchup without claiming archive comp
             token,
             now,
         );
+
     const started = await start();
     expect(started.status).toBe(200);
     const binding = await json(started);
     const imported = await handle(req("/internal/ingest", "POST", JSON.stringify({source:"cve",records:[cve()],baseline:binding}),token), store,token,now);
     expect(imported.status).toBe(200);
+
     const delta = JSON.stringify([
         {
             fetchTime: "2026-11-12T23:59:00.000Z",
@@ -613,7 +827,7 @@ test("baseline tracks imported members and catchup without claiming archive comp
                 {
                     cveId: "CVE-2026-1234",
                     githubLink: cveUrl("CVE-2026-1234"),
-                    dateUpdated: now,
+                    dateUpdated: "2026-11-13T01:00:00.000Z",
                 },
             ],
             updated: [],
@@ -626,21 +840,23 @@ test("baseline tracks imported members and catchup without claiming archive comp
                 {
                     cveId: "CVE-2026-1234",
                     githubLink: cveUrl("CVE-2026-1234"),
-                    dateUpdated: now,
+                    dateUpdated: "2026-11-13T01:00:00.000Z",
                 },
             ],
             updated: [],
             error: [],
         },
     ]);
+
     await refreshCves(
         store,
-        async (url) => new Response(url === SOURCES.cve ? delta : cve()),
+        async (url) => new Response(url === SOURCES.cve ? delta : cve("PUBLISHED", now)),
         now,
     );
     const cursor = (await store.checkpoint("cve"))?.cursor;
     expect((await start()).status).toBe(200);
     expect((await store.checkpoint("cve"))?.cursor).toBe(cursor);
+
     const finish = await handle(
         req(
             "/internal/baseline",
@@ -659,6 +875,7 @@ test("baseline tracks imported members and catchup without claiming archive comp
         token,
         now,
     );
+
     expect(finish.status).toBe(200);
     expect((await store.checkpoint("cve"))?.bootstrap_complete).toBe(0);
     expect((await json(finish)).archive_verified).toBe(false);
@@ -667,21 +884,25 @@ test("baseline tracks imported members and catchup without claiming archive comp
             "SELECT accepted,exhausted FROM baseline_receipt",
         ),
     ).toEqual({ accepted: 1, exhausted: 1 });
+
     const replay = await handle(
         req("/internal/ingest", "POST", JSON.stringify({ source: "cve", records: [cve()], baseline: binding }), token),
         store,
         token,
         now,
     );
+
     expect(replay.status).toBe(200);
     expect(await store.sql.first<{ accepted: number; caught_up: number; completed_at: string | null }>(
         "SELECT accepted,caught_up,completed_at FROM baseline_receipt",
     )).toEqual({ accepted: 1, caught_up: 0, completed_at: null });
     db.close();
 });
+
 test("KEV annotation replacement removes withdrawn entries and rejects older catalogs", async () => {
     const { store, db } = setup();
     await store.cve(cve(), now);
+
     const catalog = (version: string, entries: unknown[]) =>
         JSON.stringify({
             catalogVersion: version,
@@ -689,6 +910,7 @@ test("KEV annotation replacement removes withdrawn entries and rejects older cat
             count: entries.length,
             vulnerabilities: entries,
         });
+
     await refreshSnapshot(
         store,
         "kev",
@@ -740,6 +962,7 @@ test("KEV annotation replacement removes withdrawn entries and rejects older cat
     ).rejects.toThrow("rollback");
     db.close();
 });
+
 test("upstream redirects are rejected with the Workers-supported manual redirect policy", async () => {
     const { store, db } = setup();
     await expect(
@@ -748,6 +971,7 @@ test("upstream redirects are rejected with the Workers-supported manual redirect
             "arch",
             async (_url, init) => {
                 expect(init?.redirect).toBe("manual");
+
                 return new Response(null, {
                     status: 302,
                     headers: { location: "https://untrusted.example" },
@@ -759,10 +983,12 @@ test("upstream redirects are rejected with the Workers-supported manual redirect
     expect((await store.checkpoint("arch"))?.object_key).toBe(null);
     db.close();
 });
+
 test("expired writer cannot overwrite snapshot after another owner commits", async () => {
     const { store, db } = setup();
     await store.lease("arch", "old", now);
     let deliver: (value: Response) => void = () => { throw new Error("not ready"); };
+
     const pending = new Promise<Response>((resolve) => { deliver = resolve; });
     const old = refreshSnapshot(store.writer("arch", "old"), "arch", async () => pending, now);
     await Bun.sleep(0);
@@ -774,6 +1000,7 @@ test("expired writer cannot overwrite snapshot after another owner commits", asy
     expect((await store.checkpoint("arch"))?.checked_at).toBe(later);
     db.close();
 });
+
 test("payload_json preserves exact wire bytes for independent SHA verification", async () => {
     const { store, db } = setup();
     const raw = JSON.stringify(JSON.parse(arch), null, 2) + "\n";
@@ -783,13 +1010,15 @@ test("payload_json preserves exact wire bytes for independent SHA verification",
     expect(await sha256(String(body.payload_json))).toBe(String(body.payload_sha256));
     db.close();
 });
+
 test("UTF8 BOM is rejected instead of silently changing hashed bytes", async () => {
     await expect(boundedBody(new Response(new Uint8Array([239,187,191,91,93])).body, 10)).rejects.toThrow("BOM");
 });
+
 test("inflated operator baseline receipt cannot certify unimported archive members", async () => {
     const { store, db } = setup();
     const digest = "c".repeat(64);
-    const post = (path: string, payload: unknown) => handle(req(path, "POST", JSON.stringify(payload), token), store, token, now);
+    const post = (path: string, payload: Json) => handle(req(path, "POST", JSON.stringify(payload), token), store, token, now);
     const binding = await json(await post("/internal/baseline/start", { digest, baseline_at: now }));
     await store.sql.batch([{ sql: "UPDATE source_checkpoint SET complete=1,checked_at=?,cursor=? WHERE source='cve'", values:[now,JSON.stringify({event:now,offset:0})] }]);
     const result = await post("/internal/baseline", {...binding,digest, baseline_at:now, accepted:400000, exhausted:true, finished_at:now});
@@ -797,6 +1026,7 @@ test("inflated operator baseline receipt cannot certify unimported archive membe
     expect((await store.checkpoint("cve"))?.bootstrap_complete).toBe(0);
     db.close();
 });
+
 test("expired same-owner transaction rolls back all mutations using commit-time clock", async () => {
     const { store, db } = setup();
     let clock = now;
@@ -812,6 +1042,7 @@ test("expired same-owner transaction rolls back all mutations using commit-time 
     expect((await store.checkpoint("cve"))?.error).toBe(null);
     db.close();
 });
+
 test("stale KEV writer cannot delete annotations or record a stale error", async () => {
     const { store, db } = setup();
     await store.lease("kev", "old", now);
@@ -828,11 +1059,12 @@ test("stale KEV writer cannot delete annotations or record a stale error", async
     expect((await store.checkpoint("kev"))?.error).toBe(null);
     db.close();
 });
+
 test("baseline resume is bound to database instance, endpoint and distinct server-counted members", async () => {
     const {store,db} = setup();
     const other = setup();
     const digest = "d".repeat(64);
-    const post = (path:string,payload:unknown, target=store, host="advisories.example") => handle(new Request(`https://${host}${path}`,{method:"POST",headers:{authorization:`Bearer ${token}`},body:JSON.stringify(payload)}),target,token,now);
+    const post = (path:string,payload: Json, target=store, host="advisories.example") => handle(new Request(`https://${host}${path}`,{method:"POST",headers:{authorization:`Bearer ${token}`},body:JSON.stringify(payload)}),target,token,now);
     const binding = await json(await post("/internal/baseline/start",{digest,baseline_at:now}));
     expect((await post("/internal/baseline/start",{...binding,baseline_at:now},other.store)).status).toBe(400);
     expect((await post("/internal/baseline/start",{...binding,baseline_at:now},store,"other.example")).status).toBe(400);
@@ -842,8 +1074,10 @@ test("baseline resume is bound to database instance, endpoint and distinct serve
     expect((await store.checkpoint("cve"))?.bootstrap_complete).toBe(0);
     db.close(); other.db.close();
 });
+
 test("counter migration reconciles existing members and enforces atomic append-only counting", async () => {
     const { store, db } = setup(false);
+
     try {
         await store.sql.batch([
             {
@@ -862,10 +1096,12 @@ test("counter migration reconciles existing members and enforces atomic append-o
         db.exec(require("fs").readFileSync(new URL("../migrations/0002_baseline_member_counter.sql", import.meta.url), "utf8"));
         const count = () => store.sql.first<{ accepted: number }>("SELECT accepted FROM baseline_receipt");
         expect(await count()).toEqual({ accepted: 2 });
+
         const insert = {
             sql: "INSERT INTO baseline_member VALUES(?,?,?) ON CONFLICT(session_id,cve_id) DO NOTHING",
             values: ["fixture-session", "CVE-2026-1236", "third"],
         };
+
         await store.sql.batch([insert]);
         await store.sql.batch([insert]);
         expect(await count()).toEqual({ accepted: 3 });
@@ -887,15 +1123,19 @@ test("counter migration reconciles existing members and enforces atomic append-o
         db.close();
     }
 });
+
 test("baseline finalization rejects a maintained counter that differs from actual membership", async () => {
     const { store, db } = setup();
+
     try {
-        const post = (path: string, payload: unknown) => handle(
+        const post = (path: string, payload: Json) => handle(
             req(path, "POST", JSON.stringify(payload), token), store, token, now,
         );
+
         const binding = await json(await post("/internal/baseline/start", {
             digest: "f".repeat(64), baseline_at: now,
         }));
+
         expect((await post("/internal/ingest", {
             source: "cve", records: [cve()], baseline: binding,
         })).status).toBe(200);
@@ -906,9 +1146,11 @@ test("baseline finalization rejects a maintained counter that differs from actua
                 values: [now, JSON.stringify({ event: now, offset: 0 })],
             },
         ]);
+
         const response = await post("/internal/baseline", {
             ...binding, baseline_at: now, finished_at: now, accepted: 1, exhausted: true,
         });
+
         expect(response.status).toBe(400);
         expect((await store.checkpoint("cve"))?.bootstrap_complete).toBe(0);
         expect(await store.sql.first<{ caught_up: number }>("SELECT caught_up FROM baseline_receipt")).toEqual({ caught_up: 0 });
@@ -919,6 +1161,7 @@ test("baseline finalization rejects a maintained counter that differs from actua
 
 function largeCveFixture(id = "CVE-2026-1234", bytes = 2_402_038): string {
     const description = {lang: "en", value: "Generated structured CNA/ADP fixture; preserve UTF8 é and raw whitespace."};
+
     const payload = {
         dataType: "CVE_RECORD", dataVersion: "5.2",
         cveMetadata: {cveId: id, state: "PUBLISHED", dateUpdated: "2026-11-13T02:00:00.000Z", datePublished: "2026-11-11T00:00:00Z"},
@@ -933,12 +1176,16 @@ function largeCveFixture(id = "CVE-2026-1234", bytes = 2_402_038): string {
                 affected: Array.from({length: 1_600}, (_, index) => ({vendor: `vendor-${index}`, product: `product-${index}`, versions: [{version: `${index}.1`, status: "affected"}]}))}],
         },
     };
+
     const encode = () => `\n${JSON.stringify(payload, null, 2)}\n`;
     const padding = bytes - Buffer.byteLength(encode());
+
     if (padding < 0) throw new Error("large CVE fixture structure exceeds requested byte size");
     description.value += "x".repeat(padding);
     const raw = encode();
+
     if (Buffer.byteLength(raw) !== bytes) throw new Error("large CVE fixture byte size mismatch");
+
     return raw;
 }
 
@@ -951,6 +1198,7 @@ test("CVE raw allowance and caller-supplied body bounds remain independent of en
     expect(LIMITS.records).toBe(8);
     await expect(boundedBody(new Response("x".repeat(1024 ** 2 + 1)).body, 1024 ** 2)).rejects.toThrow("exceeds");
     const {store, db, objects} = setup();
+
     try {
         const body = JSON.stringify({source: "cve", records: [largeCveFixture()], padding: "x".repeat(2 * 1024 ** 2)});
         expect(Buffer.byteLength(body)).toBeGreaterThan(LIMITS.batch);
@@ -966,9 +1214,12 @@ test("CVE raw allowance and caller-supplied body bounds remain independent of en
 test("official delta fetching accepts large CVE records and preserves checkpoint and pointer safety on failures", async () => {
     const raw = largeCveFixture();
     const oversized = largeCveFixture("CVE-2026-1234", 3 * 1024 ** 2 + 1);
+
     const delta = JSON.stringify([{fetchTime: now, numberOfChanges: 1,
         new: [{cveId: "CVE-2026-1234", githubLink: cveUrl("CVE-2026-1234"), dateUpdated: now}], updated: [], error: []}]);
+
     const {store, db, objects} = setup();
+
     try {
         const before = await store.checkpoint("cve");
         await expect(refreshCves(store, async (url) => new Response(url === SOURCES.cve ? delta : oversized), now)).rejects.toThrow("exceeds");
@@ -983,6 +1234,7 @@ test("official delta fetching accepts large CVE records and preserves checkpoint
         expect(object(body.provenance).payload_sha256).toBe(await sha256(raw));
         expect((await store.checkpoint("cve"))?.complete).toBe(1);
         const rejected = setup();
+
         try {
             const broken = new Store(rejected.store.sql, {get: rejected.store.raw.get, put: async () => {throw new Error("R2 large-record failure");}});
             await expect(broken.cve(raw, now)).rejects.toThrow("R2 large-record failure");
@@ -1009,10 +1261,12 @@ test("authenticated ingestion failures retain bounded redacted platform diagnost
     const logs: unknown[][] = [];
     const original = console.error;
     console.error = (...parts: unknown[]) => { logs.push(parts); };
+
     try {
         const failing = new Store({ ...fixture.store.sql, batch: async () => {
             throw new Error(`D1_ERROR: platform request failed ${token} ${jobToken} ${"x".repeat(1000)}`, {cause:new Error("database operation budget exceeded")});
         } }, fixture.store.raw, () => now);
+
         const response = await handle(new Request("https://advisories.example/internal/ingest", {method:"POST",headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},body:JSON.stringify({source:"cve",records:[cve()]})}), failing, token, now);
         expect(response.status).toBe(503);
         expect(logs).toHaveLength(1);
@@ -1026,62 +1280,319 @@ test("authenticated ingestion failures retain bounded redacted platform diagnost
 });
 
 
-function refreshRequest(body:unknown={},credential=token) {
+function refreshRequest(body: Json={},credential=token) {
     return new Request("https://advisories.example/internal/cve-refresh",{method:"POST",headers:{authorization:`Bearer ${credential}`,"content-type":"application/json"},body:JSON.stringify(body)});
 }
+
 test("private CVE catchup authenticates before parsing and refuses caller source or budget",async()=>{
-    const {store,db}=setup();try{
+    const {store,db}=setup();
+
+try{
         let fetched=0;
         const fetcher=async()=>{fetched++;throw new Error("unexpected source");};
+
         const denied=await handle(new Request("https://advisories.example/internal/cve-refresh",{method:"POST",headers:{authorization:"Bearer wrong"},body:"invalid JSON"}),store,token,now,fetcher);
         expect(denied.status).toBe(401);
         expect((await handle(refreshRequest({url:"https://attacker.example",batch_size:999}),store,token,now,fetcher)).status).toBe(400);
         expect(fetched).toBe(0);
     }finally{db.close();}
 });
+
 test("private CVE catchup advances fixed 32-record delta batches without fabricating bootstrap",async()=>{
-    const {store,db}=setup();try{
+    const {store,db}=setup();
+
+try{
         const ids=Array.from({length:33},(_,index)=>`CVE-2026-${7000+index}`);
         const delta=JSON.stringify([{fetchTime:now,numberOfChanges:33,new:ids.map(id=>({cveId:id,githubLink:cveUrl(id),dateUpdated:now})),updated:[],error:[]}]);
         let active=0,peak=0;
+
         const fetcher=async(url:string)=>{
             if(url===SOURCES.cve)return new Response(delta);
             const id=ids.find(id=>cveUrl(id)===url);
+
             if(!id)throw new Error("unexpected source");
             active++;peak=Math.max(peak,active);
             await Bun.sleep(1);active--;
+
             return new Response(cve("PUBLISHED",now,"5.2",id));
         };
+
         const first=await handle(refreshRequest(),store,token,now,fetcher);
         expect(first.status).toBe(200);
         expect(await first.json()).toMatchObject({source:"cve",complete:false,bootstrap_complete:false,cursor:JSON.stringify({event:now,offset:32})});
+        const pending = await handle(req("/v1/status"), store, token, now);
+        expect(await pending.json()).toMatchObject({
+            cve_delta: { state: "catching_up", completed_through: null, completed_offset: null, cursor_event: now, cursor_offset: 32 },
+        });
         expect(db.query("SELECT COUNT(*) count FROM source_record").get()).toEqual({count:32});
         const second=await handle(refreshRequest(),store,token,now,fetcher);
         expect(second.status).toBe(200);
         expect(await second.json()).toMatchObject({complete:true,bootstrap_complete:false,cursor:JSON.stringify({event:now,offset:33})});
+        const current = await handle(req("/v1/status"), store, token, now);
+        expect(await current.json()).toMatchObject({
+            bootstrap_complete: false,
+            cve_delta: { state: "caught_up", completed_through: now, completed_offset: 33, cursor_event: now, cursor_offset: 33 },
+        });
         expect(db.query("SELECT COUNT(*) count FROM source_record").get()).toEqual({count:33});
         expect(peak).toBe(4);expect(active).toBe(0);
         expect(db.query("SELECT COUNT(*) count FROM ingestion_lease").get()).toEqual({count:0});
+
+        const later = "2026-11-13T02:05:00.000Z";
+        const laterIds = ["CVE-2026-8000", "CVE-2026-8001"];
+
+        const extended = JSON.stringify([
+            ...JSON.parse(delta),
+            { fetchTime: later, numberOfChanges: 2, new: laterIds.map(id => ({
+                cveId: id, githubLink: cveUrl(id), dateUpdated: later,
+            })), updated: [], error: [] },
+        ]);
+
+        const nextFeed = async (url: string) => {
+            if (url === SOURCES.cve) return new Response(extended);
+            const id = laterIds.find(candidate => cveUrl(candidate) === url);
+
+            if (!id) throw new Error("unexpected source");
+
+            return new Response(cve("PUBLISHED", later, "5.2", id));
+        };
+
+        await refreshCves(store, nextFeed, later, 1);
+        const nextPending = await handle(req("/v1/status"), store, token, later);
+        expect(await nextPending.json()).toMatchObject({
+            cve_delta: { state: "catching_up", completed_through: now, completed_offset: 33, cursor_event: later, cursor_offset: 1 },
+        });
     }finally{db.close();}
 });
+
 test("private CVE catchup respects active owners and fences expired writes",async()=>{
-    const {store,db}=setup();try{
+    const {store,db}=setup();
+
+try{
         let fetched=0;
         await store.lease("cve","existing-owner",now);
-        expect((await handle(refreshRequest(),store,token,now,async()=>{fetched++;return new Response("[]");})).status).toBe(409);
+        expect((await handle(refreshRequest(),store,token,now,async()=>{fetched++;
+
+return new Response("[]");})).status).toBe(409);
         expect(fetched).toBe(0);
         await store.release("cve","existing-owner");
         let clock=now;
         const guarded=new Store(store.sql,store.raw,()=>clock);
         const id="CVE-2026-7333",delta=JSON.stringify([{fetchTime:now,numberOfChanges:1,new:[{cveId:id,githubLink:cveUrl(id),dateUpdated:now}],updated:[],error:[]}]);
+
         const response=await handle(refreshRequest(),guarded,token,now,async(url)=>{
             if(url===SOURCES.cve)return new Response(delta);
             expect(url).toBe(cveUrl(id));clock="2026-11-13T02:11:00.000Z";
+
             return new Response(cve("PUBLISHED",now,"5.2",id));
         });
+
         expect(response.status).toBe(503);
         expect((await store.checkpoint("cve"))?.cursor).toBe(null);
         expect(db.query("SELECT COUNT(*) count FROM source_record").get()).toEqual({count:0});
         expect(db.query("SELECT COUNT(*) count FROM ingestion_lease").get()).toEqual({count:0});
     }finally{db.close();}
+});
+
+test("delta ingestion rejects stale downloads older than the advertised dateUpdated without advancing cursor", async () => {
+    const { store, db } = setup();
+
+    try {
+        const older = "2026-11-13T01:00:00.000Z";
+        const newer = "2026-11-13T02:00:00.000Z";
+        const id = "CVE-2026-8101";
+
+        await store.cve(cve("PUBLISHED", older, "5.2", id), older, id);
+
+        const delta = JSON.stringify([
+            {
+                fetchTime: newer,
+                numberOfChanges: 1,
+                new: [],
+                updated: [{ cveId: id, githubLink: cveUrl(id), dateUpdated: newer }],
+                error: [],
+            },
+        ]);
+
+        await expect(
+            refreshCves(
+                store,
+                async (url) => new Response(url === SOURCES.cve ? delta : cve("PUBLISHED", older, "5.2", id)),
+                newer,
+            ),
+        ).rejects.toThrow("older than delta advertisement");
+
+        expect((await store.checkpoint("cve"))?.cursor).toBe(null);
+
+        await refreshCves(
+            store,
+            async (url) => new Response(url === SOURCES.cve ? delta : cve("PUBLISHED", newer, "5.2", id)),
+            newer,
+        );
+
+        expect((await store.checkpoint("cve"))?.complete).toBe(1);
+    } finally {
+        db.close();
+    }
+});
+
+test("unresolved unsupported CVE records prevent subsequent delta runs from restoring complete", async () => {
+    const { store, db } = setup();
+
+    try {
+        const unsupportedId = "CVE-2026-8201";
+        const supportedId = "CVE-2026-8202";
+
+        await expect(
+            store.cve(cve("PUBLISHED", now, "6.0", unsupportedId), now, unsupportedId),
+        ).rejects.toThrow("unsupported CVE schema or state");
+
+        expect((await store.checkpoint("cve"))?.complete).toBe(0);
+
+        const delta = JSON.stringify([
+            {
+                fetchTime: now,
+                numberOfChanges: 1,
+                new: [{ cveId: supportedId, githubLink: cveUrl(supportedId), dateUpdated: now }],
+                updated: [],
+                error: [],
+            },
+        ]);
+
+        await refreshCves(
+            store,
+            async (url) => new Response(url === SOURCES.cve ? delta : cve("PUBLISHED", now, "5.2", supportedId)),
+            now,
+        );
+
+        const blocked = await store.checkpoint("cve");
+        expect(blocked?.complete).toBe(0);
+        expect(blocked?.error).toBe("unsupported CVE schema or state");
+        expect(blocked?.etag).toBeNull();
+
+        const resolvedAt = "2026-11-13T03:00:00.000Z";
+        await store.cve(cve("PUBLISHED", resolvedAt, "5.2", unsupportedId), resolvedAt, unsupportedId);
+
+        await refreshCves(
+            store,
+            async (url) => new Response(url === SOURCES.cve ? delta : cve("PUBLISHED", now, "5.2", supportedId)),
+            resolvedAt,
+        );
+
+        const recovered = await store.checkpoint("cve");
+        expect(recovered?.complete).toBe(1);
+        expect(recovered?.error).toBeNull();
+    } finally {
+        db.close();
+    }
+});
+
+test("run-log insert failure releases lease and does not abort subsequent feeds", async () => {
+    const { store, db } = setup();
+
+    try {
+        let failFirstRunInsert = true;
+        const originalBatch = store.sql.batch.bind(store.sql);
+
+        const flakyStore = new Store(
+            {
+                ...store.sql,
+                batch: async (commands) => {
+                    if (
+                        failFirstRunInsert &&
+                        commands.some((command) => command.sql.includes("INSERT INTO ingestion_run"))
+                    ) {
+                        failFirstRunInsert = false;
+                        throw new Error("transient run-log insert failure");
+                    }
+
+                    return originalBatch(commands);
+                },
+            },
+            store.raw,
+            store.clock,
+        );
+
+        const attemptedSources: string[] = [];
+
+        await refresh(
+            flakyStore,
+            async (url) => {
+                attemptedSources.push(url);
+
+                if (url === SOURCES.kev) {
+                    return new Response(
+                        JSON.stringify({
+                            catalogVersion: "2026.11.13",
+                            dateReleased: now,
+                            count: 0,
+                            vulnerabilities: [],
+                        }),
+                    );
+                }
+
+                if (url === SOURCES.cve) {
+                    return new Response(
+                        JSON.stringify([
+                            { fetchTime: now, numberOfChanges: 0, new: [], updated: [], error: [] },
+                        ]),
+                    );
+                }
+
+                return new Response("[]");
+            },
+            now,
+        );
+
+        expect(db.query("SELECT COUNT(*) count FROM ingestion_lease").get()).toEqual({ count: 0 });
+        expect(attemptedSources).toContain(SOURCES.kev);
+        expect(attemptedSources).toContain(SOURCES.cve);
+        expect((await store.checkpoint("kev"))?.complete).toBe(1);
+    } finally {
+        db.close();
+    }
+});
+
+test("hot bundle orders KEV entries by dateAdded descending with cve_id tiebreaker", async () => {
+    const { store, db } = setup();
+
+    try {
+        const kevCatalog = JSON.stringify({
+            catalogVersion: "2026.11.13",
+            dateReleased: now,
+            count: 3,
+            vulnerabilities: [
+                { cveID: "CVE-2026-9999", dateAdded: "2025-01-01" },
+                { cveID: "CVE-2019-0001", dateAdded: "2026-11-13" },
+                { cveID: "CVE-2024-5000", dateAdded: "2026-11-13" },
+            ],
+        });
+
+        await refreshSource(
+            store,
+            "kev",
+            async () => new Response(kevCatalog),
+            now,
+        );
+
+        const response = await handle(
+            new Request("https://advisories.example/v1/bundles/hot"),
+            store,
+            undefined,
+            now,
+        );
+
+        expect(response.status).toBe(200);
+
+        const body = z.object({
+            kev_latest: z.array(z.object({ cve_id: z.string() })),
+        }).parse(await response.json());
+
+        expect(body.kev_latest.map((entry) => entry.cve_id)).toEqual([
+            "CVE-2024-5000",
+            "CVE-2019-0001",
+            "CVE-2026-9999",
+        ]);
+    } finally {
+        db.close();
+    }
 });

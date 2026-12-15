@@ -10,12 +10,23 @@ type Response = Workers.Response;
 
 declare const Response: typeof Workers.Response;
 
+export type BucketListOptions = {
+  prefix: string;
+  limit: number;
+  cursor?: string;
+};
+
+export type BucketListResult = {
+  objects: { key: string }[];
+  truncated: boolean;
+  cursor?: string;
+};
+
 type Bucket = {
   delete?(key: string): Promise<void>;
   get(key: string): Promise<{ text(): Promise<string>; etag?: string } | null>;
   put(key: string, value: string, options?: R2PutOptions): Promise<object | null>;
-  list?(options: { prefix: string; limit: number; cursor?: string }):
-    Promise<{ objects: { key: string }[]; truncated: boolean; cursor?: string }>;
+  list?(options: BucketListOptions): Promise<BucketListResult>;
 };
 
 export type SentryBindings = {

@@ -83,7 +83,7 @@ test("source review tool arguments and total calls are bounded at execution", as
   ).rejects.toThrow();
   expect(tools.readDiff.execute({ offset: 0, limit: 12001 })).rejects.toThrow();
 
-  for (let index = 0; index < 16; index++) await tools.listChangedFiles.execute({});
+  for (let index = 0; index < 22; index++) await tools.listChangedFiles.execute({});
   expect(tools.listChangedFiles.execute({})).rejects.toThrow("Tool call limit");
 });
 

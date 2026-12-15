@@ -1,3 +1,4 @@
+import { object } from "../src/domain";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
@@ -270,14 +271,13 @@ test("baseline phase diagnostics contain only fixed counts and finite durations"
         await f.store.lease("cve","owner",now);
         await f.writer.cveBatch([row("CVE-2026-5000")],now);
         expect(log).toHaveBeenCalledTimes(1);
-        const metric:unknown=JSON.parse(String(log.mock.calls[0]?.[0]));
+        const metric=object(JSON.parse(String(log.mock.calls[0]?.[0])));
         expect(metric).toEqual({event:"baseline_write_phases",records:1,changed:1,
             prepare_ms:expect.any(Number),read_ms:expect.any(Number),raw_ms:expect.any(Number),metadata_ms:expect.any(Number)});
 
-        if(!metric || typeof metric!=="object")throw new Error("missing structured baseline metric");
 
         for(const [name,value] of Object.entries(metric)){
-            if(name.endsWith("_ms")){expect(Number.isFinite(value)).toBe(true);expect(value).toBeGreaterThanOrEqual(0);}
+            if(name.endsWith("_ms")){expect(Number.isFinite(value)).toBe(true);expect(Number(value)).toBeGreaterThanOrEqual(0);}
         }
 
         expect(JSON.stringify(metric)).not.toContain("CVE-");
@@ -333,4 +333,33 @@ try{
         await f.writer.cveBatch(records,now,[],"packed");
         expect(f.db.query("SELECT count(*) n FROM source_record").get()).toEqual({n:64});
     }finally{f.db.close();}
+});
+
+test("inline payload threshold enforces UTF-8 byte length rather than UTF-16 code units", async () => {
+    const captured: Command[][] = [];
+
+    const sql: Sql = {
+        inlinePayloads: true,
+        dialect: "postgres",
+        first: async () => null,
+        all: async () => [],
+        batch: async (commands) => {
+            captured.push(commands);
+        },
+    };
+
+    const store = new Store(sql, { put: async () => {}, get: async () => null });
+    const cjkPayload = row("CVE-2026-9901", now, "漢".repeat(100_000));
+    expect(cjkPayload.raw.length).toBeLessThan(256 * 1024);
+    expect(new TextEncoder().encode(cjkPayload.raw).byteLength).toBeGreaterThan(256 * 1024);
+
+    await store.cve(cjkPayload.raw, now, cjkPayload.id);
+    expect(captured).toHaveLength(1);
+    const insertValues = captured[0]?.[0]?.values;
+    expect(insertValues?.[insertValues.length - 1]).toBeNull();
+
+    const smallPayload = row("CVE-2026-9902", now, "ok");
+    await store.cve(smallPayload.raw, now, smallPayload.id);
+    const smallValues = captured[1]?.[0]?.values;
+    expect(smallValues?.[smallValues.length - 1]).toBe(smallPayload.raw);
 });

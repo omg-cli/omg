@@ -127,16 +127,20 @@ pub struct Vulnerability {
 impl Vulnerability {
     #[must_use]
     pub fn meets_minimum(&self, minimum: MinimumSeverity) -> bool {
-        if let Some(score) = self.score.as_deref().and_then(parse_severity_score) {
-            return score
-                >= match minimum {
-                    MinimumSeverity::Low => 0.0,
-                    MinimumSeverity::Medium => 4.0,
-                    MinimumSeverity::High => 7.0,
-                    MinimumSeverity::Critical => 9.0,
-                };
-        }
-        matches!(
+        let score_meets = self
+            .score
+            .as_deref()
+            .and_then(parse_severity_score)
+            .is_some_and(|score| {
+                score
+                    >= match minimum {
+                        MinimumSeverity::Low => 0.0,
+                        MinimumSeverity::Medium => 4.0,
+                        MinimumSeverity::High => 7.0,
+                        MinimumSeverity::Critical => 9.0,
+                    }
+            });
+        let severity_meets = matches!(
             (self.advisory_severity, minimum),
             (Some(AdvisorySeverity::Critical), _)
                 | (
@@ -148,7 +152,8 @@ impl Vulnerability {
                     MinimumSeverity::Low | MinimumSeverity::Medium
                 )
                 | (Some(AdvisorySeverity::Low), MinimumSeverity::Low)
-        )
+        );
+        score_meets || severity_meets
     }
 }
 

@@ -1,3 +1,4 @@
+import type { Json } from "../src/domain";
 import { expect, test } from "bun:test";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath, URL as NodeURL } from "node:url";
@@ -25,7 +26,7 @@ if(!bundle)throw new Error("missing packed writer Worker bundle");
         for(const name of (await readdir(directory)).filter(name=>name.endsWith(".sql")).sort())
             await db.batch(unstable_splitSqlQuery(await readFile(new NodeURL(name,directory),"utf8")).map(query=>db.prepare(query)));
         const worker=await runtime.getWorker();
-        const post=(path:string,body:unknown)=>worker.fetch(`https://advisories.example${path}`,{method:"POST",headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},body:JSON.stringify(body)});
+        const post=(path:string,body: Json)=>worker.fetch(`https://advisories.example${path}`,{method:"POST",headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},body:JSON.stringify(body)});
         const start=await post("/internal/baseline/start",{digest:"b".repeat(64),baseline_at:"2026-11-13T00:00:00.000Z"});
         expect(start.status).toBe(200);const baseline=object(await start.json());
         const first=payload("CVE-2026-6100","x".repeat(2_600_000)),second=payload("CVE-2026-6101","original café ☕");
