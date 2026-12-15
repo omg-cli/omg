@@ -30,7 +30,7 @@ class AuditShellRepairs(unittest.TestCase):
                              "\n" + stubs + '\nbenchmark_install yay fixture')
 
     def test_bash_prompt_preserves_existing_interrupt_trap(self):
-        hook = (ROOT / "src/hooks/mod.rs").read_text().split('const BASH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
+        hook = (ROOT / "src/hooks/templates.rs").read_text().split('const BASH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
         code = re.search(r"^_omg_hook\(\) \{\n.*?^\}", hook, re.M | re.S).group()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "omg"
@@ -46,7 +46,7 @@ after=$(trap -p INT)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def zsh_trap_check(self, trap_setup, snapshot):
-        hook = (ROOT / "src/hooks/mod.rs").read_text().split('const ZSH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
+        hook = (ROOT / "src/hooks/templates.rs").read_text().split('const ZSH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
         code = re.search(r"^_omg_hook\(\) \{\n.*?^\}", hook, re.M | re.S).group()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "omg"

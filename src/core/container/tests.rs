@@ -1230,7 +1230,7 @@ fn alpine_dockerfile_uses_sh_as_default_cmd() {
 }
 
 #[test]
-fn invalid_runtime_version_skips_installer_and_unpinned_urls() {
+fn invalid_runtime_version_records_error_and_omits_payload() {
     let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
     let generated = manager.generate_dockerfile(
         "ubuntu:24.04",
@@ -1239,13 +1239,16 @@ fn invalid_runtime_version_skips_installer_and_unpinned_urls() {
     );
     assert!(!generated.runtime_errors.is_empty());
     assert!(
-        generated.unpinned_urls.is_empty(),
-        "rejected runtime must not emit installer downloads: {:?}",
-        generated.unpinned_urls
+        !generated.content.contains("20;"),
+        "unsafe version payload must not reach generated Dockerfile"
     );
     assert!(
-        !generated.content.contains("deb.nodesource.com"),
-        "rejected runtime must not fall through to default installer"
+        generated.content.contains("exit 1"),
+        "rejected runtime must emit an explicit failing build step"
+    );
+    assert!(
+        generated.content.contains("ENV NODE_VERSION=20"),
+        "rejected node version must fall back to safe default major"
     );
 }
 
