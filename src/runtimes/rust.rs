@@ -426,6 +426,7 @@ impl RustManager {
     }
 }
 
+#[cfg(test)]
 impl RustManager {
     pub fn current_version(&self) -> Option<String> {
         super::common::get_current_version(&self.versions_dir)

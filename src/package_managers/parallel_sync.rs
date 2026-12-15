@@ -411,6 +411,7 @@ fn observe_live_file_stamps(paths: &[PathBuf]) -> Vec<LiveFileStamp> {
         .collect()
 }
 
+#[cfg(test)]
 fn commit_staged_files(
     files: &[StagedFile],
     failed_downloads: usize,

@@ -733,17 +733,6 @@ enum BuildOutputStream {
     Stderr,
 }
 
-/// Drain one child stream completely so a quiet build can never block on a
-/// full pipe. Log failures are remembered while draining continues; otherwise
-/// a compiler could deadlock before omg has a chance to report the I/O error.
-fn configure_auxiliary_output(command: &mut Command) {
-    if crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Verbose {
-        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    } else {
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-    }
-}
-
 /// Give PKGBUILD-driven processes a minimal deterministic environment.
 /// Credentials, agent sockets, language injection paths, and caller-specific
 /// tokens are absent because the command starts from `env_clear`.
@@ -2390,13 +2379,12 @@ impl AurClient {
                 crate::cli::modern_ui::finish_clear(&pull_pb);
                 tracing::warn!("Git checkout refresh failed for {package}: {error}");
                 return Err(AurError::GitPullFailed(package.to_string()).into());
-            } else {
-                crate::cli::modern_ui::finish_success(
-                    &pull_pb,
-                    "Updated",
-                    &format!("{package} source"),
-                );
             }
+            crate::cli::modern_ui::finish_success(
+                &pull_pb,
+                "Updated",
+                &format!("{package} source"),
+            );
         } else {
             let clone_pb =
                 crate::cli::modern_ui::modern_spinner("Cloning", &format!("{package} from AUR"));
@@ -3672,7 +3660,7 @@ impl AurClient {
             staging_entries: 25_000,
             poll_interval: std::time::Duration::from_millis(250),
         };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(2);
 
         let mut command = if let Some(user) = original_user() {
             let home = original_user_home()?;

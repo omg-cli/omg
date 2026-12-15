@@ -599,7 +599,7 @@ impl HistoryManager {
 
     fn write_archive_marker(&self, offset: u64) -> Result<()> {
         crate::core::safe_ops::atomic_write_file_sync(
-            &self.archive_marker_path(),
+            self.archive_marker_path(),
             format!("{offset}\n").into_bytes(),
         )?;
         Ok(())

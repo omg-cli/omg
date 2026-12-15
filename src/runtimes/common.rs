@@ -2561,6 +2561,7 @@ macro_rules! impl_runtime_common {
             }
 
             /// Get the currently active version
+            #[cfg(test)]
             #[must_use]
             pub fn current_version(&self) -> Option<String> {
                 $crate::runtimes::common::get_current_version(&self.versions_dir)

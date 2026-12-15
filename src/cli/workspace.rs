@@ -508,7 +508,7 @@ fn run_project_command(
         let sh_command = if !args.is_empty() && should_append_positional_args(custom_cmd) {
             format!("{custom_cmd} \"$@\"")
         } else {
-            custom_cmd.to_string()
+            custom_cmd.clone()
         };
         let status = std::process::Command::new("sh")
             .arg("-c")
@@ -616,8 +616,7 @@ pub fn diff(branch: &str) -> Result<()> {
                 println!("  {}", style::dim("No omg.lock file"));
             } else if is_untracked_lockfile(Path::new(&project.path))? {
                 let added = std::fs::read_to_string(&lock_path)
-                    .map(|content| content.lines().count())
-                    .unwrap_or(0);
+                    .map_or(0, |content| content.lines().count());
                 println!(
                     "  {} +{} lines, -0 lines (untracked)",
                     style::warning("Changes:"),

@@ -118,55 +118,6 @@ pub(super) fn validate_native_packages_with_limit(lists: &Path, limit: u64) -> R
     Ok(())
 }
 
-#[cfg(test)]
-fn parse_minimal_package_info(paragraph: &str, expected_name: &str) -> Option<(String, String)> {
-    let mut name_matches = false;
-    let mut version = String::new();
-    let mut description = String::new();
-    let mut collecting_description = false;
-
-    for line in paragraph.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            if collecting_description {
-                if !description.is_empty() {
-                    description.push('\n');
-                }
-                description.push_str(line.trim_start());
-            }
-            continue;
-        }
-
-        let Some(colon_pos) = memchr::memchr(b':', line.as_bytes()) else {
-            continue;
-        };
-
-        collecting_description = false;
-        let key = &line[..colon_pos];
-        let value = line[colon_pos + 1..].trim_start();
-
-        match key.as_bytes() {
-            b"Package" => {
-                if value != expected_name {
-                    return None;
-                }
-                name_matches = true;
-            }
-            b"Version" => version = value.to_string(),
-            b"Description" => {
-                description = value.to_string();
-                collecting_description = true;
-            }
-            _ => {}
-        }
-    }
-
-    if name_matches && !version.is_empty() {
-        Some((version, description))
-    } else {
-        None
-    }
-}
-
 pub(super) fn extract_component_from_path(path: &Path) -> String {
     let filename = path
         .file_name()

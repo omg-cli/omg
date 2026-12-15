@@ -346,7 +346,7 @@ impl PackageManager for MockPackageManager {
                 if let Some(available_ver) = state.available.get(pkg_name)
                     && parse_version_or_zero(available_ver) > parse_version_or_zero(installed_ver)
                 {
-                    *installed_ver = available_ver.clone();
+                    available_ver.clone_into(installed_ver);
                     changed = true;
                 }
             }

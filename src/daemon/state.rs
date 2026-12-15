@@ -263,6 +263,7 @@ impl DaemonState {
     /// Run `action` only while `snapshot` is still the published index.
     /// Holding the read lock through the action prevents an old in-flight
     /// search from repopulating cache after a refresh clears it.
+    #[cfg(any(test, feature = "fedora"))]
     pub(super) fn with_current_index(
         &self,
         snapshot: &Arc<PackageIndex>,
@@ -276,7 +277,7 @@ impl DaemonState {
         true
     }
 
-    /// Like [`Self::with_current_index`], but also verifies that no
+    /// Like `with_current_index`, but also verifies that no
     /// [`Self::clear_all_caches`] occurred since `expected_cache_generation`.
     pub(super) fn with_current_index_at(
         &self,

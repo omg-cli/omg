@@ -275,7 +275,10 @@ async fn handle_debian_search(
         );
     }
 
-    if !cfg!(test) && !matches!(state.package_manager.name(), "apt" | "apt-pure") {
+    if !cfg!(test)
+        && !crate::core::paths::test_mode()
+        && !matches!(state.package_manager.name(), "apt" | "apt-pure")
+    {
         return validation_error(
             id,
             format!(
