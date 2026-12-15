@@ -446,7 +446,7 @@ mod regression_tests {
         let result = run_omg(&["update", "--nonexistent-elm-fallback-flag"]);
         assert_runs_without_panic(&result);
         assert!(
-            !result.success(),
+            !result.success,
             "invalid flag must fail cleanly rather than succeeding"
         );
         assert!(

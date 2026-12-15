@@ -266,7 +266,8 @@ jobs:
           DAEMON_PID=$!
           ready=0
           for _ in $(seq 1 60); do
-            if ./target/ci/omg daemon-status 2>/dev/null | grep -Fq "Daemon is running"; then
+            daemon_probe="$(./target/ci/omg daemon-status 2>/dev/null || true)"
+            if printf '%s\n' "$daemon_probe" | grep -F "Daemon is running" >/dev/null; then
               ready=1
               break
             fi
@@ -280,7 +281,7 @@ jobs:
           fi
           daemon_out="$(./target/ci/omg daemon-status)"
           printf '%s\n' "$daemon_out"
-          printf '%s\n' "$daemon_out" | grep -Fq "Daemon is running"
+          printf '%s\n' "$daemon_out" | grep -F "Daemon is running" >/dev/null
           ./target/ci/omg status
           kill -TERM "$DAEMON_PID"
           rc=0

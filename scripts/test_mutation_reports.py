@@ -12,8 +12,8 @@ SOURCE = "a" * 40
 COUNTERS = {"CaughtMutant": "caught", "MissedMutant": "missed",
             "Timeout": "timeout", "Unviable": "unviable"}
 FILES = ["src/core/archive.rs", "src/core/runtime_resolver.rs", "src/core/http.rs",
-         "src/core/security/validation.rs", "src/core/security/policy.rs",
-         "src/core/security/secrets.rs"]
+         "src/core/security/validation.rs", "src/core/security/policy/mod.rs",
+         "src/core/security/policy/license.rs", "src/core/security/secrets.rs"]
 
 
 def mutant(index):
