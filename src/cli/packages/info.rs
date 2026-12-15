@@ -388,7 +388,6 @@ async fn info_json(package: &str) -> Result<()> {
                 "repo": info.repo,
                 "depends": info.depends,
                 "licenses": info.licenses,
-                "source": "official",
                 "installed": info.installed,
             });
             println!(
