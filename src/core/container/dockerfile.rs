@@ -388,15 +388,18 @@ pub(super) fn generate_dockerfile(
                     .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             })
             .unwrap_or(version);
-        if !version.is_empty()
-            && let Err(error) = crate::core::security::validate_runtime_version(version)
-        {
+        let version = if version.is_empty() {
+            String::new()
+        } else if let Err(error) = crate::core::security::validate_runtime_version(version) {
             runtime_errors.push(format!(
                 "{runtime}: unsupported version request {version:?}: {error}; use a numeric pin or system"
             ));
             push_runtime_request_failure(&mut dockerfile, runtime);
-            continue;
-        }
+            String::new()
+        } else {
+            version.to_string()
+        };
+        let version = version.as_str();
         if version == "system" && !push_package_install_supported(base_image) {
             runtime_errors.push(format!(
                 "{runtime}: no system package installer for base image {base_image}"

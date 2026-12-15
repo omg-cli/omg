@@ -464,11 +464,9 @@ async fn check_daemon() -> DaemonStatus {
 
                 if socket_uid != current_uid {
                     println!(
-                        "    {} Socket exists at {}, but belongs to UID {} (you are UID {})",
+                        "    {} Socket exists at {}, but belongs to a different user",
                         style::error("✗"),
-                        socket_path.display(),
-                        socket_uid,
-                        current_uid
+                        socket_path.display()
                     );
                     println!(
                         "      Hint: The daemon was likely started by a different user. Try restarting it."

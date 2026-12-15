@@ -1010,15 +1010,21 @@ async fn capture_environment(stdout: &mut io::Stdout) -> Result<()> {
         return Ok(());
     }
 
-    let state = crate::core::env::fingerprint::EnvironmentState::capture()
-        .await
-        .context("Failed to capture environment fingerprint")?;
-    state
-        .save("omg.lock")
-        .context("Failed to write environment baseline omg.lock")?;
-    write!(stdout, " ")?;
-    write_styled(stdout, Color::Green, "✓")?;
-    writeln!(stdout)?;
+    match crate::core::env::fingerprint::EnvironmentState::capture().await {
+        Ok(state) => {
+            state
+                .save("omg.lock")
+                .context("Failed to write environment baseline omg.lock")?;
+            write!(stdout, " ")?;
+            write_styled(stdout, Color::Green, "✓")?;
+            writeln!(stdout)?;
+        }
+        Err(e) => {
+            write!(stdout, " ")?;
+            write_styled(stdout, Color::Yellow, "⚠")?;
+            writeln!(stdout, " (skipped: {e})")?;
+        }
+    }
 
     Ok(())
 }

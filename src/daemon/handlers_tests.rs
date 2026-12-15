@@ -1835,7 +1835,7 @@ fn daemon_native_retirement_keeps_final_join_off_the_request_executor() -> anyho
                             let current =
                                 state.system_backends.read().expect("fixture backend lock");
                             matches!(&*current, SystemBackendAccess::Production { alpm_worker: Some(alpm_worker) }
-                            if Arc::ptr_eq(&alpm_worker, &worker))
+                            if Arc::ptr_eq(alpm_worker, &worker))
                         };
                         if !old_is_published {
                             break;

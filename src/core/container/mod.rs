@@ -178,12 +178,7 @@ impl ContainerManager {
         }
 
         if config.interactive && !detach {
-            use std::io::IsTerminal;
-            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                cmd.arg("-it");
-            } else {
-                cmd.arg("-i");
-            }
+            cmd.arg("-it");
         }
 
         if let Some(ref name) = config.name {
@@ -223,12 +218,7 @@ impl ContainerManager {
         cmd.arg("exec");
 
         if interactive {
-            use std::io::IsTerminal;
-            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                cmd.arg("-it");
-            } else {
-                cmd.arg("-i");
-            }
+            cmd.arg("-it");
         }
 
         cmd.arg("--");

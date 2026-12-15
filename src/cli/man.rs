@@ -33,8 +33,7 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
         output_path.display()
     );
 
-    let mut cmd = Cli::command();
-    cmd.build();
+    let cmd = Cli::command();
     let mut generated = 0;
 
     // Generate main omg man page
