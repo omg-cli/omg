@@ -377,18 +377,9 @@ impl ParallelBuilder {
                 archive_count,
                 if archive_count == 1 { "" } else { "s" }
             ));
-            match AurClient::install_built_packages(&wave_archives, None).await {
-                Ok(()) => {
-                    for job in built_jobs {
-                        summary.record_job_result(job, Ok(()));
-                    }
-                }
-                Err(error) => {
-                    let message = format!("Built archive installation failed: {error:#}");
-                    for job in built_jobs {
-                        summary.record_job_result(job, Err(anyhow::anyhow!("{message}")));
-                    }
-                }
+            AurClient::install_built_packages(&wave_archives, None).await?;
+            for job in built_jobs {
+                summary.record_job_result(job, Ok(()));
             }
         }
 
