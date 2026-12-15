@@ -582,6 +582,17 @@ use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn current_version_is_none_in_empty_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = super::PhpManager {
+            security: super::super::security::RuntimeSecurity::default(),
+            versions_dir: dir.path().to_path_buf(),
+            client: super::download_client(),
+        };
+        assert_eq!(manager.current_version(), None);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn smoke_php_refuses_excessive_output() -> anyhow::Result<()> {

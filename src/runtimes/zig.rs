@@ -385,6 +385,18 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::json;
 
+    #[test]
+    fn current_version_is_none_in_empty_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ZigManager {
+            security: super::security::RuntimeSecurity::default(),
+            versions_dir: dir.path().to_path_buf(),
+            client: download_client(),
+            publisher_key: ZIG_MINISIGN_PUBLIC_KEY,
+        };
+        assert_eq!(manager.current_version(), None);
+    }
+
     const FIXTURE_VERSION: &str = "0.15.1";
     const FIXTURE_FILENAME: &str = "zig-x86_64-linux-0.15.1.tar.xz";
     const FIXTURE_KEY: &str = "RWRPTUcgdGVzdAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4";

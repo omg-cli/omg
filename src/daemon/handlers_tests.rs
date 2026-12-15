@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
 use anyhow::Context;

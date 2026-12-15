@@ -559,7 +559,7 @@ jobs:
           APT_ABI: '6'
         run: |
           set -euo pipefail
-          VERSION="${STAGED_VERSION}"
+          VERSION="${STAGED_VERSION:-$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)}"
           test -n "$VERSION"
           ./scripts/release-smoke.sh --release "v$VERSION" --staged-dir staged-release \
             --distro "$DISTRO" --apt-abi "$APT_ABI" --evidence-dir apt-smoke-evidence
@@ -596,7 +596,7 @@ jobs:
           APT_ABI: '6'
         run: |
           set -euo pipefail
-          VERSION="${STAGED_VERSION}"
+          VERSION="${STAGED_VERSION:-$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)}"
           test -n "$VERSION"
           ./scripts/release-smoke.sh --release "v$VERSION" --staged-dir staged-release \
             --distro "$DISTRO" --apt-abi "$APT_ABI" --evidence-dir apt-smoke-evidence
@@ -637,7 +637,7 @@ jobs:
           APT_ABI: '7'
         run: |
           set -euo pipefail
-          VERSION="${STAGED_VERSION}"
+          VERSION="${STAGED_VERSION:-$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)}"
           test -n "$VERSION"
           ./scripts/release-smoke.sh --release "v$VERSION" --staged-dir staged-release \
             --distro "$DISTRO" --apt-abi "$APT_ABI" --evidence-dir apt-smoke-evidence
@@ -671,7 +671,7 @@ jobs:
       - name: Exercise staged Arch release
         run: |
           set -euo pipefail
-          VERSION="${STAGED_VERSION}"
+          VERSION="${STAGED_VERSION:-$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)}"
           test -n "$VERSION"
           ./scripts/release-smoke.sh --release "v$VERSION" --staged-dir staged-release \
             --distro arch --evidence-dir staged-arch-smoke-evidence
@@ -705,7 +705,7 @@ jobs:
       - name: Exercise staged Fedora release
         run: |
           set -euo pipefail
-          VERSION="${STAGED_VERSION}"
+          VERSION="${STAGED_VERSION:-$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)}"
           test -n "$VERSION"
           ./scripts/release-smoke.sh --release "v$VERSION" --staged-dir staged-release \
             --distro fedora --evidence-dir staged-fedora-smoke-evidence
@@ -748,7 +748,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          VERSION="${STAGED_VERSION}"
+          VERSION="${STAGED_VERSION:-$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)}"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           archive="omg-v${VERSION}-aarch64-darwin.tar.gz"
           test -f "staged-release/$archive"
@@ -760,7 +760,7 @@ jobs:
           OMG_SMOKE_DIGEST_PIN_FILE: ${{ github.workspace }}/smoke-digest-pins.txt
         run: |
           set -euo pipefail
-          VERSION="${STAGED_VERSION}"
+          VERSION="${STAGED_VERSION:-$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)}"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           ./scripts/release-smoke.sh --release "v$VERSION" --staged-dir staged-release \
             --distro macos --executor native --evidence-dir staged-macos-smoke-evidence

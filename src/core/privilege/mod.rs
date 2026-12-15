@@ -19,7 +19,7 @@ use self::elevation::{ElevationPathEntry, root_controlled_elevation_path};
 use self::elevation::{
     describe_program_failure, elevation_executable, payload_command,
     reject_privileged_program_in_dev_mode, run_privileged_program_in, snapshot_install_inputs,
-    sudo_payload_status, sudo_payload_status_in, trusted_executable_path,
+    sudo_payload_status_in, trusted_executable_path,
 };
 #[cfg(all(test, target_os = "linux"))]
 use self::terminal_review::review_terminal_device_path;
