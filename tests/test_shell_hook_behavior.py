@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def emitted_hook(shell, status_file):
-    source = (ROOT / "src/hooks/mod.rs").read_text()
+    source = (ROOT / "src/hooks/templates.rs").read_text()
     marker = f"const {shell.upper()}_HOOK: &str = r"
     raw = source.split(marker, 1)[1]
     if raw.startswith('#"'):

@@ -207,10 +207,21 @@ async fn download_db(
         PathBuf::from(path)
     };
 
-    // Do not send the local file's download mtime as `If-Modified-Since`:
-    // a lagging mirror whose snapshot is newer than our previous sync but
-    // older than our local download clock could answer 304 Not Modified.
-    let urls = if urls.len() <= 1 {
+    let existing_mtime = if live_dest.exists() {
+        tokio::fs::metadata(live_dest)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| httpdate::fmt_http_date(std::time::UNIX_EPOCH + d))
+            })
+    } else {
+        None
+    };
+
+    let urls = if existing_mtime.is_some() || urls.len() <= 1 {
         urls
     } else {
         task.set_message("racing mirrors...");
@@ -246,7 +257,12 @@ async fn download_db(
                 tokio::time::sleep(backoff).await;
             }
 
-            let response = match client.get(url).send().await {
+            let mut req = client.get(url);
+            if let Some(ref mtime) = existing_mtime {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, mtime);
+            }
+
+            let response = match req.send().await {
                 Ok(resp) => resp,
                 Err(e) => {
                     last_error = Some(anyhow::anyhow!("Failed to connect to {safe_url}: {e}"));
@@ -256,6 +272,32 @@ async fn download_db(
                     break;
                 }
             };
+
+            if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+                tokio::fs::copy(live_dest, staged_dest)
+                    .await
+                    .with_context(|| {
+                        format!("Failed to stage unchanged database {}", live_dest.display())
+                    })?;
+                match download_database_signature(
+                    client,
+                    url,
+                    staged_signature,
+                    &live_signature,
+                    siglevel,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        task.finish(Outcome::Done);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                }
+            }
 
             if crate::core::http::is_retryable_status(response.status()) {
                 last_error = Some(anyhow::anyhow!("HTTP {}: {safe_url}", response.status()));

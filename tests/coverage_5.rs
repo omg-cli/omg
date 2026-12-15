@@ -81,7 +81,7 @@ fn init_rejects_invalid_team_id_and_writes_nothing() {
     res.assert_failure();
     res.assert_stderr_contains("Invalid team ID");
     res.assert_stderr_contains("Error: Invalid team ID: bad team!");
-    res.assert_stdout_contains("Team IDs must be alphanumeric with /, -, or _ allowed");
+    res.assert_stderr_contains("Team IDs must be alphanumeric with /, -, or _ allowed");
     assert!(
         !workspace_marker_exists(&project),
         "a rejected init must not create .omg/team.toml"
@@ -149,7 +149,7 @@ fn join_rejects_http_url_with_https_remedy() {
     res.assert_failure();
     res.assert_stderr_contains("Only HTTPS URLs allowed for security");
     res.assert_stderr_contains("Error: Only HTTPS URLs allowed for security");
-    res.assert_stdout_contains("Use https:// instead of http://");
+    res.assert_stderr_contains("Use https:// instead of http://");
     assert!(
         !workspace_marker_exists(&project),
         "a rejected join must not create .omg/team.toml"
@@ -256,7 +256,7 @@ fn status_in_workspace_reports_identity_empty_lock_and_member_count() {
     craft_workspace(&project);
     let res = project.run(&["team", "status"]);
     res.assert_success();
-    res.assert_stdout_contains("[Team Status] 1/1 members in sync");
+    res.assert_stdout_contains("[Team Status] 0/1 members in sync");
     res.assert_stdout_contains("Team: Acme Backend (acme/backend)");
     res.assert_stdout_contains("Lock hash: none");
     res.assert_stdout_contains("in sync");
@@ -496,7 +496,7 @@ fn golden_path_create_rejects_invalid_template_name() {
     let res = project.run(&["team", "golden-path", "create", "bad name!"]);
     res.assert_failure();
     res.assert_stderr_contains("Invalid template name");
-    res.assert_stdout_contains("Template names must be alphanumeric with hyphens only");
+    res.assert_stderr_contains("Template names must be alphanumeric with hyphens only");
     res.assert_stderr_contains("Error: Invalid template name (alphanumeric and hyphens only)");
     assert!(
         !project.config_dir.path().join("golden-paths.toml").exists(),

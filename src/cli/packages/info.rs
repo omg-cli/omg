@@ -361,13 +361,6 @@ async fn info_json(package: &str) -> Result<()> {
             "name": name,
             "version": version,
             "description": description,
-            "url": "",
-            "size": 0u64,
-            "download_size": 0u64,
-            "repo": "",
-            "depends": Vec::<String>::new(),
-            "licenses": Vec::<String>::new(),
-            "source": "apt",
             "installed": installed,
         });
         println!(
