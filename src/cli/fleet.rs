@@ -18,8 +18,10 @@ impl LocalCommandRunner for FleetCommands {
 pub async fn status(_ctx: &CliContext) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    let members = license::fetch_team_members().await?;
+    execute_cmd(fleet_status_view(&license::fetch_team_members().await?))
+}
 
+fn fleet_status_view(members: &[license::TeamMember]) -> Cmd<()> {
     let total_machines = members.len();
     let now = jiff::Timestamp::now().as_second();
     let one_day: i64 = 24 * 60 * 60;
@@ -68,7 +70,7 @@ pub async fn status(_ctx: &CliContext) -> Result<()> {
         machine_list.push(format!("... and {remaining_active} more"));
     }
 
-    execute_cmd(Cmd::batch([
+    Cmd::batch([
         Cmd::header(
             "Fleet Status",
             format!("{total_machines} machine(s) in fleet"),
@@ -82,9 +84,7 @@ pub async fn status(_ctx: &CliContext) -> Result<()> {
         },
         Cmd::spacer(),
         Cmd::println("Manage your fleet at: https://getomg.dev"),
-    ]))?;
-
-    Ok(())
+    ])
 }
 
 fn remaining_active_machine_count(active: usize, shown: usize) -> usize {
@@ -99,6 +99,20 @@ fn generate_health_bar(pct: f32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::cli::tea::{Cmd, View};
+
+    #[test]
+    fn empty_fleet_has_a_management_link_on_the_canonical_site() {
+        let view = super::fleet_status_view(&[]);
+        assert!(matches!(
+            view,
+            Cmd::Batch(commands) if matches!(
+                commands.last(),
+                Some(Cmd::View(View::PrintLn(line))) if line == "Manage your fleet at: https://getomg.dev"
+            )
+        ));
+    }
+
     #[test]
     fn active_machine_overflow_excludes_inactive_members() {
         let active_machines = 12usize;
