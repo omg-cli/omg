@@ -471,7 +471,7 @@ clone it again instead, and cover the config-selected vectors in the test.
 
   - Fix CLI aliases and flag discrepancies in cli.md (including install alias 'i' and hook options)
 
-  - Update canonical domain references to getomg.xyz in telemetry, fleet, and tests
+  - Update website links in telemetry, fleet, and tests
 
   - Document accurate cache tiers and AUR rollback mechanisms in cache.md and packages.md
 
@@ -545,7 +545,7 @@ modes, fsync, verify path/size snapshot, rename into place, then remove
 
 the source. Symlinks and special files still fail closed.
 
-- **Install**: Point bootstrap at getomg.xyz and sync installer to the release bucket
+- **Install**: Update the bootstrap URL and sync the installer to the release bucket
 ### 👷 CI/CD
 
 - **Release**: Verify installer sidecar and stop claiming latest-version early
