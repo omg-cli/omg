@@ -1081,7 +1081,7 @@ jobs:
         run: |
           WRANGLER="$PWD/.github/deps/release-tools/node_modules/.bin/wrangler"
           # Keep the bucket-served installer current so a pinned release URL
-          # never serves a stale bootstrap script (getomg.xyz/install.sh is
+          # never serves a stale bootstrap script (getomg.dev/install.sh is
           # deployed with the website; this mirror must not drift).
           cp install.sh release/install.sh
           (cd release && sha256sum install.sh > install.sh.sha256)
