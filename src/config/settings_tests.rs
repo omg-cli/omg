@@ -488,9 +488,8 @@ fn load_tolerates_extreme_concurrency_for_consumer_clamping() {
 #[serial_test::serial]
 #[test]
 fn load_accepts_valid_hardening_values() {
-    if Settings::rerun_test_unprivileged(
-        "config::settings::tests::load_accepts_valid_hardening_values",
-    ) {
+    const NAME: &str = "config::settings::tests::load_accepts_valid_hardening_values";
+    if crate::core::testing::run_isolated_test(NAME) || Settings::rerun_test_unprivileged(NAME) {
         return;
     }
     let dir = tempfile::TempDir::new().expect("isolated config dir");
@@ -536,6 +535,10 @@ fn makeflags_allowlist_rejects_shell_metacharacters() {
 #[serial_test::serial]
 #[test]
 fn load_rejects_dangling_config_symlink() {
+    const NAME: &str = "config::settings::tests::load_rejects_dangling_config_symlink";
+    if crate::core::testing::run_isolated_test(NAME) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg_dir = dir.path().join("omg");
     std::fs::create_dir_all(&cfg_dir).expect("create config dir");

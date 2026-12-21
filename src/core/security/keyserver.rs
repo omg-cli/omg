@@ -522,11 +522,10 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
         .map_err(|source| KeyserverError::Serialize {
             source: SequoiaSource(source),
         })?;
-    finish_staged_certificate_flush(
-        certificate
-            .flush()
-            .and_then(|()| certificate.as_file().sync_all()),
-    )?;
+    let flushed = certificate
+        .flush()
+        .and_then(|()| certificate.as_file().sync_all());
+    finish_staged_certificate_flush(flushed)?;
 
     let status = gnupg_command(gnupg_home)?
         .arg("--import")
@@ -1120,9 +1119,29 @@ mod tests {
         .expect("valid cert fetch");
         assert_eq!(fetched.fingerprint(), public_cert.fingerprint());
         assert!(matches!(
-            fetch_key_from_url(&handle, fp, url, "stub".into(), Duration::from_millis(50)).await,
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url,
+                "stub".into(),
+                Duration::from_millis(50)
+            )
+            .await,
             Err(KeyserverError::Timeout { .. })
         ));
         server.await.expect("stub server finished");
+
+        // Cover fetch_key_from delegation to fetch_key_from_url (RFC 6761 .invalid fails DNS fast).
+        assert!(
+            fetch_key_from(&fp, "https://keyserver.invalid")
+                .await
+                .is_err()
+        );
+
+        // Cover tempfile_in failure inside import_key_into_gnupg (ENOTDIR).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        assert!(import_key_into_gnupg(&public_cert, &blocker).is_err());
     }
 }

@@ -255,41 +255,30 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
     )?;
     println!();
 
-    apply_wizard_selections_with(&mut stdout, skip_daemon, &state, apply_telemetry_config).await?;
-
-    // Show completion message
-    print_completion(&mut stdout, &state)?;
-
-    Ok(())
-}
-
-async fn apply_wizard_selections_with(
-    stdout: &mut io::Stdout,
-    skip_daemon: bool,
-    state: &WizardState,
-    apply_telemetry: impl FnOnce(&mut io::Stdout, bool) -> Result<()>,
-) -> Result<()> {
     // Install shell hook (with daemon startup if user selected OnShellInit)
     if let Some(shell) = state.shell {
         let start_daemon_on_shell = state.daemon_startup == DaemonStartup::OnShellInit;
-        install_shell_hook(stdout, shell, start_daemon_on_shell)?;
+        install_shell_hook(&mut stdout, shell, start_daemon_on_shell)?;
     }
 
     // Configure daemon startup
-    maybe_configure_daemon_startup(stdout, skip_daemon, state.daemon_startup).await?;
+    maybe_configure_daemon_startup(&mut stdout, skip_daemon, state.daemon_startup).await?;
 
     // Configure telemetry
-    apply_telemetry(stdout, state.telemetry_enabled)?;
+    apply_telemetry_config(&mut stdout, state.telemetry_enabled)?;
 
     // Apply build configuration
     if let Some(ref config) = state.build_config {
-        apply_build_config(stdout, config)?;
+        apply_build_config(&mut stdout, config)?;
     }
 
     // Capture environment
     if state.capture_env {
-        capture_environment(stdout).await?;
+        capture_environment(&mut stdout).await?;
     }
+
+    // Show completion message
+    print_completion(&mut stdout, &state)?;
 
     Ok(())
 }
@@ -1478,6 +1467,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn init_helpers_cover_daemon_skip_build_profile_save_and_env_capture() {
         assert_eq!(
             initial_daemon_startup(true, DaemonStartup::OnShellInit, false),
@@ -1544,21 +1534,18 @@ mod tests {
         assert_eq!(chosen, DaemonStartup::Manual);
 
         let mut out_buf = Vec::new();
-        apply_build_config_with(&mut out_buf, &cfg, || Ok(Settings::default()), |_| Ok(()))
+        let load_default = || Ok(Settings::default());
+        let save_noop = |_: &Settings| Ok(());
+        apply_build_config_with(&mut out_buf, &cfg, load_default, save_noop)
             .expect("apply build config");
+        assert!(apply_build_config_with(&mut FailWriter, &cfg, load_default, save_noop).is_err());
         assert!(report_build_settings_save_result(&mut FailWriter, Ok(())).is_err());
         io::Write::flush(&mut FailWriter).expect("flush");
 
-        let minimal_state = WizardState {
-            shell: None,
-            daemon_startup: DaemonStartup::Manual,
-            telemetry_enabled: false,
-            build_config: None,
-            capture_env: false,
-        };
-        apply_wizard_selections_with(&mut stdout2, true, &minimal_state, |_, _| Ok(()))
-            .await
-            .expect("apply minimal wizard selections");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        temp_env::with_var("OMG_CONFIG_DIR", Some(cfg_dir.path()), || {
+            apply_build_config(&mut stdout2, &cfg).expect("apply build config to isolated dir");
+        });
     }
 
     struct FailWriter;

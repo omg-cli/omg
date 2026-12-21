@@ -1666,15 +1666,17 @@ fn update_source(tools_dir: &Path, name: &str) -> Result<Option<(String, String)
 /// Update an installed tool to latest version
 pub async fn update(name: &str) -> Result<()> {
     let (tools_dir, bin_dir) = get_dirs();
-    update_in_dirs(
-        name,
-        &tools_dir,
-        &bin_dir,
-        |manager, pkg, tool, tools_dir, bin_dir| async move {
-            install_managed(&manager, &pkg, &tool, &tools_dir, &bin_dir).await
-        },
-    )
-    .await
+    update_in_dirs(name, &tools_dir, &bin_dir, run_install_managed).await
+}
+
+async fn run_install_managed(
+    manager: String,
+    pkg: String,
+    tool: String,
+    tools_dir: PathBuf,
+    bin_dir: PathBuf,
+) -> Result<()> {
+    install_managed(&manager, &pkg, &tool, &tools_dir, &bin_dir).await
 }
 
 async fn update_in_dirs<F, Fut>(
@@ -3900,7 +3902,24 @@ esac
             .await
             .expect_err("ambiguous tool must fail");
         assert!(err.to_string().contains("Ambiguous tool"));
+        fs::create_dir_all(tools_dir.join("cargo/@acme/cli/bin")).expect("cargo scoped");
+        fs::create_dir_all(tools_dir.join("npm/@acme__cli/bin")).expect("npm scoped");
+        let err = remove_in("@acme/cli", &tools_dir, &bin_dir)
+            .await
+            .expect_err("ambiguous scoped tool across cargo and npm must fail");
+        assert!(err.to_string().contains("refusing to delete all"));
         assert!(update("no-such-tool-wave2").await.is_err());
+        assert!(
+            run_install_managed(
+                "unknown".into(),
+                "demo".into(),
+                "demo".into(),
+                tools_dir.clone(),
+                bin_dir.clone(),
+            )
+            .await
+            .is_err()
+        );
 
         let receipt_tools = tempfile::tempdir().expect("receipt tools");
         let rt = receipt_tools.path();

@@ -345,10 +345,11 @@ impl AuditLogger {
         Ok(None)
     }
 
-    fn open_existing_in(log_path: &Path) -> Result<Option<Self>, AuditError> {
-        // The containing directory stays present while the active file rotates.
-        // Taking the sidecar lock first avoids confusing rotation with absence.
-        match with_audit_read_lock(log_path, || match log_path.symlink_metadata() {
+    fn open_existing_metadata(
+        log_path: &Path,
+        metadata: io::Result<std::fs::Metadata>,
+    ) -> Result<Option<Self>, AuditError> {
+        match metadata {
             Ok(_) => Self::new_in_with_limits_unlocked(
                 log_path,
                 DEFAULT_MAX_AUDIT_BYTES,
@@ -357,6 +358,14 @@ impl AuditLogger {
             .map(Some),
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(open_err(log_path, source)),
+        }
+    }
+
+    fn open_existing_in(log_path: &Path) -> Result<Option<Self>, AuditError> {
+        // The containing directory stays present while the active file rotates.
+        // Taking the sidecar lock first avoids confusing rotation with absence.
+        match with_audit_read_lock(log_path, || {
+            Self::open_existing_metadata(log_path, log_path.symlink_metadata())
         }) {
             Err(AuditError::Open { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 Ok(None)
@@ -575,11 +584,30 @@ impl AuditLogger {
         Ok(())
     }
 
+    fn metadata_for_rotation(
+        path: &Path,
+        metadata: io::Result<std::fs::Metadata>,
+    ) -> Result<Option<std::fs::Metadata>, AuditError> {
+        match metadata {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(open_err(path, source)),
+        }
+    }
+
+    fn ignore_not_found_write(result: io::Result<()>, path: &Path) -> Result<(), AuditError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(write_err(path, source)),
+        }
+    }
+
     fn rotate_if_needed(&mut self) -> Result<bool, AuditError> {
-        let metadata = match std::fs::symlink_metadata(&self.log_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(source) => return Err(open_err(&self.log_path, source)),
+        let Some(metadata) =
+            Self::metadata_for_rotation(&self.log_path, std::fs::symlink_metadata(&self.log_path))?
+        else {
+            return Ok(true);
         };
         if !metadata.file_type().is_file() {
             return Err(AuditError::Open {
@@ -599,19 +627,11 @@ impl AuditLogger {
                 .map_err(|source| write_err(&self.log_path, source))?;
         } else {
             let oldest = rotated_path(&self.log_path, self.max_archives);
-            match std::fs::remove_file(&oldest) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(write_err(&oldest, source)),
-            }
+            Self::ignore_not_found_write(std::fs::remove_file(&oldest), &oldest)?;
             for index in (1..self.max_archives).rev() {
                 let from = rotated_path(&self.log_path, index);
                 let to = rotated_path(&self.log_path, index + 1);
-                match std::fs::rename(&from, &to) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => return Err(write_err(&from, source)),
-                }
+                Self::ignore_not_found_write(std::fs::rename(&from, &to), &from)?;
             }
             let first = rotated_path(&self.log_path, 1);
             std::fs::rename(&self.log_path, &first)
@@ -954,7 +974,22 @@ mod archive_integrity_tests {
         #[cfg(unix)]
         {
             assert_eq!(AuditLogger::format_audit_user(None, 42), "uid:42");
+            assert!(
+                AuditLogger::open_existing_metadata(&rot_path, Err(io::Error::other("stat")))
+                    .is_err()
+            );
+            assert!(
+                AuditLogger::metadata_for_rotation(&rot_path, Err(io::Error::other("stat")))
+                    .is_err()
+            );
+            assert!(
+                AuditLogger::ignore_not_found_write(Err(io::Error::other("io")), &rot_path)
+                    .is_err()
+            );
             let archive_1 = rotated_path(&rot_path, 1);
+            std::fs::write(&archive_1, vec![b'x'; MAX_AUDIT_ENTRY_BYTES + 16])
+                .expect("oversized archive line");
+            assert!(rot_logger.verify_integrity().is_err());
             std::fs::remove_file(&archive_1).expect("rm archive 1");
             std::os::unix::fs::symlink(&rot_path, &archive_1).expect("symlink archive 1");
             assert!(rot_logger.verify_integrity().is_err());

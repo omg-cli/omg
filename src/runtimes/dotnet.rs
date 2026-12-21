@@ -45,40 +45,10 @@ impl DotnetManager {
         }
     }
 
-    /// Fetch a release-metadata JSON document.
-    async fn fetch_metadata(&self, url: &str) -> Result<serde_json::Value> {
-        let source = crate::core::http::redact_url(url);
-        let response = {
-            #[cfg(test)]
-            if let Some(client) = &self.test_metadata_client {
-                client
-                    .get(url)
-                    .header(reqwest::header::USER_AGENT, "omg-package-manager")
-                    .timeout(std::time::Duration::from_secs(30))
-                    .send()
-                    .await
-                    .map_err(reqwest::Error::without_url)
-                    .with_context(|| {
-                        format!("Failed to fetch .NET release metadata from {source}")
-                    })?
-            } else {
-                crate::core::http::fetch_public_download_with_timeout(
-                    url,
-                    "omg-package-manager",
-                    Some(std::time::Duration::from_secs(30)),
-                )
-                .await
-                .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?
-            }
-            #[cfg(not(test))]
-            crate::core::http::fetch_public_download_with_timeout(
-                url,
-                "omg-package-manager",
-                Some(std::time::Duration::from_secs(30)),
-            )
-            .await
-            .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?
-        };
+    async fn parse_metadata_response(
+        response: reqwest::Response,
+        source: &str,
+    ) -> Result<serde_json::Value> {
         response
             .error_for_status()
             .map_err(reqwest::Error::without_url)
@@ -86,6 +56,31 @@ impl DotnetManager {
             .bounded_json()
             .await
             .with_context(|| format!("Failed to parse .NET release metadata from {source}"))
+    }
+
+    /// Fetch a release-metadata JSON document.
+    async fn fetch_metadata(&self, url: &str) -> Result<serde_json::Value> {
+        let source = crate::core::http::redact_url(url);
+        #[cfg(test)]
+        if let Some(client) = &self.test_metadata_client {
+            let response = client
+                .get(url)
+                .header(reqwest::header::USER_AGENT, "omg-package-manager")
+                .timeout(std::time::Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?;
+            return Self::parse_metadata_response(response, &source).await;
+        }
+        let response = crate::core::http::fetch_public_download_with_timeout(
+            url,
+            "omg-package-manager",
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await
+        .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?;
+        Self::parse_metadata_response(response, &source).await
     }
 
     /// Fetch all supported channel documents matching an optional version/prefix filter.

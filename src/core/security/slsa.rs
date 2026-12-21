@@ -1821,27 +1821,20 @@ impl SlsaVerifier {
             return Err(error);
         }
 
-        if let Some(prov_path) = provenance_path {
-            match tokio::fs::try_exists(prov_path).await {
-                Ok(true) => {
-                    let content = Self::read_bounded_string(
-                        prov_path,
-                        MAX_SLSA_PROVENANCE_BYTES,
-                        "provenance file",
-                    )
+        if let Some(prov_path) = provenance_path
+            && tokio::fs::try_exists(prov_path)
+                .await
+                .map_err(|source| SlsaError::Read {
+                    path: prov_path.display().to_string(),
+                    source,
+                })?
+        {
+            let content =
+                Self::read_bounded_string(prov_path, MAX_SLSA_PROVENANCE_BYTES, "provenance file")
                     .await?;
-                    let _: SlsaProvenance = serde_json::from_str(&content)
-                        .map_err(|source| SlsaError::ProvenanceParse { source })?;
-                    return Ok(classify_slsa_evidence(SlsaEvidence::UnsignedLocalJson));
-                }
-                Ok(false) => {}
-                Err(source) => {
-                    return Err(SlsaError::Read {
-                        path: prov_path.display().to_string(),
-                        source,
-                    });
-                }
-            }
+            let _: SlsaProvenance = serde_json::from_str(&content)
+                .map_err(|source| SlsaError::ProvenanceParse { source })?;
+            return Ok(classify_slsa_evidence(SlsaEvidence::UnsignedLocalJson));
         }
 
         Ok(classify_slsa_evidence(SlsaEvidence::None))

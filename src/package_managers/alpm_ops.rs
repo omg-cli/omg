@@ -182,12 +182,13 @@ pub(crate) fn omarchy_install_candidate<'a>(
             continue;
         }
         validate_sync_database(alpm, database)?;
-        if let Some(package) = optional_alpm_pkg(
+        let lookup = optional_alpm_pkg(
             database.pkg(name),
             "Failed to look up",
             name,
             Some(database.name()),
-        )? {
+        );
+        if let Some(package) = lookup? {
             return Ok((database, package));
         }
     }
@@ -887,13 +888,13 @@ fn installation_reasons(
             names.insert(name.clone()),
             "Multiple installation targets resolve to '{name}'"
         );
-        let previous = optional_alpm_pkg(
+        let lookup = optional_alpm_pkg(
             alpm.localdb().pkg(name.as_str()),
             "Cannot determine the installed reason for",
             &name,
             None,
-        )?
-        .map(|pkg| pkg.reason());
+        );
+        let previous = lookup?.map(|pkg| pkg.reason());
         let reason = match (intent, previous) {
             (InstallIntent::Requested, _) | (_, Some(alpm::PackageReason::Explicit)) => {
                 alpm::PackageReason::Explicit
@@ -1274,6 +1275,74 @@ fn prompt_provider_on(term: &console::Term, depend: &str, providers: &[String]) 
     )
 }
 
+fn confirm_replace_question(
+    policy: TransactionPolicy,
+    yes_flag: bool,
+    attended: bool,
+    term: &console::Term,
+    safe_desc: &str,
+    safe_newdb: &str,
+    safe_newpkg: &str,
+) -> bool {
+    if matches!(policy, TransactionPolicy::Omarchy) || yes_flag {
+        true
+    } else if attended {
+        let prompt = format!("Replace {safe_desc} with {safe_newdb}/{safe_newpkg}?");
+        prompt_confirm_on(
+            term,
+            &prompt,
+            true,
+            "Replacement confirmation prompt interrupted; refusing replacement",
+        )
+    } else {
+        false
+    }
+}
+
+fn confirm_conflict_question(
+    policy: TransactionPolicy,
+    yes_flag: bool,
+    attended: bool,
+    term: &console::Term,
+    safe_pkg1: &str,
+    safe_pkg2: &str,
+    safe_reason: &str,
+) -> bool {
+    if matches!(policy, TransactionPolicy::Standard) && yes_flag {
+        true
+    } else if attended {
+        let prompt =
+            format!("{safe_pkg1} conflicts with {safe_pkg2} ({safe_reason}). Remove {safe_pkg2}?");
+        prompt_confirm_on(
+            term,
+            &prompt,
+            false,
+            "Conflict removal prompt interrupted; refusing removal",
+        )
+    } else {
+        false
+    }
+}
+
+fn select_provider_index(
+    yes_flag: bool,
+    attended: bool,
+    term: &console::Term,
+    depend: &str,
+    providers: &[String],
+    prompt: fn(&console::Term, &str, &[String]) -> Option<i32>,
+) -> i32 {
+    if attended
+        && !yes_flag
+        && providers.len() > 1
+        && let Some(idx) = prompt(term, depend, providers)
+    {
+        return idx;
+    }
+    tracing::info!("{}", provider_selection_message(providers, depend));
+    0
+}
+
 fn finish_download_lane(lane: &Mutex<Option<ProgressTask>>) {
     let mut guard = lane
         .lock()
@@ -1326,21 +1395,15 @@ fn setup_alpm_callbacks_in(
                 let safe_desc = sanitize(description);
                 let safe_newdb = sanitize(newdb);
                 let safe_newpkg = sanitize(newpkg);
-                let auto_accept = matches!(policy, TransactionPolicy::Omarchy)
-                    || crate::core::privilege::get_yes_flag();
-                let confirmed = if auto_accept {
-                    true
-                } else if console::user_attended() {
-                    let prompt = format!("Replace {safe_desc} with {safe_newdb}/{safe_newpkg}?");
-                    prompt_confirm_on(
-                        &console::Term::stderr(),
-                        &prompt,
-                        true,
-                        "Replacement confirmation prompt interrupted; refusing replacement",
-                    )
-                } else {
-                    false
-                };
+                let confirmed = confirm_replace_question(
+                    *policy,
+                    crate::core::privilege::get_yes_flag(),
+                    console::user_attended(),
+                    &console::Term::stderr(),
+                    &safe_desc,
+                    &safe_newdb,
+                    &safe_newpkg,
+                );
 
                 if confirmed {
                     tracing::info!("Replacing {safe_desc} with {safe_newdb}/{safe_newpkg}");
@@ -1363,23 +1426,15 @@ fn setup_alpm_callbacks_in(
                 let safe_pkg2 = sanitize(pkg2);
                 let safe_reason = sanitize(&reason);
 
-                let auto_accept = matches!(policy, TransactionPolicy::Standard)
-                    && crate::core::privilege::get_yes_flag();
-                let confirmed = if auto_accept {
-                    true
-                } else if console::user_attended() {
-                    let prompt = format!(
-                        "{safe_pkg1} conflicts with {safe_pkg2} ({safe_reason}). Remove {safe_pkg2}?"
-                    );
-                    prompt_confirm_on(
-                        &console::Term::stderr(),
-                        &prompt,
-                        false,
-                        "Conflict removal prompt interrupted; refusing removal",
-                    )
-                } else {
-                    false
-                };
+                let confirmed = confirm_conflict_question(
+                    *policy,
+                    crate::core::privilege::get_yes_flag(),
+                    console::user_attended(),
+                    &console::Term::stderr(),
+                    &safe_pkg1,
+                    &safe_pkg2,
+                    &safe_reason,
+                );
 
                 if confirmed {
                     tracing::info!(
@@ -1420,17 +1475,14 @@ fn setup_alpm_callbacks_in(
                     .map(|package| sanitize(package.name()))
                     .collect();
                 let depend = sanitize(&q.depend().to_string());
-                if console::user_attended()
-                    && !crate::core::privilege::get_yes_flag()
-                    && providers.len() > 1
-                    && let Some(idx) =
-                        prompt_provider_on(&console::Term::stderr(), &depend, &providers)
-                {
-                    q.set_index(idx);
-                    return;
-                }
-                tracing::info!("{}", provider_selection_message(&providers, &depend));
-                q.set_index(0);
+                q.set_index(select_provider_index(
+                    crate::core::privilege::get_yes_flag(),
+                    console::user_attended(),
+                    &console::Term::stderr(),
+                    &depend,
+                    &providers,
+                    prompt_provider_on,
+                ));
             }
             alpm::Question::ImportKey(mut q) => {
                 q.set_import(false);
@@ -2011,12 +2063,13 @@ fn prepare_alpm_transaction_in<'a>(
                         continue;
                     }
                     validate_sync_database(tx_guard.0, db)?;
-                    if let Some(pkg) = optional_alpm_pkg(
+                    let lookup = optional_alpm_pkg(
                         db.pkg(target),
                         "Failed to look up",
                         target,
                         Some(db.name()),
-                    )? {
+                    );
+                    if let Some(pkg) = lookup? {
                         tx_guard.0.trans_add_pkg(pkg).map_err(|error| {
                             anyhow::anyhow!(
                                 "Failed to add {pkg_name} to installation list: {error}"
@@ -3025,13 +3078,13 @@ fn commit_alpm_transaction(
     let no_package_changes = alpm.trans_add().is_empty() && alpm.trans_remove().is_empty();
     let mut reason_changes = false;
     for (name, reason) in reasons {
-        let installed = optional_alpm_pkg(
+        let lookup = optional_alpm_pkg(
             alpm.localdb().pkg(name.as_str()),
             "Failed to inspect installed reason for",
             name,
             None,
-        )?;
-        if installed.is_none_or(|package| package.reason() != *reason) {
+        );
+        if lookup?.is_none_or(|package| package.reason() != *reason) {
             reason_changes = true;
             break;
         }
@@ -6641,91 +6694,94 @@ mod tests {
     #[serial_test::serial]
     fn daemon_rust_catalog_enforces_native_database_signature_policy() -> anyhow::Result<()> {
         const NAME: &str = "package_managers::alpm_ops::tests::daemon_rust_catalog_enforces_native_database_signature_policy";
-        if crate::config::Settings::rerun_test_unprivileged(NAME)
-            || crate::core::testing::run_isolated_test(NAME)
+        if !crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME)
         {
-            return Ok(());
-        }
-        let fixture = RepositoryFixture::new()?;
-        fixture.write_sync("core", &[("omg-sig-fixture", "1.0-1", "")])?;
-        let root_dir = fixture.directory.path().join("root");
-        let gpgdir = root_dir.join("etc/pacman.d/gnupg");
-        std::fs::create_dir_all(&gpgdir)?;
-        let config_path = root_dir.join("pacman.conf");
+            let fixture = RepositoryFixture::new()?;
+            fixture.write_sync("core", &[("omg-sig-fixture", "1.0-1", "")])?;
+            let root_dir = fixture.directory.path().join("root");
+            let gpgdir = root_dir.join("etc/pacman.d/gnupg");
+            std::fs::create_dir_all(&gpgdir)?;
+            let config_path = root_dir.join("pacman.conf");
 
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-                let _ = crate::package_managers::pacman_db::invalidate_caches();
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    crate::core::paths::reset_test_overrides();
+                    crate::package_managers::alpm_direct::clear_alpm_cache();
+                    let _ = crate::package_managers::pacman_db::invalidate_caches();
+                }
             }
+            let _restore = Restore;
+            crate::core::paths::set_test_overrides(
+                Some(root_dir.clone()),
+                Some(fixture.database()),
+            );
+
+            temp_env::with_vars(
+                [
+                    ("OMG_PACMAN_CONF", Some(config_path.as_os_str())),
+                    ("OMG_PACMAN_LOCAL_DIR", None),
+                    ("OMG_PACMAN_SYNC_DIR", None),
+                    ("OMG_CONFIG_DIR", Some(root_dir.as_os_str())),
+                    ("OMG_CACHE_DIR", Some(root_dir.as_os_str())),
+                ],
+                || -> anyhow::Result<()> {
+                    // Unsigned sync DB must fail when DatabaseRequired is active.
+                    std::fs::write(
+                        &config_path,
+                        format!(
+                            "[options]\nGPGDir = {}\nSigLevel = Required DatabaseRequired\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
+                            gpgdir.display()
+                        ),
+                    )
+                    .expect("write required pacman.conf");
+                    crate::package_managers::pacman_db::invalidate_caches()?;
+                    let error = super::validated_search_catalog()
+                        .expect_err("unsigned sync DB must be rejected under DatabaseRequired");
+                    assert!(
+                        format!("{error:#}").contains("failed native validation"),
+                        "unexpected signature policy error: {error:#}"
+                    );
+
+                    // Under DatabaseNever, the same repository passes native validation
+                    // and publishes through the Rust catalog; upgrade-only repos are skipped.
+                    std::fs::write(
+                        &config_path,
+                        format!(
+                            "[options]\nGPGDir = {}\nSigLevel = Never\n[upgrade-only]\nUsage = Upgrade\nServer = https://example.invalid/$repo/os/$arch\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
+                            gpgdir.display()
+                        ),
+                    )
+                    .expect("write pacman.conf");
+                    crate::package_managers::pacman_db::invalidate_caches().expect("invalidate");
+                    let packages =
+                        super::validated_search_catalog().expect("validated search catalog");
+                    assert_eq!(packages.len(), 1);
+                    assert_eq!(packages[0].name, "omg-sig-fixture");
+                    assert_eq!(packages[0].repo, "core");
+
+                    // Split-brain OMG_PACMAN_SYNC_DIR pointing elsewhere must fail closed.
+                    let alternate_sync = root_dir.join("alternate-sync");
+                    std::fs::create_dir_all(&alternate_sync).expect("create alternate sync dir");
+                    temp_env::with_var(
+                        "OMG_PACMAN_SYNC_DIR",
+                        Some(alternate_sync.as_os_str()),
+                        || {
+                            let error = super::validated_search_catalog()
+                                .expect_err("split-brain OMG_PACMAN_SYNC_DIR must fail closed");
+                            assert!(
+                                format!("{error:#}")
+                                    .contains("does not match ALPM database directory"),
+                                "unexpected split-brain error: {error:#}"
+                            );
+                        },
+                    );
+                    Ok(())
+                },
+            )
+            .expect("daemon rust catalog test");
         }
-        let _restore = Restore;
-        crate::core::paths::set_test_overrides(Some(root_dir.clone()), Some(fixture.database()));
-
-        temp_env::with_vars(
-            [
-                ("OMG_PACMAN_CONF", Some(config_path.as_os_str())),
-                ("OMG_PACMAN_LOCAL_DIR", None),
-                ("OMG_PACMAN_SYNC_DIR", None),
-                ("OMG_CONFIG_DIR", Some(root_dir.as_os_str())),
-                ("OMG_CACHE_DIR", Some(root_dir.as_os_str())),
-            ],
-            || -> anyhow::Result<()> {
-                // Unsigned sync DB must fail when DatabaseRequired is active.
-                std::fs::write(
-                    &config_path,
-                    format!(
-                        "[options]\nGPGDir = {}\nSigLevel = Required DatabaseRequired\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
-                        gpgdir.display()
-                    ),
-                )
-                .expect("write required pacman.conf");
-                crate::package_managers::pacman_db::invalidate_caches()?;
-                let error = super::validated_search_catalog()
-                    .expect_err("unsigned sync DB must be rejected under DatabaseRequired");
-                assert!(
-                    format!("{error:#}").contains("failed native validation"),
-                    "unexpected signature policy error: {error:#}"
-                );
-
-                // Under DatabaseNever, the same repository passes native validation
-                // and publishes through the Rust catalog; upgrade-only repos are skipped.
-                std::fs::write(
-                    &config_path,
-                    format!(
-                        "[options]\nGPGDir = {}\nSigLevel = Never\n[upgrade-only]\nUsage = Upgrade\nServer = https://example.invalid/$repo/os/$arch\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
-                        gpgdir.display()
-                    ),
-                )
-                .expect("write pacman.conf");
-                crate::package_managers::pacman_db::invalidate_caches().expect("invalidate");
-                let packages =
-                    super::validated_search_catalog().expect("validated search catalog");
-                assert_eq!(packages.len(), 1);
-                assert_eq!(packages[0].name, "omg-sig-fixture");
-                assert_eq!(packages[0].repo, "core");
-
-                // Split-brain OMG_PACMAN_SYNC_DIR pointing elsewhere must fail closed.
-                let alternate_sync = root_dir.join("alternate-sync");
-                std::fs::create_dir_all(&alternate_sync).expect("create alternate sync dir");
-                temp_env::with_var(
-                    "OMG_PACMAN_SYNC_DIR",
-                    Some(alternate_sync.as_os_str()),
-                    || {
-                        let error = super::validated_search_catalog()
-                            .expect_err("split-brain OMG_PACMAN_SYNC_DIR must fail closed");
-                        assert!(
-                            format!("{error:#}").contains("does not match ALPM database directory"),
-                            "unexpected split-brain error: {error:#}"
-                        );
-                    },
-                );
-                Ok(())
-            },
-        )
-        .expect("daemon rust catalog test");
         Ok(())
     }
 
@@ -6783,26 +6839,83 @@ mod tests {
             None
         );
 
+        let term = console::Term::buffered_stderr();
         assert!(super::resolve_confirm_result(Ok(true), "unused"));
         assert!(!super::resolve_confirm_result(Ok(false), "unused"));
-        assert!(!super::prompt_confirm_on(
-            &console::Term::buffered_stderr(),
-            "Replace a with core/b?",
+        assert!(!super::confirm_replace_question(
+            super::TransactionPolicy::Standard,
+            false,
             true,
-            "prompt interrupted",
+            &term,
+            "old",
+            "core",
+            "new",
+        ));
+        assert!(super::confirm_replace_question(
+            super::TransactionPolicy::Omarchy,
+            false,
+            false,
+            &term,
+            "old",
+            "core",
+            "new",
+        ));
+        assert!(!super::confirm_replace_question(
+            super::TransactionPolicy::Standard,
+            false,
+            false,
+            &term,
+            "old",
+            "core",
+            "new",
+        ));
+        assert!(!super::confirm_conflict_question(
+            super::TransactionPolicy::Standard,
+            false,
+            true,
+            &term,
+            "pkg1",
+            "pkg2",
+            "reason",
+        ));
+        assert!(super::confirm_conflict_question(
+            super::TransactionPolicy::Standard,
+            true,
+            false,
+            &term,
+            "pkg1",
+            "pkg2",
+            "reason",
+        ));
+        assert!(!super::confirm_conflict_question(
+            super::TransactionPolicy::Standard,
+            false,
+            false,
+            &term,
+            "pkg1",
+            "pkg2",
+            "reason",
         ));
         assert_eq!(super::resolve_provider_selection(Ok(1), "virt"), Some(1));
         assert_eq!(
             super::resolve_provider_selection(Ok(usize::MAX), "virt"),
             None
         );
+        let providers = ["a".to_owned(), "b".to_owned()];
         assert_eq!(
-            super::prompt_provider_on(
-                &console::Term::buffered_stderr(),
+            super::select_provider_index(
+                false,
+                true,
+                &term,
                 "virt",
-                &["a".to_owned(), "b".to_owned()],
+                &providers,
+                super::prompt_provider_on,
             ),
-            None
+            0
+        );
+        assert_eq!(
+            super::select_provider_index(false, true, &term, "virt", &providers, |_, _, _| Some(1)),
+            1
         );
 
         assert_eq!(
@@ -6987,6 +7100,72 @@ mod tests {
             .0
             .trans_prepare()
             .expect("trans_prepare auto-answers IgnorePkg and SelectProvider");
+        drop(guard);
+
+        // Installed ignored-pkg 1-1 with sync 2-1 triggers InstallIgnorepkg during sysupgrade.
+        let local_ignored = fixture.database().join("local/ignored-pkg-1-1");
+        std::fs::create_dir_all(&local_ignored).expect("local ignored-pkg dir");
+        std::fs::write(
+            local_ignored.join("desc"),
+            "%NAME%\nignored-pkg\n\n%VERSION%\n1-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
+        )
+        .expect("local ignored-pkg desc");
+        fixture
+            .write_sync(
+                "core",
+                &[
+                    ("ignored-pkg", "2-1", ""),
+                    (
+                        "corrupt-pkg",
+                        "1-1",
+                        "%SHA256SUM%\n0000000000000000000000000000000000000000000000000000000000000000\n\n",
+                    ),
+                ],
+            )
+            .expect("write sync with ignored upgrade and corrupt pkg");
+        let mut alpm2 = fixture.open();
+        let cache_dir = fixture.directory.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+        std::fs::write(
+            cache_dir.join("corrupt-pkg-1-1-any.pkg.tar.zst"),
+            b"corrupted-payload",
+        )
+        .expect("write corrupt cached archive");
+        alpm2
+            .set_cachedirs(std::iter::once(cache_dir.to_str().expect("utf8 cache dir")))
+            .expect("set cachedirs");
+        super::configure_package_filters(&mut alpm2, &config).expect("configure filters");
+        super::register_configured_syncdbs(&alpm2, &config).expect("register syncdbs");
+        let refusals2 =
+            std::sync::Arc::new(std::sync::Mutex::new(super::AlpmQuestionRefusals::default()));
+        let _task2 = super::setup_alpm_callbacks(&alpm2, &refusals2);
+
+        let upgrade_guard = super::prepare_alpm_transaction(
+            &mut alpm2,
+            Vec::new(),
+            TransactionKind::SystemUpgrade,
+            &config,
+        )
+        .expect("prepare sysupgrade with ignored-pkg");
+        upgrade_guard
+            .0
+            .trans_prepare()
+            .expect("sysupgrade prepare triggers InstallIgnorepkg");
+        drop(upgrade_guard);
+
+        // Cached corrupt archive with mismatched SHA-256 triggers Question::Corrupted on commit.
+        let corrupt_guard = super::prepare_alpm_transaction(
+            &mut alpm2,
+            vec!["corrupt-pkg".to_owned()],
+            TransactionKind::Install,
+            &config,
+        )
+        .expect("prepare corrupt-pkg");
+        corrupt_guard
+            .0
+            .trans_prepare()
+            .expect("trans_prepare corrupt-pkg");
+        assert!(corrupt_guard.0.trans_commit().is_err());
         assert!(super::question_refusal_error(&refusals).is_none());
     }
 }

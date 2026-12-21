@@ -138,6 +138,35 @@ impl ParallelBuilder {
     }
 
     pub async fn build_packages(&self, jobs: Vec<BuildJob>) -> Result<ParallelBuildSummary> {
+        self.build_packages_with(
+            jobs,
+            crate::core::caps::can_write_pacman_db(),
+            crate::core::sudoloop::can_use_sudoloop(),
+            Self::authorize_parallel_job,
+        )
+        .await
+    }
+
+    fn authorize_parallel_job<'a>(
+        client: &'a AurClient,
+        job: &'a BuildJob,
+    ) -> futures::future::BoxFuture<'a, Result<AuthorizedBuild>> {
+        Box::pin(client.authorize_package_outputs(&job.package, &job.outputs))
+    }
+
+    async fn build_packages_with<A>(
+        &self,
+        jobs: Vec<BuildJob>,
+        can_write_db: bool,
+        can_use_sudoloop: bool,
+        mut authorize: A,
+    ) -> Result<ParallelBuildSummary>
+    where
+        A: for<'a> FnMut(
+            &'a AurClient,
+            &'a BuildJob,
+        ) -> futures::future::BoxFuture<'a, Result<AuthorizedBuild>>,
+    {
         if jobs.is_empty() {
             return Ok(ParallelBuildSummary::default());
         }
@@ -164,15 +193,12 @@ impl ParallelBuilder {
             let job = jobs_by_package
                 .get(package)
                 .with_context(|| format!("Missing build job for package base '{package}'"))?;
-            let authorized = self
-                .client
-                .authorize_package_outputs(&job.package, &job.outputs)
-                .await?;
+            let authorized = authorize(&self.client, job).await?;
             authorized_jobs.insert(package.clone(), authorized);
         }
 
         self.preacquire_if_needed(
-            crate::core::caps::can_write_pacman_db(),
+            can_write_db,
             &jobs_by_package
                 .values()
                 .next()
@@ -181,7 +207,7 @@ impl ParallelBuilder {
         )
         .await?;
 
-        let sudoloop = Self::maybe_start_sudoloop(crate::core::sudoloop::can_use_sudoloop());
+        let sudoloop = Self::maybe_start_sudoloop(can_use_sudoloop);
 
         tracing::info!(
             "Building {} package base(s) in {} parallel wave(s)",
@@ -255,8 +281,14 @@ impl ParallelBuilder {
         }
     }
 
-    fn record_wave_install_success(summary: &mut ParallelBuildSummary, built_jobs: &[&BuildJob]) {
+    fn finish_wave_install(
+        summary: &mut ParallelBuildSummary,
+        built_jobs: &[&BuildJob],
+        install_result: Result<()>,
+    ) -> Result<()> {
+        install_result?;
         summary.record_install(built_jobs, Ok(()));
+        Ok(())
     }
 
     fn validate_unique_jobs(jobs: &[BuildJob]) -> Result<()> {
@@ -437,13 +469,13 @@ impl ParallelBuilder {
                 archive_count,
                 if archive_count == 1 { "" } else { "s" }
             ));
-            AurClient::install_built_packages_with_attended(
+            let install_result = AurClient::install_built_packages_with_attended(
                 &wave_archives,
                 sudoloop.map(Arc::as_ref),
                 self.client.is_attended(),
             )
-            .await?;
-            Self::record_wave_install_success(&mut summary, &built_jobs);
+            .await;
+            Self::finish_wave_install(&mut summary, &built_jobs, install_result)?;
         }
 
         Ok(summary)
@@ -699,13 +731,52 @@ mod tests {
 
         let job = BuildJob::new("demo".to_owned(), Vec::new());
         let mut summary = ParallelBuildSummary::default();
-        ParallelBuilder::record_wave_install_success(&mut summary, &[&job]);
+        ParallelBuilder::finish_wave_install(&mut summary, &[&job], Ok(()))
+            .expect("ok wave install");
         assert_eq!(summary.succeeded_outputs(), &["demo"]);
+        assert!(
+            ParallelBuilder::finish_wave_install(
+                &mut summary,
+                &[&job],
+                Err(anyhow::anyhow!("install failed")),
+            )
+            .is_err()
+        );
 
         let empty_wave = builder
             .execute_build_waves(&[Vec::new()], &HashMap::new(), &mut HashMap::new(), None)
             .await
             .expect("empty wave executes cleanly");
         assert_eq!(empty_wave.succeeded_output_count(), 0);
+
+        let bad_job = BuildJob::new("invalid name!".to_owned(), Vec::new());
+        assert!(
+            ParallelBuilder::authorize_parallel_job(&builder.client, &bad_job)
+                .await
+                .is_err()
+        );
+
+        let empty_result = builder
+            .build_packages_with(
+                Vec::new(),
+                true,
+                false,
+                ParallelBuilder::authorize_parallel_job,
+            )
+            .await
+            .expect("empty jobs");
+        assert_eq!(empty_result.succeeded_output_count(), 0);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let attended_client = Arc::new(AurClient::test_client_in(temp.path().join("aur"), true));
+        let attended_builder = ParallelBuilder::new(attended_client, 1);
+        let one_job = BuildJob::new("missing-parallel-pkg".to_owned(), Vec::new());
+        let wave_summary = attended_builder
+            .build_packages_with(vec![one_job], true, true, |client, job| {
+                Box::pin(client.test_authorized_build(&job.package))
+            })
+            .await
+            .expect("build_packages_with executes through execute_build_waves");
+        assert_eq!(wave_summary.failed_output_count(), 1);
     }
 }

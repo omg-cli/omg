@@ -781,7 +781,12 @@ impl DaemonState {
     }
 
     pub(super) async fn heal_rpm_index_if_changed(&self) -> anyhow::Result<()> {
-        if !self.uses_rpm_catalog() {
+        self.heal_rpm_index_if_changed_with(self.uses_rpm_catalog())
+            .await
+    }
+
+    async fn heal_rpm_index_if_changed_with(&self, uses_rpm: bool) -> anyhow::Result<()> {
+        if !uses_rpm {
             return Ok(());
         }
         if !self.installed_catalog_needs_heal().await? {
@@ -1272,6 +1277,22 @@ mod tests {
         state
             .heal_rpm_index_if_changed()
             .await
-            .expect("unchanged rpm catalog is a no-op");
+            .expect("non-production state skips rpm heal");
+        state
+            .heal_rpm_index_if_changed_with(true)
+            .await
+            .expect("unchanged rpm catalog returns early");
+
+        let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
+        assert!(
+            state
+                .finalize_staged_backends(
+                    Some(SystemBackendAccess::Isolated),
+                    guard,
+                    Err(anyhow::anyhow!("simulated observation mismatch")),
+                )
+                .await
+                .is_err()
+        );
     }
 }

@@ -611,9 +611,13 @@ impl PackageManager for ArchPackageManager {
     }
 
     fn sync(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
-        Box::pin(sync_with(
-            super::parallel_sync::sync_databases_parallel_with_count,
-        ))
+        Box::pin(async move {
+            LAST_SYNCED_REPOS.store(0, std::sync::atomic::Ordering::Relaxed);
+            sync_with_runner(|| {
+                run_privileged_operation("sync", &[], &[], run_parallel_sync_and_record)
+            })
+            .await
+        })
     }
 
     #[inline]
@@ -733,20 +737,26 @@ async fn run_system_upgrade_transaction() -> AnyhowResult<()> {
     run_alpm_transaction(Vec::new(), TransactionKind::SystemUpgrade).await
 }
 
-async fn sync_with<F, Fut>(sync_fn: F) -> AnyhowResult<()>
+static LAST_SYNCED_REPOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+async fn run_parallel_sync_and_record() -> AnyhowResult<()> {
+    record_sync_step(
+        &LAST_SYNCED_REPOS,
+        super::parallel_sync::sync_databases_parallel_with_count,
+    )
+    .await
+}
+
+async fn sync_with_runner<F, Fut>(run_sync: F) -> AnyhowResult<()>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = AnyhowResult<usize>>,
+    Fut: Future<Output = AnyhowResult<()>>,
 {
     let sync_start = std::time::Instant::now();
-    let synced_repos = std::sync::atomic::AtomicUsize::new(0);
-    run_privileged_operation("sync", &[], &[], || {
-        record_sync_step(&synced_repos, sync_fn)
-    })
-    .await?;
+    run_sync().await?;
     finish_sync_step(
         sync_start,
-        synced_repos.load(std::sync::atomic::Ordering::Relaxed),
+        LAST_SYNCED_REPOS.load(std::sync::atomic::Ordering::Relaxed),
     );
     Ok(())
 }
@@ -947,6 +957,7 @@ pub(super) mod tests {
                 ("OMG_PACMAN_LOCAL_DIR", None),
                 ("OMG_PACMAN_SYNC_DIR", None),
                 ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
+                ("PATH", Some(std::ffi::OsStr::new(""))),
             ],
             || {
                 assert!(
@@ -969,33 +980,37 @@ pub(super) mod tests {
                 assert_eq!(changes[1].old_version, None);
                 assert!(runtime.block_on(run_system_upgrade_transaction()).is_err());
 
-                if crate::core::can_write_pacman_db() {
-                    runtime
-                        .block_on(sync_with(|| async { Ok(2) }))
-                        .expect("sync_with succeeds against private db");
+                runtime
+                    .block_on(sync_with_runner(|| async {
+                        LAST_SYNCED_REPOS.store(2, std::sync::atomic::Ordering::Relaxed);
+                        Ok(())
+                    }))
+                    .expect("sync_with_runner succeeds");
 
-                    // Add an orphan + stale db.lck so remove_orphans executes
-                    // collect_orphan_removal_changes and stops at lock check.
-                    let unused = local.join("unused-1.0-1");
-                    std::fs::create_dir_all(&unused).expect("unused orphan dir");
-                    std::fs::write(
-                        unused.join("desc"),
-                        "%NAME%\nunused\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n1\n\n",
-                    )
-                    .expect("unused desc");
-                    std::fs::write(db.join("db.lck"), b"").expect("stale lock");
-                    super::super::clear_alpm_cache();
-                    assert!(runtime.block_on(remove_orphans()).is_err());
+                // Add an orphan + stale db.lck so remove_orphans executes
+                // collect_orphan_removal_changes and fails cleanly under both
+                // root (stale db.lck) and non-root (empty PATH -> no sudo).
+                let unused = local.join("unused-1.0-1");
+                std::fs::create_dir_all(&unused).expect("unused orphan dir");
+                std::fs::write(
+                    unused.join("desc"),
+                    "%NAME%\nunused\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n1\n\n",
+                )
+                .expect("unused desc");
+                std::fs::write(db.join("db.lck"), b"").expect("stale lock");
+                super::super::clear_alpm_cache();
+                assert!(runtime.block_on(remove_orphans()).is_err());
 
-                    // Regular file as db path forces ENOTDIR before any network/host I/O.
-                    let not_a_dir = dir.path().join("db-is-file");
-                    std::fs::write(&not_a_dir, b"x").expect("write marker file");
-                    crate::core::paths::set_test_overrides(Some(root.clone()), Some(not_a_dir));
-                    super::super::clear_alpm_cache();
-                    let manager = ArchPackageManager::new();
-                    assert!(runtime.block_on(manager.update()).is_err());
-                    assert!(runtime.block_on(manager.sync()).is_err());
-                }
+                // Regular file as db path forces ENOTDIR before any network/host I/O
+                // (when root) while empty PATH prevents sudo (when non-root).
+                let not_a_dir = dir.path().join("db-is-file");
+                std::fs::write(&not_a_dir, b"x").expect("write marker file");
+                crate::core::paths::set_test_overrides(Some(root.clone()), Some(not_a_dir));
+                super::super::clear_alpm_cache();
+                assert!(runtime.block_on(run_parallel_sync_and_record()).is_err());
+                let manager = ArchPackageManager::new();
+                assert!(runtime.block_on(manager.update()).is_err());
+                assert!(runtime.block_on(manager.sync()).is_err());
             },
         );
         crate::core::paths::reset_test_overrides();

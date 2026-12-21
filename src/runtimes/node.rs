@@ -3293,6 +3293,19 @@ mod tests {
             client: Box::leak(Box::new(dead_client)),
         };
         assert!(manager.resolve_requested_version("22").await.is_err());
+        let file_dir = dir.path().join("not-a-dir");
+        fs::write(&file_dir, b"x")?;
+        let bad_dir_manager = NodeManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: file_dir,
+            client: manager.client,
+        };
+        assert!(
+            bad_dir_manager
+                .resolve_requested_version("22")
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }

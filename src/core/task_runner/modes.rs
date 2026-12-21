@@ -58,8 +58,7 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
     // Fail fast on invalid task names instead of watching forever for a task
     // that can never pass validation.
     validate_task_name(task_name)?;
-    let current_dir = std::env::current_dir()?;
-    run_task_watch_in(task_name, extra_args, &current_dir, true)
+    run_task_watch_in(task_name, extra_args, &std::env::current_dir()?, true)
 }
 
 fn handle_watch_event(
@@ -122,10 +121,9 @@ fn run_task_watch_in(
     // to the project root are dropped, and notifications coalesce into a single
     // pending trigger so slow jobs cannot accumulate unbounded event queues.
     let (tx, rx) = sync_channel::<()>(1);
-    let mut watcher = RecommendedWatcher::new(
-        move |res| handle_watch_event(&watch_root, &tx, res),
-        Config::default().with_poll_interval(Duration::from_millis(500)),
-    )?;
+    let config = Config::default().with_poll_interval(Duration::from_millis(500));
+    let mut watcher =
+        RecommendedWatcher::new(move |res| handle_watch_event(&watch_root, &tx, res), config)?;
 
     // Watch conventional source directories. Only when none exist do we fall
     // back to the project root (with the noise filter above as protection).
@@ -286,6 +284,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    #[serial_test::serial]
     fn watch_setup_covers_source_subdir_root_fallback_and_rerun() {
         let root_only = TempDir::new().expect("root tempdir");
         run_task_watch_in("omg-missing-watch-task", &[], root_only.path(), false)
@@ -323,6 +322,17 @@ mod tests {
         );
         drop(tx);
         drain_watch_events(&rx, Duration::from_millis(1), "omg-missing-watch-task", &[]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let original = std::env::current_dir().expect("orig cwd");
+            let deleted = TempDir::new().expect("deleted cwd");
+            let deleted_path = deleted.path().to_path_buf();
+            std::env::set_current_dir(&deleted_path).expect("chdir");
+            drop(deleted);
+            assert!(run_task_watch("build", &[]).is_err());
+            std::env::set_current_dir(&original).expect("restore cwd");
+        }
     }
 
     #[tokio::test]

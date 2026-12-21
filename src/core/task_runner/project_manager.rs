@@ -1291,6 +1291,16 @@ mod tests {
                     execute_with_scanner("pnpm", &review_cmd, &pnpm_proj, || Ok(()), &CleanScanner)
                         .expect("reviewed pnpm execute ok")
                 );
+                assert!(
+                    execute_with_scanner(
+                        "pnpm",
+                        &review_cmd,
+                        &pnpm_proj,
+                        || anyhow::bail!("runtime check failed"),
+                        &CleanScanner,
+                    )
+                    .is_err()
+                );
             },
         );
     }

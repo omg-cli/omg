@@ -56,13 +56,15 @@ fn safe_read_file(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|error| invalid_pkgbuild_data(error.to_string()))
 }
 
+#[cfg(test)]
 #[inline]
 fn record_substitution_scan(bytes: usize) {
-    #[cfg(test)]
     tests::SUBSTITUTION_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
-    #[cfg(not(test))]
-    let _ = bytes;
 }
+
+#[cfg(not(test))]
+#[inline]
+const fn record_substitution_scan(_: usize) {}
 
 #[derive(Debug, Clone)]
 pub struct PkgBuild {

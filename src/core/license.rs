@@ -740,24 +740,28 @@ fn redact_key(key: &str) -> String {
 static VALIDATE_LICENSE_ENDPOINT_OVERRIDE: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
 
+fn validate_license_endpoint() -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    {
+        let overridden = VALIDATE_LICENSE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(overridden) = overridden {
+            return std::borrow::Cow::Owned(overridden);
+        }
+    }
+    std::borrow::Cow::Borrowed(super::service_api::VALIDATE_LICENSE)
+}
+
 /// Validate a license key with optional user info for team identification
 pub async fn validate_license_with_user(
     key: &str,
     user_name: Option<&str>,
     user_email: Option<&str>,
 ) -> Result<LicenseResponse> {
-    #[cfg(test)]
-    let endpoint = VALIDATE_LICENSE_ENDPOINT_OVERRIDE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    #[cfg(test)]
-    let endpoint = endpoint
-        .as_deref()
-        .unwrap_or(super::service_api::VALIDATE_LICENSE);
-    #[cfg(not(test))]
-    let endpoint = super::service_api::VALIDATE_LICENSE;
-    validate_license_at(endpoint, key, user_name, user_email).await
+    let endpoint = validate_license_endpoint();
+    validate_license_at(&endpoint, key, user_name, user_email).await
 }
 
 async fn validate_license_at(

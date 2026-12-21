@@ -53,11 +53,17 @@ fn log_writer_spawn_error(error: &io::Error) {
     tracing::error!("Failed to start audit writer thread: {error}");
 }
 
+fn handle_spawn_result<T>(result: io::Result<T>) {
+    if let Err(error) = result {
+        log_writer_spawn_error(&error);
+    }
+}
+
 fn audit_queue() -> &'static std::sync::mpsc::SyncSender<AuditQueueMessage> {
     AUDIT_QUEUE.get_or_init(|| {
         let (sender, receiver) =
             std::sync::mpsc::sync_channel::<AuditQueueMessage>(AUDIT_QUEUE_CAPACITY);
-        if let Err(error) = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("omg-audit-writer".to_string())
             .spawn(move || {
                 while let Ok(message) = receiver.recv() {
@@ -73,10 +79,8 @@ fn audit_queue() -> &'static std::sync::mpsc::SyncSender<AuditQueueMessage> {
                         }
                     }
                 }
-            })
-        {
-            log_writer_spawn_error(&error);
-        }
+            });
+        handle_spawn_result(spawned);
         sender
     })
 }
@@ -110,11 +114,12 @@ pub(super) fn recover_audit_logger(log_path: &Path) -> Result<AuditLogger, Audit
                 mark_audit_incomplete_at(&marker)?;
                 let quarantined = quarantine_corrupt_audit_log(log_path)?;
                 sync_audit_directory(parent)?;
-                let logger = AuditLogger::new_in_with_limits_unlocked(
+                let fresh = AuditLogger::new_in_with_limits_unlocked(
                     log_path,
                     DEFAULT_MAX_AUDIT_BYTES,
                     DEFAULT_AUDIT_ARCHIVES,
-                )?;
+                );
+                let logger = fresh?;
                 let path = tracing_safe_audit_text(&quarantined.display().to_string());
                 tracing::warn!(
                     "Audit log was corrupt; quarantined to {path} and started fresh log"
@@ -158,6 +163,20 @@ fn handle_poisoned_logger(
     tracing::error!("Audit logger state is poisoned; dropping event {event} for {safe_resource}");
 }
 
+fn lock_or_handle_poison<'a>(
+    mutex: &'a std::sync::Mutex<Option<AuditLogger>>,
+    event: AuditEventType,
+    safe_resource: &str,
+    mark_incomplete: impl FnOnce(),
+) -> Option<std::sync::MutexGuard<'a, Option<AuditLogger>>> {
+    if let Ok(guard) = mutex.lock() {
+        Some(guard)
+    } else {
+        handle_poisoned_logger(event, safe_resource, mark_incomplete);
+        None
+    }
+}
+
 /// Persist one event through the global audit logger.
 ///
 /// The global is lazily created on first use: daemon code paths call this
@@ -170,8 +189,9 @@ pub(super) fn record_global(
     description: &str,
 ) {
     let safe_resource = tracing_safe_audit_text(&bounded_audit_field(resource));
-    let Ok(mut guard) = AUDIT_LOGGER.lock() else {
-        handle_poisoned_logger(event, &safe_resource, mark_audit_incomplete);
+    let Some(mut guard) =
+        lock_or_handle_poison(&AUDIT_LOGGER, event, &safe_resource, mark_audit_incomplete)
+    else {
         return;
     };
     let logger = if let Some(logger) = guard.as_mut() {
@@ -414,9 +434,19 @@ mod queue_coverage_tests {
             assert!(recover_audit_logger(&link).is_err());
         }
 
-        log_writer_spawn_error(&io::Error::other("spawn"));
+        handle_spawn_result::<()>(Err(io::Error::other("spawn")));
+        let poisoned = std::sync::Mutex::new(None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock().expect("lock");
+            panic!("poison local mutex");
+        }));
         let mut marked = false;
-        handle_poisoned_logger(AuditEventType::SecurityAudit, "res", || marked = true);
+        assert!(
+            lock_or_handle_poison(&poisoned, AuditEventType::SecurityAudit, "res", || {
+                marked = true;
+            })
+            .is_none()
+        );
         assert!(marked);
         let mut drain_marked = false;
         let drain_err = finish_drain_join(Err(io::Error::other("join")), || drain_marked = true);

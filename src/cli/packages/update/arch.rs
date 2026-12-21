@@ -175,6 +175,25 @@ async fn list_updates_blocking() -> Result<Vec<UpdateInfo>> {
         .context("Update listing task failed")?
 }
 
+async fn run_sysupgrade_with<FL, FE>(
+    history: &crate::core::history::HistoryManager,
+    list_updates: FL,
+    execute_upgrade: FE,
+) -> anyhow::Result<()>
+where
+    FL: std::future::Future<Output = Result<Vec<UpdateInfo>>>,
+    FE: std::future::Future<Output = Result<()>>,
+{
+    let updates = list_updates.await?;
+    let changes = history_changes(updates);
+    let result = execute_upgrade.await;
+    history.finish_operation(
+        crate::core::history::TransactionType::Update,
+        changes,
+        result,
+    )
+}
+
 /// Execute a full system upgrade and record it in history.
 ///
 /// Used by the privileged arms of `update --fast` / `--turbo`: previously
@@ -182,23 +201,18 @@ async fn list_updates_blocking() -> Result<Vec<UpdateInfo>> {
 /// success without upgrading anything.
 async fn run_sysupgrade() -> anyhow::Result<()> {
     let history = crate::core::history::HistoryManager::new()?;
-    let updates = list_updates_blocking().await?;
-    let changes = history_changes(updates);
-    let result = tokio::task::spawn_blocking(|| {
-        crate::package_managers::execute_transaction(
-            Vec::new(),
-            crate::package_managers::TransactionKind::SystemUpgrade,
-            None,
-        )
+    run_sysupgrade_with(&history, list_updates_blocking(), async {
+        tokio::task::spawn_blocking(|| {
+            crate::package_managers::execute_transaction(
+                Vec::new(),
+                crate::package_managers::TransactionKind::SystemUpgrade,
+                None,
+            )
+        })
+        .await
+        .context("System upgrade task failed")?
     })
     .await
-    .context("System upgrade task failed")?;
-
-    history.finish_operation(
-        crate::core::history::TransactionType::Update,
-        changes,
-        result,
-    )
 }
 
 pub async fn update_turbo() -> Result<()> {
@@ -333,6 +347,34 @@ pub(super) async fn update_omarchy_aur(yes: bool, attended: bool) -> Result<()> 
         AurUpdateMode::Omarchy { attended },
     )
     .await
+}
+
+async fn refresh_aur_history_versions_blocking(
+    mut installed: Vec<PackageChange>,
+) -> Result<Vec<PackageChange>> {
+    tokio::task::spawn_blocking(move || {
+        refresh_aur_history_versions(&mut installed);
+        installed
+    })
+    .await
+    .context("AUR history version refresh task failed")
+}
+
+fn record_update_wave(
+    history: &crate::core::history::HistoryManager,
+    changes: Vec<PackageChange>,
+    result: Result<()>,
+    installed_count: usize,
+) -> Result<()> {
+    if let Err(error) = history.finish_operation(
+        crate::core::history::TransactionType::Update,
+        changes,
+        result,
+    ) {
+        crate::core::usage::track_update_result(installed_count, false);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn print_no_updates_notice(policy_skipped: usize, aur_check_incomplete: bool, dry_run: bool) {
@@ -614,21 +656,14 @@ async fn update_packages(
 
     let history = crate::core::history::HistoryManager::new()?;
     let (official_updates, mut aur_updates) = update_history(all_updates, official_count);
-    let record = |changes, result| {
-        history.finish_operation(
-            crate::core::history::TransactionType::Update,
-            changes,
-            result,
-        )
-    };
     let mut installed_count = 0;
 
     if !official_updates.is_empty() {
         let result = apply_official_updates(
             official_count,
             needs_deferred_sync,
-            crate::package_managers::arch::run_privileged_operation("update", &[], &[], || async {
-                Ok(())
+            crate::package_managers::arch::run_privileged_operation("update", &[], &[], || {
+                std::future::ready(Ok(()))
             }),
             pm.update(),
         )
@@ -636,13 +671,17 @@ async fn update_packages(
         if result.is_ok() {
             installed_count += official_count;
         }
-        if let Err(error) = record(official_updates, result) {
-            crate::core::usage::track_update_result(installed_count, false);
-            return Err(error);
-        }
+        record_update_wave(&history, official_updates, result, installed_count)?;
     }
 
     if !aur_updates.is_empty() {
+        let record = |changes, result| {
+            history.finish_operation(
+                crate::core::history::TransactionType::Update,
+                changes,
+                result,
+            )
+        };
         let operation_result: Result<()> = async {
             use crate::package_managers::aur::{BuildJob, ParallelBuilder};
             use std::sync::Arc;
@@ -679,14 +718,9 @@ async fn update_packages(
 
             let build_summary = builder.build_packages(jobs).await?;
             installed_count += build_summary.succeeded_output_count();
-            let mut installed =
+            let installed =
                 take_installed_outputs(&mut aur_updates, build_summary.succeeded_outputs());
-            let installed = tokio::task::spawn_blocking(move || {
-                refresh_aur_history_versions(&mut installed);
-                installed
-            })
-            .await
-            .context("AUR history version refresh task failed")?;
+            let installed = refresh_aur_history_versions_blocking(installed).await?;
             let failures: Vec<(&str, &anyhow::Error)> = build_summary.failures().collect();
             finalize_aur_build_outputs(
                 &mut aur_updates,
@@ -698,10 +732,7 @@ async fn update_packages(
             )
         }
         .await;
-        if let Err(error) = record(aur_updates, operation_result) {
-            crate::core::usage::track_update_result(installed_count, false);
-            return Err(error);
-        }
+        record_update_wave(&history, aur_updates, operation_result, installed_count)?;
     }
     print_update_completion(installed_count, policy_skipped, aur_check_incomplete);
     Ok(())
@@ -889,7 +920,22 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn mock_arch_update_dry_run_and_check_only_cover_summary_paths() {
+        struct RestoreAlpm;
+        impl Drop for RestoreAlpm {
+            fn drop(&mut self) {
+                crate::core::paths::reset_test_overrides();
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+            }
+        }
+
         let dir = tempfile::tempdir().expect("mock update fixture");
+        let root = dir.path().join("root");
+        let db = dir.path().join("db");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&db).expect("db");
+        let _restore = RestoreAlpm;
+        crate::core::paths::set_test_overrides(Some(root), Some(db));
+
         let manager = crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path());
         manager
             .set_installed_version("git", "1.0.0")
@@ -917,6 +963,9 @@ mod tests {
                     update(true, true, false, true, false)
                         .await
                         .expect("check-only update");
+                    update(false, true, false, true, false)
+                        .await
+                        .expect("direct mock update applies cleanly");
                 });
             },
         );
@@ -970,6 +1019,36 @@ mod tests {
         let installed_partial = aur_partial.clone();
         let build_err = anyhow::anyhow!("makepkg failed");
         let skipped = vec!["paru-dep".to_owned()];
+
+        let hist_dir = tempfile::tempdir().expect("history tempdir");
+        let history =
+            crate::core::history::HistoryManager::new_in(hist_dir.path().join("history.json"))
+                .expect("history manager");
+        run_sysupgrade_with(
+            &history,
+            std::future::ready(Ok(vec![update_info("linux", "core")])),
+            std::future::ready(Ok(())),
+        )
+        .await
+        .expect("sysupgrade helper succeeds");
+        record_update_wave(&history, Vec::new(), Ok(()), 0).expect("wave ok");
+        assert!(record_update_wave(&history, Vec::new(), Err(anyhow::anyhow!("fail")), 0).is_err());
+        let refreshed = refresh_aur_history_versions_blocking(Vec::new())
+            .await
+            .expect("empty refresh");
+        assert!(refreshed.is_empty());
+
+        assert!(
+            finalize_aur_build_outputs(
+                &mut aur_partial,
+                Vec::new(),
+                0,
+                &[("broken-aur", &build_err)],
+                &skipped,
+                &record_ok,
+            )
+            .is_err()
+        );
         assert!(
             finalize_aur_build_outputs(
                 &mut aur_partial,

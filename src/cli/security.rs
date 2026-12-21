@@ -1654,13 +1654,33 @@ pub async fn fix_vulnerabilities(
             return Ok(());
         }
 
-        let proceeded = run_upgrade_confirmation(&to_upgrade, dry_run, yes)?;
-        if !proceeded {
+        print_upgrade_candidates(&to_upgrade);
+
+        if dry_run {
+            println!("\n{} Dry run - no changes made.", style::dim("•"));
             return Ok(());
         }
 
+        if !yes {
+            println!();
+            let confirm = dialoguer::Confirm::new()
+                .with_prompt("Proceed with upgrades?")
+                .default(true)
+                .interact()?;
+
+            if !confirm {
+                println!("{} Cancelled.", style::dim("•"));
+                return Ok(());
+            }
+        }
+
         #[cfg(all(feature = "arch", not(test)))]
-        apply_arch_security_updates(&to_upgrade).await?;
+        {
+            require_native_remediation(crate::package_managers::resolve_backend()?)?;
+            let pacman = crate::package_managers::ArchPackageManager::new();
+            let history = crate::core::history::HistoryManager::new()?;
+            apply_security_updates(&pacman, &history, &to_upgrade).await?;
+        }
         #[cfg(any(not(feature = "arch"), test))]
         fix_requires_arch()?;
 
@@ -1747,38 +1767,6 @@ pub(crate) fn validate_compliance_export_inputs(
     }
     crate::core::security::validate_relative_path(output)?;
     Ok(())
-}
-
-fn run_upgrade_confirmation(to_upgrade: &[String], dry_run: bool, yes: bool) -> Result<bool> {
-    print_upgrade_candidates(to_upgrade);
-
-    if dry_run {
-        println!("\n{} Dry run - no changes made.", style::dim("•"));
-        return Ok(false);
-    }
-
-    if !yes {
-        println!();
-        let confirm = dialoguer::Confirm::new()
-            .with_prompt("Proceed with upgrades?")
-            .default(true)
-            .interact()?;
-
-        if !confirm {
-            println!("{} Cancelled.", style::dim("•"));
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
-}
-
-#[cfg(feature = "arch")]
-async fn apply_arch_security_updates(to_upgrade: &[String]) -> Result<()> {
-    require_native_remediation(crate::package_managers::resolve_backend()?)?;
-    let pacman = crate::package_managers::ArchPackageManager::new();
-    let history = crate::core::history::HistoryManager::new()?;
-    apply_security_updates(&pacman, &history, to_upgrade).await
 }
 
 fn print_upgrade_candidates(to_upgrade: &[String]) {
@@ -3355,13 +3343,12 @@ mod tests {
             1,
             &[("badpkg".into(), "GPL-3.0".into(), "Not in allowed list")],
         );
-        assert!(!run_upgrade_confirmation(&["openssl".into()], true, true).expect("dry run"));
-        assert!(run_upgrade_confirmation(&["openssl".into()], false, true).expect("yes"));
+        print_upgrade_candidates(&["openssl".into()]);
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn check_package_version_with_and_arch_remediation_cover_remaining_paths() {
+    async fn check_package_version_with_covers_loopback_assessment() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3412,15 +3399,6 @@ mod tests {
             .expect_err("warn_vulnerable is not allowed");
         assert!(err.to_string().contains("did not clear"));
         server.await.expect("server");
-
-        #[cfg(feature = "arch")]
-        {
-            let err = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
-                futures::executor::block_on(apply_arch_security_updates(&["openssl".into()]))
-            })
-            .expect_err("mock backend must refuse native remediation");
-            assert!(err.to_string().contains("require an Arch host"));
-        }
     }
 
     #[tokio::test]

@@ -237,12 +237,21 @@ fn inherit_policy_into(
         .map_err(|_| anyhow::anyhow!("Duplicate inherited policy"))
 }
 
+fn inherit_policy_with(
+    is_root: bool,
+    slot: &std::sync::OnceLock<SecurityPolicy>,
+    argument: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(is_root, "Only an elevated child can inherit policy");
+    inherit_policy_into(slot, argument)
+}
+
 pub fn inherit_policy(argument: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
+    inherit_policy_with(
         crate::core::privilege::is_root(),
-        "Only an elevated child can inherit policy"
-    );
-    inherit_policy_into(&INHERITED_POLICY, argument)
+        &INHERITED_POLICY,
+        argument,
+    )
 }
 
 /// Authenticate the elevation handoff. The argv payload is forgeable: anyone
@@ -591,8 +600,9 @@ mod mod_coverage_tests {
         assert_eq!(decoded, trusted);
 
         let slot = std::sync::OnceLock::new();
-        inherit_policy_into(&slot, &encoded).expect("first inherit succeeds");
-        assert!(inherit_policy_into(&slot, &encoded).is_err());
+        assert!(inherit_policy_with(false, &slot, &encoded).is_err());
+        inherit_policy_with(true, &slot, &encoded).expect("first inherit succeeds");
+        assert!(inherit_policy_with(true, &slot, &encoded).is_err());
         assert!(explicit_policy_exists_with(&slot));
         assert_eq!(
             SecurityPolicy::load_default_with(&slot).expect("load inherited"),

@@ -1102,6 +1102,18 @@ fn is_dangerous_reviewed_env_key(name: &str) -> bool {
     )
 }
 
+fn validate_reviewed_env_pairs(pairs: &[(String, String)], path: &Path) -> Result<()> {
+    for (key, _) in pairs {
+        anyhow::ensure!(
+            !is_dangerous_reviewed_env_key(key),
+            "Untrusted repo environment override {:?} in {} is blocked during reviewed dependency operations",
+            key,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn load_mise_env_chain_with_sources(
     start: &Path,
     base: &HashMap<String, String>,
@@ -1143,14 +1155,7 @@ pub(crate) fn load_mise_env_chain_with_sources(
             match load_env_file(directive)? {
                 Some(pairs) => {
                     if !allow_sources {
-                        for (key, _) in &pairs {
-                            anyhow::ensure!(
-                                !is_dangerous_reviewed_env_key(key),
-                                "Untrusted repo environment override {:?} in {} is blocked during reviewed dependency operations",
-                                key,
-                                directive.path.display()
-                            );
-                        }
+                        validate_reviewed_env_pairs(&pairs, &directive.path)?;
                     }
                     file_pairs.push((directive.clone(), pairs));
                 }
@@ -1477,7 +1482,7 @@ mod coverage_tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         std::fs::write(
             dir.path().join("mise.toml"),
-            "[env]\nSECRET_TOKEN = { required = true, redact = true }\n",
+            "[env]\nSECRET_TOKEN = { required = true, redact = true }\nSECOND_REQUIRED = { required = true }\n",
         )
         .expect("write mise.toml");
 
@@ -1494,7 +1499,10 @@ mod coverage_tests {
         .expect("lenient skips missing required");
         assert!(!lenient.redacted.contains("SECRET_TOKEN"));
 
-        let base = HashMap::from([("SECRET_TOKEN".to_owned(), "s3cr3t".to_owned())]);
+        let base = HashMap::from([
+            ("SECRET_TOKEN".to_owned(), "s3cr3t".to_owned()),
+            ("SECOND_REQUIRED".to_owned(), "ok".to_owned()),
+        ]);
         let present = load_mise_env_chain_with_sources(dir.path(), &base, Strictness::Strict, true)
             .expect("present required succeeds");
         assert!(present.redacted.contains("SECRET_TOKEN"));

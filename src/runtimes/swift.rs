@@ -383,6 +383,13 @@ impl SwiftManager {
         Ok(self.keyring_path.clone())
     }
 
+    async fn confirm_install_version(&self, version: &str, version_confirmed: bool) -> Result<()> {
+        if !version_confirmed {
+            self.ensure_known_version(version).await?;
+        }
+        Ok(())
+    }
+
     /// Install the Swift toolchain from an official Swift.org tarball after
     /// fail-closed GPG verification.
     pub async fn install(&self, version: &str) -> Result<()> {
@@ -430,9 +437,8 @@ impl SwiftManager {
             style::caution(&version)
         );
 
-        if !version_confirmed {
-            self.ensure_known_version(&version).await?;
-        }
+        self.confirm_install_version(&version, version_confirmed)
+            .await?;
 
         let url = tarball_url(&version, &ubuntu, arch_suffix);
         let sig_url = format!("{url}.sig");
@@ -1306,11 +1312,20 @@ mod tests {
             .expect("prepare swift fixture");
         let keyring_path = dir.path().join("cached-keys.asc");
         fs::write(&keyring_path, b"not-a-valid-keyring").expect("write cached keyring");
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+                br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
+            )],
+        )
+        .await
+        .expect("swift api fixture");
         let manager = SwiftManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
             keyring_path,
-            client: download_client(),
+            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
         };
         // Already-installed fast path activates cleanly with zero network.
         manager
@@ -1324,5 +1339,14 @@ mod tests {
                 .await
                 .is_err()
         );
+        manager
+            .confirm_install_version("6.2.0", true)
+            .await
+            .expect("confirmed version skips remote check");
+        manager
+            .confirm_install_version("6.2.0", false)
+            .await
+            .expect("unconfirmed version verifies against upstream releases");
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
     }
 }

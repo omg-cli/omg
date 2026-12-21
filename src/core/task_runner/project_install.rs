@@ -351,6 +351,16 @@ fn review_with_source(
 }
 
 impl ReviewedProject {
+    #[cfg(test)]
+    pub(super) fn test_stub() -> Self {
+        Self {
+            manager: "npm",
+            locks: &["package-lock.json"],
+            digest: String::new(),
+            clean_env: true,
+        }
+    }
+
     pub(super) fn report_changes(&self, root: &Path) {
         if let Err(error) = self.audit_changed_lock(root) {
             crate::cli::ui::print_warning(format!(

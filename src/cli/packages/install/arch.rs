@@ -101,12 +101,11 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
                 return Err(error);
             };
             // The failed ALPM transaction was atomic. Retry only its siblings.
-            let pm_for_retry = std::sync::Arc::clone(&pm);
             retry_official_siblings_and_handle_missing(
+                &pm,
                 &mut recorded_official,
                 &name,
-                |siblings| async move { pm_for_retry.install(&siblings).await },
-                || handle_missing_package(name.clone(), error, yes, replacement_hops),
+                handle_missing_package(name.clone(), error, yes, replacement_hops),
             )
             .await?;
         }
@@ -565,21 +564,20 @@ fn record_aur_history(
     HistoryManager::new()?.finish_operation(TransactionType::Install, vec![change], outcome)
 }
 
-async fn retry_official_siblings_and_handle_missing<F1, F2>(
+async fn retry_official_siblings_and_handle_missing<F>(
+    pm: &std::sync::Arc<dyn crate::package_managers::PackageManager>,
     recorded_official: &mut Vec<String>,
     missing_name: &str,
-    install_siblings: impl FnOnce(Vec<String>) -> F1 + Send,
-    handle_missing: impl FnOnce() -> F2 + Send,
+    handle_missing: F,
 ) -> Result<()>
 where
-    F1: std::future::Future<Output = Result<()>> + Send,
-    F2: std::future::Future<Output = Result<()>> + Send,
+    F: std::future::Future<Output = Result<()>> + Send,
 {
     *recorded_official = packages_excluding(recorded_official, &[missing_name.to_owned()]);
     if !recorded_official.is_empty() {
-        install_siblings(recorded_official.clone()).await?;
+        pm.install(recorded_official).await?;
     }
-    handle_missing().await
+    handle_missing.await
 }
 fn installed_package_version(name: &str) -> Option<String> {
     crate::package_managers::get_local_package(name)
@@ -604,30 +602,29 @@ mod tests {
 
     #[tokio::test]
     async fn retry_official_siblings_excludes_missing_and_retries_remaining() {
-        async fn ok_siblings(_: Vec<String>) -> Result<()> {
-            Ok(())
-        }
-        async fn ok_missing() -> Result<()> {
-            Ok(())
-        }
+        let dir = tempfile::tempdir().expect("mock dir");
+        let pm: std::sync::Arc<dyn crate::package_managers::PackageManager> = std::sync::Arc::new(
+            crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path()),
+        );
 
         let mut recorded = vec!["git".to_owned(), "missing-pkg".to_owned()];
         retry_official_siblings_and_handle_missing(
+            &pm,
             &mut recorded,
             "missing-pkg",
-            ok_siblings,
-            ok_missing,
+            std::future::ready(Ok(())),
         )
         .await
         .expect("sibling retry succeeds");
         assert_eq!(recorded, ["git"]);
+        assert!(pm.is_installed("git").await.expect("installed check"));
 
         let mut single = vec!["only-missing".to_owned()];
         retry_official_siblings_and_handle_missing(
+            &pm,
             &mut single,
             "only-missing",
-            ok_siblings,
-            ok_missing,
+            std::future::ready(Ok(())),
         )
         .await
         .expect("empty sibling list skips reinstall");

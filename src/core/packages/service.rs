@@ -393,18 +393,22 @@ impl PackageService {
             self.backend.update().await?;
 
             #[cfg(feature = "arch")]
-            if let Some(aur) = &self.aur_client {
-                // Never introduce new targets by refreshing after admission.
-                install_aur_updates_with(&changes[native_count..], |name| async move {
-                    aur.install(&name).await
-                })
-                .await?;
-            }
+            self.apply_aur_updates(&changes[native_count..]).await?;
             Ok(())
         }
         .await;
 
         self.finish_transaction(TransactionType::Update, changes, result)
+    }
+
+    #[cfg(feature = "arch")]
+    async fn apply_aur_updates(&self, updates: &[PackageChange]) -> Result<()> {
+        if let Some(aur) = &self.aur_client {
+            // Never introduce new targets by refreshing after admission.
+            install_aur_updates_with(updates, |name| async move { aur.install(&name).await })
+                .await?;
+        }
+        Ok(())
     }
 
     fn finish_transaction(
@@ -1373,5 +1377,24 @@ mod tests {
         .await
         .expect_err("AUR install failure must propagate");
         assert!(err.to_string().contains("aur install failed"));
+
+        // Exercise `PackageService::apply_aur_updates` with a real `AurClient`
+        // and an invalid package name (fails validation before any network/build).
+        let backend = Arc::new(crate::core::testing::TestPackageManager::new());
+        let service = PackageService {
+            backend,
+            policy: SecurityPolicy::default(),
+            vulnerability_source: Arc::new(VulnerabilityScanner::new()),
+            history: None,
+            aur_client: Some(crate::package_managers::AurClient::new().expect("aur client")),
+        };
+        let bad = vec![PackageChange {
+            architecture: None,
+            name: "../invalid".to_owned(),
+            old_version: None,
+            new_version: Some("1.0-1".to_owned()),
+            source: "aur".to_owned(),
+        }];
+        assert!(service.apply_aur_updates(&bad).await.is_err());
     }
 }

@@ -254,10 +254,10 @@ impl RustManager {
         Self::reject_invalid_toolchain_path(&version_dir)?;
         if is_valid_version_dir(&version_dir) {
             print_already_installed("Rust", &toolchain.name());
-            return self.activate_toolchain(&toolchain, &mutation_lock);
+        } else {
+            self.install_with_profile(&toolchain, "default", &[], &[], &mutation_lock)
+                .await?;
         }
-        self.install_with_profile(&toolchain, "default", &[], &[], &mutation_lock)
-            .await?;
         self.activate_toolchain(&toolchain, &mutation_lock)
     }
 
@@ -3014,13 +3014,13 @@ version = "1.80.0 (2024-07-25)"
             },
         )
         .expect("write metadata");
-        super::super::security::fixture_bind_candidate(
+        super::super::security::fixture_prepare(
             "rust",
             &toolchain.name(),
             &version_dir,
             &version_dir,
         )
-        .expect("bind base");
+        .expect("prepare base");
         assert!(
             manager
                 .apply_incremental_from_manifest(
@@ -3080,7 +3080,9 @@ version = "1.80.0 (2024-07-25)"
                 });
                 let base = format!("http://{addr}/dist");
                 let missing_sig = manager.fetch_manifest_from(&base, "1.93.1", None).await;
-                let invalid_sig = manager.fetch_manifest_from(&base, "1.93.1", None).await;
+                let invalid_sig = manager
+                    .fetch_manifest_from(&base, "1.93.1", Some("2025-01-15"))
+                    .await;
                 server.await.expect("manifest server");
                 Ok::<_, anyhow::Error>((missing_sig, invalid_sig))
             })

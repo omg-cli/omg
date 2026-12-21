@@ -584,18 +584,32 @@ impl TaskDetector {
 
     pub fn resolve(&self, task_name: &str, using: Option<&str>, all: bool) -> Result<Vec<Task>> {
         self.resolve_with_selector(task_name, using, all, |items| {
-            if !console::user_attended() {
-                anyhow::bail!(
-                    "Task '{task_name}' exists in multiple ecosystems; rerun with --using <ecosystem>"
-                );
-            }
-            Select::with_theme(&ColorfulTheme::default())
-                .with_prompt("Which one did you mean?")
-                .items(items)
-                .default(0)
-                .interact()
-                .map_err(anyhow::Error::from)
+            Self::select_task_with(
+                task_name,
+                items,
+                console::user_attended(),
+                &console::Term::stderr(),
+            )
         })
+    }
+
+    fn select_task_with(
+        task_name: &str,
+        items: &[String],
+        attended: bool,
+        term: &console::Term,
+    ) -> Result<usize> {
+        if !attended {
+            anyhow::bail!(
+                "Task '{task_name}' exists in multiple ecosystems; rerun with --using <ecosystem>"
+            );
+        }
+        Select::with_theme(&ColorfulTheme::default())
+            .with_prompt("Which one did you mean?")
+            .items(items)
+            .default(0)
+            .interact_on(term)
+            .map_err(anyhow::Error::from)
     }
 
     fn resolve_with_selector(
@@ -793,6 +807,15 @@ mod tests {
             .expect_err("equal-priority ambiguity must fail in non-TTY");
         assert!(ambiguous.to_string().contains("multiple ecosystems"));
 
+        assert!(
+            TaskDetector::select_task_with(
+                "dev",
+                &["npm".to_string(), "deno".to_string()],
+                true,
+                &console::Term::buffered_stderr(),
+            )
+            .is_err()
+        );
         let chosen = detector
             .resolve_with_selector("dev", None, false, |_| Ok(1))
             .expect("injected selector picks second match");

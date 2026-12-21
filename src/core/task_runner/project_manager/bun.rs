@@ -13,6 +13,20 @@ pub(super) fn plan(args: &[String], root: &Path) -> Result<Plan> {
     build_plan(args, migrate_binary)
 }
 
+fn check_bunfig_dirs(home: Option<&Path>, xdg: Option<&Path>) -> Result<()> {
+    if let Some(home) = home {
+        check_bunfig(&home.join(".bunfig.toml"))?;
+        check_bunfig(&home.join(".config/bunfig.toml"))?;
+        check_bunfig(&home.join(".config/bun/bunfig.toml"))?;
+    }
+    if let Some(xdg) = xdg {
+        check_bunfig(&xdg.join(".bunfig.toml"))?;
+        check_bunfig(&xdg.join("bunfig.toml"))?;
+        check_bunfig(&xdg.join("bun/bunfig.toml"))?;
+    }
+    Ok(())
+}
+
 fn check_configuration(root: &Path) -> Result<()> {
     for directory in root.ancestors() {
         check_bunfig(&directory.join("bunfig.toml"))?;
@@ -34,17 +48,9 @@ fn check_configuration(root: &Path) -> Result<()> {
             );
         }
     }
-    if let Some(home) = std::env::home_dir() {
-        check_bunfig(&home.join(".bunfig.toml"))?;
-        check_bunfig(&home.join(".config/bunfig.toml"))?;
-        check_bunfig(&home.join(".config/bun/bunfig.toml"))?;
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from) {
-        check_bunfig(&xdg.join(".bunfig.toml"))?;
-        check_bunfig(&xdg.join("bunfig.toml"))?;
-        check_bunfig(&xdg.join("bun/bunfig.toml"))?;
-    }
-    Ok(())
+    let home = std::env::home_dir();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    check_bunfig_dirs(home.as_deref(), xdg.as_deref())
 }
 
 fn lockfile_present(path: &Path) -> Result<bool> {
@@ -334,9 +340,7 @@ mod tests {
                 std::fs::remove_file(root.join(".env")).expect("rm dotenv");
             },
         );
-        temp_env::with_vars([("HOME", None::<&str>), ("XDG_CONFIG_HOME", None)], || {
-            check_configuration(&root).expect("no home or xdg");
-        });
+        check_bunfig_dirs(None, None).expect("no home or xdg");
 
         // Non-regular lockfile directory fails closed.
         std::fs::create_dir(root.join("bun.lock")).expect("lock dir");

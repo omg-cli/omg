@@ -294,23 +294,21 @@ fn execute_process(
     )
 }
 
-fn ensure_rust_toolchain_with(
+fn rust_toolchain_needs_install(
     status: &crate::runtimes::rust::RustToolchainStatus,
     confirm: impl FnOnce(&str) -> Result<bool>,
-    install: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     if status.needs_install
         || !status.missing_components.is_empty()
         || !status.missing_targets.is_empty()
     {
         let prompt = format!("Rust toolchain '{}' is missing. Install now?", status.name);
         if confirm(&prompt)? {
-            install()?;
-        } else {
-            anyhow::bail!("Rust toolchain setup cancelled");
+            return Ok(true);
         }
+        anyhow::bail!("Rust toolchain setup cancelled");
     }
-    Ok(())
+    Ok(false)
 }
 
 fn execute_process_in(
@@ -346,9 +344,9 @@ fn execute_process_in(
             let rust_manager = RustManager::new();
             let request = RustManager::parse_toolchain_file(&toolchain_file)?;
             let status = rust_manager.toolchain_status(&request)?;
-            ensure_rust_toolchain_with(&status, confirm_interactively, || {
-                run_async(rust_manager.ensure_toolchain(&request))
-            })?;
+            if rust_toolchain_needs_install(&status, confirm_interactively)? {
+                run_async(rust_manager.ensure_toolchain(&request))?;
+            }
         }
         // Runtime selection below still requires reviewed managed bytes when
         // rustup owns PATH; do not silently install a competing toolchain here.
@@ -521,6 +519,7 @@ fn execute_process_in(
         |cmd, command, working_dir, verify| {
             project_manager::execute(cmd, command, working_dir, verify)
         },
+        project_install::review,
     )
 }
 
@@ -539,6 +538,7 @@ fn run_reviewed_or_direct<F>(
     working_dir: &Path,
     runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
     execute_manager: F,
+    review_project: fn(&str, &Command, &Path) -> Result<Option<project_install::ReviewedProject>>,
 ) -> Result<()>
 where
     F: FnOnce(&str, &Command, &Path, &dyn Fn() -> Result<()>) -> Result<bool>,
@@ -547,7 +547,7 @@ where
     if execute_manager(cmd, command, working_dir, &verify)? {
         return Ok(());
     }
-    let project = project_install::review(cmd, command, working_dir)?;
+    let project = review_project(cmd, command, working_dir)?;
     verify_runtime_admissions(runtime_admissions)?;
     let status = command
         .status()
@@ -621,23 +621,26 @@ mod coverage_tests {
             .expect_err("missing working dir must fail");
         assert!(err.to_string().contains("Task directory does not exist"));
 
-        // Cover ensure_rust_toolchain_with: up-to-date, confirmed install, and cancelled.
+        // Cover rust_toolchain_needs_install: up-to-date, confirmed install, and cancelled.
         let satisfied = crate::runtimes::rust::RustToolchainStatus {
             name: "1.80.0".into(),
             needs_install: false,
             missing_components: vec![],
             missing_targets: vec![],
         };
-        ensure_rust_toolchain_with(&satisfied, |_| Ok(false), || Ok(()))
-            .expect("satisfied toolchain");
+        assert!(
+            !rust_toolchain_needs_install(&satisfied, |_| Ok(false)).expect("satisfied toolchain")
+        );
         let missing_comp = crate::runtimes::rust::RustToolchainStatus {
             name: "1.80.0".into(),
             needs_install: false,
             missing_components: vec!["clippy".into()],
             missing_targets: vec![],
         };
-        ensure_rust_toolchain_with(&missing_comp, |_| Ok(true), || Ok(()))
-            .expect("confirmed rust install");
+        assert!(
+            rust_toolchain_needs_install(&missing_comp, |_| Ok(true))
+                .expect("confirmed rust install")
+        );
         let missing_target = crate::runtimes::rust::RustToolchainStatus {
             name: "1.80.0".into(),
             needs_install: false,
@@ -645,7 +648,7 @@ mod coverage_tests {
             missing_targets: vec!["wasm32-unknown-unknown".into()],
         };
         assert!(
-            ensure_rust_toolchain_with(&missing_target, |_| Ok(false), || Ok(()))
+            rust_toolchain_needs_install(&missing_target, |_| Ok(false))
                 .expect_err("cancelled rust install")
                 .to_string()
                 .contains("Rust toolchain setup cancelled")
@@ -713,15 +716,49 @@ mod coverage_tests {
                         &proj,
                     )
                     .expect("pnpm --version exercises corepack check");
+
+                    // Missing yarn with corepack present passes the early corepack gate.
+                    assert!(
+                        execute_process_in(
+                            "yarn",
+                            &["--version".into()],
+                            &[],
+                            None,
+                            &proj,
+                            &proj,
+                            &proj,
+                        )
+                        .is_err()
+                    );
                 },
             );
             let mut reviewed_cmd = Command::new("/bin/sh");
             reviewed_cmd.args(["-c", "exit 0"]);
-            run_reviewed_or_direct("pnpm", &mut reviewed_cmd, &proj, &[], |_, _, _, verify| {
-                verify()?;
-                Ok(true)
-            })
+            run_reviewed_or_direct(
+                "pnpm",
+                &mut reviewed_cmd,
+                &proj,
+                &[],
+                |_, _, _, verify| {
+                    verify()?;
+                    Ok(true)
+                },
+                project_install::review,
+            )
             .expect("reviewed project manager short-circuit returns Ok");
+
+            // Cover ReviewedProject::report_changes deterministically without network or TTY.
+            let mut direct_cmd = Command::new("/bin/sh");
+            direct_cmd.args(["-c", "exit 0"]);
+            run_reviewed_or_direct(
+                "npm",
+                &mut direct_cmd,
+                &proj,
+                &[],
+                |_, _, _, _| Ok(false),
+                |_, _, _| Ok(Some(project_install::ReviewedProject::test_stub())),
+            )
+            .expect("direct reviewed project reports changes cleanly");
         }
 
         fs::write(

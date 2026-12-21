@@ -137,8 +137,7 @@ mod tests {
     async fn dropping_loop_cancels_task() {
         let (mut sender, receiver) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let _rx = receiver;
-            std::future::pending::<()>().await;
+            let _ = receiver.await;
         });
         tokio::task::yield_now().await;
         drop(SudoLoop { handle: Some(task) });

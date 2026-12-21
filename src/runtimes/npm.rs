@@ -1214,6 +1214,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn receipt_refuses_non_utf8_destination_without_replacing_existing_authority() {
         use std::os::unix::ffi::OsStringExt as _;
         let fixture = Fixture::new();

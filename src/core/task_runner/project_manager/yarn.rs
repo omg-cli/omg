@@ -133,8 +133,11 @@ fn build_plan(args: &[String], format: Format) -> Result<Plan> {
                 );
                 no_build_mode = Some("--mode=skip-build");
             }
-            "--dev" | "-D" | "--peer" | "-P" | "--optional" | "-O" | "--exact" | "-E"
-                if action == "add" =>
+            flag if action == "add"
+                && matches!(
+                    flag,
+                    "--dev" | "-D" | "--peer" | "-P" | "--optional" | "-O" | "--exact" | "-E"
+                ) =>
             {
                 resolver_args.push(arg.clone());
             }

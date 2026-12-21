@@ -137,11 +137,9 @@ fn create_and_harden_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> anyhow::
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECTORY)
         .open(path)?;
-    nix::unistd::fchown(
-        &dir,
-        Some(nix::unistd::Uid::from_raw(uid)),
-        Some(nix::unistd::Gid::from_raw(gid)),
-    )?;
+    let owner = Some(nix::unistd::Uid::from_raw(uid));
+    let group = Some(nix::unistd::Gid::from_raw(gid));
+    nix::unistd::fchown(&dir, owner, group)?;
     dir.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))?;
     Ok(())
 }
@@ -210,11 +208,9 @@ fn copy_audit_file_hardened(source: &Path, target: &Path) -> anyhow::Result<()> 
         .open(target)?;
     ensure_regular_audit_file(&dst_file, target)?;
     io::copy(&mut src_file, &mut dst_file)?;
-    nix::unistd::fchown(
-        &dst_file,
-        Some(nix::unistd::Uid::from_raw(src_meta.uid())),
-        Some(nix::unistd::Gid::from_raw(src_meta.gid())),
-    )?;
+    let owner = Some(nix::unistd::Uid::from_raw(src_meta.uid()));
+    let group = Some(nix::unistd::Gid::from_raw(src_meta.gid()));
+    nix::unistd::fchown(&dst_file, owner, group)?;
     dst_file.set_permissions(std::fs::Permissions::from_mode(src_meta.mode() & 0o750))?;
     dst_file.sync_all()?;
     Ok(())
@@ -251,13 +247,8 @@ pub(super) fn copy_audit_history(legacy: &Path, directory: &Path) -> anyhow::Res
         Err(error) => return Err(error.into()),
     }
     let expected = snapshot_audit_tree(legacy)?;
-    let root_metadata = std::fs::symlink_metadata(legacy)?;
-    create_and_harden_dir(
-        &staging,
-        root_metadata.uid(),
-        root_metadata.gid(),
-        root_metadata.mode(),
-    )?;
+    let root = std::fs::symlink_metadata(legacy)?;
+    create_and_harden_dir(&staging, root.uid(), root.gid(), root.mode())?;
     let mut stack = vec![(legacy.to_path_buf(), staging.clone())];
     while let Some((source, dest)) = stack.pop() {
         for entry in std::fs::read_dir(&source)? {
@@ -286,6 +277,36 @@ pub(super) fn copy_audit_history(legacy: &Path, directory: &Path) -> anyhow::Res
 }
 
 #[cfg(target_os = "linux")]
+fn check_absent_destination(
+    meta: io::Result<std::fs::Metadata>,
+    legacy: &Path,
+    directory: &Path,
+) -> anyhow::Result<()> {
+    match meta {
+        Ok(_) => anyhow::bail!(
+            "Both system audit locations exist; reconcile {} and {} while OMG is stopped",
+            legacy.display(),
+            directory.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_migration_rename(
+    result: io::Result<()>,
+    legacy: &Path,
+    directory: &Path,
+) -> anyhow::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Ok(false),
+        Err(error) => Err(map_migration_rename_error(error, legacy, directory)),
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn prepare_system_audit_directory(
     parent: &Path,
     legacy_parent: &Path,
@@ -301,36 +322,25 @@ pub(super) fn prepare_system_audit_directory(
         Ok(_) => {
             check_audit_directory(legacy_parent)?;
             check_audit_directory(&legacy)?;
-            match std::fs::symlink_metadata(&directory) {
-                Ok(_) => anyhow::bail!(
-                    "Both system audit locations exist; reconcile {} and {} while OMG is stopped",
-                    legacy.display(),
-                    directory.display()
-                ),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            check_absent_destination(std::fs::symlink_metadata(&directory), &legacy, &directory)?;
             // Serialize with old writers and move the entire history unchanged.
             let legacy_lock = open_lock_file(&legacy.join("audit.lock"))?;
             legacy_lock.lock()?;
-            match std::fs::rename(&legacy, &directory) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                    // The legacy and current locations can live on different
-                    // mounts (for example btrfs subvolumes), where rename(2)
-                    // fails with EXDEV. Copy the tree byte-for-byte instead of
-                    // failing every privileged operation until an operator
-                    // intervenes.
-                    copy_audit_history(&legacy, &directory).with_context(|| {
-                        format!(
-                            "Cannot copy audit history {} to {}; move the history while OMG is stopped",
-                            legacy.display(),
-                            directory.display()
-                        )
-                    })?;
-                    std::fs::remove_dir_all(&legacy)?;
-                }
-                Err(error) => return Err(map_migration_rename_error(error, &legacy, &directory)),
+            if !handle_migration_rename(std::fs::rename(&legacy, &directory), &legacy, &directory)?
+            {
+                // The legacy and current locations can live on different
+                // mounts (for example btrfs subvolumes), where rename(2)
+                // fails with EXDEV. Copy the tree byte-for-byte instead of
+                // failing every privileged operation until an operator
+                // intervenes.
+                copy_audit_history(&legacy, &directory).with_context(|| {
+                    format!(
+                        "Cannot copy audit history {} to {}; move the history while OMG is stopped",
+                        legacy.display(),
+                        directory.display()
+                    )
+                })?;
+                std::fs::remove_dir_all(&legacy)?;
             }
             File::open(parent)?.sync_all()?;
             File::open(legacy_parent)?.sync_all()?;
@@ -404,12 +414,8 @@ pub fn record_operation(operation: &str, targets: &[String], outcome: &str) -> a
     } else {
         format!("Package operation {operation}: {outcome}; invoking uid={actor}")
     };
-    logger.log(
-        event,
-        AuditSeverity::Info,
-        &bounded_targets,
-        &bounded_audit_field(&description),
-    )?;
+    let bounded_desc = bounded_audit_field(&description);
+    logger.log(event, AuditSeverity::Info, &bounded_targets, &bounded_desc)?;
     Ok(())
 }
 
@@ -436,6 +442,9 @@ mod system_coverage_tests {
     fn system_migration_helpers_reject_special_files_and_stale_staging() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(create_audit_directory(Path::new("")).is_err());
+        let fresh_dir = dir.path().join("fresh-audit");
+        create_audit_directory(&fresh_dir).expect("create fresh audit dir");
+        assert!(fresh_dir.is_dir());
 
         let fifo_dir = dir.path().join("fifo-src");
         std::fs::create_dir(&fifo_dir).expect("mkdir");
@@ -479,11 +488,20 @@ mod system_coverage_tests {
         );
         assert!(!mismatch_staging.exists());
 
-        let rename_err = map_migration_rename_error(
-            io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        assert!(
+            check_absent_destination(
+                Err(io::Error::other("stat")),
+                &legacy,
+                &dest_parent.join("audit"),
+            )
+            .is_err()
+        );
+        let rename_err = handle_migration_rename(
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
             &legacy,
             &dest_parent.join("audit"),
-        );
+        )
+        .expect_err("non-EXDEV rename error must fail");
         assert!(rename_err.to_string().contains("Cannot atomically migrate"));
     }
 }

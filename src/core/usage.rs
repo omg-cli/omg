@@ -445,24 +445,28 @@ impl UsageStats {
         self.sync_with_consent(sync_allowed()).await
     }
 
+    fn report_usage_endpoint() -> std::borrow::Cow<'static, str> {
+        #[cfg(test)]
+        {
+            let overridden = REPORT_USAGE_ENDPOINT_OVERRIDE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(overridden) = overridden {
+                return std::borrow::Cow::Owned(overridden);
+            }
+        }
+        std::borrow::Cow::Borrowed(super::service_api::REPORT_USAGE)
+    }
+
     async fn sync_with_consent(&mut self, allowed: bool) -> Result<()> {
         // Consent can change after the background task is scheduled. Direct
         // callers must respect the same policy as the CLI.
         if !allowed {
             return Ok(());
         }
-        #[cfg(test)]
-        let endpoint = REPORT_USAGE_ENDPOINT_OVERRIDE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        #[cfg(test)]
-        let endpoint = endpoint
-            .as_deref()
-            .unwrap_or(super::service_api::REPORT_USAGE);
-        #[cfg(not(test))]
-        let endpoint = super::service_api::REPORT_USAGE;
-        self.sync_to(endpoint).await
+        let endpoint = Self::report_usage_endpoint();
+        self.sync_to(&endpoint).await
     }
 
     async fn sync_to(&mut self, endpoint: &str) -> Result<()> {
@@ -1608,7 +1612,12 @@ mod tests {
     async fn tracking_and_sync_helpers_cover_empty_locked_and_endpoint_paths() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        update_tracked_stats(|| None, |_| {}, |_| Ok(()), "none-test");
+        update_tracked_stats(
+            || None,
+            UsageStats::check_achievements,
+            UsageStats::save,
+            "none-test",
+        );
         update_tracked_stats(
             || Some(UsageStats::default()),
             |s| s.sbom_generated += 1,

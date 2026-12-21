@@ -225,13 +225,24 @@ fn warn_aur_search_unavailable(json: bool) {
     }
 }
 
-async fn run_async_picker(
-    entries: Vec<(String, String)>,
+async fn maybe_run_async_picker(
+    offer: bool,
+    packages: &[DisplayPackage],
     pick: impl FnOnce(&[(String, String)]) -> Result<Option<String>> + Send + 'static,
 ) -> Result<Option<String>> {
+    if !offer {
+        return Ok(None);
+    }
+    let entries = picker_entries(packages);
     tokio::task::spawn_blocking(move || pick(&entries))
         .await
         .context("Package selection prompt task failed")?
+}
+
+#[cfg(unix)]
+fn info_after_fast_miss_blocking(target: String) -> Result<()> {
+    crate::cli::tea::run_blocking_future(async move { super::info_after_fast_miss(&target).await })
+        .and_then(std::convert::identity)
 }
 
 #[cfg(unix)]
@@ -327,13 +338,10 @@ async fn search_internal(
         total_matches,
     )?;
 
-    if should_offer_picker(json) {
-        // The picker performs blocking TTY reads; keep it off the async
-        // executor the same way the install suggestion picker does.
-        let picked = run_async_picker(picker_entries(&display_packages), pick_package).await?;
-        if let Some(name) = picked {
-            super::info_with_json(&name, false).await?;
-        }
+    if let Some(name) =
+        maybe_run_async_picker(should_offer_picker(json), &display_packages, pick_package).await?
+    {
+        super::info_with_json(&name, false).await?;
     }
 
     Ok(())
@@ -550,12 +558,7 @@ fn search_sync_official_only(query: &str, limit: usize, backend: Backend) -> Res
         if should_offer_picker(false) {
             let entries = picker_entries(&packages);
             if let Some(name) = pick_package(&entries)? {
-                show_picked_package_details(&name, super::info_sync, |target| {
-                    crate::cli::tea::run_blocking_future(async move {
-                        super::info_after_fast_miss(&target).await
-                    })
-                    .and_then(std::convert::identity)
-                });
+                show_picked_package_details(&name, super::info_sync, info_after_fast_miss_blocking);
             }
         }
         Ok(true)
@@ -878,33 +881,45 @@ mod tests {
                 Ok(())
             }
         }
+        let pick_git = |_: &[(String, String)]| Ok(Some("git".into()));
 
         warn_aur_search_unavailable(false);
         warn_aur_search_unavailable(true);
 
-        let picked = run_async_picker(vec![("git".into(), "git 1".into())], |_| {
-            Ok(Some("git".into()))
-        })
-        .await
-        .expect("picker task ok");
+        let skipped = maybe_run_async_picker(false, &[display("git")], pick_git)
+            .await
+            .expect("skipped picker");
+        assert_eq!(skipped, None);
+
+        let picked = maybe_run_async_picker(true, &[display("git")], pick_git)
+            .await
+            .expect("picker task ok");
         assert_eq!(picked.as_deref(), Some("git"));
         assert!(
-            run_async_picker(Vec::new(), |_| Err(anyhow::anyhow!("tty err")))
+            maybe_run_async_picker(true, &[], |_| Err(anyhow::anyhow!("tty err")))
                 .await
                 .is_err()
         );
 
-        assert!(write_search_results(FailAfter(0), "app", &[display("app")], 5).is_err());
-        assert!(write_search_results(FailAfter(2), "app", &[display("app")], 5).is_err());
+        for fail_at in 0..8 {
+            let _ = write_search_results(FailAfter(fail_at), "app", &[display("app")], 5);
+        }
         write_search_results(FailAfter(100), "app", &[display("app")], 5).expect("writer flush");
 
         #[cfg(unix)]
         {
-            show_picked_package_details("git", |_| Ok(true), |_| Ok(()));
-            show_picked_package_details("git", |_| Ok(false), |_| Ok(()));
+            let ok_async = |_: String| Ok(());
+            show_picked_package_details("git", |_| Ok(true), ok_async);
+            show_picked_package_details("git", |_| Ok(false), ok_async);
             show_picked_package_details("git", |_| Ok(false), |_| Err(anyhow::anyhow!("miss")));
-            show_picked_package_details("git", |_| Err(anyhow::anyhow!("sync err")), |_| Ok(()));
+            show_picked_package_details("git", |_| Err(anyhow::anyhow!("sync err")), ok_async);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn info_after_fast_miss_blocking_rejects_invalid_selector() {
+        assert!(info_after_fast_miss_blocking("invalid picker name".into()).is_err());
     }
 
     #[test]

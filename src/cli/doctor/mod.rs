@@ -628,6 +628,25 @@ fn check_shell_hook() -> bool {
     crate::cli::init::shell_from_env().is_some_and(crate::cli::init::shell_rc_has_hook)
 }
 
+#[cfg(test)]
+mod path_status_dir_tests {
+    use super::*;
+
+    #[test]
+    fn path_status_skips_directory_named_omg() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("omg")).expect("dir named omg");
+        assert_eq!(
+            path_status(
+                dir.path().as_os_str(),
+                dir.path(),
+                std::path::Path::new("/nonexistent/omg"),
+            ),
+            PathStatus::Missing
+        );
+    }
+}
+
 #[cfg(all(test, any(feature = "debian", feature = "debian-pure")))]
 mod debian_native_health_tests;
 #[cfg(test)]

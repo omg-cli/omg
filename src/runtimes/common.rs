@@ -1677,6 +1677,20 @@ pub(crate) async fn extract_tar_xz_staged(
     .await?
 }
 
+fn copy_zip_entry_with_budget<R: Read>(
+    reader: &mut R,
+    dest_path: &Path,
+    remaining_budget: &mut u64,
+) -> Result<()> {
+    let mut outfile = File::create(dest_path)?;
+    if let Err(error) = copy_with_budget(reader, &mut outfile, remaining_budget) {
+        drop(outfile);
+        let _ = fs::remove_file(dest_path);
+        return Err(error).context("Runtime ZIP exceeded decompression budget");
+    }
+    Ok(())
+}
+
 fn extract_zip_sync(archive_path: &Path, dest_dir: &Path, strip_components: usize) -> Result<()> {
     extract_zip_sync_with_budget(
         archive_path,
@@ -1732,19 +1746,12 @@ fn extract_zip_sync_with_budget(
         if file.is_dir() {
             fs::create_dir_all(&dest_path)?;
         } else {
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            fs::create_dir_all(dest_path.parent().unwrap_or(dest_dir))?;
             anyhow::ensure!(
                 file.size() <= remaining_budget,
                 "decompressed ZIP data exceeds the maximum supported size of {MAX_DECOMPRESSED_BYTES} bytes"
             );
-            let mut outfile = File::create(&dest_path)?;
-            if let Err(error) = copy_with_budget(&mut file, &mut outfile, &mut remaining_budget) {
-                drop(outfile);
-                let _ = fs::remove_file(&dest_path);
-                return Err(error).context("Runtime ZIP exceeded decompression budget");
-            }
+            copy_zip_entry_with_budget(&mut file, &dest_path, &mut remaining_budget)?;
 
             // Preserve only owner rwx and group/other rx bits on Unix; never
             // restore setuid, setgid, sticky, or group/world-write bits
@@ -1977,15 +1984,14 @@ pub(crate) fn reap_stale_staging_dirs(
                 )
                 .open(&path)?;
             let meta = candidate.metadata()?;
-            if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
-                continue;
-            }
-            meta.modified()?
+            (meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw())
+                .then(|| meta.modified())
+                .transpose()?
         };
         #[cfg(not(unix))]
-        let modified = fs::symlink_metadata(&path)?.modified()?;
+        let modified = Some(fs::symlink_metadata(&path)?.modified()?);
 
-        if modified.elapsed().is_ok_and(|age| age >= max_age) {
+        if modified.is_some_and(|m| m.elapsed().is_ok_and(|age| age >= max_age)) {
             fs::remove_dir_all(&path).context("Failed to reap stale staging directory")?;
             reaped += 1;
         }
@@ -7186,6 +7192,17 @@ ID_LIKE=\"debian\"
             archive.finish()?;
         }
         assert!(extract_zip_sync_with_budget(&zip_path, &dir.path().join("out"), 0, 16).is_err());
+        let stream_dest = dir.path().join("stream-over-budget.bin");
+        let mut budget = 16;
+        assert!(
+            copy_zip_entry_with_budget(
+                &mut std::io::Cursor::new([b'x'; 32]),
+                &stream_dest,
+                &mut budget,
+            )
+            .is_err()
+        );
+        assert!(!stream_dest.exists());
 
         // Recoverable pending install directory is removed cleanly.
         let pending = dir.path().join("pending-1.0");

@@ -715,25 +715,16 @@ fn format_daemon_already_running(socket_path: &std::path::Path) -> String {
     )
 }
 
-#[cfg(unix)]
-fn check_daemon_already_running(socket_path: &std::path::Path, ping_ok: bool) -> bool {
-    if ping_ok {
-        println!("{}", format_daemon_already_running(socket_path));
-        return true;
-    }
-    false
-}
-
 /// Start the daemon
 #[cfg(unix)]
 pub fn daemon(foreground: bool) -> Result<()> {
     // Check if daemon is already running
     let socket_path = crate::core::client::default_socket_path();
 
-    let ping_ok = crate::core::client::SyncDaemonClient::acquire()
-        .ok()
-        .is_some_and(|mut client| client.ping().is_ok());
-    if check_daemon_already_running(&socket_path, ping_ok) {
+    if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire()
+        && client.ping().is_ok()
+    {
+        println!("{}", format_daemon_already_running(&socket_path));
         return Ok(());
     }
 
@@ -2577,8 +2568,6 @@ mod tests {
             let msg = format_daemon_already_running(sock);
             assert!(msg.contains("Daemon is already running at"));
             assert!(!msg.contains('\x1b'));
-            assert!(check_daemon_already_running(sock, true));
-            assert!(!check_daemon_already_running(sock, false));
         }
         let tx = crate::core::history::Transaction {
             id: "abcd1234\x1b[31m".to_string(),
@@ -2595,9 +2584,16 @@ mod tests {
 
     #[cfg(feature = "arch")]
     #[tokio::test]
+    #[serial_test::serial]
     async fn install_arch_rollback_packages_accepts_empty_slice() {
         install_arch_rollback_packages(&[])
             .await
             .expect("empty rollback package list succeeds");
+        let client = crate::package_managers::AurClient::new().expect("aur client");
+        let err = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            futures::executor::block_on(default_aur_rebuild(&client, "pkg", "1.0"))
+        })
+        .expect_err("mock backend must refuse arch AUR rollback");
+        assert!(err.to_string().contains("Cannot restore Arch packages"));
     }
 }

@@ -537,6 +537,19 @@ impl GenericToolManager {
         Ok((self.release_for_version(version).await?, true))
     }
 
+    fn validate_install_asset_url(
+        &self,
+        url: &str,
+        release: &GithubRelease,
+        asset_name: &str,
+        is_github_hosted: bool,
+    ) -> Result<()> {
+        if is_github_hosted {
+            validate_github_tool_asset_url(url, self.spec.repo, &release.tag_name, asset_name)?;
+        }
+        Ok(())
+    }
+
     /// Install a version: resolve, download, verify, extract, activate.
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
@@ -624,9 +637,7 @@ impl GenericToolManager {
                 self.spec.name, asset.name
             )
         })?;
-        if is_github_hosted {
-            validate_github_tool_asset_url(&url, self.spec.repo, &release.tag_name, &asset.name)?;
-        }
+        self.validate_install_asset_url(&url, &release, &asset.name, is_github_hosted)?;
         let checksum = self
             .checksum_for_asset(&release, asset, is_github_hosted)
             .await?;
@@ -1924,6 +1935,19 @@ mod tests {
             client: Box::leak(Box::new(bad_digest_fixture.client(true)?)),
         };
         assert!(fresh_mgr.install("1.2.3").await.is_err());
+        let dummy_release = GithubRelease {
+            tag_name: "v1.2.3".to_owned(),
+            prerelease: false,
+            assets: Vec::new(),
+        };
+        fresh_mgr
+            .validate_install_asset_url(
+                "https://get.helm.sh/helm-v1.2.3.tar.gz",
+                &dummy_release,
+                "helm-v1.2.3.tar.gz",
+                false,
+            )
+            .expect("non-github hosted asset skips github URL pin");
         Ok(())
     }
 }

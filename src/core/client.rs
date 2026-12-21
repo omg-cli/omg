@@ -56,12 +56,11 @@ pub fn wait_for_daemon_ready(
     let total_budget = interval.saturating_mul(attempts).max(interval);
     let deadline = std::time::Instant::now() + total_budget;
     for attempt in 0..attempts {
-        let now = std::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            break;
-        }
         if attempt > 0 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             std::thread::sleep(interval.min(remaining));
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1190,7 +1189,7 @@ mod tests {
         assert!(!super::wait_for_daemon_ready(
             &dir.path().join("missing.sock"),
             2,
-            std::time::Duration::from_nanos(1),
+            std::time::Duration::ZERO,
         ));
         #[cfg(target_os = "linux")]
         {

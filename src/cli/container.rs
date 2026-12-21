@@ -920,6 +920,16 @@ mod tests {
             shell(Some("evil;rm".to_string()), None, &[], &[]).is_err(),
             "shell() must validate image references before probing container runtimes"
         );
+        assert!(
+            shell(
+                Some("ubuntu:24.04".to_string()),
+                None,
+                &["INVALID_ENV".to_string()],
+                &[],
+            )
+            .is_err(),
+            "shell() must reject malformed env after validating a good image"
+        );
         for bad_tag in ["", "app\u{202e}tag", "app\u{200b}tag", "app;rm"] {
             assert!(
                 build(None, bad_tag, false, &[], &None).is_err(),

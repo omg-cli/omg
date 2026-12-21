@@ -52,25 +52,38 @@ fn arch_elevated_clean_args(do_orphans: bool, do_cache: bool) -> Vec<&'static st
 }
 
 #[cfg(feature = "arch")]
-async fn run_arch_clean_mutations<FAur, FElev, FOrph, FCache>(
+fn warn_rollback_cache_default() {
+    warn_rollback_referenced_cache_deletions(1);
+}
+
+#[cfg(feature = "arch")]
+fn clean_aur_default() -> Result<()> {
+    AurClient::new()?.clean_all()
+}
+
+#[cfg(feature = "arch")]
+#[expect(clippy::too_many_arguments)]
+async fn run_arch_clean_mutations<FConf, FAur, FElev, FOrph>(
     opts: ArchCleanOptions,
-    warn_rollback: impl FnOnce() -> Result<()>,
+    confirm: FConf,
+    warn_rollback: fn(),
     clean_aur: FAur,
     elevate: FElev,
     remove_orphans_op: FOrph,
-    clean_cache_op: FCache,
+    preview_cache: fn(usize) -> Result<(usize, u64)>,
+    apply_cache: fn(usize) -> Result<(usize, u64)>,
 ) -> Result<()>
 where
+    FConf: std::future::Future<Output = Result<bool>>,
     FAur: FnOnce() -> Result<()>,
     FElev: std::future::Future<Output = Result<()>>,
     FOrph: std::future::Future<Output = Result<()>>,
-    FCache: FnOnce(bool) -> Result<(usize, u64)>,
 {
     if !opts.dry_run && opts.do_cache && !(opts.yes && opts.is_root) {
-        warn_rollback()?;
+        warn_rollback();
     }
 
-    if !opts.dry_run && !super::common::confirm_cleanup(opts.yes).await? {
+    if !opts.dry_run && !confirm.await? {
         crate::cli::modern_ui::print_warning("Cleanup cancelled");
         return Ok(());
     }
@@ -123,10 +136,13 @@ where
     }
 
     if opts.do_cache {
-        if !opts.dry_run {
+        let result = if opts.dry_run {
+            preview_cache(1)
+        } else {
             crate::cli::modern_ui::print_info("Clearing package cache...");
-        }
-        report_cache_clean(clean_cache_op(opts.dry_run), opts.dry_run)?;
+            apply_cache(1)
+        };
+        report_cache_clean(result, opts.dry_run)?;
     }
 
     if opts.dry_run {
@@ -339,20 +355,13 @@ pub async fn clean(
                 test_mode: crate::core::paths::test_mode(),
                 is_root: crate::core::privilege::is_root(),
             },
-            || {
-                warn_rollback_referenced_cache_deletions(1);
-                Ok(())
-            },
-            || AurClient::new()?.clean_all(),
+            super::common::confirm_cleanup(yes),
+            warn_rollback_cache_default,
+            clean_aur_default,
             crate::core::privilege::run_privileged_child(&elevated_args),
             remove_orphans(),
-            |preview| {
-                if preview {
-                    clean_cache_preview(1)
-                } else {
-                    clean_cache(1)
-                }
-            },
+            clean_cache_preview,
+            clean_cache,
         ))
         .await
     }
@@ -633,6 +642,10 @@ mod tests {
             }
         }
 
+        let noop_warn: fn() = || {};
+        let ok_unit = || Ok(());
+        let ok_cache: fn(usize) -> Result<(usize, u64)> = |_| Ok((1, 1024));
+
         // Cover every branch of rollback-referenced cache warnings deterministically
         // without relying on env vars that are ignored under UID 0.
         assert_eq!(
@@ -648,7 +661,7 @@ mod tests {
             ["clean", "--yes", "--orphans", "--cache"]
         );
         assert_eq!(arch_elevated_clean_args(false, false), ["clean", "--yes"]);
-        warn_rollback_referenced_cache_deletions(1);
+        warn_rollback_cache_default();
         warn_rollback_referenced_cache_deletions_with(Ok(Vec::new()), Ok(HashSet::new()));
         warn_rollback_referenced_cache_deletions_with(
             Err(anyhow::anyhow!("corrupt history")),
@@ -697,9 +710,20 @@ mod tests {
             .build()
             .expect("clean test runtime");
 
+        let aur_cache = dir.path().join("aur-cache");
+        std::fs::create_dir_all(&aur_cache).expect("aur cache");
+
         temp_env::with_vars(
-            [("OMG_TEST_MODE", None::<&str>), ("OMG_TEST_DISTRO", None)],
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_TEST_DISTRO", None),
+                (
+                    "OMG_CACHE_DIR",
+                    Some(aur_cache.to_str().expect("aur cache utf8")),
+                ),
+            ],
             || {
+                clean_aur_default().expect("isolated AUR clean");
                 rt.block_on(async {
                     clean(false, false, false, false, false, true)
                         .await
@@ -713,15 +737,37 @@ mod tests {
                             do_cache: true,
                             do_aur: true,
                             dry_run: false,
+                            yes: false,
+                            test_mode: false,
+                            is_root: false,
+                        },
+                        std::future::ready(Ok(false)),
+                        noop_warn,
+                        ok_unit,
+                        std::future::ready(Ok(())),
+                        std::future::ready(Ok(())),
+                        ok_cache,
+                        ok_cache,
+                    )
+                    .await
+                    .expect("cancelled cleanup path");
+                    run_arch_clean_mutations(
+                        ArchCleanOptions {
+                            do_orphans: true,
+                            do_cache: true,
+                            do_aur: true,
+                            dry_run: false,
                             yes: true,
                             test_mode: false,
                             is_root: false,
                         },
-                        || Ok(()),
-                        || Ok(()),
+                        std::future::ready(Ok(true)),
+                        noop_warn,
+                        ok_unit,
                         std::future::ready(Ok(())),
                         std::future::ready(Ok(())),
-                        |_| Ok((1, 1024)),
+                        ok_cache,
+                        ok_cache,
                     )
                     .await
                     .expect("elevated non-root path");
@@ -735,14 +781,36 @@ mod tests {
                             test_mode: false,
                             is_root: true,
                         },
-                        || Ok(()),
-                        || Ok(()),
+                        std::future::ready(Ok(true)),
+                        noop_warn,
+                        ok_unit,
                         std::future::ready(Ok(())),
                         std::future::ready(Ok(())),
-                        |_| Ok((1, 1024)),
+                        ok_cache,
+                        ok_cache,
                     )
                     .await
                     .expect("root in-process clean path");
+                    run_arch_clean_mutations(
+                        ArchCleanOptions {
+                            do_orphans: false,
+                            do_cache: false,
+                            do_aur: false,
+                            dry_run: false,
+                            yes: true,
+                            test_mode: false,
+                            is_root: true,
+                        },
+                        std::future::ready(Ok(true)),
+                        noop_warn,
+                        ok_unit,
+                        std::future::ready(Ok(())),
+                        std::future::ready(Ok(())),
+                        ok_cache,
+                        ok_cache,
+                    )
+                    .await
+                    .expect("noop flags path");
                 });
             },
         );

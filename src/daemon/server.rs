@@ -2780,6 +2780,8 @@ mod tests {
 
     #[tokio::test]
     async fn accept_and_spawn_client_rejects_mismatched_peer_uid() {
+        use tokio::io::AsyncWriteExt as _;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let manager: Arc<dyn crate::package_managers::PackageManager> =
             Arc::new(crate::core::testing::TestPackageManager::new());
@@ -2805,5 +2807,25 @@ mod tests {
             &mut connections,
         ));
         assert!(connections.is_empty());
+
+        // Matching UID spawns client task; sending an oversized frame length
+        // causes handle_client to return Err and hit the error-logging branch.
+        let (mut client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        assert!(super::accept_and_spawn_client(
+            server_stream,
+            nix::unistd::getuid().as_raw(),
+            &state,
+            &cancel,
+            &permits,
+            &mut connections,
+        ));
+        client_stream
+            .write_all(&u32::MAX.to_be_bytes())
+            .await
+            .expect("write oversized frame header");
+        drop(client_stream);
+        while let Some(res) = connections.join_next().await {
+            res.expect("client task joined");
+        }
     }
 }

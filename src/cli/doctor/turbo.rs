@@ -182,15 +182,17 @@ mod coverage_tests {
     }
 
     #[test]
-    fn turbo_mode_bails_when_user_declines_legacy_capability_cleanup() {
+    fn turbo_mode_bails_when_user_declines_and_cleans_legacy_capabilities() {
+        let stub_sudo = || Ok(noop_command());
+        let stub_setcap = || Ok(PathBuf::from("/usr/bin/setcap"));
         let _ = confirm_legacy_capability_cleanup();
         let error = enable_turbo_mode_with(
             Path::new("/usr/bin/omg"),
             true,
             |_| Ok(true),
             || Ok(false),
-            || Ok(noop_command()),
-            || Ok(PathBuf::from("/usr/bin/setcap")),
+            stub_sudo,
+            stub_setcap,
         )
         .expect_err("declining legacy capability cleanup must fail");
         assert!(
@@ -198,10 +200,7 @@ mod coverage_tests {
                 .to_string()
                 .contains("Legacy file capabilities remain")
         );
-    }
 
-    #[test]
-    fn turbo_mode_cleans_legacy_capabilities_and_validates_sudo_cache() {
         let _ = resolve_setcap_path();
         let mut checks = 0_u8;
         enable_turbo_mode_with(
@@ -212,8 +211,8 @@ mod coverage_tests {
                 Ok(checks == 1)
             },
             || Ok(true),
-            || Ok(noop_command()),
-            || Ok(PathBuf::from("/usr/bin/setcap")),
+            stub_sudo,
+            stub_setcap,
         )
         .expect("turbo setup with successful cleanup and cache check must succeed");
         assert_eq!(checks, 2);
@@ -223,8 +222,8 @@ mod coverage_tests {
             false,
             |_| Ok(false),
             || Ok(true),
-            || Ok(noop_command()),
-            || Ok(PathBuf::from("/usr/bin/setcap")),
+            stub_sudo,
+            stub_setcap,
         )
         .expect("unattended turbo setup without legacy capabilities must succeed");
     }

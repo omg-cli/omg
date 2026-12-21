@@ -199,5 +199,8 @@ mod tests {
                 .coordinates
                 .contains(&("lodash".into(), "4.17.10".into()))
         );
+
+        std::fs::write(&fake_bun, b"#!/bin/sh\nexit 1\n").unwrap();
+        assert!(parse_with(&minimal, &versions, |_| Ok(()), |()| Ok(())).is_err());
     }
 }

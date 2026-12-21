@@ -224,7 +224,7 @@ mod tests {
 
         let _restore = RestoreAlpm;
         crate::package_managers::alpm_direct::clear_alpm_cache();
-        crate::core::paths::set_test_overrides(Some(root), Some(db));
+        crate::core::paths::set_test_overrides(Some(root.clone()), Some(db));
 
         temp_env::with_vars(
             [
@@ -236,6 +236,21 @@ mod tests {
                 explicit_sync_with_json(true, true).expect("direct arch count fallback");
                 explicit_sync_with_json(false, true).expect("direct arch list fallback");
                 explicit_sync_with_json(true, false).expect("direct arch plain count");
+            },
+        );
+
+        let blocking_file = dir.path().join("not-a-db-dir");
+        std::fs::write(&blocking_file, b"x").expect("blocking file");
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root), Some(blocking_file));
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_TEST_DISTRO", None),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+            ],
+            || {
+                assert!(explicit_sync_with_json(true, true).is_err());
             },
         );
 
