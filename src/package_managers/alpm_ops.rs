@@ -6786,26 +6786,29 @@ mod tests {
         let fixture = RepositoryFixture::new().expect("fixture");
         fixture
             .write_sync("core", &[("arch-pkg", "1-1", "")])
-            .expect("write sync");
+            .expect("write core sync");
+        fixture
+            .write_sync("extra", &[("arch-pkg", "2-1", "")])
+            .expect("write extra sync");
         let config = crate::core::pacman_conf::PacmanConfig::parse_str(
-            "[options]\nSigLevel = Never\n[core]\nServer = https://example.invalid/$repo/$arch\n",
+            "[options]\nSigLevel = Never\n[core]\nServer = https://example.invalid/$repo/$arch\n[extra]\nServer = https://example.invalid/$repo/$arch\n",
         )
         .expect("parse config");
         let mut alpm = fixture.open();
-        alpm.set_architectures(std::iter::once("aarch64"))
-            .expect("set mismatched architecture");
         super::register_configured_syncdbs(&alpm, &config).expect("register syncdbs");
 
-        // Architecture mismatch (x86_64 pkg vs aarch64 handle) triggers trans_add_pkg error.
+        // Adding two distinct sync packages with the same name triggers ALPM_ERR_TRANS_DUP_TARGET.
         let add_err = super::prepare_alpm_transaction(
             &mut alpm,
-            vec!["arch-pkg".to_owned()],
+            vec!["core/arch-pkg".to_owned(), "extra/arch-pkg".to_owned()],
             TransactionKind::Install,
             &config,
         )
         .err()
-        .expect("mismatched architecture must fail trans_add_pkg");
-        assert!(format!("{add_err:#}").contains("Failed to add arch-pkg to installation list"));
+        .expect("duplicate target across repositories must fail trans_add_pkg");
+        assert!(
+            format!("{add_err:#}").contains("Failed to add extra/arch-pkg to installation list")
+        );
 
         // Pre-initialized transaction triggers non-HandleLock trans_init error (TransNotNull).
         alpm.trans_init(alpm::TransFlag::NEEDED)

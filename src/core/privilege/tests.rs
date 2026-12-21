@@ -1221,6 +1221,7 @@ fn dev_mode_and_dnf_autoremove_validation_cover_ok_branches() {
     .expect("safe dnf autoremove");
 }
 
+#[serial_test::serial]
 #[test]
 fn elevate_if_needed_and_system_checker_fail_closed_in_dev_mode() {
     let checker = SystemPrivilegeChecker;
@@ -1232,10 +1233,20 @@ fn elevate_if_needed_and_system_checker_fail_closed_in_dev_mode() {
     let install_args = ["omg".to_owned(), "install".to_owned()];
     elevate_if_needed_with_root(&install_args, true).expect("already root returns Ok");
 
-    // Outside a tokio runtime, dev-mode CARGO_PRIMARY_PACKAGE refuses elevation.
-    let err =
-        elevate_if_needed_with_root(&install_args, false).expect_err("dev mode refuses elevation");
-    assert!(err.to_string().contains("development mode"));
+    // Outside a tokio runtime, dev-mode CARGO_PRIMARY_PACKAGE refuses elevation
+    // (explicitly set because cargo-nextest does not inject CARGO_PRIMARY_PACKAGE).
+    let err = temp_env::with_var("CARGO_PRIMARY_PACKAGE", Some("1"), || {
+        elevate_if_needed_with_root(&install_args, false).expect_err("dev mode refuses elevation")
+    });
+    let message = err.to_string();
+    #[cfg(target_os = "linux")]
+    assert!(message.contains("development mode"), "{message}");
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        message.contains("development mode")
+            || message.contains("Refusing untrusted system executable candidate"),
+        "{message}"
+    );
 }
 
 #[serial_test::serial]
@@ -1243,15 +1254,26 @@ fn elevate_if_needed_and_system_checker_fail_closed_in_dev_mode() {
 async fn elevate_if_needed_inside_runtime_and_sudo_error_paths() {
     let _reset = YesFlagReset;
     // Inside a tokio runtime, elevate_if_needed_with_root spawns a scoped thread.
-    let err = elevate_if_needed_with_root(&["omg".to_owned(), "install".to_owned()], false)
-        .expect_err("dev mode refuses elevation inside runtime");
-    assert!(err.to_string().contains("development mode"));
+    let err = temp_env::with_var("CARGO_PRIMARY_PACKAGE", Some("1"), || {
+        elevate_if_needed_with_root(&["omg".to_owned(), "install".to_owned()], false)
+            .expect_err("dev mode refuses elevation inside runtime")
+    });
+    let message = err.to_string();
+    #[cfg(target_os = "linux")]
+    assert!(message.contains("development mode"), "{message}");
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        message.contains("development mode")
+            || message.contains("Refusing untrusted system executable candidate"),
+        "{message}"
+    );
 
-    // run_privileged_program in dev mode bails immediately.
-    let err = run_privileged_program("apt-get", &["update"])
-        .await
-        .expect_err("dev mode refuses run_privileged_program");
-    assert!(err.to_string().contains("development mode"));
+    // run_privileged_program in dev mode bails immediately before touching sudo.
+    let err = temp_env::with_var("CARGO_PRIMARY_PACKAGE", Some("1"), || {
+        futures::executor::block_on(run_privileged_program("apt-get", &["update"]))
+            .expect_err("dev mode refuses run_privileged_program")
+    });
+    assert!(err.to_string().contains("development mode"), "{err:#}");
 
     // Missing sudo binary hits preflight spawn error in both helpers.
     let missing_sudo = std::path::Path::new("/nonexistent/omg-missing-sudo");

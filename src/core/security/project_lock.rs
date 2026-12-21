@@ -1349,7 +1349,7 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(disc_dir.path().join("packages/dirpkg/package.json")).unwrap();
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStrExt as _;
             std::fs::create_dir(

@@ -705,7 +705,9 @@ mod coverage_tests {
                         c.args(["-c", "printf 'bash\\n'"]);
                         Ok(c)
                     } else {
-                        Ok(std::process::Command::new("/bin/true"))
+                        let mut c = std::process::Command::new("/bin/sh");
+                        c.args(["-c", "exit 0"]);
+                        Ok(c)
                     }
                 },
                 Duration::from_secs(2),

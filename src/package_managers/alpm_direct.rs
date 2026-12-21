@@ -403,7 +403,11 @@ pub fn list_installed_fast() -> Result<Vec<LocalPackage>> {
 
 /// List explicitly installed packages.
 pub fn list_explicit_fast() -> Result<Vec<String>> {
-    match pacman_db::list_local_cached() {
+    list_explicit_with_cache(pacman_db::list_local_cached())
+}
+
+fn list_explicit_with_cache(cached: Result<Vec<pacman_db::LocalDbPackage>>) -> Result<Vec<String>> {
+    match cached {
         Ok(packages) => {
             let results: Vec<String> = packages
                 .into_iter()
@@ -1870,15 +1874,14 @@ mod tests {
             || {
                 assert!(search_sync("").expect("empty query").is_empty());
                 assert_eq!(get_explicit_count_fast().expect("explicit count"), 1);
-                let blocker = paths::pacman_db_dir_result()
-                    .unwrap()
-                    .join("not-a-local-dir");
-                std::fs::write(&blocker, b"file").expect("create regular-file blocker");
-                temp_env::with_var("OMG_PACMAN_LOCAL_DIR", Some(blocker.as_os_str()), || {
-                    pacman_db::invalidate_caches().expect("invalidate caches");
-                    let explicit = list_explicit_fast().expect("fallback to native libalpm");
-                    assert_eq!(explicit, vec!["pacman"]);
-                });
+                assert_eq!(
+                    list_explicit_fast().expect("cached explicit"),
+                    vec!["pacman"]
+                );
+                let explicit =
+                    list_explicit_with_cache(Err(anyhow::anyhow!("simulated local cache error")))
+                        .expect("fallback to native libalpm");
+                assert_eq!(explicit, vec!["pacman"]);
             },
         );
     }

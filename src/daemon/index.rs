@@ -1987,6 +1987,10 @@ mod tests {
             "debian",
             dir.path(),
         ));
+        let arch_mock = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "arch",
+            dir.path(),
+        ));
         temp_env::with_vars(
             [
                 ("OMG_TEST_MODE", None::<&str>),
@@ -1998,8 +2002,11 @@ mod tests {
                     .build()
                     .expect("runtime");
                 let native_for_apt = rt.block_on(PackageIndex::for_package_manager(apt_mock));
+                let native_for_arch = rt.block_on(PackageIndex::for_package_manager(arch_mock));
                 let _native_default = PackageIndex::new();
-                assert!(native_for_apt.is_err());
+                // At most one backend matches this host, so at least one manager
+                // must fail native backend validation.
+                assert!(native_for_apt.is_err() || native_for_arch.is_err());
             },
         );
     }

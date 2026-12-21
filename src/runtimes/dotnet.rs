@@ -30,6 +30,8 @@ pub(crate) struct DotnetManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
     client: &'static reqwest::Client,
+    #[cfg(test)]
+    test_metadata_client: Option<reqwest::Client>,
 }
 
 impl DotnetManager {
@@ -38,20 +40,46 @@ impl DotnetManager {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/dotnet"),
             client: download_client(),
+            #[cfg(test)]
+            test_metadata_client: None,
         }
     }
 
     /// Fetch a release-metadata JSON document.
     async fn fetch_metadata(&self, url: &str) -> Result<serde_json::Value> {
         let source = crate::core::http::redact_url(url);
-        self.client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, "omg-package-manager")
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
+        let response = {
+            #[cfg(test)]
+            if let Some(client) = &self.test_metadata_client {
+                client
+                    .get(url)
+                    .header(reqwest::header::USER_AGENT, "omg-package-manager")
+                    .timeout(std::time::Duration::from_secs(30))
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+                    .with_context(|| {
+                        format!("Failed to fetch .NET release metadata from {source}")
+                    })?
+            } else {
+                crate::core::http::fetch_public_download_with_timeout(
+                    url,
+                    "omg-package-manager",
+                    Some(std::time::Duration::from_secs(30)),
+                )
+                .await
+                .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?
+            }
+            #[cfg(not(test))]
+            crate::core::http::fetch_public_download_with_timeout(
+                url,
+                "omg-package-manager",
+                Some(std::time::Duration::from_secs(30)),
+            )
             .await
-            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?
+        };
+        response
             .error_for_status()
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!(".NET release-metadata request failed: {source}"))?
@@ -506,6 +534,7 @@ mod tests {
             security: RuntimeSecurity::with_source(std::sync::Arc::new(Advisories)),
             versions_dir: fixture.versions.clone(),
             client: download_client(),
+            test_metadata_client: None,
         };
         assert_eq!(manager.current_version().as_deref(), Some("1.0.0"));
         manager.install(installed_sdk).await?;
@@ -785,6 +814,7 @@ mod tests {
             versions_dir,
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             client: download_client(),
+            test_metadata_client: None,
         };
         let error = manager
             .use_version("9.0.317")
@@ -888,7 +918,8 @@ mod tests {
         let manager = DotnetManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: download_client(),
+            test_metadata_client: Some(fixture.client(true)?),
         };
 
         let listed = manager.list_available().await?;

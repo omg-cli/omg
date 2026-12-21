@@ -1134,7 +1134,7 @@ mod tests {
     async fn usage_sync_to_and_tracking_cover_success_and_error_paths() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let dir = tempfile::tempdir().expect("temp data dir");
+        let dir = lock_fixture_tempdir();
         let cfg = tempfile::tempdir().expect("temp config dir");
 
         // licensed_for_sync executes cleanly (either false or bool depending on host).
