@@ -9,9 +9,7 @@ name: Distro Container E2E
 on:
   pull_request:
     paths:
-      - "src/package_managers/**"
-      - "src/cli/doctor/**"
-      - "src/daemon/**"
+      - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"

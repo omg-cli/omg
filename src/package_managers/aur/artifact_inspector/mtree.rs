@@ -1,4 +1,6 @@
 //! Bounded ALPM MTREE interpretation and agreement with the complete archive inventory.
+//!
+//! Specification: `mtree(5)` (<https://man.archlinux.org/man/mtree.5>).
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -136,6 +138,24 @@ impl ArchiveInventory {
 
     pub(super) fn agree(self, bytes: &[u8]) -> Result<NativeInventory> {
         let mut declared = parse(bytes)?;
+        // Per mtree(5) / archive extraction semantics, reject any member whose
+        // proper directory ancestor is declared as a symlink in the same archive
+        // so lexical privilege checks cannot be bypassed via symlink traversal.
+        for path in self.members.keys() {
+            let mut prefix = path.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                anyhow::ensure!(
+                    !matches!(
+                        self.members.get(parent),
+                        Some(ArchiveMember::Symlink { .. })
+                    ),
+                    "AUR archive member {} traverses intra-archive symlink {}",
+                    crate::cli::style::sanitize_terminal_text(path),
+                    crate::cli::style::sanitize_terminal_text(parent)
+                );
+                prefix = parent;
+            }
+        }
         let mut expected = BTreeMap::new();
         for (path, node) in self.members {
             let logical = match node {
@@ -258,6 +278,13 @@ fn decode(bytes: &[u8], limit: usize) -> Result<String> {
     String::from_utf8(text).context("AUR MTREE is not UTF-8")
 }
 
+fn has_unique_discriminants<T>(items: &[T]) -> bool {
+    let mut seen = HashSet::with_capacity(items.len());
+    items
+        .iter()
+        .all(|item| seen.insert(std::mem::discriminant(item)))
+}
+
 fn preflight(text: &str) -> Result<()> {
     let mut records = 0_u64;
     for (index, line) in text.lines().enumerate() {
@@ -289,24 +316,9 @@ fn preflight(text: &str) -> Result<()> {
     for statement in statements {
         let unique = match statement {
             Statement::Ignored => true,
-            Statement::Set(properties) => {
-                let mut seen = HashSet::new();
-                properties
-                    .iter()
-                    .all(|property| seen.insert(std::mem::discriminant(property)))
-            }
-            Statement::Unset(properties) => {
-                let mut seen = HashSet::new();
-                properties
-                    .iter()
-                    .all(|property| seen.insert(std::mem::discriminant(property)))
-            }
-            Statement::Path { properties, .. } => {
-                let mut seen = HashSet::new();
-                properties
-                    .iter()
-                    .all(|property| seen.insert(std::mem::discriminant(property)))
-            }
+            Statement::Set(properties) => has_unique_discriminants(&properties),
+            Statement::Unset(properties) => has_unique_discriminants(&properties),
+            Statement::Path { properties, .. } => has_unique_discriminants(&properties),
         };
         anyhow::ensure!(unique, "duplicate AUR MTREE property key");
     }
@@ -644,5 +656,121 @@ mod tests {
                 .is_err(),
             "optional reserved records must match"
         );
+    }
+
+    #[test]
+    fn agree_rejects_direct_and_multilevel_intra_archive_parent_symlinks() {
+        let digest = "0".repeat(64);
+
+        // Direct parent symlink: `usr/link` -> `../etc` with child `usr/link/payload`.
+        let mut direct = ArchiveInventory::default();
+        direct
+            .add(
+                "usr/link".to_owned(),
+                TarNode::Symlink {
+                    mode: 0o777,
+                    target: "../etc".to_owned(),
+                },
+            )
+            .expect("direct parent symlink fixture");
+        direct
+            .add(
+                "usr/link/payload".to_owned(),
+                TarNode::File {
+                    mode: 0o644,
+                    size: 4,
+                },
+            )
+            .expect("child under symlink fixture");
+        let direct_mtree = format!(
+            "#mtree\n\
+             ./usr/link uid=0 gid=0 mode=777 type=link time=0.0 link=../etc\n\
+             ./usr/link/payload uid=0 gid=0 mode=644 type=file time=0.0 size=4 sha256digest={digest}\n"
+        );
+        let error = direct
+            .agree(direct_mtree.as_bytes())
+            .expect_err("direct parent symlink traversal must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("traverses intra-archive symlink"),
+            "{error:#}"
+        );
+
+        // Multi-level ancestor symlink: `a` -> `target` with nested `a/b/c/file`.
+        let mut multilevel = ArchiveInventory::default();
+        multilevel
+            .add(
+                "a".to_owned(),
+                TarNode::Symlink {
+                    mode: 0o777,
+                    target: "target".to_owned(),
+                },
+            )
+            .expect("ancestor symlink fixture");
+        multilevel
+            .add("a/b".to_owned(), TarNode::Directory { mode: 0o755 })
+            .expect("intermediate dir fixture");
+        multilevel
+            .add(
+                "a/b/c/file".to_owned(),
+                TarNode::File {
+                    mode: 0o644,
+                    size: 4,
+                },
+            )
+            .expect("deep child fixture");
+        let multilevel_mtree = format!(
+            "#mtree\n\
+             ./a uid=0 gid=0 mode=777 type=link time=0.0 link=target\n\
+             ./a/b uid=0 gid=0 mode=755 type=dir time=0.0\n\
+             ./a/b/c/file uid=0 gid=0 mode=644 type=file time=0.0 size=4 sha256digest={digest}\n"
+        );
+        let error = multilevel
+            .agree(multilevel_mtree.as_bytes())
+            .expect_err("multi-level parent symlink traversal must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("traverses intra-archive symlink"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn agree_permits_leaf_symlinks_and_sibling_prefix_paths() -> Result<()> {
+        let digest = "0".repeat(64);
+        let mut inventory = ArchiveInventory::default();
+        inventory.add(
+            "a".to_owned(),
+            TarNode::Symlink {
+                mode: 0o777,
+                target: "target".to_owned(),
+            },
+        )?;
+        inventory.add("ab".to_owned(), TarNode::Directory { mode: 0o755 })?;
+        inventory.add(
+            "ab/file".to_owned(),
+            TarNode::File {
+                mode: 0o644,
+                size: 4,
+            },
+        )?;
+        inventory.add(
+            "ab/leaf".to_owned(),
+            TarNode::Symlink {
+                mode: 0o777,
+                target: "file".to_owned(),
+            },
+        )?;
+        let mtree = format!(
+            "#mtree\n\
+             ./a uid=0 gid=0 mode=777 type=link time=0.0 link=target\n\
+             ./ab uid=0 gid=0 mode=755 type=dir time=0.0\n\
+             ./ab/file uid=0 gid=0 mode=644 type=file time=0.0 size=4 sha256digest={digest}\n\
+             ./ab/leaf uid=0 gid=0 mode=777 type=link time=0.0 link=file\n"
+        );
+        inventory.agree(mtree.as_bytes())?;
+        Ok(())
     }
 }

@@ -35,10 +35,16 @@ pub(super) fn generated_recipe(path: &Path) -> Result<Option<String>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NONBLOCK);
+        // open(2) / CWE-59: refuse symlinks on the recipe leaf so a symlink
+        // swapped into place cannot redirect inspection to an unintended file.
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
-    let Ok(file) = options.open(path) else {
-        return Ok(None);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot inspect recipe {}", path.display()));
+        }
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -46,17 +52,19 @@ pub(super) fn generated_recipe(path: &Path) -> Result<Option<String>> {
     }
     let mut raw = Vec::new();
     file.take(MAX_RECIPE_BYTES + 1).read_to_end(&mut raw)?;
-    if !raw
+    // A truncated prefix cannot establish that a recipe is custom.
+    anyhow::ensure!(
+        raw.len() as u64 <= MAX_RECIPE_BYTES,
+        "Cannot inspect recipe {} exceeding {MAX_RECIPE_BYTES} bytes",
+        path.display()
+    );
+    let content = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    if !content
         .split(|byte| *byte == b'\n')
-        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == GENERATED_RECIPE_MARKER.as_bytes())
+        .any(|line| line.trim_ascii() == GENERATED_RECIPE_MARKER.as_bytes())
     {
         return Ok(None);
     }
-    anyhow::ensure!(
-        raw.len() as u64 <= MAX_RECIPE_BYTES,
-        "OMG-generated recipe {} exceeds {MAX_RECIPE_BYTES} bytes",
-        path.display()
-    );
     let recipe = String::from_utf8(raw)
         .with_context(|| format!("OMG-generated recipe {} is not valid UTF-8", path.display()))?;
     Ok(Some(recipe))

@@ -15,7 +15,9 @@ use super::index::PackageIndex;
 use super::protocol::StatusResult;
 #[cfg(feature = "arch")]
 use crate::package_managers::alpm_worker::AlpmWorker;
-use crate::package_managers::{InstalledCatalogObservation, PackageManager, get_package_manager};
+use crate::package_managers::{
+    InstalledCatalogObservation, PackageManager, manager_for, resolve_backend,
+};
 
 pub const GLOBAL_RATE_LIMIT_HZ: u32 = 100;
 pub const GLOBAL_RATE_LIMIT_BURST: u32 = 200;
@@ -145,12 +147,10 @@ impl SystemBackendAccess {
         clippy::unnecessary_wraps,
         reason = "constructor is fallible when the Arch backend initializes its ALPM worker"
     )]
-    pub(super) fn production() -> anyhow::Result<Self> {
+    pub(super) fn production(#[cfg(feature = "arch")] use_alpm: bool) -> anyhow::Result<Self> {
         Ok(Self::Production {
             #[cfg(feature = "arch")]
-            alpm_worker: if crate::package_managers::resolve_backend()?
-                == crate::package_managers::Backend::Arch
-            {
+            alpm_worker: if use_alpm {
                 Some(Arc::new(AlpmWorker::new()?))
             } else {
                 None
@@ -232,6 +232,12 @@ pub struct DaemonState {
     pub(super) security_scan_lock: tokio::sync::Mutex<()>,
     pub(super) background_security_scans: bool,
     pub(super) index: RwLock<PublishedIndex>,
+    /// Serializes blocking disk-cache writes (`fsync` / atomic rename) and
+    /// disk invalidations so `index` `RwLock` is never held across disk I/O.
+    ///
+    /// Lock ordering: always acquire `disk_cache_lock` before briefly checking
+    /// `index` (never acquire `disk_cache_lock` while holding `index`).
+    disk_cache_lock: Arc<Mutex<()>>,
     fast_status_path: OnceLock<PathBuf>,
     /// Locked because RefreshIndex must swap in a fresh AlpmWorker: libalpm
     /// caches loaded syncdbs in memory and never revalidates them on disk, so
@@ -260,10 +266,20 @@ impl DaemonState {
         self.cache_generation.load(Ordering::Acquire)
     }
 
+    fn is_current_index_at(
+        &self,
+        snapshot: &Arc<PackageIndex>,
+        expected_cache_generation: u64,
+    ) -> bool {
+        let current = read_lock(&self.index);
+        Arc::ptr_eq(&current.index, snapshot)
+            && self.cache_generation.load(Ordering::Acquire) == expected_cache_generation
+    }
+
     /// Run `action` only while `snapshot` is still the published index.
     /// Holding the read lock through the action prevents an old in-flight
     /// search from repopulating cache after a refresh clears it.
-    #[cfg(any(test, feature = "fedora"))]
+    #[cfg(test)]
     pub(super) fn with_current_index(
         &self,
         snapshot: &Arc<PackageIndex>,
@@ -279,6 +295,7 @@ impl DaemonState {
 
     /// Like `with_current_index`, but also verifies that no
     /// [`Self::clear_all_caches`] occurred since `expected_cache_generation`.
+    /// Intended for fast in-memory cache updates only (never disk I/O).
     pub(super) fn with_current_index_at(
         &self,
         snapshot: &Arc<PackageIndex>,
@@ -295,18 +312,44 @@ impl DaemonState {
         true
     }
 
+    /// Run a blocking disk-cache write (`fsync` / atomic rename) only if
+    /// `snapshot` and `expected_cache_generation` are still current,
+    /// serialized by `disk_cache_lock` so `index` `RwLock` is never held
+    /// across disk I/O.
+    pub(super) fn with_current_disk_cache_at(
+        &self,
+        snapshot: &Arc<PackageIndex>,
+        expected_cache_generation: u64,
+        action: impl FnOnce(),
+    ) -> bool {
+        let _disk_guard = lock_mutex(&self.disk_cache_lock);
+        if !self.is_current_index_at(snapshot, expected_cache_generation) {
+            return false;
+        }
+        action();
+        true
+    }
+
     pub(super) fn remember_fast_status_path(&self, path: PathBuf) -> &Path {
         self.fast_status_path.get_or_init(|| path).as_path()
     }
 
     fn clear_memory_caches_locked(&self) {
         self.cache_generation.fetch_add(1, Ordering::AcqRel);
-        self.cache.clear();
+        // Per `moka` docs, `invalidate_all()` advances the invalidation
+        // watermark synchronously; defer `moka::sync()` (`run_pending_tasks`)
+        // until after releasing the `index` write lock.
+        self.cache.invalidate_all();
     }
 
-    fn clear_disk_caches(&self) {
-        self.persistent.invalidate_status();
-        if let Some(path) = self.fast_status_path.get()
+    fn clear_disk_caches_locked(
+        disk_cache_lock: &Mutex<()>,
+        persistent: &super::db::PersistentCache,
+        fast_status_path: Option<&Path>,
+    ) {
+        let _disk_guard = lock_mutex(disk_cache_lock);
+        persistent.invalidate_status();
+        if let Some(path) = fast_status_path
             && let Err(error) = std::fs::remove_file(path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -315,6 +358,14 @@ impl DaemonState {
                 path.display()
             );
         }
+    }
+
+    fn clear_disk_caches(&self) {
+        Self::clear_disk_caches_locked(
+            &self.disk_cache_lock,
+            &self.persistent,
+            self.fast_status_path.get().map(PathBuf::as_path),
+        );
     }
 
     /// Clear in-memory caches and invalidate persisted status snapshots on disk.
@@ -326,6 +377,7 @@ impl DaemonState {
             let _guard = write_lock(&self.index);
             self.clear_memory_caches_locked();
         }
+        self.cache.sync();
         self.clear_disk_caches();
     }
 
@@ -361,6 +413,7 @@ impl DaemonState {
         self.index_generation.fetch_add(1, Ordering::Release);
         self.clear_memory_caches_locked();
         drop(current);
+        self.cache.sync();
         package_count
     }
 
@@ -381,37 +434,68 @@ impl DaemonState {
         package_count
     }
 
-    /// Swap in freshly constructed system backends so libalpm reloads the
-    /// sync databases from disk. Called by RefreshIndex (after `omg sync`):
-    /// without this, a worker created before the sync serves its frozen
-    /// in-memory update list until daemon restart.
-    pub(super) async fn refresh_system_backends(
+    /// Construct a fresh production backend (e.g. a new `AlpmWorker` that
+    /// reloads sync databases from disk) without swapping it into live state.
+    async fn stage_system_backends(
         &self,
         refresh_guard: tokio::sync::OwnedMutexGuard<()>,
         #[cfg(feature = "arch")] expected_epoch: Option<
             crate::package_managers::pacman_db::AlpmCatalogEpoch,
         >,
-    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> anyhow::Result<(
+        Option<SystemBackendAccess>,
+        tokio::sync::OwnedMutexGuard<()>,
+    )> {
         anyhow::ensure!(
             !self.native_tasks.is_closed(),
             "Native backends are shutting down"
         );
         if !self.uses_production_backends() {
-            return Ok(refresh_guard);
+            return Ok((None, refresh_guard));
         }
+        #[cfg(feature = "arch")]
         let backends = Arc::clone(&self.system_backends);
         let lifecycle = self.native_tasks.clone();
         self.native_tasks
             .spawn_blocking(move || {
-                // This task owns serialization even if its awaiting request is
-                // cancelled during uninterruptible native initialization/retirement.
-                let replacement = SystemBackendAccess::production()?;
-                anyhow::ensure!(!lifecycle.is_closed(), "Native backends are shutting down");
+                // Preserve the backend selected at daemon startup.
                 #[cfg(feature = "arch")]
-                if let Some(epoch) = expected_epoch {
-                    epoch.ensure_unchanged(
+                let use_alpm = read_lock(&backends).has_alpm_worker();
+                let replacement = SystemBackendAccess::production(
+                    #[cfg(feature = "arch")]
+                    use_alpm,
+                )?;
+                if lifecycle.is_closed() {
+                    replacement.retire();
+                    anyhow::bail!("Native backends are shutting down");
+                }
+                #[cfg(feature = "arch")]
+                if let Some(epoch) = expected_epoch
+                    && let Err(error) = epoch.ensure_unchanged(
                         crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()?,
-                    )?;
+                    )
+                {
+                    replacement.retire();
+                    return Err(error);
+                }
+                Ok((Some(replacement), refresh_guard))
+            })
+            .await
+            .context("Native backend staging task panicked")?
+    }
+
+    async fn commit_system_backends(
+        &self,
+        replacement: SystemBackendAccess,
+        refresh_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+        let backends = Arc::clone(&self.system_backends);
+        let lifecycle = self.native_tasks.clone();
+        self.native_tasks
+            .spawn_blocking(move || {
+                if lifecycle.is_closed() {
+                    replacement.retire();
+                    anyhow::bail!("Native backends are shutting down");
                 }
                 let retired = {
                     let mut current = write_lock(&backends);
@@ -421,7 +505,46 @@ impl DaemonState {
                 Ok(refresh_guard)
             })
             .await
-            .context("Native backend refresh task panicked")?
+            .context("Native backend commit task panicked")?
+    }
+
+    async fn retire_staged_backend(
+        &self,
+        staged: SystemBackendAccess,
+        refresh_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let _ = self
+            .native_tasks
+            .spawn_blocking(move || {
+                staged.retire();
+                drop(refresh_guard);
+            })
+            .await;
+    }
+
+    /// Swap in freshly constructed system backends so libalpm reloads the
+    /// sync databases from disk. Called by debounced RefreshIndex.
+    pub(super) async fn refresh_system_backends(
+        &self,
+        refresh_guard: tokio::sync::OwnedMutexGuard<()>,
+        #[cfg(feature = "arch")] expected_epoch: Option<
+            crate::package_managers::pacman_db::AlpmCatalogEpoch,
+        >,
+    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+        let (staged, refresh_guard) = self
+            .stage_system_backends(
+                refresh_guard,
+                #[cfg(feature = "arch")]
+                expected_epoch,
+            )
+            .await?;
+        match staged {
+            Some(replacement) => {
+                self.commit_system_backends(replacement, refresh_guard)
+                    .await
+            }
+            None => Ok(refresh_guard),
+        }
     }
 
     pub(super) async fn drain_native_backends(
@@ -508,6 +631,7 @@ impl DaemonState {
     pub(super) async fn publish_observed_status(
         &self,
         index: &Arc<PackageIndex>,
+        cache_generation: u64,
         status: Arc<StatusResult>,
         observation: Arc<dyn InstalledCatalogObservation>,
     ) {
@@ -515,7 +639,7 @@ impl DaemonState {
             .status_rpm_catalog_is_current(Arc::clone(&observation))
             .await
         {
-            self.with_current_index(index, || {
+            self.with_current_index_at(index, cache_generation, || {
                 self.cache.update_observed_status(status, observation);
             });
         }
@@ -544,7 +668,8 @@ impl DaemonState {
         let arch_backend = self.has_alpm_worker();
         #[cfg(feature = "arch")]
         let epoch = if arch_backend {
-            crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()
+            self.observe_alpm_catalog()
+                .await
                 .context("Failed to observe ALPM catalog before index rebuild")?
         } else {
             crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH
@@ -554,49 +679,64 @@ impl DaemonState {
             Arc::clone(&self.catalog_observation_budget),
         )
         .await?;
-        let _refresh_guard = self
-            .refresh_system_backends(
+        // Stage the replacement backend without mutating live state so a
+        // failed final observation check cannot leave a torn AlpmWorker/index pair.
+        let (staged_backend, refresh_guard) = self
+            .stage_system_backends(
                 refresh_guard,
                 #[cfg(feature = "arch")]
                 arch_backend.then_some(epoch),
             )
             .await?;
-        #[cfg(feature = "arch")]
-        if arch_backend {
-            epoch.ensure_unchanged(
-                crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()
-                    .context("Failed to observe ALPM catalog after index and backend rebuild")?,
-            )?;
+        let observation_check: anyhow::Result<()> =
+            async {
+                #[cfg(feature = "arch")]
+                if arch_backend {
+                    epoch.ensure_unchanged(self.observe_alpm_catalog().await.context(
+                        "Failed to observe ALPM catalog after index and backend rebuild",
+                    )?)?;
+                }
+                if let Some(observation) = &installed_observation {
+                    anyhow::ensure!(
+                        installed_catalog_is_current(
+                            Arc::clone(observation),
+                            Arc::clone(&self.catalog_observation_budget)
+                        )
+                        .await?,
+                        "Package catalog inputs changed before index publication"
+                    );
+                }
+                Ok(())
+            }
+            .await;
+        if let Err(error) = observation_check {
+            if let Some(staged) = staged_backend {
+                self.retire_staged_backend(staged, refresh_guard).await;
+            }
+            return Err(error);
         }
-        if let Some(observation) = &installed_observation {
-            anyhow::ensure!(
-                installed_catalog_is_current(
-                    Arc::clone(observation),
-                    Arc::clone(&self.catalog_observation_budget)
-                )
-                .await?,
-                "Package catalog inputs changed before index publication"
-            );
-        }
+        let _refresh_guard = match staged_backend {
+            Some(replacement) => {
+                self.commit_system_backends(replacement, refresh_guard)
+                    .await?
+            }
+            None => refresh_guard,
+        };
         let packages = self.replace_observed_index_memory(
             index,
             installed_observation,
             #[cfg(feature = "arch")]
             epoch,
         );
+        let disk_cache_lock = Arc::clone(&self.disk_cache_lock);
         let persistent = self.persistent.clone();
         let fast_status_path = self.fast_status_path.get().cloned();
         if let Err(error) = tokio::task::spawn_blocking(move || {
-            persistent.invalidate_status();
-            if let Some(path) = fast_status_path
-                && let Err(error) = std::fs::remove_file(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    "Failed to invalidate fast status at {}: {error}",
-                    path.display()
-                );
-            }
+            Self::clear_disk_caches_locked(
+                &disk_cache_lock,
+                &persistent,
+                fast_status_path.as_deref(),
+            );
         })
         .await
         {
@@ -647,11 +787,11 @@ impl DaemonState {
         if !self.uses_production_backends() {
             return Ok(());
         }
-        if !self.catalog_needs_heal() {
+        if !self.catalog_needs_heal().await? {
             return Ok(());
         }
         let refresh_guard = Arc::clone(&self.refresh_lock).lock_owned().await;
-        if !self.catalog_needs_heal() {
+        if !self.catalog_needs_heal().await? {
             return Ok(());
         }
         self.rebuild_production_index(refresh_guard).await?;
@@ -659,17 +799,31 @@ impl DaemonState {
     }
 
     #[cfg(feature = "arch")]
-    pub(super) fn catalog_needs_heal(&self) -> bool {
+    async fn observe_alpm_catalog(
+        &self,
+    ) -> anyhow::Result<crate::package_managers::pacman_db::AlpmCatalogEpoch> {
+        let budget = Arc::clone(&self.catalog_observation_budget);
+        tokio::time::timeout(CATALOG_OBSERVATION_TIMEOUT, async move {
+            let permit = budget.acquire_owned().await?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()
+            })
+            .await
+            .context("ALPM catalog observation task failed")?
+        })
+        .await
+        .context("ALPM catalog observation exceeded its deadline")?
+    }
+
+    #[cfg(feature = "arch")]
+    pub(super) async fn catalog_needs_heal(&self) -> anyhow::Result<bool> {
         if !self.has_alpm_worker() {
-            return false;
+            return Ok(false);
         }
-        match crate::package_managers::pacman_db::AlpmCatalogEpoch::observe() {
-            Err(_) => true,
-            Ok(disk) => {
-                let loaded = read_lock(&self.index).epoch;
-                disk != loaded
-            }
-        }
+        let disk = self.observe_alpm_catalog().await?;
+        let loaded = read_lock(&self.index).epoch;
+        Ok(disk != loaded)
     }
 
     pub(super) async fn status_counts(&self) -> anyhow::Result<(usize, usize, usize, usize)> {
@@ -686,10 +840,12 @@ impl DaemonState {
     }
 
     pub fn new() -> anyhow::Result<Self> {
-        let selected_backend = crate::package_managers::resolve_backend()?;
+        let backend = resolve_backend()?;
+        #[cfg(feature = "arch")]
+        let use_alpm = backend == crate::package_managers::Backend::Arch;
         let data_dir = crate::core::paths::daemon_data_dir();
         let persistent = Self::open_persistent_cache(&data_dir)?;
-        let package_manager = get_package_manager()?;
+        let package_manager = manager_for(backend)?;
         let load_catalog = || -> anyhow::Result<_> {
             let (index, observation) = if package_manager.name() == "dnf" {
                 let manager = Arc::clone(&package_manager);
@@ -717,23 +873,24 @@ impl DaemonState {
                     None,
                 )
             };
-            Ok((index, SystemBackendAccess::production()?, observation))
+            let backends = SystemBackendAccess::production(
+                #[cfg(feature = "arch")]
+                use_alpm,
+            )?;
+            Ok((index, backends, observation))
         };
         #[cfg(feature = "arch")]
-        let ((index, system_backends, installed_observation), index_epoch) =
-            if selected_backend == crate::package_managers::Backend::Arch {
-                crate::package_managers::pacman_db::AlpmCatalogEpoch::load_stable(
-                    crate::package_managers::pacman_db::AlpmCatalogEpoch::observe,
-                    load_catalog,
-                )?
-            } else {
-                (
-                    load_catalog()?,
-                    crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH,
-                )
-            };
-        #[cfg(not(feature = "arch"))]
-        let _ = selected_backend;
+        let ((index, system_backends, installed_observation), index_epoch) = if use_alpm {
+            crate::package_managers::pacman_db::AlpmCatalogEpoch::load_stable(
+                crate::package_managers::pacman_db::AlpmCatalogEpoch::observe,
+                load_catalog,
+            )?
+        } else {
+            (
+                load_catalog()?,
+                crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH,
+            )
+        };
         #[cfg(not(feature = "arch"))]
         let (index, system_backends, installed_observation) = load_catalog()?;
 
@@ -856,6 +1013,7 @@ impl DaemonState {
                 #[cfg(feature = "arch")]
                 epoch: index_epoch,
             }),
+            disk_cache_lock: Arc::new(Mutex::new(())),
             fast_status_path: OnceLock::new(),
             vulnerability_scanner: Arc::new(
                 crate::core::security::vulnerability::VulnerabilityScanner::new(),

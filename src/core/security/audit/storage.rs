@@ -13,7 +13,7 @@ use super::{AuditEntry, AuditError};
 pub(super) const DEFAULT_MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const DEFAULT_AUDIT_ARCHIVES: usize = 5;
 pub(super) const MAX_AUDIT_FIELD_BYTES: usize = 4096;
-/// Audit entries contain two bounded user-controlled fields plus fixed-size
+/// Audit entries contain three bounded user-controlled fields plus fixed-size
 /// metadata. Refuse an unexpectedly large trailing line instead of restoring
 /// the former full-log scan on every append.
 pub(super) const MAX_AUDIT_ENTRY_BYTES: usize = 128 * 1024;
@@ -55,7 +55,7 @@ pub(super) fn bounded_audit_field(value: &str) -> String {
 }
 
 pub(super) fn rotated_path(path: &Path, index: usize) -> PathBuf {
-    PathBuf::from(format!("{}.{index}", path.display()))
+    path.with_added_extension(index.to_string())
 }
 
 pub(super) fn open_read_file(path: &Path) -> Result<File, AuditError> {
@@ -118,23 +118,21 @@ pub(super) fn ensure_trailing_newline(file: &mut File) -> io::Result<()> {
 }
 
 pub(super) fn quarantine_corrupt_audit_log(path: &Path) -> Result<PathBuf, AuditError> {
-    let parent = path.parent().ok_or_else(|| AuditError::CreateDir {
-        path: path.display().to_string(),
-        source: io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"),
-    })?;
-    let file_name = path.file_name().map_or_else(
-        || "audit.jsonl".to_string(),
-        |f| f.to_string_lossy().into_owned(),
-    );
+    if path.file_name().is_none() {
+        return Err(AuditError::CreateDir {
+            path: path.display().to_string(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"),
+        });
+    }
     let stamp = jiff::Timestamp::now()
         .strftime("%Y%m%dT%H%M%S%.6fZ")
         .to_string();
 
-    let mut quarantined = parent.join(format!("{file_name}.corrupt-{stamp}"));
+    let mut quarantined = path.with_added_extension(format!("corrupt-{stamp}"));
     let mut counter = 1u32;
     // Check symlink_metadata so a dangling symlink at the quarantine path is not clobbered.
     while std::fs::symlink_metadata(&quarantined).is_ok() {
-        quarantined = parent.join(format!("{file_name}.corrupt-{stamp}-{counter}"));
+        quarantined = path.with_added_extension(format!("corrupt-{stamp}-{counter}"));
         counter += 1;
     }
 
@@ -175,6 +173,33 @@ pub(super) fn with_audit_read_lock<T>(
     }
 }
 
+/// Bound allocation before parsing, even for an unterminated interior record.
+pub(super) fn audit_lines(file: File) -> impl Iterator<Item = io::Result<String>> {
+    let mut reader = BufReader::new(file);
+    let limit = u64::try_from(MAX_AUDIT_ENTRY_BYTES + 2).unwrap_or(u64::MAX);
+    std::iter::from_fn(move || {
+        let mut line = String::new();
+        match reader.by_ref().take(limit).read_line(&mut line) {
+            Ok(0) => return None,
+            Err(error) => return Some(Err(error)),
+            Ok(_) => {}
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        if line.len() > MAX_AUDIT_ENTRY_BYTES {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("audit entry exceeds {MAX_AUDIT_ENTRY_BYTES} bytes"),
+            )));
+        }
+        Some(Ok(line))
+    })
+}
+
 /// Read every JSONL entry. Missing files are empty; symlinks, IO, and parse failures are errors.
 pub(super) fn read_all_entries(path: &Path) -> Result<Vec<AuditEntry>, AuditError> {
     with_audit_read_lock(path, || read_all_entries_unlocked(path))
@@ -191,7 +216,7 @@ fn read_all_entries_unlocked(path: &Path) -> Result<Vec<AuditEntry>, AuditError>
 
     let path_str = path.display().to_string();
     let mut entries = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
+    for (index, line) in audit_lines(file).enumerate() {
         let line = line.map_err(|source| AuditError::Read {
             path: path_str.clone(),
             source,
@@ -230,7 +255,8 @@ pub(super) fn get_last_hash(path: &Path) -> Result<String, AuditError> {
         return Ok("genesis".to_string());
     }
 
-    let max_tail_bytes = u64::try_from(MAX_AUDIT_ENTRY_BYTES + 2).unwrap_or(u64::MAX);
+    // Include the preceding separator and a possible CRLF terminator.
+    let max_tail_bytes = u64::try_from(MAX_AUDIT_ENTRY_BYTES + 3).unwrap_or(u64::MAX);
     let tail_start = length.saturating_sub(max_tail_bytes);
     file.seek(SeekFrom::Start(tail_start))
         .map_err(|source| AuditError::Read {
@@ -238,7 +264,8 @@ pub(super) fn get_last_hash(path: &Path) -> Result<String, AuditError> {
             source,
         })?;
     let mut tail = Vec::with_capacity(usize::try_from(length - tail_start).unwrap_or(0));
-    file.read_to_end(&mut tail)
+    file.take(max_tail_bytes)
+        .read_to_end(&mut tail)
         .map_err(|source| AuditError::Read {
             path: path.display().to_string(),
             source,
@@ -250,19 +277,19 @@ pub(super) fn get_last_hash(path: &Path) -> Result<String, AuditError> {
     {
         tail.pop();
     }
-    if tail.is_empty() {
+    if tail.is_empty() && tail_start == 0 {
         return Ok("genesis".to_string());
     }
     let line_start = tail
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |index| index + 1);
-    if tail_start > 0 && line_start == 0 {
+    if (tail_start > 0 && line_start == 0) || tail.len() - line_start > MAX_AUDIT_ENTRY_BYTES {
         return Err(AuditError::Read {
             path: path.display().to_string(),
             source: io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("trailing audit entry exceeds {MAX_AUDIT_ENTRY_BYTES} bytes"),
+                format!("no complete audit entry within {MAX_AUDIT_ENTRY_BYTES} bytes"),
             ),
         });
     }

@@ -142,8 +142,8 @@ fn unknown_coverage_is_separate_from_source_grade_and_possible_findings() -> any
         name: "candidate".into(),
         version: "1-1".into(),
         architecture: Some("x86_64".into()),
-        origin: SecurityOrigin::OtherRepository {
-            repository: "private".into(),
+        origin: SecurityOrigin::ArchRepository {
+            repository: "core".into(),
         },
         advisory_source: None,
         description: String::new(),
@@ -450,6 +450,16 @@ fn separate_license_entries_preserve_all_obligations_and_group_alternatives() {
 }
 
 #[test]
+fn combined_licenses_require_independently_balanced_groups() {
+    assert!(combined_license_expression(["(MIT", "GPL-3.0)"]).is_none());
+    assert!(combined_license_expression(["MIT) OR (Apache-2.0", "GPL-3.0"]).is_none());
+    assert_eq!(
+        combined_license_expression(["(MIT OR Apache-2.0)", "GPL-3.0"]).as_deref(),
+        Some("((MIT OR Apache-2.0)) AND (GPL-3.0)")
+    );
+}
+
+#[test]
 fn advisory_family_aliases_have_exact_case_and_one_plus_boundaries() {
     use LicenseClassification::{Copyleft, Permissive, Proprietary, StrongCopyleft, Unknown};
     let families = [
@@ -572,8 +582,14 @@ fn advisory_family_aliases_have_exact_case_and_one_plus_boundaries() {
 fn advisory_unknown_references_and_exception_operands_do_not_invent_families() {
     use LicenseClassification::{Copyleft, Permissive, StrongCopyleft, Unknown};
     assert_eq!(classify_license_expression("MIT WITH AGPL-3.0"), Permissive);
+    // SPDX v2.3 Annex IV forbids LicenseRef- as a WITH exception; SPDX v3.0
+    // SimpleLicensing permits AdditionRef-.
     assert_eq!(
         classify_license_expression("GPL2 WITH LicenseRef-exception"),
+        Unknown
+    );
+    assert_eq!(
+        classify_license_expression("GPL2 WITH AdditionRef-exception"),
         Copyleft
     );
     assert_eq!(
@@ -582,6 +598,14 @@ fn advisory_unknown_references_and_exception_operands_do_not_invent_families() {
     );
     let allowed = &["MIT".to_owned()];
     for reference in ["LicenseRef-private", "DocumentRef-x.1:LicenseRef-private"] {
+        assert!(license_matches_allowlist(
+            reference,
+            &[reference.to_owned()]
+        ));
+        assert!(!license_matches_allowlist(
+            reference,
+            &[format!("{reference}+")]
+        ));
         for operator in ["AND", "OR"] {
             assert_eq!(
                 classify_license_expression(&format!("{reference} {operator} GPL2")),
@@ -605,8 +629,9 @@ fn advisory_unknown_references_and_exception_operands_do_not_invent_families() {
             allowed
         ));
     }
-    assert!(license_matches_allowlist("MIT WITH AGPL-3.0", allowed));
-    assert!(license_matches_allowlist("MIT GPL2", allowed));
+    // Fail closed on unallowlisted WITH exceptions and juxtaposed cumulative obligations (CWE-863).
+    assert!(!license_matches_allowlist("MIT WITH AGPL-3.0", allowed));
+    assert!(!license_matches_allowlist("MIT GPL2", allowed));
 }
 
 #[test]
@@ -617,6 +642,10 @@ fn expression_lexical_admission_rejects_unsupported_punctuation() {
         "MIT, GPL2",
         "MIT/GPL2",
         "MIT:GPL2",
+        "LicenseRef- OR MIT",
+        "LicenseRef-custom+ OR MIT",
+        "DocumentRef- OR MIT",
+        "DocumentRef-x OR MIT",
         "DocumentRef-:LicenseRef-x OR MIT",
         "DocumentRef-x:LicenseRef- OR MIT",
         "DocumentRef-x:LicenseRef-y:z OR MIT",
@@ -659,13 +688,13 @@ fn expression_parser_refuses_stationary_and_backward_cursors() {
 }
 
 #[test]
-fn expression_parser_consumes_every_implicit_or_operand() {
+fn expression_parser_consumes_every_implicit_and_operand() {
     let expression = SpdxParser::parse_expression("MIT Apache-2.0 BSD-3-Clause")
         .expect("every identifier must be consumed");
     assert_eq!(
         expression,
-        SpdxExpr::Or(
-            Box::new(SpdxExpr::Or(
+        SpdxExpr::And(
+            Box::new(SpdxExpr::And(
                 Box::new(SpdxExpr::Id("mit".into())),
                 Box::new(SpdxExpr::Id("apache-2.0".into()))
             )),
@@ -770,14 +799,14 @@ fn source_policy_assigns_verified_grade_only_to_official_packages() {
         SecurityOrigin::ArchRepository {
             repository: "core".into(),
         },
-        SecurityOrigin::OtherRepository {
-            repository: "fixture".into(),
-        },
         SecurityOrigin::DistributionPackage,
     ] {
         assert!(policy.check_source("system", &origin, None).is_ok());
     }
     for origin in [
+        SecurityOrigin::OtherRepository {
+            repository: "fixture".into(),
+        },
         SecurityOrigin::AurArchive,
         SecurityOrigin::LocalArchive,
         SecurityOrigin::NpmRegistry,
@@ -1269,10 +1298,15 @@ fn spdx_expression_precedence_is_enforced() {
     let mit = &["MIT".to_string()];
     let mit_apache = &["MIT".to_string(), "Apache-2.0".to_string()];
 
-    // OR-any semantics are preserved.
+    // OR-any semantics are preserved; MIT in allowlist does NOT satisfy MIT+ (CWE-863).
     assert!(license_matches_allowlist("GPL-3.0 OR MIT", mit));
     assert!(license_matches_allowlist("GPL-3.0 OR MIT", mit_apache));
-    assert!(license_matches_allowlist("MIT+ OR GPL-3.0", mit));
+    assert!(!license_matches_allowlist("MIT+ OR GPL-3.0", mit));
+    assert!(license_matches_allowlist(
+        "MIT+ OR GPL-3.0",
+        &["MIT+".to_string()]
+    ));
+    assert!(license_matches_allowlist("MIT", &["MIT+".to_string()]));
 
     // AND requires every operand, even inside groupings.
     assert!(!license_matches_allowlist("MIT AND GPL-3.0", mit));
@@ -1285,11 +1319,15 @@ fn spdx_expression_precedence_is_enforced() {
         mit_apache
     ));
 
-    // WITH exceptions evaluate by their base identifier.
+    // WITH exceptions require the exact `id WITH exception` pair in the allowlist.
     let gpl = &["GPL-2.0".to_string()];
-    assert!(license_matches_allowlist(
+    assert!(!license_matches_allowlist(
         "GPL-2.0 WITH Classpath-exception-2.0",
         gpl
+    ));
+    assert!(license_matches_allowlist(
+        "GPL-2.0 WITH Classpath-exception-2.0",
+        &["GPL-2.0 WITH Classpath-exception-2.0".to_string()]
     ));
 
     // Malformed expressions fail closed instead of matching loosely.
@@ -1768,4 +1806,145 @@ fn oversized_multibyte_utf8_policy_reports_size_limit_error() {
         source.to_string().contains("exceeds 1 MiB limit"),
         "expected size limit error, got: {source}"
     );
+}
+
+#[test]
+fn policy_errors_sanitize_terminal_control_sequences() {
+    let hostile_name = "pkg\x1b]0;spoof\x07\u{202e}evil";
+    let hostile_license = "GPL-3.0\x1b[31m\nfake";
+
+    let grade_err = SecurityPolicy {
+        minimum_grade: SecurityGrade::Verified,
+        ..SecurityPolicy::default()
+    }
+    .check_package(hostile_name, false, None, SecurityGrade::Community)
+    .expect_err("grade below minimum");
+    assert!(matches!(grade_err, PolicyError::GradeTooLow { .. }));
+
+    let banned_err = SecurityPolicy {
+        banned_packages: vec![hostile_name.to_owned()],
+        ..SecurityPolicy::default()
+    }
+    .check_package(hostile_name, false, None, SecurityGrade::Verified)
+    .expect_err("banned package");
+    assert!(matches!(banned_err, PolicyError::Banned { .. }));
+
+    let aur_err = SecurityPolicy {
+        allow_aur: false,
+        ..SecurityPolicy::default()
+    }
+    .check_package(hostile_name, true, None, SecurityGrade::Verified)
+    .expect_err("aur disabled");
+    assert!(matches!(aur_err, PolicyError::AurDisabled { .. }));
+
+    let pgp_err = SecurityPolicy {
+        require_pgp: true,
+        ..SecurityPolicy::default()
+    }
+    .check_package(hostile_name, false, None, SecurityGrade::Community)
+    .expect_err("pgp required");
+    assert!(matches!(pgp_err, PolicyError::PgpRequired { .. }));
+
+    let license_policy = SecurityPolicy {
+        allowed_licenses: vec!["MIT".to_owned()],
+        ..SecurityPolicy::default()
+    };
+    let license_err = license_policy
+        .check_package(
+            hostile_name,
+            false,
+            Some(hostile_license),
+            SecurityGrade::Verified,
+        )
+        .expect_err("license not allowed");
+    assert!(matches!(license_err, PolicyError::LicenseNotAllowed { .. }));
+
+    let unknown_lic_err = license_policy
+        .check_package(hostile_name, false, None, SecurityGrade::Verified)
+        .expect_err("license unknown");
+    assert!(matches!(
+        unknown_lic_err,
+        PolicyError::LicenseUnknown { .. }
+    ));
+
+    for error in [
+        grade_err,
+        banned_err,
+        aur_err,
+        pgp_err,
+        license_err,
+        unknown_lic_err,
+    ] {
+        let rendered = error.to_string();
+        assert!(!rendered.contains('\x1b'), "ESC leaked: {rendered:?}");
+        assert!(!rendered.contains('\x07'), "BEL leaked: {rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "bidi leaked: {rendered:?}");
+        assert!(!rendered.contains('\n'), "newline leaked: {rendered:?}");
+    }
+}
+
+#[test]
+fn spdx_fail_closed_with_juxtaposition_plus_and_addition_ref() {
+    let mit_only = &["MIT".to_owned()];
+
+    // WITH exceptions fail closed unless the exact pair is allowlisted (SPDX v2.3 Annex IV, CWE-863).
+    assert!(!license_matches_allowlist(
+        "MIT WITH Custom-Exception",
+        mit_only
+    ));
+    assert!(!license_matches_allowlist(
+        "MIT WITH Classpath-exception-2.0",
+        mit_only
+    ));
+    assert!(license_matches_allowlist(
+        "MIT WITH Classpath-exception-2.0",
+        &["mit with classpath-exception-2.0".to_owned()]
+    ));
+    // LicenseRef- is invalid on the RHS of WITH per SPDX v2.3 Annex IV.
+    assert!(!license_matches_allowlist(
+        "MIT WITH LicenseRef-custom",
+        &["MIT WITH LicenseRef-custom".to_owned()]
+    ));
+
+    // Juxtaposition fails closed as AND (cumulative obligations).
+    assert!(!license_matches_allowlist("MIT GPL2", mit_only));
+    assert!(license_matches_allowlist(
+        "MIT GPL2",
+        &["MIT".to_owned(), "GPL2".to_owned()]
+    ));
+
+    // MIT does not satisfy MIT+ (unreviewed future versions), while MIT+ satisfies MIT and MIT+.
+    assert!(!license_matches_allowlist("MIT+", mit_only));
+    assert!(license_matches_allowlist("MIT+", &["MIT+".to_owned()]));
+    assert!(license_matches_allowlist("MIT", &["MIT+".to_owned()]));
+    assert!(!license_matches_allowlist(
+        "MIT+ WITH Classpath-exception-2.0",
+        &["MIT WITH Classpath-exception-2.0".to_owned()]
+    ));
+    assert!(license_matches_allowlist(
+        "MIT WITH Classpath-exception-2.0",
+        &["MIT+ WITH Classpath-exception-2.0".to_owned()]
+    ));
+
+    // SPDX v3.0 SimpleLicensing AdditionRef- support.
+    assert!(license_matches_allowlist(
+        "MIT WITH AdditionRef-custom-1.0",
+        &["MIT WITH AdditionRef-custom-1.0".to_owned()]
+    ));
+    assert!(!license_matches_allowlist(
+        "MIT WITH AdditionRef-custom-1.0",
+        mit_only
+    ));
+    assert!(license_matches_allowlist(
+        "AdditionRef-custom-1.0",
+        &["AdditionRef-custom-1.0".to_owned()]
+    ));
+    assert!(!license_matches_allowlist(
+        "AdditionRef-",
+        &["AdditionRef-".to_owned()]
+    ));
+    assert!(!license_matches_allowlist(
+        "AdditionRef-custom+",
+        &["AdditionRef-custom+".to_owned()]
+    ));
 }

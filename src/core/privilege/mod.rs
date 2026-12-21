@@ -6,11 +6,9 @@
 mod elevation;
 mod terminal_review;
 
-#[cfg(not(test))]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(test))]
 use anyhow::Context;
 
 #[cfg(all(test, feature = "arch"))]
@@ -25,19 +23,22 @@ use self::elevation::{
 };
 #[cfg(all(test, target_os = "linux"))]
 use self::terminal_review::review_terminal_device_path;
+#[cfg(test)]
+use self::terminal_review::sanitize_review_details;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use self::terminal_review::{review_io_count, verify_review_terminal};
 #[cfg(test)]
 use super::security::advisory_review::AdvisoryReviewKind;
 
-#[cfg(feature = "arch")]
-pub(crate) use self::elevation::native_omarchy_command;
+pub(crate) use self::elevation::resolve_invoking_user;
 #[cfg(feature = "fedora")]
 pub(crate) use self::elevation::run_privileged_dnf;
 pub use self::elevation::{
     invoking_uid, root_controlled_program_path, run_privileged_child, run_privileged_program,
     run_self_sudo, sudo_command, system_command,
 };
+#[cfg(feature = "arch")]
+pub(crate) use self::elevation::{native_omarchy_command, scrub_std_env};
 pub(crate) use self::terminal_review::confirm_security_review;
 
 /// Privileged command lookup never consults the invoking user's PATH.
@@ -63,7 +64,6 @@ pub const FLOW_PARENT_RECORDS: &str = "__omg_parent_records";
 
 /// Global mutex to serialize privilege elevation attempts
 /// Prevents deadlocks when multiple threads try to elevate simultaneously
-#[cfg(not(test))]
 static ELEVATION_MUTEX: Mutex<()> = Mutex::new(());
 
 /// Global flag to track if --yes was specified for non-interactive mode
@@ -108,82 +108,11 @@ pub struct SystemPrivilegeChecker;
 
 impl PrivilegeChecker for SystemPrivilegeChecker {
     fn is_root(&self) -> bool {
-        #[cfg(unix)]
-        {
-            rustix::process::geteuid().is_root()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        is_root()
     }
 
     fn elevate(&self, operation: &str, args: &[String]) -> std::io::Result<()> {
         elevate_for_operation(operation, args)
-    }
-}
-
-/// Mock privilege checker for testing
-#[cfg(test)]
-pub struct MockPrivilegeChecker {
-    pub is_root_value: bool,
-    pub should_elevate: bool,
-    pub elevation_log: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>,
-}
-
-#[cfg(test)]
-impl Default for MockPrivilegeChecker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(test)]
-impl MockPrivilegeChecker {
-    pub fn new() -> Self {
-        Self {
-            is_root_value: false,
-            should_elevate: true,
-            elevation_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        }
-    }
-
-    pub fn set_root(&mut self, is_root: bool) {
-        self.is_root_value = is_root;
-    }
-
-    pub fn set_elevation_allowed(&mut self, allowed: bool) {
-        self.should_elevate = allowed;
-    }
-
-    pub fn get_elevation_log(&self) -> Vec<(String, Vec<String>)> {
-        self.elevation_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-#[cfg(test)]
-impl PrivilegeChecker for MockPrivilegeChecker {
-    fn is_root(&self) -> bool {
-        self.is_root_value
-    }
-
-    fn elevate(&self, operation: &str, args: &[String]) -> std::io::Result<()> {
-        self.elevation_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((operation.to_string(), args.to_vec()));
-
-        if self.should_elevate {
-            Ok(())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Mock elevation denied",
-            ))
-        }
     }
 }
 
@@ -201,70 +130,90 @@ pub fn is_root() -> bool {
     }
 }
 
-/// Re-execute the current command with sudo if not root
-/// This replaces the current process - it doesn't return on success
+/// Re-execute the current command under `sudo` if not already effective root.
+///
+/// # Return contract
+/// - Returns `Ok(())` **only** when the current process is already running as
+///   effective root (`is_root() == true`).
+/// - **Does not return** when elevation runs: delegates to [`run_self_sudo`],
+///   which terminates the calling process via `std::process::exit` with the
+///   elevated child's exit code (or `1` if terminated by signal) regardless of
+///   whether the child succeeded or failed.
+/// - Returns `Err(...)` when not root and elevation could not be started or
+///   authorized (for example: dev/test mode, `--yes` without cached
+///   credentials, missing/untrusted `sudo`, or runtime/thread setup failure).
+///
+/// Serialized by `ELEVATION_MUTEX` to prevent concurrent password prompts.
+/// For an elevated step inside a larger workflow that must continue afterwards,
+/// use [`run_privileged_child`] instead.
 pub fn elevate_if_needed(args: &[String]) -> anyhow::Result<()> {
     if is_root() {
         return Ok(());
     }
 
-    #[cfg(test)]
-    {
-        let _ = args;
-        Ok(())
+    // Acquire lock before elevation to prevent concurrent sudo attempts
+    let _guard = ELEVATION_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let yes_mode = YES_FLAG.load(Ordering::Relaxed);
+    tracing::debug!(
+        "Not running as root, attempting elevation. yes_mode={}",
+        yes_mode
+    );
+
+    // Skip argv[0] as run_self_sudo adds the executable path itself
+    let args_refs: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .map(std::string::String::as_str)
+        .collect();
+
+    let run_elevation = |args_refs: &[&str]| -> anyhow::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("Failed to create runtime")?
+            .block_on(run_self_sudo(args_refs))
+    };
+
+    // Creating a runtime and calling block_on panics when invoked from
+    // within an existing async runtime. When we are inside one, isolate
+    // the elevation on a dedicated thread with its own runtime instead.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || run_elevation(&args_refs))
+                .context("Failed to start elevation thread")?
+                .join()
+                .map_err(|_| anyhow::anyhow!("elevation thread panicked"))?
+        })?;
+    } else {
+        run_elevation(&args_refs)?;
     }
 
-    #[cfg(not(test))]
-    {
-        // Acquire lock before elevation to prevent concurrent sudo attempts
-        let _guard = ELEVATION_MUTEX
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let yes_mode = YES_FLAG.load(Ordering::Relaxed);
-        tracing::debug!(
-            "Not running as root, attempting elevation. yes_mode={}",
-            yes_mode
-        );
-
-        // Skip argv[0] as run_self_sudo adds the executable path itself
-        let args_refs: Vec<&str> = args
-            .iter()
-            .skip(1)
-            .map(std::string::String::as_str)
-            .collect();
-
-        let run_elevation = |args_refs: &[&str]| -> anyhow::Result<()> {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("Failed to create runtime")?
-                .block_on(run_self_sudo(args_refs))
-        };
-
-        // Creating a runtime and calling block_on panics when invoked from
-        // within an existing async runtime. When we are inside one, isolate
-        // the elevation on a dedicated thread with its own runtime instead.
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| run_elevation(&args_refs))
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("elevation thread panicked"))?
-            })?;
-        } else {
-            run_elevation(&args_refs)?;
-        }
-
-        // If run_self_sudo returns, it means the command succeeded.
-        // We exit here to mimic exec() behavior (process replacement)
-        std::process::exit(0);
-    }
+    Ok(())
 }
 
-/// Request elevation for a specific operation, checking against a whitelist
+/// Request elevation with full `argv` (including `argv[0]`, the executable name).
+///
+/// Enforces least-privilege operation allowlisting (CWE-250): `operation` must
+/// be in the root-allowed set and must match `args[1]`, otherwise returns
+/// `Err(ErrorKind::PermissionDenied)` without touching `sudo`.
+///
+/// # Return contract
+/// Mirrors [`elevate_if_needed`]:
+/// - Returns `Ok(())` **only** when already effective root and validation passes.
+/// - **Does not return** when elevation executes (the process exits with the
+///   elevated child's status via [`run_self_sudo`]).
+/// - Returns `Err(...)` on allowlist/argv mismatch (`PermissionDenied`) or when
+///   elevation cannot be started (`ErrorKind::Other`).
 pub fn elevate_for_operation(operation: &str, args: &[String]) -> std::io::Result<()> {
-    // Security: Only allow elevation for known safe operations
+    validate_elevation_operation(operation, args)?;
+    elevate_if_needed(args).map_err(std::io::Error::other)
+}
+
+fn validate_elevation_operation(operation: &str, args: &[String]) -> std::io::Result<()> {
     const ALLOWED_ROOT_OPS: &[&str] = &["install", "remove", "upgrade", "update", "sync", "clean"];
 
     if !ALLOWED_ROOT_OPS.contains(&operation) {
@@ -274,7 +223,40 @@ pub fn elevate_for_operation(operation: &str, args: &[String]) -> std::io::Resul
         ));
     }
 
-    elevate_if_needed(args).map_err(std::io::Error::other)
+    if args.get(1).map(String::as_str) != Some(operation) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Requested operation does not match the command to elevate",
+        ));
+    }
+
+    for arg in args.iter().skip(2) {
+        if arg.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Elevation arguments must not contain empty tokens",
+            ));
+        }
+        if arg.chars().any(char::is_control) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Elevation arguments must not contain control characters",
+            ));
+        }
+        if arg.starts_with(crate::core::security::policy::POLICY_MARKER) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Elevation arguments must not contain policy handoff markers",
+            ));
+        }
+        if arg == ELEVATED_MARKER {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Elevation arguments must not contain internal elevation markers",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

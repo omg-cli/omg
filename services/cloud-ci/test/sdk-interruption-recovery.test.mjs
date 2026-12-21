@@ -61,6 +61,7 @@ export class Probe extends CI{
  }
 }
 export default{async fetch(request,env){
+ try {
  await env.BUCKET.put('runs/'+id+'/request.json',JSON.stringify(input));
  const counter=env.COUNTER.getByName('counts');
  const instance=await env.PROBE.create({id,params:{provider:'fixture',providerData:{},owner:'omg-cli',repo:'omg',sha,ref:input.ref,event:{type:'push'}}});
@@ -74,6 +75,9 @@ export default{async fetch(request,env){
  const objects={};
  for(const check of before.receipt.checks)for(const key of [check.stdoutKey,check.stderrKey]){const obj=await env.BUCKET.get(key);if(obj)objects[key]=await obj.text();}
  return Response.json({label:'SYNTHETIC LOCAL WORKERD: actual SDK/RPC/CIWorkflow/pipeline; no containers/native/cloud acceptance',mode,before,after,objects});
+ } catch (error) {
+  return new Response(error.stack ?? String(error), {status:500});
+ }
 }};`;
 
 const built=await Bun.build({entrypoints:['actual-ci:entry'],target:'browser',external:['cloudflare:workers','node:*'],plugins:[{name:'actual production CI path with sandbox transport fixture',setup(build){
@@ -88,7 +92,7 @@ return {contents:code.replace(anchor,"throw new Error('mutation: dropped interru
 
 assert.equal(built.success,true,JSON.stringify(built.logs));
 const worker=await built.outputs[0].text();
-const program=`import {createRequire} from 'node:module';const require=createRequire(${JSON.stringify(pathToFileURL(c+'/services/cloud-ci/node_modules/wrangler/package.json').href)});const {Miniflare,convertV4MiniflareOptions}=require('miniflare');const mf=new Miniflare(convertV4MiniflareOptions({modules:true,compatibilityDate:'2026-10-20',compatibilityFlags:['nodejs_compat'],r2Buckets:['BUCKET'],durableObjects:{COUNTER:{className:'Counter',useSQLite:true},INTERRUPTER:{className:'Interrupter',useSQLite:true}},workflows:{PROBE:{name:'actual-ci-interruption-proof',className:'Probe'}},script:${JSON.stringify(worker)}}));try{const response=await mf.dispatchFetch('https://synthetic.invalid');console.log(await response.text());}finally{await mf.dispose();}`;
+const program=`import {createRequire} from 'node:module';const require=createRequire(${JSON.stringify(pathToFileURL(c+'/services/cloud-ci/node_modules/wrangler/package.json').href)});const {Miniflare,convertV4MiniflareOptions}=require('miniflare');const mf=new Miniflare(convertV4MiniflareOptions({handleStructuredLogs:({message})=>console.error(message),modules:true,compatibilityDate:'2026-10-20',compatibilityFlags:['nodejs_compat'],r2Buckets:['BUCKET'],durableObjects:{COUNTER:{className:'Counter',useSQLite:true},INTERRUPTER:{className:'Interrupter',useSQLite:true}},workflows:{PROBE:{name:'actual-ci-interruption-proof',className:'Probe'}},script:${JSON.stringify(worker)}}));try{const response=await mf.dispatchFetch('https://synthetic.invalid');const body=await response.text();if(!response.ok)throw new Error(body);console.log(body);}finally{await mf.dispose();}`;
 const child=Bun.spawn(['node','--input-type=module','-'],{stdin:new TextEncoder().encode(program),stdout:'pipe',stderr:'pipe',timeout:30000,killSignal:'SIGKILL'});
 const [exit,output,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
 assert.equal(exit,0,stderr);

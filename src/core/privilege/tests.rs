@@ -1,3 +1,46 @@
+#[test]
+fn direct_sudo_requires_a_maintenance_command() {
+    use super::elevation::validate_native_maintenance;
+
+    for (program, args) in [
+        ("apt-get", &["install", "pkg"][..]),
+        ("apt-get", &["-y", "dist-upgrade"]),
+        ("apt-get", &["remove", "-y", "--", "libc++1:amd64"]),
+        ("apt-get", &["remove", "-y", "--", "pkg+"]),
+        ("apt-get", &["remove", "-y", "--", "pkg+=1"]),
+        ("dnf", &["--comment=omg-test", "upgrade", "-y"]),
+        ("dnf", &["--cacheonly", "install", "pkg"]),
+        ("dnf", &["replay", "transaction"]),
+        ("dnf", &["remove", "-y", "--config=other"]),
+        ("/usr/bin/apt-get", &["install", "pkg"]),
+    ] {
+        assert!(
+            validate_native_maintenance(program, args).is_err(),
+            "{args:?}"
+        );
+    }
+    for (program, args) in [
+        ("apt-get", &["update"][..]),
+        ("dnf", &["--comment=omg-test", "remove", "-y", "pkg"]),
+        ("dnf", &["autoremove", "--assumeyes"]),
+        ("dnf", &["clean", "packages"]),
+        (
+            "dnf",
+            &[
+                "--refresh",
+                "--setopt=*.skip_if_unavailable=false",
+                "makecache",
+                "-y",
+            ],
+        ),
+    ] {
+        assert!(
+            validate_native_maintenance(program, args).is_ok(),
+            "{args:?}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn review_terminal_device_paths_accept_only_kernel_pts_and_virtual_terminals() {
@@ -591,16 +634,65 @@ fn privileged_env_scrub_covers_dyld_and_shell_startup_vectors() {
         "BASH_ENV",
         "ENV",
         "PS4",
+        "CDPATH",
+        "IFS",
+        "GLOBIGNORE",
+        "ZDOTDIR",
+        "SHELLOPTS",
+        "BASHOPTS",
         "PERL5OPT",
+        "PERLLIB",
         "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
         "RUBYOPT",
         "NODE_OPTIONS",
+        "DOAS_USER",
     ] {
         assert!(
             removed.contains(name),
             "{name} must be scrubbed from sudo children"
         );
     }
+}
+
+#[test]
+fn review_details_sanitization_strips_osc_and_bidi_while_preserving_newlines() {
+    let raw = "pkg 1.0\n\u{1b}]52;c;c2VjcmV0\u{7}CVE-2026-0001\r\n\u{1b}]8;;https://evil.example\u{1b}\\click\u{202e}txt";
+    let cleaned = super::sanitize_review_details(raw);
+    assert_eq!(cleaned.lines().count(), 3);
+    assert!(!cleaned.contains('\u{1b}'), "ESC leaked: {cleaned:?}");
+    assert!(!cleaned.contains('\u{7}'), "BEL leaked: {cleaned:?}");
+    assert!(!cleaned.contains('\r'), "CR leaked: {cleaned:?}");
+    assert!(
+        !cleaned.contains('\u{202e}'),
+        "RLO bidi leaked: {cleaned:?}"
+    );
+    assert!(cleaned.starts_with("pkg 1.0\n"));
+    assert!(cleaned.contains("CVE-2026-0001\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn system_command_removes_dynamic_linker_and_bash_func_prefixes() {
+    temp_env::with_vars(
+        [
+            ("LD_ORIGIN_PATH", Some("/tmp/evil")),
+            ("DYLD_PRINT_LIBRARIES", Some("1")),
+            ("BASH_FUNC_evil%%", Some("() { :; }")),
+        ],
+        || {
+            let command = super::system_command("printenv").unwrap();
+            for name in ["LD_ORIGIN_PATH", "DYLD_PRINT_LIBRARIES", "BASH_FUNC_evil%%"] {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(key, value)| key == name && value.is_none()),
+                    "{name} must be scrubbed from privileged children"
+                );
+            }
+        },
+    );
 }
 
 #[cfg(unix)]
@@ -1009,90 +1101,93 @@ async fn payload_spawn_failure_keeps_context_without_retry() {
 }
 
 #[test]
-fn test_elevate_for_operation_whitelist() {
-    let empty_args = Vec::new();
-    // Allowed operations
-    assert!(elevate_for_operation("install", &empty_args).is_ok()); // Should try to elevate (mocked or skipped in test env)
-    assert!(elevate_for_operation("remove", &empty_args).is_ok());
-    assert!(elevate_for_operation("upgrade", &empty_args).is_ok());
-    assert!(elevate_for_operation("update", &empty_args).is_ok());
-    assert!(elevate_for_operation("sync", &empty_args).is_ok());
-    assert!(elevate_for_operation("clean", &empty_args).is_ok());
-
-    // Disallowed operations
-    assert!(elevate_for_operation("search", &empty_args).is_err());
-    assert!(elevate_for_operation("info", &empty_args).is_err());
-    assert!(elevate_for_operation("status", &empty_args).is_err());
-    assert!(elevate_for_operation("evil_command", &empty_args).is_err());
-    assert!(elevate_for_operation("install; rm -rf /", &empty_args).is_err());
+fn elevation_requires_a_matching_allowed_command() -> std::io::Result<()> {
+    for operation in ["install", "remove", "upgrade", "update", "sync", "clean"] {
+        let args = ["omg".to_owned(), operation.to_owned()];
+        validate_elevation_operation(operation, &args)?;
+    }
+    for operation in ["search", "info", "status", "install; rm -rf /"] {
+        let args = ["omg".to_owned(), operation.to_owned()];
+        let error = validate_elevation_operation(operation, &args).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+    Ok(())
 }
 
 #[test]
-fn test_mock_privilege_checker_not_root() {
-    let checker = MockPrivilegeChecker::new();
-    assert!(!checker.is_root());
-}
-
-#[test]
-fn test_mock_privilege_checker_set_root() {
-    let mut checker = MockPrivilegeChecker::new();
-    checker.set_root(true);
-    assert!(checker.is_root());
-}
-
-#[test]
-fn test_mock_privilege_checker_elevation_allowed() {
-    let mut checker = MockPrivilegeChecker::new();
-    checker.set_elevation_allowed(true);
-    let args = vec!["omg".to_string(), "install".to_string()];
-    assert!(checker.elevate("install", &args).is_ok());
-}
-
-#[test]
-fn test_mock_privilege_checker_elevation_denied() {
-    let mut checker = MockPrivilegeChecker::new();
-    checker.set_elevation_allowed(false);
-    let args = vec!["omg".to_string(), "install".to_string()];
-    assert!(checker.elevate("install", &args).is_err());
-}
-
-#[test]
-fn test_mock_privilege_checker_logging() {
-    let checker = MockPrivilegeChecker::new();
-    let args = vec![
-        "omg".to_string(),
-        "install".to_string(),
-        "firefox".to_string(),
-    ];
-    let _ = checker.elevate("install", &args);
-
-    let log = checker.get_elevation_log();
-    assert_eq!(log.len(), 1);
-    assert_eq!(log[0].0, "install");
-    assert_eq!(log[0].1, args);
-}
-
-#[test]
-fn test_all_allowed_operations_succeed() {
-    let checker = MockPrivilegeChecker::new();
-    let args = vec!["omg".to_string(), "install".to_string()];
-
-    for op in ["install", "remove", "upgrade", "update", "sync", "clean"] {
-        assert!(
-            checker.elevate(op, &args).is_ok(),
-            "Operation {op} should succeed"
-        );
+fn elevation_rejects_missing_or_mismatched_commands() {
+    for args in [
+        vec![],
+        vec!["omg".to_owned()],
+        vec!["omg".to_owned(), "remove".to_owned()],
+        vec!["omg".to_owned(), "search".to_owned(), "install".to_owned()],
+    ] {
+        let error = validate_elevation_operation("install", &args).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }
 
 #[test]
-fn test_security_rejection_for_dangerous_operations() {
-    let args = vec!["omg".to_string()];
-    // These should be rejected by the whitelist in elevate_for_operation
-    for op in ["search", "info", "status", "evil_command", "rm -rf /"] {
+fn elevation_rejects_malformed_or_injected_arguments() -> std::io::Result<()> {
+    // Valid arguments pass.
+    validate_elevation_operation(
+        "install",
+        &[
+            "omg".to_owned(),
+            "install".to_owned(),
+            "--".to_owned(),
+            "ripgrep".to_owned(),
+        ],
+    )?;
+
+    for bad_args in [
+        vec!["omg", "install", ""],
+        vec!["omg", "install", "pkg\n--yes"],
+        vec!["omg", "install", "pkg\0evil"],
+        vec!["omg", "install", "\u{1b}]52;c;secret\u{7}"],
+        vec!["omg", "install", "__omg_policy=deadbeef"],
+        vec!["omg", "install", "__omg_policy=aaa", "__omg_policy=bbb"],
+        vec!["omg", "install", ELEVATED_MARKER],
+    ] {
+        let owned: Vec<String> = bad_args.into_iter().map(str::to_owned).collect();
+        let error = validate_elevation_operation("install", &owned).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{owned:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resolve_invoking_user_fails_closed_on_conflicts_and_invalid_names() {
+    assert_eq!(resolve_invoking_user(None, None).unwrap(), None);
+    assert_eq!(
+        resolve_invoking_user(Some("alice"), None).unwrap(),
+        Some("alice")
+    );
+    assert_eq!(
+        resolve_invoking_user(None, Some("bob")).unwrap(),
+        Some("bob")
+    );
+    assert_eq!(
+        resolve_invoking_user(Some("alice"), Some("alice")).unwrap(),
+        Some("alice")
+    );
+
+    // Conflicting SUDO_USER and DOAS_USER must fail closed.
+    assert!(resolve_invoking_user(Some("alice"), Some("bob")).is_err());
+
+    // Invalid SUDO_USER must never fall through to a valid DOAS_USER.
+    for invalid in ["", "-root", "a/b", "../root", "alice\n", "alice\0"] {
         assert!(
-            elevate_for_operation(op, &args).is_err(),
-            "Operation {op} should be rejected"
+            resolve_invoking_user(Some(invalid), Some("bob")).is_err(),
+            "invalid SUDO_USER {invalid:?} fell through"
+        );
+        assert!(
+            resolve_invoking_user(None, Some(invalid)).is_err(),
+            "invalid DOAS_USER {invalid:?} was accepted"
         );
     }
 }

@@ -2,9 +2,12 @@
 
 mod detect;
 mod modes;
+mod project_install;
+mod project_manager;
 mod runtime;
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -43,12 +46,33 @@ fn lock_task_setup() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Canonicalize a JavaScript package-manager executable name (CWE-178:
+/// strips directory prefixes, ASCII-lowercases, strips Windows executable
+/// extensions, and maps `yarnpkg` -> `yarn`).
+pub(super) fn normalize_js_manager(program: &OsStr) -> Option<&'static str> {
+    let raw = program.to_str()?;
+    let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let lower = basename.to_ascii_lowercase();
+    let stem = [".exe", ".cmd", ".bat", ".ps1", ".com"]
+        .into_iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(&lower);
+    match stem {
+        "npm" => Some("npm"),
+        "pnpm" => Some("pnpm"),
+        "yarn" | "yarnpkg" => Some("yarn"),
+        "bun" => Some("bun"),
+        _ => None,
+    }
+}
+
 /// Package managers that consume flags meant for the underlying script unless
 /// the flags follow a `--` separator.
 fn needs_arg_separator(command: &str) -> bool {
-    ["npm", "pnpm", "yarn", "composer"]
-        .iter()
-        .any(|manager| command.eq_ignore_ascii_case(manager))
+    matches!(
+        normalize_js_manager(OsStr::new(command)),
+        Some("npm" | "yarn")
+    ) || command.eq_ignore_ascii_case("composer")
 }
 
 fn validate_task_name(task_name: &str) -> Result<()> {
@@ -78,7 +102,6 @@ pub fn run_task_advanced(
     using: Option<&str>,
     all: bool,
 ) -> Result<()> {
-    // SECURITY: Validate task name
     validate_task_name(task_name)?;
 
     let current_dir = std::env::current_dir()?;
@@ -86,6 +109,12 @@ pub fn run_task_advanced(
     let matches = detector.resolve(task_name, using, all)?;
 
     if matches.is_empty() {
+        anyhow::ensure!(!all, "No detected task named '{task_name}'");
+        if project_install::is_manager_operation(task_name, extra_args)
+            || project_manager::is_scoped_operation(task_name, extra_args)
+        {
+            return execute_process(task_name, &[], extra_args, None);
+        }
         // Ordered fallback table: (marker_files, command, args_before_task).
         // Reuse the package-manager detector so known and fallback scripts
         // cannot diverge merely because the requested script was not listed.
@@ -165,7 +194,13 @@ fn with_arg_separator(
     mut task_args: Vec<String>,
     extra_args: &[String],
 ) -> Vec<String> {
-    if needs_arg_separator(command) && !extra_args.is_empty() {
+    if !extra_args.is_empty()
+        && matches!(
+            task_args.first().map(String::as_str),
+            Some("run" | "run-script")
+        )
+        && needs_arg_separator(command)
+    {
         task_args.push("--".to_string());
     }
     task_args
@@ -183,7 +218,16 @@ fn validate_executable_command(cmd: &str) -> Result<()> {
 }
 
 fn command_environment(command: &Command) -> Result<HashMap<String, String>> {
-    let mut effective: HashMap<String, String> = std::env::vars().collect();
+    let mut effective = HashMap::new();
+    for (key, value) in std::env::vars_os() {
+        let Ok(key) = key.into_string() else {
+            continue; // A non-Unicode name cannot be referenced by a mise template.
+        };
+        let value = value
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Inherited environment value for {key:?} is not UTF-8"))?;
+        effective.insert(key, value);
+    }
     for (key, value) in command.get_envs() {
         let key = key.to_str().context("Environment name is not UTF-8")?;
         if let Some(value) = value {
@@ -204,41 +248,13 @@ fn command_environment(command: &Command) -> Result<HashMap<String, String>> {
 fn apply_resolved_environment(
     command: &mut Command,
     resolved: &crate::config::mise_env::ResolvedEnv,
-) -> Result<()> {
-    let mut effective = command_environment(command)?;
-    if !resolved.path_additions.is_empty() {
-        effective =
-            crate::config::mise_env::with_path_overlay(&effective, &resolved.path_additions);
-        if let Some(path) = effective.get("PATH") {
-            command.env("PATH", path);
-        }
-    }
+) {
     for (key, value) in &resolved.set {
         command.env(key, value);
-        effective.insert(key.clone(), value.clone());
     }
     for key in &resolved.unset {
         command.env_remove(key);
-        effective.remove(key);
     }
-    #[cfg(unix)]
-    for script in &resolved.sources {
-        let sourced = crate::config::mise_env::eval_sourced_file(script, &effective)?;
-        for (key, value) in sourced.set {
-            command.env(&key, &value);
-            effective.insert(key, value);
-        }
-        for key in sourced.unset {
-            command.env_remove(&key);
-            effective.remove(&key);
-        }
-    }
-    #[cfg(not(unix))]
-    anyhow::ensure!(
-        resolved.sources.is_empty(),
-        "_.source scripts require a Unix shell"
-    );
-    Ok(())
 }
 
 fn execute_native_mise_task(directory: &Path, name: &str, extra_args: &[String]) -> Result<()> {
@@ -298,6 +314,12 @@ fn execute_process_in(
     // prompts and runtime/corepack installation inside a single setup owner,
     // then release the lock before running the actual task processes.
     let setup_guard = lock_task_setup();
+    let operation_args: Vec<_> = args.iter().chain(extra_args).cloned().collect();
+    let reviewed_operation = project_manager::requires_review(cmd, &operation_args);
+    anyhow::ensure!(
+        !reviewed_operation || task_env.is_none_or(|env| env.sources.is_empty()),
+        "A reviewed dependency operation cannot source task environment scripts before resolution"
+    );
     if let Some(toolchain_file) = find_rust_toolchain_file(current_dir) {
         // Only rustup proxy executables honor rust-toolchain files. A distro
         // rustc/cargo on PATH must not silently bypass the project pin.
@@ -325,7 +347,6 @@ fn execute_process_in(
     if let Some((runtime, default_version)) = detect_js_runtime(current_dir)? {
         versions.entry(runtime).or_insert(default_version);
     }
-    ensure_js_package_manager(cmd)?;
     // Resolve all required runtimes. Sequential processing is required because
     // individual resolvers may ask the user to confirm an installation.
     let runtime_resolvers: &[(&str, fn(&str) -> Result<String>)] = &[
@@ -364,8 +385,6 @@ fn execute_process_in(
         path_additions.push(bin_path.display().to_string());
     }
 
-    // Auto-activate python virtual environment if present
-    // Check for .venv or venv in current directory
     let venv_path = [".venv", "venv"]
         .into_iter()
         .map(|name| current_dir.join(name))
@@ -373,20 +392,12 @@ fn execute_process_in(
 
     let mut command = Command::new(cmd);
     command.current_dir(working_dir);
-    // SECURITY: cmd is spawned argv-directly (no shell), so metacharacters are
-    // inert. Reject only what makes an executable path unusable: emptiness and
-    // control characters (including NUL). Package-name rules would wrongly
-    // reject legitimate relative-path tools like `./gradlew` or `./mvnw`.
+    // Spawned argv-directly (no shell); reject only empty names and control chars.
     validate_executable_command(cmd)?;
-
-    // Arguments are passed directly to `Command::args` without a shell.
-    // Preserve metacharacters verbatim for filters, regular expressions, and
-    // literal values such as `$HOME`.
 
     command.args(args);
     command.args(extra_args);
 
-    // Inject virtual env
     if let Some(venv) = &venv_path {
         let bin_path = venv.join("bin");
         if bin_path.is_dir() {
@@ -402,12 +413,8 @@ fn execute_process_in(
             if selected.is_none() {
                 selected_paths.push(("python".to_owned(), base));
             }
-            // Prepend venv/bin to path additions (higher priority)
             path_additions.insert(0, bin_path.display().to_string());
-
-            // Set VIRTUAL_ENV
             command.env("VIRTUAL_ENV", venv.display().to_string());
-            // Unset PYTHONHOME if set, to ensure venv is used correctly
             command.env_remove("PYTHONHOME");
         }
     }
@@ -418,10 +425,11 @@ fn execute_process_in(
     // the tool bin dirs above.
     let base_env = command_environment(&command)?;
     let overlaid = crate::config::mise_env::with_path_overlay(&base_env, &path_additions);
-    let mise_env = crate::config::mise_env::load_mise_env_chain(
+    let mise_env = crate::config::mise_env::load_mise_env_chain_with_sources(
         current_dir,
         &overlaid,
         crate::config::mise_env::Strictness::Strict,
+        !reviewed_operation,
     )?;
 
     if !path_additions.is_empty()
@@ -430,14 +438,15 @@ fn execute_process_in(
         command.env("PATH", new_path);
     }
 
-    apply_resolved_environment(&mut command, &mise_env)?;
+    apply_resolved_environment(&mut command, &mise_env);
 
     if let Some(parsed) = task_env {
         let effective = command_environment(&command)?;
         let resolved = crate::config::mise_env::resolve_task_env(parsed, &effective, task_root)?;
-        apply_resolved_environment(&mut command, &resolved)?;
+        apply_resolved_environment(&mut command, &resolved);
     }
 
+    ensure_js_package_manager(&mut command)?;
     if let Some(venv) = venv_path.as_ref().filter(|path| path.join("bin").is_dir()) {
         let selected = selected_paths
             .iter()
@@ -476,13 +485,30 @@ fn execute_process_in(
         admission.verify_before_execution()?;
     }
     drop(setup_guard);
+    if project_manager::execute(cmd, &command, working_dir, || {
+        for admission in &runtime_admissions {
+            admission.verify_before_execution()?;
+        }
+        Ok(())
+    })? {
+        return Ok(());
+    }
+    let project = project_install::review(cmd, &command, working_dir)?;
+    for admission in &runtime_admissions {
+        admission.verify_before_execution()?;
+    }
     let status = command
         .status()
         .with_context(|| format!("Failed to execute '{cmd}'"))?;
 
-    if !status.success() {
-        anyhow::bail!("Task failed with exit code: {:?}", status.code());
+    if let Some(project) = project {
+        project.report_changes(working_dir);
     }
+    anyhow::ensure!(
+        status.success(),
+        "Task failed with exit code: {:?}",
+        status.code()
+    );
 
     Ok(())
 }

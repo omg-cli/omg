@@ -15,7 +15,6 @@ use crate::package_managers::types::{
     LocalPackage, PackageInfo, PackageStatus, SyncPackage, parse_version_or_zero,
 };
 
-// Import rust-apt for full package management
 use rust_apt::Cache;
 use rust_apt::cache::{PackageSort, Upgrade};
 use rust_apt::progress::{AcquireProgress, InstallProgress};
@@ -46,6 +45,22 @@ impl AptPackageManager {
             .await
             .context("APT sync task failed")??;
         Ok(())
+    }
+
+    pub(crate) async fn replay_removal(
+        packages: &[String],
+        expected: &[super::types::RemovalPackage],
+    ) -> Result<()> {
+        validate_removal_selectors(packages)?;
+        let packages = packages.to_vec();
+        let expected = expected.to_vec();
+        tokio::task::spawn_blocking(move || {
+            run_audited_operation("remove_blocking", &packages, || {
+                remove_blocking_inner(&packages, Some(&expected))
+            })
+        })
+        .await
+        .context("APT removal replay task failed")?
     }
 }
 
@@ -128,14 +143,13 @@ impl crate::package_managers::PackageManager for AptPackageManager {
     fn remove(&self, packages: &[String]) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         let packages = packages.to_vec();
         Box::pin(async move {
-            // SECURITY: Validate package names
-            crate::core::security::validate_package_names(&packages)?;
+            validate_removal_selectors(&packages)?;
 
             if !is_root() {
+                // Re-enter the delete-only solver. apt-get remove can also install packages.
                 let mut args = vec!["remove", "-y", "--"];
                 args.extend(packages.iter().map(String::as_str));
-                crate::core::privilege::run_privileged_program("apt-get", &args).await?;
-                return Ok(());
+                return crate::core::privilege::run_privileged_child(&args).await;
             }
 
             tokio::task::spawn_blocking(move || remove_blocking(&packages))
@@ -151,9 +165,9 @@ impl crate::package_managers::PackageManager for AptPackageManager {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<super::types::RemovalPackage>>> + Send + 'a>> {
         let packages = packages.to_vec();
         Box::pin(async move {
-            crate::core::security::validate_package_names(&packages)?;
+            validate_removal_selectors(&packages)?;
             tokio::task::spawn_blocking(move || {
-                let (_apt_guard, cache) = open_cache_inner(&[], false)?;
+                let (_apt_guard, cache) = open_cache(&[])?;
                 plan_removal_in_cache(&cache, &packages)
             })
             .await
@@ -180,7 +194,7 @@ impl crate::package_managers::PackageManager for AptPackageManager {
     }
 
     fn sync(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async move { AptPackageManager::new().sync_databases().await })
+        Box::pin(async move { self.sync_databases().await })
     }
 
     fn info(
@@ -189,8 +203,7 @@ impl crate::package_managers::PackageManager for AptPackageManager {
     ) -> Pin<Box<dyn Future<Output = Result<Option<Package>>> + Send + '_>> {
         let package = package.to_string();
         Box::pin(async move {
-            // SECURITY: Validate package name
-            crate::core::security::validate_package_name(&package)?;
+            crate::core::security::validation::validate_debian_package_selector(&package)?;
 
             let info = tokio::task::spawn_blocking(move || get_sync_pkg_info(&package))
                 .await
@@ -207,24 +220,22 @@ impl crate::package_managers::PackageManager for AptPackageManager {
 
     fn list_installed(&self) -> Pin<Box<dyn Future<Output = Result<Vec<Package>>> + Send + '_>> {
         Box::pin(async move {
-            // Try fast path first
-            if let Ok(installed) =
-                tokio::task::spawn_blocking(super::debian_db::list_installed_fast)
-                    .await
-                    .context("Debian list_installed task failed")?
+            match tokio::task::spawn_blocking(super::debian_db::list_installed_fast)
+                .await
+                .context("Debian list_installed task failed")?
             {
-                return Ok(installed
-                    .into_iter()
-                    .map(|p| Package {
-                        name: p.name,
-                        // debian_db entries carry raw version strings; the
-                        // cross-backend Package expects the parsed type.
-                        version: parse_version_or_zero(&p.version),
-                        description: p.description,
-                        source: PackageSource::Official,
-                        installed: true,
-                    })
-                    .collect());
+                Ok(installed) => {
+                    return Ok(installed
+                        .into_iter()
+                        .map(super::debian_db::DpkgPackageEntry::into_package)
+                        .collect());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Fast Debian installed-package reader failed; falling back to libapt"
+                    );
+                }
             }
             let installed = tokio::task::spawn_blocking(list_installed_fast)
                 .await
@@ -253,7 +264,7 @@ impl crate::package_managers::PackageManager for AptPackageManager {
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!("Debian status task failed: {error}");
-                    Err(anyhow::anyhow!("Debian status task panicked"))
+                    Err(anyhow!("Debian status task failed: {error}"))
                 });
             // The accurate fallback walks the full APT cache via FFI; keep it
             // off the executor thread like every other cache walk.
@@ -267,11 +278,17 @@ impl crate::package_managers::PackageManager for AptPackageManager {
 
     fn list_explicit(&self) -> Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + '_>> {
         Box::pin(async move {
-            if let Ok(explicit) = tokio::task::spawn_blocking(super::debian_db::list_explicit_fast)
+            match tokio::task::spawn_blocking(super::debian_db::list_explicit_fast)
                 .await
                 .context("Debian list_explicit task failed")?
             {
-                return Ok(explicit);
+                Ok(explicit) => return Ok(explicit),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Fast Debian explicit-package reader failed; falling back to libapt"
+                    );
+                }
             }
             tokio::task::spawn_blocking(list_explicit)
                 .await
@@ -330,8 +347,8 @@ pub fn search_sync(query: &str) -> Result<Vec<SyncPackage>> {
     let query_lower = query.to_lowercase();
 
     for pkg in cache.packages(&PackageSort::default()) {
-        let name = pkg.name();
-        let matched = name.contains(&query_lower)
+        let matched = pkg.name().contains(&query_lower)
+            || (query_lower.contains(':') && pkg.fullname(true).contains(&query_lower))
             || pkg.candidate().is_some_and(|candidate| {
                 selected_summary(&candidate)
                     .to_lowercase()
@@ -355,7 +372,7 @@ pub fn search_sync(query: &str) -> Result<Vec<SyncPackage>> {
             let description = candidate.as_ref().map(selected_summary).unwrap_or_default();
 
             results.push(SyncPackage {
-                name: name.to_string(),
+                name: pkg.fullname(true),
                 version,
                 description,
                 repo: "apt".to_string(),
@@ -392,7 +409,7 @@ fn selected_summary(version: &rust_apt::Version<'_>) -> String {
 
 /// Detailed metadata for one package from the APT cache, if present.
 pub fn get_sync_pkg_info(name: &str) -> Result<Option<PackageInfo>> {
-    get_sync_pkg_info_selected(name, None, true)
+    get_sync_pkg_info_selected(name, None, false)
 }
 
 /// Resolve either APT's selected candidate or one explicitly requested
@@ -402,13 +419,13 @@ pub fn get_sync_pkg_info_for_version(
     name: &str,
     requested_version: Option<&str>,
 ) -> Result<Option<PackageInfo>> {
-    get_sync_pkg_info_selected(name, requested_version, false)
+    get_sync_pkg_info_selected(name, requested_version, true)
 }
 
 fn get_sync_pkg_info_selected(
     name: &str,
     requested_version: Option<&str>,
-    allow_installed_fallback: bool,
+    for_install: bool,
 ) -> Result<Option<PackageInfo>> {
     let (_apt_guard, cache) = open_cache(&[])?;
     let Some(pkg) = cache.get(name) else {
@@ -418,24 +435,30 @@ fn get_sync_pkg_info_selected(
     let version = if let Some(requested) = requested_version {
         pkg.get_version(requested)
     } else {
-        pkg.candidate().or_else(|| {
-            if allow_installed_fallback {
-                pkg.installed()
-            } else {
-                None
-            }
-        })
+        pkg.candidate()
+            .or_else(|| if for_install { None } else { pkg.installed() })
     };
     let Some(version) = version else {
         return Ok(None);
     };
 
-    Ok(Some(map_package_info(&pkg, &version)))
+    // The install policy looks up advisories by bare package name. User
+    // queries need the selector so foreign siblings remain distinguishable.
+    let selected_name = if for_install {
+        pkg.name().to_string()
+    } else {
+        pkg.fullname(true)
+    };
+    Ok(Some(map_package_info(selected_name, &pkg, &version)))
 }
 
-fn map_package_info(pkg: &rust_apt::Package<'_>, version: &rust_apt::Version<'_>) -> PackageInfo {
+fn map_package_info(
+    name: String,
+    pkg: &rust_apt::Package<'_>,
+    version: &rust_apt::Version<'_>,
+) -> PackageInfo {
     PackageInfo {
-        name: pkg.name().to_string(),
+        name,
         version: parse_version_or_zero(version.version()),
         description: selected_summary(version),
         url: None,
@@ -457,7 +480,7 @@ fn candidate_packages_for_names(matches: Vec<Package>) -> Result<Vec<Package>> {
             let pkg = cache.get(&matched.name)?;
             let version = pkg.candidate().or_else(|| pkg.installed())?;
             Some(Package {
-                name: pkg.name().to_string(),
+                name: pkg.fullname(true),
                 version: parse_version_or_zero(version.version()),
                 description: selected_summary(&version),
                 source: PackageSource::Official,
@@ -489,7 +512,12 @@ pub(crate) fn candidate_index_packages() -> Result<Vec<PackageInfo>> {
     selected.sort_by_key(|(location, ..)| *location);
     let mut packages: Vec<_> = selected
         .into_iter()
-        .map(|(_, ordinal, pkg, version)| (ordinal, map_package_info(&pkg, &version)))
+        .map(|(_, ordinal, pkg, version)| {
+            (
+                ordinal,
+                map_package_info(pkg.fullname(true), &pkg, &version),
+            )
+        })
         .collect();
     // Preserve the original native iteration order used by index tie breakers.
     packages.sort_unstable_by_key(|(ordinal, _)| *ordinal);
@@ -534,7 +562,7 @@ pub fn list_all_package_names() -> Result<Vec<String>> {
     let mut names = Vec::with_capacity(4096);
 
     for pkg in cache.packages(&PackageSort::default()) {
-        names.push(pkg.name().to_string());
+        names.push(pkg.fullname(true));
     }
 
     names.sort();
@@ -555,6 +583,98 @@ pub fn list_orphans() -> Result<Vec<String>> {
     Ok(orphans)
 }
 
+/// Accept exact Debian removal names, including foreign architectures, without version pins.
+pub fn validate_removal_selectors(packages: &[String]) -> Result<()> {
+    crate::core::security::validate_debian_package_specs(packages)?;
+    for name in packages {
+        anyhow::ensure!(
+            !name.contains(['=', '/', '@', '_']),
+            "Expected a Debian removal selector (name or name:arch)"
+        );
+    }
+    Ok(())
+}
+
+/// Plan removal of specific orphan package selectors (`name` or `name:arch`)
+/// while verifying each target is still auto-removable in APT's native state.
+pub(crate) fn plan_orphan_removal(orphans: &[String]) -> Result<Vec<super::types::RemovalPackage>> {
+    validate_removal_selectors(orphans)?;
+    let (_apt_guard, cache) = open_cache(&[])?;
+    plan_orphan_removal_in_cache(&cache, orphans)
+}
+
+fn plan_orphan_removal_in_cache(
+    cache: &Cache,
+    orphans: &[String],
+) -> Result<Vec<super::types::RemovalPackage>> {
+    anyhow::ensure!(
+        !orphans.is_empty(),
+        "No orphan packages selected for removal"
+    );
+    for name in orphans {
+        let pkg = cache
+            .get(name)
+            .with_context(|| format!("Orphan package not found: {name}"))?;
+        anyhow::ensure!(
+            pkg.is_installed() && pkg.is_auto_removable(),
+            "Package '{name}' is no longer an auto-removable orphan; review the updated orphan list"
+        );
+    }
+    let planned = plan_removal_in_cache(cache, orphans)?;
+    for removal in &planned {
+        let pkg = cache
+            .get(&removal.name)
+            .with_context(|| format!("Planned orphan removal not found: {}", removal.name))?;
+        anyhow::ensure!(
+            pkg.is_installed() && pkg.is_auto_removable(),
+            "Orphan removal would delete non-orphan package '{}'; aborting for safety",
+            removal.name
+        );
+    }
+    Ok(planned)
+}
+
+/// Replay an approved orphan removal plan under the native APT transaction lock,
+/// revalidating both auto-removable status and the exact removal plan.
+pub(crate) async fn replay_orphan_removal(
+    orphans: Vec<String>,
+    expected: Vec<super::types::RemovalPackage>,
+) -> Result<usize> {
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+    validate_removal_selectors(&orphans)?;
+    let verify_list = orphans.clone();
+    tokio::task::spawn_blocking(move || {
+        run_audited_operation("remove_orphans_blocking", &orphans, || {
+            let (_apt_guard, _native_lock, cache) = open_transaction_cache()?;
+            let resolved = plan_orphan_removal_in_cache(&cache, &orphans)?;
+            anyhow::ensure!(
+                resolved.as_slice() == expected.as_slice(),
+                "APT orphan removal changed since confirmation. Review the new transaction."
+            );
+            commit_cache(cache, "APT commit error")
+        })
+    })
+    .await
+    .context("APT orphan removal task failed")??;
+
+    tokio::task::spawn_blocking(move || {
+        let (_apt_guard, cache) = open_cache(&[])?;
+        for name in &verify_list {
+            anyhow::ensure!(
+                !cache
+                    .get(name)
+                    .is_some_and(|package| package.is_installed()),
+                "APT reported success but orphan remained installed: {name}"
+            );
+        }
+        Ok(verify_list.len())
+    })
+    .await
+    .context("APT orphan verification task failed")?
+}
+
 /// Remove a specific approved list of orphan package selectors (`name:arch`)
 /// through the normal APT elevation path.
 ///
@@ -564,32 +684,17 @@ pub async fn remove_orphan_list(orphans: Vec<String>) -> Result<usize> {
     if orphans.is_empty() {
         return Ok(0);
     }
-    if is_root() {
-        let selected = orphans.clone();
-        tokio::task::spawn_blocking(move || remove_blocking(&selected))
+    anyhow::ensure!(
+        is_root(),
+        "APT orphan removal requires root privileges so the approved orphan set can be revalidated under the native APT lock; run 'omg clean --orphans'"
+    );
+    let expected = {
+        let orphans = orphans.clone();
+        tokio::task::spawn_blocking(move || plan_orphan_removal(&orphans))
             .await
-            .context("APT orphan removal task failed")??;
-    } else {
-        let mut args: Vec<&str> = Vec::with_capacity(orphans.len() + 3);
-        args.extend(["remove", "-y", "--"]);
-        args.extend(orphans.iter().map(String::as_str));
-        crate::core::privilege::run_privileged_program("apt-get", &args).await?;
-    }
-
-    tokio::task::spawn_blocking(move || {
-        let (_apt_guard, cache) = open_cache(&[])?;
-        for name in &orphans {
-            anyhow::ensure!(
-                !cache
-                    .get(name)
-                    .is_some_and(|package| package.is_installed()),
-                "APT reported success but orphan remained installed: {name}"
-            );
-        }
-        Ok(orphans.len())
-    })
-    .await
-    .context("APT orphan verification task failed")?
+            .context("APT orphan planning task failed")??
+    };
+    replay_orphan_removal(orphans, expected).await
 }
 
 /// Remove all auto-removable orphan packages through the normal APT elevation path.
@@ -607,7 +712,7 @@ pub fn list_updates() -> Result<Vec<(String, String, String)>> {
 
     for pkg in cache.packages(&PackageSort::default()) {
         if pkg.is_upgradable() {
-            let name = pkg.name().to_string();
+            let name = pkg.fullname(true);
             let old_version = pkg
                 .installed()
                 .map(|v| v.version().to_string())
@@ -673,13 +778,25 @@ fn load_apt_cache(files: &[&str]) -> Result<Cache> {
     })
 }
 
+fn lock_apt_cache() -> Result<MutexGuard<'static, ()>> {
+    APT_CACHE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("APT cache lock poisoned; restart OMG before accessing libapt"))
+}
+
+fn commit_cache(cache: Cache, context: &str) -> Result<()> {
+    let mut acquire_progress = AcquireProgress::apt();
+    let mut install_progress = InstallProgress::apt();
+    cache
+        .commit(&mut acquire_progress, &mut install_progress)
+        .map_err(|error| anyhow!("{context}: {error:?}"))
+}
+
 fn open_cache_inner(
     local_files: &[String],
     repair_fetch_dirs: bool,
 ) -> Result<(MutexGuard<'static, ()>, Cache)> {
-    let guard = APT_CACHE_LOCK
-        .lock()
-        .map_err(|_| anyhow!("APT cache lock poisoned; restart OMG before accessing libapt"))?;
+    let guard = lock_apt_cache()?;
     if repair_fetch_dirs {
         ensure_apt_fetch_dirs();
     }
@@ -722,7 +839,7 @@ where
 {
     crate::core::security::audit::record_operation(operation, targets, "attempt")?;
     let result = work();
-    crate::core::security::audit::record_operation(
+    let audit = crate::core::security::audit::record_operation(
         operation,
         targets,
         if result.is_ok() {
@@ -730,8 +847,17 @@ where
         } else {
             "failed"
         },
-    )?;
-    result
+    );
+    match (result, audit) {
+        (Ok(()), audit) => {
+            audit.context("APT completed but its audit outcome could not be recorded")
+        }
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(audit)) => {
+            tracing::warn!(%audit, "Could not record failed APT operation");
+            Err(error)
+        }
+    }
 }
 
 fn install_blocking(packages: &[String]) -> Result<()> {
@@ -740,37 +866,47 @@ fn install_blocking(packages: &[String]) -> Result<()> {
     })
 }
 
+// A local archive routes the entire request to apt-get. Never let it divert
+// repository targets away from the exact native source-version review.
+fn local_archive_request(packages: &[String]) -> Result<bool> {
+    let archives = packages
+        .iter()
+        .filter(|target| crate::core::security::is_local_debian_package_file(target))
+        .count();
+    anyhow::ensure!(
+        archives == 0 || archives == packages.len(),
+        "Install Debian archives separately from repository packages so APT can review exact repository versions"
+    );
+    Ok(archives != 0)
+}
+
 fn install_blocking_inner(packages: &[String]) -> Result<()> {
     crate::core::security::policy::require_native_plan_support("APT")?;
-    if !packages
-        .iter()
-        .any(|target| crate::core::security::is_local_debian_package_file(target))
-    {
+    if !local_archive_request(packages)? {
         let (_apt_guard, _native_lock, cache) = open_transaction_cache()?;
         plan_apt_install(&cache, packages)?;
         review_apt_transaction(&cache, "install", packages)?;
-        return cache
-            .commit(&mut AcquireProgress::apt(), &mut InstallProgress::apt())
-            .map_err(|error| anyhow!("APT install error: {error:?}"));
+        return commit_cache(cache, "APT install error");
     }
     let staged = crate::core::security::artifact::StagedInputs::prepare(packages)?;
     let packages = staged.targets.as_slice();
     let snapshots = packages
         .iter()
-        .filter(|target| crate::core::security::is_local_debian_package_file(target))
         .map(|target| {
             crate::core::security::artifact::ArchiveSnapshot::capture(std::path::Path::new(target))
         })
         .collect::<Result<Vec<_>>>()?;
+    let (mut subjects, actions) = simulate_archives(packages)?;
     let context = serde_json::to_string(&(
-        "omg-native-apt-local-v1",
+        "omg-native-apt-local-v2",
+        &actions,
         packages,
         snapshots
             .iter()
             .map(crate::core::security::artifact::ArchiveSnapshot::handoff)
             .collect::<Vec<_>>(),
     ))?;
-    let subjects = vec![super::types::SecurityPackage {
+    subjects.push(super::types::SecurityPackage {
         origin: super::types::SecurityOrigin::LocalArchive,
         name: "APT local archive transaction".into(),
         version: "unresolved native solver transaction".into(),
@@ -778,11 +914,16 @@ fn install_blocking_inner(packages: &[String]) -> Result<()> {
         architecture: None,
         description: String::new(),
         licenses: Vec::new(),
-    }];
+    });
     let scanner = crate::core::security::VulnerabilityScanner::new();
-    let gaps = vec!["Local Debian archives are sealed, but apt-get's complete proposed dependency versions and artifact identities are not established by this integration. Complete CVE/disclosed-zero-day coverage is unknown. https://manpages.debian.org/apt-get".into()];
+    let gaps = vec!["OMG checked identifiable repository dependencies. Local Debian archives and the final apt-get resolution have unknown coverage.".into()];
     let review =
         crate::core::security::package_review::review(&subjects, &context, &gaps, &scanner)?;
+    let (current, current_actions) = simulate_archives(packages)?;
+    anyhow::ensure!(
+        actions == current_actions && current == subjects[..subjects.len() - 1],
+        "APT archive transaction changed during review"
+    );
     review.verify(&scanner)?;
     let mut command = crate::core::privilege::system_command("apt-get")?;
     command.args(["install", "-y", "--"]).args(packages);
@@ -800,15 +941,17 @@ fn install_blocking_inner(packages: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn split_pin_request(request: &str) -> (&str, Option<&str>) {
+    request
+        .split_once('=')
+        .map_or((request, None), |(name, version)| (name, Some(version)))
+}
+
 fn plan_apt_install(cache: &Cache, requests: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_specs(requests)?;
     // Select every explicit version before automatic dependencies are marked.
     for request in requests {
-        let (name, pin) = request
-            .split_once('=')
-            .map_or((request.as_str(), None), |(name, version)| {
-                (name, Some(version))
-            });
+        let (name, pin) = split_pin_request(request);
         let package = cache
             .get(name)
             .with_context(|| format!("Package not found: {name}"))?;
@@ -821,9 +964,7 @@ fn plan_apt_install(cache: &Cache, requests: &[String]) -> Result<()> {
         anyhow::ensure!(package.candidate().is_some(), "No APT candidate for {name}");
     }
     for request in requests {
-        let name = request
-            .split_once('=')
-            .map_or(request.as_str(), |(name, _)| name);
+        let (name, _) = split_pin_request(request);
         let package = cache
             .get(name)
             .with_context(|| format!("Package not found: {name}"))?;
@@ -837,7 +978,7 @@ fn plan_apt_install(cache: &Cache, requests: &[String]) -> Result<()> {
         .resolve(true)
         .map_err(|error| anyhow!("APT resolve error: {error:?}"))?;
     for request in requests {
-        if let Some((name, pin)) = request.split_once('=') {
+        if let (name, Some(pin)) = split_pin_request(request) {
             let selected = cache
                 .get(name)
                 .and_then(|package| package.install_version())
@@ -855,7 +996,10 @@ fn plan_apt_install(cache: &Cache, requests: &[String]) -> Result<()> {
 /// Pure (no I/O) so the Debian failure path is unit-testable without apt.
 fn apt_install_error(output: &std::process::Output) -> anyhow::Error {
     const MAX_TAIL_LINES: usize = 12;
-    let code = output.status.code().unwrap_or(1);
+    let status = output.status.code().map_or_else(
+        || output.status.to_string(),
+        |code| format!("exit code {code}"),
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let lines: Vec<&str> = stderr.lines().collect();
     let tail_lines = if lines.len() > MAX_TAIL_LINES {
@@ -868,28 +1012,29 @@ fn apt_install_error(output: &std::process::Output) -> anyhow::Error {
         .map(|line| crate::cli::style::sanitize_terminal_text(line))
         .collect::<Vec<_>>()
         .join("\n");
-    anyhow!(
-        "apt-get failed to install Debian packages with exit code {code}; apt reported:\n{tail}"
-    )
+    anyhow!("apt-get failed to install Debian packages with {status}; apt reported:\n{tail}")
 }
 
 fn remove_blocking(packages: &[String]) -> Result<()> {
     run_audited_operation("remove_blocking", packages, || {
-        remove_blocking_inner(packages)
+        remove_blocking_inner(packages, None)
     })
 }
 
-fn remove_blocking_inner(packages: &[String]) -> Result<()> {
+fn remove_blocking_inner(
+    packages: &[String],
+    expected: Option<&[super::types::RemovalPackage]>,
+) -> Result<()> {
     let (_apt_guard, _native_lock, cache) = open_transaction_cache()?;
-    plan_removal_in_cache(&cache, packages)?;
+    let resolved = plan_removal_in_cache(&cache, packages)?;
+    if let Some(expected) = expected {
+        anyhow::ensure!(
+            resolved.as_slice() == expected,
+            "APT removal changed since confirmation. Review the new transaction."
+        );
+    }
 
-    let mut acquire_progress = AcquireProgress::apt();
-    let mut install_progress = InstallProgress::apt();
-    cache
-        .commit(&mut acquire_progress, &mut install_progress)
-        .map_err(|e| anyhow!("APT commit error: {e:?}"))?;
-
-    Ok(())
+    commit_cache(cache, "APT commit error")
 }
 
 fn plan_removal_in_cache(
@@ -912,7 +1057,7 @@ fn plan_removal_in_cache(
         .resolve(true)
         .map_err(|e| anyhow!("APT resolve error: {e:?}"))?;
 
-    cache
+    let mut removals = cache
         .get_changes(true)
         .map(|pkg| {
             anyhow::ensure!(
@@ -928,7 +1073,9 @@ fn plan_removal_in_cache(
                 version: installed.version().to_owned(),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    removals.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(removals)
 }
 
 fn update_blocking() -> Result<()> {
@@ -947,13 +1094,7 @@ fn update_blocking_inner() -> Result<()> {
 
     review_apt_transaction(&cache, "upgrade", &[])?;
 
-    let mut acquire_progress = AcquireProgress::apt();
-    let mut install_progress = InstallProgress::apt();
-    cache
-        .commit(&mut acquire_progress, &mut install_progress)
-        .map_err(|e| anyhow!("APT commit error: {e:?}"))?;
-
-    Ok(())
+    commit_cache(cache, "APT commit error")
 }
 
 struct NativeAptLock;
@@ -965,9 +1106,7 @@ impl Drop for NativeAptLock {
 }
 
 fn open_transaction_cache() -> Result<(MutexGuard<'static, ()>, NativeAptLock, Cache)> {
-    let guard = APT_CACHE_LOCK
-        .lock()
-        .map_err(|_| anyhow!("APT cache lock poisoned"))?;
+    let guard = lock_apt_cache()?;
     rust_apt::util::apt_lock().map_err(|error| anyhow!("APT transaction lock: {error:?}"))?;
     let native_lock = NativeAptLock;
     ensure_apt_fetch_dirs();
@@ -1055,11 +1194,219 @@ fn apt_repository_matches_vendor(expected: &str, record: &AptRepositoryEvidence)
     }
 }
 
-fn apt_transaction_evidence(cache: &Cache) -> Result<AptTransactionEvidence> {
+fn apt_archive_identity_matches(records: &[&AptRepositoryEvidence], digest: Option<&str>) -> bool {
+    digest.is_some_and(|digest| {
+        digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !records.is_empty()
+            && records.iter().all(|record| {
+                record
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(digest))
+            })
+    })
+}
+
+fn version_evidence(
+    package: &rust_apt::Package<'_>,
+    version: &rust_apt::Version<'_>,
+) -> (super::types::SecurityPackage, serde_json::Value, bool) {
     use super::types::{SecurityOrigin, SecurityPackage};
+    let origins = version
+        .version_files()
+        .map(|record| {
+            let file = record.package_file();
+            let downloadable = file.is_downloadable();
+            AptRepositoryEvidence {
+                origin: file.origin().map(str::to_owned),
+                site: file.site().map(str::to_owned),
+                archive: file.archive().map(str::to_owned),
+                index_path: file.filename().map(str::to_owned),
+                label: file.label().map(str::to_owned),
+                downloadable,
+                native_trusted: downloadable.then(|| file.index_file().is_trusted()),
+                archive_uri: downloadable
+                    .then(|| file.index_file().archive_uri(&record.lookup().filename()))
+                    .filter(|uri| !uri.is_empty()),
+                sha256: record.lookup().hash_find("sha256".into()),
+            }
+        })
+        .collect::<Vec<_>>();
+    let expected_origin = match crate::core::env::distro::detect_distro() {
+        crate::core::env::distro::Distro::Debian => Some("Debian"),
+        crate::core::env::distro::Distro::Ubuntu => Some("Ubuntu"),
+        _ => None,
+    };
+    let downloadable = origins
+        .iter()
+        .filter(|record| record.downloadable)
+        .collect::<Vec<_>>();
+    let digest = version.sha256();
+    let unique_archive = apt_archive_identity_matches(&downloadable, digest.as_deref());
+    let native_origin = unique_archive
+        && expected_origin.is_some_and(|expected| {
+            downloadable
+                .iter()
+                .all(|record| apt_repository_matches_vendor(expected, record))
+        });
+    let identity = SecurityPackage {
+        origin: if native_origin {
+            SecurityOrigin::DistributionPackage
+        } else {
+            SecurityOrigin::OtherRepository {
+                repository: "APT configured repositories".into(),
+            }
+        },
+        name: package.name().to_owned(),
+        version: version.version().to_owned(),
+        advisory_source: Some((
+            version.source_name().to_owned(),
+            version.source_version().to_owned(),
+        )),
+        architecture: Some(version.arch().to_owned()),
+        description: version.summary().unwrap_or_default(),
+        licenses: Vec::new(),
+    };
+    let action = serde_json::json!({"install":identity.name,"version":identity.version,"source":identity.advisory_source,"architecture":identity.architecture,"sha256":digest,"uris":origins.iter().filter_map(|record| record.archive_uri.as_ref()).collect::<Vec<_>>(),"repositories":origins});
+
+    (identity, action, unique_archive)
+}
+
+/// Parse `Inst <name> [<old>] (<version> ... [<arch>])` lines from
+/// `apt-get -s install` into exact `SecurityPackage` coordinates covering
+/// both requested packages and their resolved transitive APT dependencies.
+pub(crate) fn parse_apt_simulation_inventory(
+    stdout: &str,
+) -> (Vec<crate::package_managers::types::SecurityPackage>, bool) {
+    let mut inventory = Vec::new();
+    let mut incomplete = false;
+    let mut seen = std::collections::BTreeSet::new();
+    for line in stdout.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("Inst") {
+            continue;
+        }
+        let Some(raw_name) = fields.next() else {
+            incomplete = true;
+            continue;
+        };
+        let (name, qualifier) = raw_name
+            .split_once(':')
+            .map_or((raw_name, None), |(base, arch)| (base, Some(arch)));
+        let Some((candidate, _)) = line.split_once('(').and_then(|(_, s)| s.rsplit_once(')'))
+        else {
+            incomplete = true;
+            continue;
+        };
+        let Some(version) = candidate.split_whitespace().next() else {
+            incomplete = true;
+            continue;
+        };
+        if name.is_empty() || raw_name.contains('(') {
+            incomplete = true;
+            continue;
+        }
+        let architecture = candidate
+            .trim_end()
+            .strip_suffix(']')
+            .and_then(|s| s.rsplit_once('['))
+            .map(|(_, arch)| arch.trim())
+            .or(qualifier)
+            .filter(|arch| !arch.is_empty());
+        if !seen.insert((name, version, architecture)) {
+            continue;
+        }
+        inventory.push(crate::package_managers::types::SecurityPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            description: String::new(),
+            origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
+            architecture: architecture.map(str::to_owned),
+            advisory_source: None,
+            licenses: Vec::new(),
+        });
+    }
+    (inventory, incomplete)
+}
+
+pub(crate) fn resolve_simulation_sources(
+    mut inventory: Vec<super::types::SecurityPackage>,
+) -> Result<Vec<super::types::SecurityPackage>> {
+    let (_guard, cache) = open_cache(&[])?;
+    match_simulated_versions(&cache, &mut inventory);
+    Ok(inventory)
+}
+
+fn match_simulated_versions(cache: &Cache, inventory: &mut [super::types::SecurityPackage]) {
+    for subject in inventory {
+        // An apt-get display line alone never establishes public provenance.
+        subject.origin = super::types::SecurityOrigin::Unknown;
+        let selector = match subject.architecture.as_deref() {
+            Some(arch) if arch != "all" => format!("{}:{arch}", subject.name),
+            _ => subject.name.clone(),
+        };
+        if selector.contains('\0') || subject.version.contains('\0') {
+            continue;
+        }
+        let Some(package) = cache.get(&selector) else {
+            continue;
+        };
+        let Some(candidate) = package.get_version(&subject.version) else {
+            continue;
+        };
+        if candidate.version() == subject.version
+            && subject
+                .architecture
+                .as_deref()
+                .is_none_or(|arch| candidate.arch() == arch)
+        {
+            *subject = version_evidence(&package, &candidate).0;
+        }
+    }
+}
+
+fn simulate_archives(
+    packages: &[String],
+) -> Result<(Vec<super::types::SecurityPackage>, Vec<String>)> {
+    let output = crate::core::privilege::system_command("apt-get")?
+        .env("LC_ALL", "C")
+        .args(["-s", "install", "-y", "--"])
+        .args(packages)
+        .output()
+        .context("Failed to simulate the staged APT transaction")?;
+    if !output.status.success() {
+        return Err(apt_install_error(&output));
+    }
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let (inventory, incomplete) = parse_apt_simulation_inventory(stdout);
+    anyhow::ensure!(
+        !incomplete,
+        "APT simulation contained an unreadable install record"
+    );
+    let actions = simulation_actions(stdout);
+    Ok((resolve_simulation_sources(inventory)?, actions))
+}
+
+fn simulation_actions(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| {
+            matches!(
+                line.split_whitespace().next(),
+                Some("Inst" | "Remv" | "Purg")
+            )
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn apt_transaction_evidence(cache: &Cache) -> Result<AptTransactionEvidence> {
     let mut inventory = Vec::new();
     let mut actions = Vec::new();
-    let mut gaps = Vec::new();
+    let mut missing_archive_identities = 0;
+    let mut unestablished_publishers = 0;
     for package in cache.get_changes(true) {
         if package.marked_delete() {
             actions.push(serde_json::json!({"remove":package.fullname(true),"version":package.installed().map(|version| version.version().to_owned())}));
@@ -1068,75 +1415,25 @@ fn apt_transaction_evidence(cache: &Cache) -> Result<AptTransactionEvidence> {
         let version = package
             .install_version()
             .context("APT change lacks resolved installation version")?;
-        let origins = version
-            .version_files()
-            .map(|record| {
-                let file = record.package_file();
-                let downloadable = file.is_downloadable();
-                AptRepositoryEvidence {
-                    origin: file.origin().map(str::to_owned),
-                    site: file.site().map(str::to_owned),
-                    archive: file.archive().map(str::to_owned),
-                    index_path: file.filename().map(str::to_owned),
-                    label: file.label().map(str::to_owned),
-                    downloadable,
-                    native_trusted: downloadable.then(|| file.index_file().is_trusted()),
-                    archive_uri: downloadable
-                        .then(|| file.index_file().archive_uri(&record.lookup().filename())),
-                    sha256: record.lookup().hash_find("sha256".into()),
-                }
-            })
-            .collect::<Vec<_>>();
-        let expected_origin = match crate::core::env::distro::detect_distro() {
-            crate::core::env::distro::Distro::Debian => Some("Debian"),
-            crate::core::env::distro::Distro::Ubuntu => Some("Ubuntu"),
-            _ => None,
-        };
-        let downloadable = origins
-            .iter()
-            .filter(|record| record.downloadable)
-            .collect::<Vec<_>>();
-        let native_origin = expected_origin.is_some_and(|expected| {
-            !downloadable.is_empty()
-                && downloadable
-                    .iter()
-                    .all(|record| apt_repository_matches_vendor(expected, record))
-        });
-        let digest = version.sha256();
-        if digest.as_ref().is_none_or(|value| {
-            value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
-            gaps.push(format!(
-                "APT resolved package {} has no established SHA256 archive identity",
-                package.fullname(true)
-            ));
-        }
-        if !native_origin {
-            gaps.push(format!(
-                "APT publisher identity for {} is unestablished. Release Origin and configured index trust alone are insufficient; signing-key fingerprints are not exposed by this API. Covered distribution mapping requires matching vendor HTTPS archive/site and native index trust. Other mirrors remain Unknown.",
-                package.fullname(true)
-            ));
-        }
-        let identity = SecurityPackage {
-            origin: if native_origin {
-                SecurityOrigin::DistributionPackage
-            } else {
-                SecurityOrigin::OtherRepository {
-                    repository: "APT configured repositories".into(),
-                }
-            },
-            name: package.name().to_owned(),
-            version: version.version().to_owned(),
-            advisory_source: Some((
-                version.source_name().to_owned(),
-                version.source_version().to_owned(),
-            )),
-            architecture: Some(version.arch().to_owned()),
-            description: version.summary().unwrap_or_default(),
-            licenses: Vec::new(),
-        };
-        actions.push(serde_json::json!({"install":identity.name,"version":identity.version,"source":identity.advisory_source,"architecture":identity.architecture,"sha256":digest,"uris":origins.iter().filter_map(|record| record.archive_uri.as_ref()).collect::<Vec<_>>(),"repositories":origins}));
+        let (identity, action, unique_archive) = version_evidence(&package, &version);
+        missing_archive_identities += usize::from(!unique_archive);
+        unestablished_publishers += usize::from(!matches!(
+            identity.origin,
+            super::types::SecurityOrigin::DistributionPackage
+        ));
+        actions.push(action);
         inventory.push(identity);
+    }
+    let mut gaps = Vec::new();
+    if missing_archive_identities > 0 {
+        gaps.push(format!(
+            "{missing_archive_identities} resolved APT packages have missing or conflicting SHA256 archive identities"
+        ));
+    }
+    if unestablished_publishers > 0 {
+        gaps.push(format!(
+            "Publisher identity is unestablished for {unestablished_publishers} APT packages. Covered distribution mapping requires matching vendor HTTPS archive/site and native index trust. Other mirrors remain Unknown."
+        ));
     }
     Ok((inventory, actions, gaps))
 }
@@ -1166,7 +1463,7 @@ fn map_local_package(pkg: &rust_apt::Package<'_>) -> LocalPackage {
         "explicit"
     };
     LocalPackage {
-        name: pkg.name().to_string(),
+        name: pkg.fullname(true),
         version: parse_version_or_zero(&version),
         description: summary,
         install_size: pkg.installed().map_or(0, |version| {
@@ -1281,6 +1578,24 @@ mod tests {
             "{error}"
         );
         std::fs::remove_file(pending)?;
+        let mut installed: Vec<_> = super::list_installed_fast()?
+            .into_iter()
+            .map(|pkg| pkg.name)
+            .collect();
+        installed.sort();
+        assert_eq!(installed, [native, foreign]);
+        let mut catalog: Vec<_> = super::candidate_index_packages()?
+            .into_iter()
+            .map(|pkg| pkg.name)
+            .collect();
+        catalog.sort();
+        assert_eq!(catalog, [native, foreign]);
+        let results = super::search_sync(foreign)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, foreign);
+        assert_eq!(super::get_sync_pkg_info(foreign)?.unwrap().name, foreign);
+        let policy = super::get_sync_pkg_info_for_version(foreign, Some("1"))?.unwrap();
+        assert_eq!(policy.name, native);
         for (automatic, expected) in [
             (None, vec![native, foreign]),
             (Some("amd64"), vec![foreign]),
@@ -1295,6 +1610,46 @@ mod tests {
             assert_eq!(std::fs::read(&status)?, original);
         }
         Ok(())
+    }
+
+    #[test]
+    fn local_archives_cannot_divert_repository_targets_from_native_review() -> anyhow::Result<()> {
+        let archive = "./fixture.deb".to_owned();
+        let repo = "libc6:i386=2:1.0-1".to_owned();
+        assert!(super::local_archive_request(std::slice::from_ref(
+            &archive
+        ))?);
+        assert!(!super::local_archive_request(std::slice::from_ref(&repo))?);
+        assert!(super::local_archive_request(&[archive, repo]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_simulation_binds_actions_with_leading_spaces_and_tabs() {
+        let transcript =
+            "\tInst\tpackage (1 stable [amd64])\n   Remv old [1]\nPurg\tobsolete\nInstalled totals";
+        assert_eq!(
+            super::simulation_actions(transcript),
+            [
+                "Inst\tpackage (1 stable [amd64])",
+                "Remv old [1]",
+                "Purg\tobsolete"
+            ]
+        );
+    }
+
+    #[test]
+    fn removal_accepts_multiarch_names_but_rejects_pins_and_release_selectors() {
+        assert!(super::validate_removal_selectors(&["libc6:i386".into(), "g++".into()]).is_ok());
+        for name in [
+            "pkg=1",
+            "pkg:i386=2",
+            "pkg/stable",
+            "pkg:amd64:i386",
+            "--install",
+        ] {
+            assert!(super::validate_removal_selectors(&[name.into()]).is_err());
+        }
     }
 
     #[test]
@@ -1313,6 +1668,19 @@ mod tests {
             sha256: Some("0".repeat(64)),
         };
         assert!(super::apt_repository_matches_vendor("Debian", &official));
+        let digest = official.sha256.as_deref();
+        assert!(super::apt_archive_identity_matches(&[&official], digest));
+        assert!(!super::apt_archive_identity_matches(&[], digest));
+        for sha256 in [None, Some("1".repeat(64))] {
+            let alternate = super::AptRepositoryEvidence {
+                sha256,
+                ..official.clone()
+            };
+            assert!(!super::apt_archive_identity_matches(
+                &[&official, &alternate],
+                digest
+            ));
+        }
         assert!(!super::apt_repository_matches_vendor("Ubuntu", &official));
         for (site, uri, trusted) in [
             (
@@ -1433,6 +1801,17 @@ mod tests {
         )?;
         let (inventory, actions, gaps) = super::apt_transaction_evidence(&cache)?;
         assert_eq!(inventory.len(), 2);
+        let (mut simulated, incomplete) = super::parse_apt_simulation_inventory(&format!(
+            "Inst omg-pin-fixture-app (2:1.0~rc1-3 fixture [{architecture}])\nInst omg-pin-fixture-dep (1.0-9 fixture [{architecture}])\nInst private-deb (1 local-deb [all])"
+        ));
+        assert!(!incomplete);
+        super::match_simulated_versions(&cache, &mut simulated);
+        assert_eq!(simulated[0], inventory[0]);
+        assert!(
+            simulated[1..]
+                .iter()
+                .all(|row| row.origin == super::super::types::SecurityOrigin::Unknown)
+        );
         assert_eq!(
             (
                 &*inventory[0].name,
@@ -1641,6 +2020,49 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn orphan_removal_revalidates_auto_removable_state_and_exact_plan() -> anyhow::Result<()> {
+        if crate::core::testing::run_isolated_test(
+            "package_managers::apt::tests::orphan_removal_revalidates_auto_removable_state_and_exact_plan",
+        ) {
+            return Ok(());
+        }
+        let directory = multiarch_fixture()?;
+        let states = directory.path().join("extended_states");
+        let (guard, cache) = super::open_cache(&[])?;
+        let orphan_plan =
+            super::plan_orphan_removal_in_cache(&cache, &["libomg-fixture:i386".into()])?;
+        assert_eq!(orphan_plan.len(), 1);
+        assert_eq!(orphan_plan[0].name, "libomg-fixture:i386");
+        assert_eq!(orphan_plan[0].version, "1");
+        // Manually installed sibling must be refused as an orphan target.
+        let manual_error = super::plan_orphan_removal_in_cache(&cache, &["libomg-fixture".into()])
+            .expect_err("manual package must not pass orphan revalidation");
+        assert!(
+            manual_error
+                .to_string()
+                .contains("no longer an auto-removable orphan"),
+            "{manual_error:#}"
+        );
+        drop(cache);
+        drop(guard);
+
+        // Once extended_states marks the foreign sibling manual, revalidation rejects it.
+        std::fs::write(&states, "")?;
+        let (_guard, cache) = super::open_cache(&[])?;
+        let changed_error =
+            super::plan_orphan_removal_in_cache(&cache, &["libomg-fixture:i386".into()])
+                .expect_err("orphan promoted to manual must be rejected on revalidation");
+        assert!(
+            changed_error
+                .to_string()
+                .contains("no longer an auto-removable orphan"),
+            "{changed_error:#}"
+        );
+        Ok(())
+    }
+
     fn failed_output(stderr: &[u8]) -> std::process::Output {
         use std::os::unix::process::ExitStatusExt as _;
         std::process::Output {
@@ -1666,6 +2088,16 @@ mod tests {
     }
 
     #[test]
+    fn install_error_preserves_signal_termination() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut output = failed_output(b"interrupted\n");
+        output.status = std::process::ExitStatus::from_raw(15);
+        let message = apt_install_error(&output).to_string();
+        assert!(message.contains(&output.status.to_string()));
+        assert!(!message.contains("exit code"));
+    }
+
+    #[test]
     fn fetch_dir_repair_creates_nested_partial_dirs_idempotently() {
         assert_eq!(
             APT_FETCH_DIRS,
@@ -1674,14 +2106,13 @@ mod tests {
                 "/var/lib/apt/lists/partial"
             ]
         );
-        let root = std::env::temp_dir().join(format!("omg-apt-partial-{}", std::process::id()));
-        let nested = root.join("archives/partial");
+        let root = tempfile::tempdir().expect("private APT fixture");
+        let nested = root.path().join("archives/partial");
         let target = [nested.to_str().expect("temp path must be UTF-8")];
         ensure_fetch_dirs(&target);
         assert!(nested.is_dir(), "repair must create {nested:?}");
         ensure_fetch_dirs(&target);
         assert!(nested.is_dir(), "repair must be idempotent for {nested:?}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1696,7 +2127,8 @@ mod tests {
             error = apt_install_error(&failed_output(&stderr))
         );
         assert!(message.contains("final diagnosis"));
-        assert!(!message.contains("progress line 0"));
+        assert!(!message.contains("progress line 18"));
+        assert!(message.contains("progress line 19"));
         assert!(message.contains("progress line 29"));
     }
 

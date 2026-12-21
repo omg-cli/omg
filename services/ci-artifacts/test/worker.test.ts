@@ -69,7 +69,12 @@ async function jwt(changes: JsonFields = {}, header: JsonFields = {}) {
   return `${input}.${Buffer.from(signature).toString('base64url')}`;
 }
 
-function fixture(options: { pr?: unknown; upstreamStatus?: number; size?: number } = {}) {
+const openPullRequest = {
+  state: 'open', number: 12, merge_commit_sha: source,
+  head: { repo: { id: 1133413326 } }, base: { ref: 'main', repo: { id: 1133413326 } },
+};
+
+function fixture(options: { pr?: unknown; upstreamStatus?: number; size?: number; jwks?: Response } = {}) {
   let issued = 0;
   const reads: string[] = [];
 
@@ -97,15 +102,14 @@ function fixture(options: { pr?: unknown; upstreamStatus?: number; size?: number
     if (url === POLICY.jwks) {
       expect(new Headers(init?.headers).has('authorization')).toBe(false);
 
-      return Response.json({ keys: [jwk] });
+      return options.jwks ?? Response.json({ keys: [jwk] });
     }
 
     expect(url).toBe('https://api.github.com/repos/omg-cli/omg/pulls/12');
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ghs_ephemeral');
 
-    return Response.json(Object.hasOwn(options, 'pr') ? options.pr : { state: 'open', number: 12, merge_commit_sha: source,
-      head: { repo: { id: 1133413326 } }, base: { ref: 'main', repo: { id: 1133413326 } } },
-    { status: options.upstreamStatus ?? 200 });
+    return Response.json(Object.hasOwn(options, 'pr') ? options.pr : openPullRequest,
+      { status: options.upstreamStatus ?? 200 });
   });
 
   return { env, reads, upstream, issued: () => issued };
@@ -146,40 +150,66 @@ describe('closed artifact Worker entrypoint', () => {
     expect(result.seed).toEqual(seed); expect(f.issued()).toBe(1);
   });
   test('rejects signature, time, workflow and repository identity failures before issuance', async () => {
+    const now = Math.floor(Date.now() / 1000);
+
     for (const changes of [{ aud: 'other' }, { iss: 'https://evil' }, { repository_id: '1' },
+      { repository: 'other/omg' }, { repository_visibility: 'private' },
       { repository_owner_id: '1' }, { event_name: 'pull_request_target' }, { base_ref: 'topic' },
-      { ref: 'refs/heads/main' }, { workflow_sha: 'f'.repeat(40) }, { workflow_ref: 'other' },
-      { exp: 1 }, { iat: Math.floor(Date.now() / 1000) + 600 }, { run_attempt: '0' }]) {
-      const f = await exchange(await jwt(changes)); expect(f.response.status).toBeGreaterThanOrEqual(400);
+      { workflow_sha: 'f'.repeat(40) }, { workflow_ref: 'other' },
+      { iat: now - 200, nbf: now - 200, exp: now - 100 }, { iat: now + 120 }, { nbf: now + 120 },
+      { iat: now, exp: now + 601 }]) {
+      const f = await exchange(await jwt(changes));
+      expect(f.response.status).toBe(403);
+      expect(f.issued()).toBe(0);
+    }
+
+    for (const changes of [{ ref: 'refs/heads/main' }, { run_attempt: '0' }, { run_id: '0' }]) {
+      const f = await exchange(await jwt(changes));
+      expect(f.response.status).toBe(401);
       expect(f.issued()).toBe(0);
     }
 
     for (const token of [`${await jwt()}broken`, await jwt({}, { alg: 'HS256' }),
       await jwt({}, { jku: 'https://evil' }), 'x'.repeat(17000)]) {
-      const f = await exchange(token); expect(f.response.status).toBeGreaterThanOrEqual(400);
+      const f = await exchange(token);
+      expect(f.response.status).toBe(401);
       expect(f.issued()).toBe(0);
     }
   });
   test('fork, stale head, closed PR and unavailable public metadata cannot mint', async () => {
-    for (const pr of [null, { state: 'closed' }, { state: 'open', merge_commit_sha: source,
-      number: 12, head: { repo: { id: 1 } }, base: { ref: 'main', repo: { id: 1133413326 } } },
-      { state: 'open', merge_commit_sha: 'f'.repeat(40), number: 12,
-        head: { repo: { id: 1133413326 } }, base: { ref: 'main', repo: { id: 1133413326 } } }]) {
-      const f = await exchange(await jwt(), { pr }); expect(f.response.status).toBeGreaterThanOrEqual(400);
+    for (const pr of [
+      { ...openPullRequest, state: 'closed' },
+      { ...openPullRequest, number: 13 },
+      { ...openPullRequest, head: { repo: { id: 1 } } },
+      { ...openPullRequest, base: { ...openPullRequest.base, repo: { id: 1 } } },
+      { ...openPullRequest, base: { ...openPullRequest.base, ref: 'topic' } },
+      { ...openPullRequest, merge_commit_sha: 'f'.repeat(40) },
+    ]) {
+      const f = await exchange(await jwt(), { pr });
+      expect(f.response.status).toBe(403);
       expect(f.issued()).toBe(0);
     }
 
-    expect((await exchange(await jwt(), { upstreamStatus: 429 })).response.status).toBe(502);
+    const missing = await exchange(await jwt(), { pr: null });
+    expect(missing.response.status).toBe(401);
+    expect(missing.issued()).toBe(0);
+    const limited = await exchange(await jwt(), { upstreamStatus: 429 });
+    expect(limited.response.status).toBe(502);
+    expect(limited.issued()).toBe(0);
   });
   test('courier exposes only bounded curated bytes without compiler or listing authority', async () => {
     const f = fixture();
-    const root = `https://artifacts/dependencies/sqlite-v1/x86_64/${digest}/${digest}/`;
+    const prefix = `dependencies/sqlite-v1/x86_64/${digest}/${digest}/`;
+    const root = `https://artifacts/${prefix}`;
+    const expectedReads: string[] = [];
 
     for (const name of ['latest.json', `${digest}.tar`, `${digest}.sigstore.json`]) {
       for (const method of ['GET', 'HEAD']) {
         const response = await worker.fetch(new Request(root + name, { method }), f.env);
         expect(response.status).toBe(200);
         expect(await response.text()).toBe(method === 'HEAD' ? '' : 'bytes');
+        expectedReads.push(prefix + name);
+        expect(f.reads).toEqual(expectedReads);
       }
     }
 
@@ -193,7 +223,8 @@ describe('closed artifact Worker entrypoint', () => {
     expect((await worker.fetch(new Request(root + 'latest.json', { headers: { Range: 'bytes=0-1' } }), f.env)).status).toBe(400);
     const large = fixture({ size: 65537 });
     expect((await worker.fetch(new Request(root + 'latest.json'), large.env)).status).toBe(502);
-    expect(f.reads.every(key => key.startsWith('dependencies/sqlite-v1/'))).toBe(true);
+    expect(large.reads).toEqual([prefix + 'latest.json']);
+    expect(f.reads).toEqual(expectedReads);
   });
   test('seed schema refuses extensions and wrong canonical cwd', () => {
     expect(parseSeed(JSON.stringify(seed))).toEqual(seed);
@@ -231,18 +262,21 @@ describe('closed artifact Worker entrypoint', () => {
       expect(response.status).toBe(200); expect(f.issued()).toBe(1);
     } finally { globalThis.fetch = original; }
   });
-  test('upstream malformed/oversized JSON and unknown signing keys fail closed', async () => {
-    for (const response of [new Response('not JSON'), new Response('x'.repeat(32769)),
-      Response.json({ keys: [{ ...jwk, kid: 'unknown' }] })]) {
-      const f = fixture(); const original = globalThis.fetch;
-      globalThis.fetch = mock(async () => response);
+  test('upstream accepts a key set at the byte limit and rejects oversized or invalid key sets', async () => {
+    const valid = JSON.stringify({ keys: [jwk] });
+    const atLimit = await exchange(await jwt(), { jwks: new Response(valid.padEnd(32768)) });
+    expect(atLimit.response.status).toBe(200);
+    expect(atLimit.issued()).toBe(1);
 
-      try {
-        const result = await worker.fetch(new Request('https://artifacts/v1/compiler-cache/credentials', {
-          method: 'POST', headers: { authorization: `Bearer ${await jwt()}`, 'x-github-token': 'ghs_ephemeral' } }), f.env);
-
-        expect(result.status).toBeGreaterThanOrEqual(400); expect(f.issued()).toBe(0);
-      } finally { globalThis.fetch = original; }
+    for (const [jwks, status] of [
+      [new Response('not JSON'), 502],
+      [new Response(valid.padEnd(32769)), 502],
+      [Response.json({ keys: [{ ...jwk, kid: 'unknown' }] }), 401],
+    ] as const) {
+      const f = await exchange(await jwt(), { jwks });
+      expect(f.response.status).toBe(status);
+      expect(f.upstream).toHaveBeenCalledTimes(1);
+      expect(f.issued()).toBe(0);
     }
   });
   test('immutable GET miss streams into edge cache and subsequent GET bypasses R2', async () => {

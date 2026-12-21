@@ -201,7 +201,10 @@ install_binary() {
     rm -rf "$staging_dir"
     error "Failed to copy $(basename "$src") to $INSTALL_DIR"
   fi
-  chmod +x "$tmp_dst"
+  if ! chmod +x "$tmp_dst"; then
+    rm -rf "$staging_dir"
+    error "Failed to make $dst executable"
+  fi
   if ! rename_install_binary "$tmp_dst" "$dst"; then
     rm -rf "$staging_dir"
     error "Failed to install $dst"
@@ -230,7 +233,7 @@ install_binary_pair() (
   local lock_path
   lock_path="$(dirname "$first_dst")/.omg-self-update.lock"
   if command -v flock >/dev/null 2>&1; then
-    exec 9>"$lock_path" || {
+    exec 9>>"$lock_path" || {
       warn "Failed to open shared installation lock: $lock_path"
       return 1
     }
@@ -619,7 +622,11 @@ install_from_release() {
 
   header "Installing Prebuilt OMG"
   info "Platform: ${detected_os}/${detected_distro}/${detected_arch}"
-  tmp_dir=$(mktemp -d)
+  if ! tmp_dir=$(mktemp -d); then
+    tmp_dir=""
+    warn "Failed to create a private release directory"
+    return 1
+  fi
   trap 'cleanup_tmp_dir' RETURN
 
   start_spinner "Downloading prebuilt binary"
@@ -719,7 +726,7 @@ install_from_release() {
   probe_release_binary "$omg_path" omg "$actual_version" || return 1
   probe_release_binary "$omgd_path" omgd "$actual_version" || return 1
 
-  mkdir -p "$INSTALL_DIR"
+  mkdir -p "$INSTALL_DIR" || return 1
   install_binary_pair "$omg_path" "$INSTALL_DIR/omg" "$omgd_path" "$INSTALL_DIR/omgd" || return 1
 
   success "Installed prebuilt binaries to $INSTALL_DIR"
@@ -936,7 +943,7 @@ build_omg() {
 
   local work_dir="$SCRIPT_DIR"
   info "Installing from source directory"
-  cd "$work_dir"
+  cd "$work_dir" || return 1
 
   # Select features based on platform. WSL reports Linux and uses its distro backend.
   local cargo_features=""
@@ -981,11 +988,9 @@ build_omg() {
   fi
 
   # Install
-  mkdir -p "$INSTALL_DIR"
-  install_binary "$target_dir/$host_target/release/omg" "$INSTALL_DIR/omg" || return 1
-  if [[ -f "$target_dir/$host_target/release/omgd" ]]; then
-    install_binary "$target_dir/$host_target/release/omgd" "$INSTALL_DIR/omgd" || return 1
-  fi
+  mkdir -p "$INSTALL_DIR" || return 1
+  install_binary_pair "$target_dir/$host_target/release/omg" "$INSTALL_DIR/omg" \
+    "$target_dir/$host_target/release/omgd" "$INSTALL_DIR/omgd" || return 1
 
   success "Installed to $INSTALL_DIR/omg"
 }

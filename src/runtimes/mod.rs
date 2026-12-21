@@ -53,17 +53,13 @@ pub(crate) use swift::SwiftManager;
 pub(crate) use zig::ZigManager;
 
 /// Bespoke language managers with vendor-specific release APIs.
-pub(crate) const NATIVE_RUNTIMES: &[&str] = &[
+pub(crate) const SUPPORTED_RUNTIMES: &[&str] = &[
     "node", "python", "go", "rust", "ruby", "java", "bun", "pi", "deno", "zig", "dotnet", "erlang",
     "php", "swift",
 ];
 
-/// Runtimes managed natively by OMG.
-pub(crate) const SUPPORTED_RUNTIMES: &[&str] = NATIVE_RUNTIMES;
-
 /// Resolve a partial version request (`20`, `20.1`) against known release
-/// names. Exact and non-numeric requests pass through unchanged. One shared
-/// shape so all runtime managers stay consistent.
+/// names. Exact and non-numeric requests pass through unchanged.
 #[must_use]
 pub(crate) fn resolve_version_request(names: &[String], requested: &str) -> String {
     if !common::is_partial_version(requested) {

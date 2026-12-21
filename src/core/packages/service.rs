@@ -20,6 +20,27 @@ pub struct PackageService {
     aur_client: Option<crate::package_managers::AurClient>,
 }
 
+fn removal_version(
+    installed: &std::collections::HashMap<String, String>,
+    backend: &str,
+    name: &str,
+) -> Option<String> {
+    if let Some(version) = installed.get(name) {
+        return Some(version.clone());
+    }
+    // dpkg inventory omits the qualifier for native and architecture-independent entries.
+    if !matches!(backend, "apt" | "apt-pure") {
+        return None;
+    }
+    #[cfg(any(feature = "debian", feature = "debian-pure"))]
+    if let Some((base, arch)) = name.split_once(':')
+        && (arch == "all" || arch == crate::package_managers::debian_db::debian_arch())
+    {
+        return installed.get(base).cloned();
+    }
+    None
+}
+
 impl PackageService {
     /// Create a new `PackageService` with the given backend
     pub fn new(backend: Arc<dyn PackageManager>) -> Result<Self> {
@@ -78,7 +99,7 @@ impl PackageService {
     }
 
     fn repository_origin(&self, repository: &str) -> SecurityOrigin {
-        if repository.eq_ignore_ascii_case("aur") {
+        if self.backend.name() == "pacman" && repository.eq_ignore_ascii_case("aur") {
             SecurityOrigin::AurArchive
         } else if repository.is_empty() {
             SecurityOrigin::Unknown
@@ -91,8 +112,7 @@ impl PackageService {
 
     /// Search for packages
     pub async fn search(&self, query: &str) -> Result<Vec<Package>> {
-        let results = self.backend.search(query).await?;
-        Ok(results)
+        self.backend.search(query).await
     }
 
     /// Install packages, automatically resolving AUR packages if on Arch
@@ -308,7 +328,7 @@ impl PackageService {
                 architecture: None,
                 name: name.clone(),
                 // Preserve every request even if its installed version is unknown.
-                old_version: installed.get(name).cloned(),
+                old_version: removal_version(&installed, self.backend.name(), name),
                 new_version: None,
                 source: self.backend.name().to_string(),
             })
@@ -320,24 +340,31 @@ impl PackageService {
 
     /// Update system
     pub async fn update(&self) -> Result<()> {
-        let mut changes = Vec::new();
-
+        self.require_persisted_policy()?;
         self.backend.sync().await?;
-        let updates = self.list_updates().await?;
-        for up in &updates {
-            let version = crate::package_managers::parse_version(&up.new_version)
-                .context("Invalid update version")?;
-            // License metadata is checked on the prepared transaction.
-            let mut candidate_policy = self.policy.clone();
-            candidate_policy.allowed_licenses.clear();
+        let (updates, native_count) = self.update_inventory().await?;
+        let mut changes = Vec::with_capacity(updates.len());
+        // License metadata is checked on the prepared transaction.
+        let mut candidate_policy = self.policy.clone();
+        candidate_policy.allowed_licenses.clear();
+        for up in updates {
+            // A mixed build's default parser uses Arch syntax, even for RPM releases.
+            anyhow::ensure!(
+                !up.new_version.trim().is_empty() && !up.new_version.contains('\0'),
+                "Invalid update version"
+            );
+            if self.backend.name() == "pacman" {
+                crate::package_managers::parse_version(&up.new_version)
+                    .context("Invalid update version")?;
+            }
             self.check_candidate(
                 &candidate_policy,
                 SecurityPackage {
                     origin: self.repository_origin(&up.repo),
                     name: up.name.clone(),
-                    version: version.version_string(),
+                    version: up.new_version.clone(),
                     advisory_source: None,
-                    architecture: None,
+                    architecture: up.architecture.clone(),
                     description: String::new(),
                     licenses: Vec::new(),
                 },
@@ -345,11 +372,11 @@ impl PackageService {
             .await?;
 
             changes.push(PackageChange {
-                architecture: None,
-                name: up.name.clone(),
-                old_version: Some(up.old_version.clone()),
-                new_version: Some(up.new_version.clone()),
-                source: up.repo.clone(),
+                architecture: up.architecture,
+                name: up.name,
+                old_version: Some(up.old_version),
+                new_version: Some(up.new_version),
+                source: up.repo,
             });
         }
 
@@ -360,14 +387,16 @@ impl PackageService {
         {
             return operation.await;
         }
+        #[cfg(not(feature = "arch"))]
+        let _ = native_count;
         let result = async {
             self.backend.update().await?;
 
             #[cfg(feature = "arch")]
             if let Some(aur) = &self.aur_client {
-                let aur_updates = aur.get_update_list().await?;
-                for (name, _, _) in aur_updates {
-                    aur.install(&name).await?;
+                // Never introduce new targets by refreshing after admission.
+                for update in &changes[native_count..] {
+                    aur.install(&update.name).await?;
                 }
             }
             Ok(())
@@ -403,11 +432,15 @@ impl PackageService {
 
     /// List available updates
     pub async fn list_updates(&self) -> Result<Vec<UpdateInfo>> {
+        Ok(self.update_inventory().await?.0)
+    }
+
+    async fn update_inventory(&self) -> Result<(Vec<UpdateInfo>, usize)> {
         let updates = self.backend.list_updates().await?;
+        let native_count = updates.len();
 
         #[cfg(feature = "arch")]
         let mut updates = updates;
-
         #[cfg(feature = "arch")]
         if let Some(aur) = &self.aur_client {
             for (name, old, new) in aur
@@ -425,7 +458,7 @@ impl PackageService {
             }
         }
 
-        Ok(updates)
+        Ok((updates, native_count))
     }
 
     /// Get package info
@@ -522,7 +555,11 @@ impl PackageServiceBuilder {
                 None => Some(crate::package_managers::AurClient::new()?),
             }
         } else {
-            self.aur_client
+            anyhow::ensure!(
+                self.aur_client.is_none(),
+                "AUR support requires the pacman backend"
+            );
+            None
         };
 
         let history = match self.history {
@@ -552,6 +589,22 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
+
+    #[cfg(any(feature = "debian", feature = "debian-pure"))]
+    #[test]
+    fn removal_history_resolves_only_unqualified_dpkg_inventory_aliases() {
+        let installed = std::collections::HashMap::from([
+            ("fixture".to_owned(), "1".to_owned()),
+            ("fixture:foreign".to_owned(), "2".to_owned()),
+        ]);
+        let native = crate::package_managers::debian_db::debian_arch();
+        let version = |name: &str| removal_version(&installed, "apt", name);
+        assert_eq!(version(&format!("fixture:{native}")).as_deref(), Some("1"));
+        assert_eq!(version("fixture:all").as_deref(), Some("1"));
+        assert_eq!(version("fixture:foreign").as_deref(), Some("2"));
+        assert_eq!(version("fixture:missing"), None);
+        assert_eq!(removal_version(&installed, "pacman", "fixture:all"), None);
+    }
 
     #[tokio::test]
     #[serial_test::serial(history_ownership)]
@@ -776,6 +829,29 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(history_ownership)]
+    async fn update_history_preserves_package_architecture() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let backend = Arc::new(crate::core::testing::TestPackageManager::new());
+        backend.set_updates(vec![UpdateInfo {
+            architecture: Some("i686".into()),
+            name: "fixture".into(),
+            old_version: "1.0.0".into(),
+            new_version: "2.0.0".into(),
+            repo: "updates".into(),
+        }]);
+        let history = HistoryManager::new_in(directory.path().join("history.json"))?;
+        let service = PackageService::builder(backend)
+            .policy(SecurityPolicy::default())
+            .history(history)
+            .build()?;
+        service.update().await?;
+        let transactions = service.history.as_ref().unwrap().load()?;
+        assert_eq!(transactions[0].changes[0].display_name(), "fixture.i686");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn update_refreshes_metadata_before_listing_updates() -> Result<()> {
         let backend = Arc::new(crate::core::testing::TestPackageManager::new());
         backend.set_fail_operations(true);
@@ -961,6 +1037,7 @@ mod tests {
             ),
             ("debian", "", SecurityOrigin::Unknown),
             ("debian", "main", SecurityOrigin::DistributionPackage),
+            ("debian", "aur", SecurityOrigin::DistributionPackage),
         ]
         .into_iter()
         .enumerate()

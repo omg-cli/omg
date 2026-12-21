@@ -300,6 +300,9 @@ impl PackageManager for InfoSelectionBackend {
 fn installed_info(name: &str, version: &str) -> crate::core::Package {
     crate::core::Package {
         name: name.into(),
+        #[cfg(feature = "fedora")]
+        version: crate::package_managers::types::rpm_version(version),
+        #[cfg(not(feature = "fedora"))]
         version: crate::package_managers::types::parse_version(version)
             .expect("backend info fixture version must parse"),
         description: "Installed RPM metadata".into(),
@@ -495,9 +498,19 @@ async fn fedora_status_drops_scope_when_inventory_changes() -> anyhow::Result<()
         )
         .0,
     );
-    state
-        .publish_observed_status(&index, Arc::clone(&status), Arc::clone(&observation))
-        .await;
+    let publish = |generation| {
+        state.publish_observed_status(
+            &index,
+            generation,
+            Arc::clone(&status),
+            Arc::clone(&observation),
+        )
+    };
+    let old_generation = state.cache_generation();
+    state.clear_all_caches();
+    publish(old_generation).await;
+    assert!(state.cache.get_status().is_none());
+    publish(state.cache_generation()).await;
     let response = handle_request(Arc::clone(&state), Request::Status { id: 1 }).await;
     let Response::Success {
         result: ResponseResult::Status(current),
@@ -541,9 +554,7 @@ async fn fedora_status_drops_scope_when_inventory_changes() -> anyhow::Result<()
     assert!(metadata(Arc::clone(&state)).await?.rpm_advisories.is_none());
 
     state.cache.clear();
-    state
-        .publish_observed_status(&index, status, observation)
-        .await;
+    publish(state.cache_generation()).await;
     assert!(state.cache.get_status().is_none());
     Ok(())
 }
@@ -1896,7 +1907,7 @@ fn with_native_backend_fixture(
                     directory.path(),
                 )),
             )?);
-            let backend = SystemBackendAccess::production()?;
+            let backend = SystemBackendAccess::production(true)?;
             anyhow::ensure!(
                 backend.has_alpm_worker(),
                 "fixture requires a native ALPM worker"
@@ -2145,7 +2156,7 @@ async fn fedora_search_request_preserves_full_identity_priority_in_cache() {
 async fn debian_search_cache_preserves_results_for_larger_limits() {
     let directory = tempfile::tempdir().expect("create isolated search directory");
     let package_manager: Arc<dyn PackageManager> = Arc::new(
-        crate::package_managers::mock::MockPackageManager::new_in("arch", directory.path()),
+        crate::package_managers::mock::MockPackageManager::new_in("debian", directory.path()),
     );
     let index = PackageIndex::from_records(&[
         ("pkg-alpha", "1.0", "alpha"),
@@ -2162,8 +2173,13 @@ async fn debian_search_cache_preserves_results_for_larger_limits() {
         query: "pkg".to_string(),
         limit: Some(limit),
     };
-    let first = handle_request(state.clone(), request(1, 1)).await;
-    let second = handle_request(state, request(2, 3)).await;
+    let first = handle_request(Arc::clone(&state), request(1, 1)).await;
+    let cached = state.cache.get_debian("pkg").expect("cold search cached");
+    assert_eq!(cached.len(), 3);
+    assert!(state.cache.get("pkg").is_none());
+    let second = handle_request(Arc::clone(&state), request(2, 3)).await;
+    let warm = state.cache.get_debian("pkg").expect("warm search cached");
+    assert!(Arc::ptr_eq(&cached, &warm));
 
     let Response::Success {
         result: ResponseResult::DebianSearch(first),
@@ -2182,6 +2198,12 @@ async fn debian_search_cache_preserves_results_for_larger_limits() {
 
     assert_eq!(first.len(), 1);
     assert_eq!(second.len(), 3);
+    assert_eq!(first[0].name, second[0].name);
+    assert!(
+        second
+            .iter()
+            .all(|row| row.source == WirePackageSource::Apt)
+    );
 }
 
 #[tokio::test]
@@ -2282,41 +2304,19 @@ async fn backend_inventory_errors_do_not_become_empty_lists() {
     assert!(state.explicit_packages().await.is_err());
 }
 
-#[cfg(feature = "arch")]
-fn update_entry(name: &str) -> crate::daemon::protocol::UpdateEntry {
-    crate::daemon::protocol::UpdateEntry {
-        architecture: None,
-        name: name.to_string(),
-        old_version: "1.0".to_string(),
-        new_version: "2.0".to_string(),
-        repo: "core".to_string(),
-    }
-}
-
-/// PARITY: the daemon's update list must exclude pacman.conf IgnorePkg
-/// names exactly like the CLI path (`should_ignore()` at the ALPM source).
-#[test]
-#[cfg(feature = "arch")]
-fn update_list_filters_ignored_packages_like_the_cli() {
-    let ignored = vec!["linux".to_string(), "linux-lts".to_string()];
-    let updates = vec![
-        update_entry("linux"),
-        update_entry("firefox"),
-        update_entry("linux-lts"),
-        update_entry("git"),
-    ];
-
-    let kept = filter_ignored_updates(updates, &ignored, |update| update.name.as_str());
-    let names: Vec<&str> = kept.iter().map(|update| update.name.as_str()).collect();
-    assert_eq!(names, ["firefox", "git"]);
-}
-
-#[test]
-#[cfg(feature = "arch")]
-fn update_list_without_ignores_is_passed_through() {
-    let updates = vec![update_entry("firefox"), update_entry("linux")];
-    let kept = filter_ignored_updates(updates, &[], |update| update.name.as_str());
-    assert_eq!(kept.len(), 2);
+#[tokio::test]
+async fn list_updates_reports_backend_failure_instead_of_an_empty_list() -> anyhow::Result<()> {
+    let (directory, state) = isolated_state();
+    std::fs::write(directory.path().join("mock_state_pacman.json"), b"{")?;
+    assert!(matches!(
+        handle_request(state, Request::ListUpdates { id: 42 }).await,
+        Response::Error {
+            id: 42,
+            code: error_codes::INTERNAL_ERROR,
+            message,
+        } if message.contains("failed to parse mock state")
+    ));
+    Ok(())
 }
 
 #[test]

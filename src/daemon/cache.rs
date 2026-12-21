@@ -14,7 +14,6 @@ use crate::package_managers::InstalledCatalogObservation;
 /// Static cache keys (avoids String allocation on every cache access)
 const KEY_STATUS: &str = "status";
 const KEY_EXPLICIT: &str = "explicit";
-const KEY_EXPLICIT_COUNT: &str = "explicit_count";
 
 fn build_cache<K, V>(max_capacity: u64, ttl: Duration) -> Cache<K, V>
 where
@@ -37,37 +36,43 @@ fn weight(bytes: usize) -> u32 {
 fn package_weight(package: &PackageInfo) -> usize {
     package
         .name
-        .len()
-        .saturating_add(package.version.len())
-        .saturating_add(package.description.len())
-        .saturating_add(std::mem::size_of::<PackageInfo>())
+        .capacity()
+        .saturating_add(package.version.capacity())
+        .saturating_add(package.description.capacity())
 }
 
-fn search_weight(query: &str, packages: &Arc<Vec<PackageInfo>>) -> u32 {
-    weight(
-        query.len().saturating_add(
-            packages
-                .iter()
-                .map(package_weight)
-                .fold(0usize, usize::saturating_add),
-        ),
-    )
+fn search_weight(query_capacity: usize, packages: &Vec<PackageInfo>) -> u32 {
+    let storage = packages
+        .capacity()
+        .saturating_mul(std::mem::size_of::<PackageInfo>())
+        .saturating_add(std::mem::size_of_val(packages))
+        .saturating_add(std::mem::size_of::<String>());
+    let bytes = packages
+        .iter()
+        .map(package_weight)
+        .fold(storage, usize::saturating_add);
+    weight(query_capacity.saturating_add(bytes))
 }
 
 fn detailed_weight(name: &str, info: &Arc<DetailedPackageInfo>) -> u32 {
+    let storage = info
+        .depends
+        .capacity()
+        .saturating_add(info.licenses.capacity())
+        .saturating_mul(std::mem::size_of::<String>());
     let vectors = info
         .depends
         .iter()
         .chain(&info.licenses)
-        .map(String::len)
-        .fold(0usize, usize::saturating_add);
+        .map(String::capacity)
+        .fold(storage, usize::saturating_add);
     weight(
         name.len()
-            .saturating_add(info.name.len())
-            .saturating_add(info.version.len())
-            .saturating_add(info.description.len())
-            .saturating_add(info.url.len())
-            .saturating_add(info.repo.len())
+            .saturating_add(info.name.capacity())
+            .saturating_add(info.version.capacity())
+            .saturating_add(info.description.capacity())
+            .saturating_add(info.url.capacity())
+            .saturating_add(info.repo.capacity())
             .saturating_add(vectors)
             .saturating_add(std::mem::size_of::<DetailedPackageInfo>()),
     )
@@ -76,7 +81,9 @@ fn detailed_weight(name: &str, info: &Arc<DetailedPackageInfo>) -> u32 {
 fn build_search_cache(max_bytes: u64, ttl: Duration) -> Cache<String, Arc<Vec<PackageInfo>>> {
     Cache::builder()
         .max_capacity(max_bytes)
-        .weigher(|query: &String, packages: &Arc<Vec<PackageInfo>>| search_weight(query, packages))
+        .weigher(|query: &String, packages: &Arc<Vec<PackageInfo>>| {
+            search_weight(query.capacity(), packages)
+        })
         .eviction_policy(EvictionPolicy::lru())
         .time_to_live(ttl)
         .build()
@@ -98,6 +105,14 @@ struct CachedStatus {
     rpm_observation: Option<Arc<dyn InstalledCatalogObservation>>,
 }
 
+// List and count refreshes can run concurrently under the shared index lock.
+// Publish one value so a count can never outlive or contradict its source list.
+#[derive(Clone)]
+enum CachedExplicit {
+    Count(usize),
+    Packages(Arc<Vec<String>>),
+}
+
 /// LRU cache for package search results
 pub struct PackageCache {
     /// Search results cache: query -> packages (Arc for cheap cloning)
@@ -107,16 +122,13 @@ pub struct PackageCache {
     /// Detailed info cache: pkgname -> info (Arc for cheap cloning)
     detailed_cache: Cache<String, Arc<DetailedPackageInfo>>,
     /// Negative cache for missing package info
-    info_miss_cache: Cache<String, bool>,
+    info_miss_cache: Cache<String, ()>,
     /// Maximum cache size
     max_size: usize,
     status_ttl: Duration,
     /// System status cache - uses &'static str keys to avoid allocation
     system_status: Cache<&'static str, CachedStatus>,
-    /// Explicit package list cache - uses &'static str keys to avoid allocation
-    explicit_packages: Cache<&'static str, Arc<Vec<String>>>,
-    /// Explicit package count cache - uses &'static str keys to avoid allocation
-    explicit_count: Cache<&'static str, usize>,
+    explicit: Cache<&'static str, CachedExplicit>,
 }
 
 impl PackageCache {
@@ -132,12 +144,9 @@ impl PackageCache {
         let ttl = Duration::from_secs(ttl_secs);
         let status_ttl = Duration::from_secs(status_ttl_secs);
         let capacity = max_size as u64;
-        let byte_capacity = u64::try_from(
-            max_size
-                .max(1)
-                .saturating_mul(CACHE_BYTES_PER_CONFIGURED_ENTRY),
-        )
-        .unwrap_or(u64::MAX);
+        let byte_capacity =
+            u64::try_from(max_size.saturating_mul(CACHE_BYTES_PER_CONFIGURED_ENTRY))
+                .unwrap_or(u64::MAX);
 
         Self {
             cache: build_search_cache(byte_capacity, ttl),
@@ -147,8 +156,7 @@ impl PackageCache {
             max_size,
             status_ttl,
             system_status: build_cache(1, status_ttl),
-            explicit_packages: build_cache(1, status_ttl),
-            explicit_count: build_cache(1, status_ttl),
+            explicit: build_cache(1, status_ttl),
         }
     }
 
@@ -156,8 +164,7 @@ impl PackageCache {
         self.status_ttl
     }
 
-    /// Get cached system status (Arc clone is cheap - just pointer copy)
-    /// Inlined for hot-path performance (called on every `omg status`)
+    /// Get cached system status.
     #[inline]
     #[must_use]
     pub fn get_status(&self) -> Option<Arc<StatusResult>> {
@@ -197,27 +204,28 @@ impl PackageCache {
     }
 
     fn store_status(&self, entry: CachedStatus) {
-        // A status refresh and an explicit-list refresh are separate backend
-        // reads. Invalidate the old list before publishing the new count so
-        // callers cannot observe values from different refresh epochs.
-        self.explicit_packages.invalidate(KEY_EXPLICIT);
-        self.explicit_count
-            .insert(KEY_EXPLICIT_COUNT, entry.result.explicit_packages);
+        self.update_explicit_count(entry.result.explicit_packages);
         self.system_status.insert(KEY_STATUS, entry);
     }
 
-    /// Get cached explicit packages (Arc clone is cheap - just pointer copy)
+    /// Get cached explicit packages.
     #[inline]
     #[must_use]
     pub fn get_explicit(&self) -> Option<Arc<Vec<String>>> {
-        self.explicit_packages.get(KEY_EXPLICIT)
+        match self.explicit.get(KEY_EXPLICIT)? {
+            CachedExplicit::Packages(packages) => Some(packages),
+            CachedExplicit::Count(_) => None,
+        }
     }
 
     /// Get cached explicit package count
     #[inline]
     #[must_use]
     pub fn get_explicit_count(&self) -> Option<usize> {
-        self.explicit_count.get(KEY_EXPLICIT_COUNT)
+        Some(match self.explicit.get(KEY_EXPLICIT)? {
+            CachedExplicit::Packages(packages) => packages.len(),
+            CachedExplicit::Count(count) => count,
+        })
     }
 
     /// Update explicit package cache
@@ -226,50 +234,48 @@ impl PackageCache {
     }
 
     pub fn update_explicit_arc(&self, packages: Arc<Vec<String>>) {
-        self.explicit_count
-            .insert(KEY_EXPLICIT_COUNT, packages.len());
-        self.explicit_packages.insert(KEY_EXPLICIT, packages);
+        self.explicit
+            .insert(KEY_EXPLICIT, CachedExplicit::Packages(packages));
     }
 
-    /// Update explicit package count cache
+    /// A count-only refresh cannot confirm that the previous list is still current.
     pub fn update_explicit_count(&self, count: usize) {
-        self.explicit_count.insert(KEY_EXPLICIT_COUNT, count);
+        self.explicit
+            .insert(KEY_EXPLICIT, CachedExplicit::Count(count));
     }
 
-    /// Get cached results for a query (Arc clone is cheap - just pointer copy)
-    /// Inlined for hot-path performance (called on every search)
+    /// Get cached results for a query.
     #[inline]
     #[must_use]
     pub fn get(&self, query: &str) -> Option<Arc<Vec<PackageInfo>>> {
         self.cache.get(query)
     }
 
-    /// Store Arc'd results in cache (avoids double-wrapping)
+    /// Store Arc'd results in cache (avoids double-wrapping).
     pub fn insert_arc(&self, query: String, packages: Arc<Vec<PackageInfo>>) {
         self.cache.insert(query, packages);
     }
 
-    /// Get cached Debian search results (Arc clone is cheap - just pointer copy)
+    /// Get cached Debian search results.
     #[inline]
     #[must_use]
     pub fn get_debian(&self, query: &str) -> Option<Arc<Vec<PackageInfo>>> {
         self.debian_cache.get(query)
     }
 
-    /// Store Arc'd Debian search results in cache (avoids double-wrapping)
+    /// Store Arc'd Debian search results in cache (avoids double-wrapping).
     pub fn insert_debian_arc(&self, query: String, packages: Arc<Vec<PackageInfo>>) {
         self.debian_cache.insert(query, packages);
     }
 
-    /// Get cache statistics.
+    /// Approximate live entry count across all sub-caches without forcing
+    /// `moka::sync::Cache::run_pending_tasks()` on the hot path.
     ///
-    /// `size` is the total live entry count across all sub-caches (search,
-    /// Debian search, detailed info, negative-info, status, explicit list and
-    /// count). `max_size` is the per-sub-cache capacity configured at
-    /// construction, not a global budget.
+    /// Per `moka` docs, `entry_count()` is an O(1) eventually-consistent read;
+    /// `Health` probes use this to avoid acquiring moka's internal maintenance
+    /// locks on every health check.
     #[must_use]
-    pub fn stats(&self) -> CacheStats {
-        self.sync();
+    pub fn approx_stats(&self) -> CacheStats {
         let total = self
             .cache
             .entry_count()
@@ -277,23 +283,42 @@ impl PackageCache {
             .saturating_add(self.detailed_cache.entry_count())
             .saturating_add(self.info_miss_cache.entry_count())
             .saturating_add(self.system_status.entry_count())
-            .saturating_add(self.explicit_packages.entry_count())
-            .saturating_add(self.explicit_count.entry_count());
+            .saturating_add(self.explicit.entry_count());
         CacheStats {
             size: usize::try_from(total).unwrap_or(usize::MAX),
             max_size: self.max_size,
         }
     }
 
-    /// Clear the entire cache
-    pub fn clear(&self) {
+    /// Exact cache statistics after flushing pending moka maintenance tasks.
+    ///
+    /// `size` is the total live entry count across all sub-caches (search,
+    /// Debian search, detailed info, negative-info, status and explicit packages).
+    /// `max_size` is the configured entry count used to derive cache budgets.
+    #[must_use]
+    pub fn stats(&self) -> CacheStats {
+        self.sync();
+        self.approx_stats()
+    }
+
+    /// Immediately invalidate all entries across every sub-cache without
+    /// running `moka::sync::Cache::run_pending_tasks()`.
+    ///
+    /// Per `moka` docs, `invalidate_all()` advances the invalidation watermark
+    /// synchronously so prior entries become invisible to `get()` immediately;
+    /// callers can then call [`Self::sync`] after releasing outer locks.
+    pub fn invalidate_all(&self) {
         self.cache.invalidate_all();
         self.debian_cache.invalidate_all();
         self.detailed_cache.invalidate_all();
         self.info_miss_cache.invalidate_all();
         self.system_status.invalidate_all();
-        self.explicit_packages.invalidate_all();
-        self.explicit_count.invalidate_all();
+        self.explicit.invalidate_all();
+    }
+
+    /// Clear the entire cache and flush pending moka maintenance tasks.
+    pub fn clear(&self) {
+        self.invalidate_all();
         self.sync();
     }
 
@@ -307,20 +332,17 @@ impl PackageCache {
         self.detailed_cache.run_pending_tasks();
         self.info_miss_cache.run_pending_tasks();
         self.system_status.run_pending_tasks();
-        self.explicit_packages.run_pending_tasks();
-        self.explicit_count.run_pending_tasks();
+        self.explicit.run_pending_tasks();
     }
 
-    /// Get detailed info from cache (Arc clone is cheap - just pointer copy)
-    /// Inlined for hot-path performance (called on every `omg info`)
+    /// Get detailed info from cache.
     #[inline]
     #[must_use]
     pub fn get_info(&self, name: &str) -> Option<Arc<DetailedPackageInfo>> {
         self.detailed_cache.get(name)
     }
 
-    /// Check if package info is known to be missing (negative cache)
-    /// Inlined for hot-path performance (prevents unnecessary lookups)
+    /// Check if package info is known to be missing (negative cache).
     #[inline]
     #[must_use]
     pub fn is_info_miss(&self, name: &str) -> bool {
@@ -341,7 +363,7 @@ impl PackageCache {
 
     /// Record a missing package info lookup
     pub fn insert_info_miss(&self, name: &str) {
-        self.info_miss_cache.insert(name.to_string(), true);
+        self.info_miss_cache.insert(name.to_string(), ());
     }
 }
 

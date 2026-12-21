@@ -13,6 +13,15 @@ const STATUS: &str =
     "Package: fixture\nVersion: 1\nArchitecture: amd64\nStatus: hold ok installed\n";
 
 #[test]
+fn native_inventory_rejects_blank_dpkg_snapshots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let status = root.path().join("status");
+    fs::write(&status, " \t\n")?;
+    assert!(validate_native_status(&status).is_err());
+    Ok(())
+}
+
+#[test]
 fn status_reader_discards_results_if_dpkg_publishes_during_the_read() -> Result<()> {
     let root = tempfile::tempdir()?;
     let status = root.path().join("status");

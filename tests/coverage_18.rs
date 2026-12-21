@@ -709,11 +709,11 @@ async fn cache_stats_reports_live_entries_and_capacity_over_real_ipc() -> Result
 
     let fixture = RealServerFixture::new().await?;
     // The accept loop starts before the background worker finishes its initial
-    // prewarm. Wait for its five search entries and two explicit-package entries so
+    // prewarm. Wait for five search entries and the shared explicit list/count so
     // a late startup write cannot be mistaken for a failed CacheClear.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if stats(&fixture, 609).await?.0 >= 7 {
+        if stats(&fixture, 609).await?.0 >= 6 {
             break;
         }
         anyhow::ensure!(
@@ -847,9 +847,11 @@ async fn isolated_refresh_refusal_preserves_server_liveness() -> Result<()> {
 #[tokio::test]
 #[serial]
 async fn custom_socket_publishes_status_in_its_private_directory() -> Result<()> {
-    let fixture =
-        RealServerFixture::with_packages(&[("git", "1.0"), ("pacman", "1.0")], &[("git", "2.0")])
-            .await?;
+    let fixture = RealServerFixture::with_packages(
+        &[("git", "1.0"), ("pacman", "1.0")],
+        &[("git", "2.0"), ("pacman", "1.0")],
+    )
+    .await?;
     let status_path = fixture.socket_path.with_file_name("omg.status");
     let published = timeout(READ_TIMEOUT, async {
         loop {

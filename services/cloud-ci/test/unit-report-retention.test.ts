@@ -250,7 +250,11 @@ test("raw runner logs retain exact bytes only in the private diagnostic namespac
         expect(directory).toBe("/tmp");
         const listing = await f.sandbox.listFiles();
 
-        return {...listing, files: listing.files.map(file=>({...file,absolutePath:`/tmp/ci-step.${stream === "stdout" ? "out" : "err"}`}))};
+        const name = `ci-step.${stream === "stdout" ? "out" : "err"}`;
+
+        return { ...listing, files: listing.files.map(file => ({
+          ...file, name, relativePath: name, absolutePath: `/tmp/${name}`,
+        })) };
       },
     };
 
@@ -271,9 +275,16 @@ test("raw runner log admission rejects invalid metadata and unsafe files before 
   for (const [type,size,status] of [["symlink",1,"unsafe"],["file",20_000_001,"oversized"]] as const) {
     const f=fixture(type,size);
 
-    const sandbox={...f.sandbox,async listFiles(){const listing=await f.sandbox.listFiles();
+    const sandbox = {
+      ...f.sandbox,
+      async listFiles() {
+        const listing = await f.sandbox.listFiles();
 
-return {...listing,files:listing.files.map(file=>({...file,absolutePath:"/tmp/ci-step.err"}))};}};
+        return { ...listing, files: listing.files.map(file => ({
+          ...file, name: "ci-step.err", relativePath: "ci-step.err", absolutePath: "/tmp/ci-step.err",
+        })) };
+      },
+    };
 
     expect(await retainRunnerLog(id,"script-contracts","stderr",sandbox,f.bucket)).toBe(status);
     expect(f.reads()).toBe(0);
@@ -295,6 +306,7 @@ function logFixture(type: "file" | "symlink", size = report.length) {
 
         return {
           ...listing,
+          count: 2,
           files: ["out", "err"].map((stream) => ({
             ...base,
             name: `ci-step.${stream}`,
@@ -443,7 +455,7 @@ type ParentEntry = { name: string; absolutePath: string; type: "file" | "directo
 
 function parentFixture(
   parent: ParentEntry[] | "failed" | "throw" | "partial",
-  child: "success" | "empty" | "failed" | "throw" = "success",
+  child: "success" | "empty" | "partial" | "failed" | "throw" = "success",
 ) {
   const f = fixture();
   let childListings = 0;
@@ -480,6 +492,8 @@ function parentFixture(
 
       if (child === "failed") return { ...(await f.sandbox.listFiles(path)), success: false, count: 0, files: [] };
 
+      if (child === "partial") return { ...(await f.sandbox.listFiles(path)), count: 1, files: [] };
+
       if (child === "empty") return { ...(await f.sandbox.listFiles(path)), count: 0, files: [] };
 
       return f.sandbox.listFiles(path);
@@ -501,7 +515,7 @@ test("empty child, wrong exact path, file parent and symlink parent are missing 
   const empty = parentFixture([{ name: "omg-ci-unit-evidence", absolutePath: "/tmp/omg-ci-unit-evidence", type: "directory" }], "empty");
   expect(await retainUnitReport(id, empty.sandbox, empty.bucket)).toBe("missing");
   expect(empty.childListings()).toBe(1);
-  const wrong = parentFixture([{ name: "other", absolutePath: "/tmp/omg-ci-unit-evidence-other", type: "directory" }]);
+  const wrong = parentFixture([{ name: "omg-ci-unit-evidence-other", absolutePath: "/tmp/omg-ci-unit-evidence-other", type: "directory" }]);
   expect(await retainUnitReport(id, wrong.sandbox, wrong.bucket)).toBe("missing");
   expect(wrong.childListings()).toBe(0);
 
@@ -514,14 +528,56 @@ test("empty child, wrong exact path, file parent and symlink parent are missing 
   }
 });
 
-test("failed, throwing or partial parent and failed child listings remain unavailable", async () => {
+test("entries outside the requested directory cannot prove optional evidence absent", async () => {
+  for (const absolutePath of ["", "omg-ci-unit-evidence", "/tmp-other/omg-ci-unit-evidence", "/tmp/./omg-ci-unit-evidence", "/tmp/other"]) {
+    const f = parentFixture([{ name: "omg-ci-unit-evidence", absolutePath, type: "directory" }]);
+
+    const result = await retainSandboxEvidence(
+      { reportRunId: id }, f.sandbox, () => f.sandbox.readReport(), f.bucket,
+    );
+
+    expect(result).toEqual({ retained: false, failures: [{ evidence: "unit-report", status: "unavailable" }] });
+    expect(f.childListings()).toBe(0);
+    expect(f.writes).toEqual([]);
+  }
+});
+
+test("ambiguous report entries block sandbox cleanup before reading", async () => {
+  for (const name of ["./report.xml", "../report.xml", "other.xml", "report.xml"]) {
+    const f = fixture();
+
+    const sandbox = {
+      async listFiles(path: string) {
+        const listing = await f.sandbox.listFiles(path);
+
+        if (path === "/tmp") return listing;
+
+        const files = listing.files.map(file => ({ ...file, absolutePath: `${path}/${name}` }));
+
+        if (name === "report.xml") files.push(...files);
+
+        return { ...listing, files, count: files.length };
+      },
+    };
+
+    const result = await retainSandboxEvidence(
+      { reportRunId: id }, sandbox, () => f.sandbox.readReport(), f.bucket,
+    );
+
+    expect(result).toEqual({ retained: false, failures: [{ evidence: "unit-report", status: "unavailable" }] });
+    expect(f.reads()).toBe(0);
+    expect(f.writes).toEqual([]);
+  }
+});
+
+test("failed, throwing or partial listings remain unavailable at both levels", async () => {
   for (const parent of ["failed", "throw", "partial"] as const) {
     const f = parentFixture(parent);
     expect(await retainUnitReport(id, f.sandbox, f.bucket)).toBe("unavailable");
     expect(f.childListings()).toBe(0);
   }
 
-  for (const child of ["failed", "throw"] as const) {
+  for (const child of ["failed", "throw", "partial"] as const) {
     const f = parentFixture([{ name: "omg-ci-unit-evidence", absolutePath: "/tmp/omg-ci-unit-evidence", type: "directory" }], child);
     expect(await retainUnitReport(id, f.sandbox, f.bucket)).toBe("unavailable");
     expect(f.childListings()).toBe(1);

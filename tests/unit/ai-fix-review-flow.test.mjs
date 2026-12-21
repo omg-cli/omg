@@ -203,20 +203,55 @@ for (const [name, mutate] of [
     assert.equal(input.state.posts.length, 0);
 });
 
-test("QEMU run admission rejects a different source, non-dispatch event and non-CI producer", () => {
+test("QEMU run admission requires a successful completed dispatch from the expected CI producer and head", () => {
     const run = { id: 42, run_attempt: 1, repository: { full_name: "omg-cli/omg" }, path: ".github/workflows/ci.yml",
         event: "workflow_dispatch", head_sha: "a".repeat(40), status: "completed", conclusion: "success" };
 
     admitQemuRun(run, run.head_sha);
-    assert.throws(() => admitQemuRun(run, "b".repeat(40)));
-    assert.throws(() => admitQemuRun({ ...run, event: "pull_request" }, run.head_sha));
-    assert.throws(() => admitQemuRun({ ...run, path: ".github/workflows/evil.yml" }, run.head_sha));
+
+    for (const change of [
+        { head_sha: "b".repeat(40) },
+        { event: "pull_request" },
+        { path: ".github/workflows/evil.yml" },
+        { repository: { full_name: "other/omg" } },
+        { conclusion: "failure" },
+        { status: "in_progress" },
+        { id: 0 },
+        { id: Number.MAX_SAFE_INTEGER + 1 },
+        { run_attempt: 0 },
+        { run_attempt: 1.5 },
+    ]) {
+        assert.throws(
+            () => admitQemuRun({ ...run, ...change }, run.head_sha),
+            /QEMU CI producer does not bind/,
+            JSON.stringify(change),
+        );
+    }
 });
 
 test("QEMU merge-ref execution admits only the exact repair tree and verified base/head parents", () => {
     const identity = { headSha: "a".repeat(40), baseSha: "b".repeat(40), headTreeSha: "c".repeat(40) };
     const merge = { sha: "d".repeat(40), tree: { sha: identity.headTreeSha }, parents: [{ sha: identity.baseSha }, { sha: identity.headSha }] };
+    const head = { sha: identity.headSha, tree: merge.tree };
+    const other = { sha: "f".repeat(40) };
+    const [baseParent, headParent] = merge.parents;
+
     admitQemuSource(merge, identity);
-    assert.throws(() => admitQemuSource({ ...merge, tree: { sha: "f".repeat(40) } }, identity));
-    assert.throws(() => admitQemuSource({ ...merge, parents: [{ sha: "f".repeat(40) }, { sha: identity.headSha }] }, identity));
+    admitQemuSource(head, identity);
+
+    for (const commit of [
+        { ...head, tree: other },
+        { ...merge, tree: other },
+        { ...merge, parents: [other, headParent] },
+        { ...merge, parents: [baseParent, other] },
+        { ...merge, parents: [headParent, baseParent] },
+        { ...merge, parents: [baseParent] },
+        { ...merge, parents: [baseParent, headParent, other] },
+    ]) {
+        assert.throws(
+            () => admitQemuSource(commit, identity),
+            /QEMU compiled source tree differs/,
+            JSON.stringify(commit),
+        );
+    }
 });

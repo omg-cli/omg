@@ -45,7 +45,7 @@ pub async fn run(package: &str, reverse: bool) -> Result<()> {
     crate::core::security::validate_package_name(package)?;
 
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
+    if backend == crate::package_managers::Backend::Debian {
         let cmd = if reverse {
             show_reverse_deps_debian(package)
         } else {
@@ -66,24 +66,10 @@ pub async fn run(package: &str, reverse: bool) -> Result<()> {
         Ok(())
     }
 
-    #[cfg(all(
-        any(feature = "debian", feature = "debian-pure"),
-        not(feature = "arch")
-    ))]
-    {
-        let cmd = if reverse {
-            show_reverse_deps_debian(package)
-        } else {
-            show_deps_debian(package)
-        };
-        crate::cli::tea::run_report(cmd)?;
-        return Ok(());
-    }
-
-    #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
+    #[cfg(not(feature = "arch"))]
     {
         let _ = reverse;
-        why_requires_backend()
+        anyhow::bail!("Package dependency analysis requires a supported package backend")
     }
 }
 
@@ -99,12 +85,20 @@ async fn show_reason_fedora(package: &str, reverse: bool) -> Result<Cmd<()>> {
     let root =
         DnfPackageManager::select_installed_build(package, selected, |row| row.identity.clone())?
             .with_context(|| format!("Package '{package}' is not installed"))?;
+    let safe_identity = crate::cli::style::sanitize_terminal_text(&root.identity);
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
     if !reverse {
         return Ok(Cmd::batch(vec![
-            Cmd::header("Recorded Install Reason", &root.identity),
-            Components::kv_list(Some("DNF metadata"), vec![("Reason", root.reason)]),
+            Cmd::header("Recorded Install Reason", safe_identity),
+            Components::kv_list(
+                Some("DNF metadata"),
+                vec![(
+                    "Reason",
+                    crate::cli::style::sanitize_terminal_text(&root.reason),
+                )],
+            ),
             Cmd::info(format!(
-                "Use 'omg why --reverse {package}' for current direct requiring packages."
+                "Use 'omg why --reverse {safe_package}' for current direct requiring packages."
             )),
         ]));
     }
@@ -117,7 +111,7 @@ async fn show_reason_fedora(package: &str, reverse: bool) -> Result<Cmd<()>> {
     let count = dependents.len();
     let mut commands = vec![Cmd::header(
         "Reverse Dependencies",
-        format!("current direct requirements on {}", root.identity),
+        format!("current direct requirements on {safe_identity}"),
     )];
     if dependents.is_empty() {
         commands.push(Cmd::info(
@@ -128,7 +122,12 @@ async fn show_reason_fedora(package: &str, reverse: bool) -> Result<Cmd<()>> {
             Some(format!("Dependents ({count})")),
             dependents
                 .into_iter()
-                .map(|entry| (entry.identity, entry.reason))
+                .map(|entry| {
+                    (
+                        crate::cli::style::sanitize_terminal_text(&entry.identity),
+                        crate::cli::style::sanitize_terminal_text(&entry.reason),
+                    )
+                })
                 .collect(),
         ));
     }
@@ -180,14 +179,16 @@ fn show_dependency_chain_for_pkg(
         alpm::PackageReason::Depend => "installed as a dependency",
     };
 
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
+    let safe_version = crate::cli::style::sanitize_terminal_text(pkg.version().as_str());
     let mut commands = vec![
-        Cmd::header("Package Analysis", format!("for {package}")),
+        Cmd::header("Package Analysis", format!("for {safe_package}")),
         Cmd::spacer(),
         Components::kv_list(
             Some("Package Information"),
             vec![
-                ("Name", package),
-                ("Version", pkg.version().as_str()),
+                ("Name", safe_package.as_str()),
+                ("Version", safe_version.as_str()),
                 ("Reason", reason_str),
             ],
         ),
@@ -196,12 +197,22 @@ fn show_dependency_chain_for_pkg(
 
     // Single shared scan of the local DB for both the "Required by" card and
     // the safety assessment below.
-    let required_by = crate::cli::local_reverse_deps(handle, package);
+    let required_by: Vec<String> = pkg
+        .required_by()
+        .into_iter()
+        .map(|dep| crate::cli::style::sanitize_terminal_text(&dep))
+        .collect();
+    let optional_report = if required_by.is_empty() {
+        optional_dependency_report(pkg.optional_for().into_iter().collect())
+    } else {
+        None
+    };
 
     if matches!(reason, alpm::PackageReason::Depend) {
         if required_by.is_empty() {
-            commands.push(Cmd::info("Required by: (orphan - can be removed)"));
-            commands.push(Cmd::success("This package is safe to remove"));
+            if optional_report.is_none() {
+                commands.push(Cmd::info("Required by: (orphan - can be removed)"));
+            }
         } else {
             commands.push(Components::limited_card(
                 format!("Required by ({} packages)", required_by.len()),
@@ -231,7 +242,10 @@ fn show_dependency_chain_for_pkg(
                     } else {
                         "✗ not installed"
                     };
-                    (dep.name().to_string(), status.to_string())
+                    (
+                        crate::cli::style::sanitize_terminal_text(dep.name()),
+                        status.to_string(),
+                    )
                 })
                 .collect();
 
@@ -249,29 +263,40 @@ fn show_dependency_chain_for_pkg(
 
     // Safety assessment (reuses the shared scan above)
     commands.push(Cmd::spacer());
-    let safety = if !required_by.is_empty() {
-        Safety::Unsafe(format!("NO - {} packages depend on it", required_by.len()))
+    commands.push(if let Some(report) = optional_report {
+        report
+    } else if !required_by.is_empty() {
+        Cmd::warning(format!(
+            "Safe to remove: NO - {} packages depend on it",
+            required_by.len()
+        ))
     } else if matches!(reason, alpm::PackageReason::Depend) {
-        Safety::Safe("YES - orphan dependency".to_string())
+        Cmd::success("Safe to remove: YES - orphan dependency")
     } else {
-        Safety::UserDecision("User decision - explicitly installed".to_string())
-    };
-
-    match safety {
-        Safety::Safe(msg) => commands.push(Cmd::success(format!("Safe to remove: {msg}"))),
-        Safety::Unsafe(msg) => commands.push(Cmd::warning(format!("Safe to remove: {msg}"))),
-        Safety::UserDecision(msg) => commands.push(Cmd::info(format!("Safe to remove: {msg}"))),
-    }
+        Cmd::info("Safe to remove: User decision - explicitly installed")
+    });
 
     Cmd::batch(commands)
 }
 
-/// Whether a package is safe to remove, as rendered by `omg why`.
 #[cfg(feature = "arch")]
-enum Safety {
-    Safe(String),
-    Unsafe(String),
-    UserDecision(String),
+fn optional_dependency_report(mut users: Vec<String>) -> Option<Cmd<()>> {
+    if users.is_empty() {
+        return None;
+    }
+    users.sort_unstable();
+    let safe_users: Vec<String> = users
+        .into_iter()
+        .map(|user| crate::cli::style::sanitize_terminal_text(&user))
+        .collect();
+    Some(Cmd::batch([
+        crate::cli::components::Components::limited_card(
+            format!("Optional dependency for ({} total)", safe_users.len()),
+            safe_users,
+            REVERSE_DEPENDENCY_DISPLAY_LIMIT,
+        ),
+        Cmd::warning("Removing this package may disable optional features"),
+    ]))
 }
 
 #[cfg(feature = "arch")]
@@ -337,7 +362,10 @@ fn build_dependency_path(handle: &alpm::Alpm, target: &str) -> Option<Vec<(Strin
         } else {
             "dependency"
         };
-        result.push((format!("└─ {p}"), role.to_string()));
+        result.push((
+            format!("└─ {}", crate::cli::style::sanitize_terminal_text(p)),
+            role.to_string(),
+        ));
     }
     Some(result)
 }
@@ -351,37 +379,44 @@ fn show_reverse_deps(package: &str) -> Result<Cmd<()>> {
     let localdb = handle.localdb();
 
     // Check if package is installed
-    if let Err(error) = localdb.pkg(package) {
-        return if error == alpm::Error::PkgNotFound {
-            Ok(not_installed(package))
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to look up '{package}' in the local database: {error}"
-            ))
-        };
-    }
+    let pkg = match localdb.pkg(package) {
+        Ok(pkg) => pkg,
+        Err(alpm::Error::PkgNotFound) => return Ok(not_installed(package)),
+        Err(error) => anyhow::bail!("Failed to look up '{package}' in the local database: {error}"),
+    };
 
-    let mut dependents: Vec<(String, bool)> = crate::cli::local_reverse_deps(&handle, package)
+    let mut dependents: Vec<(String, bool)> = pkg
+        .required_by()
         .into_iter()
-        .filter_map(|name| {
-            localdb.pkg(name.as_bytes()).ok().map(|pkg| {
-                let is_explicit = matches!(pkg.reason(), alpm::PackageReason::Explicit);
-                (name, is_explicit)
-            })
+        .map(|name| {
+            let dependent = localdb.pkg(name.as_bytes()).map_err(|error| {
+                anyhow::anyhow!("Failed to look up dependent '{name}': {error}")
+            })?;
+            Ok((
+                name,
+                matches!(dependent.reason(), alpm::PackageReason::Explicit),
+            ))
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let mut commands = vec![
         Cmd::header(
             "Reverse Dependencies",
-            format!("packages that depend on {package}"),
+            format!(
+                "packages that depend on {}",
+                crate::cli::style::sanitize_terminal_text(package)
+            ),
         ),
         Cmd::spacer(),
     ];
 
     if dependents.is_empty() {
-        commands.push(Cmd::success("Nothing depends on this package"));
-        commands.push(Cmd::info("Safe to remove: YES (if not needed)"));
+        if let Some(report) = optional_dependency_report(pkg.optional_for().into_iter().collect()) {
+            commands.push(report);
+        } else {
+            commands.push(Cmd::success("Nothing depends on this package"));
+            commands.push(Cmd::info("Safe to remove: YES (if not needed)"));
+        }
     } else {
         dependents.sort_by_key(|&(_, is_explicit)| std::cmp::Reverse(is_explicit)); // Explicit first
 
@@ -398,7 +433,10 @@ fn show_reverse_deps(package: &str) -> Result<Cmd<()>> {
                     } else {
                         "dependency"
                     };
-                    format!("{name}: {marker}")
+                    format!(
+                        "{}: {marker}",
+                        crate::cli::style::sanitize_terminal_text(name)
+                    )
                 })
                 .collect(),
             REVERSE_DEPENDENCY_DISPLAY_LIMIT,
@@ -421,32 +459,38 @@ fn show_deps_debian(package: &str) -> Cmd<()> {
     use crate::cli::components::Components;
     use crate::package_managers::debian_db;
 
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
     let (deps, _) = match debian_db::lookup_package_dependencies(package) {
         Ok(Some(edges)) => edges,
         Ok(None) => {
             return Components::error_with_suggestion(
-                format!("Package '{package}' is not installed"),
+                format!("Package '{safe_package}' is not installed"),
                 "Try 'omg search' to find available packages",
             );
         }
         Err(err) => {
             return Cmd::error(format!(
-                "Failed to read Debian package database for '{package}': {err}"
+                "Failed to read Debian package database for '{safe_package}': {}",
+                crate::cli::style::sanitize_terminal_text(&err.to_string())
             ));
         }
     };
 
     if deps.is_empty() {
         Cmd::batch(vec![
-            Cmd::header("Package Analysis", package),
+            Cmd::header("Package Analysis", safe_package),
             Cmd::spacer(),
             Cmd::info("No dependencies found"),
         ])
     } else {
+        let safe_deps: Vec<String> = deps
+            .into_iter()
+            .map(|dep| crate::cli::style::sanitize_terminal_text(&dep))
+            .collect();
         Cmd::batch(vec![
-            Cmd::header("Package Analysis", package),
+            Cmd::header("Package Analysis", safe_package),
             Cmd::spacer(),
-            Cmd::card(format!("Dependencies ({})", deps.len()), deps),
+            Cmd::card(format!("Dependencies ({})", safe_deps.len()), safe_deps),
         ])
     }
 }
@@ -456,17 +500,19 @@ fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
     use crate::cli::components::Components;
     use crate::package_managers::debian_db;
 
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
     let (_, deps) = match debian_db::lookup_package_dependencies(package) {
         Ok(Some(edges)) => edges,
         Ok(None) => {
             return Components::error_with_suggestion(
-                format!("Package '{package}' is not installed"),
+                format!("Package '{safe_package}' is not installed"),
                 "Try 'omg search' to find available packages",
             );
         }
         Err(err) => {
             return Cmd::error(format!(
-                "Failed to read Debian package database for '{package}': {err}"
+                "Failed to read Debian package database for '{safe_package}': {}",
+                crate::cli::style::sanitize_terminal_text(&err.to_string())
             ));
         }
     };
@@ -475,29 +521,40 @@ fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
         return Cmd::batch(vec![
             Cmd::header(
                 "Reverse Dependencies",
-                format!("packages that depend on {package}"),
+                format!("packages that depend on {safe_package}"),
             ),
             Cmd::spacer(),
-            Cmd::info(format!("No installed packages depend on {package}")),
+            Cmd::info(format!("No installed packages depend on {safe_package}")),
         ]);
     }
 
     Cmd::batch(vec![
         Cmd::header(
             "Reverse Dependencies",
-            format!("packages that depend on {package}"),
+            format!("packages that depend on {safe_package}"),
         ),
         Cmd::spacer(),
         Components::kv_list(
             Some(format!("Dependents ({})", deps.len())),
-            deps.into_iter().map(|d| (d, String::new())).collect(),
+            deps.into_iter()
+                .map(|d| (crate::cli::style::sanitize_terminal_text(&d), String::new()))
+                .collect(),
         ),
     ])
 }
 
-#[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-fn why_requires_backend() -> Result<()> {
-    anyhow::bail!("Package dependency analysis requires a supported package backend")
+#[cfg(all(test, feature = "arch"))]
+#[test]
+fn optional_users_require_a_warning_instead_of_an_orphan_verdict() {
+    use crate::cli::tea::View;
+    assert!(optional_dependency_report(Vec::new()).is_none());
+    let Some(Cmd::Batch(report)) = optional_dependency_report(vec!["player".into()]) else {
+        panic!("expected optional dependency report");
+    };
+    assert!(
+        matches!(report.as_slice(), [Cmd::View(View::Card(_, users)), Cmd::View(View::Warning(message))]
+        if users.as_slice() == ["player"] && message.contains("optional features"))
+    );
 }
 
 #[cfg(all(
@@ -512,8 +569,25 @@ fn why_requires_backend() -> Result<()> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn why_without_backend_is_an_error() {
+    #[test]
+    fn why_without_backend_is_an_error() {
+        const NAME: &str = "cli::why::tests::why_without_backend_is_an_error";
+        if crate::core::testing::run_isolated_test(NAME) {
+            return;
+        }
+        temp_env::with_vars(
+            [("OMG_TEST_MODE", None::<&str>), ("OMG_TEST_DISTRO", None)],
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("create isolated test runtime")
+                    .block_on(why_without_backend_fixture());
+            },
+        );
+    }
+
+    async fn why_without_backend_fixture() {
         let error = run("tree", false)
             .await
             .expect_err("why requires a backend");

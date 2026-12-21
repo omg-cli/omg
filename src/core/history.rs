@@ -579,22 +579,30 @@ impl HistoryManager {
     }
 
     fn archive_marker_path(&self) -> PathBuf {
-        let file_name = self.log_path.file_name().map_or_else(
-            || "history.json".to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        match self.log_path.parent() {
-            Some(parent) => parent.join(format!("{file_name}.archive.marker")),
-            None => PathBuf::from(format!("{file_name}.archive.marker")),
-        }
+        self.log_path.with_added_extension("archive.marker")
     }
 
     fn read_archive_marker(&self) -> Option<u64> {
-        fs::read_to_string(self.archive_marker_path())
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
+        use std::io::Read as _;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        let file = options.open(self.archive_marker_path()).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        // At most 20 decimal digits and a newline. Invalid markers require a full scan.
+        let mut marker = String::new();
+        file.take(22).read_to_string(&mut marker).ok()?;
+        let digits = marker.strip_suffix('\n').unwrap_or(&marker);
+        if digits.len() > 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
     }
 
     fn write_archive_marker(&self, offset: u64) -> Result<()> {
@@ -607,14 +615,7 @@ impl HistoryManager {
 
     /// Sibling of the live history file holding every retired transaction.
     fn archive_path(&self) -> PathBuf {
-        let file_name = self.log_path.file_name().map_or_else(
-            || "history.json".to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        match self.log_path.parent() {
-            Some(parent) => parent.join(format!("{file_name}.archive.jsonl")),
-            None => PathBuf::from(format!("{file_name}.archive.jsonl")),
-        }
+        self.log_path.with_added_extension("archive.jsonl")
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -623,6 +624,22 @@ impl HistoryManager {
 
     fn with_history_lock<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock_path = self.lock_path();
+        #[cfg(not(unix))]
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "Refusing to open symlinked history lock: {}",
+                    lock_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to inspect history lock: {}", lock_path.display())
+                });
+            }
+        }
         let mut options = fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -652,6 +669,36 @@ impl HistoryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_marker_accepts_only_bounded_decimal_offsets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = HistoryManager::new_in(dir.path().join("history.json"))?;
+        history.write_archive_marker(u64::MAX)?;
+        assert_eq!(history.read_archive_marker(), Some(u64::MAX));
+        for invalid in ["+42\n", "000000000000000000042", "42\n\n"] {
+            fs::write(history.archive_marker_path(), invalid)?;
+            assert_eq!(history.read_archive_marker(), None);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_paths_preserve_non_utf8_names_and_ignore_symlink_markers() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt as _, fs::symlink};
+
+        let dir = tempfile::tempdir()?;
+        let first = HistoryManager::new_in(dir.path().join(OsStr::from_bytes(b"a\xff")))?;
+        let second = HistoryManager::new_in(dir.path().join(OsStr::from_bytes(b"a\xfe")))?;
+        assert_ne!(first.archive_path(), second.archive_path());
+        fs::write(first.archive_marker_path(), "42\n")?;
+        assert_eq!(first.read_archive_marker(), Some(42));
+        symlink(first.archive_marker_path(), second.archive_marker_path())?;
+        assert_eq!(second.read_archive_marker(), None);
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

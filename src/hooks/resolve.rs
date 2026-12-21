@@ -138,22 +138,12 @@ fn resolve_flat_runtime_bin_path(
     Ok(None)
 }
 
-fn flat_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
+pub(super) fn flat_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
     crate::core::security::validate_runtime_version(version).ok()?;
     let path = versions_dir.join(version);
     (crate::runtimes::common::is_valid_version_dir(&path)
         && crate::runtimes::common::is_trusted_runtime_bin_dir(&path))
     .then_some(path)
-}
-
-#[cfg(test)]
-pub(super) fn bun_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
-    flat_version_bin_path(versions_dir, version)
-}
-
-#[cfg(test)]
-pub(super) fn dotnet_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
-    flat_version_bin_path(versions_dir, version)
 }
 
 pub(super) fn node_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
@@ -227,10 +217,12 @@ pub(super) fn resolve_installed_version_req(
     versions_dir: &Path,
     req: &str,
 ) -> Result<Option<String>> {
-    let Some(req) = normalize_version_req(req) else {
+    let raw = req.trim();
+    let exact = Version::parse(raw.strip_prefix('v').unwrap_or(raw)).ok();
+    let Some(req) = normalize_version_req(raw) else {
         return Ok(None);
     };
-    let mut candidates = Vec::new();
+    let mut newest: Option<(Version, String)> = None;
 
     let entries = match fs::read_dir(versions_dir) {
         Ok(entries) => entries,
@@ -255,20 +247,25 @@ pub(super) fn resolve_installed_version_req(
         if name == "current" || !crate::runtimes::common::is_valid_version_dir(&entry.path()) {
             continue;
         }
-        let ver_str = name.trim_start_matches('v');
+        let ver_str = name.strip_prefix('v').unwrap_or(&name);
         let Ok(version) = Version::parse(ver_str) else {
             continue;
         };
-        if req.matches(&version) {
-            candidates.push((version, ver_str.to_string()));
+        if exact
+            .as_ref()
+            .map_or_else(|| req.matches(&version), |pin| pin == &version)
+            && newest
+                .as_ref()
+                .is_none_or(|(best, dir)| version > *best || (version == *best && name < *dir))
+        {
+            newest = Some((version, name));
         }
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    Ok(candidates.first().map(|(_, name)| name.clone()))
+    Ok(newest.map(|(_, name)| name))
 }
 
-pub(super) fn normalize_version_req(value: &str) -> Option<VersionReq> {
+pub(crate) fn normalize_version_req(value: &str) -> Option<VersionReq> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -276,21 +273,20 @@ pub(super) fn normalize_version_req(value: &str) -> Option<VersionReq> {
 
     let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
 
+    if trimmed == "0" {
+        return VersionReq::parse("0.*").ok();
+    }
     if trimmed.chars().all(|c| c.is_ascii_digit()) {
         return VersionReq::parse(&format!("^{trimmed}.0.0")).ok();
     }
 
+    // Bare full pins, including prereleases, must never acquire the implicit
+    // caret range used by VersionReq when the requested install is missing.
+    if Version::parse(trimmed).is_ok() {
+        return VersionReq::parse(&format!("={trimmed}")).ok();
+    }
     if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        let parts: Vec<&str> = trimmed.split('.').collect();
-        if !(1..=3).contains(&parts.len()) || parts.iter().any(|part| part.is_empty()) {
-            return None;
-        }
-        let normalized = normalize_version_number(&parts);
-        // A bare two-component request (`3.12`) is a compatible patch-range
-        // pin (`~3.12.0`), not the exact patch-level `=3.12.0`; a full
-        // three-component request stays exact.
-        let op = if parts.len() == 2 { '~' } else { '=' };
-        return VersionReq::parse(&format!("{op}{normalized}")).ok();
+        return VersionReq::parse(&format!("~{trimmed}.0")).ok();
     }
 
     // Normalize whitespace-separated comparators without introducing duplicate
@@ -308,14 +304,6 @@ pub(super) fn normalize_version_req(value: &str) -> Option<VersionReq> {
     VersionReq::parse(&normalized_req).ok()
 }
 
-fn normalize_version_number(parts: &[&str]) -> String {
-    let mut padded = parts.to_vec();
-    while padded.len() < 3 {
-        padded.push("0");
-    }
-    padded.join(".")
-}
-
 pub(super) fn nvm_node_bin(version: &str) -> Result<Option<PathBuf>> {
     let Some(nvm_dir) = std::env::var_os("NVM_DIR")
         .map(PathBuf::from)
@@ -330,10 +318,9 @@ pub(super) fn nvm_node_bin(version: &str) -> Result<Option<PathBuf>> {
     };
     let normalized = resolved.trim_start_matches('v');
 
-    // SECURITY (audit sec14 F1): `version` originates from repo-supplied pin
-    // files. Without validation a hostile pin like `../../evil/bin` escapes
-    // the nvm versions tree and puts an attacker-controlled directory on the
-    // spawned command's PATH. Same contract as validated_runtime_bin_dir.
+    // `version` originates from repo-supplied pin files. Validate before using
+    // it as a path component so a hostile pin like `../../evil/bin` cannot
+    // escape the nvm versions tree onto PATH.
     if crate::core::security::validate_runtime_version(normalized).is_err() {
         return Ok(None); // hostile pin: never place it on PATH
     }
@@ -363,5 +350,33 @@ pub(super) fn resolve_nvm_alias(nvm_dir: &Path, alias: &str) -> Result<Option<St
     match crate::core::runtime_resolver::resolve_nvm_alias(nvm_dir, alias) {
         Err(error) if error.is::<crate::core::runtime_resolver::NvmAliasRejection>() => Ok(None),
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod version_request_tests {
+    use super::*;
+
+    #[test]
+    fn exact_pin_preserves_build_metadata() -> Result<()> {
+        let versions = tempfile::tempdir()?;
+        let other = versions.path().join("1.2.3+other");
+        fs::create_dir(&other)?;
+        fs::write(other.join(".omg-install-complete"), b"1.2.3+other\n")?;
+        assert_eq!(
+            resolve_installed_version_req(versions.path(), "1.2.3+requested")?,
+            None
+        );
+        let requested = versions.path().join("v1.2.3+requested");
+        fs::create_dir(&requested)?;
+        fs::write(
+            requested.join(".omg-install-complete"),
+            b"1.2.3+requested\n",
+        )?;
+        assert_eq!(
+            resolve_installed_version_req(versions.path(), "1.2.3+requested")?,
+            Some("v1.2.3+requested".to_owned())
+        );
+        Ok(())
     }
 }

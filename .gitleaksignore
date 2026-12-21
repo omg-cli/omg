@@ -12,3 +12,6 @@ b59af76393babd0df77f858f1c877cfbcdc798a2:services/advisories/test/runtime.test.t
 5d7799d86a7c8cefc8373f9f2762a4a03121abde:scripts/test_advisory_baseline.py:generic-api-key:26
 5d7799d86a7c8cefc8373f9f2762a4a03121abde:services/advisories/test/runtime-driver.test.ts:generic-api-key:16
 5d7799d86a7c8cefc8373f9f2762a4a03121abde:services/advisories/test/runtime-driver.test.ts:generic-api-key:42
+
+# Dynamic PEM template literal wrapping an ephemeral WebCrypto test key; contains no key material.
+8faced34b105dae7b4ecfc82cecc67fe97dc8272:services/advisories/test/runtime-cron.test.ts:private-key:25

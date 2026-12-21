@@ -10,7 +10,10 @@ export async function ciImageInputsSha256(revision, readGit) {
     const dockerfile = await readGit(["show", `${revision}:services/cloud-ci/Dockerfile`]);
 
     for (const line of dockerfile.split(/\r?\n/)) {
-        if (/^\s*ADD\s/i.test(line) || /^\s*RUN\s.*--mount(?:=|\s)/i.test(line))
+        if (line.trimStart().startsWith("#")) continue;
+
+        // A continued instruction can hide a build-context mount on the next line.
+        if (/[\\`]\s*$/.test(line) || /^\s*ADD\s/i.test(line) || /^\s*RUN\s.*--mount(?:=|\s)/i.test(line))
             throw new Error("Unsupported Docker image input instruction");
 
         if (!/^\s*COPY\s/i.test(line)) continue;

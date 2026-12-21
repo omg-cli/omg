@@ -35,6 +35,11 @@ use crate::core::telemetry_client::{CommandEvent, PerformanceEvent, SessionEvent
 
 /// Maximum queue size before dropping old events
 const MAX_QUEUE_SIZE: usize = 5000;
+/// Maximum persisted queue file size (8 MiB): a full 5,000-event queue exceeds
+/// `mise_env`'s 1 MiB cap, while still bounding untrusted disk reads.
+const MAX_QUEUE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum persisted session file size (64 KiB).
+const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024;
 /// Persist queue to disk every N events
 const PERSIST_EVERY_N_EVENTS: u32 = 10;
 /// Persist queue to disk every N seconds
@@ -95,6 +100,8 @@ struct OptOutCacheKey {
     path: PathBuf,
     len: Option<u64>,
     mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
 }
 
 static OPT_OUT_CACHE: Mutex<Option<(OptOutCacheKey, bool)>> = Mutex::new(None);
@@ -106,16 +113,30 @@ fn settings_file_opts_out() -> bool {
     let Ok(path) = crate::config::Settings::config_path() else {
         return load_opt_out_uncached();
     };
-    let key = match std::fs::metadata(&path) {
-        Ok(metadata) => OptOutCacheKey {
-            path,
-            len: Some(metadata.len()),
-            mtime: metadata.modified().ok(),
-        },
+    let key = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            #[cfg(unix)]
+            let dev_ino = {
+                use std::os::unix::fs::MetadataExt as _;
+                Some((metadata.dev(), metadata.ino()))
+            };
+            OptOutCacheKey {
+                path,
+                len: Some(metadata.len()),
+                mtime: metadata.modified().ok(),
+                #[cfg(unix)]
+                dev_ino,
+            }
+        }
+        // Symlinks and non-regular files must never reuse a cached verdict so
+        // `Settings::load()` can fail closed every time.
+        Ok(_) => return load_opt_out_uncached(),
         Err(_) => OptOutCacheKey {
             path,
             len: None,
             mtime: None,
+            #[cfg(unix)]
+            dev_ino: None,
         },
     };
     {
@@ -167,11 +188,11 @@ pub fn is_first_run() -> bool {
 fn generate_or_load_id() -> String {
     let marker_path = super::paths::installed_marker_path();
 
-    if marker_path.exists() {
-        match std::fs::read_to_string(&marker_path)
-            .map_err(anyhow::Error::from)
-            .and_then(|content| Ok(serde_json::from_str::<InstallMarker>(&content)?.install_id))
-        {
+    if marker_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        match crate::config::mise_env::read_bounded_regular_file(&marker_path).and_then(|content| {
+            let content = content.context("Install marker disappeared")?;
+            Ok(serde_json::from_str::<InstallMarker>(&content)?.install_id)
+        }) {
             Ok(install_id) => return install_id,
             Err(error) => tracing::debug!(
                 "Install marker unreadable ({}), regenerating install ID: {error}",
@@ -187,16 +208,20 @@ fn get_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Format a timestamp as millisecond-precision UTC ISO 8601.
+///
+/// https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html#supported-directives
+/// (`%.3fZ` always emits exactly three fractional digits).
+fn format_iso8601_ms(timestamp: jiff::Timestamp) -> String {
+    timestamp.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
 /// Current UTC timestamp formatted as millisecond-precision ISO 8601.
 ///
 /// Shared by session state and event payloads so every emitted timestamp uses
 /// one canonical format.
-/// https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html#supported-directives
-/// (`%.3fZ` always emits exactly three fractional digits).
-fn now_iso8601_ms() -> String {
-    jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
+pub(crate) fn now_iso8601_ms() -> String {
+    format_iso8601_ms(jiff::Timestamp::now())
 }
 
 /// Persist telemetry state on a best-effort basis. Telemetry must never fail a
@@ -397,6 +422,7 @@ impl EventQueue {
             path,
             "telemetry queue",
             QUEUE_FORMAT_VERSION,
+            MAX_QUEUE_FILE_BYTES,
             |queue| queue.format_version,
         );
         let Some(persisted) = loaded? else {
@@ -417,7 +443,56 @@ impl EventQueue {
             "telemetry queue persistence is disabled after a load failure"
         );
         let path = Self::path()?;
-        let lock_path = path.with_extension("lock");
+        let _lock = StateFileLock::acquire(&path, "telemetry queue")?;
+        let persisted = PersistedEventQueue {
+            format_version: QUEUE_FORMAT_VERSION,
+            events: self
+                .events
+                .iter()
+                .map(|event| event.as_ref().clone())
+                .collect(),
+        };
+        let content =
+            serde_json::to_vec(&persisted).context("Failed to serialize telemetry queue")?;
+        crate::core::safe_ops::atomic_write_file_sync_private(&path, content)
+            .with_context(|| format!("Failed to save telemetry queue: {}", path.display()))?;
+
+        // Reset persist tracking
+        self.events_since_persist.store(0, Ordering::Relaxed);
+        self.last_persist
+            .store(jiff::Timestamp::now().as_second(), Ordering::Relaxed);
+
+        Ok(())
+    }
+}
+
+/// Exclusive sibling lockfile guard (`<path>.lock`) using `O_NOFOLLOW | 0o600`
+/// on Unix and explicit symlink rejection on non-Unix targets.
+struct StateFileLock {
+    file: std::fs::File,
+    path: PathBuf,
+    label: &'static str,
+}
+
+impl StateFileLock {
+    fn acquire(state_path: &std::path::Path, label: &'static str) -> Result<Self> {
+        let lock_path = state_path.with_extension("lock");
+        #[cfg(not(unix))]
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "Refusing to open symlinked {label} lock: {}",
+                    lock_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to stat {label} lock: {}", lock_path.display())
+                });
+            }
+        }
         let mut lock_options = std::fs::OpenOptions::new();
         lock_options
             .create(true)
@@ -429,36 +504,29 @@ impl EventQueue {
             use std::os::unix::fs::OpenOptionsExt as _;
             lock_options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
         }
-        let lock_file = lock_options.open(&lock_path).with_context(|| {
-            format!(
-                "Failed to open telemetry queue lock: {}",
-                lock_path.display()
-            )
-        })?;
-        lock_file
-            .lock()
-            .with_context(|| format!("Failed to lock telemetry queue: {}", lock_path.display()))?;
-        let persisted = PersistedEventQueue {
-            format_version: QUEUE_FORMAT_VERSION,
-            events: self
-                .events
-                .iter()
-                .map(|event| event.as_ref().clone())
-                .collect(),
-        };
-        let content =
-            serde_json::to_vec(&persisted).context("Failed to serialize telemetry queue")?;
-        let write_result = crate::core::safe_ops::atomic_write_file_sync(&path, content)
-            .with_context(|| format!("Failed to save telemetry queue: {}", path.display()));
-        let _ = lock_file.unlock();
-        write_result?;
+        let file = lock_options
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open {label} lock: {}", lock_path.display()))?;
+        file.lock()
+            .with_context(|| format!("Failed to lock {label}: {}", lock_path.display()))?;
+        Ok(Self {
+            file,
+            path: lock_path,
+            label,
+        })
+    }
+}
 
-        // Reset persist tracking
-        self.events_since_persist.store(0, Ordering::Relaxed);
-        self.last_persist
-            .store(jiff::Timestamp::now().as_second(), Ordering::Relaxed);
-
-        Ok(())
+impl Drop for StateFileLock {
+    fn drop(&mut self) {
+        if let Err(unlock_error) = self.file.unlock() {
+            tracing::warn!(
+                path = %self.path.display(),
+                %unlock_error,
+                "Failed to release {} lock",
+                self.label
+            );
+        }
     }
 }
 
@@ -466,15 +534,28 @@ fn load_versioned_json<T: serde::de::DeserializeOwned>(
     path: &std::path::Path,
     label: &str,
     expected_version: u32,
+    max_bytes: u64,
     format_version: impl FnOnce(&T) -> u32,
 ) -> Result<Option<T>> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.file_type().is_file(),
+                "Refusing to read non-regular {label}: {}",
+                path.display()
+            );
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("Failed to read {label}: {}", path.display()));
+                .with_context(|| format!("Failed to inspect {label}: {}", path.display()));
         }
+    }
+    let Some(content) =
+        crate::config::mise_env::read_bounded_regular_file_with_limit(path, max_bytes)
+            .with_context(|| format!("Failed to read {label}: {}", path.display()))?
+    else {
+        return Ok(None);
     };
     let parsed = serde_json::from_str::<T>(&content)
         .with_context(|| format!("Malformed {label}: {}", path.display()))?;
@@ -526,7 +607,7 @@ impl TelemetrySession {
         let now = timestamp.as_second();
         Self {
             session_id: uuid::Uuid::new_v4().to_string(),
-            started_at: timestamp.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            started_at: format_iso8601_ms(timestamp),
             commands_run: AtomicU32::new(0),
             last_activity: AtomicI64::new(now),
             persist_counter: AtomicU32::new(0),
@@ -561,6 +642,7 @@ impl TelemetrySession {
             path,
             "telemetry session",
             SESSION_FORMAT_VERSION,
+            MAX_SESSION_FILE_BYTES,
             |session| session.format_version,
         );
         let Some(session) = loaded? else {
@@ -593,6 +675,7 @@ impl TelemetrySession {
             "telemetry session persistence is disabled after a load failure"
         );
         let path = Self::path()?;
+        let _lock = StateFileLock::acquire(&path, "telemetry session")?;
         let sess = SerializableSession {
             format_version: SESSION_FORMAT_VERSION,
             session_id: self.session_id.clone(),
@@ -602,7 +685,7 @@ impl TelemetrySession {
         };
         let content =
             serde_json::to_vec_pretty(&sess).context("Failed to serialize telemetry session")?;
-        crate::core::safe_ops::atomic_write_file_sync(&path, content)
+        crate::core::safe_ops::atomic_write_file_sync_private(&path, content)
             .with_context(|| format!("Failed to save telemetry session: {}", path.display()))?;
 
         // Reset persist tracking
@@ -634,7 +717,7 @@ impl TelemetrySession {
     pub fn is_expired(&self) -> bool {
         let now = jiff::Timestamp::now().as_second();
         let last_activity = self.last_activity.load(Ordering::Relaxed);
-        now - last_activity > 1800 // 30 minutes
+        now.saturating_sub(last_activity) > 1800
     }
 
     /// Get session duration in seconds
@@ -674,10 +757,22 @@ fn purge_queue_file(path: &std::path::Path) -> Result<()> {
 }
 
 fn purge_queue(queue: Option<&Mutex<EventQueue>>, path: &std::path::Path) -> Result<()> {
-    if let Some(queue) = queue {
-        let mut queue = queue.lock().map_err(|error| {
+    // Acquire the in-process queue mutex before the on-disk flock, matching
+    // `EventQueue::save()` to prevent AB-BA deadlocks across threads.
+    let mut queue_guard = match queue {
+        Some(queue) => Some(queue.lock().map_err(|error| {
             anyhow::anyhow!("Failed to lock telemetry queue for purge: {error}")
-        })?;
+        })?),
+        None => None,
+    };
+
+    let _lock = if path.parent().is_some_and(std::path::Path::exists) {
+        Some(StateFileLock::acquire(path, "telemetry queue")?)
+    } else {
+        None
+    };
+
+    if let Some(queue) = queue_guard.as_mut() {
         queue.events.clear();
         queue.events_since_persist.store(0, Ordering::Relaxed);
     }
@@ -817,13 +912,22 @@ pub async fn flush_events() {
     }
 
     let _flush_guard = FLUSH_LOCK.lock().await;
-    flush_queue(get_event_queue(), crate::core::telemetry_client::send_batch).await;
+    flush_queue(
+        get_event_queue(),
+        crate::core::telemetry_client::send_batch,
+        || !is_telemetry_opt_out(),
+    )
+    .await;
 }
 
-async fn flush_queue<SendBatch, Sending>(queue: &Mutex<EventQueue>, send_batch: SendBatch)
-where
+async fn flush_queue<SendBatch, Sending, Enabled>(
+    queue: &Mutex<EventQueue>,
+    send_batch: SendBatch,
+    is_enabled: Enabled,
+) where
     SendBatch: FnOnce(Vec<TelemetryEvent>) -> Sending,
     Sending: std::future::Future<Output = Result<()>>,
+    Enabled: Fn() -> bool,
 {
     let events = match queue.lock() {
         Ok(queue) => queue.snapshot(),
@@ -842,6 +946,10 @@ where
         Ok(()) => {
             if let Ok(mut queue) = queue.lock() {
                 queue.confirm_sent(&events);
+                if !is_enabled() {
+                    queue.events.clear();
+                    return;
+                }
                 if let Err(error) = queue.save() {
                     tracing::warn!("Failed to persist telemetry queue after flush: {error}");
                 }
@@ -849,12 +957,16 @@ where
         }
         Err(error) => {
             tracing::debug!("Failed to flush telemetry events: {error}");
-            if let Ok(queue) = queue.lock()
-                && let Err(persist_error) = queue.save()
-            {
-                tracing::warn!(
-                    "Failed to preserve telemetry queue after send failure: {persist_error}"
-                );
+            if let Ok(mut queue) = queue.lock() {
+                if !is_enabled() {
+                    queue.events.clear();
+                    return;
+                }
+                if let Err(persist_error) = queue.save() {
+                    tracing::warn!(
+                        "Failed to preserve telemetry queue after send failure: {persist_error}"
+                    );
+                }
             }
         }
     }
@@ -997,6 +1109,9 @@ mod tests {
         session
             .last_activity
             .store(jiff::Timestamp::now().as_second() - 1860, Ordering::Relaxed);
+        assert!(session.is_expired());
+
+        session.last_activity.store(i64::MIN, Ordering::Relaxed);
         assert!(session.is_expired());
     }
 
@@ -1154,14 +1269,18 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel();
         let flush_queue_state = queue.clone();
         let task = tokio::spawn(async move {
-            flush_queue(&flush_queue_state, |events| async move {
-                snapshot_tx
-                    .send(overlap_event_ids(&events))
-                    .expect("publish actual sent batch");
-                release_rx.await.expect("sender release");
-                anyhow::ensure!(accepted, "fixture sender rejected batch");
-                Ok(())
-            })
+            flush_queue(
+                &flush_queue_state,
+                |events| async move {
+                    snapshot_tx
+                        .send(overlap_event_ids(&events))
+                        .expect("publish actual sent batch");
+                    release_rx.await.expect("sender release");
+                    anyhow::ensure!(accepted, "fixture sender rejected batch");
+                    Ok(())
+                },
+                || true,
+            )
             .await;
         });
         let sent = snapshot_rx.await.expect("flush reached held sender");
@@ -1411,5 +1530,109 @@ mod tests {
                 "{value} must disable telemetry"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn opt_out_cache_fails_closed_when_config_becomes_symlink() {
+        if crate::config::Settings::rerun_test_unprivileged(
+            "core::telemetry::tests::opt_out_cache_fails_closed_when_config_becomes_symlink",
+        ) {
+            return;
+        }
+        let dir = tempfile::TempDir::new().expect("isolated config dir");
+        let config = dir.path().join("config.toml");
+        let target = dir.path().join("target.toml");
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        let check = || {
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", None),
+                    ("OMG_TELEMETRY", None),
+                    ("OMG_DISABLE_TELEMETRY", None),
+                    ("OMG_CONFIG_DIR", Some(dir_str.as_str())),
+                ],
+                is_telemetry_opt_out,
+            )
+        };
+
+        std::fs::write(&config, "telemetry_enabled = true\n").expect("write regular config");
+        assert!(!check(), "regular opt-in config should enable telemetry");
+
+        std::fs::write(&target, "telemetry_enabled = true\n").expect("write target config");
+        std::fs::remove_file(&config).expect("remove regular config");
+        std::os::unix::fs::symlink(&target, &config).expect("replace config with symlink");
+        assert!(
+            check(),
+            "symlinked config must bypass OPT_OUT_CACHE and fail closed"
+        );
+    }
+
+    #[test]
+    fn purge_queue_waits_for_queue_lock_before_deleting_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue_path = dir.path().join("telemetry_queue.json");
+        std::fs::write(&queue_path, b"queued").expect("write queue file");
+
+        let lock = StateFileLock::acquire(&queue_path, "telemetry queue").expect("acquire lock");
+        let path_for_thread = queue_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = purge_queue(None, &path_for_thread);
+            tx.send(result).expect("send purge result");
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "purge_queue must block while the sibling lockfile is held"
+        );
+        assert!(
+            queue_path.exists(),
+            "queue file must remain until lock is released"
+        );
+
+        drop(lock);
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("purge_queue should complete once lock is released")
+            .expect("purge_queue should succeed");
+        worker.join().expect("join purge thread");
+        assert!(!queue_path.exists());
+    }
+
+    #[test]
+    fn full_5000_event_queue_exceeds_env_cap_and_still_loads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue_path = dir.path().join("telemetry_queue.json");
+        let events: Vec<TelemetryEvent> = (0..MAX_QUEUE_SIZE)
+            .map(|index| {
+                TelemetryEvent::Command(CommandEvent {
+                    command: format!(
+                        "package-command-with-extended-telemetry-metadata-payload-{index:04}-0123456789abcdef0123456789abcdef"
+                    ),
+                    duration_ms: index as u64,
+                    success: true,
+                    backend: Some(
+                        "arch-linux-alpm-native-backend-with-extended-descriptor-0123456789abcdef"
+                            .to_string(),
+                    ),
+                })
+            })
+            .collect();
+        let persisted = PersistedEventQueue {
+            format_version: QUEUE_FORMAT_VERSION,
+            events,
+        };
+        let bytes = serde_json::to_vec(&persisted).expect("serialize 5000-event queue");
+        assert!(
+            bytes.len() as u64 > 1024 * 1024,
+            "fixture must exceed mise_env's 1 MiB cap, got {} bytes",
+            bytes.len()
+        );
+        std::fs::write(&queue_path, bytes).expect("write 5000-event queue");
+
+        let loaded = EventQueue::load_from(&queue_path).expect("5000-event queue must load");
+        assert_eq!(loaded.events.len(), MAX_QUEUE_SIZE);
     }
 }

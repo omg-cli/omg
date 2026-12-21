@@ -30,8 +30,8 @@ pub fn remove_dry_run(packages: &[String], recursive: bool) -> Result<()> {
         println!(
             "    {} {} {} ({:.2} MB)",
             style::error("✗"),
-            style::package(&info.name),
-            style::version(&info.version.to_string()),
+            style::package(&style::sanitize_terminal_text(&info.name)),
+            style::version(&style::sanitize_terminal_text(&info.version.to_string())),
             size_mb
         );
     }

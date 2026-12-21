@@ -36,7 +36,7 @@ pub(super) fn file_has_capability_xattr(exe: &std::path::Path) -> Result<bool> {
 #[cfg(target_os = "linux")]
 pub fn enable_turbo_mode() -> Result<()> {
     let exe = std::env::current_exe()?;
-    let exe_path = exe.display();
+    let safe_exe_path = crate::cli::style::sanitize_terminal_text(&exe.display().to_string());
 
     crate::cli::modern_ui::print_phase_header("⚡", "TURBO MODE", "Fast package operations");
 
@@ -44,9 +44,8 @@ pub fn enable_turbo_mode() -> Result<()> {
     let had_capabilities = file_has_capability_xattr(&exe)?;
     if had_capabilities {
         println!(
-            "  {} Removing legacy file capabilities from {}...",
+            "  {} Removing legacy file capabilities from {safe_exe_path}...",
             crate::cli::style::accent("→"),
-            exe_path
         );
         if console::user_attended()
             && !dialoguer::Confirm::new()

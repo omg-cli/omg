@@ -412,6 +412,25 @@ def fresh_case_exit(case):
     return 0 if case.commits or case.name == 'repository-bzip2-info' else 1
 
 
+def validate_fresh_requests(case, requests):
+    prompt = case.interaction == 'accept'
+    fetched = prompt or (case.name.startswith('repository-') and case.name != 'repository-bzip2-info')
+    expected = [dict(path='/v1/arch/advisories', prompt_seen=prompt)] if fetched else []
+    require(requests == expected and (not fetched or requests[0]['prompt_seen'] is prompt),
+            'Native admission fetch crossed the acknowledgement boundary: ' + case.name)
+
+
+def validate_fresh_commit(case, before, after, payload_before, payload_after):
+    repository = case.name.startswith('repository-')
+    package = 'omg-coverage-app-3-1' if repository else 'omg-fresh-archive-1-1'
+    path = 'usr/share/omg-coverage/omg-coverage-app.txt' if repository else 'usr/share/omg-fresh-archive.txt'
+    payload = b'omg-coverage-app: upgraded3\n' if repository else b'approved inert archive\n'
+    digest = hashlib.sha256(payload).hexdigest()
+    require(package + '/desc' not in before and package + '/desc' in after
+            and payload_before.get(path) != digest and payload_after.get(path) == digest,
+            'Native admission did not commit the approved package bytes: ' + case.name)
+
+
 def validate_bzip2_info(output):
     value = json.loads(output)
     require(type(value) is dict and set(value) == {'name', 'version', 'description', 'url',
@@ -706,7 +725,7 @@ def run_fresh_admission_fixture(owner, cli, names=None, profiles=None, decoder_c
                 return
             current['requests'].append(dict(path=self.path, prompt_seen=current['prompt_seen']))
             try:
-                case, fixture, archive = current['definition'], current['fixture'], current['archive']
+                case, archive = current['definition'], current['archive']
                 require(case.interaction == 'none' or current['prompt_seen']
                         or case.interaction == 'key-decline' and current.get('install_confirmed'),
                         'Advisory fetch preceded mandatory archive acknowledgement')
@@ -803,7 +822,7 @@ def run_fresh_admission_fixture(owner, cli, names=None, profiles=None, decoder_c
                         '--detach-sign', '--output', str(target) + '.sig', str(target)])
                     targets.append(target)
                 arguments = ['install', *map(str, targets), '--allow-local-file', '--yes']
-            current = dict(definition=case, fixture=fixture, archive=archive, policy=policy,
+            current = dict(definition=case, archive=archive, policy=policy,
                 prompt_seen=False, requests=[], server_errors=[],
                 old_stages=set(Path('/var/tmp').glob('omg-package-*/' + archive.name)))
             if case.interaction == 'key-decline':
@@ -839,17 +858,14 @@ def run_fresh_admission_fixture(owner, cli, names=None, profiles=None, decoder_c
                         'Native fresh admission returned an unexpected status')
                 require(not result.get('stopped_signal'), 'Native foreground loss stopped the transaction')
                 require(not current['server_errors'], 'Controlled advisory fixture failed')
+                validate_fresh_requests(case, current['requests'])
                 if case.diagnostic:
                     require(case.diagnostic in result['output'], 'Native refusal diagnostic missing: ' + case.diagnostic)
                 after = fixture_tree_hashes(fixture / 'db/local')
                 payload_after = fixture_tree_hashes(fixture / 'root')
                 if case.commits:
-                    if case.name.startswith('repository-'):
-                        require((fixture / 'db/local/omg-coverage-app-3-1/desc').is_file(), 'Prepared repository transaction did not commit')
-                    else:
-                        require((fixture / 'db/local/omg-fresh-archive-1-1/desc').is_file(), 'Prepared archive transaction did not commit')
-                        require((fixture / 'root/usr/share/omg-fresh-archive.txt').read_bytes() == b'approved inert archive\n',
-                                'Native commit did not preserve the approved archive bytes')
+                    validate_fresh_commit(case, before, after, payload_before, payload_after)
+                    if not case.name.startswith('repository-'):
                         require('applicability is UNKNOWN' in result['output'], 'Archive acknowledgement lost Unknown coverage')
                 else:
                     require(after == before and payload_after == payload_before, 'Refused admission changed its private package state')
@@ -925,10 +941,7 @@ def validate_fresh_admission(value, cli_sha256, decoder_cases=False):
         require(type(output) is str and len(output.encode()) <= 1024 * 1024
                 and case.diagnostic in output and (not prompt or 'applicability is UNKNOWN' in output),
                 'Native admission diagnostic differs: ' + case.name)
-        fetched = case.interaction == 'accept' or (case.name.startswith('repository-')
-                                                   and case.name != 'repository-bzip2-info')
-        requests = [dict(path='/v1/arch/advisories', prompt_seen=prompt)] if fetched else []
-        require(row.get('requests') == requests, 'Native admission fetch crossed the acknowledgement boundary: ' + case.name)
+        validate_fresh_requests(case, row.get('requests'))
         for key in ('database_before', 'database_after', 'payload_before', 'payload_after'):
             tree = row.get(key)
             require(type(tree) is dict and tree and all(type(name) is str and type(digest) is str
@@ -939,13 +952,8 @@ def validate_fresh_admission(value, cli_sha256, decoder_cases=False):
                     and row['payload_before'] == row['payload_after'],
                     'Refused native admission changed package state: ' + case.name)
         else:
-            repository = case.name.startswith('repository-')
-            package = 'omg-coverage-app-3-1' if repository else 'omg-fresh-archive-1-1'
-            path = 'usr/share/omg-coverage/omg-coverage-app.txt' if repository else 'usr/share/omg-fresh-archive.txt'
-            payload = b'omg-coverage-app: upgraded3\n' if repository else b'approved inert archive\n'
-            require(package + '/desc' in row['database_after'] and row['database_before'] != row['database_after']
-                    and row['payload_after'].get(path) == hashlib.sha256(payload).hexdigest(),
-                    'Native admission did not commit the approved package bytes: ' + case.name)
+            validate_fresh_commit(case, row['database_before'], row['database_after'],
+                                  row['payload_before'], row['payload_after'])
         if case.name in UNKNOWN_SIGNING_KEY_CASES:
             keyring = row.get('keyring_sha256')
             require(type(keyring) is list and len(keyring) == 2 and keyring[0] == keyring[1]

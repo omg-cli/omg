@@ -13,6 +13,21 @@ use crate::core::format::format_bytes;
 #[cfg(unix)]
 use crate::daemon::protocol::{Request, ResponseResult};
 
+#[cfg(unix)]
+fn socket_owner(path: &std::path::Path) -> std::io::Result<Option<u32>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => Ok(Some(meta.uid())),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a Unix domain socket",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Display detailed daemon status
 pub async fn run() -> Result<()> {
     #[cfg(not(unix))]
@@ -27,51 +42,54 @@ pub async fn run() -> Result<()> {
 
         let socket_path = crate::core::paths::socket_path();
 
-        // Check if socket exists
-        if !socket_path.exists() {
-            println!("  {} Daemon socket not found", style::error("✗"));
-            println!("    Path: {}", socket_path.display());
-            println!();
-            println!(
-                "  {} Run 'omg daemon' to start the daemon",
-                style::dim("Tip:")
-            );
-            return Ok(());
-        }
-
-        // Try to connect
-        let client = match DaemonClient::connect().await {
-            Ok(c) => c,
-            Err(e) => {
-                println!("  {} Failed to connect to daemon", style::error("✗"));
-                println!("    Error: {e}");
+        let socket_label = style::sanitize_terminal_text(&socket_path.display().to_string());
+        let socket_uid = match socket_owner(&socket_path) {
+            Ok(Some(uid)) => uid,
+            Err(error) => {
+                eprintln!(
+                    "  {} Cannot inspect daemon socket at {socket_label}: {}",
+                    style::error("✗"),
+                    style::sanitize_terminal_text(&error.to_string())
+                );
+                return Ok(());
+            }
+            Ok(None) => {
+                println!("  {} Daemon socket not found", style::error("✗"));
+                println!("    Path: {socket_label}");
                 println!();
-
-                // Check socket permissions
-                #[cfg(unix)]
-                {
-                    if let Ok(meta) = std::fs::metadata(&socket_path) {
-                        use std::os::unix::fs::MetadataExt;
-                        let socket_uid = meta.uid();
-                        let current_uid = rustix::process::getuid().as_raw();
-
-                        if socket_uid != current_uid {
-                            println!(
-                                "  {} Socket belongs to UID {} (you are UID {})",
-                                style::warning("⚠"),
-                                socket_uid,
-                                current_uid
-                            );
-                            println!("    The daemon may have been started by a different user.");
-                        }
-                    }
-                }
+                println!(
+                    "  {} Run 'omg daemon' to start the daemon",
+                    style::dim("Tip:")
+                );
                 return Ok(());
             }
         };
 
-        // Get daemon metrics
-        let mut client = client;
+        // Try to connect
+        let mut client = match DaemonClient::connect_to(socket_path).await {
+            Ok(c) => c,
+            Err(e) => {
+                println!("  {} Failed to connect to daemon", style::error("✗"));
+                eprintln!(
+                    "    Error: {}",
+                    style::sanitize_terminal_text(&e.to_string())
+                );
+                eprintln!();
+
+                let current_uid = rustix::process::getuid().as_raw();
+
+                if socket_uid != current_uid {
+                    eprintln!(
+                        "  {} Socket belongs to UID {} (you are UID {})",
+                        style::warning("⚠"),
+                        socket_uid,
+                        current_uid
+                    );
+                    eprintln!("    The daemon may have been started by a different user.");
+                }
+                return Ok(());
+            }
+        };
 
         // Ping first to verify connection
         match client.ping().await {
@@ -79,12 +97,16 @@ pub async fn run() -> Result<()> {
                 println!("  {} Daemon is running", style::success("✓"));
             }
             Err(e) => {
-                println!("  {} Daemon not responding: {}", style::error("✗"), e);
+                eprintln!(
+                    "  {} Daemon not responding: {}",
+                    style::error("✗"),
+                    style::sanitize_terminal_text(&e.to_string())
+                );
                 return Ok(());
             }
         }
 
-        println!("    Socket: {}", socket_path.display());
+        println!("    Socket: {socket_label}");
 
         // Get metrics
         match client.call(Request::Metrics { id: 0 }).await {
@@ -135,10 +157,14 @@ pub async fn run() -> Result<()> {
                 println!("    Bytes sent:         {}", style::dim(&bytes_sent));
             }
             Ok(_) => {
-                println!("  {} Unexpected response from daemon", style::warning("⚠"));
+                eprintln!("  {} Unexpected response from daemon", style::warning("⚠"));
             }
             Err(e) => {
-                println!("  {} Failed to get metrics: {}", style::warning("⚠"), e);
+                eprintln!(
+                    "  {} Failed to get metrics: {}",
+                    style::warning("⚠"),
+                    style::sanitize_terminal_text(&e.to_string())
+                );
             }
         }
 
@@ -204,7 +230,7 @@ pub async fn run() -> Result<()> {
         } else {
             // Metrics failures are reported above; do the same for the
             // package-cache request instead of silently omitting the section.
-            println!(
+            eprintln!(
                 "  {} Failed to get package cache status from daemon",
                 style::warning("⚠")
             );
@@ -223,6 +249,30 @@ fn daemon_requires_unix() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_probe_distinguishes_missing_invalid_and_live_paths() -> Result<()> {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("omg.sock");
+        assert_eq!(socket_owner(&socket)?, None);
+        let link = directory.path().join("alias");
+        symlink(&socket, &link)?;
+        assert!(socket_owner(&link).is_err());
+        let _listener = UnixListener::bind(&socket)?;
+        assert_eq!(
+            socket_owner(&socket)?,
+            Some(rustix::process::getuid().as_raw())
+        );
+        assert!(socket_owner(&link).is_err());
+        let file = directory.path().join("file");
+        std::fs::write(&file, b"")?;
+        assert!(socket_owner(&file).is_err());
+        assert!(socket_owner(&file.join("socket")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn daemon_status_without_unix_sockets_is_an_error() {

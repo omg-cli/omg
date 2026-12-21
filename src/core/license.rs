@@ -714,10 +714,11 @@ pub fn save_license(license: &StoredLicense) -> Result<()> {
 /// Remove stored license
 pub fn remove_license() -> Result<()> {
     let path = license_path()?;
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 
 /// Redact a license key for logging. Only a short prefix of plain-ASCII
@@ -725,7 +726,9 @@ pub fn remove_license() -> Result<()> {
 /// logging can never panic on multi-byte keys or leak their shape.
 fn redact_key(key: &str) -> String {
     match key.get(..8) {
-        Some(prefix) if key.len() > 8 && prefix.is_ascii() => format!("{prefix}..."),
+        Some(prefix) if key.len() > 8 && key.bytes().all(|byte| byte.is_ascii_graphic()) => {
+            format!("{prefix}...")
+        }
         _ => "***".to_string(),
     }
 }
@@ -777,11 +780,10 @@ pub async fn validate_license_with_user(
 
     // Log only safe fields
     tracing::debug!(
-        "License API response: valid={}, tier={:?}, has_token={}, error={:?}",
+        "License API response: valid={}, has_token={}, has_error={}",
         resp.valid,
-        resp.tier,
         resp.token.is_some(),
-        resp.error
+        resp.error.is_some()
     );
 
     // Remote error text is echoed to the terminal by the caller via
@@ -1302,6 +1304,8 @@ mod tests {
         // char boundary (e.g. multi-byte license keys).
         assert_eq!(redact_key("abcdefgh12345678"), "abcdefgh...");
         assert_eq!(redact_key("short"), "***");
+        assert_eq!(redact_key("abcdefghé"), "***");
+        assert_eq!(redact_key("\x1b[31msecret"), "***");
         // 3-byte CJK characters straddling byte 8 must not panic.
         assert_eq!(redact_key("\u{4e2d}\u{65ad}\u{6d4b}\u{8bd5}key"), "***");
         assert_eq!(redact_key("\u{4e2d}\u{65ad}\u{6d4b}key-more"), "***");

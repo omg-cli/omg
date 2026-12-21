@@ -7,10 +7,12 @@ pub(crate) fn stripped_archive_path(
     path: &Path,
     strip_components: usize,
 ) -> Result<Option<PathBuf>> {
-    let mut components = Vec::new();
+    let mut stripped = PathBuf::new();
+    let mut remaining = strip_components;
     for component in path.components() {
         match component {
-            std::path::Component::Normal(value) => components.push(value.to_owned()),
+            std::path::Component::Normal(_) if remaining > 0 => remaining -= 1,
+            std::path::Component::Normal(value) => stripped.push(value),
             std::path::Component::CurDir => {}
             std::path::Component::Prefix(_)
             | std::path::Component::RootDir
@@ -20,10 +22,6 @@ pub(crate) fn stripped_archive_path(
         }
     }
 
-    let stripped = components
-        .into_iter()
-        .skip(strip_components)
-        .collect::<PathBuf>();
     Ok((!stripped.as_os_str().is_empty()).then_some(stripped))
 }
 
@@ -39,6 +37,10 @@ mod tests {
             Some(PathBuf::from("bin/tool"))
         );
         assert_eq!(stripped_archive_path(Path::new("runtime"), 1)?, None);
+        assert_eq!(
+            stripped_archive_path(Path::new("./runtime/./bin"), 1)?,
+            Some(PathBuf::from("bin"))
+        );
         Ok(())
     }
 

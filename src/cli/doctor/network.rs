@@ -210,7 +210,12 @@ pub(super) async fn check_network(distro: Distro) -> usize {
                 println!("    {} {} ({} addresses)", style::success("✓"), host, count);
             }
             Ok(Ok(Err(e))) => {
-                println!("    {} {} ({})", style::error("✗"), host, e);
+                println!(
+                    "    {} {} ({})",
+                    style::error("✗"),
+                    host,
+                    style::sanitize_terminal_text(&e.to_string())
+                );
                 issues += 1;
             }
             Ok(Err(e)) => {

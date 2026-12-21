@@ -71,6 +71,10 @@ mod cli {
         remove::confirmation_count(requested).await
     }
     pub mod packages {
+        pub fn deduplicate_packages(packages: &[String]) -> Vec<String> {
+            assert_eq!(packages, ["library"]);
+            packages.to_vec()
+        }
         macro_rules! dispatch_backend {
             (debian: $debian:block, arch: $arch:block, generic: $generic:block $(,)?) => { $generic };
         }

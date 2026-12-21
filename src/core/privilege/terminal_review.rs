@@ -6,6 +6,20 @@
 
 use crate::core::security::advisory_review::AdvisoryReviewKind;
 
+/// Sanitize untrusted review text line-by-line while preserving `\n`.
+///
+/// Defense-in-depth before rendering privileged consent cards to `/dev/tty` or
+/// error output: strips ECMA-48 control/escape sequences (including OSC 52
+/// clipboard injection and OSC 8 hyperlinks) and Unicode bidi overrides and
+/// isolates (Unicode TR36 / CVE-2021-42574).
+pub(super) fn sanitize_review_details(details: &str) -> String {
+    details
+        .split('\n')
+        .map(crate::cli::style::sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Require an intentional, human-friendly decision from the owning foreground terminal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn confirm_security_review(
@@ -18,17 +32,21 @@ pub(crate) fn confirm_security_review(
     use anyhow::Context as _;
     use std::os::unix::fs::OpenOptionsExt;
     check_cancelled()?;
+    let safe_details = sanitize_review_details(details);
     let tty = std::fs::OpenOptions::new().read(true).write(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
-        .open("/dev/tty").with_context(|| format!("{details}\nSecurity review requires an attended controlling terminal; --yes cannot accept advisory risk or unknown coverage"))?;
+        .open("/dev/tty").with_context(|| format!("{safe_details}\nSecurity review requires an attended controlling terminal; --yes cannot accept advisory risk or unknown coverage"))?;
     anyhow::ensure!(
         nix::unistd::tcgetpgrp(&tty)? == nix::unistd::getpgrp(),
         "Security acknowledgement must run in the terminal foreground"
     );
     verify_review_terminal(&tty, invoking_uid)?;
     let phrase = kind.confirmation_phrase();
-    let short_id = &digest[..digest.len().min(8)];
-    let prompt = crate::cli::ui::render_security_review_card(details, short_id, kind);
+    let short_id: String = crate::cli::style::sanitize_terminal_text(digest)
+        .chars()
+        .take(8)
+        .collect();
+    let prompt = crate::cli::ui::render_security_review_card(&safe_details, &short_id, kind);
     anyhow::ensure!(
         prompt.len() <= 64 * 1024,
         "Security acknowledgement display exceeds limit"
@@ -298,5 +316,8 @@ pub(crate) fn confirm_security_review(
     _invoking_uid: u32,
     _check_cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("{details}\nSecurity acknowledgement requires a supported foreground terminal")
+    let safe_details = sanitize_review_details(details);
+    anyhow::bail!(
+        "{safe_details}\nSecurity acknowledgement requires a supported foreground terminal"
+    )
 }

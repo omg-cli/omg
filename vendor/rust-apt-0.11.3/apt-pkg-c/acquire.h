@@ -25,6 +25,8 @@ struct PkgAcquire {
 
 	PkgAcquire() : ptr(new pkgAcquire), del(true) {};
 	PkgAcquire(pkgAcquire* base) : ptr(base), del(false) {};
+	PkgAcquire(const PkgAcquire&) = delete;
+	PkgAcquire& operator=(const PkgAcquire&) = delete;
 	~PkgAcquire() {
 		if (del) { delete ptr; }
 	};
@@ -54,7 +56,10 @@ struct ItemDesc {
 	String description() const { return ptr->Description; }
 	String short_desc() const { return ptr->ShortDesc; }
 
-	UniquePtr<Item> owner() const { return std::make_unique<Item>(ptr->Owner); }
+	UniquePtr<Item> owner() const {
+		if (ptr == nullptr || ptr->Owner == nullptr) { return nullptr; }
+		return std::make_unique<Item>(ptr->Owner);
+	}
 
 	// Cast away the constness in this case. We aren't going to change it.
 	ItemDesc(const pkgAcquire::ItemDesc* base) : ptr(const_cast<pkgAcquire::ItemDesc*>(base)) {};
@@ -63,18 +68,26 @@ struct ItemDesc {
 
 struct AcqWorker {
 	pkgAcquire::Worker* ptr;
-	pkgAcquire::ItemDesc* item_desc;
 
-	String status() const { return ptr->Status; }
-	u64 current_size() const { return ptr->CurrentItem->CurrentSize; }
-	u64 total_size() const { return ptr->CurrentItem->TotalSize; }
-
-	UniquePtr<ItemDesc> item() const {
-		if (ptr->CurrentItem == 0) { throw std::runtime_error("Null Item!"); }
-		return std::make_unique<ItemDesc>(item_desc);
+	String status() const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->Status;
+	}
+	u64 current_size() const {
+		return (ptr != nullptr && ptr->CurrentItem != nullptr) ? ptr->CurrentItem->CurrentSize : 0;
+	}
+	u64 total_size() const {
+		return (ptr != nullptr && ptr->CurrentItem != nullptr) ? ptr->CurrentItem->TotalSize : 0;
 	}
 
-	AcqWorker(pkgAcquire::Worker* base) : ptr(base), item_desc(base->CurrentItem) {};
+	UniquePtr<ItemDesc> item() const {
+		if (ptr == nullptr || ptr->CurrentItem == nullptr) {
+			throw std::runtime_error("Null Item!");
+		}
+		return std::make_unique<ItemDesc>(ptr->CurrentItem);
+	}
+
+	AcqWorker(pkgAcquire::Worker* base) : ptr(base) {};
 };
 
 struct AcqTextStatus : public pkgAcquireStatus {
@@ -83,7 +96,7 @@ struct AcqTextStatus : public pkgAcquireStatus {
 	AcquireProgress* callback;
 
 	void AssignItemID(pkgAcquire::ItemDesc& Itm) {
-		if (Itm.Owner->ID == 0) Itm.Owner->ID = ID++;
+		if (Itm.Owner != nullptr && Itm.Owner->ID == 0) Itm.Owner->ID = ID++;
 	};
 
 	bool ReleaseInfoChanges(
@@ -113,7 +126,7 @@ struct AcqTextStatus : public pkgAcquireStatus {
 
 		// This virtual method is synchronous: true accepts the changes and allows
 		// libapt to continue.
-		if (callback->release_info_changes(std::move(info))) return true;
+		if (callback != nullptr && callback->release_info_changes(std::move(info))) return true;
 
 		return pkgAcquireStatus::ReleaseInfoChanges(
 			LastRelease, CurrentRelease, std::move(Changes)
@@ -160,43 +173,43 @@ struct AcqTextStatus : public pkgAcquireStatus {
 	void IMSHit(pkgAcquire::ItemDesc& Itm) {
 		Update = true;
 		AssignItemID(Itm);
-		callback->hit(ItemDesc(&Itm));
+		if (callback != nullptr) { callback->hit(ItemDesc(&Itm)); }
 	};
 
 	void Fetch(pkgAcquire::ItemDesc& Itm) {
 		Update = true;
-		if (Itm.Owner->Complete == true) return;
+		if (Itm.Owner != nullptr && Itm.Owner->Complete == true) return;
 		AssignItemID(Itm);
-		callback->fetch(ItemDesc(&Itm));
+		if (callback != nullptr) { callback->fetch(ItemDesc(&Itm)); }
 	};
 
 	void Done(pkgAcquire::ItemDesc& Itm) {
 		Update = true;
 		AssignItemID(Itm);
-		callback->done(ItemDesc(&Itm));
+		if (callback != nullptr) { callback->done(ItemDesc(&Itm)); }
 	};
 
 	void Fail(pkgAcquire::ItemDesc& Itm) {
 		Update = true;
 		AssignItemID(Itm);
-		callback->fail(ItemDesc(&Itm));
+		if (callback != nullptr) { callback->fail(ItemDesc(&Itm)); }
 	};
 
 	void Start() {
 		pkgAcquireStatus::Start();
-		callback->start();
+		if (callback != nullptr) { callback->start(); }
 		ID = 1;
 	};
 
 	void Stop() {
 		pkgAcquireStatus::Stop();
-		callback->stop();
+		if (callback != nullptr) { callback->stop(); }
 	};
 
 	bool Pulse(pkgAcquire* Owner) {
 		Update = true;
 		pkgAcquireStatus::Pulse(Owner);
-		callback->pulse(Owner);
+		if (callback != nullptr) { callback->pulse(Owner); }
 		return true;
 	};
 
@@ -209,26 +222,36 @@ struct AcqTextStatus : public pkgAcquireStatus {
 	u64 total_bytes() const { return this->TotalBytes; }
 	f64 percent() const { return this->Percent; }
 
-	AcqTextStatus() : pkgAcquireStatus(), callback(0) {};
+	AcqTextStatus() : pkgAcquireStatus(), ID(1), callback(nullptr) {};
+	~AcqTextStatus() override { callback = nullptr; };
+};
+
+/// Clears the borrowed Rust callback pointer when an acquire scope exits
+/// (normally or via C++ exception) so a subsequent Rust move cannot dangle it.
+struct AcqCallbackResetGuard {
+	AcqTextStatus& status;
+	~AcqCallbackResetGuard() { status.callback = nullptr; }
 };
 
 inline UniquePtr<std::vector<ItemDesc>> PkgAcquire::uris() const {
 	std::vector<ItemDesc> list;
+	if (ptr == nullptr) { return std::make_unique<std::vector<ItemDesc>>(std::move(list)); }
 
 	pkgAcquire::UriIterator I = ptr->UriBegin();
 	for (; I != ptr->UriEnd(); ++I) {
 		list.push_back(ItemDesc(I.operator->()));
 	}
-	return std::make_unique<std::vector<ItemDesc>>(list);
+	return std::make_unique<std::vector<ItemDesc>>(std::move(list));
 }
 
 inline UniquePtr<std::vector<AcqWorker>> PkgAcquire::workers() const {
 	std::vector<AcqWorker> list;
+	if (ptr == nullptr) { return std::make_unique<std::vector<AcqWorker>>(std::move(list)); }
 
 	for (pkgAcquire::Worker* I = ptr->WorkersBegin(); I != 0; I = ptr->WorkerStep(I)) {
 		list.push_back(I);
 	}
-	return std::make_unique<std::vector<AcqWorker>>(list);
+	return std::make_unique<std::vector<AcqWorker>>(std::move(list));
 }
 
 inline UniquePtr<AcqTextStatus> acquire_status() { return std::make_unique<AcqTextStatus>(); }

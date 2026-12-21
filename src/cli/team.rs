@@ -1,6 +1,7 @@
 //! Team collaboration CLI commands
 
 use crate::cli::components::Components;
+use crate::cli::style::sanitize_terminal_text;
 use crate::cli::tea::Cmd;
 use crate::cli::{
     CliContext, GoldenPathCommands, LocalCommandRunner, TeamCommands, TeamRoleCommands,
@@ -16,20 +17,15 @@ fn open_team_workspace() -> Result<TeamWorkspace> {
     let cwd = std::env::current_dir().context("Failed to determine current directory")?;
     let workspace = TeamWorkspace::new(&cwd)?;
     if !workspace.is_team_workspace() {
-        execute_cmd(Components::error_with_suggestion(
-            "Not a team workspace",
-            "Run 'omg team init <team-id>' first",
-        ))?;
-        anyhow::bail!("Not a team workspace");
+        anyhow::bail!("Not a team workspace\n💡 Run 'omg team init <team-id>' first");
     }
     Ok(workspace)
 }
 
 /// Whether a member's last-seen timestamp falls within the active window.
-fn recently_active(last_seen_at: &str, now: i64) -> bool {
+fn recently_active(last_seen: Option<i64>, now: i64) -> bool {
     const ONE_HOUR: i64 = 3600;
-    crate::cli::parse_timestamp_opt(last_seen_at)
-        .is_some_and(|ts| now.saturating_sub(ts) < ONE_HOUR)
+    last_seen.is_some_and(|ts| (0..ONE_HOUR).contains(&now.saturating_sub(ts)))
 }
 
 /// First `len` characters of a string, safe on any input (no panics on
@@ -113,12 +109,11 @@ pub fn init(team_id: &str, name: Option<&str>, _ctx: &CliContext) -> Result<()> 
         ));
     }
     if let Some(n) = name
-        && (n.len() > 128 || n.chars().any(char::is_control))
+        && (n.len() > 128
+            || n.chars()
+                .any(|c| !crate::cli::style::terminal_character_allowed(c)))
     {
-        execute_cmd(Cmd::error(
-            "Invalid team name (too long or contains control characters)",
-        ))?;
-        anyhow::bail!("Invalid team name");
+        anyhow::bail!("Invalid team name (too long or contains control/bidi/invisible characters)");
     }
 
     let cwd = std::env::current_dir()?;
@@ -130,11 +125,12 @@ pub fn init(team_id: &str, name: Option<&str>, _ctx: &CliContext) -> Result<()> 
 
     workspace.init(team_id, display_name)?;
 
+    let safe_display_name = sanitize_terminal_text(display_name);
     execute_cmd(Cmd::batch([
         Cmd::success("Team workspace initialized!"),
         Components::kv_list(
             Some("Team Details"),
-            vec![("Team ID", team_id), ("Name", display_name)],
+            vec![("Team ID", team_id), ("Name", safe_display_name.as_str())],
         ),
         Cmd::spacer(),
         Cmd::header("Next Steps", ""),
@@ -150,14 +146,9 @@ pub fn init(team_id: &str, name: Option<&str>, _ctx: &CliContext) -> Result<()> 
 pub async fn join(remote_url: &str, _ctx: &CliContext) -> Result<()> {
     // SECURITY: Basic URL validation
     if !remote_url.starts_with("https://") {
-        execute_cmd(Components::error_with_suggestion(
-            "Only HTTPS URLs allowed for security",
-            "Use https:// instead of http://",
-        ))?;
-        anyhow::bail!("Only HTTPS URLs allowed for security");
+        anyhow::bail!("Only HTTPS URLs allowed for security\n💡 Use https:// instead of http://");
     }
     if remote_url.len() > 1024 || remote_url.chars().any(char::is_control) {
-        execute_cmd(Cmd::error("Invalid remote URL"))?;
         anyhow::bail!("Invalid remote URL");
     }
     validate_team_remote(remote_url)?;
@@ -203,11 +194,15 @@ pub async fn status(_ctx: &CliContext) -> Result<()> {
 
     let mut details = vec![format!(
         "Team: {} ({})",
-        team_status.config.name, team_status.config.team_id
+        sanitize_terminal_text(&team_status.config.name),
+        sanitize_terminal_text(&team_status.config.team_id)
     )];
 
     if let Some(ref url) = team_status.config.remote_url {
-        details.push(format!("Remote: {}", crate::core::http::redact_url(url)));
+        details.push(format!(
+            "Remote: {}",
+            sanitize_terminal_text(&crate::core::http::redact_url(url))
+        ));
     }
 
     details.push(format!(
@@ -215,7 +210,10 @@ pub async fn status(_ctx: &CliContext) -> Result<()> {
         if team_status.lock_hash.is_empty() {
             "none".to_string()
         } else {
-            format!("{}...", prefix(&team_status.lock_hash, 12))
+            format!(
+                "{}...",
+                prefix(&sanitize_terminal_text(&team_status.lock_hash), 12)
+            )
         }
     ));
 
@@ -225,7 +223,7 @@ pub async fn status(_ctx: &CliContext) -> Result<()> {
         member_list.push(format!(
             "{} {} - {}",
             status_icon,
-            member.name,
+            sanitize_terminal_text(&member.name),
             if member.in_sync {
                 "in sync"
             } else {
@@ -306,9 +304,11 @@ pub async fn members(_ctx: &CliContext) -> Result<()> {
     let now = jiff::Timestamp::now().as_second();
 
     let mut member_list = vec![];
+    let mut active_count = 0usize;
     for member in &members {
         let last_seen_ts = crate::cli::parse_timestamp_opt(&member.last_seen_at);
-        let is_active = recently_active(&member.last_seen_at, now);
+        let is_active = recently_active(last_seen_ts, now);
+        active_count += usize::from(is_active);
 
         let activity_icon = if is_active { "●" } else { "○" };
         let hostname = member.hostname.as_deref().unwrap_or(&member.machine_id);
@@ -316,24 +316,19 @@ pub async fn members(_ctx: &CliContext) -> Result<()> {
             last_seen_ts.map_or_else(|| "unknown".to_string(), crate::cli::format_short_timestamp);
         let platform = format!(
             "{} {}",
-            member.os.as_deref().unwrap_or("unknown"),
-            member.arch.as_deref().unwrap_or("")
+            sanitize_terminal_text(member.os.as_deref().unwrap_or("unknown")),
+            sanitize_terminal_text(member.arch.as_deref().unwrap_or(""))
         );
 
         member_list.push(format!(
             "{} {} ({})",
             activity_icon,
-            hostname,
-            prefix(&member.machine_id, 8)
+            sanitize_terminal_text(hostname),
+            prefix(&sanitize_terminal_text(&member.machine_id), 8)
         ));
         member_list.push(format!("  Last active: {last_sync}"));
         member_list.push(format!("  Platform: {platform}"));
     }
-
-    let active_count = members
-        .iter()
-        .filter(|m| recently_active(&m.last_seen_at, now))
-        .count();
 
     execute_cmd(Cmd::batch([
         Cmd::header(
@@ -463,20 +458,17 @@ pub mod golden_path {
         if let Some(v) = node
             && let Err(e) = crate::core::security::validate_runtime_version(v)
         {
-            execute_cmd(Cmd::error(format!("Invalid Node version: {e}")))?;
-            return Err(e.into());
+            anyhow::bail!("Invalid Node version: {e}");
         }
         if let Some(v) = python
             && let Err(e) = crate::core::security::validate_runtime_version(v)
         {
-            execute_cmd(Cmd::error(format!("Invalid Python version: {e}")))?;
-            return Err(e.into());
+            anyhow::bail!("Invalid Python version: {e}");
         }
         if let Some(p) = packages {
             for pkg in p.split(',') {
                 if let Err(e) = crate::core::security::validate_package_name(pkg.trim()) {
-                    execute_cmd(Cmd::error(format!("Invalid package name: {e}")))?;
-                    return Err(e.into());
+                    anyhow::bail!("Invalid package name: {e}");
                 }
             }
         }
@@ -549,10 +541,15 @@ pub mod golden_path {
         } else {
             let mut template_list = vec![];
             for t in &config.templates {
-                let runtimes = t.runtimes.keys().cloned().collect::<Vec<_>>().join(", ");
+                let runtimes = t
+                    .runtimes
+                    .keys()
+                    .map(|k| crate::cli::style::sanitize_terminal_text(k))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 template_list.push(format!(
                     "{} - runtimes: [{}], packages: {}",
-                    t.name,
+                    crate::cli::style::sanitize_terminal_text(&t.name),
                     runtimes,
                     t.packages.len()
                 ));
@@ -576,11 +573,12 @@ pub mod golden_path {
         let original_len = config.templates.len();
         config.templates.retain(|t| t.name != name);
 
+        let safe_name = crate::cli::style::sanitize_terminal_text(name);
         if config.templates.len() < original_len {
             config.save()?;
-            execute_cmd(Cmd::success(format!("Deleted template '{name}'")))?;
+            execute_cmd(Cmd::success(format!("Deleted template '{safe_name}'")))?;
         } else {
-            execute_cmd(Cmd::warning(format!("Template '{name}' not found")))?;
+            execute_cmd(Cmd::warning(format!("Template '{safe_name}' not found")))?;
         }
 
         Ok(())
@@ -618,23 +616,27 @@ pub fn compliance(export: Option<&str>, enforce: bool, _ctx: &CliContext) -> Res
     Ok(())
 }
 
+fn activity_rows(logs: &[license::AuditLogEntry], days: u32, now: i64) -> Vec<String> {
+    let cutoff = now.saturating_sub(i64::from(days) * 86_400);
+    logs.iter()
+        .filter_map(|log| {
+            let ts = crate::cli::parse_timestamp_opt(&log.created_at)?;
+            if !(cutoff..=now).contains(&ts) {
+                return None;
+            }
+            let timestamp = crate::cli::format_short_timestamp(ts);
+            let action = sanitize_terminal_text(&log.action);
+            let resource = sanitize_terminal_text(log.resource_type.as_deref().unwrap_or("-"));
+            Some(format!("{timestamp} {action} ({resource})"))
+        })
+        .collect()
+}
+
 /// Show team activity stream
 pub async fn activity(days: u32, _ctx: &CliContext) -> Result<()> {
     let logs = license::fetch_audit_logs().await?;
-
-    // Apply the requested window honestly: events older than `days` are
-    // excluded rather than only relabeling the header.
-    let cutoff = jiff::Timestamp::now()
-        .as_second()
-        .saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60));
-    let recent: Vec<_> = logs
-        .iter()
-        .filter(|log| {
-            crate::cli::parse_timestamp_opt(&log.created_at).is_some_and(|ts| ts >= cutoff)
-        })
-        .collect();
-
-    if recent.is_empty() {
+    let activity_list = activity_rows(&logs, days, jiff::Timestamp::now().as_second());
+    if activity_list.is_empty() {
         execute_cmd(Cmd::batch([
             Cmd::header(
                 format!("Team Activity (last {days} days)"),
@@ -645,16 +647,7 @@ pub async fn activity(days: u32, _ctx: &CliContext) -> Result<()> {
         return Ok(());
     }
 
-    let event_count = recent.len();
-    let mut activity_list = vec![];
-    for log in &recent {
-        let timestamp = log.created_at.parse::<jiff::Timestamp>().map_or_else(
-            |_| "unknown time".to_string(),
-            |ts| ts.strftime("%Y-%m-%d %H:%M").to_string(),
-        );
-        let resource = log.resource_type.as_deref().unwrap_or("-").to_string();
-        activity_list.push(format!("{} {} ({})", timestamp, log.action, resource));
-    }
+    let event_count = activity_list.len();
 
     execute_cmd(Cmd::batch([
         Cmd::header(
@@ -671,6 +664,40 @@ pub async fn activity(days: u32, _ctx: &CliContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_members_must_have_been_seen_within_the_last_hour() {
+        assert!(!recently_active(None, 3600));
+        assert!(!recently_active(Some(0), 3600));
+        assert!(recently_active(Some(1), 3600));
+        assert!(recently_active(Some(3600), 3600));
+        assert!(!recently_active(Some(3601), 3600));
+    }
+
+    #[test]
+    fn activity_includes_window_endpoints_and_sanitizes_remote_fields() {
+        let logs = [
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T00:00:00Z",
+            "invalid",
+            "1970-01-02T00:00:00Z",
+            "1970-01-02T00:00:01Z",
+        ]
+        .map(|ts| license::AuditLogEntry {
+            created_at: ts.into(),
+            action: "sync\n".into(),
+            resource_type: Some("team\x1b".into()),
+            resource_id: None,
+            ip_address: None,
+        });
+        assert_eq!(
+            activity_rows(&logs, 1, 86_400),
+            [
+                "1970-01-01 00:00 sync (team)",
+                "1970-01-02 00:00 sync (team)",
+            ]
+        );
+    }
 
     #[test]
     fn init_and_golden_path_create_return_err_on_invalid_inputs() {

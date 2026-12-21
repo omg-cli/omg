@@ -22,19 +22,17 @@ pub(crate) struct ManagedNpm {
 
 impl ManagedNpm {
     pub(crate) fn open(tools_dir: &Path) -> Result<Self> {
-        let versions_dir = tools_dir
-            .parent()
-            .context("Tools directory has no data root")?
-            .join("versions/node");
-        let lease =
-            crate::runtimes::common::try_lock_runtime_file(&versions_dir, ".mutation.lock")?;
-        let version = crate::runtimes::common::get_current_version(&versions_dir).context(
-            "NPM admission requires an active OMG-managed Node runtime; run omg use node@lts first",
-        )?;
+        const REQUIRED: &str =
+            "NPM admission requires an active OMG-managed Node runtime; run omg use node@lts first";
+        let versions_dir =
+            super::package_manager::managed_versions(tools_dir, "node").context(REQUIRED)?;
+        let lease = crate::runtimes::common::try_lock_runtime_use(&versions_dir)?;
+        let version =
+            crate::runtimes::common::get_current_version(&versions_dir).context(REQUIRED)?;
         crate::core::security::validate_runtime_version(&version)?;
         let version_dir = versions_dir.join(&version).canonicalize()?;
         anyhow::ensure!(
-            version_dir.parent() == Some(versions_dir.canonicalize()?.as_path()),
+            version_dir == versions_dir.join(&version),
             "Managed Node escapes its versions tree"
         );
         let node = version_dir.join("bin/node").canonicalize()?;
@@ -91,6 +89,7 @@ impl ManagedNpm {
         anyhow::ensure!(
             crate::runtimes::common::get_current_version(&self.versions_dir).as_deref()
                 == Some(&self.version)
+                && self.versions_dir.join(&self.version).canonicalize()? == self.version_dir
                 && crate::core::security::npm::manager_identity(&self.version_dir)?
                     == self.identity,
             "Managed Node/npm changed after advisory review; installation cancelled"
@@ -133,26 +132,21 @@ pub(crate) fn install_reviewed_npm<'a>(
         .context("npm staging path is not UTF-8")?;
     runtime.verify()?;
     node_admission.verify(&runtime.version_dir)?;
-    let status = runtime
-        .command(staging_dir, package)?
-        .args([
-            "install",
-            "--prefix",
-            install_path,
-            "--package-lock-only",
-            "--save-exact",
-            "--ignore-scripts",
-            "--package-lock=true",
-            "--",
-            package,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .status()?;
-    anyhow::ensure!(
-        status.success(),
-        "NPM install resolution of '{package}' failed; no package was admitted"
-    );
+    let mut lock_cmd = runtime.command(staging_dir, package)?;
+    lock_cmd.args([
+        "install",
+        "--prefix",
+        install_path,
+        "--package-lock-only",
+        "--save-exact",
+        "--ignore-scripts",
+        "--package-lock=true",
+        "--",
+        package,
+    ]);
+    super::tool_artifacts::run(lock_cmd, "npm lock resolution", false).with_context(|| {
+        format!("NPM install resolution of '{package}' failed; no package was admitted")
+    })?;
     anyhow::ensure!(
         !staging_dir.join("node_modules").try_exists()?,
         "NPM lock resolution materialized packages before advisory review"
@@ -167,8 +161,7 @@ pub(crate) fn install_reviewed_npm<'a>(
         &overrides,
         advisories,
     )?;
-    let unchanged = || -> Result<()> {
-        review.verify(advisories)?;
+    let verify_inputs = || -> Result<()> {
         runtime.verify()?;
         node_admission.verify(&runtime.version_dir)?;
         anyhow::ensure!(
@@ -179,43 +172,36 @@ pub(crate) fn install_reviewed_npm<'a>(
         );
         Ok(())
     };
-    unchanged()?;
-    let installed = runtime
-        .command(staging_dir, package)?
-        .args(["ci", "--prefix", install_path, "--ignore-scripts"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .status()?;
-    anyhow::ensure!(
-        installed.success(),
-        "NPM frozen install of '{package}' failed"
-    );
+    // review_lock already revalidated advisory evidence after any consent.
+    verify_inputs()?;
+    let unchanged = || -> Result<()> {
+        review.verify(advisories)?;
+        verify_inputs()
+    };
+    let mut ci_cmd = runtime.command(staging_dir, package)?;
+    ci_cmd.args(["ci", "--prefix", install_path, "--ignore-scripts"]);
+    super::tool_artifacts::run(ci_cmd, "npm frozen install", true)
+        .with_context(|| format!("NPM frozen install of '{package}' failed"))?;
     lock.verify_installed(staging_dir, &spec)?;
     unchanged()?;
     if require_signatures {
-        let signed = runtime
-            .command(staging_dir, package)?
-            .args(["audit", "signatures", "--prefix", install_path])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .status()?;
-        anyhow::ensure!(
-            signed.success(),
-            "NPM signature/provenance verification failed for '{package}'; refusing to activate it"
-        );
+        let mut sig_cmd = runtime.command(staging_dir, package)?;
+        sig_cmd.args(["audit", "signatures", "--prefix", install_path]);
+        super::tool_artifacts::run(sig_cmd, "npm signature verification", false).with_context(
+            || {
+                format!(
+                    "NPM signature/provenance verification failed for '{package}'; refusing to activate it"
+                )
+            },
+        )?;
+        unchanged()?;
     }
-    unchanged()?;
     if allow_scripts {
-        let rebuilt = runtime
-            .command(staging_dir, package)?
-            .args(["rebuild", "--prefix", install_path])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .status()?;
-        anyhow::ensure!(
-            rebuilt.success(),
-            "NPM lifecycle-script rebuild failed for '{package}'; refusing to activate it"
-        );
+        let mut rebuild_cmd = runtime.command(staging_dir, package)?;
+        rebuild_cmd.args(["rebuild", "--prefix", install_path]);
+        super::tool_artifacts::run(rebuild_cmd, "npm rebuild", true).with_context(|| {
+            format!("NPM lifecycle-script rebuild failed for '{package}'; refusing to activate it")
+        })?;
         unchanged()?;
     }
     lock.verify_installed(staging_dir, &spec)?;
@@ -258,6 +244,7 @@ enum NpmAdmission<'a> {
         source: &'a dyn crate::core::security::vulnerability::VulnerabilitySource,
     },
     Cached {
+        runtime_name: String,
         receipt_sha256: String,
     },
 }
@@ -266,7 +253,10 @@ impl ReviewedNpm<'_> {
     pub(crate) fn verify(&self, prefix: &Path) -> Result<()> {
         match &self.advisory {
             NpmAdmission::Fresh { review, source } => review.verify(*source)?,
-            NpmAdmission::Cached { receipt_sha256 } => {
+            NpmAdmission::Cached {
+                runtime_name,
+                receipt_sha256,
+            } => {
                 let receipt = read_advisory_receipt(prefix)?;
                 verify_receipt_freshness(&receipt)?;
                 anyhow::ensure!(
@@ -276,7 +266,7 @@ impl ReviewedNpm<'_> {
                     "Cached npm receipt changed before activation"
                 );
                 super::security::admit_installed(
-                    "pi",
+                    runtime_name,
                     prefix,
                     super::security::ReviewMode::CachedOnly,
                 )?
@@ -354,6 +344,13 @@ fn transaction_context(
     lock: &crate::core::security::npm::NpmLock,
     overrides: &[&str],
 ) -> Result<String> {
+    #[cfg(unix)]
+    let (uid, euid) = (
+        nix::unistd::getuid().as_raw(),
+        nix::unistd::geteuid().as_raw(),
+    );
+    #[cfg(not(unix))]
+    let (uid, euid) = (0_u32, 0_u32);
     Ok(serde_json::to_string(&(
         package,
         install_dir,
@@ -361,8 +358,8 @@ fn transaction_context(
         &runtime.version,
         &runtime.identity,
         overrides,
-        nix::unistd::getuid().as_raw(),
-        nix::unistd::geteuid().as_raw(),
+        uid,
+        euid,
     ))?)
 }
 
@@ -477,8 +474,7 @@ pub(crate) fn review_installed_npm<'a>(
     )?;
     let overrides = active_security_overrides("npm", package);
     let review = review_lock(package, prefix, &runtime, &lock, &overrides, advisories)?;
-    let unchanged = || -> Result<()> {
-        review.verify(advisories)?;
+    let verify_inputs = || -> Result<()> {
         verify_installation(
             prefix,
             &runtime,
@@ -488,22 +484,23 @@ pub(crate) fn review_installed_npm<'a>(
             (package, &overrides),
         )
     };
-    unchanged()?;
+    verify_inputs()?;
     let require_signatures = !package_is_allowed(ALLOW_UNVERIFIED_ENV, &format!("npm:{package}"));
     if require_signatures {
-        let status = runtime
-            .command(prefix, package)?
+        let mut sig_cmd = runtime.command(prefix, package)?;
+        sig_cmd
             .args(["audit", "signatures", "--prefix"])
-            .arg(prefix)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .status()?;
-        anyhow::ensure!(
-            status.success(),
-            "NPM signature/provenance verification failed for '{package}'; refusing to activate it"
-        );
+            .arg(prefix);
+        super::tool_artifacts::run(sig_cmd, "npm signature verification", false).with_context(
+            || {
+                format!(
+                    "NPM signature/provenance verification failed for '{package}'; refusing to activate it"
+                )
+            },
+        )?;
+        review.verify(advisories)?;
+        verify_inputs()?;
     }
-    unchanged()?;
     write_receipt(
         (prefix, prefix),
         package,
@@ -540,21 +537,22 @@ fn verify_receipt_freshness(receipt: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// Reuse an intact complete review only while its Pi and Node authorities,
+/// Reuse an intact complete review only while its runtime and Node authorities,
 /// exact inventory, signatures and separately chosen overrides still match.
 pub(crate) fn cached_installed_npm(
+    runtime_name: &str,
     package: &str,
     prefix: &Path,
     tools_dir: &Path,
     security: &crate::runtimes::security::RuntimeSecurity,
-    pi_admission: &crate::runtimes::security::RuntimeAdmission,
+    runtime_admission: &crate::runtimes::security::RuntimeAdmission,
 ) -> Result<ReviewedNpm<'static>> {
     use crate::core::security::advisory_review::AdvisoryRiskReview;
     use crate::core::security::npm::{NpmLock, NpmSpec};
     use crate::core::security::vulnerability::{PackageAssessment, PackageCoverage};
     use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
     use sha2::{Digest as _, Sha256};
-    pi_admission.verify(prefix)?;
+    runtime_admission.verify(prefix)?;
     anyhow::ensure!(
         !host_environment_is_allowed("npm", package),
         "Cached npm selection requires the pinned public registry"
@@ -634,16 +632,7 @@ pub(crate) fn cached_installed_npm(
         );
     }
     let assessments = assessed.into_values().collect::<Vec<_>>();
-    let transaction = serde_json::to_string(&(
-        package,
-        prefix,
-        &lock.sha256,
-        &runtime.version,
-        &runtime.identity,
-        &overrides,
-        nix::unistd::getuid().as_raw(),
-        nix::unistd::geteuid().as_raw(),
-    ))?;
+    let transaction = transaction_context(package, prefix, &runtime, &lock, &overrides)?;
     let review = AdvisoryRiskReview::new(&assessments, &transaction)?;
     anyhow::ensure!(
         receipt["review_id"] == serde_json::to_value(review.as_ref().map(AdvisoryRiskReview::id))?
@@ -658,11 +647,12 @@ pub(crate) fn cached_installed_npm(
         package: package.to_owned(),
         overrides,
         advisory: NpmAdmission::Cached {
+            runtime_name: runtime_name.to_owned(),
             receipt_sha256: super::tool_artifacts::hash(&serde_json::to_vec(&receipt)?),
         },
     };
     binding.verify(prefix)?;
-    pi_admission.verify(prefix)?;
+    runtime_admission.verify(prefix)?;
     Ok(binding)
 }
 
@@ -716,11 +706,13 @@ mod admission_tests {
         node: PathBuf,
     }
 
+    #[derive(Default)]
     struct ChangingSource {
         phases: PathBuf,
         after_phase: Option<&'static str>,
         unknown: bool,
         changed: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::core::security::vulnerability::VulnerabilitySource for ChangingSource {
@@ -740,6 +732,8 @@ mod admission_tests {
             >,
         > {
             Box::pin(async move {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut reports =
                     crate::core::security::vulnerability::VulnerabilitySource::assess_packages(
                         &CleanSource,
@@ -850,8 +844,7 @@ mod admission_tests {
         let source = ChangingSource {
             phases: fixture.owner.path().join("phases"),
             after_phase: Some("ci"),
-            unknown: false,
-            changed: std::sync::atomic::AtomicBool::new(false),
+            ..ChangingSource::default()
         };
         let error = install_reviewed_npm(
             PACKAGE,
@@ -884,8 +877,7 @@ mod admission_tests {
             let source = ChangingSource {
                 phases: fixture.owner.path().join("phases"),
                 after_phase: Some("audit"),
-                unknown: false,
-                changed: std::sync::atomic::AtomicBool::new(false),
+                ..ChangingSource::default()
             };
             let error = install_reviewed_npm(
                 PACKAGE,
@@ -916,9 +908,7 @@ mod admission_tests {
         let fixture = Fixture::new();
         let source = ChangingSource {
             phases: fixture.owner.path().join("phases"),
-            after_phase: None,
-            unknown: false,
-            changed: std::sync::atomic::AtomicBool::new(false),
+            ..ChangingSource::default()
         };
         let admission = install_reviewed_npm(
             PACKAGE,
@@ -1032,9 +1022,8 @@ assert code == 0 and b'1 passed; 0 failed' in transcript, transcript.decode(erro
         let fixture = Fixture::new();
         let source = ChangingSource {
             phases: fixture.owner.path().join("phases"),
-            after_phase: None,
             unknown: true,
-            changed: std::sync::atomic::AtomicBool::new(false),
+            ..ChangingSource::default()
         };
         let admission = install_reviewed_npm(
             PACKAGE,
@@ -1070,9 +1059,16 @@ assert code == 0 and b'1 passed; 0 failed' in transcript, transcript.decode(erro
             &fixture.prefix,
         )
         .expect("content-bound Pi fixture authority");
-        let error = cached_installed_npm(PACKAGE, &fixture.prefix, &fixture.tools, &security, &pi)
-            .err()
-            .expect("accepted Unknown must never become cached assessed evidence");
+        let error = cached_installed_npm(
+            "pi",
+            PACKAGE,
+            &fixture.prefix,
+            &fixture.tools,
+            &security,
+            &pi,
+        )
+        .err()
+        .expect("accepted Unknown must never become cached assessed evidence");
         assert!(format!("{error:#}").contains("Cached npm review identity"));
     }
     impl Fixture {
@@ -1174,6 +1170,20 @@ esac
                 })
                 .expect("controlled publisher identity")
         }
+    }
+
+    #[test]
+    fn managed_npm_rejects_redirected_versions_before_resolution() -> Result<()> {
+        for path in ["versions/node", "versions"] {
+            let fixture = Fixture::new();
+            let original = fixture.owner.path().join(path);
+            let redirected = fixture.owner.path().join("redirected");
+            fs::rename(&original, &redirected)?;
+            symlink(&redirected, &original)?;
+            assert!(ManagedNpm::open(&fixture.tools).is_err());
+            assert!(!fixture.owner.path().join("phases").exists());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1376,21 +1386,39 @@ esac
                 b"unverified fixture",
             )
             .expect("explicit signature rejection marker");
-            let admission = fixture
-                .install()
-                .expect("explicit package override installation");
+            let source = ChangingSource::default();
+            let admission = install_reviewed_npm(
+                PACKAGE,
+                &fixture.prefix,
+                &fixture.prefix,
+                &fixture.tools,
+                &source,
+                &super::super::security::RuntimeSecurity::fixture(),
+            )
+            .expect("explicit package override installation");
+            assert_eq!(
+                source.calls.load(std::sync::atomic::Ordering::Relaxed),
+                3,
+                "initial review, consent recheck and frozen install recheck"
+            );
             admission
                 .verify(&fixture.prefix)
                 .expect("bound explicit override");
             drop(admission);
+            let source = ChangingSource::default();
             let existing = review_installed_npm(
                 PACKAGE,
                 &fixture.prefix,
                 &fixture.tools,
-                &CleanSource,
+                &source,
                 &super::super::security::RuntimeSecurity::fixture(),
             )
             .expect("same explicit override on existing selection");
+            assert_eq!(
+                source.calls.load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "existing selection only needs the shared review when signatures are skipped"
+            );
             existing
                 .verify(&fixture.prefix)
                 .expect("unchanged override authority");
@@ -1419,13 +1447,28 @@ esac
         )
         .expect("controlled Pi publication");
         drop(
-            cached_installed_npm(PACKAGE, &fixture.prefix, &fixture.tools, &security, &pi)
-                .expect("complete cached npm authority"),
+            cached_installed_npm(
+                "pi",
+                PACKAGE,
+                &fixture.prefix,
+                &fixture.tools,
+                &security,
+                &pi,
+            )
+            .expect("complete cached npm authority"),
         );
         let identity = fixture.identity_file();
         fs::write(identity, b"invalid publisher").expect("invalid cached Node authority");
         assert!(
-            cached_installed_npm(PACKAGE, &fixture.prefix, &fixture.tools, &security, &pi).is_err()
+            cached_installed_npm(
+                "pi",
+                PACKAGE,
+                &fixture.prefix,
+                &fixture.tools,
+                &security,
+                &pi,
+            )
+            .is_err()
         );
     }
 
@@ -1446,9 +1489,15 @@ esac
                 &fixture.prefix,
             )
             .expect("complete Pi content authority");
-            let cached =
-                cached_installed_npm(PACKAGE, &fixture.prefix, &fixture.tools, &security, &pi)
-                    .expect("initial fresh cached authority");
+            let cached = cached_installed_npm(
+                "pi",
+                PACKAGE,
+                &fixture.prefix,
+                &fixture.tools,
+                &security,
+                &pi,
+            )
+            .expect("initial fresh cached authority");
             cached
                 .verify(&fixture.prefix)
                 .expect("unchanged cached content and receipt");
@@ -1540,6 +1589,7 @@ esac
         .expect("controlled candidate content authority");
         assert!(
             cached_installed_npm(
+                "pi",
                 PACKAGE,
                 &fixture.prefix,
                 &fixture.tools,
@@ -1583,6 +1633,7 @@ esac
         fs::remove_file(versions.join("current")).expect("clear prior Node selection");
         symlink("24.22.4", versions.join("current")).expect("select unreviewed Node candidate");
         let error = cached_installed_npm(
+            "pi",
             PACKAGE,
             &fixture.prefix,
             &fixture.tools,

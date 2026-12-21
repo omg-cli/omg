@@ -98,11 +98,13 @@ pub(super) fn decode_complete_lz4(bytes: &[u8], limit: u64) -> Result<Vec<u8>> {
         let remaining = limit
             .checked_sub(output.len() as u64)
             .context("LZ4 output exceeds budget")?;
-        let decoded = read_decoded_bytes(
-            lz4_flex::frame::FrameDecoder::new(&bytes[start..offset]),
-            remaining,
-        )?;
-        output.extend_from_slice(&decoded);
+        lz4_flex::frame::FrameDecoder::new(&bytes[start..offset])
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut output)?;
+        anyhow::ensure!(
+            output.len() as u64 <= limit,
+            "Decoded native index exceeds {limit} bytes"
+        );
     }
     Ok(output)
 }
@@ -159,6 +161,20 @@ pub(super) fn required_control_field<'a>(paragraph: &'a str, field: &str) -> Res
         .with_context(|| format!("Invalid package entry: missing '{field}' field"))
 }
 
+pub(super) fn is_valid_deb822_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['#', '-'])
+        && name
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b':')
+}
+
+pub(super) fn is_scalar_identity_field(name: &str) -> bool {
+    ["Package", "Version", "Architecture", "Status", "Source"]
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+}
+
 pub(super) fn validate_deb822_fields(paragraph: &str) -> Result<()> {
     let mut seen = AHashSet::new();
     let mut has_field = false;
@@ -176,11 +192,7 @@ pub(super) fn validate_deb822_fields(paragraph: &str) -> Result<()> {
             .split_once(':')
             .context("Invalid deb822 field without a colon")?;
         anyhow::ensure!(
-            !name.is_empty()
-                && !name.starts_with(['#', '-'])
-                && name
-                    .bytes()
-                    .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b':'),
+            is_valid_deb822_field_name(name),
             "Invalid deb822 field name: {name}"
         );
         anyhow::ensure!(
@@ -188,9 +200,7 @@ pub(super) fn validate_deb822_fields(paragraph: &str) -> Result<()> {
             "Duplicate deb822 field: {name}"
         );
         has_field = true;
-        scalar_identity = ["Package", "Version", "Architecture", "Status"]
-            .iter()
-            .any(|field| name.eq_ignore_ascii_case(field));
+        scalar_identity = is_scalar_identity_field(name);
     }
     Ok(())
 }

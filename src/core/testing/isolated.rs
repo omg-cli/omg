@@ -13,7 +13,12 @@ pub(crate) fn run_isolated_test_with_timeout(name: &str, timeout: std::time::Dur
 
     const CHILD: &str = "OMG_ISOLATED_FIXTURE_TEST";
     const LIMIT: u64 = 128 * 1024;
-    if std::env::var(CHILD).as_deref() == Ok(name) {
+    const MAX_POLL_DELAY: Duration = Duration::from_millis(10);
+    // cargo-nextest already runs every test in its own OS process, so a nested
+    // self-spawn is redundant when NEXTEST is set.
+    if std::env::var_os("NEXTEST").is_some_and(|value| !value.is_empty())
+        || std::env::var(CHILD).as_deref() == Ok(name)
+    {
         return false;
     }
     // TMPDIR itself can be under mutation in the parent harness.
@@ -37,6 +42,7 @@ pub(crate) fn run_isolated_test_with_timeout(name: &str, timeout: std::time::Dur
         .spawn()
         .expect("spawn isolated fixture test");
     let started = Instant::now();
+    let mut poll_delay = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -55,7 +61,8 @@ pub(crate) fn run_isolated_test_with_timeout(name: &str, timeout: std::time::Dur
             child.wait().expect("reap bounded isolated fixture test");
             panic!("isolated test {name} exceeded its time or capture bound");
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(poll_delay);
+        poll_delay = (poll_delay * 2).min(MAX_POLL_DELAY);
     };
     output.seek(SeekFrom::Start(0)).expect("rewind capture");
     let mut captured = String::new();

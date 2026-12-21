@@ -4,13 +4,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
 
 use super::native::{
-    control_field, read_native_text, required_control_field, status_paragraphs,
-    validate_deb822_fields,
+    control_field, is_scalar_identity_field, is_valid_deb822_field_name, read_native_text,
+    status_paragraphs,
 };
+#[cfg(test)]
+use super::native::{required_control_field, validate_deb822_fields};
 use super::{debian_arch, with_stable_dpkg_status};
 
 pub(super) fn read_dpkg_status(path: &Path) -> Result<String> {
@@ -18,29 +20,35 @@ pub(super) fn read_dpkg_status(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn validate_native_status(path: &Path) -> Result<()> {
+    read_security_inventory(path).map(|_| ())
+}
+
+fn read_security_inventory(
+    path: &Path,
+) -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
     let contents = read_dpkg_status(path)?;
     anyhow::ensure!(!contents.trim().is_empty(), "dpkg status database is empty");
-    parse_security_inventory(&contents)?;
-    Ok(())
+    parse_security_inventory(&contents)
 }
 
 /// Parse a dpkg status paragraph into `DpkgPackageEntry` fields
+#[cfg(test)]
 #[inline]
 pub(super) fn parse_status_paragraph(paragraph: &str) -> Option<(String, String, String, String)> {
     validate_deb822_fields(paragraph).ok()?;
-    let mut name = required_control_field(paragraph, "Package")
+    let name = required_control_field(paragraph, "Package")
         .ok()?
         .to_owned();
-    let mut version = control_field(paragraph, "Version").unwrap_or("").to_owned();
+    let version = control_field(paragraph, "Version").unwrap_or("").to_owned();
     let mut description = String::new();
-    let mut arch = control_field(paragraph, "Architecture")
+    let arch = control_field(paragraph, "Architecture")
         .unwrap_or("")
         .to_owned();
-    let mut current_field = None;
+    let mut reading_description = false;
 
     for line in paragraph.lines() {
         if line.starts_with(' ') || line.starts_with('\t') {
-            if current_field == Some("Description") && !description.is_empty() {
+            if reading_description && !description.is_empty() {
                 let value = line.trim_start();
                 description.push('\n');
                 if value != "." {
@@ -49,116 +57,150 @@ pub(super) fn parse_status_paragraph(paragraph: &str) -> Option<(String, String,
             }
             continue;
         }
-        let Some(colon_pos) = memchr::memchr(b':', line.as_bytes()) else {
-            current_field = None;
-            continue;
-        };
-        let key = &line[..colon_pos];
-        let value = line[colon_pos + 1..].trim_start();
-        current_field = Some(key);
-
-        match key.as_bytes() {
-            b"Package" => name = value.to_string(),
-            b"Version" => version = value.to_string(),
-            b"Description" => description = value.to_string(),
-            b"Architecture" => arch = value.to_string(),
-            _ => {}
+        let (key, value) = line.split_once(':')?;
+        reading_description = key.eq_ignore_ascii_case("Description");
+        if reading_description {
+            description.push_str(value.trim_start());
         }
     }
 
-    if name.is_empty() {
-        None
-    } else {
-        Some((name, version, description, arch))
-    }
+    Some((name, version, description, arch))
 }
 
 /// Security exports read every installed stanza without a name-only cache or
 /// silently dropping incomplete identities.
 pub fn security_inventory() -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
-    parse_security_inventory(&read_dpkg_status(Path::new("/var/lib/dpkg/status"))?)
+    read_security_inventory(Path::new("/var/lib/dpkg/status"))
 }
 
 pub(super) fn parse_security_inventory(
     contents: &str,
 ) -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
     let mut packages = Vec::new();
-    let mut identities = std::collections::BTreeSet::new();
+    let mut identities: AHashSet<(&str, &str)> = AHashSet::new();
+    let mut seen_fields: AHashSet<String> = AHashSet::new();
+
     for paragraph in status_paragraphs(contents) {
         if paragraph.trim().is_empty() {
             continue;
         }
-        validate_deb822_fields(paragraph)?;
-        required_control_field(paragraph, "Package")?;
-        for field in ["Version", "Architecture"] {
-            if let Some(value) = control_field(paragraph, field) {
+        seen_fields.clear();
+        let mut has_field = false;
+        let mut scalar_identity = false;
+        let mut reading_description = false;
+
+        let mut package: Option<&str> = None;
+        let mut version: Option<&str> = None;
+        let mut architecture: Option<&str> = None;
+        let mut status: Option<&str> = None;
+        let mut source: Option<&str> = None;
+        let mut multi_arch: Option<&str> = None;
+        let mut description = String::new();
+
+        for line in paragraph.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with([' ', '\t']) {
+                anyhow::ensure!(has_field, "Orphan deb822 continuation");
+                anyhow::ensure!(!scalar_identity, "Continued deb822 identity field");
+                if reading_description && !description.is_empty() {
+                    let value = line.trim_start();
+                    description.push('\n');
+                    if value != "." {
+                        description.push_str(value);
+                    }
+                }
+                continue;
+            }
+            let (key, raw_value) = line
+                .split_once(':')
+                .context("Invalid deb822 field without a colon")?;
+            anyhow::ensure!(
+                is_valid_deb822_field_name(key),
+                "Invalid deb822 field name: {key}"
+            );
+            anyhow::ensure!(
+                seen_fields.insert(key.to_ascii_lowercase()),
+                "Duplicate deb822 field: {key}"
+            );
+            has_field = true;
+            scalar_identity = is_scalar_identity_field(key);
+            reading_description = false;
+
+            if key.eq_ignore_ascii_case("Package") {
+                package = Some(raw_value.trim());
+            } else if key.eq_ignore_ascii_case("Version") {
+                version = Some(raw_value.trim());
+            } else if key.eq_ignore_ascii_case("Architecture") {
+                architecture = Some(raw_value.trim());
+            } else if key.eq_ignore_ascii_case("Status") {
+                status = Some(raw_value.trim());
+            } else if key.eq_ignore_ascii_case("Source") {
+                source = Some(raw_value.trim());
+            } else if key.eq_ignore_ascii_case("Multi-Arch") {
+                multi_arch = Some(raw_value.trim());
+            } else if key.eq_ignore_ascii_case("Description") {
+                reading_description = true;
+                description.push_str(raw_value.trim_start());
+            }
+        }
+
+        let name = package
+            .filter(|value| !value.is_empty())
+            .context("Invalid package entry: missing 'Package' field")?;
+        for (field, value) in [("Version", version), ("Architecture", architecture)] {
+            if let Some(value) = value {
                 anyhow::ensure!(
                     !value.is_empty() && !value.bytes().any(|byte| byte.is_ascii_whitespace()),
                     "Invalid dpkg {field} value"
                 );
             }
         }
-        if control_field(paragraph, "Multi-Arch") == Some("same") {
+        if multi_arch == Some("same") {
             anyhow::ensure!(
-                control_field(paragraph, "Architecture")
-                    .is_some_and(|value| !value.is_empty() && value != "all"),
+                architecture.is_some_and(|value| !value.is_empty() && value != "all"),
                 "Multi-Arch: same requires a concrete architecture"
             );
         }
-        let status = required_control_field(paragraph, "Status")?;
-        let fields: Vec<_> = status.split_whitespace().collect();
+        let status = status
+            .filter(|value| !value.is_empty())
+            .context("Invalid package entry: missing 'Status' field")?;
+        let mut status_fields = status.split_whitespace();
+        let selection = status_fields.next();
+        let flag = status_fields.next();
+        let state = status_fields.next();
         anyhow::ensure!(
-            fields.len() == 3
-                && matches!(
-                    fields[0],
-                    "install" | "hold" | "deinstall" | "purge" | "unknown"
-                )
-                && fields[1] == "ok",
+            selection.is_some_and(|s| matches!(
+                s,
+                "install" | "hold" | "deinstall" | "purge" | "unknown"
+            )) && flag == Some("ok")
+                && state.is_some()
+                && status_fields.next().is_none(),
             "Invalid or broken dpkg package status: {status}"
         );
-        if fields[2] == "not-installed" {
+        let state = state.unwrap_or_default();
+        if state == "not-installed" {
             continue;
         }
-        required_control_field(paragraph, "Version")?;
-        if fields[2] == "config-files" {
+        let version = version
+            .filter(|value| !value.is_empty())
+            .context("Invalid package entry: missing 'Version' field")?;
+        if state == "config-files" {
             continue;
         }
         anyhow::ensure!(
-            fields[2] == "installed",
+            state == "installed",
             "Incomplete dpkg package state: {status}"
         );
-        required_control_field(paragraph, "Architecture")?;
-        for field in ["Package", "Version", "Architecture"] {
-            let count = paragraph
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .filter(|(key, _)| key.eq_ignore_ascii_case(field))
-                .count();
-            anyhow::ensure!(
-                count == 1,
-                "Installed dpkg entry must contain exactly one {field} field"
-            );
-        }
-        let (name, version, description, architecture) = parse_status_paragraph(paragraph)
-            .context("Installed dpkg entry lacks a package name")?;
+        let architecture = architecture
+            .filter(|value| !value.is_empty())
+            .context("Invalid package entry: missing 'Architecture' field")?;
         anyhow::ensure!(
-            !version.is_empty() && !architecture.is_empty(),
-            "Installed dpkg entry '{name}' lacks version or architecture"
-        );
-        anyhow::ensure!(
-            identities.insert((name.clone(), architecture.clone())),
+            identities.insert((name, architecture)),
             "Duplicate installed dpkg identity: {name}:{architecture}"
         );
-        let mut source_fields = paragraph.lines().filter_map(|line| {
-            line.split_once(':')
-                .filter(|(key, _)| key.eq_ignore_ascii_case("Source"))
-                .map(|(_, value)| value.trim())
-        });
-        let advisory_source = if let Some(source) = source_fields.next() {
-            anyhow::ensure!(
-                source_fields.next().is_none(),
-                "Installed dpkg entry '{name}' has duplicate Source fields"
-            );
+        let advisory_source = if let Some(source) = source {
             let (source_name, source_version) =
                 if let Some((source_name, suffix)) = source.split_once(" (") {
                     let source_version = suffix
@@ -166,7 +208,7 @@ pub(super) fn parse_security_inventory(
                         .context("Invalid dpkg Source version")?;
                     (source_name, source_version)
                 } else {
-                    (source, version.as_str())
+                    (source, version)
                 };
             anyhow::ensure!(
                 source_name.len() >= 2
@@ -177,7 +219,7 @@ pub(super) fn parse_security_inventory(
                     && !source_version.is_empty()
                     && !source_version
                         .bytes()
-                        .any(|byte| byte.is_ascii_whitespace() || byte == b')'),
+                        .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'(' | b')')),
                 "Invalid dpkg Source identity for '{name}'"
             );
             (source_name != name || source_version != version)
@@ -187,11 +229,11 @@ pub(super) fn parse_security_inventory(
         };
         packages.push(crate::package_managers::types::SecurityPackage {
             origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
-            name,
-            version,
+            name: name.to_owned(),
+            version: version.to_owned(),
             advisory_source,
             description,
-            architecture: Some(architecture),
+            architecture: Some(architecture.to_owned()),
             licenses: Vec::new(),
         });
     }
@@ -210,22 +252,67 @@ pub(super) fn status_paragraph_is_installed(paragraph: &str) -> bool {
 }
 
 pub(crate) fn installed_version_for_arch<'a>(
-    installed_map: &'a std::collections::HashMap<String, &'a str>,
+    installed_map: &AHashMap<(&str, &str), &'a str>,
     package_name: &str,
     available_arch: &str,
     host_arch: &str,
 ) -> Option<&'a str> {
-    if available_arch != host_arch && available_arch != "all" {
-        return None;
-    }
+    installed_map
+        .get(&(package_name, available_arch))
+        .copied()
+        .or_else(|| {
+            if available_arch == "all" {
+                installed_map.get(&(package_name, host_arch)).copied()
+            } else if available_arch == host_arch {
+                installed_map.get(&(package_name, "all")).copied()
+            } else {
+                None
+            }
+        })
+}
 
-    let exact_key = format!("{package_name}:{available_arch}");
-    installed_map.get(&exact_key).copied().or_else(|| {
-        (available_arch == "all")
-            .then(|| installed_map.get(&format!("{package_name}:{host_arch}")))
-            .flatten()
-            .copied()
+fn reverse_dep_matches_target(
+    current_dep_selectors: &[String],
+    current_arch: &str,
+    target_base: &str,
+    target_arch: Option<&str>,
+) -> bool {
+    let host_arch = debian_arch();
+    let effective_target_arch = target_arch.unwrap_or(host_arch);
+    current_dep_selectors.iter().any(|dep| {
+        if let Some((dep_name, dep_qual)) = dep.split_once(':') {
+            if dep_name != target_base {
+                return false;
+            }
+            if dep_qual == effective_target_arch {
+                return true;
+            }
+            return matches!(dep_qual, "any" | "native") && effective_target_arch == host_arch;
+        }
+        dep == target_base
+            && (current_arch == effective_target_arch
+                || (effective_target_arch == host_arch
+                    && (current_arch.is_empty() || current_arch == "all")))
     })
+}
+
+fn selector_matches_package(current_pkg: &str, current_arch: &str, selector: &str) -> bool {
+    if let Some((target_name, target_arch)) = selector.split_once(':') {
+        current_pkg == target_name
+            && (current_arch == target_arch
+                || (current_arch == "all" && target_arch == debian_arch()))
+    } else {
+        current_pkg == selector
+            && (current_arch.is_empty() || current_arch == debian_arch() || current_arch == "all")
+    }
+}
+
+fn status_paragraph_matches_selector(paragraph: &str, selector: &str) -> bool {
+    let Some(current_pkg) = control_field(paragraph, "Package").filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let arch = control_field(paragraph, "Architecture").unwrap_or("");
+    selector_matches_package(current_pkg, arch, selector)
 }
 
 pub(super) fn dependencies_from_status(
@@ -234,6 +321,9 @@ pub(super) fn dependencies_from_status(
 ) -> (Vec<String>, Vec<String>) {
     let mut dependencies = Vec::new();
     let mut reverse_deps = Vec::new();
+    let (target_base, target_arch) = package_name
+        .split_once(':')
+        .map_or((package_name, None), |(name, arch)| (name, Some(arch)));
 
     for paragraph in status_paragraphs(content) {
         if !status_paragraph_is_installed(paragraph) {
@@ -244,11 +334,23 @@ pub(super) fn dependencies_from_status(
         else {
             continue;
         };
-        let current_deps = status_dependency_names(paragraph, &["Depends", "Pre-Depends"]);
-        if current_pkg == package_name {
-            dependencies = current_deps;
-        } else if current_deps.iter().any(|dep| dep == package_name) {
-            reverse_deps.push(current_pkg.to_owned());
+        let current_arch = control_field(paragraph, "Architecture").unwrap_or("");
+        if selector_matches_package(current_pkg, current_arch, package_name) {
+            dependencies = status_dependency_names(paragraph, &["Depends", "Pre-Depends"]);
+        } else {
+            let current_dep_selectors =
+                status_dependency_selectors(paragraph, &["Depends", "Pre-Depends"]);
+            if reverse_dep_matches_target(
+                &current_dep_selectors,
+                current_arch,
+                target_base,
+                target_arch,
+            ) {
+                reverse_deps.push(super::DpkgPackageEntry::selector(
+                    current_pkg.to_owned(),
+                    current_arch,
+                ));
+            }
         }
     }
 
@@ -258,6 +360,15 @@ pub(super) fn dependencies_from_status(
 /// Unfold selected dependency fields before parsing names so line breaks within
 /// alternatives or version constraints cannot create spurious package names.
 pub(super) fn status_dependency_names(paragraph: &str, fields: &[&str]) -> Vec<String> {
+    parse_dependency_fields(paragraph, fields, &[':', '('])
+}
+
+/// Keep architecture qualifiers for queries that distinguish installed variants.
+pub(super) fn status_dependency_selectors(paragraph: &str, fields: &[&str]) -> Vec<String> {
+    parse_dependency_fields(paragraph, fields, &['('])
+}
+
+fn parse_dependency_fields(paragraph: &str, fields: &[&str], delimiters: &[char]) -> Vec<String> {
     let mut dependencies = Vec::new();
     let mut value = String::new();
     let mut selected = false;
@@ -270,7 +381,7 @@ pub(super) fn status_dependency_names(paragraph: &str, fields: &[&str]) -> Vec<S
             continue;
         }
         if selected {
-            append_dependency_names(&value, &mut dependencies);
+            append_dependency_selectors(&value, &mut dependencies, delimiters);
             value.clear();
         }
         selected = false;
@@ -282,19 +393,19 @@ pub(super) fn status_dependency_names(paragraph: &str, fields: &[&str]) -> Vec<S
         }
     }
     if selected {
-        append_dependency_names(&value, &mut dependencies);
+        append_dependency_selectors(&value, &mut dependencies, delimiters);
     }
     dependencies
 }
 
 /// Extract dependency package names from a `Depends:`/`Pre-Depends:` value,
-/// stripping version constraints and multi-arch qualifiers. Retaining every
+/// stripping version constraints. Retaining every
 /// alternative makes pure orphan reachability conservative without a solver.
-fn append_dependency_names(value: &str, out: &mut Vec<String>) {
+fn append_dependency_selectors(value: &str, out: &mut Vec<String>, delimiters: &[char]) {
     for dep in value.split(',') {
         for alternative in dep.split('|') {
             if let Some(dep_name) = alternative.split_whitespace().next() {
-                let dep_name = dep_name.split([':', '(']).next().unwrap_or(dep_name);
+                let dep_name = dep_name.split(delimiters).next().unwrap_or(dep_name);
                 if !dep_name.is_empty() {
                     out.push(dep_name.to_string());
                 }
@@ -312,6 +423,9 @@ fn lookup_dependencies_from_status(
     let mut seen_deps = AHashSet::new();
     let mut reverse_deps = Vec::new();
     let mut seen_reverse = AHashSet::new();
+    let (target_base, target_arch) = package_name
+        .split_once(':')
+        .map_or((package_name, None), |(name, arch)| (name, Some(arch)));
 
     for paragraph in status_paragraphs(content) {
         if !status_paragraph_is_installed(paragraph) {
@@ -322,19 +436,30 @@ fn lookup_dependencies_from_status(
         else {
             continue;
         };
-        let current_deps = status_dependency_names(paragraph, &["Depends", "Pre-Depends"]);
+        let current_arch = control_field(paragraph, "Architecture").unwrap_or("");
 
-        if current_pkg == package_name {
+        if selector_matches_package(current_pkg, current_arch, package_name) {
             found_target = true;
-            for dep in current_deps {
+            for dep in status_dependency_names(paragraph, &["Depends", "Pre-Depends"]) {
                 if seen_deps.insert(dep.clone()) {
                     dependencies.push(dep);
                 }
             }
-        } else if current_deps.iter().any(|dep| dep == package_name)
-            && seen_reverse.insert(current_pkg.to_string())
-        {
-            reverse_deps.push(current_pkg.to_string());
+        } else {
+            let current_dep_selectors =
+                status_dependency_selectors(paragraph, &["Depends", "Pre-Depends"]);
+            if reverse_dep_matches_target(
+                &current_dep_selectors,
+                current_arch,
+                target_base,
+                target_arch,
+            ) {
+                let current_selector =
+                    super::DpkgPackageEntry::selector(current_pkg.to_owned(), current_arch);
+                if seen_reverse.insert(current_selector.clone()) {
+                    reverse_deps.push(current_selector);
+                }
+            }
         }
     }
 
@@ -403,7 +528,7 @@ pub(super) fn installed_version_from_status(content: &str, package_name: &str) -
     status_paragraphs(content)
         .filter(|paragraph| status_paragraph_is_installed(paragraph))
         .find_map(|paragraph| {
-            if control_field(paragraph, "Package")? != package_name {
+            if !status_paragraph_matches_selector(paragraph, package_name) {
                 return None;
             }
             control_field(paragraph, "Version").map(str::to_owned)
@@ -432,19 +557,27 @@ pub(super) fn read_auto_installed_names(path: &Path) -> Result<AHashSet<String>>
 pub(super) fn auto_installed_names_from_extended_states(content: &str) -> AHashSet<String> {
     let mut auto_installed = AHashSet::new();
     for paragraph in status_paragraphs(content) {
-        let field = |name: &str| {
-            paragraph.lines().find_map(|line| {
-                line.split_once(':')
-                    .filter(|(key, _)| *key == name)
-                    .map(|(_, value)| value.trim())
-            })
-        };
-        if let Some(name) = field("Package").filter(|name| !name.is_empty())
-            && field("Auto-Installed") == Some("1")
-        {
+        let mut name = None;
+        let mut arch = None;
+        let mut auto = false;
+        for line in paragraph.lines() {
+            if line.starts_with([' ', '\t']) {
+                continue;
+            }
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("Package") {
+                name = Some(value.trim());
+            } else if key.eq_ignore_ascii_case("Auto-Installed") {
+                auto = value.trim() == "1";
+            } else if key.eq_ignore_ascii_case("Architecture") {
+                arch = Some(value.trim());
+            }
+        }
+        if auto && let Some(name) = name.filter(|name| !name.is_empty()) {
             auto_installed.insert(
-                field("Architecture")
-                    .filter(|arch| !arch.is_empty())
+                arch.filter(|arch| !arch.is_empty())
                     .map_or_else(|| name.to_owned(), |arch| format!("{name}:{arch}")),
             );
         }
@@ -499,17 +632,18 @@ fn list_orphans_from_status() -> Result<Vec<String>> {
     // Get all installed packages with their auto-install status
     let installed = super::list_installed_fast()?;
 
-    // Split into auto-installed and manually-installed
+    // Split into auto-installed and manually-installed while preserving
+    // foreign architecture selectors (name:arch).
     let auto_installed: AHashSet<String> = installed
         .iter()
         .filter(|p| !p.is_explicit)
-        .map(|p| p.name.clone())
+        .map(|p| super::DpkgPackageEntry::selector(p.name.clone(), &p.architecture))
         .collect();
 
     let manual_packages: Vec<String> = installed
         .iter()
         .filter(|p| p.is_explicit)
-        .map(|p| p.name.clone())
+        .map(|p| super::DpkgPackageEntry::selector(p.name.clone(), &p.architecture))
         .collect();
 
     // Build the set of all packages required (directly or transitively) by manual packages
@@ -535,16 +669,17 @@ fn list_orphans_from_status() -> Result<Vec<String>> {
     }
 
     // Orphans are auto-installed packages that are NOT required by any manual package
-    let orphans: Vec<String> = auto_installed
+    let mut orphans: Vec<String> = auto_installed
         .into_iter()
         .filter(|pkg| !required_set.contains(pkg))
         .collect();
+    orphans.sort();
 
     Ok(orphans)
 }
 
 /// Build a dependency map from all installed packages
-/// Returns `HashMap<package_name, Vec<dependency_names>>`
+/// Returns `HashMap<package_selector, Vec<dependency_selectors>>`
 #[cfg(any(test, not(feature = "debian")))]
 pub(super) fn build_dependency_map() -> Result<HashMap<String, Vec<String>>> {
     let status_path = Path::new("/var/lib/dpkg/status");
@@ -560,16 +695,47 @@ pub(super) fn build_dependency_map() -> Result<HashMap<String, Vec<String>>> {
 pub(super) fn dependency_map_from_status(content: &str) -> HashMap<String, Vec<String>> {
     let mut dep_map = HashMap::new();
     let mut providers: HashMap<String, Vec<String>> = HashMap::new();
+    let host_arch = debian_arch();
     for paragraph in status_paragraphs(content).filter(|p| status_paragraph_is_installed(p)) {
         let Some(name) = control_field(paragraph, "Package").filter(|s| !s.is_empty()) else {
             continue;
         };
+        let arch = control_field(paragraph, "Architecture").unwrap_or("");
+        let selector = super::DpkgPackageEntry::selector(name.to_owned(), arch);
         for provided in status_dependency_names(paragraph, &["Provides"]) {
-            providers.entry(provided).or_default().push(name.to_owned());
+            let provided_selector = super::DpkgPackageEntry::selector(provided.clone(), arch);
+            providers
+                .entry(provided_selector)
+                .or_default()
+                .push(selector.clone());
+            if arch != host_arch && arch != "all" && !arch.is_empty() {
+                providers
+                    .entry(provided)
+                    .or_default()
+                    .push(selector.clone());
+            }
         }
-        let deps = status_dependency_names(paragraph, &["Depends", "Pre-Depends", "Recommends"]);
-        if !deps.is_empty() {
-            dep_map.insert(name.to_owned(), deps);
+        let raw_deps =
+            status_dependency_selectors(paragraph, &["Depends", "Pre-Depends", "Recommends"]);
+        if !raw_deps.is_empty() {
+            let mut deps = Vec::with_capacity(raw_deps.len());
+            for dep in raw_deps {
+                if let Some((dep_name, dep_arch)) = dep.split_once(':') {
+                    if dep_arch == "any" || dep_arch == "native" || dep_arch == host_arch {
+                        deps.push(dep_name.to_owned());
+                    } else {
+                        deps.push(dep);
+                    }
+                } else if !arch.is_empty() && arch != host_arch && arch != "all" {
+                    // A foreign-architecture package can be satisfied by its same-arch
+                    // library or an Architecture: all package (registered under bare name).
+                    deps.push(format!("{dep}:{arch}"));
+                    deps.push(dep);
+                } else {
+                    deps.push(dep);
+                }
+            }
+            dep_map.insert(selector, deps);
         }
     }
     for deps in dep_map.values_mut() {

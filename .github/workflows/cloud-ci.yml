@@ -16,6 +16,7 @@ on:
         description: Active dedicated rollout-lock run ID (runtime-probe only)
         type: string
         default: ""
+  # zizmor: ignore[dangerous-triggers] -- restricted to omg-cli/omg main push workflow_run and checks out github.workflow_sha
   workflow_run:
     workflows: [Security Audit]
     types: [completed]
@@ -77,7 +78,7 @@ jobs:
     steps:
       - name: Validate immutable controller and candidate identities
         shell: bash
-        run: |
+        run: | # zizmor: ignore[github-env] -- writes only trusted RUNNER_TEMP and GITHUB_RUN_* values
           set -euo pipefail
           [[ "$CONTROLLER_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
@@ -91,7 +92,7 @@ jobs:
           persist-credentials: false
       - name: Verify trusted checkout and dedicated Bun
         shell: bash
-        run: |
+        run: | # zizmor: ignore[github-env] -- appends only SHA-256-verified RUNNER_TEMP bun directory
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CONTROLLER_SHA"
           if [ "$PROBE_TASK" = runtime-probe ]; then
@@ -245,7 +246,7 @@ jobs:
           persist-credentials: false
       - name: Install verified Bun
         shell: bash
-        run: |
+        run: | # zizmor: ignore[github-env] -- appends only SHA-256-verified RUNNER_TEMP bun directory
           set -euo pipefail
           tools="$RUNNER_TEMP/omg-bun-1.4.4"
           mkdir -m 700 -p "$tools"
@@ -308,7 +309,7 @@ jobs:
           persist-credentials: false
       - name: Install verified Bun
         shell: bash
-        run: |
+        run: | # zizmor: ignore[github-env] -- appends only SHA-256-verified RUNNER_TEMP bun directory
           set -euo pipefail
           tools="$RUNNER_TEMP/omg-bun-1.4.4"
           mkdir -m 700 -p "$tools"

@@ -85,8 +85,8 @@ impl RepositoryPaths {
     pub(super) fn add_effective_paths(&mut self, config: &str) -> Result<()> {
         let option = |key: &str| {
             let mut values = config.lines().filter_map(|line| {
-                let (name, value) = line.split_once(" = ")?;
-                (name == key).then_some(value.trim())
+                let (name, value) = line.split_once('=')?;
+                (name.trim() == key).then_some(value.trim())
             });
             let value = values.next();
             ensure!(values.next().is_none(), "Duplicate DNF option {key}");
@@ -145,7 +145,7 @@ impl RepositoryPaths {
             snapshot.file(path.clone())?;
         }
         for path in &self.configuration {
-            snapshot.directory(path, Snapshot::file)?;
+            snapshot.walk_directory(path)?;
         }
         Ok(snapshot)
     }
@@ -158,7 +158,8 @@ impl RepositoryPaths {
         let mut snapshot = self.configuration_snapshot()?;
         for path in &self.caches {
             snapshot.directory(path, |snapshot, repo| {
-                snapshot.directory(&repo.join("repodata"), Snapshot::file)?;
+                snapshot.walk_directory(&repo.join("repodata"))?;
+                snapshot.walk_directory(&repo.join("solv"))?;
                 snapshot.file(repo.join("attrs/expired"))
             })?;
         }
@@ -170,6 +171,7 @@ impl RepositoryPaths {
 struct Snapshot {
     stamps: Stamps,
     visited: usize,
+    visited_dirs: BTreeSet<(u64, u64)>,
 }
 
 impl Snapshot {
@@ -189,13 +191,49 @@ impl Snapshot {
         Ok(())
     }
 
+    fn read_sorted_entries(&mut self, path: &Path) -> Result<Option<Vec<PathBuf>>> {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot observe {}", path.display()));
+            }
+        };
+        let mut children = Vec::new();
+        for entry in entries {
+            self.visited += 1;
+            ensure!(
+                self.visited <= MAX_INPUTS,
+                "DNF catalog observation exceeds its input limit"
+            );
+            children.push(entry?.path());
+        }
+        children.sort();
+        Ok(Some(children))
+    }
+
     fn directory(
         &mut self,
         path: &Path,
         mut visit: impl FnMut(&mut Self, PathBuf) -> Result<()>,
     ) -> Result<()> {
-        let entries = match fs::read_dir(path) {
-            Ok(entries) => entries,
+        let Some(children) = self.read_sorted_entries(path)? else {
+            return Ok(());
+        };
+        for child in children {
+            visit(self, child)?;
+        }
+        Ok(())
+    }
+
+    fn walk_directory(&mut self, path: &Path) -> Result<()> {
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Ok(_) => return Ok(()),
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
             {
@@ -205,13 +243,35 @@ impl Snapshot {
                 return Err(error).with_context(|| format!("Cannot observe {}", path.display()));
             }
         };
-        for entry in entries {
-            self.visited += 1;
-            ensure!(
-                self.visited <= MAX_INPUTS,
-                "DNF catalog observation exceeds its input limit"
-            );
-            visit(self, entry?.path())?;
+        self.walk_directory_with_metadata(path, &metadata)
+    }
+
+    fn walk_directory_with_metadata(&mut self, path: &Path, metadata: &fs::Metadata) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if !self.visited_dirs.insert((metadata.dev(), metadata.ino())) {
+            return Ok(());
+        }
+        let Some(children) = self.read_sorted_entries(path)? else {
+            return Ok(());
+        };
+        for child in children {
+            match fs::metadata(&child) {
+                Ok(child_meta) if child_meta.is_file() => {
+                    self.stamps
+                        .insert(child, FileIdentity::from_metadata(&child_meta));
+                }
+                Ok(child_meta) if child_meta.is_dir() => {
+                    self.walk_directory_with_metadata(&child, &child_meta)?;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Cannot observe {}", child.display()));
+                }
+            }
         }
         Ok(())
     }
@@ -344,6 +404,68 @@ mod tests {
         assert!(!baseline.is_current()?);
         let baseline = current()?;
         fs::write(system_data.join("repomd.xml"), b"system metadata revision")?;
+        assert!(!baseline.is_current()?);
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_observation_tracks_nested_inputs_and_breaks_symlink_cycles() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let repos = root.path().join("repos.d");
+        let nested_repos = repos.join("nested");
+        let vars = root.path().join("vars");
+        let cache = root.path().join("cache");
+        let system = root.path().join("system-cache");
+        let repodata_nested = cache.join("fixture-feed/repodata/nested");
+        let solv_nested = cache.join("fixture-feed/solv/nested");
+        let packages_nested = cache.join("fixture-feed/packages/nested");
+        for path in [
+            &nested_repos,
+            &vars,
+            &repodata_nested,
+            &solv_nested,
+            &packages_nested,
+            &system,
+        ] {
+            fs::create_dir_all(path)?;
+        }
+        std::os::unix::fs::symlink(&repos, nested_repos.join("loop"))?;
+        std::os::unix::fs::symlink(
+            cache.join("fixture-feed/repodata"),
+            repodata_nested.join("loop"),
+        )?;
+
+        let paths = || -> Result<RepositoryPaths> {
+            let mut paths = RepositoryPaths {
+                files: BTreeSet::new(),
+                configuration: BTreeSet::new(),
+                caches: BTreeSet::new(),
+                cache_only: false,
+            };
+            paths.add_effective_paths(&format!(
+                "config_file_path = {MAIN_CONFIG}\ninstallroot = /\nreposdir = {}\nvarsdir = {}\ncachedir = {}\nsystem_cachedir = {}\n",
+                repos.display(),
+                vars.display(),
+                cache.display(),
+                system.display(),
+            ))?;
+            Ok(paths)
+        };
+        let current = || PackageCatalog::new(Arc::new(Installed), paths()?, None);
+
+        let baseline = current()?;
+        fs::write(packages_nested.join("downloaded.rpm"), b"inert")?;
+        assert!(baseline.is_current()?);
+
+        fs::write(nested_repos.join("dropin.repo"), b"[nested]")?;
+        assert!(!baseline.is_current()?);
+
+        let baseline = current()?;
+        fs::write(repodata_nested.join("extra.xml"), b"metadata")?;
+        assert!(!baseline.is_current()?);
+
+        let baseline = current()?;
+        fs::write(solv_nested.join("extra.solv"), b"solv")?;
         assert!(!baseline.is_current()?);
         Ok(())
     }

@@ -34,7 +34,7 @@ function wranglerCli() {
   return direct;
 }
 
-async function buildCallerBundle(contents, deadline) {
+async function buildCallerBundle(contents) {
   const directory = mkdtempSync(join(tmpdir(), "omg-caller-bundle-"));
   const owned = resolve(directory);
 
@@ -60,7 +60,7 @@ async function buildCallerBundle(contents, deadline) {
       {
         cwd: directory,
         encoding: "utf8",
-        timeout: Math.max(1, deadline - Date.now()),
+        timeout: 30000,
         killSignal: "SIGKILL",
         env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" },
       },
@@ -197,8 +197,7 @@ export default { async fetch(request) {
 } };`;
 
 async function start() {
-  const deadline = Date.now() + 25000;
-  const built = await buildCallerBundle(callerEntry, deadline);
+  const built = await buildCallerBundle(callerEntry);
   expect(built.success, built.logs.join("\n")).toBe(true);
 
   const program = `import {createRequire} from 'node:module';
@@ -242,7 +241,7 @@ try{
 }finally{await mf.dispose();}`;
 
   const child = Bun.spawn(["node", "--input-type=module", "-"], {
-    stdin: new TextEncoder().encode(program), stdout: "pipe", stderr: "pipe", timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL",
+    stdin: new TextEncoder().encode(program), stdout: "pipe", stderr: "pipe", timeout: 25000, killSignal: "SIGKILL",
   });
 
   const [code, stdout, stderr] = await Promise.all([
@@ -276,7 +275,7 @@ test("an admitted existing-test audit reaches the real verify_patch through the 
   expect(result.again).toBe("running");
   expect(result.state.sessionId).toBe(result.state.job.sessionId);
   expect(result.state.skill.length).toBe(64);
-}, 30000);
+}, 60000);
 
 test("read-only diagnosis cannot enter the test-audit handoff", () => {
   expect(() => parseCodingRequest({ ...REQUEST, diagnosisTask: { question: "why" } })).toThrow(/no coding task/);

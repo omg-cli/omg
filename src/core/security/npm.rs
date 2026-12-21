@@ -35,6 +35,8 @@ impl NpmSpec {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NpmPackage {
+    optional: bool,
+    required_by: Vec<std::sync::Arc<str>>,
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) resolved: String,
@@ -81,6 +83,7 @@ impl NpmLock {
                 let name = filename
                     .to_str()
                     .context("Installed npm path is not UTF-8")?;
+                ensure!(!name.contains('\\'), "Invalid installed npm path component");
                 if !scope && matches!(name, ".bin" | ".package-lock.json") {
                     continue;
                 }
@@ -103,10 +106,12 @@ impl NpmLock {
                     .get(&relative)
                     .context("Installed npm package was not reviewed")?;
                 let bytes = read_metadata(&path.join("package.json"), 1024 * 1024)?;
-                let package: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let package = super::project_lock::parse_unique_json_object(&bytes)?;
                 ensure!(
-                    package["name"].as_str() == Some(expected.name.as_str())
-                        && package["version"].as_str() == Some(expected.version.as_str()),
+                    package.get("name").and_then(serde_json::Value::as_str)
+                        == Some(expected.name.as_str())
+                        && package.get("version").and_then(serde_json::Value::as_str)
+                            == Some(expected.version.as_str()),
                     "Installed npm identity differs from the reviewed version"
                 );
                 seen.insert(relative);
@@ -128,11 +133,27 @@ impl NpmLock {
             seen.contains(&format!("node_modules/{}", requested.name)),
             "The requested npm package was not installed"
         );
+        for (path, package) in &self.packages {
+            if seen.contains(path) {
+                continue;
+            }
+            ensure!(
+                package.optional
+                    && package
+                        .required_by
+                        .iter()
+                        .all(|parent| !seen.contains(parent.as_ref())),
+                "Required npm package was not installed at {path}"
+            );
+        }
         Ok(())
     }
 
     pub(crate) fn parse(bytes: &[u8], requested: &NpmSpec) -> Result<Self> {
-        ensure!(bytes.len() <= 16 * 1024 * 1024, "npm lock exceeds 16 MiB");
+        ensure!(
+            bytes.len() <= super::project_lock::MAX_METADATA_BYTES,
+            "npm lock exceeds 16 MiB"
+        );
         let lock: RawLock = serde_json::from_slice(bytes).context("Invalid npm lock")?;
         ensure!(
             lock.lockfile_version == 3,
@@ -232,6 +253,8 @@ impl NpmLock {
             packages.insert(
                 path.clone(),
                 NpmPackage {
+                    optional: entry.optional,
+                    required_by: Vec::new(),
                     name: name.into(),
                     version: version.into(),
                     resolved: resolved.into(),
@@ -240,6 +263,7 @@ impl NpmLock {
             );
         }
         for (path, entry) in &lock.packages {
+            let dependent = std::sync::Arc::<str>::from(path.as_str());
             for dependency in entry
                 .dependencies
                 .keys()
@@ -256,7 +280,13 @@ impl NpmLock {
                     } else {
                         format!("{parent}/node_modules/{dependency}")
                     };
-                    if packages.contains_key(&candidate) {
+                    if let Some(target) = packages.get_mut(&candidate) {
+                        // npm marks the whole optional subtree optional. Its installed
+                        // members still need their own non-optional dependencies.
+                        if target.optional && !entry.optional_dependencies.contains_key(dependency)
+                        {
+                            target.required_by.push(std::sync::Arc::clone(&dependent));
+                        }
                         break;
                     }
                     ensure!(!parent.is_empty(), "npm lock omits a resolved dependency");
@@ -317,8 +347,13 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
         let relative = path
             .strip_prefix(&root)?
             .to_str()
-            .context("npm implementation path is not UTF-8")?
-            .replace('\\', "/");
+            .context("npm implementation path is not UTF-8")?;
+        #[cfg(unix)]
+        ensure!(
+            !relative.contains('\\'),
+            "npm implementation path contains a backslash"
+        );
+        let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
         let target = path.canonicalize()?;
         ensure!(
             target.starts_with(&root),
@@ -464,7 +499,7 @@ fn exact_version(version: &str) -> Result<()> {
     Ok(())
 }
 
-fn registry_name(name: &str) -> bool {
+pub(crate) fn registry_name(name: &str) -> bool {
     let part = |value: &str| {
         !value.is_empty()
             && !value.starts_with(['.', '_', '-'])
@@ -481,10 +516,93 @@ fn registry_name(name: &str) -> bool {
         }
 }
 
+/// Project locks can contain private registries and workspace links alongside
+/// public dependencies. Only submit identities bound to a public tarball.
+#[cfg(test)]
+pub(crate) fn project_coordinates(bytes: &[u8]) -> Result<(ProjectCoordinates, bool)> {
+    project_coordinates_with_workspaces(bytes, &BTreeMap::new())
+}
+
+pub(crate) fn project_coordinates_with_workspaces(
+    bytes: &[u8],
+    local_workspaces: &BTreeMap<String, String>,
+) -> Result<(ProjectCoordinates, bool)> {
+    ensure!(
+        bytes.len() <= super::project_lock::MAX_METADATA_BYTES,
+        "npm lock exceeds its byte limit"
+    );
+    let mut public = std::collections::BTreeSet::new();
+    let Ok(lock) = serde_json::from_slice::<RawLock>(bytes) else {
+        return Ok((public, true));
+    };
+    if !matches!(lock.lockfile_version, 2 | 3) {
+        return Ok((public, true));
+    }
+    let mut incomplete = !lock.packages.contains_key("");
+    for (path, entry) in &lock.packages {
+        if path.is_empty() {
+            continue;
+        }
+        if !entry.link
+            && entry.resolved.is_none()
+            && entry.integrity.is_none()
+            && local_workspaces
+                .get(path)
+                .is_some_and(|declared| entry.name.as_deref().is_none_or(|name| name == declared))
+        {
+            continue;
+        }
+        let Some(relative) = path.strip_prefix("node_modules/") else {
+            incomplete = true;
+            continue;
+        };
+        if entry.link
+            && let Some(target_path) = entry.resolved.as_deref()
+            && lock.packages.contains_key(target_path)
+            && local_workspaces
+                .get(target_path)
+                .is_some_and(|declared| declared == relative)
+        {
+            continue;
+        }
+        let installed = relative.rsplit("/node_modules/").next().unwrap_or_default();
+        let name = entry.name.as_deref().unwrap_or(installed);
+        let version = entry.version.as_deref().unwrap_or_default();
+        let basename = name.rsplit('/').next().unwrap_or_default();
+        if entry.link
+            || !relative.split("/node_modules/").all(registry_name)
+            || !registry_name(name)
+            || version.len() > 128
+            || exact_version(version).is_err()
+            || !entry
+                .integrity
+                .as_deref()
+                .is_some_and(super::project_lock::valid_integrity)
+            || entry.resolved.as_deref()
+                != Some(
+                    format!("https://registry.npmjs.org/{name}/-/{basename}-{version}.tgz")
+                        .as_str(),
+                )
+        {
+            incomplete = true;
+            continue;
+        }
+        public.insert((name.to_owned(), version.to_owned()));
+        ensure!(
+            public.len() < 4096,
+            "Project exceeds the dependency review limit"
+        );
+    }
+    Ok((public, incomplete))
+}
+
+type ProjectCoordinates = std::collections::BTreeSet<(String, String)>;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawLock {
     lockfile_version: u32,
+    #[serde(deserialize_with = "super::project_lock::unique_map")]
     packages: BTreeMap<String, RawPackage>,
 }
 
@@ -498,8 +616,10 @@ struct RawPackage {
     #[serde(default)]
     link: bool,
     #[serde(default)]
+    optional: bool,
+    #[serde(default, deserialize_with = "super::project_lock::unique_map")]
     dependencies: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::project_lock::unique_map")]
     optional_dependencies: BTreeMap<String, String>,
 }
 
@@ -543,9 +663,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         manager_tree(root);
+        let imported = root.join("lib/node_modules/npm/lib/cli.js");
+        std::fs::hard_link(&imported, imported.with_file_name("alias.js")).unwrap();
         let original = manager_identity(root).unwrap();
         assert_eq!(original["bin/node"], hex::encode(Sha256::digest(b"node")));
-        let imported = root.join("lib/node_modules/npm/lib/cli.js");
         std::fs::write(&imported, b"module.exports = 2;\n").unwrap();
         assert_ne!(manager_identity(root).unwrap(), original);
         std::fs::write(&imported, b"module.exports = 1;\n").unwrap();
@@ -555,7 +676,14 @@ mod tests {
             br#"{"version":"11.16.0"}"#,
         )
         .unwrap();
-        assert_ne!(manager_identity(root).unwrap(), original);
+        let before = manager_identity(root).unwrap();
+        assert_ne!(before, original);
+        std::fs::remove_file(root.join("bin/npm")).unwrap();
+        std::os::unix::fs::symlink("../lib/node_modules/npm/lib/alias.js", root.join("bin/npm"))
+            .unwrap();
+        let after = manager_identity(root).unwrap();
+        assert_eq!(before["bin/npm"], after["bin/npm"]);
+        assert_ne!(before["link:bin/npm"], after["link:bin/npm"]);
     }
 
     #[cfg(unix)]
@@ -627,10 +755,37 @@ mod tests {
             }
         });
         document["packages"]["node_modules/app"]["dependencies"] =
-            json!({"@scope/dep":"2.3.4-beta.1","optional-dep":"4.5.6"});
-        document["packages"]["node_modules/app/node_modules/@scope/dep"]["dependencies"] =
+            json!({"@scope/dep":"2.3.4-beta.1"});
+        document["packages"]["node_modules/app/node_modules/@scope/dep"]["optionalDependencies"] =
             json!({"optional-dep":"4.5.6"});
+        document["packages"]["node_modules/optional-dep"]["optional"] = json!(true);
         document
+    }
+
+    #[test]
+    fn project_review_excludes_private_and_linked_entries_without_losing_public_dependencies()
+    -> Result<()> {
+        let mut document = lock();
+        let (clean, unknown) = project_coordinates(&serde_json::to_vec(&document)?)?;
+        assert_eq!(clean.len(), 3);
+        assert!(clean.contains(&("@scope/dep".to_owned(), "2.3.4-beta.1".to_owned())));
+        assert!(!unknown);
+        document["packages"]["node_modules/private"] =
+            json!({"version":"1.0.0","resolved":"https://registry.internal/private.tgz"});
+        document["packages"]["node_modules/link"] = json!({"link":true,"resolved":"../workspace"});
+        let (mixed, unknown) = project_coordinates(&serde_json::to_vec(&document)?)?;
+        assert!(unknown);
+        assert_eq!(clean, mixed);
+
+        // Oversized project lock must be rejected before parsing.
+        let oversized = vec![b' '; crate::core::security::project_lock::MAX_METADATA_BYTES + 1];
+        assert!(project_coordinates(&oversized).is_err());
+
+        // Duplicate JSON keys in packages/dependencies must fail closed (RFC 8259 §4, CWE-436).
+        let dup_packages = br#"{"lockfileVersion":3,"packages":{"":{},"node_modules/a":{"version":"1.0.0"},"node_modules/a":{"version":"2.0.0"}}}"#;
+        assert!(project_coordinates(dup_packages)?.1);
+        assert!(NpmLock::parse(dup_packages, &spec()).is_err());
+        Ok(())
     }
 
     #[test]
@@ -687,7 +842,7 @@ mod tests {
         );
         assert_eq!(reviewed.sha256.len(), 64);
         let mut changed = lock();
-        changed["packages"]["node_modules/optional-dep"]["optional"] = json!(true);
+        changed["packages"]["node_modules/optional-dep"]["optional"] = json!(false);
         assert_ne!(
             NpmLock::parse(&serde_json::to_vec(&changed)?, &spec())?.sha256,
             reviewed.sha256
@@ -741,16 +896,16 @@ mod tests {
 
     #[test]
     fn lock_requires_the_requested_root_and_complete_bounded_inventory() -> Result<()> {
-        for pointer in [
-            "/packages/",
-            "/packages/node_modules~1app",
-            "/packages/node_modules~1optional-dep/integrity",
-        ] {
+        for path in ["", "node_modules/app", "node_modules/optional-dep"] {
             let mut document = lock();
-            *document.pointer_mut(pointer).unwrap() = Value::Null;
+            document["packages"]
+                .as_object_mut()
+                .unwrap()
+                .remove(path)
+                .unwrap();
             assert!(
                 NpmLock::parse(&serde_json::to_vec(&document)?, &spec()).is_err(),
-                "{pointer}"
+                "missing lock entry {path:?}"
             );
         }
         let mut document = lock();
@@ -759,7 +914,9 @@ mod tests {
         let mut requested = spec();
         requested.version = Some("1.0.1".into());
         assert!(NpmLock::parse(&serde_json::to_vec(&lock())?, &requested).is_err());
-        assert!(NpmLock::parse(&vec![b' '; 16 * 1024 * 1024 + 1], &spec()).is_err());
+        let mut bytes = serde_json::to_vec(&lock())?;
+        bytes.resize(16 * 1024 * 1024 + 1, b' ');
+        assert!(NpmLock::parse(&bytes, &spec()).is_err());
         let mut missing = lock();
         missing["packages"]["node_modules/app"]["dependencies"]["unresolved"] = json!("1.0.0");
         assert!(NpmLock::parse(&serde_json::to_vec(&missing)?, &spec()).is_err());
@@ -777,6 +934,60 @@ mod tests {
             std::fs::write(directory.join("package.json"), bytes)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn materialized_tree_allows_only_optional_packages_to_be_absent() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let reviewed = NpmLock::parse(&serde_json::to_vec(&lock())?, &spec())?;
+        materialize_fixture(staging.path(), &reviewed)?;
+        std::fs::remove_dir_all(staging.path().join("node_modules/optional-dep"))?;
+        reviewed.verify_installed(staging.path(), &spec())?;
+        let nested = "node_modules/app/node_modules/@scope/dep";
+        std::fs::remove_dir_all(staging.path().join(nested))?;
+        let error = reviewed
+            .verify_installed(staging.path(), &spec())
+            .unwrap_err();
+        assert!(error.to_string().contains(nested));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn literal_backslashes_cannot_substitute_for_nested_packages() -> Result<()> {
+        let reviewed = NpmLock::parse(&serde_json::to_vec(&lock())?, &spec())?;
+        let staging = tempfile::tempdir()?;
+        materialize_fixture(staging.path(), &reviewed)?;
+        std::fs::rename(
+            staging
+                .path()
+                .join("node_modules/app/node_modules/@scope/dep"),
+            staging
+                .path()
+                .join(r"node_modules/app\node_modules\@scope\dep"),
+        )?;
+        assert!(reviewed.verify_installed(staging.path(), &spec()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn installed_optional_parent_still_requires_its_dependencies() -> Result<()> {
+        let mut document = lock();
+        let child = "node_modules/child";
+        document["packages"][child] = package("child", "1.2.3");
+        document["packages"][child]["optional"] = json!(true);
+        document["packages"]["node_modules/optional-dep"]["dependencies"] =
+            json!({"child": "1.2.3"});
+        let reviewed = NpmLock::parse(&serde_json::to_vec(&document)?, &spec())?;
+        let staging = tempfile::tempdir()?;
+        materialize_fixture(staging.path(), &reviewed)?;
+        std::fs::remove_dir_all(staging.path().join(child))?;
+        let error = reviewed
+            .verify_installed(staging.path(), &spec())
+            .unwrap_err();
+        assert!(error.to_string().contains(child));
+        std::fs::remove_dir_all(staging.path().join("node_modules/optional-dep"))?;
+        reviewed.verify_installed(staging.path(), &spec())
     }
 
     #[test]

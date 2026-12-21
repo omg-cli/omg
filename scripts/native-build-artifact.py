@@ -327,7 +327,7 @@ def select_native_artifact(repository, run, expected_run, distro, listing, famil
 
 def find_native_artifact(root, distro, context, event, timeout=1500):
     require(distro in FEATURES, 'unsupported native owner')
-    repository, head, event_name, expected_run = native_lookup_context(root, context, event)
+    repository, _, _, expected_run = native_lookup_context(root, context, event)
     run_id = context['GITHUB_RUN_ID']
     attempt = context['GITHUB_RUN_ATTEMPT']
     require(all(re.fullmatch(r'[1-9][0-9]*', value) for value in (run_id, attempt)),
@@ -348,6 +348,8 @@ def find_native_artifact(root, distro, context, event, timeout=1500):
             listing = read_native_artifact_listing(repository, selected_id, deadline=deadline)
             selected = select_native_artifact(repository, run, expected_run, distro, listing)
             if selected is not None:
+                if time.monotonic() >= deadline:
+                    break
                 artifact, producer_attempt = selected
                 return artifact, run, expected_run, producer_attempt
             if run.get('status') == 'completed':

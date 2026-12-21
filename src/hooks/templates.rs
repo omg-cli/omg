@@ -23,30 +23,59 @@ fi
 
 zmodload zsh/datetime
 
-_omg_reset_path() {
-  local _omg_path=":$PATH:" _omg_owned _omg_virtual_path="" _omg_venv_path="${VIRTUAL_ENV:-}/bin"
-  if [[ -n "${VIRTUAL_ENV:-}" && -n "${_OLD_VIRTUAL_PATH+x}" ]]; then
-    _omg_virtual_path=":$_OLD_VIRTUAL_PATH:"
+_omg_filter_path() {
+  local _omg_in="$1" _omg_out="" _omg_seg _omg_owned _omg_skip _omg_first=1 _omg_has_more
+  shift
+  if [[ -z "$_omg_in" ]]; then
+    REPLY=""
+    return 0
   fi
-  for _omg_owned in "${_OMG_PATH_ADDITIONS[@]}"; do
-    [[ -n "$_omg_owned" ]] && _omg_path=${_omg_path/":$_omg_owned:"/:}
-    if [[ -n "$_omg_owned" && -n "$_omg_virtual_path" ]]; then
-      _omg_virtual_path=${_omg_virtual_path/":$_omg_owned:"/:}
+  local _omg_rem="$_omg_in"
+  while :; do
+    if [[ "$_omg_rem" == *:* ]]; then
+      _omg_seg=${_omg_rem%%:*}
+      _omg_rem=${_omg_rem#*:}
+      _omg_has_more=1
+    else
+      _omg_seg=$_omg_rem
+      _omg_has_more=0
     fi
+    _omg_skip=0
+    for _omg_owned in "$@"; do
+      if [[ -n "$_omg_owned" && "$_omg_seg" == "$_omg_owned" ]]; then
+        _omg_skip=1
+        break
+      fi
+    done
+    if (( ! _omg_skip )); then
+      if (( _omg_first )); then
+        _omg_out=$_omg_seg
+        _omg_first=0
+      else
+        _omg_out="${_omg_out}:${_omg_seg}"
+      fi
+    fi
+    (( _omg_has_more )) || break
   done
-  if [[ -n "$_omg_virtual_path" ]]; then
-    _OLD_VIRTUAL_PATH=${_omg_virtual_path#:}
-    _OLD_VIRTUAL_PATH=${_OLD_VIRTUAL_PATH%:}
+  REPLY=$_omg_out
+}
+
+_omg_reset_path() {
+  local REPLY _omg_before _omg_venv_path="${VIRTUAL_ENV:-}/bin"
+  _omg_filter_path "$PATH" ${_OMG_PATH_ADDITIONS[@]+"${_OMG_PATH_ADDITIONS[@]}"}
+  _OMG_PATH_BASE=$REPLY
+  if [[ -n "${VIRTUAL_ENV:-}" && -n "${_OLD_VIRTUAL_PATH+x}" ]]; then
+    _omg_filter_path "$_OLD_VIRTUAL_PATH" ${_OMG_PATH_ADDITIONS[@]+"${_OMG_PATH_ADDITIONS[@]}"}
+    _OLD_VIRTUAL_PATH=$REPLY
   fi
-  _OMG_PATH_BASE=${_omg_path#:}
-  _OMG_PATH_BASE=${_OMG_PATH_BASE%:}
   _OMG_PATH_PREFIX=
-  if [[ -n "${VIRTUAL_ENV:-}" && ":$_OMG_PATH_BASE:" == *":$_omg_venv_path:"* ]]; then
-    _OMG_PATH_PREFIX=$_omg_venv_path
-    _omg_path=":$_OMG_PATH_BASE:"
-    _omg_path=${_omg_path/":$_omg_venv_path:"/:}
-    _OMG_PATH_BASE=${_omg_path#:}
-    _OMG_PATH_BASE=${_OMG_PATH_BASE%:}
+  if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+    _omg_before=$_OMG_PATH_BASE
+    _omg_filter_path "$_OMG_PATH_BASE" "$_omg_venv_path"
+    if [[ "$REPLY" != "$_omg_before" ]]; then
+      _OMG_PATH_PREFIX=$_omg_venv_path
+      _OMG_PATH_BASE=$REPLY
+    fi
   fi
   unset _OMG_PATH_ADDITIONS
   export PATH="${_OMG_PATH_PREFIX:+${_OMG_PATH_PREFIX}${_OMG_PATH_BASE:+:}}$_OMG_PATH_BASE"
@@ -86,9 +115,11 @@ _omg_status_file_valid() {
   [[ "$(wc -c < "$f" 2>/dev/null)" -eq 32 ]] || return 1
   [[ "$(od -An -N4 -tu4 "$f" 2>/dev/null)" -eq 1330464595 ]] || return 1
   [[ "$(od -An -j4 -N1 -tu1 "$f" 2>/dev/null)" -eq 1 ]] || return 1
-  local timestamp=$(od -An -j24 -N8 -tu8 "$f" 2>/dev/null)
+  local timestamp
+  timestamp=$(od -An -j24 -N8 -tu8 "$f" 2>/dev/null) || return 1
   local now=$EPOCHSECONDS
   timestamp=${timestamp//[[:space:]]/}
+  [[ "$timestamp" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return 1
   # Reject oversized unsigned timestamps before signed shell arithmetic.
   (( ${#timestamp} <= ${#now} && timestamp <= now && now - timestamp <= 300 ))
 }
@@ -120,7 +151,7 @@ omg-uc() { echo ${_OMG_UPDATES:-0}; }
 # Read and validate the current snapshot.
 omg-explicit-count() {
   local f=__OMG_STATUS_FILE__
-  _omg_status_file_valid || { command omg explicit --count; return; }
+  _omg_status_file_valid || { \command omg explicit --count; return; }
   od -An -j12 -N4 -tu4 "$f" 2>/dev/null | tr -d ' '
 }
 omg-total-count() {
@@ -160,30 +191,59 @@ if [[ $- == *i* && -z ${_OMG_NOTICE_STARTED+x} ]]; then
   \command omg __update-notice
 fi
 
-_omg_reset_path() {
-  local _omg_path=":$PATH:" _omg_owned _omg_virtual_path="" _omg_venv_path="${VIRTUAL_ENV:-}/bin"
-  if [[ -n "${VIRTUAL_ENV:-}" && -n "${_OLD_VIRTUAL_PATH+x}" ]]; then
-    _omg_virtual_path=":$_OLD_VIRTUAL_PATH:"
+_omg_filter_path() {
+  local _omg_in="$1" _omg_out="" _omg_seg _omg_owned _omg_skip _omg_first=1 _omg_has_more
+  shift
+  if [[ -z "$_omg_in" ]]; then
+    REPLY=""
+    return 0
   fi
-  for _omg_owned in "${_OMG_PATH_ADDITIONS[@]}"; do
-    [[ -n "$_omg_owned" ]] && _omg_path=${_omg_path/":$_omg_owned:"/:}
-    if [[ -n "$_omg_owned" && -n "$_omg_virtual_path" ]]; then
-      _omg_virtual_path=${_omg_virtual_path/":$_omg_owned:"/:}
+  local _omg_rem="$_omg_in"
+  while :; do
+    if [[ "$_omg_rem" == *:* ]]; then
+      _omg_seg=${_omg_rem%%:*}
+      _omg_rem=${_omg_rem#*:}
+      _omg_has_more=1
+    else
+      _omg_seg=$_omg_rem
+      _omg_has_more=0
     fi
+    _omg_skip=0
+    for _omg_owned in "$@"; do
+      if [[ -n "$_omg_owned" && "$_omg_seg" == "$_omg_owned" ]]; then
+        _omg_skip=1
+        break
+      fi
+    done
+    if (( ! _omg_skip )); then
+      if (( _omg_first )); then
+        _omg_out=$_omg_seg
+        _omg_first=0
+      else
+        _omg_out="${_omg_out}:${_omg_seg}"
+      fi
+    fi
+    (( _omg_has_more )) || break
   done
-  if [[ -n "$_omg_virtual_path" ]]; then
-    _OLD_VIRTUAL_PATH=${_omg_virtual_path#:}
-    _OLD_VIRTUAL_PATH=${_OLD_VIRTUAL_PATH%:}
+  REPLY=$_omg_out
+}
+
+_omg_reset_path() {
+  local REPLY _omg_before _omg_venv_path="${VIRTUAL_ENV:-}/bin"
+  _omg_filter_path "$PATH" ${_OMG_PATH_ADDITIONS[@]+"${_OMG_PATH_ADDITIONS[@]}"}
+  _OMG_PATH_BASE=$REPLY
+  if [[ -n "${VIRTUAL_ENV:-}" && -n "${_OLD_VIRTUAL_PATH+x}" ]]; then
+    _omg_filter_path "$_OLD_VIRTUAL_PATH" ${_OMG_PATH_ADDITIONS[@]+"${_OMG_PATH_ADDITIONS[@]}"}
+    _OLD_VIRTUAL_PATH=$REPLY
   fi
-  _OMG_PATH_BASE=${_omg_path#:}
-  _OMG_PATH_BASE=${_OMG_PATH_BASE%:}
   _OMG_PATH_PREFIX=
-  if [[ -n "${VIRTUAL_ENV:-}" && ":$_OMG_PATH_BASE:" == *":$_omg_venv_path:"* ]]; then
-    _OMG_PATH_PREFIX=$_omg_venv_path
-    _omg_path=":$_OMG_PATH_BASE:"
-    _omg_path=${_omg_path/":$_omg_venv_path:"/:}
-    _OMG_PATH_BASE=${_omg_path#:}
-    _OMG_PATH_BASE=${_OMG_PATH_BASE%:}
+  if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+    _omg_before=$_OMG_PATH_BASE
+    _omg_filter_path "$_OMG_PATH_BASE" "$_omg_venv_path"
+    if [[ "$REPLY" != "$_omg_before" ]]; then
+      _OMG_PATH_PREFIX=$_omg_venv_path
+      _OMG_PATH_BASE=$REPLY
+    fi
   fi
   unset _OMG_PATH_ADDITIONS
   export PATH="${_OMG_PATH_PREFIX:+${_OMG_PATH_PREFIX}${_OMG_PATH_BASE:+:}}$_OMG_PATH_BASE"
@@ -231,16 +291,18 @@ _omg_status_file_valid() {
   [[ "$(wc -c < "$f" 2>/dev/null)" -eq 32 ]] || return 1
   [[ "$(od -An -N4 -tu4 "$f" 2>/dev/null)" -eq 1330464595 ]] || return 1
   [[ "$(od -An -j4 -N1 -tu1 "$f" 2>/dev/null)" -eq 1 ]] || return 1
-  local timestamp=$(od -An -j24 -N8 -tu8 "$f" 2>/dev/null)
-  local now=$(date +%s)
+  local timestamp now
+  timestamp=$(od -An -j24 -N8 -tu8 "$f" 2>/dev/null) || return 1
+  now=$(date +%s) || return 1
   timestamp=${timestamp//[[:space:]]/}
+  [[ "$timestamp" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return 1
   # Reject oversized unsigned timestamps before signed shell arithmetic.
   (( ${#timestamp} <= ${#now} && timestamp <= now && now - timestamp <= 300 ))
 }
 
 omg-explicit-count() {
   local f=__OMG_STATUS_FILE__
-  _omg_status_file_valid || { command omg explicit --count; return; }
+  _omg_status_file_valid || { \command omg explicit --count; return; }
   od -An -j12 -N4 -tu4 "$f" 2>/dev/null | tr -d ' '
 }
 omg-total-count() {
@@ -278,13 +340,11 @@ end
 function _omg_hook --on-variable PWD --on-event fish_prompt
   set -l _omg_base $PATH
   for _omg_owned in $_OMG_PATH_ADDITIONS
-    set -l index (contains -i -- $_omg_owned $_omg_base)
-    if test -n "$index"
+    while set -l index (contains -i -- $_omg_owned $_omg_base)
       set -e _omg_base[$index]
     end
     if set -q VIRTUAL_ENV; and set -q _OLD_VIRTUAL_PATH
-      set index (contains -i -- $_omg_owned $_OLD_VIRTUAL_PATH)
-      if test -n "$index"
+      while set -l index (contains -i -- $_omg_owned $_OLD_VIRTUAL_PATH)
         set -e _OLD_VIRTUAL_PATH[$index]
       end
     end

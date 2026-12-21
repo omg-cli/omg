@@ -297,7 +297,8 @@ def admitted_response(value, env, recipe, now):
              'region', 'prefix', 'mode', 'expiresAt', 'policyVersion', 'admitted', 'seed'}
     if not isinstance(value, dict) or set(value) != names:
         raise ValueError('invalid credential schema')
-    if (value['schemaVersion'] != 1 or value['mode'] != 'READ_ONLY' or value['prefix'] != 'portable-v1/'
+    if (type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or value['mode'] != 'READ_ONLY' or value['prefix'] != 'portable-v1/'
             or value['bucket'] != 'omg-ci-compiler-cache' or value['region'] != 'auto'
             or value['endpoint'] != f'https://{env["OMG_R2_CACHE_ACCOUNT_ID"]}.r2.cloudflarestorage.com'
             or value['policyVersion'] != 'portable-read-v1' or type(value['expiresAt']) is not int
@@ -308,16 +309,16 @@ def admitted_response(value, env, recipe, now):
     admitted = dict(repositoryId='1133413326', runId=env['GITHUB_RUN_ID'],
                     runAttempt=int(env['GITHUB_RUN_ATTEMPT']), sourceSha=env['GITHUB_SHA'],
                     pullRequest=int(env['GITHUB_REF'].split('/')[2]))
-    if value['admitted'] != admitted:
+    if canonical(value['admitted']) != canonical(admitted):
         raise ValueError('wrong consumer identity')
     seed = value['seed']
     if (not isinstance(seed, dict) or set(seed) != CACHE_SEED_FIELDS
-            or seed['schemaVersion'] != CACHE_SEED_CONTRACT['schemaVersion']
+            or type(seed['schemaVersion']) is not int or seed['schemaVersion'] != CACHE_SEED_CONTRACT['schemaVersion']
             or any(seed[name] != expected_value for name, expected_value in recipe.items())
             or not isinstance(seed['outputDigest'], str) or not re.fullmatch(r'[a-f0-9]{64}', seed['outputDigest'])
             or type(seed['outputBytes']) is not int or not 0 < seed['outputBytes'] <= CACHE_SEED_CONTRACT['maxOutputBytes']
-            or not re.fullmatch(r'[a-f0-9]{40}', str(seed['producerSourceSha']))
-            or not re.fullmatch(r'[1-9][0-9]{0,19}', str(seed['producerRunId']))
+            or not isinstance(seed['producerSourceSha'], str) or not re.fullmatch(r'[a-f0-9]{40}', seed['producerSourceSha'])
+            or not isinstance(seed['producerRunId'], str) or not re.fullmatch(r'[1-9][0-9]{0,19}', seed['producerRunId'])
             or type(seed['producerAttempt']) is not int or seed['producerAttempt'] < 1):
         raise ValueError('wrong seeded recipe')
     for name in ('accessKeyId', 'secretAccessKey', 'sessionToken'):

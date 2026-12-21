@@ -43,7 +43,11 @@ impl ContainerRuntime {
     /// Check if this runtime is available
     #[must_use]
     pub fn is_available(&self) -> bool {
-        Command::new(self.command())
+        let Ok(program) = crate::core::privilege::root_controlled_program_path(self.command())
+        else {
+            return false;
+        };
+        Command::new(program)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -126,10 +130,14 @@ impl ContainerManager {
         Self { runtime }
     }
 
+    fn resolve_runtime_program(&self) -> Result<std::path::PathBuf> {
+        crate::core::privilege::root_controlled_program_path(self.runtime.command())
+    }
+
     /// Run a command in a container and wait for it to exit
     pub fn run(&self, config: &ContainerConfig, command: &[&str]) -> Result<i32> {
-        let status = self
-            .build_run_command(config, command, false)?
+        let program = self.resolve_runtime_program()?;
+        let status = Self::build_run_command_with_program(&program, config, command, false)?
             .status()
             .context("Failed to run container")?;
         Ok(status.code().unwrap_or(1))
@@ -141,8 +149,8 @@ impl ContainerManager {
     /// returns immediately; the runtime prints the container ID on stdout.
     /// See <https://docs.docker.com/reference/cli/docker/container/run/>.
     pub fn run_detached(&self, config: &ContainerConfig, command: &[&str]) -> Result<i32> {
-        let status = self
-            .build_run_command(config, command, true)?
+        let program = self.resolve_runtime_program()?;
+        let status = Self::build_run_command_with_program(&program, config, command, true)?
             .status()
             .context("Failed to run detached container")?;
         Ok(status.code().unwrap_or(1))
@@ -151,12 +159,25 @@ impl ContainerManager {
     /// Build the `docker/podman run` command for `config`.
     ///
     /// # Security
-    /// Image and container names are validated against the shared allowlists
-    /// before they ever reach the runtime argv. Image references legitimately
-    /// contain ':' (tags/digests), so they need the image-reference grammar,
-    /// not the package-name charset.
+    /// Image, container name, workdir, environment pairs, and volume mounts are
+    /// validated against strict allowlists before they reach the runtime argv.
+    #[cfg(test)]
     fn build_run_command(
         &self,
+        config: &ContainerConfig,
+        command: &[&str],
+        detach: bool,
+    ) -> Result<Command> {
+        Self::build_run_command_with_program(
+            Path::new(self.runtime.command()),
+            config,
+            command,
+            detach,
+        )
+    }
+
+    fn build_run_command_with_program(
+        program: &Path,
         config: &ContainerConfig,
         command: &[&str],
         detach: bool,
@@ -165,8 +186,9 @@ impl ContainerManager {
         if let Some(ref name) = config.name {
             crate::core::security::validate_package_name(name)?;
         }
+        validate_run_config_fields(config)?;
 
-        let mut cmd = Command::new(self.runtime.command());
+        let mut cmd = Command::new(program);
         cmd.arg("run");
 
         if detach {
@@ -214,7 +236,7 @@ impl ContainerManager {
         // SECURITY: Validate container name
         crate::core::security::validate_package_name(container)?;
 
-        let mut cmd = Command::new(self.runtime.command());
+        let mut cmd = Command::new(self.resolve_runtime_program()?);
         cmd.arg("exec");
 
         if interactive {
@@ -275,6 +297,26 @@ impl ContainerManager {
             build_args,
             target,
         )?;
+        // Enforce canonical containment for custom Dockerfiles as well as
+        // OMG-generated recipes (CWE-59 / CWE-22): lexical relative-path
+        // checks alone do not stop a symlink inside the build context from
+        // resolving outside `context`.
+        if reviewed.is_none() {
+            let canonical_context = context.canonicalize().with_context(|| {
+                format!("Failed to canonicalize build context {}", context.display())
+            })?;
+            let canonical_dockerfile = dockerfile.canonicalize().with_context(|| {
+                format!("Failed to canonicalize Dockerfile {}", dockerfile.display())
+            })?;
+            anyhow::ensure!(
+                canonical_context.is_dir()
+                    && canonical_dockerfile.is_file()
+                    && canonical_dockerfile.starts_with(&canonical_context),
+                "Dockerfile {} escapes build context {}",
+                dockerfile.display(),
+                context.display()
+            );
+        }
         let mut cmd = reviewed.as_ref().map_or_else(
             || Command::new(self.runtime.command()),
             |reviewed| Command::new(&reviewed.program),
@@ -325,7 +367,7 @@ impl ContainerManager {
 
     /// List running containers
     pub fn list_running(&self) -> Result<Vec<ContainerInfo>> {
-        let output = Command::new(self.runtime.command())
+        let output = Command::new(self.resolve_runtime_program()?)
             .args([
                 "ps",
                 "--format",
@@ -339,11 +381,13 @@ impl ContainerManager {
         let containers = stdout
             .lines()
             .filter_map(|line| {
+                // Sanitize runtime-reported fields against ECMA-48 escape
+                // sequences and Unicode bidi overrides (Unicode TR36 / CVE-2021-42574).
                 parse_listing_line(line, 4).map(|parts| ContainerInfo {
-                    id: parts[0].to_string(),
-                    name: parts[1].to_string(),
-                    image: parts[2].to_string(),
-                    status: parts[3].to_string(),
+                    id: crate::cli::style::sanitize_terminal_text(parts[0]),
+                    name: crate::cli::style::sanitize_terminal_text(parts[1]),
+                    image: crate::cli::style::sanitize_terminal_text(parts[2]),
+                    status: crate::cli::style::sanitize_terminal_text(parts[3]),
                 })
             })
             .collect();
@@ -356,7 +400,7 @@ impl ContainerManager {
         // SECURITY: Validate container name
         crate::core::security::validate_package_name(container)?;
 
-        let status = Command::new(self.runtime.command())
+        let status = Command::new(self.resolve_runtime_program()?)
             .args(["stop", "--", container])
             .status()
             .context("Failed to stop container")?;
@@ -373,11 +417,12 @@ impl ContainerManager {
         crate::core::security::validate_image_ref(image)?;
         if !image.contains('@') {
             eprintln!(
-                "Warning: pulling '{image}' by mutable tag. Pin a digest (`name@sha256:...`) for reproducible builds."
+                "Warning: pulling '{}' by mutable tag. Pin a digest (`name@sha256:...`) for reproducible builds.",
+                crate::cli::style::sanitize_terminal_text(image)
             );
         }
 
-        let status = Command::new(self.runtime.command())
+        let status = Command::new(self.resolve_runtime_program()?)
             .args(["pull", "--", image])
             .status()
             .context("Failed to pull image")?;
@@ -390,7 +435,7 @@ impl ContainerManager {
 
     /// List available images
     pub fn list_images(&self) -> Result<Vec<ImageInfo>> {
-        let output = Command::new(self.runtime.command())
+        let output = Command::new(self.resolve_runtime_program()?)
             .args([
                 "images",
                 "--format",
@@ -404,11 +449,13 @@ impl ContainerManager {
         let images = stdout
             .lines()
             .filter_map(|line| {
+                // Sanitize runtime-reported fields against ECMA-48 escape
+                // sequences and Unicode bidi overrides (Unicode TR36 / CVE-2021-42574).
                 parse_listing_line(line, 4).map(|parts| ImageInfo {
-                    repository: parts[0].to_string(),
-                    tag: parts[1].to_string(),
-                    id: parts[2].to_string(),
-                    size: parts[3].to_string(),
+                    repository: crate::cli::style::sanitize_terminal_text(parts[0]),
+                    tag: crate::cli::style::sanitize_terminal_text(parts[1]),
+                    id: crate::cli::style::sanitize_terminal_text(parts[2]),
+                    size: crate::cli::style::sanitize_terminal_text(parts[3]),
                 })
             })
             .collect();
@@ -442,8 +489,9 @@ fn parse_listing_line(line: &str, expected_columns: usize) -> Option<Vec<&str>> 
     let parts: Vec<&str> = line.split('\t').collect();
     if parts.len() < expected_columns {
         if !line.is_empty() {
+            let safe_line = crate::cli::style::sanitize_terminal_text(line);
             tracing::warn!(
-                "Skipping malformed runtime listing line (expected {expected_columns} columns): {line:?}"
+                "Skipping malformed runtime listing line (expected {expected_columns} columns): {safe_line:?}"
             );
         }
         return None;
@@ -459,7 +507,10 @@ fn require_successful_output(
         return Ok(output);
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Sanitize runtime stderr before surfacing to terminals/logs
+    // (ECMA-48 / Unicode TR36 / CVE-2021-42574).
+    let stderr =
+        crate::cli::style::sanitize_terminal_text(&String::from_utf8_lossy(&output.stderr));
     anyhow::bail!(
         "{operation} failed with status {:?}: {}",
         output.status.code(),
@@ -510,6 +561,39 @@ fn development_container_name(project_dir: &Path) -> String {
     format!("{project_name}-dev")
 }
 
+fn validate_run_config_fields(config: &ContainerConfig) -> Result<()> {
+    if let Some(ref workdir) = config.workdir {
+        anyhow::ensure!(
+            !workdir.is_empty() && !workdir.chars().any(char::is_control),
+            "Invalid container workdir {workdir:?}: must be non-empty without control characters"
+        );
+    }
+    for (key, value) in &config.env {
+        anyhow::ensure!(
+            !key.is_empty() && !key.contains('=') && !key.chars().any(char::is_control),
+            "Invalid container environment key {key:?}"
+        );
+        anyhow::ensure!(
+            !value.chars().any(char::is_control),
+            "Invalid container environment value for {key:?}: control characters are not allowed"
+        );
+    }
+    for (host, container) in &config.volumes {
+        anyhow::ensure!(
+            !host.is_empty() && !host.contains(':') && !host.chars().any(char::is_control),
+            "Invalid container volume host path {host:?}"
+        );
+        anyhow::ensure!(
+            !container.is_empty()
+                && container.starts_with('/')
+                && !container.contains(':')
+                && !container.chars().any(char::is_control),
+            "Invalid container volume target path {container:?}: must be an absolute path without ':' or control characters"
+        );
+    }
+    Ok(())
+}
+
 /// Create a development container config for the current project
 pub fn dev_container_config(project_dir: &Path) -> ContainerConfig {
     ContainerConfig {
@@ -525,3 +609,69 @@ pub fn dev_container_config(project_dir: &Path) -> ContainerConfig {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn build_run_command_validates_volumes_workdir_and_env() {
+        let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
+        let valid = ContainerConfig {
+            image: "ubuntu:24.04".into(),
+            name: Some("dev-box".into()),
+            env: vec![("APP_ENV".into(), "prod".into())],
+            volumes: vec![("/srv/project".into(), "/app".into())],
+            workdir: Some("/app".into()),
+            rm: true,
+            interactive: false,
+        };
+        assert!(
+            manager
+                .build_run_command(&valid, &["echo", "ok"], false)
+                .is_ok()
+        );
+
+        for bad_vol in [
+            ("", "/app"),
+            ("/srv/project", ""),
+            ("/srv/project:ro", "/app"),
+            ("/srv/project", "/app:rw"),
+            ("/srv/project", "relative/app"),
+            ("/srv/proj\0ect", "/app"),
+            ("/srv/project", "/app\n"),
+        ] {
+            let mut cfg = valid.clone();
+            cfg.volumes = vec![(bad_vol.0.into(), bad_vol.1.into())];
+            assert!(
+                manager.build_run_command(&cfg, &["true"], false).is_err(),
+                "expected volume rejection for {bad_vol:?}"
+            );
+        }
+
+        for bad_workdir in ["", "/app\0", "/app\n"] {
+            let mut cfg = valid.clone();
+            cfg.workdir = Some(bad_workdir.into());
+            assert!(
+                manager.build_run_command(&cfg, &["true"], false).is_err(),
+                "expected workdir rejection for {bad_workdir:?}"
+            );
+        }
+
+        for bad_env in [
+            ("", "val"),
+            ("A=B", "val"),
+            ("KEY\0", "val"),
+            ("KEY\n", "val"),
+            ("KEY", "val\0"),
+            ("KEY", "val\n"),
+        ] {
+            let mut cfg = valid.clone();
+            cfg.env = vec![(bad_env.0.into(), bad_env.1.into())];
+            assert!(
+                manager.build_run_command(&cfg, &["true"], false).is_err(),
+                "expected env rejection for {bad_env:?}"
+            );
+        }
+    }
+}

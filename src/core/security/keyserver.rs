@@ -80,6 +80,19 @@ pub enum KeyserverError {
     },
     #[error("Keyserver returned a certificate that does not match {key_id}")]
     KeyMismatch { key_id: String },
+    #[error("Keyserver returned secret key material for {key_id}")]
+    SecretKeyRejected { key_id: String },
+    #[error("Certificate {key_id} failed OpenPGP policy validation")]
+    CertificatePolicy {
+        key_id: String,
+        #[source]
+        source: SequoiaSource,
+    },
+    #[error("Certificate {key_id} is unusable: {reason}")]
+    CertificateUnusable {
+        key_id: String,
+        reason: &'static str,
+    },
     #[error("Timeout fetching key {key_id} from {keyserver}")]
     Timeout { key_id: String, keyserver: String },
     #[error("Invalid key ID")]
@@ -110,15 +123,66 @@ pub async fn fetch_key(key_id: &str) -> Result<Cert, KeyserverError> {
     fetch_key_from(key_id, DEFAULT_KEYSERVER).await
 }
 
+fn sanitize_field(value: &str) -> String {
+    crate::cli::style::sanitize_terminal_text(value)
+}
+
+/// Reject secret key material (TSK), mismatched key handles, and expired,
+/// not-yet-valid, or revoked certificates before returning them (RFC 9580 / CWE-295).
+fn validate_fetched_cert(
+    cert: &Cert,
+    key_handle: &KeyHandle,
+    safe_key_id: &str,
+) -> Result<(), KeyserverError> {
+    use sequoia_openpgp::policy::StandardPolicy;
+    use sequoia_openpgp::types::RevocationStatus;
+
+    if cert.is_tsk() {
+        return Err(KeyserverError::SecretKeyRejected {
+            key_id: safe_key_id.to_string(),
+        });
+    }
+    if !cert
+        .keys()
+        .any(|key| key.key().key_handle().aliases(key_handle))
+    {
+        return Err(KeyserverError::KeyMismatch {
+            key_id: safe_key_id.to_string(),
+        });
+    }
+    let policy = StandardPolicy::new();
+    let valid_cert =
+        cert.with_policy(&policy, None)
+            .map_err(|source| KeyserverError::CertificatePolicy {
+                key_id: safe_key_id.to_string(),
+                source: SequoiaSource(source),
+            })?;
+    if valid_cert.alive().is_err() {
+        return Err(KeyserverError::CertificateUnusable {
+            key_id: safe_key_id.to_string(),
+            reason: "certificate is expired or not yet valid",
+        });
+    }
+    if matches!(valid_cert.revocation_status(), RevocationStatus::Revoked(_)) {
+        return Err(KeyserverError::CertificateUnusable {
+            key_id: safe_key_id.to_string(),
+            reason: "certificate is revoked",
+        });
+    }
+    Ok(())
+}
+
 /// Fetch a key from an explicit keyserver URL (`hkps://` or `https://`).
 ///
 /// The response is bounded in size, matched against the requested key
-/// handle, and the whole fetch is bounded by a hard timeout.
+/// handle, validated against OpenPGP policy/liveness/revocation, and bounded
+/// by a hard timeout.
 async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, KeyserverError> {
+    let safe_key_id = sanitize_field(key_id);
     let key_handle: KeyHandle = key_id
         .parse()
         .map_err(|source| KeyserverError::InvalidKeyId {
-            key_id: key_id.to_string(),
+            key_id: safe_key_id.clone(),
             source: SequoiaSource(source),
         })?;
     let (lookup_url, safe_keyserver) = keyserver_lookup_url(keyserver_url, &key_handle)?;
@@ -129,13 +193,13 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
             .send()
             .await
             .map_err(|source| KeyserverError::Fetch {
-                key_id: key_id.to_string(),
+                key_id: safe_key_id.clone(),
                 keyserver: safe_keyserver.clone(),
                 source,
             })?
             .error_for_status()
             .map_err(|source| KeyserverError::HttpStatus {
-                key_id: key_id.to_string(),
+                key_id: safe_key_id.clone(),
                 keyserver: safe_keyserver.clone(),
                 source,
             })?;
@@ -144,7 +208,7 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
             && content_length > MAX_KEY_RESPONSE_BYTES as u64
         {
             return Err(KeyserverError::ResponseTooLarge {
-                key_id: key_id.to_string(),
+                key_id: safe_key_id.clone(),
                 max_bytes: MAX_KEY_RESPONSE_BYTES,
             });
         }
@@ -153,12 +217,12 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
         let mut chunks = response.bytes_stream();
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk.map_err(|source| KeyserverError::ReadBody {
-                key_id: key_id.to_string(),
+                key_id: safe_key_id.clone(),
                 source,
             })?;
             if body.len().saturating_add(chunk.len()) > MAX_KEY_RESPONSE_BYTES {
                 return Err(KeyserverError::ResponseTooLarge {
-                    key_id: key_id.to_string(),
+                    key_id: safe_key_id.clone(),
                     max_bytes: MAX_KEY_RESPONSE_BYTES,
                 });
             }
@@ -167,33 +231,26 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
 
         let mut certs = sequoia_openpgp::cert::CertParser::from_bytes(&body).map_err(|source| {
             KeyserverError::ParseResponse {
-                key_id: key_id.to_string(),
+                key_id: safe_key_id.clone(),
                 source: SequoiaSource(source),
             }
         })?;
         let cert = certs.next().ok_or_else(|| KeyserverError::NoCertificates {
-            key_id: key_id.to_string(),
+            key_id: safe_key_id.clone(),
         })?;
         let cert = cert.map_err(|source| KeyserverError::ParseCertificate {
-            key_id: key_id.to_string(),
+            key_id: safe_key_id.clone(),
             source: SequoiaSource(source),
         })?;
 
-        if !cert
-            .keys()
-            .any(|key| key.key().key_handle().aliases(&key_handle))
-        {
-            return Err(KeyserverError::KeyMismatch {
-                key_id: key_id.to_string(),
-            });
-        }
+        validate_fetched_cert(&cert, &key_handle, &safe_key_id)?;
         Ok(cert)
     };
 
     match tokio::time::timeout(KEYSERVER_TIMEOUT, fetch).await {
         Ok(result) => result,
         Err(_) => Err(KeyserverError::Timeout {
-            key_id: key_id.to_string(),
+            key_id: safe_key_id,
             keyserver: safe_keyserver,
         }),
     }
@@ -208,7 +265,7 @@ fn keyserver_lookup_url(
     } else {
         keyserver_url.to_string()
     };
-    let safe_keyserver = crate::core::http::redact_url(keyserver_url);
+    let safe_keyserver = sanitize_field(&crate::core::http::redact_url(keyserver_url));
     let mut url = Url::parse(&normalized).map_err(|source| KeyserverError::InvalidUrl {
         url: safe_keyserver.clone(),
         source: SequoiaSource(source.into()),
@@ -238,9 +295,6 @@ fn keyserver_lookup_url(
     Ok((url, safe_keyserver))
 }
 
-/// Fetch many keys concurrently (bounded), keeping each key's result
-/// separate. Discarding the returned results silently is almost always a
-/// bug, hence `#[must_use]`.
 fn deduplicate_key_ids(key_ids: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::with_capacity(key_ids.len());
     key_ids
@@ -250,6 +304,7 @@ fn deduplicate_key_ids(key_ids: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Fetch distinct key IDs concurrently, preserving first-request order.
 #[must_use]
 pub async fn fetch_keys(key_ids: &[String]) -> Vec<(String, Result<Cert, KeyserverError>)> {
     stream::iter(deduplicate_key_ids(key_ids))
@@ -262,14 +317,17 @@ pub async fn fetch_keys(key_ids: &[String]) -> Vec<(String, Result<Cert, Keyserv
         .await
 }
 
-fn gnupg_listing_contains_key(listing: &str, key_id: &str) -> bool {
-    let key_id = key_id.trim_start_matches("0x").to_ascii_uppercase();
+fn gnupg_listing_contains_key(listing: &str, handle: &KeyHandle) -> bool {
     listing.lines().any(|line| {
         let mut fields = line.split(':');
         fields.next() == Some("fpr")
             && fields
                 .nth(8)
-                .is_some_and(|fingerprint| fingerprint.to_ascii_uppercase().ends_with(&key_id))
+                .filter(|field| {
+                    matches!(field.len(), 40 | 64) && field.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .and_then(|field| field.parse::<sequoia_openpgp::Fingerprint>().ok())
+                .is_some_and(|fingerprint| KeyHandle::from(fingerprint).aliases(handle))
     })
 }
 
@@ -299,20 +357,27 @@ fn gnupg_command_with(
 
 /// Query GnuPG's native keybox instead of parsing `pubring.kbx` as OpenPGP packets.
 pub fn is_key_in_gnupg(key_id: &str, gnupg_home: &Path) -> Result<bool, KeyserverError> {
-    key_id
-        .parse::<KeyHandle>()
-        .map_err(|source| KeyserverError::InvalidLookupKeyId {
-            source: SequoiaSource(source),
-        })?;
-    if !gnupg_home.exists() {
-        return Ok(false);
+    let handle =
+        key_id
+            .parse::<KeyHandle>()
+            .map_err(|source| KeyserverError::InvalidLookupKeyId {
+                source: SequoiaSource(source),
+            })?;
+    match validate_gnupg_home(gnupg_home) {
+        Ok(()) => {}
+        Err(KeyserverError::GnuPgLaunch { source, .. })
+            if source.kind() == io::ErrorKind::NotFound =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
     }
 
     let output = gnupg_command(gnupg_home)?
         .arg("--with-colons")
         .arg("--fingerprint")
         .arg("--list-keys")
-        .arg(key_id)
+        .arg(format!("0x{handle:X}"))
         .output()
         .map_err(|source| KeyserverError::GnuPgLaunch {
             operation: "listing keys",
@@ -321,7 +386,7 @@ pub fn is_key_in_gnupg(key_id: &str, gnupg_home: &Path) -> Result<bool, Keyserve
     if output.status.success() {
         return Ok(gnupg_listing_contains_key(
             &String::from_utf8_lossy(&output.stdout),
-            key_id,
+            &handle,
         ));
     }
 
@@ -380,9 +445,14 @@ fn validate_gnupg_home(gnupg_home: &Path) -> Result<(), KeyserverError> {
 }
 
 fn ensure_gnupg_home(gnupg_home: &Path) -> Result<(), KeyserverError> {
-    use std::os::unix::fs::DirBuilderExt as _;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
 
-    match std::fs::DirBuilder::new().mode(0o700).create(gnupg_home) {
+    match builder.create(gnupg_home) {
         Ok(()) => Ok(()),
         Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
             validate_gnupg_home(gnupg_home)
@@ -407,13 +477,24 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
     eprintln!(
         "Trust-on-first-use: importing PGP key {} into {}",
         cert.fingerprint(),
-        gnupg_home.display()
+        sanitize_field(&gnupg_home.display().to_string())
     );
+    // Stage inside the validated 0o700 GnuPG home with 0o600 permissions
+    // instead of shared /tmp (CWE-377 / CWE-295).
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".omg-import-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
     let mut certificate =
-        tempfile::NamedTempFile::new().map_err(|source| KeyserverError::GnuPgLaunch {
-            operation: "staging a certificate",
-            source,
-        })?;
+        builder
+            .tempfile_in(gnupg_home)
+            .map_err(|source| KeyserverError::GnuPgLaunch {
+                operation: "staging a certificate",
+                source,
+            })?;
     cert.serialize(&mut certificate)
         .map_err(|source| KeyserverError::Serialize {
             source: SequoiaSource(source),
@@ -472,9 +553,14 @@ pub struct KeyInfo {
 
 impl std::fmt::Display for KeyInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.fingerprint)?;
+        write!(f, "{}", sanitize_field(&self.fingerprint))?;
         if !self.user_ids.is_empty() {
-            write!(f, " ({})", self.user_ids.join(", "))?;
+            let sanitized: Vec<String> = self
+                .user_ids
+                .iter()
+                .map(|uid| sanitize_field(uid))
+                .collect();
+            write!(f, " ({})", sanitized.join(", "))?;
         }
         Ok(())
     }
@@ -620,23 +706,51 @@ mod tests {
 
     #[test]
     fn gnupg_listing_matches_full_fingerprints_and_long_key_ids() {
+        let contains = |listing: &str, id: &str| {
+            gnupg_listing_contains_key(listing, &id.parse().expect("test key handle"))
+        };
         let listing = "pub:-:255:22:1234567890ABCDEF:0:0::::::\n\
                        fpr:::::::::00112233445566778899AABBCCDDEEFF00112233:\n";
 
-        assert!(gnupg_listing_contains_key(
+        assert!(contains(
             listing,
             "00112233445566778899AABBCCDDEEFF00112233"
         ));
-        assert!(gnupg_listing_contains_key(listing, "CCDDEEFF00112233"));
-        assert!(gnupg_listing_contains_key(listing, "0xccddeeff00112233"));
-        assert!(!gnupg_listing_contains_key(listing, "FFFFFFFFFFFFFFFF"));
+        assert!(contains(listing, "CCDDEEFF00112233"));
+        assert!(contains(listing, "0xccddeeff00112233"));
+        assert!(!contains(listing, "FFFFFFFFFFFFFFFF"));
+        assert!(!contains(
+            "fpr:::::::::CCDDEEFF00112233:",
+            "CCDDEEFF00112233"
+        ));
 
         let decoys = "uid:::::::::00112233445566778899AABBCCDDEEFF00112233:\n\
                       pub:::::::::00112233445566778899AABBCCDDEEFF00112233:\n\
                       fpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n";
-        assert!(!gnupg_listing_contains_key(decoys, "CCDDEEFF00112233"));
+        assert!(!contains(decoys, "CCDDEEFF00112233"));
+
+        // V6 key IDs use the leading eight bytes, unlike V4 key IDs.
+        let v6 = "fpr:::::::::00112233445566778899AABBCCDDEEFF102132435465768798A9BACBDCEDFE0F:";
+        assert!(contains(v6, "0011223344556677"));
+        assert!(!contains(v6, "98A9BACBDCEDFE0F"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn gnupg_lookup_distinguishes_missing_home_from_dangling_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("gnupg");
+        let id = "CCDDEEFF00112233";
+        assert!(!is_key_in_gnupg(id, &home).unwrap());
+        std::os::unix::fs::symlink(root.path().join("missing"), &home).unwrap();
+        assert!(matches!(
+            is_key_in_gnupg(id, &home),
+            Err(KeyserverError::GnuPgLaunch { source, .. })
+                if source.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn ensure_gnupg_home_creates_private_dir_and_rejects_missing_parent() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -658,5 +772,65 @@ mod tests {
             ensure_gnupg_home(&missing),
             Err(KeyserverError::GnuPgLaunch { .. })
         ));
+    }
+
+    #[test]
+    fn validate_fetched_cert_rejects_tsk_expired_and_revoked_certs() {
+        use sequoia_openpgp::cert::prelude::CertBuilder;
+
+        let (cert, revocation) = CertBuilder::general_purpose(Some("valid@example.invalid"))
+            .set_creation_time(std::time::SystemTime::now() - Duration::from_hours(1))
+            .set_validity_period(Duration::from_hours(2))
+            .generate()
+            .expect("generate valid cert");
+        let handle = cert.key_handle();
+        let fp = cert.fingerprint().to_hex();
+
+        assert!(matches!(
+            validate_fetched_cert(&cert, &handle, &fp),
+            Err(KeyserverError::SecretKeyRejected { .. })
+        ));
+
+        let public_cert = cert.strip_secret_key_material();
+        validate_fetched_cert(&public_cert, &handle, &fp).expect("valid public cert");
+
+        let revoked = public_cert
+            .insert_packets([revocation])
+            .expect("apply revocation")
+            .0;
+        assert!(matches!(
+            validate_fetched_cert(&revoked, &handle, &fp),
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+
+        let (expired_tsk, _) = CertBuilder::general_purpose(Some("expired@example.invalid"))
+            .set_creation_time(std::time::SystemTime::now() - Duration::from_hours(2))
+            .set_validity_period(Duration::from_mins(1))
+            .generate()
+            .expect("generate expired cert");
+        let expired = expired_tsk.strip_secret_key_material();
+        assert!(matches!(
+            validate_fetched_cert(
+                &expired,
+                &expired.key_handle(),
+                &expired.fingerprint().to_hex()
+            ),
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+    }
+
+    #[test]
+    fn key_info_display_and_errors_sanitize_terminal_escapes() {
+        let info = KeyInfo {
+            fingerprint: "ABCD\x1b[31m1234".to_string(),
+            user_ids: vec!["Evil\x1b]0;title\x07User".to_string()],
+        };
+        let rendered = format!("{info}");
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\x07'));
+
+        let err = keyserver_lookup_url("http://evil\x1b[31m.example", &test_key_handle())
+            .expect_err("insecure url");
+        assert!(!err.to_string().contains('\x1b'));
     }
 }

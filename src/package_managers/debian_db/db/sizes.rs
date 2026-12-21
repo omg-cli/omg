@@ -6,7 +6,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 
 use super::native::status_paragraphs;
-use super::status::{read_dpkg_status, status_dependency_names, status_paragraph_is_installed};
+use super::status::{read_dpkg_status, status_paragraph_is_installed};
 
 fn read_size_status() -> Result<String> {
     let status_path = Path::new("/var/lib/dpkg/status");
@@ -39,19 +39,32 @@ fn status_size_bytes(field: SizeField<'_>, package_name: &str) -> Result<i64> {
         .with_context(|| format!("Installed-Size overflow for {package_name}: {size_str}"))
 }
 
-fn installed_sizes(content: &str) -> impl Iterator<Item = (&str, Option<SizeField<'_>>, &str)> {
+struct InstalledSizeRecord<'a> {
+    name: &'a str,
+    arch: &'a str,
+    size: Option<SizeField<'a>>,
+    paragraph: &'a str,
+}
+
+fn installed_sizes(content: &str) -> impl Iterator<Item = InstalledSizeRecord<'_>> {
     status_paragraphs(content).filter_map(|paragraph| {
         if !status_paragraph_is_installed(paragraph) {
             return None;
         }
         let mut name = None;
+        let mut arch = None;
         let mut size = None;
         for line in paragraph.lines() {
+            if line.starts_with([' ', '\t']) {
+                continue;
+            }
             let Some((field, value)) = line.split_once(':') else {
                 continue;
             };
             if field.eq_ignore_ascii_case("Package") {
                 name = Some(value.trim());
+            } else if field.eq_ignore_ascii_case("Architecture") {
+                arch = Some(value.trim());
             } else if field.eq_ignore_ascii_case("Installed-Size") {
                 size = Some(if size.is_some() {
                     SizeField::Duplicate
@@ -60,24 +73,72 @@ fn installed_sizes(content: &str) -> impl Iterator<Item = (&str, Option<SizeFiel
                 });
             }
         }
-        Some((name.filter(|name| !name.is_empty())?, size, paragraph))
+        Some(InstalledSizeRecord {
+            name: name.filter(|name| !name.is_empty())?,
+            arch: arch.unwrap_or(""),
+            size,
+            paragraph,
+        })
     })
 }
 
 pub(super) fn package_size_from_status(content: &str, package_name: &str) -> Result<Option<i64>> {
-    installed_sizes(content)
-        .find_map(|(name, size, _)| size.filter(|_| name == package_name))
+    let host = super::debian_arch();
+    let target = package_name.split_once(':');
+    let mut fallback: Option<(u8, Option<SizeField<'_>>)> = None;
+
+    for record in installed_sizes(content) {
+        if let Some((target_name, target_arch)) = target {
+            if record.name != target_name {
+                continue;
+            }
+            if record.arch == target_arch {
+                return record
+                    .size
+                    .map(|raw| status_size_bytes(raw, package_name))
+                    .transpose();
+            }
+            if target_arch == host
+                && (record.arch == "all" || record.arch.is_empty())
+                && fallback.is_none()
+            {
+                fallback = Some((1, record.size));
+            }
+        } else {
+            if record.name != package_name {
+                continue;
+            }
+            if record.arch == host {
+                return record
+                    .size
+                    .map(|raw| status_size_bytes(raw, package_name))
+                    .transpose();
+            }
+            let rank = if record.arch == "all" || record.arch.is_empty() {
+                1
+            } else {
+                2
+            };
+            if fallback.is_none_or(|(best_rank, _)| rank < best_rank) {
+                fallback = Some((rank, record.size));
+            }
+        }
+    }
+
+    fallback
+        .and_then(|(_, size)| size)
         .map(|raw| status_size_bytes(raw, package_name))
         .transpose()
 }
 
 pub(super) fn packages_with_sizes_from_status(content: &str) -> Result<Vec<(String, i64)>> {
     let mut results = Vec::new();
-    for (name, size, _) in installed_sizes(content) {
-        if let Some(raw) = size {
-            let bytes = status_size_bytes(raw, name)?;
+    for record in installed_sizes(content) {
+        if let Some(raw) = record.size {
+            let selector = super::DpkgPackageEntry::selector(record.name.to_owned(), record.arch);
+            let bytes = status_size_bytes(raw, &selector)?;
             if bytes > 0 {
-                results.push((name.to_owned(), bytes));
+                results.push((selector, bytes));
             }
         }
     }
@@ -120,96 +181,70 @@ pub fn get_package_size_tree(package_name: &str) -> Result<Option<(i64, Vec<(Str
         )));
     }
 
-    let content = read_size_status()?;
-    let host_arch = super::debian_arch();
-    let mut size_by_identity: AHashMap<(&str, &str), i64> = AHashMap::new();
-    let mut size_by_name: AHashMap<&str, i64> = AHashMap::new();
-    let mut target_size: Option<i64> = None;
-    let mut target_deps: Vec<String> = Vec::new();
-    let mut seen_deps: ahash::AHashSet<String> = ahash::AHashSet::new();
+    size_tree_for_selector(&read_size_status()?, package_name)
+}
 
-    for (pkg, size, paragraph) in installed_sizes(&content) {
-        let arch = super::native::control_field(paragraph, "Architecture").unwrap_or("all");
-        let parsed_size = size.map(|raw| status_size_bytes(raw, pkg)).transpose()?;
-
-        if let Some(size) = parsed_size {
-            size_by_identity.insert((pkg, arch), size);
-            if arch == host_arch || !size_by_name.contains_key(pkg) {
-                size_by_name.insert(pkg, size);
-            }
-        }
-
-        if pkg == package_name {
-            if let Some(size) = parsed_size
-                && (arch == host_arch || target_size.is_none())
-            {
-                target_size = Some(size);
-            }
-            for dep in status_dependency_names(paragraph, &["Depends", "Pre-Depends"]) {
-                if seen_deps.insert(dep.clone()) {
-                    target_deps.push(dep);
-                }
-            }
+fn size_tree_for_selector(
+    content: &str,
+    selector: &str,
+) -> Result<Option<(i64, Vec<(String, i64)>)>> {
+    let host = super::debian_arch();
+    let mut records = AHashMap::new();
+    let mut first_arch = AHashMap::new();
+    for record in installed_sizes(content) {
+        if let Some(raw) = record.size {
+            let arch = if record.arch.is_empty() {
+                "all"
+            } else {
+                record.arch
+            };
+            records
+                .entry((record.name, arch))
+                .or_insert((arch, raw, record.paragraph));
+            first_arch.entry(record.name).or_insert(arch);
         }
     }
 
-    let Some(pkg_size) = target_size else {
+    let lookup = |name: &str, preferred: &str, fallback: bool| {
+        let exact = records.get(&(name, preferred)).copied();
+        if exact.is_some() || (!fallback && preferred != host) {
+            return exact;
+        }
+        let universal = records.get(&(name, "all")).copied();
+        if universal.is_some() || !fallback {
+            return universal;
+        }
+        records
+            .get(&(name, host))
+            .or_else(|| records.get(&(name, *first_arch.get(name)?)))
+            .copied()
+    };
+    let root = match selector.split_once(':') {
+        Some((name, arch)) => lookup(name, arch, false),
+        None => lookup(selector, host, true),
+    };
+    let Some((arch, raw, paragraph)) = root else {
         return Ok(None);
     };
-
-    let dep_sizes = target_deps
-        .into_iter()
-        .filter_map(|dep_name| {
-            let dep_size = size_by_identity
-                .get(&(dep_name.as_str(), host_arch))
-                .or_else(|| size_by_identity.get(&(dep_name.as_str(), "all")))
-                .or_else(|| size_by_name.get(dep_name.as_str()))
-                .copied()?;
-            Some((dep_name, dep_size))
-        })
-        .collect();
-
-    Ok(Some((pkg_size, dep_sizes)))
-}
-
-/// Return the installed root size and sized direct dependencies in control-file order.
-pub fn package_size_tree(name: &str) -> Result<(i64, Vec<(String, i64)>)> {
-    if crate::core::paths::test_mode() {
-        return Ok((1024 * 1024, vec![("libc6".to_owned(), 1024 * 1024)]));
-    }
-
-    package_size_tree_from_status(&read_size_status()?, name)
-}
-
-fn package_size_tree_from_status(content: &str, name: &str) -> Result<(i64, Vec<(String, i64)>)> {
-    // Match the standalone lookups on multi-arch installs. The first sized
-    // record supplies the size and the last installed record supplies the deps.
-    let mut sizes = AHashMap::new();
-    let mut root = None;
-    for (pkg, size, paragraph) in installed_sizes(content) {
-        if let Some(raw) = size {
-            // An unrelated malformed size must not fail this query.
-            sizes.entry(pkg).or_insert(raw);
-        }
-        if pkg == name {
-            root = Some(paragraph);
-        }
-    }
-
-    let raw = sizes
-        .get(name)
-        .with_context(|| format!("Package '{name}' is not installed"))?;
-    let size = status_size_bytes(*raw, name)?;
+    let size = status_size_bytes(raw, selector)?;
     let mut dependencies = Vec::new();
-    if let Some(paragraph) = root {
-        for dep in status_dependency_names(paragraph, &["Depends", "Pre-Depends"]) {
-            if let Some(raw) = sizes.get(dep.as_str()) {
-                let bytes = status_size_bytes(*raw, &dep)?;
-                dependencies.push((dep, bytes));
+    let mut seen = ahash::AHashSet::new();
+    for dep in super::status::status_dependency_selectors(paragraph, &["Depends", "Pre-Depends"]) {
+        let (base, preferred, fallback) = match dep.split_once(':') {
+            Some((base, "native")) => (base, host, false),
+            Some((base, "any")) => (base, host, true),
+            Some((base, explicit)) => (base, explicit, false),
+            None => (dep.as_str(), if arch == "all" { host } else { arch }, true),
+        };
+        if let Some((actual, field, _)) = lookup(base, preferred, fallback) {
+            let label = super::DpkgPackageEntry::selector(base.to_owned(), actual);
+            if seen.insert(label.clone()) {
+                let bytes = status_size_bytes(field, &label)?;
+                dependencies.push((label, bytes));
             }
         }
     }
-    Ok((size, dependencies))
+    Ok(Some((size, dependencies)))
 }
 
 #[cfg(test)]
@@ -217,32 +252,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tree_preserves_multiarch_selection_and_direct_dependency_order() -> Result<()> {
-        let status = concat!(
-            "Package: root\r\nStatus: install ok installed\r\nArchitecture: amd64\r\n",
-            "Installed-Size: 12\r\nDepends: ignored\r\n\r\n",
-            "Package: first\nStatus: install ok installed\nInstalled-Size: 4\n\n",
-            "Package: first\nStatus: install ok installed\nInstalled-Size: 40\n\n",
-            "Package: ignored\nStatus: install ok installed\nInstalled-Size: bad\n\n",
-            "Package: gone\nStatus: deinstall ok config-files\nInstalled-Size: 7\n\n",
-            "Package: absent-size\nStatus: install ok installed\n\n",
-            "Package: root\nStatus: hold ok installed\nArchitecture: i386\n",
-            "Installed-Size: 33\nPre-Depends: first:any (>= 1), gone\n",
-            "Depends: missing |\n zero, absent-size, first:native\n\n",
-            "Package: zero\nStatus: install ok installed\nInstalled-Size: 0",
+    fn size_tree_uses_one_root_architecture_and_deduplicates_by_identity() -> Result<()> {
+        let host = super::super::debian_arch();
+        let status = format!(
+            "Package: app\nStatus: install ok installed\nArchitecture: foreign\nInstalled-Size: 2\nDepends: lib, lib:foreign, lib:native\n\n\
+             Package: app\nStatus: install ok installed\nArchitecture: {host}\nInstalled-Size: 1\nDepends: lib\n\n\
+             Package: lib\nStatus: install ok installed\nArchitecture: {host}\nInstalled-Size: 3\n\n\
+             Package: lib\nStatus: install ok installed\nArchitecture: foreign\nInstalled-Size: 4\n\n\
+             Package: unrelated\nStatus: install ok installed\nInstalled-Size: bad"
         );
-        let (root, deps) = package_size_tree_from_status(status, "root")?;
-        assert_eq!(root, 12 * 1024);
         assert_eq!(
-            deps,
+            size_tree_for_selector(&status, "app")?,
+            Some((1024, vec![("lib".into(), 3072)]))
+        );
+        assert_eq!(
+            size_tree_for_selector(&status, "app:foreign")?,
+            Some((
+                2048,
+                vec![("lib:foreign".into(), 4096), ("lib".into(), 3072)]
+            ))
+        );
+        assert_eq!(size_tree_for_selector(&status, "app:absent")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn multiarch_sizes_preserve_foreign_selectors_and_resolve_host_and_all() -> Result<()> {
+        let host = super::super::debian_arch();
+        let foreign = if host == "i386" { "amd64" } else { "i386" };
+        let status = format!(
+            "Package: libdemo\nStatus: install ok installed\nArchitecture: {foreign}\nInstalled-Size: 2\n\n\
+             Package: libdemo\nStatus: install ok installed\nArchitecture: {host}\nInstalled-Size: 5\n\n\
+             Package: demo-doc\nStatus: install ok installed\nArchitecture: all\nInstalled-Size: 3\n"
+        );
+        assert_eq!(
+            packages_with_sizes_from_status(&status)?,
             vec![
-                ("first".to_owned(), 4096),
-                ("zero".to_owned(), 0),
-                ("first".to_owned(), 4096),
+                (format!("libdemo:{foreign}"), 2048),
+                ("libdemo".into(), 5120),
+                ("demo-doc".into(), 3072),
             ]
         );
+        assert_eq!(package_size_from_status(&status, "libdemo")?, Some(5120));
+        assert_eq!(
+            package_size_from_status(&status, &format!("libdemo:{host}"))?,
+            Some(5120)
+        );
+        assert_eq!(
+            package_size_from_status(&status, &format!("libdemo:{foreign}"))?,
+            Some(2048)
+        );
+        assert_eq!(package_size_from_status(&status, "libdemo:absent")?, None);
+        assert_eq!(package_size_from_status(&status, "demo-doc")?, Some(3072));
+        assert_eq!(
+            package_size_from_status(&status, &format!("demo-doc:{host}"))?,
+            Some(3072)
+        );
+        assert_eq!(
+            package_size_from_status(&status, &format!("demo-doc:{foreign}"))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn size_tree_handles_crlf_multiline_deps_and_absent_or_zero_sizes() -> Result<()> {
+        let host = super::super::debian_arch();
+        let status = format!(
+            "Package: root\r\nStatus: install ok installed\r\nArchitecture: {host}\r\n\
+             Installed-Size: 12\r\nPre-Depends: first:any (>= 1), gone\r\n\
+             Depends: missing |\r\n zero, absent-size, first:native\r\n\r\n\
+             Package: first\nStatus: install ok installed\nArchitecture: {host}\nInstalled-Size: 4\n\n\
+             Package: gone\nStatus: deinstall ok config-files\nArchitecture: {host}\nInstalled-Size: 7\n\n\
+             Package: absent-size\nStatus: install ok installed\nArchitecture: {host}\n\n\
+             Package: zero\nStatus: install ok installed\nArchitecture: all\nInstalled-Size: 0"
+        );
+        assert_eq!(
+            size_tree_for_selector(&status, "root")?,
+            Some((
+                12 * 1024,
+                vec![("first".to_owned(), 4096), ("zero".to_owned(), 0)]
+            ))
+        );
         for missing in ["absent-size", "gone", "missing"] {
-            assert!(package_size_tree_from_status(status, missing).is_err());
+            assert_eq!(size_tree_for_selector(&status, missing)?, None);
         }
         Ok(())
     }
@@ -254,8 +347,8 @@ mod tests {
                 "Package: root\nStatus: install ok installed\nInstalled-Size: 0\nDepends: dep\n\n\
                  Package: dep\nStatus: install ok installed\nInstalled-Size: {invalid}"
             );
-            assert!(package_size_tree_from_status(&status, "root").is_err());
-            assert!(package_size_tree_from_status(&status, "dep").is_err());
+            assert!(size_tree_for_selector(&status, "root").is_err());
+            assert!(size_tree_for_selector(&status, "dep").is_err());
             assert!(package_size_from_status(&status, "dep").is_err());
             assert!(packages_with_sizes_from_status(&status).is_err());
         }
@@ -290,8 +383,8 @@ mod tests {
             [("apt".into(), 12 * 1024), ("libc6".into(), 4096)]
         );
         assert_eq!(
-            package_size_tree_from_status(data, "apt")?,
-            (12 * 1024, vec![("libc6".into(), 4096)])
+            size_tree_for_selector(data, "apt")?,
+            Some((12 * 1024, vec![("libc6".into(), 4096)]))
         );
         Ok(())
     }
@@ -306,10 +399,10 @@ mod tests {
             );
             assert!(packages_with_sizes_from_status(&status).is_err());
             assert!(package_size_from_status(&status, "bad").is_err());
-            assert!(package_size_tree_from_status(&status, "consumer").is_err());
+            assert!(size_tree_for_selector(&status, "consumer").is_err());
             assert_eq!(
-                package_size_tree_from_status(&status, "good")?,
-                (1024, vec![])
+                size_tree_for_selector(&status, "good")?,
+                Some((1024, vec![]))
             );
         }
         Ok(())

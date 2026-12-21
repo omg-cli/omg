@@ -157,6 +157,11 @@ fn canonical_runtime_name(runtime: &str) -> String {
 }
 
 fn validate_requested_version(runtime: &str, version: &str) -> Result<()> {
+    // Check the component the manager receives as well as the original pin.
+    // Removing the tag prefix can expose a reserved name or a path component.
+    if !matches!(runtime, "rust" | "java") && version.starts_with('v') {
+        crate::core::security::validate_runtime_version(strip_version_prefix(version))?;
+    }
     let version = if runtime == "node" {
         version.strip_prefix("lts/").unwrap_or(version)
     } else {
@@ -289,6 +294,7 @@ pub fn uninstall_version(runtime: &str, version: &str) -> Result<()> {
     let runtime = canonical_runtime_name(runtime);
     crate::core::security::validate_runtime_version(version)?;
     let normalized = strip_version_prefix(version);
+    crate::core::security::validate_runtime_version(normalized)?;
     anyhow::ensure!(
         !normalized.starts_with(['v', 'V']),
         "Invalid runtime version '{version}': repeated version prefix"
@@ -344,6 +350,10 @@ fn print_installed_versions(installed: Vec<String>, current: Option<&str>) {
     }
 }
 
+fn remote_listing_command(runtime: &str) -> Option<String> {
+    (runtime != "pi").then(|| format!("omg list {runtime} --available"))
+}
+
 fn print_listed_versions(
     runtime: &str,
     installed: Result<Vec<String>>,
@@ -352,9 +362,13 @@ fn print_listed_versions(
     let installed =
         installed.with_context(|| format!("Failed to list installed {runtime} versions"))?;
     if installed.is_empty() {
-        ui::print_info(format!(
-            "No installed versions. Run `omg list {runtime} --available` to see available versions."
-        ));
+        if let Some(command) = remote_listing_command(runtime) {
+            ui::print_info(format!(
+                "No installed versions. Run `{command}` to see available versions."
+            ));
+        } else {
+            ui::print_info("No installed versions. Use `omg use pi <exact-version>`.");
+        }
     } else {
         print_installed_versions(installed, current);
     }
@@ -462,8 +476,10 @@ pub async fn list_versions(runtime: Option<&str>, available: bool, json: bool) -
             "{} Specify a runtime to list remote releases (for example: `omg list node --available`):",
             style::informative("→")
         );
-        for name in SUPPORTED_RUNTIMES {
-            ui::print_list_item(name, Some(&format!("omg list {name} --available")));
+        for name in known_runtimes()? {
+            if let Some(command) = remote_listing_command(&name) {
+                ui::print_list_item(&name, Some(&command));
+            }
         }
         ui::print_spacer();
         return Ok(());
@@ -472,7 +488,6 @@ pub async fn list_versions(runtime: Option<&str>, available: bool, json: bool) -
     ui::print_header("OMG", &format!("{rt} versions"));
     ui::print_spacer();
 
-    // `!available` already returned above, so all arms here list remote versions
     match canonical_runtime_name(rt).as_str() {
         "node" => {
             let mgr = NodeManager::new();
@@ -629,6 +644,15 @@ mod tests {
     use super::{canonical_runtime_name, validate_requested_version};
 
     #[test]
+    fn remote_listing_skips_pi_and_supports_registry_tools() {
+        assert_eq!(super::remote_listing_command("pi"), None);
+        assert_eq!(
+            super::remote_listing_command("ripgrep").as_deref(),
+            Some("omg list ripgrep --available")
+        );
+    }
+
+    #[test]
     fn active_versions_snapshot_preserves_nearest_pins_and_rereads_changes()
     -> Result<(), anyhow::Error> {
         let root = tempfile::tempdir()?;
@@ -692,6 +716,16 @@ mod tests {
         assert!(!versions.iter().any(|(runtime, _)| runtime == "go"));
         assert!(!versions.iter().any(|(runtime, _)| runtime == "zig"));
         Ok(())
+    }
+
+    #[test]
+    fn prefixed_versions_cannot_hide_reserved_components() {
+        for version in ["v", "v.", "v..", "vCuRrEnT", "v--help"] {
+            assert!(validate_requested_version("node", version).is_err());
+            assert!(super::validate_restore_version("golang", version).is_err());
+            assert!(super::validate_restore_version("ripgrep", version).is_err());
+        }
+        assert!(validate_requested_version("node", "v22.0.0").is_ok());
     }
 
     #[test]

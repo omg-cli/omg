@@ -28,5 +28,10 @@ fuzz_target!(|data: &[u8]| {
             first_result.is_err(),
             "unsafe package name was accepted: {name:?}"
         );
+    } else if name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        assert!(
+            first_result.is_ok(),
+            "alphanumeric package name was rejected: {name:?}"
+        );
     }
 });

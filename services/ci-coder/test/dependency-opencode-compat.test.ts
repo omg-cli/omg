@@ -48,8 +48,8 @@ test("OpenCode keeps its dependency family aligned and resolves patched versions
     import.meta.resolve("@opencode/schema/tool"),
     import.meta.resolve("@opencode/ai"),
   ]) {
-    assert.equal(metadataVersion(entry), "2.2.5");
-    assert.equal(metadataVersion(createRequire(entry).resolve("effect")), "4.0.6");
+    assert.equal(metadataVersion(entry), "2.2.6");
+    assert.equal(metadataVersion(createRequire(entry).resolve("effect")), "4.1.0");
   }
 
   assert.equal(metadataVersion(coreRequire.resolve("zod/v4")), "4.6.7");
@@ -69,15 +69,24 @@ test("OpenCode keeps its dependency family aligned and resolves patched versions
   assert.equal(metadataVersion(platformRequire.resolve("undici/package.json")), "8.12.4");
 });
 
+test("the installed OpenCode provider uses the Workers AI binding", () => {
+  const provider = readFileSync(fileURLToPath(import.meta.resolve("agents/models/opencode")), "utf8");
+
+  assert.match(provider, /aisdk:workers-ai-binding/);
+  assert.doesNotMatch(provider, /aisdk:@ai-sdk\/vercel/);
+});
+
 test("OpenCode converts patched Zod schemas and rejects invalid tool arguments before execution", async () => {
   const input = z.object({ paths: z.array(z.string()).max(2), headers: z.record(z.string(), z.string()) });
   let calls = 0;
 
   const tool: Tool.Info<typeof input> = {
     name: "dependency_fixture", description: "Validate the installed tool schema boundary", input,
-    execute: value => { calls++;
+    execute: value => {
+      calls++;
 
- return Effect.succeed({ content: JSON.stringify(value) }); },
+      return Effect.succeed({ content: JSON.stringify(value) });
+    },
   };
 
   const context: Tool.Context = {

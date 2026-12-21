@@ -1,19 +1,19 @@
-//! Pure Rust macOS Homebrew package manager backend
+//! macOS Homebrew package manager backend
 //!
-//! This implementation uses DIRECT filesystem access and JSON APIs with NO CLI wrappers.
-//! Performance targets: search <50ms (vs brew's 2s), `list_installed` <20ms (vs brew's 500ms).
-//!
-//! ## Architecture
-//!
-//! - Installed packages: Direct read from `/opt/homebrew/Cellar/` (ARM) or `/usr/local/Cellar/` (Intel)
-//! - Metadata: Parse `INSTALL_RECEIPT.json` in each package version directory
-//! - Search: Fetch and cache `formula.json` (~3.4MB, ~7000 packages) from Homebrew API
-//! - Binary cache: Use rkyv for zero-copy deserialization on subsequent loads
-//! - Fuzzy matching: nucleo-matcher for intelligent search ranking
+//! Reads installed inventory directly from the local Cellar/Caskroom and serves
+//! search/metadata from cached Homebrew JSON API indexes (`formula.json`,
+//! `cask.json`) backed by `rkyv` and `nucleo-matcher`. Mutating operations
+//! (`install`, `uninstall`, `upgrade`) delegate to the `brew` executable after
+//! security review.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::future::Future;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::{Instant, SystemTime};
 
 use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
@@ -22,12 +22,8 @@ use nucleo_matcher::{
     pattern::{CaseMatching, Normalization, Pattern},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::sync::{Arc, LazyLock};
-use std::time::{Instant, SystemTime};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use crate::core::{Package, PackageSource};
 use crate::package_managers::{
@@ -59,60 +55,80 @@ const MIN_EXPECTED_CASKS: usize = 2_000;
 const FORMULA_CACHE_FILE: &str = "formula.jws.json";
 const CASK_CACHE_FILE: &str = "cask.jws.json";
 const HOMEBREW_CACHE_TTL_SECS: u64 = 604_800;
+const BINARY_CACHE_TTL_SECS: u64 = 86_400;
 /// Cache TTL for installed packages (30 seconds)
 const INSTALLED_CACHE_TTL_SECS: u64 = 30;
+const MAX_API_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BINARY_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INSTALL_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXECUTABLE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Global cache for installed Homebrew package names
 ///
 /// Provides O(1) lookup for `is_installed()` checks instead of filesystem access.
-/// Invalidates when Cellar mtime changes or after 30 seconds.
+/// Invalidates when the installation roots or their mtimes change, after mutating
+/// `brew` runs, or after 30 seconds.
 static INSTALLED_CACHE: LazyLock<RwLock<InstalledCache>> =
     LazyLock::new(|| RwLock::new(InstalledCache::default()));
 
-/// Cache for installed package identities with mtime-based invalidation
+#[derive(Default)]
+struct InstalledIndex {
+    formulas: AHashSet<String>,
+    casks: AHashSet<String>,
+}
+
+impl InstalledIndex {
+    fn insert(&mut self, kind: BrewKind, name: String) {
+        match kind {
+            BrewKind::Formula => {
+                self.formulas.insert(name);
+            }
+            BrewKind::Cask => {
+                self.casks.insert(name);
+            }
+        }
+    }
+
+    fn contains(&self, kind: BrewKind, name: &str) -> bool {
+        match kind {
+            BrewKind::Formula => self.formulas.contains(name),
+            BrewKind::Cask => self.casks.contains(name),
+        }
+    }
+
+    fn contains_any(&self, name: &str) -> bool {
+        self.formulas.contains(name) || self.casks.contains(name)
+    }
+}
+
 #[derive(Default)]
 struct InstalledCache {
-    /// Set of installed `(kind, name)` identities for O(1) lookup
-    packages: AHashSet<(BrewKind, String)>,
-    /// Cellar directory mtime for invalidation
-    cellar_mtime: Option<SystemTime>,
-    /// Caskroom directory mtime for invalidation
-    caskroom_mtime: Option<SystemTime>,
-    /// Last cache refresh time for TTL
+    packages: Arc<InstalledIndex>,
+    prefix: PathBuf,
+    cellar: PathBuf,
+    mtimes: (Option<SystemTime>, Option<SystemTime>),
     last_refreshed: Option<Instant>,
 }
 
-fn installed_cache_requires_rebuild(
-    cache: &InstalledCache,
-    cellar_mtime: Option<SystemTime>,
-    caskroom_mtime: Option<SystemTime>,
-) -> bool {
-    cache.last_refreshed.is_none()
-        || cache.cellar_mtime != cellar_mtime
-        || cache.caskroom_mtime != caskroom_mtime
+impl InstalledCache {
+    fn matches(
+        &self,
+        prefix: &Path,
+        cellar: &Path,
+        mtimes: (Option<SystemTime>, Option<SystemTime>),
+    ) -> bool {
+        self.prefix == prefix
+            && self.cellar == cellar
+            && self.mtimes == mtimes
+            && self
+                .last_refreshed
+                .is_some_and(|last| last.elapsed().as_secs() < INSTALLED_CACHE_TTL_SECS)
+    }
 }
 
-/// Install receipt metadata from Homebrew
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct InstallReceipt {
-    homebrew_version: Option<String>,
-    poured_from_bottle: Option<bool>,
     installed_on_request: Option<bool>,
-    time: Option<i64>,
-    runtime_dependencies: Option<Vec<RuntimeDependency>>,
-    source: Option<SourceInfo>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct RuntimeDependency {
-    full_name: String,
-    version: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct SourceInfo {
-    tap: Option<String>,
-    spec: Option<String>,
 }
 
 /// Homebrew formula metadata from API
@@ -259,8 +275,9 @@ fn classify_packages(
             } else if cask_map.contains_key(package) {
                 Ok(BrewKind::Cask)
             } else {
+                let safe_name = crate::cli::style::sanitize_terminal_text(package);
                 bail!(
-                    "Cannot determine whether '{package}' is a Homebrew formula or cask: not found in the package index"
+                    "Cannot determine whether '{safe_name}' is a Homebrew formula or cask: not found in the package index"
                 )
             }
         })
@@ -399,7 +416,10 @@ impl HomebrewPackageManager {
 
     /// Get the cache directory for storing formula index
     fn cache_dir() -> Result<PathBuf> {
-        let home = std::env::var("HOME").context("HOME not set")?;
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .context("HOME not set")?;
         let cache = PathBuf::from(home)
             .join(".cache")
             .join("omg")
@@ -435,10 +455,52 @@ impl HomebrewPackageManager {
             .with_context(|| format!("Failed to parse {} payload", path.display()))
     }
 
-    async fn read_homebrew_api_payload<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-        let content = fs::read_to_string(path)
+    async fn read_bounded_async(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+        let file = fs::File::open(path)
+            .await
+            .with_context(|| format!("Failed to open {}", path.display()))?;
+        let mut data = Vec::new();
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut data)
             .await
             .with_context(|| format!("Failed to read {}", path.display()))?;
+        anyhow::ensure!(
+            data.len() <= max_bytes,
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        );
+        Ok(data)
+    }
+
+    async fn read_bounded_response(
+        mut response: reqwest::Response,
+        label: &str,
+    ) -> Result<Vec<u8>> {
+        if let Some(len) = response.content_length() {
+            anyhow::ensure!(
+                len <= MAX_API_RESPONSE_BYTES as u64,
+                "Homebrew {label} API response ({len} bytes) exceeds {MAX_API_RESPONSE_BYTES} byte limit"
+            );
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("Failed to read Homebrew {label} API response body"))?
+        {
+            anyhow::ensure!(
+                body.len().saturating_add(chunk.len()) <= MAX_API_RESPONSE_BYTES,
+                "Homebrew {label} API response exceeds {MAX_API_RESPONSE_BYTES} byte limit"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    async fn read_homebrew_api_payload<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+        let raw = Self::read_bounded_async(path, MAX_API_RESPONSE_BYTES).await?;
+        let content = String::from_utf8(raw)
+            .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
         Self::parse_homebrew_api_payload(&content, path)
     }
 
@@ -528,20 +590,55 @@ impl HomebrewPackageManager {
     async fn load_cache_from_disk(&self) -> Result<Option<FormulaCache>> {
         let cache_path = Self::binary_cache_path()?;
 
-        // Check if cache exists and is recent (24 hours)
-        let Ok(meta) = fs::metadata(&cache_path).await else {
+        // Open once without following symlinks and validate metadata on the
+        // opened descriptor to eliminate metadata->read TOCTOU and cap memory.
+        let read_result = tokio::task::spawn_blocking(
+            move || -> Result<Option<(Vec<u8>, Option<SystemTime>)>> {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+                }
+                let file = match options.open(&cache_path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("Failed to open {}", cache_path.display()));
+                    }
+                };
+                let meta = file.metadata()?;
+                anyhow::ensure!(
+                    meta.is_file(),
+                    "Homebrew binary cache {} is not a regular file",
+                    cache_path.display()
+                );
+                let disk_mtime = meta.modified().ok();
+                if let Some(modified) = disk_mtime
+                    && let Ok(elapsed) = modified.elapsed()
+                    && elapsed.as_secs() > BINARY_CACHE_TTL_SECS
+                {
+                    return Ok(None);
+                }
+                let mut data = Vec::new();
+                file.take(MAX_BINARY_CACHE_BYTES as u64 + 1)
+                    .read_to_end(&mut data)?;
+                anyhow::ensure!(
+                    data.len() <= MAX_BINARY_CACHE_BYTES,
+                    "Homebrew binary cache {} exceeds {MAX_BINARY_CACHE_BYTES} byte limit",
+                    cache_path.display()
+                );
+                Ok(Some((data, disk_mtime)))
+            },
+        )
+        .await
+        .context("Homebrew binary cache reader task failed")??;
+
+        let Some((data, disk_mtime)) = read_result else {
             return Ok(None);
         };
-        let disk_mtime = meta.modified().ok();
-        if let Some(modified) = disk_mtime
-            && let Ok(elapsed) = modified.elapsed()
-            && elapsed.as_secs() > 86400
-        {
-            return Ok(None);
-        }
-
-        // Load and deserialize binary cache
-        let data = fs::read(&cache_path).await?;
         let (formulas, casks): (Vec<FormulaInfo>, Vec<CaskInfo>) =
             rkyv::from_bytes::<(Vec<FormulaInfo>, Vec<CaskInfo>), rkyv::rancor::Error>(&data)
                 .map_err(|e| anyhow::anyhow!("Invalid rkyv cache: {e}"))?;
@@ -586,17 +683,17 @@ impl HomebrewPackageManager {
             self.client.get(CASK_API).send()
         );
 
-        let formulas: Vec<FormulaInfo> = formulas_result?
-            .error_for_status()?
-            .json()
-            .await
-            .context("Failed to parse formula API response")?;
+        let formulas_resp = formulas_result?.error_for_status()?;
+        let casks_resp = casks_result?.error_for_status()?;
+        let (formulas_bytes, casks_bytes) = tokio::try_join!(
+            Self::read_bounded_response(formulas_resp, "formula"),
+            Self::read_bounded_response(casks_resp, "cask")
+        )?;
 
-        let casks: Vec<CaskInfo> = casks_result?
-            .error_for_status()?
-            .json()
-            .await
-            .context("Failed to parse cask API response")?;
+        let formulas: Vec<FormulaInfo> = serde_json::from_slice(&formulas_bytes)
+            .context("Failed to parse formula API response")?;
+        let casks: Vec<CaskInfo> =
+            serde_json::from_slice(&casks_bytes).context("Failed to parse cask API response")?;
         validate_formula_catalog(&formulas)?;
         validate_cask_catalog(&casks)?;
 
@@ -627,114 +724,119 @@ impl HomebrewPackageManager {
     async fn ensure_cache(&self) -> Result<()> {
         let current_disk_mtime = Self::binary_cache_mtime().await;
         {
-            let guard = self
-                .cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = crate::core::sync::read_cache(&self.cache);
             if let Some(cached) = guard.as_ref()
                 && cached.disk_mtime == current_disk_mtime
-                && cached.loaded_at.elapsed().as_secs() <= 86400
+                && cached.loaded_at.elapsed().as_secs() <= BINARY_CACHE_TTL_SECS
             {
                 return Ok(());
             }
         }
 
-        if let Ok(Some(cache)) = self.load_cache_from_disk().await {
-            tracing::debug!("Loaded cache from OMG rkyv store");
-            *self
-                .cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
-            return Ok(());
+        match self.load_cache_from_disk().await {
+            Ok(Some(cache)) => {
+                tracing::debug!("Loaded cache from OMG rkyv store");
+                *crate::core::sync::write_cache(&self.cache) = Some(cache);
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!("Ignoring unusable OMG Homebrew binary cache: {error:#}");
+            }
         }
 
-        if let Ok(Some(mut cache)) = self.load_from_homebrew_cache().await {
-            tracing::debug!("Loaded cache from Homebrew's local cache");
-            if let Err(e) = self.save_cache_to_disk(&cache).await {
-                tracing::warn!("Failed to persist Homebrew cache to OMG format: {}", e);
-            } else {
-                cache.disk_mtime = Self::binary_cache_mtime().await;
+        match self.load_from_homebrew_cache().await {
+            Ok(Some(mut cache)) => {
+                tracing::debug!("Loaded cache from Homebrew's local cache");
+                if let Err(e) = self.save_cache_to_disk(&cache).await {
+                    tracing::warn!("Failed to persist Homebrew cache to OMG format: {}", e);
+                } else {
+                    cache.disk_mtime = Self::binary_cache_mtime().await;
+                }
+                *crate::core::sync::write_cache(&self.cache) = Some(cache);
+                return Ok(());
             }
-            *self
-                .cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
-            return Ok(());
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!("Ignoring unusable Homebrew local API cache: {error:#}");
+            }
         }
 
         tracing::debug!("No local cache available, fetching from Homebrew API");
         let cache = self.fetch_and_cache_formulas().await?;
-        *self
-            .cache
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
+        *crate::core::sync::write_cache(&self.cache) = Some(cache);
 
         Ok(())
     }
 
     /// Read installed formulas from Cellar and casks from Caskroom.
     async fn read_installed_packages(&self) -> Result<Vec<LocalPackage>> {
+        self.read_inventory(false).await
+    }
+
+    async fn read_inventory(&self, all_versions: bool) -> Result<Vec<LocalPackage>> {
         let mut packages = Vec::new();
 
-        if self.cellar.exists() {
-            let mut entries = fs::read_dir(&self.cellar).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-
-                let pkg_path = entry.path();
-                match self.read_package_info(&pkg_path, &name).await {
-                    Ok(package) => packages.push(package),
-                    Err(error) => tracing::warn!(
-                        "Skipping unreadable Homebrew formula {}: {error:#}",
-                        pkg_path.display()
-                    ),
-                }
-            }
-        }
-
         let caskroom = self.caskroom();
-        if caskroom.exists() {
-            let mut entries = fs::read_dir(&caskroom).await?;
+        for (kind, root) in [
+            (BrewKind::Formula, self.cellar.as_path()),
+            (BrewKind::Cask, caskroom.as_path()),
+        ] {
+            let mut entries = match fs::read_dir(root).await {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             while let Some(entry) = entries.next_entry().await? {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !entry.file_type().await?.is_dir() {
                     continue;
                 }
-
-                let package_path = entry.path();
-                let versions = match Self::read_version_directories(&package_path).await {
+                let path = entry.path();
+                let versions = match Self::read_version_directories(&path).await {
                     Ok(versions) => versions,
+                    Err(error) if all_versions => {
+                        return Err(error)
+                            .with_context(|| format!("Cannot inventory {}", path.display()));
+                    }
                     Err(error) => {
                         tracing::warn!(
-                            "Skipping unreadable Homebrew cask {}: {error:#}",
-                            package_path.display()
+                            "Skipping unreadable Homebrew package {}: {error:#}",
+                            path.display()
                         );
                         continue;
                     }
                 };
-                if let Some((version, version_path)) = Self::latest_installed_version(versions) {
-                    let receipt_path = version_path.join(INSTALL_RECEIPT);
-                    let installed_on_request = match fs::read_to_string(&receipt_path).await {
-                        Ok(data) => serde_json::from_str::<InstallReceipt>(&data)
-                            .ok()
-                            .and_then(|receipt| receipt.installed_on_request)
-                            .unwrap_or_default(),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("Failed to read {}", receipt_path.display())
-                            });
-                        }
-                    };
+                let description = crate::core::sync::read_cache(&self.cache)
+                    .as_ref()
+                    .and_then(|cache| match kind {
+                        BrewKind::Formula => cache
+                            .formula_map
+                            .get(&name)
+                            .and_then(|&idx| cache.formulas.get(idx))
+                            .map(|formula| formula.desc.clone()),
+                        BrewKind::Cask => cache
+                            .cask_map
+                            .get(&name)
+                            .and_then(|&idx| cache.casks.get(idx))
+                            .and_then(|cask| cask.desc.clone()),
+                    })
+                    .unwrap_or_default();
+                if all_versions {
+                    packages.extend(versions.into_iter().map(|(version, _)| LocalPackage {
+                        name: name.clone(),
+                        kind,
+                        version,
+                        description: description.clone(),
+                        installed_on_request: false,
+                    }));
+                } else if let Some((version, path)) = Self::latest_installed_version(versions) {
                     packages.push(LocalPackage {
                         name,
-                        kind: BrewKind::Cask,
+                        kind,
                         version,
-                        description: String::new(),
-                        installed_on_request,
+                        description,
+                        installed_on_request: Self::installed_on_request(&path).await,
                     });
                 }
             }
@@ -743,28 +845,24 @@ impl HomebrewPackageManager {
         Ok(packages)
     }
 
-    fn next_version_component(
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    ) -> Option<(bool, String)> {
-        let first = *chars.peek()?;
+    fn next_version_component<'a>(input: &mut &'a str) -> Option<(bool, &'a str)> {
+        let first = input.chars().next()?;
         let numeric = first.is_ascii_digit();
-        let mut component = String::new();
-        while chars
-            .peek()
-            .is_some_and(|character| character.is_ascii_digit() == numeric)
-        {
-            if let Some(character) = chars.next() {
-                component.push(character);
-            }
-        }
+        let split = input
+            .char_indices()
+            .find(|(_, character)| character.is_ascii_digit() != numeric)
+            .map_or(input.len(), |(index, _)| index);
+        let (component, rest) = input.split_at(split);
+        *input = rest;
         Some((numeric, component))
     }
 
     /// Compare Homebrew version strings by numeric components before
     /// falling back to their textual components.
-    fn compare_homebrew_versions(left: &str, right: &str) -> Ordering {
-        let mut left = left.chars().peekable();
-        let mut right = right.chars().peekable();
+    fn compare_homebrew_versions(mut left: &str, mut right: &str) -> Ordering {
+        if left == right {
+            return Ordering::Equal;
+        }
 
         loop {
             let left_component = Self::next_version_component(&mut left);
@@ -785,7 +883,7 @@ impl HomebrewPackageManager {
                     } else {
                         left_numeric
                             .cmp(&right_numeric)
-                            .then_with(|| left_value.cmp(&right_value))
+                            .then_with(|| left_value.cmp(right_value))
                     };
                     if ordering != Ordering::Equal {
                         return ordering;
@@ -795,9 +893,10 @@ impl HomebrewPackageManager {
         }
     }
 
-    fn latest_installed_version(mut versions: Vec<(String, PathBuf)>) -> Option<(String, PathBuf)> {
-        versions.sort_by(|left, right| Self::compare_homebrew_versions(&left.0, &right.0));
-        versions.pop()
+    fn latest_installed_version(versions: Vec<(String, PathBuf)>) -> Option<(String, PathBuf)> {
+        versions
+            .into_iter()
+            .max_by(|left, right| Self::compare_homebrew_versions(&left.0, &right.0))
     }
 
     async fn read_version_directories(package_path: &Path) -> Result<Vec<(String, PathBuf)>> {
@@ -812,46 +911,41 @@ impl HomebrewPackageManager {
         Ok(versions)
     }
 
-    /// Read package information from directory
-    async fn read_package_info(&self, pkg_path: &Path, name: &str) -> Result<LocalPackage> {
-        let versions = Self::read_version_directories(pkg_path).await?;
-        let Some((version, version_path)) = Self::latest_installed_version(versions) else {
-            bail!("No versions found for package {name}");
+    // A missing or unreadable receipt leaves the install reason unknown.
+    // The version directory still belongs in the installed inventory.
+    async fn installed_on_request(version_path: &Path) -> bool {
+        let path = version_path.join(INSTALL_RECEIPT);
+        let file = match fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(error) => {
+                tracing::warn!("Failed to open {}: {error}", path.display());
+                return false;
+            }
         };
-
-        // Read install receipt
-        let receipt_path = version_path.join(INSTALL_RECEIPT);
-        let receipt = if receipt_path.exists() {
-            let data = fs::read_to_string(&receipt_path).await?;
-            serde_json::from_str::<InstallReceipt>(&data).ok()
-        } else {
-            None
-        };
-
-        let installed_on_request = receipt
-            .as_ref()
-            .and_then(|r| r.installed_on_request)
-            .unwrap_or_default();
-
-        // Get description from cache if available
-        let description = if let Some(cache) = crate::core::sync::read_cache(&self.cache).as_ref() {
-            cache
-                .formula_map
-                .get(name)
-                .and_then(|&idx| cache.formulas.get(idx))
-                .map(|f| f.desc.clone())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        Ok(LocalPackage {
-            name: name.to_string(),
-            kind: BrewKind::Formula,
-            version,
-            description,
-            installed_on_request,
-        })
+        let mut data = Vec::new();
+        if let Err(error) = file
+            .take(MAX_INSTALL_RECEIPT_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .await
+        {
+            tracing::warn!("Failed to read {}: {error}", path.display());
+            return false;
+        }
+        if data.len() > MAX_INSTALL_RECEIPT_BYTES {
+            tracing::warn!(
+                "Skipping oversized Homebrew install receipt {}",
+                path.display()
+            );
+            return false;
+        }
+        match serde_json::from_slice::<InstallReceipt>(&data) {
+            Ok(receipt) => receipt.installed_on_request.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!("Failed to parse {}: {error}", path.display());
+                false
+            }
+        }
     }
 
     /// Resolve the Homebrew package kind for a batch of names using the
@@ -898,9 +992,7 @@ impl HomebrewPackageManager {
         let mut results = Vec::new();
         let mut buf = Vec::new();
 
-        // Search formulas (CLI tools, libraries)
         for (idx, formula) in cache.formulas.iter().enumerate() {
-            // Try matching against name first, then description
             let haystack_name = Utf32Str::new(&formula.name, &mut buf);
             let score = pattern.score(haystack_name, &mut matcher);
 
@@ -911,12 +1003,11 @@ impl HomebrewPackageManager {
             });
 
             if let Some(score) = final_score {
-                results.push((score, idx, true)); // true = formula
+                results.push((score, idx, true));
             }
             buf.clear();
         }
 
-        // Search casks (GUI applications)
         for (idx, cask) in cache.casks.iter().enumerate() {
             let haystack_name = Utf32Str::new(&cask.token, &mut buf);
             let score = pattern.score(haystack_name, &mut matcher);
@@ -928,18 +1019,28 @@ impl HomebrewPackageManager {
             });
 
             if let Some(score) = final_score {
-                results.push((score, idx, false)); // false = cask
+                results.push((score, idx, false));
             }
             buf.clear();
         }
 
-        // Sort by score (descending) - highest relevance first
-        results.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        const MAX_SEARCH_RESULTS: usize = 50;
+        if results.len() > MAX_SEARCH_RESULTS {
+            results.select_nth_unstable_by(MAX_SEARCH_RESULTS, |left, right| right.0.cmp(&left.0));
+            results.truncate(MAX_SEARCH_RESULTS);
+        }
+        results.sort_unstable_by(|left, right| right.0.cmp(&left.0));
 
-        // Take top 50 results to avoid overwhelming the user
-        results.truncate(50);
+        let installed = match self.installed_index_fast() {
+            Ok(index) => Some(index),
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to read installed Homebrew inventory during search: {error:#}"
+                );
+                None
+            }
+        };
 
-        // Convert to Package structs
         results
             .into_iter()
             .map(|(_, idx, is_formula)| {
@@ -952,9 +1053,9 @@ impl HomebrewPackageManager {
                         ),
                         description: formula.desc.clone(),
                         source: PackageSource::Official,
-                        installed: self
-                            .is_installed_kind_fast(BrewKind::Formula, &formula.name)
-                            .unwrap_or(false),
+                        installed: installed
+                            .as_ref()
+                            .is_some_and(|index| index.contains(BrewKind::Formula, &formula.name)),
                     }
                 } else {
                     let cask = &cache.casks[idx];
@@ -963,35 +1064,50 @@ impl HomebrewPackageManager {
                         version: parse_version_or_zero(cask.version.as_deref().unwrap_or("0")),
                         description: cask.desc.clone().unwrap_or_default(),
                         source: PackageSource::Official,
-                        installed: self
-                            .is_installed_kind_fast(BrewKind::Cask, &cask.token)
-                            .unwrap_or(false),
+                        installed: installed
+                            .as_ref()
+                            .is_some_and(|index| index.contains(BrewKind::Cask, &cask.token)),
                     }
                 }
             })
             .collect()
     }
 
-    fn list_installed_sync(&self) -> Result<Vec<(BrewKind, String)>> {
-        let mut entries = Vec::new();
+    fn list_installed_sync(&self) -> Result<InstalledIndex> {
+        let mut entries = InstalledIndex::default();
         let caskroom = self.caskroom();
         for (kind, root) in [
             (BrewKind::Formula, self.cellar.as_path()),
             (BrewKind::Cask, caskroom.as_path()),
         ] {
-            if !root.exists() {
-                continue;
-            }
-            for entry in std::fs::read_dir(root)? {
+            let packages = match std::fs::read_dir(root) {
+                Ok(packages) => packages,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in packages {
                 let entry = entry.context("failed to read Homebrew installed entry")?;
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') {
-                    entries.push((kind, name));
+                if name.starts_with('.') || !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                // Empty racks and casks with only .metadata have no installed version.
+                let versions = match std::fs::read_dir(entry.path()) {
+                    Ok(versions) => versions,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                for version in versions {
+                    let version = version?;
+                    if !version.file_name().to_string_lossy().starts_with('.')
+                        && version.file_type()?.is_dir()
+                    {
+                        entries.insert(kind, name);
+                        break;
+                    }
                 }
             }
         }
-        entries.sort_unstable();
-        entries.dedup();
         Ok(entries)
     }
 
@@ -1005,70 +1121,42 @@ impl HomebrewPackageManager {
         (cellar_mtime, caskroom_mtime)
     }
 
-    fn refresh_installed_cache(
-        &self,
-        cellar_mtime: Option<SystemTime>,
-        caskroom_mtime: Option<SystemTime>,
-    ) -> Result<()> {
-        let needs_rebuild = {
-            let cache = crate::core::sync::read_cache(&INSTALLED_CACHE);
-            installed_cache_requires_rebuild(&cache, cellar_mtime, caskroom_mtime)
-        };
-
-        let refreshed_packages = if needs_rebuild {
-            Some(self.list_installed_sync()?.into_iter().collect())
-        } else {
-            None
-        };
-        let mut cache = crate::core::sync::write_cache(&INSTALLED_CACHE);
-        if let Some(packages) = refreshed_packages {
-            cache.packages = packages;
-            cache.cellar_mtime = cellar_mtime;
-            cache.caskroom_mtime = caskroom_mtime;
-        }
-        // An unchanged but expired cache remains valid; renew its TTL without
-        // rewalking the Cellar. Empty package sets are valid on fresh systems.
-        cache.last_refreshed = Some(Instant::now());
-        Ok(())
-    }
-
-    fn is_installed_kind_fast(&self, kind: BrewKind, package: &str) -> Result<bool> {
-        let (cellar_mtime, caskroom_mtime) = self.installed_root_mtimes();
-        let key = (kind, package.to_string());
+    fn installed_index_fast(&self) -> Result<Arc<InstalledIndex>> {
+        let mtimes = self.installed_root_mtimes();
         {
             let cache = crate::core::sync::read_cache(&INSTALLED_CACHE);
-            if let Some(last) = cache.last_refreshed
-                && last.elapsed().as_secs() < INSTALLED_CACHE_TTL_SECS
-                && cache.cellar_mtime == cellar_mtime
-                && cache.caskroom_mtime == caskroom_mtime
-            {
-                return Ok(cache.packages.contains(&key));
+            if cache.matches(&self.prefix, &self.cellar, mtimes) {
+                return Ok(Arc::clone(&cache.packages));
             }
         }
 
-        self.refresh_installed_cache(cellar_mtime, caskroom_mtime)?;
+        let packages = Arc::new(self.list_installed_sync()?);
+        *crate::core::sync::write_cache(&INSTALLED_CACHE) = InstalledCache {
+            packages: Arc::clone(&packages),
+            prefix: self.prefix.clone(),
+            cellar: self.cellar.clone(),
+            mtimes,
+            last_refreshed: Some(Instant::now()),
+        };
+        Ok(packages)
+    }
 
-        Ok(crate::core::sync::read_cache(&INSTALLED_CACHE)
-            .packages
-            .contains(&key))
+    fn invalidate_installed_cache() {
+        crate::core::sync::write_cache(&INSTALLED_CACHE).last_refreshed = None;
     }
 
     pub fn is_installed_fast(&self, package: &str) -> Result<bool> {
-        Ok(self.is_installed_kind_fast(BrewKind::Formula, package)?
-            || self.is_installed_kind_fast(BrewKind::Cask, package)?)
+        Ok(self.installed_index_fast()?.contains_any(package))
     }
 
     async fn resolve_removal_kinds(&self, packages: &[String]) -> Result<Vec<BrewKind>> {
-        let installed: AHashSet<(BrewKind, String)> =
-            self.list_installed_sync()?.into_iter().collect();
+        let installed = self.list_installed_sync()?;
         let mut kinds = Vec::with_capacity(packages.len());
         let mut unresolved = Vec::new();
         for (idx, name) in packages.iter().enumerate() {
-            let has_formula = installed.contains(&(BrewKind::Formula, name.clone()));
-            let has_cask = installed.contains(&(BrewKind::Cask, name.clone()));
-            if has_formula {
+            if installed.contains(BrewKind::Formula, name) {
                 kinds.push(BrewKind::Formula);
-            } else if has_cask {
+            } else if installed.contains(BrewKind::Cask, name) {
                 kinds.push(BrewKind::Cask);
             } else {
                 kinds.push(BrewKind::Formula);
@@ -1085,6 +1173,19 @@ impl HomebrewPackageManager {
         Ok(kinds)
     }
 
+    fn brew_batched_args<'a>(
+        subcommand: &'a str,
+        kind: BrewKind,
+        pkg_refs: &[&'a str],
+    ) -> Vec<&'a str> {
+        let mut args = Vec::with_capacity(3 + pkg_refs.len());
+        args.push(subcommand);
+        args.push(kind.flag());
+        args.push("--");
+        args.extend_from_slice(pkg_refs);
+        args
+    }
+
     async fn run_brew_batched(
         &self,
         subcommand: &str,
@@ -1092,7 +1193,7 @@ impl HomebrewPackageManager {
         kinds: &[BrewKind],
     ) -> Result<()> {
         // brew accepts one kind flag per invocation, so batch by the
-        // resolved kind and pass an explicit flag on every invocation.
+        // resolved kind and pass an explicit flag plus `--` on every invocation.
         for kind in [BrewKind::Formula, BrewKind::Cask] {
             let pkg_refs: Vec<&str> = packages
                 .iter()
@@ -1103,8 +1204,7 @@ impl HomebrewPackageManager {
             if pkg_refs.is_empty() {
                 continue;
             }
-            let mut args = vec![subcommand, kind.flag()];
-            args.extend_from_slice(&pkg_refs);
+            let args = Self::brew_batched_args(subcommand, kind, &pkg_refs);
             self.run_brew(&args).await?;
         }
         Ok(())
@@ -1140,6 +1240,9 @@ impl HomebrewPackageManager {
                 let scanner = VulnerabilityScanner::new();
                 let review = package_review::review(&subjects, &context, &gaps, &scanner)?;
                 review.verify(&scanner)?;
+                // Review compares policy values. Even a default-valued explicit
+                // policy added during consent requires a prepared native plan.
+                crate::core::security::policy::require_native_plan_support("Homebrew")?;
                 anyhow::ensure!(
                     Self::executable_digest(&executable)? == digest,
                     "Homebrew executable changed after advisory review"
@@ -1159,40 +1262,69 @@ impl HomebrewPackageManager {
         let mut cmd = tokio::process::Command::new(&brew_path);
         cmd.args(args);
 
-        let status = cmd.status().await?;
-        crate::core::security::audit::record_operation(
+        let status = cmd.status().await;
+        if args.first().is_some_and(|argument| {
+            matches!(*argument, "install" | "uninstall" | "upgrade" | "reinstall")
+        }) {
+            Self::invalidate_installed_cache();
+        }
+        let audit = crate::core::security::audit::record_operation(
             "brew",
             &targets,
-            if status.success() {
+            if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
                 "succeeded"
             } else {
                 "failed"
             },
-        )?;
+        );
+        let status =
+            status.with_context(|| format!("Failed to run Homebrew at {}", brew_path.display()))?;
+        audit?;
 
         if status.success() {
             Ok(())
         } else {
-            bail!("brew command failed: {args:?}")
+            let safe_args = crate::cli::style::sanitize_terminal_text(&format!("{args:?}"));
+            bail!("brew command failed: {safe_args}")
         }
     }
 
     fn executable_digest(path: &Path) -> Result<String> {
         use sha2::{Digest, Sha256};
-        use std::io::Read;
-        let file = std::fs::File::open(path)
+
+        // Open with O_NONBLOCK on Unix before metadata inspection so a FIFO
+        // cannot hang the review worker. Symlinks remain permitted because
+        // Intel macOS installs `/usr/local/bin/brew` as a symlink.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NONBLOCK);
+        }
+        let mut file = options
+            .open(path)
             .context("Cannot bind Homebrew executable for advisory review")?;
         anyhow::ensure!(
             file.metadata()?.is_file(),
             "Homebrew executable is not a regular file"
         );
-        let mut bytes = Vec::new();
-        file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            bytes.len() <= 16 * 1024 * 1024,
-            "Homebrew executable exceeds review limit"
-        );
-        Ok(hex::encode(Sha256::digest(bytes)))
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = file.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            anyhow::ensure!(
+                total <= MAX_EXECUTABLE_BYTES,
+                "Homebrew executable exceeds review limit"
+            );
+            hasher.update(&buf[..read]);
+        }
+        Ok(hex::encode(hasher.finalize()))
     }
 }
 
@@ -1288,14 +1420,21 @@ impl PackageManager for HomebrewPackageManager {
                 .map(|&idx| &cache.formulas[idx]);
             let cask_entry = cache.cask_map.get(&*package).map(|&idx| &cache.casks[idx]);
 
-            let formula_installed = match formula_entry {
-                Some(formula) => self.is_installed_kind_fast(BrewKind::Formula, &formula.name)?,
-                None => false,
+            let installed = if formula_entry.is_some() || cask_entry.is_some() {
+                Some(self.installed_index_fast()?)
+            } else {
+                None
             };
-            let cask_installed = match cask_entry {
-                Some(cask) => self.is_installed_kind_fast(BrewKind::Cask, &cask.token)?,
-                None => false,
-            };
+            let formula_installed = formula_entry.is_some_and(|formula| {
+                installed
+                    .as_ref()
+                    .is_some_and(|index| index.contains(BrewKind::Formula, &formula.name))
+            });
+            let cask_installed = cask_entry.is_some_and(|cask| {
+                installed
+                    .as_ref()
+                    .is_some_and(|index| index.contains(BrewKind::Cask, &cask.token))
+            });
 
             // Prefer an installed identity over an uninstalled same-name entry
             // of the other kind so a cask-only install is not shown as an installed formula.
@@ -1344,6 +1483,31 @@ impl PackageManager for HomebrewPackageManager {
         })
     }
 
+    fn security_inventory(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<super::types::SecurityPackage>>> + Send + '_>> {
+        Box::pin(async move {
+            // Older kegs remain installed. Keep exact revisions and cask build
+            // suffixes without inferring tap provenance from a directory name.
+            let mut seen = AHashSet::new();
+            Ok(self
+                .read_inventory(true)
+                .await?
+                .into_iter()
+                .filter(|package| seen.insert((package.name.clone(), package.version.clone())))
+                .map(|package| super::types::SecurityPackage {
+                    origin: super::types::SecurityOrigin::Unknown,
+                    name: package.name,
+                    version: package.version,
+                    advisory_source: None,
+                    architecture: None,
+                    description: package.description,
+                    licenses: Vec::new(),
+                })
+                .collect())
+        })
+    }
+
     fn get_status(
         &self,
         _fast: bool,
@@ -1377,10 +1541,7 @@ impl PackageManager for HomebrewPackageManager {
             self.ensure_cache().await?;
 
             let installed = self.read_installed_packages().await?;
-            let cache = self
-                .cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = crate::core::sync::read_cache(&self.cache);
             let cache = cache.as_ref().context("Cache not loaded")?;
 
             let mut updates = Vec::new();
@@ -1432,7 +1593,6 @@ mod tests {
     #[tokio::test]
     async fn upgrade_requires_advisory_admission_before_native_mutation() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::process::CommandExt;
         let root = tempfile::tempdir()?;
         if std::env::var_os("OMG_BREW_ADMISSION_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
@@ -1449,17 +1609,18 @@ mod tests {
                 .env("XDG_DATA_HOME", root.path().join("data"))
                 .env_remove("SUDO_USER")
                 .env_remove("DOAS_USER")
-                .process_group(0)
                 .stdin(std::process::Stdio::null())
                 .output()?;
             assert!(
-                output.status.success(),
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
                 "isolated upgrade admission failed:\n{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             return Ok(());
         }
+        nix::unistd::setsid()?;
         std::fs::create_dir_all(root.path().join("bin"))?;
         let executable = root.path().join("bin/brew");
         let marker = root.path().join("mutation-started");
@@ -1486,6 +1647,16 @@ mod tests {
             format!("{error:#}").contains("https://docs.brew.sh/Manpage"),
             "{error:#}"
         );
+        for kind in [BrewKind::Formula, BrewKind::Cask] {
+            let error = manager
+                .run_brew_batched("install", &["fixture".into()], &[kind])
+                .await
+                .expect_err("unreviewed native install must be refused");
+            assert!(
+                format!("{error:#}").contains("SECURITY WARNING"),
+                "{kind:?}: {error:#}"
+            );
+        }
         assert!(
             !marker.exists(),
             "native mutation ran before security consent"
@@ -1590,28 +1761,19 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_cache_paths() {
-        let binary_cache = HomebrewPackageManager::binary_cache_path();
-        assert!(binary_cache.is_ok());
-    }
-
-    #[tokio::test]
-    #[ignore = "Only run on macOS with Homebrew installed"]
-    async fn test_list_installed() {
-        let pm = HomebrewPackageManager::new();
-        let packages = pm.list_installed().await;
-        assert!(packages.is_ok());
+    #[test]
+    fn binary_cache_uses_homebrew_namespace() -> Result<()> {
+        let path = HomebrewPackageManager::binary_cache_path()?;
+        assert!(path.ends_with(".cache/omg/homebrew/formula.rkyv"));
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "Requires network access"]
-    async fn test_search() {
-        let pm = HomebrewPackageManager::new();
-        let results = pm.search("wget").await;
-        assert!(results.is_ok());
-        let results = results.unwrap();
-        assert!(!results.is_empty());
+    async fn test_search() -> Result<()> {
+        let results = HomebrewPackageManager::new().search("wget").await?;
+        assert!(results.iter().any(|package| package.name == "wget"));
+        Ok(())
     }
 
     #[test]
@@ -1814,10 +1976,10 @@ mod tests {
         fs::create_dir_all(cellar.join("shared").join("9.0")).await?;
         fs::create_dir_all(root.path().join(CASKROOM_DIR).join("shared").join("1.0")).await?;
         let formula = serde_json::from_value(serde_json::json!({
-            "name": "shared", "versions": { "stable": "9.0" }
+            "name": "shared", "versions": { "stable": "9.0" }, "desc": "CLI"
         }))?;
         let cask = serde_json::from_value(serde_json::json!({
-            "token": "shared", "version": "2.0"
+            "token": "shared", "version": "2.0", "desc": "GUI"
         }))?;
         let manager = HomebrewPackageManager {
             prefix: root.path().to_path_buf(),
@@ -1829,11 +1991,74 @@ mod tests {
             client: crate::core::http::download_client().clone(),
         };
 
+        let installed = manager.read_installed_packages().await?;
+        assert_eq!(installed.len(), 2);
+        for package in installed {
+            let expected = match package.kind {
+                BrewKind::Formula => "CLI",
+                BrewKind::Cask => "GUI",
+            };
+            assert_eq!(package.description, expected);
+        }
         let updates = manager.list_updates().await?;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].name, "shared");
         assert_eq!(updates[0].old_version, "1.0");
         assert_eq!(updates[0].new_version, "2.0");
+        assert_eq!(manager.get_status(false).await?.3, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn security_inventory_keeps_older_kegs_and_opaque_versions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cellar = root.path().join(CELLAR_DIR);
+        fs::create_dir_all(cellar.join("shared/1.2_3")).await?;
+        fs::create_dir_all(cellar.join("shared/1.2_4")).await?;
+        fs::create_dir_all(root.path().join(CASKROOM_DIR).join("shared/1.2_3")).await?;
+        fs::create_dir_all(root.path().join(CASKROOM_DIR).join("shared/2.0,123")).await?;
+        let manager = HomebrewPackageManager {
+            prefix: root.path().to_owned(),
+            cellar,
+            cache: Arc::new(RwLock::new(None)),
+            client: crate::core::http::download_client().clone(),
+        };
+        assert_eq!(manager.list_installed().await?.len(), 2);
+        let inventory = manager.security_inventory().await?;
+        let mut versions = Vec::new();
+        for package in inventory {
+            assert_eq!(package.name, "shared");
+            assert_eq!(
+                package.origin,
+                crate::package_managers::types::SecurityOrigin::Unknown
+            );
+            versions.push(package.version);
+        }
+        versions.sort_unstable();
+        assert_eq!(versions, ["1.2_3", "1.2_4", "2.0,123"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unreadable_receipts_preserve_both_installed_kinds() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for directory in [CELLAR_DIR, CASKROOM_DIR] {
+            fs::create_dir_all(
+                root.path()
+                    .join(directory)
+                    .join("shared/1")
+                    .join(INSTALL_RECEIPT),
+            )
+            .await?;
+        }
+        let manager = HomebrewPackageManager {
+            prefix: root.path().to_path_buf(),
+            cellar: root.path().join(CELLAR_DIR),
+            cache: Arc::new(RwLock::new(None)),
+            client: crate::core::http::download_client().clone(),
+        };
+        assert_eq!(manager.inventory_counts().await?, (2, 0, 0));
+        assert_eq!(manager.list_installed().await?.len(), 2);
         Ok(())
     }
 
@@ -1882,7 +2107,8 @@ mod tests {
                 .env("HOMEBREW_CACHE", root.path())
                 .output()?;
             assert!(
-                output.status.success(),
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
                 "isolated status test failed:\n{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
@@ -1922,17 +2148,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_installed_cache_is_valid_after_initial_refresh() {
-        let now = SystemTime::now();
-        let cache = InstalledCache {
-            packages: AHashSet::new(),
-            cellar_mtime: Some(now),
-            caskroom_mtime: None,
+    fn installed_cache_expires_even_when_root_mtimes_match() {
+        let prefix = Path::new("brew");
+        let cellar = prefix.join(CELLAR_DIR);
+        let mtimes = (Some(SystemTime::now()), None);
+        let mut cache = InstalledCache {
+            packages: Arc::new(InstalledIndex::default()),
+            prefix: prefix.to_owned(),
+            cellar: cellar.clone(),
+            mtimes,
             last_refreshed: Some(Instant::now()),
         };
 
-        assert!(!installed_cache_requires_rebuild(&cache, Some(now), None));
-        assert!(installed_cache_requires_rebuild(&cache, None, None));
+        assert!(cache.matches(prefix, &cellar, mtimes));
+        assert!(!cache.matches(prefix, &cellar, (None, None)));
+        assert!(!cache.matches(Path::new("other"), &cellar, mtimes));
+        assert!(!cache.matches(prefix, Path::new("other"), mtimes));
+        cache.last_refreshed =
+            Some(Instant::now() - std::time::Duration::from_secs(INSTALLED_CACHE_TTL_SECS));
+        assert!(!cache.matches(prefix, &cellar, mtimes));
     }
 
     #[tokio::test]
@@ -1940,8 +2174,16 @@ mod tests {
         let root = tempfile::tempdir()?;
         let cellar = root.path().join(CELLAR_DIR);
         fs::create_dir_all(cellar.join("empty-formula")).await?;
+        fs::create_dir_all(root.path().join(CASKROOM_DIR).join("stale/.metadata")).await?;
+        fs::create_dir_all(root.path().join(CASKROOM_DIR).join("empty-formula/1")).await?;
         let valid_formula = cellar.join("valid-formula");
         fs::create_dir_all(valid_formula.join("1.0")).await?;
+        fs::write(
+            valid_formula.join("1.0").join(INSTALL_RECEIPT),
+            br#"{"installed_on_request":true,"runtime_dependencies":[{}]}"#,
+        )
+        .await?;
+        fs::write(cellar.join("stray"), b"not a formula").await?;
         fs::write(valid_formula.join("9.9"), b"stray file").await?;
         let manager = HomebrewPackageManager {
             prefix: root.path().to_path_buf(),
@@ -1951,8 +2193,22 @@ mod tests {
         };
 
         let packages = manager.read_installed_packages().await?;
-        assert_eq!(packages.len(), 1);
+        assert_eq!(packages.len(), 2);
         assert_eq!(packages[0].name, "valid-formula");
+        assert!(packages[0].installed_on_request);
+        assert!(!manager.is_installed_fast("stray")?);
+        assert!(!manager.is_installed_fast("stale")?);
+        assert!(
+            !manager
+                .installed_index_fast()?
+                .contains(BrewKind::Formula, "empty-formula")
+        );
+        assert_eq!(
+            manager
+                .resolve_removal_kinds(&["empty-formula".into()])
+                .await?,
+            [BrewKind::Cask]
+        );
         Ok(())
     }
 
@@ -2077,5 +2333,32 @@ mod tests {
     fn brew_kind_flags_match_the_brew_cli() {
         assert_eq!(BrewKind::Formula.flag(), "--formula");
         assert_eq!(BrewKind::Cask.flag(), "--cask");
+    }
+
+    #[test]
+    fn brew_batched_args_includes_end_of_options_delimiter() {
+        assert_eq!(
+            HomebrewPackageManager::brew_batched_args("install", BrewKind::Formula, &["wget"]),
+            ["install", "--formula", "--", "wget"]
+        );
+        assert_eq!(
+            HomebrewPackageManager::brew_batched_args(
+                "uninstall",
+                BrewKind::Cask,
+                &["firefox", "vlc"]
+            ),
+            ["uninstall", "--cask", "--", "firefox", "vlc"]
+        );
+    }
+
+    #[test]
+    fn executable_digest_streams_regular_file_and_rejects_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("brew");
+        std::fs::write(&script, b"#!/bin/sh\necho ok\n")?;
+        let digest = HomebrewPackageManager::executable_digest(&script)?;
+        assert_eq!(digest.len(), 64);
+        assert!(HomebrewPackageManager::executable_digest(dir.path()).is_err());
+        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 //! Immutable views of installed dpkg entries and APT automatic flags.
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,26 @@ pub struct DpkgPackageEntry {
     pub is_explicit: bool,
 }
 
+impl DpkgPackageEntry {
+    pub(crate) fn selector(mut name: String, architecture: &str) -> String {
+        if !architecture.is_empty() && architecture != debian_arch() && architecture != "all" {
+            name.push(':');
+            name.push_str(architecture);
+        }
+        name
+    }
+
+    pub(crate) fn into_package(self) -> crate::core::Package {
+        crate::core::Package {
+            name: Self::selector(self.name, &self.architecture),
+            version: crate::package_managers::types::parse_version_or_zero(&self.version),
+            description: self.description,
+            source: crate::core::PackageSource::Official,
+            installed: true,
+        }
+    }
+}
+
 /// Global cache for dpkg/status to avoid reparsing on every call
 static DPKG_STATUS_CACHE: LazyLock<RwLock<DpkgStatusCache>> =
     LazyLock::new(|| RwLock::new(DpkgStatusCache::default()));
@@ -37,6 +57,11 @@ struct DpkgStatusCache {
     /// `is_installed_fast`) take a reference per query without cloning N
     /// strings or holding the writer lock.
     installed_set: Arc<AHashSet<String>>,
+    /// O(1) lookup table from `name` (host/`all`) and `name:arch` (including
+    /// `all -> host_arch`) to index into `packages`.
+    selector_index: AHashMap<String, usize>,
+    /// O(1) fallback index for `:any` queries targeting foreign-only packages.
+    foreign_any_index: AHashMap<String, usize>,
     status_mtime: std::time::SystemTime,
     extended_states_mtime: Option<std::time::SystemTime>,
     status_identity: Option<DpkgFileIdentity>,
@@ -51,6 +76,8 @@ impl Default for DpkgStatusCache {
         Self {
             packages: Arc::default(),
             installed_set: Arc::new(AHashSet::new()),
+            selector_index: AHashMap::new(),
+            foreign_any_index: AHashMap::new(),
             status_mtime: std::time::UNIX_EPOCH,
             extended_states_mtime: None,
             status_identity: None,
@@ -58,6 +85,54 @@ impl Default for DpkgStatusCache {
             loaded_at: None,
             last_accessed: AtomicU64::new(0),
         }
+    }
+}
+
+fn build_selector_index(
+    packages: &[DpkgPackageEntry],
+) -> (AHashMap<String, usize>, AHashMap<String, usize>) {
+    let host_arch = debian_arch();
+    let mut selector_index = AHashMap::with_capacity(packages.len() * 2);
+    let mut foreign_any_index = AHashMap::new();
+
+    for (idx, entry) in packages.iter().enumerate() {
+        if !entry.architecture.is_empty() {
+            selector_index
+                .entry(format!("{}:{}", entry.name, entry.architecture))
+                .or_insert(idx);
+        }
+        if entry.architecture == host_arch {
+            selector_index.insert(entry.name.clone(), idx);
+            selector_index.insert(format!("{}:{host_arch}", entry.name), idx);
+        } else if entry.architecture == "all" || entry.architecture.is_empty() {
+            selector_index.entry(entry.name.clone()).or_insert(idx);
+            selector_index
+                .entry(format!("{}:{host_arch}", entry.name))
+                .or_insert(idx);
+        } else {
+            foreign_any_index.entry(entry.name.clone()).or_insert(idx);
+        }
+    }
+
+    (selector_index, foreign_any_index)
+}
+
+fn lookup_installed_index(
+    selector_index: &AHashMap<String, usize>,
+    foreign_any_index: &AHashMap<String, usize>,
+    selector: &str,
+) -> Option<usize> {
+    if let Some((name, arch)) = selector.split_once(':') {
+        match arch {
+            "native" => selector_index.get(name).copied(),
+            "any" => selector_index
+                .get(name)
+                .or_else(|| foreign_any_index.get(name))
+                .copied(),
+            _ => selector_index.get(selector).copied(),
+        }
+    } else {
+        selector_index.get(selector).copied()
     }
 }
 
@@ -158,7 +233,10 @@ fn read_snapshot<T>(
             || auto_installed.contains(&package.name)
             || (architecture == "all"
                 && auto_installed.contains(&format!("{}:{}", package.name, debian_arch()))));
-        installed_set.insert(package.name.clone());
+        installed_set.insert(DpkgPackageEntry::selector(
+            package.name.clone(),
+            &architecture,
+        ));
         packages.push(DpkgPackageEntry {
             name: package.name,
             version: package.version,
@@ -174,6 +252,7 @@ fn read_snapshot<T>(
             && DpkgFileIdentity::read(extended_states_path)? == extended_states_identity,
         "dpkg status or APT extended_states changed while reading the installed inventory"
     );
+    let (selector_index, foreign_any_index) = build_selector_index(&packages);
     let packages = Arc::from(packages);
     let mut cache = crate::core::sync::write_cache(&DPKG_STATUS_CACHE);
     // Clear stale entries when the TTL safety net has lapsed so the
@@ -183,6 +262,8 @@ fn read_snapshot<T>(
     }
     cache.packages = packages;
     cache.installed_set = Arc::new(installed_set);
+    cache.selector_index = selector_index;
+    cache.foreign_any_index = foreign_any_index;
     cache.status_mtime = status_mtime;
     cache.extended_states_mtime = extended_states_mtime;
     cache.status_identity = Some(status_identity);
@@ -207,20 +288,51 @@ pub fn get_installed_info_fast(name: &str) -> Result<Option<DpkgPackageEntry>> {
         }));
     }
 
-    Ok(installed_entry(&installed_packages()?, name).cloned())
+    read_snapshot(
+        Path::new(STATUS_PATH),
+        Path::new(EXTENDED_STATES_PATH),
+        |cache| {
+            lookup_installed_index(&cache.selector_index, &cache.foreign_any_index, name)
+                .map(|idx| cache.packages[idx].clone())
+        },
+    )
 }
 
+#[cfg(test)]
 fn installed_entry<'a>(
     packages: &'a [DpkgPackageEntry],
     selector: &str,
 ) -> Option<&'a DpkgPackageEntry> {
+    let host_arch = debian_arch();
     let Some((name, arch)) = selector.split_once(':') else {
-        return packages.iter().find(|p| p.name == selector);
+        return packages.iter().find(|p| {
+            p.name == selector
+                && (p.architecture == host_arch
+                    || p.architecture == "all"
+                    || p.architecture.is_empty())
+        });
     };
-    packages.iter().find(|p| {
-        p.name == name
-            && (p.architecture == arch || (p.architecture == "all" && arch == debian_arch()))
-    })
+    match arch {
+        "native" => packages.iter().find(|p| {
+            p.name == name
+                && (p.architecture == host_arch
+                    || p.architecture == "all"
+                    || p.architecture.is_empty())
+        }),
+        "any" => packages
+            .iter()
+            .find(|p| {
+                p.name == name
+                    && (p.architecture == host_arch
+                        || p.architecture == "all"
+                        || p.architecture.is_empty())
+            })
+            .or_else(|| packages.iter().find(|p| p.name == name)),
+        _ => packages.iter().find(|p| {
+            p.name == name
+                && (p.architecture == arch || (p.architecture == "all" && arch == host_arch))
+        }),
+    }
 }
 
 #[inline]
@@ -229,16 +341,16 @@ pub fn is_installed_fast(name: &str) -> Result<bool> {
         return Ok(matches!(name, "apt" | "git"));
     }
 
-    if name.contains(':') {
-        return Ok(installed_entry(&installed_packages()?, name).is_some());
-    }
-
-    // `installed_names` validates dpkg/status and extended_states mtimes plus
-    // the cache TTL before answering. A hot lookup must not outlive a package
-    // transaction performed by another process.
-    installed_names()
-        .map(|installed| installed.contains(name))
-        .with_context(|| format!("failed to determine whether '{name}' is installed"))
+    // `read_snapshot` validates dpkg/status and extended_states mtimes plus
+    // the cache TTL before answering in O(1) via `selector_index`.
+    read_snapshot(
+        Path::new(STATUS_PATH),
+        Path::new(EXTENDED_STATES_PATH),
+        |cache| {
+            lookup_installed_index(&cache.selector_index, &cache.foreign_any_index, name).is_some()
+        },
+    )
+    .with_context(|| format!("failed to determine whether '{name}' is installed"))
 }
 
 pub fn list_explicit_fast() -> Result<Vec<String>> {
@@ -249,17 +361,10 @@ pub fn list_explicit_fast() -> Result<Vec<String>> {
 }
 
 fn explicit_names(installed: &[DpkgPackageEntry]) -> Vec<String> {
-    let native = debian_arch();
     installed
         .iter()
         .filter(|p| p.is_explicit)
-        .map(|entry| {
-            if entry.architecture == native || entry.architecture == "all" {
-                entry.name.clone()
-            } else {
-                format!("{}:{}", entry.name, entry.architecture)
-            }
-        })
+        .map(|entry| DpkgPackageEntry::selector(entry.name.clone(), &entry.architecture))
         .collect()
 }
 
@@ -358,6 +463,12 @@ mod tests {
         std::fs::write(&status, &source)?;
         let qualified = format!("libexample:{foreign}");
         let both = list_installed_from_paths(&status, &states)?;
+        let selectors: Vec<_> = both
+            .iter()
+            .cloned()
+            .map(|p| p.into_package().name)
+            .collect();
+        assert_eq!(selectors, ["libexample", qualified.as_str(), "example-doc"]);
         assert_eq!(
             explicit_names(&both),
             ["libexample", qualified.as_str(), "example-doc"]
@@ -387,5 +498,88 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(status)?, source);
         Ok(())
+    }
+
+    #[test]
+    fn selector_index_matches_linear_lookup_for_multiarch_qualifiers() {
+        let host = debian_arch();
+        let foreign = if host == "i386" { "amd64" } else { "i386" };
+        let entry = |name: &str, arch: &str, version: &str| DpkgPackageEntry {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            description: String::new(),
+            architecture: arch.to_owned(),
+            is_explicit: true,
+        };
+        let packages = vec![
+            entry("libdual", foreign, "1.0-foreign"),
+            entry("libdual", host, "1.0-host"),
+            entry("doc-all", "all", "2.0-all"),
+            entry("foreign-only", foreign, "3.0-foreign"),
+        ];
+        let (selector_index, foreign_any_index) = build_selector_index(&packages);
+
+        let queries = [
+            "libdual".to_owned(),
+            format!("libdual:{host}"),
+            format!("libdual:{foreign}"),
+            "libdual:native".to_owned(),
+            "libdual:any".to_owned(),
+            "libdual:missing".to_owned(),
+            "doc-all".to_owned(),
+            format!("doc-all:{host}"),
+            format!("doc-all:{foreign}"),
+            "doc-all:all".to_owned(),
+            "doc-all:native".to_owned(),
+            "doc-all:any".to_owned(),
+            "foreign-only".to_owned(),
+            format!("foreign-only:{host}"),
+            format!("foreign-only:{foreign}"),
+            "foreign-only:native".to_owned(),
+            "foreign-only:any".to_owned(),
+            "absent".to_owned(),
+            "absent:any".to_owned(),
+        ];
+
+        for query in &queries {
+            let expected = installed_entry(&packages, query)
+                .map(|e| (e.name.as_str(), e.architecture.as_str(), e.version.as_str()));
+            let actual =
+                lookup_installed_index(&selector_index, &foreign_any_index, query).map(|idx| {
+                    let e = &packages[idx];
+                    (e.name.as_str(), e.architecture.as_str(), e.version.as_str())
+                });
+            assert_eq!(actual, expected, "selector parity mismatch for '{query}'");
+        }
+
+        // Spot-check key Multiarch Spec semantics.
+        assert_eq!(
+            lookup_installed_index(
+                &selector_index,
+                &foreign_any_index,
+                &format!("doc-all:{host}")
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            lookup_installed_index(
+                &selector_index,
+                &foreign_any_index,
+                &format!("doc-all:{foreign}")
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_installed_index(&selector_index, &foreign_any_index, "foreign-only:native"),
+            None
+        );
+        assert_eq!(
+            lookup_installed_index(&selector_index, &foreign_any_index, "foreign-only:any"),
+            Some(3)
+        );
+        assert_eq!(
+            lookup_installed_index(&selector_index, &foreign_any_index, "libdual:native"),
+            Some(1)
+        );
     }
 }

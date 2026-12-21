@@ -6,7 +6,6 @@ use anyhow::Result as AnyhowResult;
 use crate::core::{Package, PackageSource, can_write_pacman_db, privilege};
 use crate::package_managers::{
     TransactionKind, get_system_status, invalidate_caches, traits::PackageManager,
-    types::VersionDisplay,
 };
 
 #[doc(hidden)]
@@ -408,7 +407,10 @@ where
         // has richer change metadata and AUR handling); the child must stay silent
         // to avoid double entries. System-upgrade delegations (fullupdate /
         // turboupdate) carry no packages and the child is their only recorder.
-        if matches!(command, "install" | "install-plan" | "remove" | "sync") {
+        if matches!(
+            command,
+            "install" | "install-plan" | "remove" | "sync" | "update"
+        ) {
             args.push(privilege::FLOW_PARENT_RECORDS);
         }
         privilege::run_privileged_child(&args).await
@@ -487,15 +489,16 @@ impl PackageManager for ArchPackageManager {
                     operation.assessments().to_vec(),
                 );
                 let mut after = self.security_inventory().await?;
-                let identity = |package: &super::types::SecurityPackage| {
-                    (
-                        package.name.clone(),
-                        package.version.clone(),
-                        package.architecture.clone(),
-                    )
-                };
-                before.sort_by_key(identity);
-                after.sort_by_key(identity);
+                let by_identity =
+                    |a: &super::types::SecurityPackage, b: &super::types::SecurityPackage| {
+                        (&a.name, &a.version, &a.architecture).cmp(&(
+                            &b.name,
+                            &b.version,
+                            &b.architecture,
+                        ))
+                    };
+                before.sort_by(by_identity);
+                after.sort_by(by_identity);
                 anyhow::ensure!(
                     before == after,
                     "Installed packages changed during native security audit"
@@ -533,9 +536,7 @@ impl PackageManager for ArchPackageManager {
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Vec<Package>>> + Send + '_>> {
         let query = query.to_string();
         Box::pin(async move {
-            // Offload ALPM search to blocking thread
             tokio::task::spawn_blocking(move || {
-                // Direct ALPM search is handled by search_sync in alpm_direct.rs
                 let results = crate::package_managers::search_sync(&query)?;
                 Ok(results
                     .into_iter()
@@ -614,10 +615,7 @@ impl PackageManager for ArchPackageManager {
     fn update(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
         Box::pin(async move {
             run_privileged_operation("update", &[], &[], || async {
-                tracing::info!(
-                    "{} Starting full system upgrade...",
-                    crate::cli::style::runtime("OMG")
-                );
+                tracing::info!("Starting full system upgrade");
                 run_alpm_transaction(Vec::new(), TransactionKind::SystemUpgrade).await
             })
             .await
@@ -627,15 +625,14 @@ impl PackageManager for ArchPackageManager {
     fn sync(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
         Box::pin(async move {
             let sync_start = std::time::Instant::now();
+            let synced_repos = std::sync::atomic::AtomicUsize::new(0);
             run_privileged_operation("sync", &[], &[], || async {
-                crate::package_managers::sync_databases_parallel().await?;
+                let count = super::parallel_sync::sync_databases_parallel_with_count().await?;
+                synced_repos.store(count, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             })
             .await?;
-            let repo_count = crate::core::pacman_conf::PacmanConfig::parse(
-                crate::core::paths::pacman_conf_path(),
-            )
-            .map_or(0, |config| config.repos.len());
+            let repo_count = synced_repos.load(std::sync::atomic::Ordering::Relaxed);
             let sync_elapsed = sync_start.elapsed();
             let detail = if repo_count > 0 {
                 format!(
@@ -657,10 +654,8 @@ impl PackageManager for ArchPackageManager {
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Option<Package>>> + Send + '_>> {
         let package = package.to_string();
         Box::pin(async move {
-            // SECURITY: Validate package name
             crate::core::security::validate_package_name(&package)?;
 
-            // Try direct ALPM info
             let info = tokio::task::spawn_blocking(move || {
                 crate::package_managers::get_package_info(&package)
             })
@@ -684,8 +679,6 @@ impl PackageManager for ArchPackageManager {
         &self,
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Vec<Package>>> + Send + '_>> {
         Box::pin(async move {
-            // Direct ALPM list
-            // Offload to blocking thread
             tokio::task::spawn_blocking(move || {
                 let pkgs = crate::package_managers::list_installed_fast()?;
                 Ok(pkgs
@@ -779,37 +772,33 @@ fn orphan_history_change(
 pub async fn remove_orphans() -> AnyhowResult<()> {
     let orphans = list_orphans().await?;
     if orphans.is_empty() {
-        tracing::info!(
-            "{} No orphan packages to remove.",
-            crate::cli::style::positive("✓")
-        );
+        tracing::info!("No orphan packages to remove");
         return Ok(());
     }
 
     let count = orphans.len();
-    tracing::info!(
-        "{} Found {count} orphan package(s):",
-        crate::cli::style::runtime("OMG")
-    );
+    tracing::info!(orphan_count = count, "Found orphan packages to remove");
     for pkg in &orphans {
-        tracing::info!("  {} {}", crate::cli::style::dim("→"), pkg);
+        let safe_pkg = crate::cli::style::sanitize_terminal_text(pkg);
+        tracing::info!(package = %safe_pkg, "Removing orphan package");
     }
 
     let history = crate::core::history::HistoryManager::new()?;
     let history_packages = orphans.clone();
     let changes = tokio::task::spawn_blocking(move || -> AnyhowResult<Vec<_>> {
-        let installed_versions: std::collections::HashMap<String, String> =
-            crate::package_managers::list_installed_fast()?
+        super::alpm_direct::with_handle(|handle| {
+            let localdb = handle.localdb();
+            Ok(history_packages
                 .into_iter()
-                .map(|pkg| (pkg.name, pkg.version.version_string()))
-                .collect();
-        Ok(history_packages
-            .into_iter()
-            .map(|name| {
-                let old_version = installed_versions.get(&name).cloned();
-                orphan_history_change(name, old_version)
-            })
-            .collect())
+                .map(|name| {
+                    let old_version = localdb
+                        .pkg(name.as_str())
+                        .ok()
+                        .map(|pkg| pkg.version().to_string());
+                    orphan_history_change(name, old_version)
+                })
+                .collect())
+        })
     })
     .await??;
 

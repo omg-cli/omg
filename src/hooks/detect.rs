@@ -49,18 +49,12 @@ const VERSION_FILES: &[(&str, &str)] = &[
 
 #[derive(Deserialize)]
 struct PackageJsonVersions {
-    engines: Option<PackageEngines>,
-    volta: Option<VoltaToolchain>,
+    engines: Option<PackagePins>,
+    volta: Option<PackagePins>,
 }
 
 #[derive(Deserialize)]
-struct PackageEngines {
-    node: Option<String>,
-    bun: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct VoltaToolchain {
+struct PackagePins {
     node: Option<String>,
     bun: Option<String>,
 }
@@ -76,57 +70,74 @@ struct PyProjectSection {
     requires_python: Option<String>,
 }
 
+#[cfg(test)]
 pub(super) fn read_pin_file(path: &Path) -> Result<Option<String>> {
-    crate::config::mise_env::read_bounded_regular_file(path)
-        .with_context(|| format!("Failed to read version pin file {}", path.display()))
+    read_pin_file_checked(path, false, crate::config::mise_config::current_euid())
 }
 
-fn insert_non_empty(versions: &mut HashMap<String, String>, runtime: &str, value: Option<&str>) {
-    if let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) {
-        versions.insert(runtime.to_string(), trimmed.to_string());
-    }
+fn read_pin_file_checked(path: &Path, is_ancestor: bool, euid: u32) -> Result<Option<String>> {
+    let result = if is_ancestor {
+        crate::config::mise_env::read_trusted_ancestor_file(path, euid)
+    } else {
+        crate::config::mise_env::read_bounded_regular_file(path)
+    };
+    result.with_context(|| format!("Failed to read version pin file {}", path.display()))
 }
 
-fn read_package_json_versions(dir: &Path) -> Result<Option<HashMap<String, String>>> {
-    let path = dir.join("package.json");
-    let Some(content) = read_pin_file(&path)? else {
-        return Ok(None);
+fn parse_package_json_file(
+    path: &Path,
+    versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
+) -> Result<()> {
+    let Some(content) = read_pin_file_checked(path, is_ancestor, euid)? else {
+        return Ok(());
     };
     let pkg: PackageJsonVersions = serde_json::from_str(&content)
         .with_context(|| format!("Failed to parse {}", path.display()))?;
-    let mut versions = HashMap::new();
-
-    // Process volta first (lower priority)
-    if let Some(volta) = pkg.volta {
-        insert_non_empty(&mut versions, "node", volta.node.as_deref());
-        insert_non_empty(&mut versions, "bun", volta.bun.as_deref());
+    // Dedicated pins win, then engines, with Volta as a per-runtime fallback.
+    for pins in [pkg.engines, pkg.volta].into_iter().flatten() {
+        for (runtime, value) in [("node", pins.node), ("bun", pins.bun)] {
+            if let Some(version) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                versions
+                    .entry(runtime.to_owned())
+                    .or_insert_with(|| version.to_owned());
+            }
+        }
     }
-
-    // Process engines second (higher priority - overwrites volta)
-    if let Some(engines) = pkg.engines {
-        insert_non_empty(&mut versions, "node", engines.node.as_deref());
-        insert_non_empty(&mut versions, "bun", engines.bun.as_deref());
-    }
-
-    Ok((!versions.is_empty()).then_some(versions))
+    Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn parse_tool_versions_file(
     file_path: &Path,
     versions: &mut HashMap<String, String>,
 ) -> Result<()> {
-    let Some(content) = read_pin_file(file_path)? else {
+    parse_tool_versions_file_checked(
+        file_path,
+        versions,
+        false,
+        crate::config::mise_config::current_euid(),
+    )
+}
+
+fn parse_tool_versions_file_checked(
+    file_path: &Path,
+    versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
+) -> Result<()> {
+    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
         return Ok(());
     };
     for line in content.lines() {
         let line = line.split('#').next().unwrap_or("");
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let (Some(rt_part), Some(ver_part)) = (parts.first(), parts.get(1)) else {
+        let mut parts = line.split_whitespace();
+        let (Some(rt_part), Some(ver_part)) = (parts.next(), parts.next()) else {
             continue;
         };
         let rt = normalize_runtime_name(rt_part);
-        let ver = (*ver_part).to_string();
-        versions.entry(rt).or_insert(ver);
+        versions.entry(rt).or_insert_with(|| ver_part.to_string());
     }
     Ok(())
 }
@@ -135,8 +146,10 @@ fn parse_rust_toolchain_file(
     file_path: &Path,
     runtime: &str,
     versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
 ) -> Result<()> {
-    let Some(content) = read_pin_file(file_path)? else {
+    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
         return Ok(());
     };
     let request = RustManager::parse_toolchain_content(file_path, &content)
@@ -150,12 +163,29 @@ fn parse_rust_toolchain_file(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn parse_go_mod_file(
     file_path: &Path,
     runtime: &str,
     versions: &mut HashMap<String, String>,
 ) -> Result<()> {
-    let Some(content) = read_pin_file(file_path)? else {
+    parse_go_mod_file_checked(
+        file_path,
+        runtime,
+        versions,
+        false,
+        crate::config::mise_config::current_euid(),
+    )
+}
+
+fn parse_go_mod_file_checked(
+    file_path: &Path,
+    runtime: &str,
+    versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
+) -> Result<()> {
+    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
         return Ok(());
     };
     for line in content.lines() {
@@ -174,8 +204,10 @@ pub(super) fn parse_go_mod_file(
 fn parse_pyproject_requires_python(
     file_path: &Path,
     versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
 ) -> Result<()> {
-    let Some(content) = read_pin_file(file_path)? else {
+    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
         return Ok(());
     };
     let pyproject: PyProjectToml = toml::from_str(&content)
@@ -196,11 +228,26 @@ fn parse_pyproject_requires_python(
 /// Parse a .NET `global.json` SDK pin (`{ "sdk": { "version": "9.0.100" } }`).
 /// Only the exact `sdk.version` string maps to a native install; roll-forward
 /// policies stay out of scope rather than resolving to a surprise SDK.
+#[cfg(test)]
 pub(super) fn parse_global_json_file(
     file_path: &Path,
     versions: &mut HashMap<String, String>,
 ) -> Result<()> {
-    let Some(content) = read_pin_file(file_path)? else {
+    parse_global_json_file_checked(
+        file_path,
+        versions,
+        false,
+        crate::config::mise_config::current_euid(),
+    )
+}
+
+fn parse_global_json_file_checked(
+    file_path: &Path,
+    versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
+) -> Result<()> {
+    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
         return Ok(());
     };
     let document: serde_json::Value = serde_json::from_str(&content)
@@ -223,8 +270,10 @@ fn parse_simple_version_file(
     file_path: &Path,
     runtime: &str,
     versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
 ) -> Result<()> {
-    let Some(content) = read_pin_file(file_path)? else {
+    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
         return Ok(());
     };
     let version = content.trim().trim_start_matches('v').to_string();
@@ -238,27 +287,24 @@ fn try_parse_version_file(
     filename: &str,
     file_path: &Path,
     runtime: &str,
-    dir: &Path,
     versions: &mut HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
 ) -> Result<()> {
     match filename {
-        ".tool-versions" => parse_tool_versions_file(file_path, versions)?,
-        "global.json" => parse_global_json_file(file_path, versions)?,
+        ".tool-versions" => {
+            parse_tool_versions_file_checked(file_path, versions, is_ancestor, euid)?;
+        }
+        "global.json" => parse_global_json_file_checked(file_path, versions, is_ancestor, euid)?,
         "rust-toolchain" | "rust-toolchain.toml" => {
-            parse_rust_toolchain_file(file_path, runtime, versions)?;
+            parse_rust_toolchain_file(file_path, runtime, versions, is_ancestor, euid)?;
         }
-        "package.json" => {
-            if let Some(extra) = read_package_json_versions(dir)? {
-                for (runtime, version) in extra {
-                    versions
-                        .entry(runtime)
-                        .or_insert_with(|| version.trim().to_string());
-                }
-            }
+        "package.json" => parse_package_json_file(file_path, versions, is_ancestor, euid)?,
+        "go.mod" => parse_go_mod_file_checked(file_path, runtime, versions, is_ancestor, euid)?,
+        "pyproject.toml" => {
+            parse_pyproject_requires_python(file_path, versions, is_ancestor, euid)?;
         }
-        "go.mod" => parse_go_mod_file(file_path, runtime, versions)?,
-        "pyproject.toml" => parse_pyproject_requires_python(file_path, versions)?,
-        _ => parse_simple_version_file(file_path, runtime, versions)?,
+        _ => parse_simple_version_file(file_path, runtime, versions, is_ancestor, euid)?,
     }
     Ok(())
 }
@@ -305,40 +351,51 @@ fn detect_version_pins(
     selection: &HashMap<String, String>,
     policy: PinPolicy,
 ) -> Result<HashMap<String, String>> {
+    let euid = crate::config::mise_config::current_euid();
     let mut mise_documents_read = 0;
     let mut versions = HashMap::new();
-    let mut current = Some(start.to_path_buf());
-    let mut is_start_directory = true;
-
-    while let Some(dir) = current {
-        let reject_bad_pin = is_start_directory && policy == PinPolicy::Explicit;
+    for (depth, dir) in start.ancestors().enumerate() {
+        let is_ancestor = depth > 0;
+        let trusted = if is_ancestor {
+            crate::config::mise_config::is_trusted_config_dir(dir, euid)
+        } else {
+            crate::config::mise_config::is_trusted_start_dir(dir, euid)
+        };
+        if !trusted {
+            break;
+        }
+        let reject_bad_pin = depth == 0 && policy == PinPolicy::Explicit;
         for (filename, runtime) in VERSION_FILES {
-            if versions.contains_key(*runtime) {
+            // Multi-runtime files may supply other pins even when a tool is named "multi".
+            if *runtime != "multi" && versions.contains_key(*runtime) {
                 continue;
             }
 
             let file_path = dir.join(filename);
-            if file_path.exists() {
-                let previous_versions = versions.clone();
-                if let Err(error) =
-                    try_parse_version_file(filename, &file_path, runtime, &dir, &mut versions)
-                {
-                    versions = previous_versions;
-                    if reject_bad_pin {
-                        return Err(error);
-                    }
-                    tracing::warn!(
-                        "Ignoring invalid runtime pin {}: {error:#}",
-                        file_path.display()
-                    );
+            // Parsers finish fallible reads and validation before inserting pins.
+            if let Err(error) = try_parse_version_file(
+                filename,
+                &file_path,
+                runtime,
+                &mut versions,
+                is_ancestor,
+                euid,
+            ) {
+                if reject_bad_pin {
+                    return Err(error);
                 }
+                tracing::warn!(
+                    "Ignoring invalid runtime pin {}: {error:#}",
+                    file_path.display()
+                );
             }
         }
 
         // Each directory's dedicated pins win over its mise layers. Processing
         // directories nearest-first also preserves child mise pins over parent
         // dedicated files, while aliases are merged inside the layer resolver.
-        match crate::config::mise_config::load_directory(&dir, selection) {
+        match crate::config::mise_config::load_directory_checked(dir, selection, is_ancestor, euid)
+        {
             Ok(documents) => {
                 mise_documents_read += documents.len();
                 if mise_documents_read > crate::config::mise_config::MAX_CONFIG_FILES {
@@ -359,10 +416,42 @@ fn detect_version_pins(
                 tracing::warn!("Ignoring invalid mise pins in {}: {error:#}", dir.display());
             }
         }
-
-        current = dir.parent().map(Path::to_path_buf);
-        is_start_directory = false;
     }
 
     Ok(versions)
+}
+
+#[cfg(all(test, unix))]
+mod ancestor_trust_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn detect_versions_stops_at_world_writable_sticky_ancestor() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let sticky_parent = root.path().join("shared_tmp");
+        fs::create_dir(&sticky_parent).expect("create sticky parent");
+        fs::write(sticky_parent.join(".node-version"), "18.0.0\n").expect("write parent pin");
+        fs::write(sticky_parent.join("mise.toml"), "[tools]\ngo = '1.22.0'\n")
+            .expect("write parent mise.toml");
+        fs::set_permissions(&sticky_parent, fs::Permissions::from_mode(0o1777))
+            .expect("chmod sticky parent");
+
+        let child = sticky_parent.join("project");
+        fs::create_dir(&child).expect("create child");
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).expect("chmod child");
+        fs::write(child.join(".python-version"), "3.12.0\n").expect("write child pin");
+
+        let pins = detect_versions(&child).expect("detect versions in child");
+        assert_eq!(pins.get("python").map(String::as_str), Some("3.12.0"));
+        assert!(
+            !pins.contains_key("node"),
+            "must not inherit .node-version from 0o1777 parent"
+        );
+        assert!(
+            !pins.contains_key("go"),
+            "must not inherit mise.toml from 0o1777 parent"
+        );
+    }
 }

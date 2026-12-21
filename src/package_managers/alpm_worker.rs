@@ -55,45 +55,57 @@ impl AlpmWorker {
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
 
-        let thread = thread::spawn(move || {
-            let mut loaded = match load_alpm_worker() {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    tracing::error!("Failed to initialize ALPM worker: {message}");
-                    let _ = ready_tx.send(Err(message));
+        let thread = thread::Builder::new()
+            .name("omg-alpm".into())
+            .spawn(move || {
+                let mut loaded = match load_alpm_worker() {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        tracing::error!("Failed to initialize ALPM worker: {message}");
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+
+                tracing::info!(
+                    "ALPM hot worker ready ({} repos)",
+                    loaded.handle.syncdbs().len()
+                );
+                if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
-            };
 
-            tracing::info!(
-                "ALPM hot worker ready ({} repos)",
-                loaded.handle.syncdbs().len()
-            );
-            if ready_tx.send(Ok(())).is_err() {
-                return;
-            }
-
-            while let Some(reply) = rx.blocking_recv() {
-                if worker_shutdown.load(Ordering::Acquire) {
-                    break;
+                while let Some(reply) = rx.blocking_recv() {
+                    if worker_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = refresh_if_catalog_changed(&mut loaded).and_then(|()| {
+                        let updates = collect_updates(&loaded.handle)?;
+                        loaded
+                            .epoch
+                            .ensure_unchanged(AlpmCatalogEpoch::observe()?)?;
+                        Ok(updates)
+                    });
+                    let _ = reply.send(result);
                 }
-                if reply.is_closed() {
-                    continue;
-                }
-                let result = match refresh_if_catalog_changed(&mut loaded) {
-                    Ok(()) => collect_updates(&loaded.handle),
-                    Err(error) => Err(error),
-                };
-                let _ = reply.send(result);
-            }
-            tracing::debug!("ALPM worker shutting down");
-        });
+                tracing::debug!("ALPM worker shutting down");
+            })
+            .context("Failed to spawn ALPM worker")?;
 
-        ready_rx
+        let ready = ready_rx
             .recv()
-            .context("ALPM worker exited during initialization")?
-            .map_err(anyhow::Error::msg)?;
+            .context("ALPM worker exited during initialization")
+            .and_then(|result| result);
+        if let Err(error) = ready {
+            if thread.join().is_err() {
+                tracing::error!("ALPM worker panicked during initialization");
+            }
+            return Err(error);
+        }
         Ok(Self {
             tx: Some(tx),
             shutdown,
@@ -115,6 +127,23 @@ impl AlpmWorker {
 
         rx.await
             .context("ALPM worker disconnected (it may have failed to initialize)")?
+    }
+
+    /// Shut down the native worker thread asynchronously without blocking a
+    /// Tokio runtime worker thread.
+    ///
+    /// Prefer calling this from async contexts before dropping [`AlpmWorker`];
+    /// [`Drop`] remains as a synchronous fallback that joins inline.
+    pub async fn shutdown(mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            match tokio::task::spawn_blocking(move || thread.join()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => tracing::error!("ALPM worker panicked during shutdown"),
+                Err(error) => tracing::error!(%error, "Failed to join ALPM worker shutdown task"),
+            }
+        }
     }
 }
 
@@ -189,6 +218,34 @@ mod tests {
         assert!(
             exited.load(Ordering::Acquire),
             "drop returned before the native-owner thread exited"
+        );
+    }
+
+    #[test]
+    fn shutdown_joins_native_owner_thread_without_blocking_runtime() {
+        let (tx, mut rx) = request_channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_on_thread = Arc::clone(&exited);
+        let thread = std::thread::spawn(move || {
+            while rx.blocking_recv().is_some() {}
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            exited_on_thread.store(true, Ordering::Release);
+        });
+        let worker = AlpmWorker {
+            tx: Some(tx),
+            thread: Some(thread),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("single-threaded Tokio runtime");
+        runtime.block_on(worker.shutdown());
+
+        assert!(
+            exited.load(Ordering::Acquire),
+            "async shutdown returned before the native-owner thread exited"
         );
     }
 
@@ -442,7 +499,10 @@ mod tests {
                 let error = AlpmWorker::new()
                     .err()
                     .expect("invalid worker policy must fail");
-                assert!(error.to_string().contains("PackageSometimes"), "{error:#}");
+                assert!(
+                    format!("{error:#}").contains("PackageSometimes"),
+                    "{error:#}"
+                );
             },
         );
     }

@@ -121,6 +121,54 @@ pub async fn run(
     run_with_status_path(listener, state, socket_path, fast_status_path).await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+fn socket_identity(path: &std::path::Path) -> std::io::Result<Option<SocketIdentity>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => Ok(Some(SocketIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Verify kernel-attested `SO_PEERCRED` peer UID against the daemon's own UID
+/// (`unix(7)` / `SO_PEERCRED`).
+fn verify_peer_uid(peer_uid: std::io::Result<u32>, expected_uid: u32) -> Result<()> {
+    match peer_uid {
+        Ok(uid) if uid == expected_uid => Ok(()),
+        Ok(uid) => anyhow::bail!(
+            "Refusing daemon socket connection from unexpected UID {uid} (expected {expected_uid})"
+        ),
+        Err(error) => Err(error).context("Failed to verify daemon socket peer credentials"),
+    }
+}
+
+/// Compute `(request_deadline, handler_deadline)` within one combined timeout
+/// budget, reserving a bounded flush window (`min(1s, write_cap)`) so a timed-out
+/// request can still deliver its error envelope before `request_deadline`.
+fn request_timeout_budget(
+    started_at: tokio::time::Instant,
+    total: Duration,
+    write_cap: Duration,
+) -> (tokio::time::Instant, tokio::time::Instant) {
+    let request_deadline = started_at + total;
+    let handler_grace = Duration::from_secs(1).min(write_cap).min(total);
+    let handler_deadline = request_deadline
+        .checked_sub(handler_grace)
+        .unwrap_or(started_at);
+    (request_deadline, handler_deadline)
+}
+
 async fn write_fast_status_async(
     status: crate::core::fast_status::FastStatus,
     path: PathBuf,
@@ -130,7 +178,7 @@ async fn write_fast_status_async(
 ) -> Result<bool> {
     let published = tokio::task::spawn_blocking(move || {
         let mut result = Ok(());
-        let published = state.with_current_index_at(&index, cache_gen, || {
+        let published = state.with_current_disk_cache_at(&index, cache_gen, || {
             result = status.write_to_file(state.remember_fast_status_path(path));
         });
         result.map(|()| published)
@@ -213,6 +261,18 @@ async fn run_with_status_path(
     fast_status_path: PathBuf,
 ) -> Result<()> {
     state.remember_fast_status_path(fast_status_path.clone());
+    let socket_path_for_id = socket_path.clone();
+    let expected_socket_id =
+        tokio::task::spawn_blocking(move || socket_identity(&socket_path_for_id))
+            .await
+            .context("Socket identity inspection task panicked")?
+            .with_context(|| format!("Failed to inspect daemon socket {}", socket_path.display()))?
+            .with_context(|| {
+                format!(
+                    "Daemon socket {} is missing or not a Unix socket",
+                    socket_path.display()
+                )
+            })?;
     let shutdown_token = CancellationToken::new();
     let _cancel_on_drop = shutdown_token.clone().drop_guard();
     let mut workers = tokio::task::JoinSet::new();
@@ -224,7 +284,6 @@ async fn run_with_status_path(
     // connection task ends.
     let connection_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
-    // START BACKGROUND WORKER
     let state_worker = Arc::clone(&state);
     let worker_token = shutdown_token.child_token();
     // Clone the parent token so the health check can trigger a full shutdown
@@ -351,23 +410,25 @@ async fn run_with_status_path(
             #[cfg(feature = "fedora")]
             if let Some(observation) = rpm_observation {
                 state
-                    .publish_observed_status(&index, res_arc, observation)
+                    .publish_observed_status(&index, cache_gen, res_arc, observation)
                     .await;
                 return;
             }
-            // The in-memory cache is authoritative, so persistence is best-effort.
-            // Run the synchronous disk write (read + serialize + fsync + rename)
-            // on the blocking pool so it never stalls the async executor while
-            // holding the index read lock.
+            // Update in-memory status under `index` read lock, then persist to
+            // disk under `disk_cache_lock` on the blocking pool so `index`
+            // RwLock is never held across `fsync` (Tokio docs: spawn_blocking).
             let state_persist = Arc::clone(state);
-            let index_persist = Arc::clone(&index);
             if let Err(error) = tokio::task::spawn_blocking(move || {
-                state_persist.with_current_index_at(&index_persist, cache_gen, || {
-                    if let Err(error) = state_persist.persistent.set_status(&res_arc) {
-                        tracing::warn!("Failed to persist status cache: {error}");
-                    }
-                    state_persist.cache.update_status(res_arc);
+                let updated = state_persist.with_current_index_at(&index, cache_gen, || {
+                    state_persist.cache.update_status(Arc::clone(&res_arc));
                 });
+                if updated {
+                    state_persist.with_current_disk_cache_at(&index, cache_gen, || {
+                        if let Err(error) = state_persist.persistent.set_status(&res_arc) {
+                            tracing::warn!("Failed to persist status cache: {error}");
+                        }
+                    });
+                }
             })
             .await
             {
@@ -404,9 +465,31 @@ async fn run_with_status_path(
                     }
                 }
                 BackgroundEvent::SocketHealth => {
-                    if !socket_path.exists() {
+                    // Inspect `(dev, ino)` on the blocking pool (Tokio docs:
+                    // avoid blocking `stat(2)` on async worker threads) so both
+                    // unlinked and replaced socket nodes trigger shutdown.
+                    let path = socket_path.clone();
+                    let healthy = match tokio::task::spawn_blocking(move || socket_identity(&path))
+                        .await
+                    {
+                        Ok(Ok(Some(current))) => current == expected_socket_id,
+                        Ok(Ok(None)) => false,
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                %error,
+                                path = %socket_path.display(),
+                                "Failed to inspect daemon socket during health check"
+                            );
+                            false
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "Socket health inspection task panicked");
+                            false
+                        }
+                    };
+                    if !healthy {
                         let failure = format!(
-                            "Daemon socket {} was removed externally",
+                            "Daemon socket {} was removed externally or replaced",
                             socket_path.display()
                         );
                         tracing::error!("{failure}; initiating shutdown");
@@ -519,6 +602,13 @@ async fn run_with_status_path(
                         }
                     }
                 };
+                let expected_uid = nix::unistd::getuid().as_raw();
+                if let Err(error) =
+                    verify_peer_uid(stream.peer_cred().map(|cred| cred.uid()), expected_uid)
+                {
+                    tracing::warn!("{error:#}");
+                    continue;
+                }
                 let state = Arc::clone(&state);
                 let client_token = shutdown_token.child_token();
 
@@ -591,12 +681,18 @@ async fn drain_daemon_tasks(
         let mut failure = None;
         while let Some(result) = workers.join_next().await {
             if let Err(error) = result {
-                failure = Some(error);
+                tracing::error!(%error, "Daemon background worker failed during shutdown");
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
         }
         while let Some(result) = connections.join_next().await {
             if let Err(error) = result {
-                failure = Some(error);
+                tracing::error!(%error, "Daemon connection task failed during shutdown");
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
         }
         match failure {
@@ -714,32 +810,19 @@ where
     Ok(())
 }
 
-async fn send_response_frame<W>(
-    framed: &mut FramedWrite<W, LengthDelimitedCodec>,
-    response_bytes: Vec<u8>,
-) -> Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    send_response_frame_with_timeout(framed, response_bytes, CLIENT_WRITE_TIMEOUT).await
-}
-
-/// Encode and send one error frame, accounting bytes sent. The shared tail
-/// keeps a future edit from forgetting the metric.
+/// Propagate failed writes so callers retire a potentially partial frame.
 async fn send_error_response<W>(
     framed: &mut FramedWrite<W, LengthDelimitedCodec>,
     id: u64,
     code: i32,
     message: String,
-) where
+) -> Result<()>
+where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let response = Response::Error { id, code, message };
-    if let Ok(response_bytes) = crate::daemon::protocol::encode_frame(&response)
-        && let Err(error) = send_response_frame(framed, response_bytes).await
-    {
-        tracing::warn!("Failed to send daemon error response: {error}");
-    }
+    let bytes = crate::daemon::protocol::encode_frame(&response)?;
+    send_response_frame_with_timeout(framed, bytes, CLIENT_WRITE_TIMEOUT).await
 }
 
 /// Handle a single client connection.
@@ -757,7 +840,6 @@ async fn handle_client_with_idle_timeout(
     idle_timeout: Duration,
     cancellation: CancellationToken,
 ) -> Result<()> {
-    // METRICS: Track active connections using RAII guard
     let _guard = ConnectionGuard::new();
 
     // LengthDelimitedCodec applies max_frame_length to encode and decode.
@@ -807,7 +889,6 @@ async fn handle_client_with_idle_timeout(
             }
         };
 
-        // METRICS: Track bytes received
         GLOBAL_METRICS.add_bytes_received(bytes.len() as u64);
 
         // SECURITY: A malformed payload means we cannot trust anything further
@@ -826,6 +907,7 @@ async fn handle_client_with_idle_timeout(
                 );
                 // Answer once so the client learns WHY instead of hanging for
                 // its full timeout, then close — the stream is unusable.
+                GLOBAL_METRICS.inc_requests_failed();
                 send_error_response(
                     &mut framed_write,
                     0,
@@ -834,20 +916,19 @@ async fn handle_client_with_idle_timeout(
                         "unsupported peer protocol version {peer} (this daemon speaks {ours}); update omg"
                     ),
                 )
-                .await;
-                GLOBAL_METRICS.inc_requests_failed();
+                .await?;
                 break;
             }
             Err(e) => {
                 tracing::warn!("malformed frame header: {e}");
+                GLOBAL_METRICS.inc_requests_failed();
                 send_error_response(
                     &mut framed_write,
                     0,
                     error_codes::PARSE_ERROR,
                     format!("malformed frame header: {e}"),
                 )
-                .await;
-                GLOBAL_METRICS.inc_requests_failed();
+                .await?;
                 break;
             }
         };
@@ -864,14 +945,13 @@ async fn handle_client_with_idle_timeout(
                 );
                 GLOBAL_METRICS.inc_validation_failures();
                 GLOBAL_METRICS.inc_requests_failed();
-                send_error_response(&mut framed_write, 0, error_codes::PARSE_ERROR, msg).await;
+                send_error_response(&mut framed_write, 0, error_codes::PARSE_ERROR, msg).await?;
                 break;
             }
         };
 
         let request_id = request.id();
 
-        // SECURITY: Enforce per-connection rate limiting
         if rate_limiter.check().is_err() {
             tracing::warn!("Client rate limit exceeded for request {}", request_id);
             audit_log_nonblocking(
@@ -889,19 +969,23 @@ async fn handle_client_with_idle_timeout(
                 error_codes::RATE_LIMITED,
                 "Rate limit exceeded. Please slow down.".to_string(),
             )
-            .await;
+            .await?;
             continue;
         }
 
-        // Handle request and write response within one combined REQUEST_TIMEOUT
-        // budget so handler + slow-client write cannot exceed the drain deadline.
-        let request_deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        let (request_deadline, handler_deadline) = request_timeout_budget(
+            tokio::time::Instant::now(),
+            REQUEST_TIMEOUT,
+            CLIENT_WRITE_TIMEOUT,
+        );
+        let mut timed_out = false;
         let response = tokio::time::timeout_at(
-            request_deadline,
+            handler_deadline,
             handle_request(Arc::clone(&state), request),
         )
         .await
         .unwrap_or_else(|_| {
+            timed_out = true;
             tracing::warn!(
                 "Request {} timed out after {:?}",
                 request_id,
@@ -918,12 +1002,24 @@ async fn handle_client_with_idle_timeout(
             }
         });
 
-        // Encode and send response within the remaining request budget (capped at CLIENT_WRITE_TIMEOUT)
+        // Large audit responses can spend part of the write budget in encoding.
+        let response_bytes = encode_bounded_response(&response, request_id)?;
         let remaining = request_deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(CLIENT_WRITE_TIMEOUT);
-        let response_bytes = encode_bounded_response(&response, request_id)?;
-        send_response_frame_with_timeout(&mut framed_write, response_bytes, remaining).await?;
+        if let Err(error) =
+            send_response_frame_with_timeout(&mut framed_write, response_bytes, remaining).await
+        {
+            if !timed_out {
+                return Err(error);
+            }
+            tracing::debug!(
+                %error,
+                request_id,
+                "Failed to flush timeout error envelope to client"
+            );
+            break;
+        }
     }
 
     tracing::debug!("Client disconnected");
@@ -1899,6 +1995,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn partial_rate_limit_frame_propagates_write_timeout() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let (writer, mut peer) = tokio::io::duplex(1);
+        let mut framed = FramedWrite::new(writer, LengthDelimitedCodec::new());
+        let error = send_error_response(
+            &mut framed,
+            42,
+            error_codes::RATE_LIMITED,
+            "slow down".into(),
+        )
+        .await
+        .expect_err("a partial error frame must terminate the connection");
+        assert!(error.to_string().contains("write timed out"));
+        drop(framed);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await?;
+        assert_eq!(received.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn background_maintenance_survives_intervening_health_ticks() {
         let start = tokio::time::Instant::now();
         let mut schedule = BackgroundSchedule::new();
@@ -2290,6 +2408,86 @@ mod tests {
                 "request limits apply after cache lookup"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_peer_uid_accepts_owner_and_rejects_mismatch_or_error() {
+        assert!(super::verify_peer_uid(Ok(1000), 1000).is_ok());
+
+        let mismatch = super::verify_peer_uid(Ok(2000), 1000).unwrap_err();
+        assert!(
+            mismatch
+                .to_string()
+                .contains("unexpected UID 2000 (expected 1000)"),
+            "{mismatch:#}"
+        );
+
+        let io_error = super::verify_peer_uid(
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            1000,
+        )
+        .unwrap_err();
+        assert!(
+            io_error
+                .to_string()
+                .contains("Failed to verify daemon socket peer credentials"),
+            "{io_error:#}"
+        );
+    }
+
+    #[test]
+    fn request_timeout_budget_reserves_flush_grace_without_overflow() {
+        let now = tokio::time::Instant::now();
+        let (request_deadline, handler_deadline) =
+            super::request_timeout_budget(now, super::REQUEST_TIMEOUT, super::CLIENT_WRITE_TIMEOUT);
+        assert_eq!(request_deadline.duration_since(now), super::REQUEST_TIMEOUT);
+        assert_eq!(
+            request_deadline.duration_since(handler_deadline),
+            Duration::from_secs(1)
+        );
+
+        // When write_cap is smaller than 1s, grace clamps to write_cap.
+        let (req_small, handler_small) =
+            super::request_timeout_budget(now, super::REQUEST_TIMEOUT, Duration::from_millis(250));
+        assert_eq!(
+            req_small.duration_since(handler_small),
+            Duration::from_millis(250)
+        );
+
+        // When total budget is smaller than 1s, grace clamps to total without underflow.
+        let (req_tiny, handler_tiny) = super::request_timeout_budget(
+            now,
+            Duration::from_millis(100),
+            super::CLIENT_WRITE_TIMEOUT,
+        );
+        assert_eq!(handler_tiny, now);
+        assert_eq!(
+            req_tiny.duration_since(handler_tiny),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn socket_identity_detects_replacement_and_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("health.sock");
+        let first_listener = std::os::unix::net::UnixListener::bind(&path)?;
+        let first_id = super::socket_identity(&path)?.context("bound socket identity")?;
+
+        std::fs::remove_file(&path)?;
+        assert_eq!(super::socket_identity(&path)?, None);
+
+        let second_listener = std::os::unix::net::UnixListener::bind(&path)?;
+        let second_id = super::socket_identity(&path)?.context("replacement socket identity")?;
+        assert_ne!(first_id, second_id);
+
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"not a socket")?;
+        assert_eq!(super::socket_identity(&path)?, None);
+
+        drop(first_listener);
+        drop(second_listener);
         Ok(())
     }
 }

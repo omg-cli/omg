@@ -17,18 +17,25 @@ use super::protocol::StatusResult;
 /// Current on-disk status snapshot format.
 const STATUS_FORMAT_VERSION: u32 = 2;
 
+/// Single-pass envelope for deserializing `status-cache.json` without parsing
+/// the file twice (Rust Performance Book: Avoiding redundant parsing/allocations).
 #[derive(Deserialize)]
-struct StatusVersion {
+struct RawStatusEnvelope {
     format_version: u32,
+    published_at: Option<SystemTime>,
+    status: Option<StatusResult>,
 }
 
-#[derive(Deserialize)]
-struct LegacyStatusV1 {
-    status: StatusResult,
+#[derive(Serialize)]
+struct PersistedStatusWrite<'a> {
+    format_version: u32,
+    published_at: SystemTime,
+    status: &'a StatusResult,
 }
 
-#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 struct PersistedStatus {
+    #[cfg(test)]
     format_version: u32,
     published_at: SystemTime,
     status: StatusResult,
@@ -61,10 +68,11 @@ impl PersistentCache {
             .map(|snapshot| snapshot.status))
     }
 
-    /// Validate known versions without rewriting legacy or forward-version files.
+    /// Validate known versions in a single JSON parse pass without rewriting
+    /// legacy or forward-version files.
     fn read_snapshot(&self) -> Result<Option<PersistedStatus>> {
-        let content = match std::fs::read_to_string(&self.path) {
-            Ok(content) => content,
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(error).context(format!(
@@ -73,21 +81,33 @@ impl PersistentCache {
                 ));
             }
         };
-        let version: StatusVersion = serde_json::from_str(&content)
+        let envelope: RawStatusEnvelope = serde_json::from_slice(&bytes)
             .with_context(|| format!("Malformed daemon status cache: {}", self.path.display()))?;
-        match version.format_version {
+        match envelope.format_version {
             1 => {
-                let legacy: LegacyStatusV1 = serde_json::from_str(&content)
+                let status = envelope
+                    .status
                     .context("Malformed version-1 daemon status cache")?;
                 tracing::debug!(
-                    total_packages = legacy.status.total_packages,
+                    total_packages = status.total_packages,
                     "Legacy status snapshot has no publication time; refresh required"
                 );
                 Ok(None)
             }
-            STATUS_FORMAT_VERSION => serde_json::from_str(&content)
-                .map(Some)
-                .context("Malformed version-2 daemon status cache"),
+            STATUS_FORMAT_VERSION => {
+                let published_at = envelope
+                    .published_at
+                    .context("Malformed version-2 daemon status cache")?;
+                let status = envelope
+                    .status
+                    .context("Malformed version-2 daemon status cache")?;
+                Ok(Some(PersistedStatus {
+                    #[cfg(test)]
+                    format_version: STATUS_FORMAT_VERSION,
+                    published_at,
+                    status,
+                }))
+            }
             unknown => anyhow::bail!("Unsupported daemon status cache format version {unknown}"),
         }
     }
@@ -95,10 +115,10 @@ impl PersistentCache {
     pub(crate) fn set_status(&self, status: &StatusResult) -> Result<()> {
         // Never replace unknown or malformed data with a guessed current schema.
         let _ = self.read_snapshot()?;
-        let persisted = PersistedStatus {
+        let persisted = PersistedStatusWrite {
             format_version: STATUS_FORMAT_VERSION,
             published_at: SystemTime::now(),
-            status: status.clone(),
+            status,
         };
         let content =
             serde_json::to_vec(&persisted).context("Failed to serialize daemon status cache")?;

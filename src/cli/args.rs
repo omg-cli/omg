@@ -115,10 +115,10 @@ pub enum Commands {
         #[arg(long, conflicts_with_all = ["fast", "turbo"])]
         aur_only: bool,
         /// Fast mode: sync + upgrade in single operation (no preview)
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "check")]
         fast: bool,
         /// Turbo mode: skip sync, use cached data, parallel extraction (fastest)
-        #[arg(short = 'T', long)]
+        #[arg(short = 'T', long, conflicts_with = "check")]
         turbo: bool,
     },
 
@@ -318,7 +318,7 @@ pub enum Commands {
 
     /// Generate man pages for OMG commands
     GenerateMan {
-        /// Output directory for man pages (default: ~/.local/share/man/man1)
+        /// Output directory for man pages (default: <data-dir>/man/man1)
         #[arg(short, long)]
         output: Option<String>,
     },
@@ -357,7 +357,7 @@ pub enum Commands {
         #[arg(short, long, allow_hyphen_values = true)]
         last: String,
         /// Full command line
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         full: Option<String>,
     },
 
@@ -918,7 +918,7 @@ pub enum TeamCommands {
     },
     /// Join an existing team by remote URL
     Join {
-        /// GitHub Gist URL or ID
+        /// GitHub Gist HTTPS URL
         url: String,
     },
     /// Show team status and member sync state
@@ -1124,6 +1124,16 @@ pub struct SlsaCertificateIdentity {
 
 #[derive(Subcommand, Debug)]
 pub enum AuditCommands {
+    /// Check an exact package version with OMG Security before installation
+    #[command(disable_version_flag = true)]
+    Check {
+        /// Registry or distribution release, e.g. npm, PyPI, crates.io or Debian:12
+        ecosystem: String,
+        /// Published package name
+        name: String,
+        /// Exact version, including the release for distribution packages
+        version: String,
+    },
     /// Scan installed packages; optionally fail when findings are reported
     Scan {
         /// Exit nonzero when the scan reports any vulnerabilities
@@ -1132,7 +1142,7 @@ pub enum AuditCommands {
     },
     /// Generate Software Bill of Materials (SBOM) in `CycloneDX` format
     Sbom {
-        /// Output file path (default: ~/.local/share/omg/sbom/sbom-`<timestamp>`.json)
+        /// Output file path (default: <data-dir>/omg/sbom/sbom-`<timestamp>`-`<uuid>`.json)
         #[arg(short, long)]
         output: Option<String>,
         /// Generate an installed-package inventory without advisory matching
@@ -1167,6 +1177,9 @@ pub enum AuditCommands {
         package: String,
         #[command(flatten)]
         certificate_identity: SlsaCertificateIdentity,
+        /// Verify offline using a local Sigstore bundle (.sigstore.json)
+        #[arg(long, value_name = "PATH")]
+        bundle: Option<String>,
     },
     /// Scan installed package licenses (Arch backend only)
     Licenses {
@@ -1426,6 +1439,21 @@ mod tests {
             ])
             .is_ok()
         );
+        let check = Cli::try_parse_from([
+            "omg",
+            "audit",
+            "check",
+            "npm",
+            "@scope/pkg",
+            "1.0.0",
+            "--json",
+        ])
+        .unwrap();
+        assert!(check.json);
+        assert!(matches!(check.command, Commands::Audit {
+            command: Some(AuditCommands::Check { ecosystem, name, version })
+        } if ecosystem == "npm" && name == "@scope/pkg" && version == "1.0.0"));
+        assert!(Cli::try_parse_from(["omg", "audit", "check", "npm", "pkg"]).is_err());
         let parsed = Cli::try_parse_from(["omg", "audit", "scan", "--fail-on-findings"])
             .expect("explicit finding gate must parse");
         assert!(matches!(
@@ -1514,6 +1542,37 @@ mod tests {
                 message.contains("cannot be used with") && message.contains(fast_flag),
                 "--aur-only vs {fast_flag} must name the clap conflict, got: {message}"
             );
+
+            let check_error = Cli::try_parse_from(["omg", "update", "--check", fast_flag])
+                .expect_err(&format!("--check must conflict with {fast_flag}"));
+            assert_eq!(
+                check_error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "--check vs {fast_flag} must be a clap ArgumentConflict"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_full_accepts_leading_hyphen_values() {
+        let parsed = Cli::try_parse_from([
+            "omg",
+            "complete",
+            "--shell",
+            "bash",
+            "--current",
+            "-y",
+            "--last",
+            "install",
+            "--full",
+            "-y omg install",
+        ])
+        .expect("complete --full must accept hyphen-prefixed values");
+        match parsed.command {
+            Commands::Complete { full, .. } => {
+                assert_eq!(full.as_deref(), Some("-y omg install"));
+            }
+            other => panic!("expected Complete, got {other:?}"),
         }
     }
 

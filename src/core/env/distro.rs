@@ -96,12 +96,23 @@ pub fn is_omarchy() -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
-fn read_os_release() -> std::io::Result<String> {
-    read_os_release_at(
-        Path::new("/etc/os-release"),
-        Path::new("/usr/lib/os-release"),
-    )
+/// Read the host `os-release(5)` file, falling back from `/etc/os-release` to
+/// `/usr/lib/os-release` only when `/etc/os-release` does not exist.
+pub(crate) fn read_os_release() -> std::io::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        read_os_release_at(
+            Path::new("/etc/os-release"),
+            Path::new("/usr/lib/os-release"),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "os-release is only available on Linux",
+        ))
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -133,58 +144,24 @@ pub fn use_debian_backend() -> bool {
     }
 }
 
-/// Classify a distribution from its os-release `ID`/`ID_LIKE` values.
-///
-/// Order matters:
-/// 1. Arch family (pacman/ALPM backend).
-/// 2. Fedora/RHEL family (DNF backend).
-/// 3. Ubuntu family — including derivatives such as Pop!_OS, KDE neon, and
-///    elementary that declare `ubuntu` in `ID_LIKE`. They must classify as
-///    [`Distro::Ubuntu`] so consumers like self-update pick Ubuntu-built
-///    artifacts; package-manager selection treats Ubuntu and Debian alike.
-/// 4. Debian family (apt backend). Pure-Debian-claimed derivatives such as
-///    Linux Mint (`ID_LIKE="debian"`) land here; they still get the apt
-///    backend.
+/// Prefer a recognized ID, then the first recognized ID_LIKE token.
+/// This follows os-release's order from closest to farthest relative.
 fn classify(id: &str, id_like: &str) -> Distro {
-    // Arch Linux and derivatives
-    if is_like(id, id_like, "arch") {
-        return Distro::Arch;
-    }
-
-    // Fedora and RHEL-family
-    if id == "fedora"
-        || is_like(id, id_like, "fedora")
-        || is_like(id, id_like, "rhel")
-        || id == "rhel"
-        || id == "centos"
-        || id == "rocky"
-        || id == "almalinux"
-    {
-        return Distro::Fedora;
-    }
-
-    // Ubuntu and Ubuntu-family derivatives (checked before debian since every
-    // Ubuntu derivative is also debian-like)
-    if id == "ubuntu" || is_like(id, id_like, "ubuntu") {
-        return Distro::Ubuntu;
-    }
-
-    // Debian and other derivatives
-    if id == "debian" || is_like(id, id_like, "debian") {
-        return Distro::Debian;
-    }
-
-    Distro::Unknown
+    std::iter::once(id)
+        .chain(id_like.split_whitespace())
+        .find_map(|identifier| match identifier {
+            "arch" => Some(Distro::Arch),
+            "fedora" | "rhel" | "centos" | "rocky" | "almalinux" => Some(Distro::Fedora),
+            "ubuntu" => Some(Distro::Ubuntu),
+            "debian" => Some(Distro::Debian),
+            _ => None,
+        })
+        .unwrap_or(Distro::Unknown)
 }
 
-fn is_like(id: &str, id_like: &str, needle: &str) -> bool {
-    id == needle
-        || id_like
-            .split_whitespace()
-            .any(|value| value.trim() == needle)
-}
-
-fn parse_os_release(contents: &str) -> HashMap<String, String> {
+/// Parse `os-release(5)` `KEY=VALUE` assignments without shell evaluation.
+#[must_use]
+pub(crate) fn parse_os_release(contents: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for line in contents.lines() {
         let line = line.trim();
@@ -295,6 +272,14 @@ mod tests {
         // backend, so Debian classification is acceptable there.
         assert_eq!(classify("linuxmint", "debian"), Distro::Debian);
         assert_eq!(classify("kali", "debian"), Distro::Debian);
+    }
+
+    #[test]
+    fn explicit_distro_and_declared_parent_order_take_precedence() {
+        assert_eq!(classify("fedora", "arch"), Distro::Fedora);
+        assert_eq!(classify("debian", "ubuntu arch"), Distro::Debian);
+        assert_eq!(classify("custom", "unknown debian arch"), Distro::Debian);
+        assert_eq!(classify("custom", "arch debian"), Distro::Arch);
     }
 
     #[test]

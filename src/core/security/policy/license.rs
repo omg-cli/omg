@@ -43,7 +43,7 @@ pub(crate) fn assess_license_expression(license: &str) -> LicenseAssessment {
                     unresolved_review: category == LicenseClassification::Unknown,
                 }
             }
-            SpdxExpr::With { id } => LicenseAssessment {
+            SpdxExpr::With { id, .. } => LicenseAssessment {
                 category: classify_license_id(id),
                 unresolved_review: true,
             },
@@ -66,6 +66,7 @@ pub(crate) fn assess_license_expression(license: &str) -> LicenseAssessment {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn classify_license_expression(license: &str) -> LicenseClassification {
     assess_license_expression(license).category
 }
@@ -129,20 +130,21 @@ pub(crate) fn license_matches_allowlist(license: &str, allowed: &[String]) -> bo
     spdx_expr_allowed(&expr, allowed)
 }
 
-/// A parsed SPDX license expression: an identifier (optionally carrying a
-/// `WITH` exception, evaluated by its base identifier), a conjunction, a
-/// disjunction, or a parenthesized grouping.
+/// A parsed SPDX license expression: an identifier, an identifier with a
+/// `WITH` exception (SPDX v2.3 Annex IV / SPDX v3.0 SimpleLicensing), a
+/// conjunction, or a disjunction.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum SpdxExpr {
     Id(String),
-    With { id: String },
+    With { id: String, exception: String },
     And(Box<SpdxExpr>, Box<SpdxExpr>),
     Or(Box<SpdxExpr>, Box<SpdxExpr>),
 }
 
 fn spdx_expr_allowed(expr: &SpdxExpr, allowed: &[String]) -> bool {
     match expr {
-        SpdxExpr::Id(id) | SpdxExpr::With { id } => spdx_id_allowed(id, allowed),
+        SpdxExpr::Id(id) => spdx_id_allowed(id, allowed),
+        SpdxExpr::With { id, exception } => spdx_with_allowed(id, exception, allowed),
         SpdxExpr::And(left, right) => {
             spdx_expr_allowed(left, allowed) && spdx_expr_allowed(right, allowed)
         }
@@ -152,17 +154,43 @@ fn spdx_expr_allowed(expr: &SpdxExpr, allowed: &[String]) -> bool {
     }
 }
 
-/// Whole-token identifier match preserving the historical `+` suffix rules:
-/// `MIT+` satisfies an `MIT` entry and `MIT` satisfies an `MIT+` entry.
+/// Match a single license identifier against one allowlist entry.
+///
+/// Exact case-insensitive matches are permitted. An allowlist entry with `+`
+/// (e.g. `MIT+`) also permits the base identifier (`MIT`), but an allowlist
+/// entry without `+` (`MIT`) does NOT satisfy `MIT+` (which grants unreviewed
+/// future versions; SPDX v2.3 Annex IV, CWE-863). Custom references
+/// (`LicenseRef-`, `DocumentRef-`, `AdditionRef-`) require exact matches.
+fn spdx_id_matches_entry(id: &str, allowed: &str) -> bool {
+    if id.starts_with("licenseref-")
+        || id.starts_with("documentref-")
+        || id.starts_with("additionref-")
+    {
+        return id.eq_ignore_ascii_case(allowed);
+    }
+    id.eq_ignore_ascii_case(allowed)
+        || allowed
+            .strip_suffix('+')
+            .is_some_and(|base| id.eq_ignore_ascii_case(base))
+}
+
 fn spdx_id_allowed(id: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|allowed| {
-        id.eq_ignore_ascii_case(allowed)
-            || id
-                .strip_suffix('+')
-                .is_some_and(|base| base.eq_ignore_ascii_case(allowed))
-            || allowed
-                .strip_suffix('+')
-                .is_some_and(|base| id.eq_ignore_ascii_case(base))
+    allowed.iter().any(|entry| spdx_id_matches_entry(id, entry))
+}
+
+/// Match `id WITH exception` only when the allowlist explicitly permits that
+/// exact `(id, exception)` pair (case-insensitive; SPDX v2.3 Annex IV, CWE-863).
+fn spdx_with_allowed(id: &str, exception: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|entry| {
+        let mut parts = entry.split_whitespace();
+        let (Some(allow_id), Some(op), Some(allow_exc), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        op.eq_ignore_ascii_case("WITH")
+            && spdx_id_matches_entry(id, allow_id)
+            && exception.eq_ignore_ascii_case(allow_exc)
     })
 }
 
@@ -197,11 +225,24 @@ fn spdx_identifier_valid(id: &str) -> bool {
                 .strip_prefix("licenseref-")
                 .is_some_and(reference_part);
     }
-    let base = id.strip_suffix('+').unwrap_or(id);
-    !base.is_empty()
-        && base
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    if let Some(reference) = id
+        .strip_prefix("licenseref-")
+        .or_else(|| id.strip_prefix("additionref-"))
+    {
+        return reference_part(reference);
+    }
+    !id.starts_with("documentref-") && reference_part(id.strip_suffix('+').unwrap_or(id))
+}
+
+/// Validate the RHS of `WITH` per SPDX v2.3 Annex IV and SPDX v3.0
+/// SimpleLicensing: must be a standard exception ID or `AdditionRef-` (never
+/// `LicenseRef-`, `DocumentRef-`, or a `+` suffix).
+fn spdx_exception_valid(id: &str) -> bool {
+    !id.starts_with("licenseref-")
+        && !id.starts_with("documentref-")
+        && !id.ends_with('+')
+        && !id.contains(':')
+        && spdx_identifier_valid(id)
 }
 
 pub(super) fn spdx_tokenize(license: &str) -> Option<Vec<SpdxToken>> {
@@ -270,8 +311,9 @@ pub(super) fn spdx_tokenize(license: &str) -> Option<Vec<SpdxToken>> {
 }
 
 /// Recursive-descent parser for SPDX expressions with `AND` binding tighter
-/// than `OR`. Juxtaposed identifiers without an operator keep the historical
-/// any-token (OR) semantics instead of failing previously-accepted inputs.
+/// than `OR`. Juxtaposed identifiers without an operator fail closed as `AND`
+/// because space-separated package metadata entries represent cumulative
+/// obligations (CWE-863).
 pub(super) struct SpdxParser {
     pub(super) tokens: Vec<SpdxToken>,
     pub(super) pos: usize,
@@ -323,9 +365,9 @@ impl SpdxParser {
                 let right = self.parse_atom()?;
                 expr = SpdxExpr::And(Box::new(expr), Box::new(right));
             } else if matches!(self.peek(), Some(SpdxToken::Id(_) | SpdxToken::Open)) {
-                // Juxtaposition: legacy operator-less input stays OR-any.
+                // Juxtaposition: space-separated obligations fail closed as AND (CWE-863).
                 let right = self.parse_atom()?;
-                expr = SpdxExpr::Or(Box::new(expr), Box::new(right));
+                expr = SpdxExpr::And(Box::new(expr), Box::new(right));
             } else {
                 break;
             }
@@ -350,9 +392,10 @@ impl SpdxParser {
                 self.pos += 1;
                 if self.eat(&SpdxToken::With) {
                     match self.peek() {
-                        Some(SpdxToken::Id(_)) => {
+                        Some(SpdxToken::Id(exception)) if spdx_exception_valid(exception) => {
+                            let exception = exception.clone();
                             self.pos += 1;
-                            Some(SpdxExpr::With { id })
+                            Some(SpdxExpr::With { id, exception })
                         }
                         _ => None,
                     }
@@ -379,6 +422,19 @@ pub fn combined_license_expression<'a>(
             .checked_add(license.len())?
             .checked_add(2)?;
         if length > MAX_LICENSE_BYTES {
+            return None;
+        }
+        // Each entry must stay inside its own group, even if parentheses
+        // would balance across the complete list.
+        let mut depth = 0usize;
+        for byte in license.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        if depth != 0 {
             return None;
         }
         expression.push_str(separator);

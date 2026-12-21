@@ -41,14 +41,39 @@ pub(crate) async fn enforce_install_policy(
     {
         return Err(crate::core::security::PolicyError::PreparedAdmissionRequired.into());
     }
-    let assessments = if policy.advisory_requirement == AdvisoryRequirement::Optional
-        || (prepared_arch_admission
-            && policy.advisory_requirement == AdvisoryRequirement::FreshSnapshot)
-    {
+    let explicit_policy = *policy != crate::core::security::SecurityPolicy::default();
+    let defer_to_prepared_arch = prepared_arch_admission
+        && policy.advisory_requirement == AdvisoryRequirement::FreshSnapshot;
+    let assessments = if defer_to_prepared_arch {
         vec![PackageAssessment::unknown(
             packages[0].clone(),
             UnknownCoverage::NotRequested,
         )]
+    } else if policy.advisory_requirement == AdvisoryRequirement::Optional {
+        if explicit_policy && policy.minimum_grade > crate::core::security::SecurityGrade::Risk {
+            match scanner
+                .assess_packages(&packages, AssessmentUse::Admission)
+                .await
+            {
+                Ok(assessments) => assessments,
+                Err(error) => {
+                    tracing::warn!(
+                        package = %name,
+                        %error,
+                        "Optional advisory check unavailable under explicit policy; continuing without findings"
+                    );
+                    vec![PackageAssessment::unknown(
+                        packages[0].clone(),
+                        UnknownCoverage::EvidenceUnavailable,
+                    )]
+                }
+            }
+        } else {
+            vec![PackageAssessment::unknown(
+                packages[0].clone(),
+                UnknownCoverage::NotRequested,
+            )]
+        }
     } else {
         scanner
             .assess_packages(&packages, AssessmentUse::Admission)
@@ -113,7 +138,7 @@ pub async fn install(
     .await
 }
 
-fn deduplicate_packages(packages: &[String]) -> Vec<String> {
+pub(crate) fn deduplicate_packages(packages: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::with_capacity(packages.len());
     packages
         .iter()
@@ -233,5 +258,139 @@ mod tests {
     fn duplicate_install_targets_are_processed_once_in_request_order() {
         let packages = vec!["alpha".to_string(), "beta".to_string(), "alpha".to_string()];
         assert_eq!(deduplicate_packages(&packages), ["alpha", "beta"]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn explicit_policy_with_optional_advisories_still_enforces_scanner_findings() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::core::security::policy::AdvisoryRequirement;
+        use crate::core::security::scan::{
+            AdvisoryProvenance, FindingApplicability, InstalledIdentity, Vulnerability,
+        };
+        use crate::core::security::vulnerability::{
+            AssessmentUse, PackageAssessment, PackageCoverage, VulnerabilityError,
+            VulnerabilitySource,
+        };
+        use crate::core::security::{PolicyError, SecurityGrade, SecurityPolicy};
+        use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
+
+        struct StubScanner {
+            calls: AtomicUsize,
+            vulnerable: bool,
+        }
+
+        impl VulnerabilitySource for StubScanner {
+            fn assess_packages<'a>(
+                &'a self,
+                packages: &'a [SecurityPackage],
+                _use_case: AssessmentUse,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = std::result::Result<
+                                Vec<PackageAssessment>,
+                                VulnerabilityError,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(packages
+                        .iter()
+                        .cloned()
+                        .map(|package| {
+                            let findings = if self.vulnerable {
+                                vec![Vulnerability {
+                                    id: "CVE-2026-0001".into(),
+                                    summary: "Test vulnerability".into(),
+                                    score: None,
+                                    advisory_severity: None,
+                                    native_advisory: None,
+                                    applicability: FindingApplicability::Applicable,
+                                    affected_installed: vec![InstalledIdentity::from(&package)],
+                                }]
+                            } else {
+                                Vec::new()
+                            };
+                            PackageAssessment {
+                                package,
+                                coverage: PackageCoverage::Assessed {
+                                    provenance: AdvisoryProvenance::Osv {
+                                        ecosystem: "fixture".into(),
+                                    },
+                                },
+                                findings,
+                            }
+                        })
+                        .collect())
+                })
+            }
+        }
+
+        temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build install policy test runtime");
+            let version = crate::package_managers::parse_version_or_zero("1.0-1");
+            let origin = SecurityOrigin::DistributionPackage;
+
+            // Default policy skips the scanner so offline test-mode installs stay network-free.
+            let default_scanner = StubScanner {
+                calls: AtomicUsize::new(0),
+                vulnerable: true,
+            };
+            let default_policy = SecurityPolicy::default();
+            runtime
+                .block_on(super::enforce_install_policy(
+                    &default_policy,
+                    &default_scanner,
+                    "demo",
+                    &version,
+                    origin.clone(),
+                    Some("MIT"),
+                ))
+                .expect("default permissive policy should not fail on skipped optional scan");
+            assert_eq!(default_scanner.calls.load(Ordering::SeqCst), 0);
+
+            // Explicit policy with minimum_grade > Risk must invoke the scanner even under Optional.
+            let explicit_scanner = StubScanner {
+                calls: AtomicUsize::new(0),
+                vulnerable: true,
+            };
+            let explicit_policy = SecurityPolicy {
+                minimum_grade: SecurityGrade::Verified,
+                advisory_requirement: AdvisoryRequirement::Optional,
+                ..SecurityPolicy::default()
+            };
+            let err = runtime
+                .block_on(super::enforce_install_policy(
+                    &explicit_policy,
+                    &explicit_scanner,
+                    "demo",
+                    &version,
+                    origin,
+                    Some("MIT"),
+                ))
+                .expect_err("explicit policy must reject vulnerable package reported by scanner");
+            assert_eq!(explicit_scanner.calls.load(Ordering::SeqCst), 1);
+            assert!(
+                matches!(
+                    err.downcast_ref::<PolicyError>(),
+                    Some(PolicyError::GradeTooLow {
+                        grade: SecurityGrade::Risk,
+                        minimum: SecurityGrade::Verified,
+                        ..
+                    })
+                ),
+                "unexpected error: {err:#}"
+            );
+        });
     }
 }

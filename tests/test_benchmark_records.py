@@ -1225,6 +1225,33 @@ class TrixieBenchmarkIdentityTests(unittest.TestCase):
 
 
 class HyperfineExportTests(unittest.TestCase):
+    def test_preflight_requires_real_stdout_from_each_tool(self) -> None:
+        script = (Path(__file__).resolve().parents[1] / "benchmark-hyperfine.sh").read_text()
+        helpers = script[script.index("preflight_match() {"):script.index("archive_results() {")]
+        start = script.index('PRE_DIR="$BENCH_DIR/preflight"')
+        checks = script[start:script.index('python3 - "$EXPORT_DIR/preflight.json"', start)]
+        fixture = """
+set -euo pipefail
+RED= GREEN= NC= BENCH_DIR=. OMG=omg
+omg() {
+    if [[ $1 == ec ]]; then printf '%s\\n' "$COUNT"; else echo firefox; fi
+}
+pacman() { if [[ "pacman $1" != "$SKIP" ]]; then echo firefox; fi; }
+yay() { if [[ "yay $1" != "$SKIP" ]]; then echo firefox; else echo firefox >&2; fi; }
+"""
+        for skip, count, accepted in [
+            ("none", "123", True), ("yay -Si", "123", False),
+            ("yay -Qe", "123", False), ("pacman -Qe", "123", False),
+            ("none", "1\n23", False), ("none", "000", False),
+        ]:
+            with self.subTest(skip=skip, count=count):
+                result = subprocess.run(
+                    ["bash", "-c", fixture + helpers + checks],
+                    cwd=self.output, capture_output=True, text=True,
+                    env={**os.environ, "SKIP": skip, "COUNT": count},
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory(prefix="hyperfine-export-")
         self.addCleanup(self.directory.cleanup)

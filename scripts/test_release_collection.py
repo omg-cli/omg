@@ -156,9 +156,11 @@ class ReleaseCollection(unittest.TestCase):
 
     def test_complete_bundle_and_invalid_variants(self):
         for case in ('complete', 'missing-trixie', 'duplicate-trixie',
-                     'corrupt-trixie', 'unexpected', 'malformed-json', 'nested-format'):
+                     'corrupt-trixie', 'unexpected', 'malformed-json', 'nested-format',
+                     'trailing-space', 'embedded-nul'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
-                if case in ('complete', 'corrupt-trixie', 'malformed-json', 'nested-format'):
+                if case in ('complete', 'corrupt-trixie', 'malformed-json', 'nested-format',
+                            'trailing-space', 'embedded-nul'):
                     self.require_jq()
                 root = Path(directory)
                 artifacts = root / 'artifacts'
@@ -173,8 +175,11 @@ class ReleaseCollection(unittest.TestCase):
                         archive_dir = artifacts / 'download\nbatch'
                         archive_dir.mkdir()
                     (archive_dir / name).write_bytes(payload)
+                    marker = '*' if platform.endswith('darwin') else ' '
+                    suffix = {'trailing-space': ' ', 'embedded-nul': '\x00extra'}.get(case, '')
                     (artifacts / (name + '.sha256')).write_text(
-                        f'{hashlib.sha256(payload).hexdigest()}  {name}\n', encoding='utf-8', newline='\n')
+                        f'{hashlib.sha256(payload).hexdigest()} {marker}{name}{suffix}\n',
+                        encoding='utf-8', newline='\n')
                 trixie = 'omg-v1.2.3-x86_64-linux-debian-trixie.tar.gz'
                 if case == 'duplicate-trixie':
                     (artifacts / 'duplicate').mkdir()
@@ -203,6 +208,7 @@ class ReleaseCollection(unittest.TestCase):
                 else:
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     diagnostic = ('checksum mismatch' if case == 'corrupt-trixie'
+                                  else 'checksum sidecar' if case in ('trailing-space', 'embedded-nul')
                                   else 'CycloneDX JSON' if case in sbom
                                   else 'exact platform allowlist')
                     self.assertIn(diagnostic, result.stderr)

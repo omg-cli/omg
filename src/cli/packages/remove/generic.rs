@@ -9,21 +9,16 @@ pub async fn remove_dry_run(packages: &[String]) -> Result<()> {
 }
 
 pub(super) async fn confirmation_count(packages: &[String]) -> Result<usize> {
-    let manager = crate::package_managers::get_package_manager()?;
-    if matches!(manager.name(), "apt" | "dnf") {
-        preview(packages, false).await
-    } else {
-        Ok(packages.len())
-    }
+    preview(packages, false).await
 }
 
-pub(super) async fn preview(packages: &[String], dry_run: bool) -> Result<usize> {
-    crate::core::security::validate_package_names(packages)?;
+async fn preview(packages: &[String], dry_run: bool) -> Result<usize> {
+    super::validate_removal_targets(packages, Some(crate::package_managers::resolve_backend()?))?;
     let manager = crate::package_managers::get_package_manager()?;
     let native = matches!(manager.name(), "apt" | "dnf");
     let selected = if native {
         manager.removal_plan(packages).await?
-    } else {
+    } else if dry_run {
         let installed = manager.list_installed().await?;
         packages
             .iter()
@@ -38,6 +33,8 @@ pub(super) async fn preview(packages: &[String], dry_run: bool) -> Result<usize>
                 })
             })
             .collect::<Result<Vec<_>>>()?
+    } else {
+        return Ok(packages.len());
     };
 
     report_preview(&selected, native, dry_run);
@@ -73,8 +70,8 @@ pub(super) fn report_preview(
         println!(
             "    {} {} {}",
             style::error("✗"),
-            style::package(&package.name),
-            style::version(&package.version)
+            style::package(&style::sanitize_terminal_text(&package.name)),
+            style::version(&style::sanitize_terminal_text(&package.version))
         );
     }
 
@@ -90,7 +87,7 @@ pub(super) fn report_preview(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
 
@@ -112,6 +109,10 @@ mod tests {
                     .enable_all()
                     .build()?
                     .block_on(async {
+                        assert_eq!(
+                            crate::package_managers::resolve_backend()?,
+                            crate::package_managers::Backend::Mock
+                        );
                         let manager = crate::package_managers::get_package_manager()?;
                         let packages = ["git".to_owned()];
                         manager.install(&packages).await?;

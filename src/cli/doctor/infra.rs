@@ -45,7 +45,11 @@ pub(super) fn check_debian_infra_at(status: &std::path::Path, lists: &std::path:
         match result {
             Ok(()) => println!("  {}", style::success(&debian_health_label(label, path))),
             Err(error) => {
-                println!("  {} {label}: {error:#}", style::error("✗"));
+                println!(
+                    "  {} {label}: {}",
+                    style::error("✗"),
+                    style::sanitize_terminal_text(&format!("{error:#}"))
+                );
                 issues += 1;
             }
         }
@@ -55,7 +59,10 @@ pub(super) fn check_debian_infra_at(status: &std::path::Path, lists: &std::path:
 
 #[cfg(any(feature = "debian", feature = "debian-pure"))]
 pub(super) fn debian_health_label(label: &str, path: &std::path::Path) -> String {
-    format!("{label} ({})", path.display())
+    format!(
+        "{label} ({})",
+        style::sanitize_terminal_text(&path.display().to_string())
+    )
 }
 
 /// Check the tools and local package database used by the Fedora backend.
@@ -69,7 +76,11 @@ pub(super) async fn check_fedora_infra() -> usize {
     let dnf = match crate::core::privilege::system_command("dnf") {
         Ok(command) => Some(command),
         Err(error) => {
-            println!("  {} DNF backend unavailable: {error}", style::error("✗"));
+            println!(
+                "  {} DNF backend unavailable: {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&error.to_string())
+            );
             issues += 1;
             None
         }
@@ -77,7 +88,11 @@ pub(super) async fn check_fedora_infra() -> usize {
     let rpm = match crate::core::privilege::system_command("rpm") {
         Ok(command) => Some(command),
         Err(error) => {
-            println!("  {} RPM backend unavailable: {error}", style::error("✗"));
+            println!(
+                "  {} RPM backend unavailable: {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&error.to_string())
+            );
             issues += 1;
             None
         }
@@ -127,7 +142,11 @@ pub(super) async fn check_fedora_installed_db(
             1
         }
         Err(error) => {
-            println!("  {} {error:#}", style::error("✗"));
+            println!(
+                "  {} {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&format!("{error:#}"))
+            );
             1
         }
     }
@@ -154,7 +173,11 @@ pub(super) async fn check_fedora_package_db(
             1
         }
         Err(error) => {
-            println!("  {} {error:#}", style::error("✗"));
+            println!(
+                "  {} {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&format!("{error:#}"))
+            );
             1
         }
     }
@@ -314,13 +337,14 @@ pub(super) async fn check_homebrew_paths(
         println!(
             "  {} Homebrew executable missing ({})",
             style::error("✗"),
-            brew.display()
+            style::sanitize_terminal_text(&brew.display().to_string())
         );
         return 1;
     }
 
     let mut issues = 0;
     for (option, path) in expected {
+        let safe_path = style::sanitize_terminal_text(&path.display().to_string());
         match query_homebrew_path(brew, option, Duration::from_secs(5)).await {
             Ok(actual) if actual == path => {
                 if option != "--prefix" {
@@ -329,8 +353,9 @@ pub(super) async fn check_homebrew_paths(
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
                             println!(
-                                "  {} Homebrew {option} inventory cannot be read: {error}",
-                                style::error("✗")
+                                "  {} Homebrew {option} inventory cannot be read: {}",
+                                style::error("✗"),
+                                style::sanitize_terminal_text(&error.to_string())
                             );
                             issues += 1;
                             continue;
@@ -338,25 +363,27 @@ pub(super) async fn check_homebrew_paths(
                     }
                 }
                 println!(
-                    "  {} Homebrew {option} matches backend ({})",
+                    "  {} Homebrew {option} matches backend ({safe_path})",
                     style::success("✓"),
-                    path.display()
                 );
             }
             Ok(actual) => {
                 println!(
-                    "  {} Homebrew {option} differs from backend: brew={}, omg={}",
+                    "  {} Homebrew {option} differs from backend: brew={}, omg={safe_path}",
                     style::error("✗"),
                     style::sanitize_terminal_text(&actual.display().to_string())
                         .chars()
                         .take(160)
                         .collect::<String>(),
-                    path.display()
                 );
                 issues += 1;
             }
             Err(error) => {
-                println!("  {} Homebrew {option} failed: {error}", style::error("✗"));
+                println!(
+                    "  {} Homebrew {option} failed: {}",
+                    style::error("✗"),
+                    style::sanitize_terminal_text(&error.to_string())
+                );
                 issues += 1;
             }
         }
@@ -406,32 +433,31 @@ pub(super) async fn check_arch_infra() -> usize {
     let mut issues = 0;
 
     let conf_path = crate::core::paths::pacman_conf_path();
+    let safe_conf_path = style::sanitize_terminal_text(&conf_path.display().to_string());
     let mut db_path: Option<String> = None;
     if conf_path.exists() {
         match crate::core::pacman_conf::PacmanConfig::parse(&conf_path) {
             Ok(config) => {
                 println!(
-                    "  {} pacman configuration ({}, {} repos configured)",
+                    "  {} pacman configuration ({safe_conf_path}, {} repos configured)",
                     style::success("✓"),
-                    conf_path.display(),
                     config.repos.len()
                 );
                 db_path = config.db_path;
             }
             Err(e) => {
                 println!(
-                    "  {} invalid pacman configuration ({}): {e}",
+                    "  {} invalid pacman configuration ({safe_conf_path}): {}",
                     style::error("✗"),
-                    conf_path.display()
+                    style::sanitize_terminal_text(&e.to_string())
                 );
                 issues += 1;
             }
         }
     } else {
         println!(
-            "  {} pacman configuration missing ({})",
+            "  {} pacman configuration missing ({safe_conf_path})",
             style::error("✗"),
-            conf_path.display()
         );
         issues += 1;
     }
@@ -440,12 +466,14 @@ pub(super) async fn check_arch_infra() -> usize {
         Ok(path) => path,
         Err(error) => {
             println!(
-                "  {} ALPM local package database path unavailable: {error}",
-                style::error("✗")
+                "  {} ALPM local package database path unavailable: {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&error.to_string())
             );
             return issues + 1 + check_pacman_lock(db_path.as_deref());
         }
     };
+    let safe_local_dir = style::sanitize_terminal_text(&local_dir.display().to_string());
     if local_dir.is_dir() {
         let health =
             crate::package_managers::pacman_db::check_native_local_db_health(&local_dir).await;
@@ -455,45 +483,42 @@ pub(super) async fn check_arch_infra() -> usize {
                 let packages = observed.packages;
                 if let Err(error) = &observed.native {
                     println!(
-                        "  {} ALPM native database check failed ({}): {error}",
+                        "  {} ALPM native database check failed ({safe_local_dir}): {}",
                         style::error("✗"),
-                        local_dir.display()
+                        style::sanitize_terminal_text(&error.to_string())
                     );
                     for entry in &observed.missing {
                         println!(
                             "  {} ALPM dependency unsatisfied: {} requires {}",
                             style::error("✗"),
-                            entry.package,
-                            entry.dependency
+                            style::sanitize_terminal_text(&entry.package),
+                            style::sanitize_terminal_text(&entry.dependency)
                         );
                     }
                 }
                 if observed.native.is_ok() {
                     println!(
-                        "  {} ALPM local package database ({}, {packages} packages verified), dependencies/conflicts/ownership verified",
+                        "  {} ALPM local package database ({safe_local_dir}, {packages} packages verified), dependencies/conflicts/ownership verified",
                         style::success("✓"),
-                        local_dir.display()
                     );
                 } else if !observed.missing.is_empty() {
                     println!(
-                        "  {} ALPM local package database inconsistent: {} of {packages} dependencies unmet ({})",
+                        "  {} ALPM local package database inconsistent: {} of {packages} dependencies unmet ({safe_local_dir})",
                         style::error("✗"),
                         observed.missing.len(),
-                        local_dir.display()
                     );
                 }
             }
             Err(error) => println!(
-                "  {} ALPM local package database inconsistent ({}): {error}",
+                "  {} ALPM local package database inconsistent ({safe_local_dir}): {}",
                 style::error("✗"),
-                local_dir.display()
+                style::sanitize_terminal_text(&error.to_string())
             ),
         }
     } else {
         println!(
-            "  {} ALPM local package database missing ({})",
+            "  {} ALPM local package database missing ({safe_local_dir})",
             style::error("✗"),
-            local_dir.display()
         );
         issues += 1;
     }
@@ -547,9 +572,17 @@ pub(super) fn any_manager_running(
         if pid == self_pid {
             continue;
         }
-        match std::fs::read_to_string(entry.path().join("comm")) {
-            Ok(comm) if DB_LOCK_HOLDERS.contains(&comm.trim()) => return Ok(true),
-            Ok(_) => {}
+        match std::fs::read(entry.path().join("comm")) {
+            Ok(comm) => {
+                // Linux comm names are bytes. Only the final newline is added by procfs.
+                let name = comm.strip_suffix(b"\n").unwrap_or(&comm);
+                if DB_LOCK_HOLDERS
+                    .iter()
+                    .any(|holder| holder.as_bytes() == name)
+                {
+                    return Ok(true);
+                }
+            }
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     || error.raw_os_error() == Some(nix::libc::ESRCH) => {}
@@ -578,6 +611,11 @@ pub(super) fn check_pacman_lock_with(
             style::error("✗"),
             format!("Cannot inspect database lock: {error}"),
         ),
+        Ok(metadata) if !metadata.is_file() => (
+            true,
+            style::error("✗"),
+            "Database lock is not a regular file".to_owned(),
+        ),
         Ok(_) => match manager_running() {
             Ok(true) => (
                 false,
@@ -596,6 +634,10 @@ pub(super) fn check_pacman_lock_with(
             ),
         },
     };
-    println!("  {icon} {detail} ({})", lock.display());
+    println!(
+        "  {icon} {} ({})",
+        style::sanitize_terminal_text(&detail),
+        style::sanitize_terminal_text(&lock.display().to_string())
+    );
     usize::from(issue)
 }

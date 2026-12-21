@@ -33,7 +33,7 @@ def milliseconds(value: object) -> float | None:
     return converted if math.isfinite(converted) and converted >= 0 else None
 
 
-def extract_command_measurement(json_path: str, command: str) -> Measurement | None:
+def extract_command_measurement(json_path: str, *commands: str) -> Measurement | None:
     """Extract one command's timing distribution from Hyperfine JSON."""
     try:
         with open(json_path, encoding="utf-8") as handle:
@@ -44,15 +44,29 @@ def extract_command_measurement(json_path: str, command: str) -> Measurement | N
 
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         return None
-    for result in data["results"]:
-        if not isinstance(result, dict) or result.get("command") != command:
-            continue
+    matches = [row for row in data["results"]
+               if isinstance(row, dict) and row.get("command") in commands]
+    if len(matches) > 1:
+        raise ValueError(f"{json_path}: duplicate measurements for {commands[0]}")
+    if matches:
+        result = matches[0]
+        command = result["command"]
+        times = result.get("times")
+        if "exit_codes" in result:
+            codes = result["exit_codes"]
+            if (
+                not isinstance(codes, list)
+                or not codes
+                or not isinstance(times, list)
+                or len(codes) != len(times)
+                or any(type(code) is not int or code != 0 for code in codes)
+            ):
+                raise ValueError(f"{json_path}: {command} has invalid or nonzero exit codes")
         mean_ms = milliseconds(result.get("mean"))
         if mean_ms is None or mean_ms == 0:
             return None
 
         stddev_ms = milliseconds(result.get("stddev"))
-        times = result.get("times")
         samples = (
             len(times)
             if isinstance(times, list)
@@ -66,11 +80,7 @@ def extract_command_measurement(json_path: str, command: str) -> Measurement | N
 
 def extract_daemon_measurement(json_path: str) -> Measurement | None:
     """Resolve the OMG driver under its current or legacy hyperfine label."""
-    for label in DAEMON_LABELS:
-        found = extract_command_measurement(json_path, label)
-        if found is not None:
-            return found
-    return None
+    return extract_command_measurement(json_path, *DAEMON_LABELS)
 
 
 def confidence_bounds(measurement: Measurement) -> tuple[float, float]:
@@ -258,4 +268,7 @@ def check_regression() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(check_regression())
+    try:
+        sys.exit(check_regression())
+    except ValueError as error:
+        sys.exit(str(error))

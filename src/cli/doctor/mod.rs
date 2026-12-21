@@ -4,7 +4,7 @@ mod infra;
 mod network;
 mod turbo;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::cli::style;
 #[cfg(unix)]
@@ -76,8 +76,9 @@ pub async fn run(network: bool, eol: bool) -> Result<()> {
         }
         Err(error) => {
             println!(
-                "  {} Package backend unavailable: {error}",
-                style::error("✗")
+                "  {} Package backend unavailable: {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&error.to_string())
             );
             issues += 1;
             // Native infrastructure checks are meaningful only when this
@@ -215,7 +216,9 @@ pub async fn run(network: bool, eol: bool) -> Result<()> {
     if eol {
         println!();
         println!("{}", style::header("Runtime EOL Status"));
-        issues += check_eol_runtimes()?;
+        let (eol_issues, unknown) = check_eol_runtimes(crate::runtimes::probe_version)?;
+        issues += eol_issues;
+        warnings += unknown;
     }
 
     finish_doctor(issues, warnings)
@@ -301,79 +304,61 @@ fn supported_distro_label(distro: Distro) -> Option<&'static str> {
     }
 }
 
-/// Check for end-of-life runtimes
-fn check_eol_runtimes() -> Result<usize> {
+/// Return lifecycle issues and runtimes with unknown support separately.
+fn check_eol_runtimes(probe: impl Fn(&str) -> Option<String>) -> Result<(usize, usize)> {
+    use crate::runtimes::eol::{EolStatus, evaluate_eol_runtimes};
+
+    let findings = evaluate_eol_runtimes(jiff::Timestamp::now(), probe)?;
     let mut issues = 0;
-    let mut probed = 0;
     let mut unknown = 0;
-    let now = jiff::Timestamp::now();
-    let warning_ts = crate::runtimes::eol::eol_warning_cutoff(now)
-        .context("Failed to compute EOL warning window")?;
 
-    // Get installed runtime versions
-    let runtimes = [
-        "node", "python", "rust", "go", "ruby", "java", "bun", "deno",
-    ];
-
-    for runtime in &runtimes {
-        if let Some(version) = crate::runtimes::probe_version(runtime) {
-            probed += 1;
-            // Check against EOL dates. The canonical table is application
-            // data, so malformed dates are a defect and must not silently
-            // classify an unsupported runtime as healthy.
-            let mut eol_warning = None;
-
-            let components = crate::runtimes::eol::version_components(&version);
-            let Some(entry) = crate::runtimes::eol::find_eol_entry(runtime, &components) else {
+    for finding in &findings {
+        let displayed_version = style::version(&style::sanitize_terminal_text(&finding.version));
+        match finding.status {
+            EolStatus::Unknown => {
                 println!(
                     "  {} {} {} - {}",
                     style::warning("?"),
-                    style::runtime(runtime),
-                    style::version(&version),
+                    style::runtime(finding.runtime),
+                    displayed_version,
                     style::dim("Support data unavailable")
                 );
                 unknown += 1;
-                continue;
-            };
-            let eol_date =
-                jiff::civil::Date::strptime("%Y-%m-%d", entry.eol_date).with_context(|| {
-                    format!(
-                        "Invalid EOL date {:?} for {runtime} in the canonical runtime table",
-                        entry.eol_date
-                    )
-                })?;
-            let zoned = eol_date
-                .at(0, 0, 0, 0)
-                .to_zoned(jiff::tz::TimeZone::UTC)
-                .context("Failed to convert runtime EOL date to UTC")?;
-            let eol_timestamp = zoned.timestamp();
-            if now > eol_timestamp {
-                eol_warning = Some(format!("EOL since {}", entry.eol_date));
-            } else if warning_ts > eol_timestamp {
-                eol_warning = Some(format!("EOL on {}", entry.eol_date));
             }
-
-            if let Some(warning) = eol_warning {
+            EolStatus::Eol => {
+                let warning = format!("EOL since {}", finding.eol_date.unwrap_or("unknown"));
                 println!(
                     "  {} {} {} - {}",
                     style::warning("⚠"),
-                    style::runtime(runtime),
-                    style::version(&version),
+                    style::runtime(finding.runtime),
+                    displayed_version,
                     style::error(&warning)
                 );
                 issues += 1;
-            } else {
+            }
+            EolStatus::EndingSoon => {
+                let warning = format!("EOL on {}", finding.eol_date.unwrap_or("unknown"));
+                println!(
+                    "  {} {} {} - {}",
+                    style::warning("⚠"),
+                    style::runtime(finding.runtime),
+                    displayed_version,
+                    style::error(&warning)
+                );
+                issues += 1;
+            }
+            EolStatus::Active => {
                 println!(
                     "  {} {} {}",
                     style::success("✓"),
-                    style::runtime(runtime),
-                    style::version(&version)
+                    style::runtime(finding.runtime),
+                    displayed_version
                 );
             }
         }
     }
 
-    if probed == 0 {
+    if findings.is_empty() {
         println!("  {}", style::dim("No managed runtimes were detected."));
     } else if issues == 0 && unknown == 0 {
         println!(
@@ -382,16 +367,11 @@ fn check_eol_runtimes() -> Result<usize> {
         );
     }
 
-    Ok(issues)
+    Ok((issues, unknown))
 }
 
 fn check_optional_command(cmd: &str, purpose: &str, warnings: &mut usize) {
-    let available = if crate::core::paths::test_mode() {
-        true
-    } else {
-        which::which(cmd).is_ok()
-    };
-    if available {
+    if crate::core::paths::test_mode() || which::which(cmd).is_ok() {
         println!(
             "  {}",
             style::success(&format!("Optional tool available: {cmd}"))
@@ -406,11 +386,9 @@ fn check_optional_command(cmd: &str, purpose: &str, warnings: &mut usize) {
 }
 
 fn check_required_system_command(cmd: &str, issues: &mut usize) {
-    if crate::core::paths::test_mode() {
-        println!("  {}", style::success(&format!("Found dependency: {cmd}")));
-        return;
-    }
-    if crate::core::privilege::root_controlled_program_path(cmd).is_ok() {
+    if crate::core::paths::test_mode()
+        || crate::core::privilege::root_controlled_program_path(cmd).is_ok()
+    {
         println!("  {}", style::success(&format!("Found dependency: {cmd}")));
     } else {
         println!("  {}", style::error(&format!("Missing dependency: {cmd}")));
@@ -449,7 +427,7 @@ async fn check_daemon() -> DaemonStatus {
         Ok(Ok(_)) => DaemonStatus::Running,
         Err(_) => {
             println!(
-                "    {} Daemon socket accepted connection, but ping timed out (unresponsive)",
+                "    {} Daemon connection or ping timed out (unresponsive)",
                 style::warning("⚠"),
             );
             DaemonStatus::SocketStale
@@ -457,6 +435,7 @@ async fn check_daemon() -> DaemonStatus {
         Ok(Err(e)) => {
             // Provide diagnostic feedback without following symlinks.
             let socket_path = crate::core::paths::socket_path();
+            let safe_socket = style::sanitize_terminal_text(&socket_path.display().to_string());
             if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
                 use std::os::unix::fs::MetadataExt;
                 let socket_uid = meta.uid();
@@ -464,9 +443,8 @@ async fn check_daemon() -> DaemonStatus {
 
                 if socket_uid != current_uid {
                     println!(
-                        "    {} Socket exists at {}, but belongs to a different user",
+                        "    {} Socket exists at {safe_socket}, but belongs to a different user",
                         style::error("✗"),
-                        socket_path.display()
                     );
                     println!(
                         "      Hint: The daemon was likely started by a different user. Try restarting it."
@@ -475,10 +453,9 @@ async fn check_daemon() -> DaemonStatus {
                 }
 
                 println!(
-                    "    {} Socket exists at {}, but connection failed: {:#}",
+                    "    {} Socket exists at {safe_socket}, but connection failed: {}",
                     style::warning("⚠"),
-                    socket_path.display(),
-                    e
+                    style::sanitize_terminal_text(&format!("{e:#}"))
                 );
                 DaemonStatus::SocketStale
             } else {
@@ -489,7 +466,7 @@ async fn check_daemon() -> DaemonStatus {
                     println!(
                         "    {} Daemon socket found at {} but client failed to connect!",
                         style::warning("⚠"),
-                        common_path.display()
+                        style::sanitize_terminal_text(&common_path.display().to_string())
                     );
                     println!("      Hint: Check if the daemon process is actually alive.");
                     DaemonStatus::SocketStale

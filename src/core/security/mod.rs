@@ -9,6 +9,7 @@ pub(crate) mod package_review;
 #[cfg(feature = "pgp")]
 pub mod pgp;
 pub mod policy;
+pub(crate) mod project_lock;
 pub mod sbom;
 mod sbom_shared;
 pub mod scan;

@@ -17,6 +17,27 @@ fn disconnected_global_writer_marks_collection_incomplete() -> anyhow::Result<()
 }
 
 #[test]
+fn failed_marker_write_is_retried_on_next_loss() -> anyhow::Result<()> {
+    const NAME: &str =
+        "core::security::audit::completeness_tests::failed_marker_write_is_retried_on_next_loss";
+    if crate::core::testing::run_isolated_test(NAME) {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let audit = directory.path().join("audit");
+    super::init_audit_logger_in(audit.join("audit.jsonl"))?;
+    let saved = directory.path().join("saved");
+    std::fs::rename(&audit, &saved)?;
+    std::fs::write(&audit, b"temporarily unavailable")?;
+    super::mark_audit_incomplete();
+    std::fs::remove_file(&audit)?;
+    std::fs::rename(saved, &audit)?;
+    super::mark_audit_incomplete();
+    assert!(audit.join("incomplete").is_file());
+    Ok(())
+}
+
+#[test]
 fn drain_timeout_does_not_leave_a_blocked_sender() {
     let (sender, _receiver) = std::sync::mpsc::sync_channel(0);
     let start = std::time::Instant::now();

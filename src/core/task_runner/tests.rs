@@ -158,9 +158,27 @@ fn task_runtime_cannot_be_replaced_by_final_environment_paths() {
             let document: toml::Value = toml::from_str(&overlays[0]).unwrap();
             let parsed = crate::config::mise_env::parse_mise_env(&document, owner.path()).unwrap();
             for name in [
-                "node", "nodejs", "python", "python3", "rustc", "cargo", "java", "javac", "erl",
-                "erlc", "swift", "swiftc", "go", "ruby", "bun", "pi", "deno", "zig", "dotnet",
+                "node",
+                "nodejs",
+                "python",
+                "python3",
+                "rustc",
+                "cargo",
+                "java",
+                "javac",
+                "erl",
+                "erlc",
+                "swift",
+                "swiftc",
+                "go",
+                "ruby",
+                "bun",
+                "pi",
+                "deno",
+                "zig",
+                "dotnet",
                 "php",
+                "python3.12",
             ] {
                 let executable = alternate.join(name);
                 fs::write(
@@ -584,11 +602,20 @@ fn missing_manager_cannot_bootstrap_through_unreviewed_corepack() {
     )
     .unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let result = temp_env::with_var("PATH", Some(directory.path()), || {
-        ensure_js_package_manager("pnpm")
-    });
+    let mut command = Command::new("pnpm");
+    command
+        .current_dir(directory.path())
+        .env("PATH", directory.path());
+    let result = ensure_js_package_manager(&mut command);
     let error = result.expect_err("unreviewed corepack must not install a package manager");
     assert!(!marker.exists());
+    std::os::unix::fs::symlink(&binary, directory.path().join("pnpm")).unwrap();
+    command.env("COREPACK_ENABLE_NETWORK", "1");
+    ensure_js_package_manager(&mut command).unwrap();
+    assert_eq!(
+        command_environment(&command).unwrap()["COREPACK_ENABLE_NETWORK"],
+        "0"
+    );
     assert!(
         error.to_string().contains("omg tool install pnpm"),
         "bootstrap must direct users through reviewed npm installation: {error:#}"
@@ -1064,6 +1091,10 @@ fn runtime_pins_require_a_matching_semver_version() {
     assert!(runtime_version_satisfies("20.11.1", "20"));
     assert!(runtime_version_satisfies("20.11.1", "^20.0.0"));
     assert!(runtime_version_satisfies("3.12.7", "3.12"));
+    assert!(!runtime_version_satisfies("3.13.0", "3.12"));
+    assert!(!runtime_version_satisfies("3.12.8", "3.12.7"));
+    assert!(!runtime_version_satisfies("3.12.7", "3.12.7-rc.1"));
+    assert!(runtime_version_satisfies("3.12.8", "^3.12.7"));
     assert!(runtime_version_satisfies("1.22.5", "1.22"));
     assert!(runtime_version_satisfies("20.11.1", "lts"));
     assert!(runtime_version_satisfies("20.11.1", "lts/iron"));
@@ -1165,6 +1196,33 @@ fn watch_filter_ignores_common_generated_trees_only() {
 }
 
 #[test]
+fn watch_filters_task_reads_but_preserves_writes_renames_and_rescans() {
+    use notify::Event;
+    use notify::event::{AccessKind, AccessMode, EventKind, Flag, ModifyKind, RenameMode};
+
+    let root = Path::new("build/project");
+    let source = root.join("src/main.rs");
+    let access = |kind| Event::new(EventKind::Access(kind)).add_path(source.clone());
+    for read in [
+        AccessKind::Open(AccessMode::Any),
+        AccessKind::Read,
+        AccessKind::Close(AccessMode::Read),
+    ] {
+        assert!(!modes::should_rerun(root, &access(read)));
+    }
+    let write = access(AccessKind::Close(AccessMode::Write));
+    assert!(modes::should_rerun(root, &write));
+    let rename = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+        .add_path(root.join("target/main.rs"));
+    assert!(!modes::should_rerun(root, &rename));
+    assert!(modes::should_rerun(
+        root,
+        &rename.clone().set_flag(Flag::Rescan)
+    ));
+    assert!(modes::should_rerun(root, &rename.add_path(source)));
+}
+
+#[test]
 fn watch_events_coalesce_bursts_arriving_during_a_slow_run() {
     let (sender, receiver) = std::sync::mpsc::channel();
     sender.send(()).unwrap();
@@ -1217,6 +1275,12 @@ fn parallel_task_names_reject_empty_entries() {
 }
 
 #[test]
+fn parallel_task_names_reject_invalid_entries_before_spawning() {
+    let error = parse_parallel_task_names("build, --bad").unwrap_err();
+    assert!(error.to_string().contains("Invalid task name: --bad"));
+}
+
+#[test]
 fn parallel_task_names_are_bounded() {
     let tasks = (0..=MAX_PARALLEL_TASKS)
         .map(|index| format!("task-{index}"))
@@ -1250,6 +1314,23 @@ build = "node"
 }
 
 #[test]
+fn task_sources_use_the_detected_manifest_name() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::write(temp.path().join("build.gradle.kts"), "")?;
+    fs::write(temp.path().join("Taskfile.yaml"), "")?;
+    let detector = TaskDetector::new(temp.path().to_path_buf())?;
+    assert_eq!(
+        detector.resolve("build", Some("java"), false)?[0].source,
+        "build.gradle.kts"
+    );
+    assert_eq!(
+        detector.resolve("list", Some("task"), false)?[0].source,
+        "Taskfile.yaml"
+    );
+    Ok(())
+}
+
+#[test]
 fn package_install_script_does_not_collide_with_synthetic_install_task() {
     let temp = TempDir::new().unwrap();
     fs::write(
@@ -1271,8 +1352,22 @@ fn package_install_script_does_not_collide_with_synthetic_install_task() {
     assert_eq!(install_tasks[0].args, ["run", "install"]);
 }
 
-#[tokio::test]
-async fn test_resolve_priority() {
+#[test]
+fn composer_discovers_command_lists_and_rejects_invalid_steps() -> Result<()> {
+    let temp = TempDir::new()?;
+    let manifest = temp.path().join("composer.json");
+    fs::write(&manifest, r#"{"scripts":{"check":["@lint","@test"]}}"#)?;
+    let detector = TaskDetector::new(temp.path().to_path_buf())?;
+    let tasks = detector.resolve("check", Some("composer"), false)?;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].args, ["run-script", "check"]);
+    fs::write(&manifest, r#"{"scripts":{"check":["@lint",false]}}"#)?;
+    assert!(detector.detect().is_err());
+    Ok(())
+}
+
+#[test]
+fn test_resolve_priority() {
     let temp = TempDir::new().unwrap();
     fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();
     fs::write(
@@ -1287,8 +1382,8 @@ async fn test_resolve_priority() {
     assert_eq!(matches[0].ecosystem, Ecosystem::Rust);
 }
 
-#[tokio::test]
-async fn test_resolve_using_override() {
+#[test]
+fn test_resolve_using_override() {
     let temp = TempDir::new().unwrap();
     fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();
     fs::write(
@@ -1304,8 +1399,8 @@ async fn test_resolve_using_override() {
     assert_eq!(matches[0].ecosystem, Ecosystem::Node);
 }
 
-#[tokio::test]
-async fn test_resolve_all() {
+#[test]
+fn test_resolve_all() {
     let temp = TempDir::new().unwrap();
     fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();
     fs::write(
@@ -1319,8 +1414,8 @@ async fn test_resolve_all() {
     assert_eq!(matches.len(), 2);
 }
 
-#[tokio::test]
-async fn test_resolve_config_override() {
+#[test]
+fn test_resolve_config_override() {
     let temp = TempDir::new().unwrap();
     fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();
     fs::write(

@@ -3,12 +3,18 @@
 import json
 import sys
 
+MISSING_LIBDNF5_EXIT_CODE = 75
+
 try:
     import libdnf5
 except ModuleNotFoundError as error:
     if error.name != "libdnf5":
         raise
-    raise SystemExit("Install python3-libdnf5 for supplemental Fedora advisory lookups.") from None
+    print(
+        "Install python3-libdnf5 for supplemental Fedora advisory lookups.",
+        file=sys.stderr,
+    )
+    raise SystemExit(MISSING_LIBDNF5_EXIT_CODE) from None
 
 
 def available_packages(base, security, mode, subjects):
@@ -29,8 +35,12 @@ def available_packages(base, security, mode, subjects):
     transitions = set()
     for package in packages:
         arch = package.get_arch()
+        if arch in ("src", "nosrc"):
+            continue
         if any(
-            old != arch and (old == "noarch" or arch == "noarch")
+            old != arch
+            and old not in ("src", "nosrc")
+            and (old == "noarch" or arch == "noarch")
             for old in architectures.get(package.get_name(), ())
         ):
             transitions.add(package.get_full_nevra())
@@ -66,7 +76,21 @@ def metadata(advisory):
     }
 
 
-def main(cache, mode, expected_repositories, *subjects):
+def main(cache, mode):
+    if mode not in ("proposed", "architecture-changes"):
+        raise ValueError(f"Unsupported DNF advisory lookup mode: {mode}")
+    payload = json.load(sys.stdin)
+    if not isinstance(payload, dict):
+        raise ValueError("Supplemental advisory request must be a JSON object")
+    expected_repositories = payload.get("expected_repositories")
+    subjects = payload.get("subjects")
+    if (
+        not isinstance(expected_repositories, list)
+        or not all(isinstance(repo, str) for repo in expected_repositories)
+        or not isinstance(subjects, list)
+        or not all(isinstance(subject, str) for subject in subjects)
+    ):
+        raise ValueError("Invalid supplemental advisory request payload")
     base = libdnf5.base.Base()
     base.load_config()
     config = base.get_config()
@@ -82,7 +106,7 @@ def main(cache, mode, expected_repositories, *subjects):
     repositories.create_repos_from_system_configuration()
     enabled = libdnf5.repo.RepoQuery(base)
     enabled.filter_enabled(True)
-    if {repo.get_id() for repo in enabled} != set(json.loads(expected_repositories)):
+    if {repo.get_id() for repo in enabled} != set(expected_repositories):
         raise RuntimeError("Enabled repositories differ from the refreshed DNF scope")
     for repo in enabled:
         repo.get_config().get_skip_if_unavailable_option().set(False)
@@ -112,4 +136,6 @@ def main(cache, mode, expected_repositories, *subjects):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if len(sys.argv) != 3:
+        raise SystemExit("Usage: dnf_advisory_lookup.py <cache> <mode>")
+    main(sys.argv[1], sys.argv[2])

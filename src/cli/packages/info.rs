@@ -6,12 +6,8 @@ use std::time::Duration;
 use crate::cli::{style, ui};
 #[cfg(unix)]
 use crate::core::client::SyncDaemonClient;
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-use crate::core::env::distro::is_debian_like;
 #[cfg(unix)]
 use crate::daemon::protocol::WirePackageSource;
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-use crate::package_managers::VersionDisplay;
 use crate::package_managers::get_package_manager;
 
 #[cfg(feature = "arch")]
@@ -64,17 +60,23 @@ impl DnfInfoSource {
 }
 
 fn validate_info_selector(package: &str) -> Result<()> {
+    let backend = crate::package_managers::resolve_backend()?;
     #[cfg(feature = "fedora")]
-    if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Fedora {
+    if backend == crate::package_managers::Backend::Fedora {
         return crate::package_managers::DnfPackageManager::validate_query_selector(package);
     }
+    #[cfg(any(feature = "debian", feature = "debian-pure"))]
+    if backend == crate::package_managers::Backend::Debian {
+        return crate::core::security::validation::validate_debian_package_selector(package)
+            .map_err(Into::into);
+    }
+    let _ = backend;
     crate::core::security::validate_package_name(package).map_err(Into::into)
 }
 
 /// Show package information (Synchronous fast-path)
 pub fn info_sync(package: &str) -> Result<bool> {
     let backend = crate::package_managers::resolve_backend()?;
-    // SECURITY: Validate package name
     if let Err(e) = validate_info_selector(package) {
         anyhow::bail!("Invalid package name: {e}");
     }
@@ -88,35 +90,21 @@ pub fn info_sync(package: &str) -> Result<bool> {
         return Ok(false);
     }
 
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if is_debian_like() {
-        if crate::core::paths::test_mode() {
-            return display_debian_fixture_info(package);
+    #[cfg(feature = "debian")]
+    if backend == crate::package_managers::Backend::Debian {
+        if let Some(info) = crate::package_managers::apt_get_sync_pkg_info(package)? {
+            display_package_info(&info);
+            return Ok(true);
         }
-        #[cfg(feature = "debian")]
-        {
-            if let Some(info) = crate::package_managers::apt_get_sync_pkg_info(package)? {
-                display_package_info(&info);
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        #[cfg(all(not(feature = "debian"), feature = "debian-pure"))]
-        {
-            return display_debian_fixture_info(package);
-        }
+        return Ok(false);
     }
 
-    // Try daemon first (ULTRA FAST - <1ms)
     #[cfg(unix)]
     if let Ok(mut client) = SyncDaemonClient::acquire_with_timeout(DAEMON_INFO_TIMEOUT)
         && let Ok(info) = client.info(package)
     {
         display_detailed_info(&info, backend)?;
-
-        // Track usage
         crate::core::usage::track_info();
-
         return Ok(true);
     }
 
@@ -130,35 +118,12 @@ pub fn info_sync(package: &str) -> Result<bool> {
             {
                 // display_pkg_info already renders the Source row.
                 crate::package_managers::display_pkg_info(&info);
-
-                // Track usage
                 crate::core::usage::track_info();
-
                 return Ok(true);
             }
         }
     }
 
-    Ok(false)
-}
-
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn display_debian_fixture_info(package: &str) -> Result<bool> {
-    if let Some(pkg) = crate::package_managers::debian_db::get_info_fast(package)? {
-        let version = pkg.version.version_string();
-        let source = format!("Official repository ({})", style::info("apt"));
-        ui::print_package_info(
-            &ui::InfoCore {
-                name: &pkg.name,
-                version: &version,
-                source: &source,
-                installed: pkg.installed,
-                description: &pkg.description,
-            },
-            &ui::InfoExtras::none(),
-        );
-        return Ok(true);
-    }
     Ok(false)
 }
 
@@ -185,8 +150,11 @@ fn daemon_info_source_label(
 ) -> String {
     if backend == crate::package_managers::Backend::Fedora {
         DnfInfoSource::from_daemon_repo(&info.repo).label().into()
-    } else if info.source == WirePackageSource::Official {
-        format!("Official repository ({})", style::info(&info.repo))
+    } else if info.source != WirePackageSource::Aur {
+        format!(
+            "Official repository ({})",
+            style::info(&style::sanitize_terminal_text(&info.repo))
+        )
     } else {
         style::warning("AUR (Arch User Repository)")
     }
@@ -199,11 +167,8 @@ fn display_detailed_info(
 ) -> Result<()> {
     let selector = daemon_installation_selector(backend, info);
     let source_label = daemon_info_source_label(info, backend);
-    #[cfg(not(target_os = "macos"))]
     let installed = crate::package_managers::is_installed_fast(&selector)
         .context("Failed to query local package installation state")?;
-    #[cfg(target_os = "macos")]
-    let installed = crate::package_managers::is_installed_fast(&selector).unwrap_or(false);
     ui::print_package_info(
         &ui::InfoCore {
             name: &info.name,
@@ -339,24 +304,12 @@ async fn info_json(package: &str) -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if is_debian_like() {
-        #[cfg(feature = "debian")]
-        let (name, version, description, installed) = if crate::core::paths::test_mode() {
-            let pkg = crate::package_managers::debian_db::get_info_fast(package)?
-                .with_context(|| format!("Package '{package}' not found"))?;
-            (pkg.name, pkg.version, pkg.description, pkg.installed)
-        } else {
-            let info = crate::package_managers::apt_get_sync_pkg_info(package)?
-                .with_context(|| format!("Package '{package}' not found"))?;
-            (info.name, info.version, info.description, info.installed)
-        };
-        #[cfg(all(not(feature = "debian"), feature = "debian-pure"))]
-        let (name, version, description, installed) = {
-            let pkg = crate::package_managers::debian_db::get_info_fast(package)?
-                .with_context(|| format!("Package '{package}' not found"))?;
-            (pkg.name, pkg.version, pkg.description, pkg.installed)
-        };
+    #[cfg(feature = "debian")]
+    if backend == crate::package_managers::Backend::Debian {
+        let info = crate::package_managers::apt_get_sync_pkg_info(package)?
+            .with_context(|| format!("Package '{package}' not found"))?;
+        let (name, version, description, installed) =
+            (info.name, info.version, info.description, info.installed);
         let json_obj = serde_json::json!({
             "name": name,
             "version": version,
@@ -408,8 +361,10 @@ async fn info_json(package: &str) -> Result<()> {
                     .with_context(|| format!("Timed out looking up {package} on the AUR"))?
                     .with_context(|| format!("Failed to look up {package} on the AUR"))?;
             if let Some(pkg) = details {
-                let installed =
-                    crate::package_managers::is_installed_fast(&pkg.name).unwrap_or(false);
+                let installed = crate::package_managers::is_installed_fast(&pkg.name)
+                    .with_context(|| {
+                        format!("Failed to query local installation state for {}", pkg.name)
+                    })?;
                 let json_obj = serde_json::json!({
                     "name": pkg.name,
                     "version": pkg.version,
@@ -452,7 +407,8 @@ async fn info_fallback(
     sync_missed: bool,
     #[cfg(feature = "arch")] aur_rpc: &str,
 ) -> Result<()> {
-    if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Mock {
+    let backend = crate::package_managers::resolve_backend()?;
+    if backend == crate::package_managers::Backend::Mock {
         let pm = get_package_manager()?;
         let info = manager_info(pm.as_ref(), package)
             .await?
@@ -466,13 +422,13 @@ async fn info_fallback(
     }
 
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if is_debian_like() {
+    if backend == crate::package_managers::Backend::Debian {
         anyhow::bail!("Package '{package}' not found. Try: omg search {package}");
     }
 
     #[cfg(any(feature = "fedora", feature = "macos", target_os = "macos"))]
     if matches!(
-        crate::package_managers::resolve_backend()?,
+        backend,
         crate::package_managers::Backend::Fedora | crate::package_managers::Backend::MacOS
     ) {
         let pm = get_package_manager()?;
@@ -513,7 +469,10 @@ async fn info_fallback(
         let description = pkg.description.as_deref().unwrap_or_default();
         let maintainer = pkg.maintainer.as_deref().unwrap_or("orphan");
         let source = style::warning("AUR (Arch User Repository)");
-        let installed = crate::package_managers::is_installed_fast(&pkg.name).unwrap_or(false);
+        let installed =
+            crate::package_managers::is_installed_fast(&pkg.name).with_context(|| {
+                format!("Failed to query local installation state for {}", pkg.name)
+            })?;
         ui::print_package_info(
             &ui::InfoCore {
                 name: &pkg.name,
@@ -725,11 +684,22 @@ mod tests {
                 label
             );
         }
+        info.source = WirePackageSource::Apt;
+        info.repo = "apt".into();
+        assert!(
+            super::daemon_info_source_label(&info, Backend::Debian).contains("Official repository")
+        );
         info.source = WirePackageSource::Aur;
         assert!(
             super::daemon_info_source_label(&info, Backend::Arch)
                 .contains("AUR (Arch User Repository)")
         );
+        info.source = WirePackageSource::Official;
+        info.repo = "core\x1b]52;c;secret\x07\nforged".into();
+        let sanitized = super::daemon_info_source_label(&info, Backend::Arch);
+        assert!(!sanitized.contains("\x1b]"));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\n'));
     }
 
     #[cfg(unix)]

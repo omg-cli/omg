@@ -50,6 +50,30 @@ fn print_completions(shell: &str) -> Result<()> {
     Ok(())
 }
 
+fn write_completion_safely(path: &Path, content: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink(),
+                "Refusing to write completion script through symlink {}",
+                path.display()
+            );
+            anyhow::ensure!(
+                meta.file_type().is_file(),
+                "Refusing to overwrite non-file completion path {}",
+                path.display()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect completion path {}", path.display()));
+        }
+    }
+    crate::core::safe_ops::atomic_write_file_sync(path, content)
+        .with_context(|| format!("Failed to write completion script {}", path.display()))
+}
+
 /// Install completions to the appropriate location
 fn install_completions(shell: &str) -> Result<()> {
     let home = dirs::home_dir().context("Could not find home directory")?;
@@ -62,7 +86,7 @@ fn install_completions(shell: &str) -> Result<()> {
             let path = dir.join("omg");
 
             let content = include_str!("completions/bash.sh");
-            fs::write(&path, content)?;
+            write_completion_safely(&path, content.as_bytes())?;
 
             println!(
                 "{} Installed bash completions to {}",
@@ -81,11 +105,11 @@ fn install_completions(shell: &str) -> Result<()> {
             fs::create_dir_all(&zfunc_dir)?;
             let zfunc_path = zfunc_dir.join("_omg");
             let content = include_str!("completions/zsh.zsh");
-            fs::write(&zfunc_path, content)?;
+            write_completion_safely(&zfunc_path, content.as_bytes())?;
 
             let omz_path = oh_my_zsh_completions_dir(&home).map(|dir| dir.join("_omg"));
             if let Some(ref path) = omz_path {
-                fs::write(path, content)?;
+                write_completion_safely(path, content.as_bytes())?;
             }
 
             let loaded = omz_path.as_ref().unwrap_or(&zfunc_path);
@@ -115,7 +139,7 @@ fn install_completions(shell: &str) -> Result<()> {
             let path = dir.join("omg.fish");
 
             let content = include_str!("completions/fish.fish");
-            fs::write(&path, content)?;
+            write_completion_safely(&path, content.as_bytes())?;
 
             println!(
                 "{} Installed fish completions to {}",
@@ -132,13 +156,17 @@ fn install_completions(shell: &str) -> Result<()> {
             generate(Shell::PowerShell, &mut cmd, "omg", &mut content);
 
             let profile_dir = if cfg!(windows) {
-                home.join("Documents/WindowsPowerShell")
+                if shell.eq_ignore_ascii_case("pwsh") {
+                    home.join("Documents/PowerShell")
+                } else {
+                    home.join("Documents/WindowsPowerShell")
+                }
             } else {
                 home.join(".config/powershell")
             };
             fs::create_dir_all(&profile_dir)?;
             let path = profile_dir.join("omg.ps1");
-            fs::write(&path, &content)?;
+            write_completion_safely(&path, &content)?;
 
             println!(
                 "{} Installed PowerShell completions to {}",
@@ -147,16 +175,18 @@ fn install_completions(shell: &str) -> Result<()> {
             );
             println!();
             println!("  Add this to your PowerShell profile:");
-            println!("  {}", style::accent(&format!(". {}", path.display())));
+            let escaped = path.display().to_string().replace('\'', "''");
+            println!("  {}", style::accent(&format!(". '{escaped}'")));
         }
         "elvish" => {
             let dir = home.join(".config/elvish/lib");
             fs::create_dir_all(&dir)?;
             let path = dir.join("omg.elv");
 
-            let mut file = fs::File::create(&path)?;
+            let mut content = Vec::new();
             let mut cmd = Cli::command();
-            generate(Shell::Elvish, &mut cmd, "omg", &mut file);
+            generate(Shell::Elvish, &mut cmd, "omg", &mut content);
+            write_completion_safely(&path, &content)?;
 
             println!(
                 "{} Installed elvish completions to {}",

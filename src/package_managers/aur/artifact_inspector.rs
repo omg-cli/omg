@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Component, Path};
+use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,7 @@ const MAX_PRIVILEGED_FILES: usize = 256;
 const MAX_CAPABILITY_BYTES: usize = 8 * 1024;
 const MAX_PRIVILEGE_METADATA_BYTES: usize = 64 * 1024;
 
-pub(crate) const INSPECTION_POLICY_VERSION: u32 = 7;
+pub(crate) const INSPECTION_POLICY_VERSION: u32 = 9;
 
 // Loader roots include local administrator and volatile runtime locations.
 // https://man.archlinux.org/man/systemd.generator.7
@@ -38,21 +39,38 @@ pub(crate) const INSPECTION_POLICY_VERSION: u32 = 7;
 // https://man.archlinux.org/man/tmpfiles.d.5
 // https://man.archlinux.org/man/sysusers.d.5
 // https://man.archlinux.org/man/modules-load.d.5
+// https://man.archlinux.org/man/sysctl.d.5
+// https://man.archlinux.org/man/modprobe.d.5
+// https://man.archlinux.org/man/binfmt.d.5
+// https://man.archlinux.org/man/environment.d.5
 // https://man.archlinux.org/man/polkit.8
 // https://man.archlinux.org/man/dbus-daemon.1
 // https://man.archlinux.org/man/kernel-install.8
+// https://man.archlinux.org/man/sudo.conf.5
+// https://man.archlinux.org/man/crontab.5
 const PRIVILEGED_PATH_PREFIXES: &[(&str, &[&str])] = &[
     ("system-configuration", &["etc/"]),
     (
         "systemd-unit",
         &[
             "usr/lib/systemd/",
+            "lib/systemd/",
+            "lib64/systemd/",
+            "usr/lib64/systemd/",
             "usr/local/lib/systemd/",
             "run/systemd/",
             "etc/systemd/",
         ],
     ),
-    ("kernel-module", &["usr/lib/modules/", "lib/modules/"]),
+    (
+        "kernel-module",
+        &[
+            "usr/lib/modules/",
+            "lib/modules/",
+            "lib64/modules/",
+            "usr/lib64/modules/",
+        ],
+    ),
     (
         "package-manager-hook",
         &["usr/share/libalpm/hooks/", "usr/share/libalpm/scripts/"],
@@ -61,17 +79,55 @@ const PRIVILEGED_PATH_PREFIXES: &[(&str, &[&str])] = &[
         "privileged-system-integration",
         &[
             "usr/lib/udev/rules.d/",
+            "lib/udev/rules.d/",
+            "lib64/udev/rules.d/",
+            "usr/lib64/udev/rules.d/",
             "usr/local/lib/udev/rules.d/",
             "run/udev/rules.d/",
             "usr/lib/tmpfiles.d/",
+            "lib/tmpfiles.d/",
+            "lib64/tmpfiles.d/",
+            "usr/lib64/tmpfiles.d/",
             "usr/local/lib/tmpfiles.d/",
             "run/tmpfiles.d/",
             "usr/lib/sysusers.d/",
+            "lib/sysusers.d/",
+            "lib64/sysusers.d/",
+            "usr/lib64/sysusers.d/",
             "usr/local/lib/sysusers.d/",
             "run/sysusers.d/",
             "usr/lib/modules-load.d/",
+            "lib/modules-load.d/",
+            "lib64/modules-load.d/",
+            "usr/lib64/modules-load.d/",
             "usr/local/lib/modules-load.d/",
             "run/modules-load.d/",
+            "usr/lib/sysctl.d/",
+            "lib/sysctl.d/",
+            "lib64/sysctl.d/",
+            "usr/lib64/sysctl.d/",
+            "usr/local/lib/sysctl.d/",
+            "run/sysctl.d/",
+            "usr/lib/modprobe.d/",
+            "lib/modprobe.d/",
+            "lib64/modprobe.d/",
+            "usr/lib64/modprobe.d/",
+            "usr/local/lib/modprobe.d/",
+            "run/modprobe.d/",
+            "usr/lib/binfmt.d/",
+            "lib/binfmt.d/",
+            "lib64/binfmt.d/",
+            "usr/lib64/binfmt.d/",
+            "usr/local/lib/binfmt.d/",
+            "run/binfmt.d/",
+            "usr/lib/security/",
+            "lib/security/",
+            "lib64/security/",
+            "usr/lib64/security/",
+            "usr/lib/pam.d/",
+            "lib/pam.d/",
+            "lib64/pam.d/",
+            "usr/lib64/pam.d/",
             "usr/share/polkit-1/",
             "usr/local/share/polkit-1/",
             "run/polkit-1/",
@@ -79,15 +135,50 @@ const PRIVILEGED_PATH_PREFIXES: &[(&str, &[&str])] = &[
             "usr/local/share/dbus-1/system-services/",
             "run/dbus-1/system-services/",
             "lib/dbus-1/system-services/",
+            "lib64/dbus-1/system-services/",
+            "usr/lib64/dbus-1/system-services/",
             "usr/share/dbus-1/system.d/",
+            "usr/local/share/dbus-1/system.d/",
+            "run/dbus-1/system.d/",
+            "lib/dbus-1/system.d/",
+            "lib64/dbus-1/system.d/",
+            "usr/lib64/dbus-1/system.d/",
             "usr/lib/kernel/install.d/",
+            "lib/kernel/install.d/",
+            "lib64/kernel/install.d/",
+            "usr/lib64/kernel/install.d/",
             "usr/lib/kernel/install.conf.d/",
+            "lib/kernel/install.conf.d/",
+            "lib64/kernel/install.conf.d/",
+            "usr/lib64/kernel/install.conf.d/",
             "usr/local/lib/kernel/install.conf.d/",
             "run/kernel/install.conf.d/",
             "usr/lib/initcpio/",
+            "lib/initcpio/",
+            "lib64/initcpio/",
+            "usr/lib64/initcpio/",
             "usr/share/mkinitcpio/",
             "usr/lib/dracut/",
+            "lib/dracut/",
+            "lib64/dracut/",
+            "usr/lib64/dracut/",
             "usr/lib/NetworkManager/dispatcher.d/",
+            "lib/NetworkManager/dispatcher.d/",
+            "lib64/NetworkManager/dispatcher.d/",
+            "usr/lib64/NetworkManager/dispatcher.d/",
+            "var/spool/cron/",
+            "boot/",
+            "efi/",
+            "usr/lib/sudo/",
+            "lib/sudo/",
+            "lib64/sudo/",
+            "usr/lib64/sudo/",
+            "usr/lib/environment.d/",
+            "lib/environment.d/",
+            "lib64/environment.d/",
+            "usr/lib64/environment.d/",
+            "usr/local/lib/environment.d/",
+            "run/environment.d/",
         ],
     ),
 ];
@@ -96,6 +187,9 @@ const PRIVILEGED_EXACT_PATHS: &[(&str, &[&str])] = &[(
     "privileged-system-integration",
     &[
         "usr/lib/kernel/install.conf",
+        "lib/kernel/install.conf",
+        "lib64/kernel/install.conf",
+        "usr/lib64/kernel/install.conf",
         "usr/local/lib/kernel/install.conf",
         "run/kernel/install.conf",
     ],
@@ -140,6 +234,7 @@ pub(crate) struct ArchiveAdmission {
 }
 
 impl ArchiveAdmission {
+    #[cfg(test)]
     pub(crate) fn inspection(&self) -> &ArtifactInspection {
         &self.inspection
     }
@@ -281,50 +376,110 @@ fn validate_relative_link(member: &str, target: &Path, hard_link: bool) -> Resul
     Ok(())
 }
 
+fn parse_alpm_metadata_lines<'a>(content: &'a str, kind: &str) -> Result<Vec<(&'a str, &'a str)>> {
+    let mut pairs = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, value) = trimmed
+            .split_once('=')
+            .with_context(|| format!("AUR archive {kind} has malformed line without '='"))?;
+        let key = key.trim();
+        anyhow::ensure!(!key.is_empty(), "AUR archive {kind} has empty key");
+        pairs.push((key, value.trim()));
+    }
+    Ok(pairs)
+}
+
+fn validate_alpm_identity(
+    kind: &str,
+    arch_field: &str,
+    name: &str,
+    version: &str,
+    base: &str,
+    architecture: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        !version.is_empty() && version.len() <= 256,
+        "AUR archive {kind} pkgver length is invalid"
+    );
+    alpm_types::Name::from_str(name)
+        .with_context(|| format!("AUR archive {kind} has invalid ALPM pkgname"))?;
+    alpm_types::Name::from_str(base)
+        .with_context(|| format!("AUR archive {kind} has invalid ALPM pkgbase"))?;
+    alpm_types::FullVersion::from_str(version)
+        .with_context(|| format!("AUR archive {kind} has invalid ALPM pkgver"))?;
+    anyhow::ensure!(!architecture.is_empty(), "empty AUR package architecture");
+    alpm_types::Architecture::from_str(architecture)
+        .with_context(|| format!("AUR archive {kind} has invalid ALPM {arch_field}"))?;
+    Ok(())
+}
+
 fn parse_pkginfo(content: &str) -> Result<(String, String, String, String)> {
-    let field = |name: &str| {
-        content.lines().find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == name).then(|| value.trim().to_owned())
-        })
+    let pairs = parse_alpm_metadata_lines(content, ".PKGINFO")?;
+    let field = |name: &str| -> Result<Option<String>> {
+        let mut values = pairs
+            .iter()
+            .filter_map(|&(key, value)| (key == name).then_some(value));
+        let value = values.next();
+        anyhow::ensure!(
+            values.next().is_none(),
+            "AUR archive .PKGINFO has duplicate {name}"
+        );
+        Ok(value.map(str::to_owned))
     };
-    let name = field("pkgname").context("AUR archive .PKGINFO is missing pkgname")?;
-    let version = field("pkgver").context("AUR archive .PKGINFO is missing pkgver")?;
-    let base = field("pkgbase").unwrap_or_else(|| name.clone());
-    let architecture = field("arch").context("AUR archive .PKGINFO is missing arch")?;
+    let name = field("pkgname")?.context("AUR archive .PKGINFO is missing pkgname")?;
+    let version = field("pkgver")?.context("AUR archive .PKGINFO is missing pkgver")?;
+    let base = field("pkgbase")?.context("AUR archive .PKGINFO is missing pkgbase")?;
+    let architecture = field("arch")?.context("AUR archive .PKGINFO is missing arch")?;
     crate::core::security::validate_package_name(&name)?;
     crate::core::security::validate_package_name(&base)?;
-    crate::core::security::validate_version(&version)?;
-    anyhow::ensure!(!architecture.is_empty(), "empty AUR package architecture");
+    validate_alpm_identity(
+        ".PKGINFO",
+        "architecture",
+        &name,
+        &version,
+        &base,
+        &architecture,
+    )?;
     Ok((name, version, base, architecture))
 }
 
 fn parse_buildinfo(content: &str) -> Result<(String, String, String, String)> {
+    let pairs = parse_alpm_metadata_lines(content, ".BUILDINFO")?;
     let exactly_one = |name: &str| -> Result<String> {
-        let values = content
-            .lines()
-            .filter_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                (key.trim() == name).then(|| value.trim().to_owned())
-            })
-            .collect::<Vec<_>>();
+        let mut values = pairs
+            .iter()
+            .filter_map(|&(key, value)| (key == name).then_some(value));
+        let value = values
+            .next()
+            .with_context(|| format!("AUR archive .BUILDINFO must contain one {name}"))?;
         anyhow::ensure!(
-            values.len() == 1,
+            values.next().is_none(),
             "AUR archive .BUILDINFO must contain one {name}"
         );
-        Ok(values.into_iter().next().expect("length checked"))
+        Ok(value.to_owned())
     };
     let format = exactly_one("format")?;
     anyhow::ensure!(
-        format.parse::<u32>().is_ok_and(|value| value > 0),
+        matches!(format.as_str(), "1" | "2"),
         "invalid AUR archive .BUILDINFO format"
     );
-    Ok((
-        exactly_one("pkgname")?,
-        exactly_one("pkgver")?,
-        exactly_one("pkgbase")?,
-        exactly_one("pkgarch")?,
-    ))
+    let name = exactly_one("pkgname")?;
+    let version = exactly_one("pkgver")?;
+    let base = exactly_one("pkgbase")?;
+    let architecture = exactly_one("pkgarch")?;
+    validate_alpm_identity(
+        ".BUILDINFO",
+        "pkgarch",
+        &name,
+        &version,
+        &base,
+        &architecture,
+    )?;
+    Ok((name, version, base, architecture))
 }
 
 pub(crate) fn inspect_archive(path: &Path) -> Result<ArchiveAdmission> {
@@ -1193,6 +1348,8 @@ mod tests {
         );
         assert!(parse_buildinfo(&format!("{valid}pkgname = substitute\n")).is_err());
         assert!(parse_buildinfo("format = 2\npkgname = demo\n").is_err());
+        assert!(parse_buildinfo(&valid.replacen("format = 2", "format = 1", 1)).is_ok());
+        assert!(parse_buildinfo(&valid.replacen("format = 2", "format = 3", 1)).is_err());
         for (field, value) in [
             ("format", "2"),
             ("pkgname", "demo"),
@@ -1207,6 +1364,83 @@ mod tests {
                 format!("AUR archive .BUILDINFO must contain one {field}")
             );
         }
+    }
+
+    #[test]
+    fn pkginfo_rejects_duplicate_identity_fields() {
+        let valid = "pkgname = demo\npkgbase = demo\npkgver = 1.0-1\narch = x86_64\n";
+        assert!(parse_pkginfo(valid).is_ok());
+        for line in valid.lines() {
+            assert!(parse_pkginfo(&format!("{valid}{line}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn authentic_makepkg_pkginfo_and_buildinfo_fixtures_agree() -> Result<()> {
+        let fixtures = [
+            (
+                "split-main",
+                include_str!("../../../tests/data/makepkg/split-main.PKGINFO"),
+                include_str!("../../../tests/data/makepkg/split-main.BUILDINFO"),
+                ("omg-split-main", "2:1.4.2-3", "omg-split-base", "x86_64"),
+            ),
+            (
+                "split-docs",
+                include_str!("../../../tests/data/makepkg/split-docs.PKGINFO"),
+                include_str!("../../../tests/data/makepkg/split-docs.BUILDINFO"),
+                ("omg-split-docs", "2:1.4.2-3", "omg-split-base", "any"),
+            ),
+            (
+                "any-metadata",
+                include_str!("../../../tests/data/makepkg/any-metadata.PKGINFO"),
+                include_str!("../../../tests/data/makepkg/any-metadata.BUILDINFO"),
+                ("omg-any-metadata", "0.9.1_rc1-2", "omg-any-metadata", "any"),
+            ),
+        ];
+
+        for (label, pkginfo_raw, buildinfo_raw, expected) in fixtures {
+            let expected = (
+                expected.0.to_owned(),
+                expected.1.to_owned(),
+                expected.2.to_owned(),
+                expected.3.to_owned(),
+            );
+            let pkginfo = parse_pkginfo(pkginfo_raw)
+                .with_context(|| format!("parsing authentic {label}.PKGINFO"))?;
+            let buildinfo = parse_buildinfo(buildinfo_raw)
+                .with_context(|| format!("parsing authentic {label}.BUILDINFO"))?;
+            assert_eq!(pkginfo, expected, "{label} .PKGINFO identity mismatch");
+            assert_eq!(buildinfo, expected, "{label} .BUILDINFO identity mismatch");
+        }
+
+        // Authentic makepkg comments and malformed/non-ALPM lines are handled strictly.
+        let commented = "# pkgname = ignored\n# Generated by makepkg\npkgname = demo\npkgbase = demo\npkgver = 1.0-1\narch = x86_64\n";
+        assert_eq!(
+            parse_pkginfo(commented)?,
+            (
+                "demo".to_owned(),
+                "1.0-1".to_owned(),
+                "demo".to_owned(),
+                "x86_64".to_owned(),
+            )
+        );
+        assert!(
+            parse_pkginfo(
+                "pkgname = demo\nmalformed-line\npkgbase = demo\npkgver = 1.0-1\narch = x86_64\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pkginfo("pkgname = demo\npkgbase = demo\npkgver = 1.0-1\narch = bad/arch\n")
+                .is_err()
+        );
+        assert!(
+            parse_buildinfo(
+                "format = 2\npkgname = demo\npkgbase = demo\npkgver = 1.0-1\npkgarch = bad/arch\n"
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -1241,11 +1475,20 @@ mod tests {
             "run/sysusers.d/marker.conf",
             "usr/local/lib/modules-load.d/marker.conf",
             "run/modules-load.d/marker.conf",
+            "usr/local/lib/sysctl.d/marker.conf",
+            "run/sysctl.d/marker.conf",
+            "usr/local/lib/modprobe.d/marker.conf",
+            "run/modprobe.d/marker.conf",
+            "usr/local/lib/binfmt.d/marker.conf",
+            "run/binfmt.d/marker.conf",
             "usr/local/share/polkit-1/actions/marker.policy",
             "run/polkit-1/rules.d/marker.rules",
             "usr/local/share/dbus-1/system-services/marker.service",
             "run/dbus-1/system-services/marker.service",
             "lib/dbus-1/system-services/marker.service",
+            "usr/local/share/dbus-1/system.d/marker.conf",
+            "run/dbus-1/system.d/marker.conf",
+            "lib/dbus-1/system.d/marker.conf",
             "usr/lib/kernel/install.conf",
             "usr/local/lib/kernel/install.conf",
             "run/kernel/install.conf",
@@ -1287,6 +1530,32 @@ mod tests {
             let inspection = inspect_archive(file.path())?.into_inspection();
             assert!(inspection.enforce_profile(Hardened).is_ok(), "{path}");
             assert!(!inspection.requires_paired_build_for(Standard), "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hardened_profile_refuses_cron_boot_sudo_and_environment_d_payloads() -> Result<()> {
+        use crate::config::AurSecurityProfile::Hardened;
+        for path in [
+            "var/spool/cron/root",
+            "boot/loader/entries/demo.conf",
+            "efi/EFI/Linux/demo.efi",
+            "usr/lib/environment.d/99-demo.conf",
+            "usr/lib/sudo/demo.so",
+        ] {
+            let mtree = fixture_file_mtree(&[(path, 0o644, 5)]);
+            let file = fixture_archive_with_mtree(&mtree, |builder| {
+                append_file(builder, path, b"inert", 0o644)
+            })?;
+            let inspection = inspect_archive(file.path())?.into_inspection();
+            assert_eq!(inspection.policy_version, INSPECTION_POLICY_VERSION);
+            assert!(inspection.requires_exception(), "{path}");
+            assert!(inspection.requires_paired_build(), "{path}");
+            assert!(
+                inspection.enforce_profile(Hardened).is_err(),
+                "Hardened accepted privileged path: {path}"
+            );
         }
         Ok(())
     }

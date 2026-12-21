@@ -1104,7 +1104,7 @@ omg run build,test,lint --parallel
 **JavaScript Package Manager Priority:**
 
 1. `packageManager` field in package.json
-2. Lockfile detection: `bun.lockb` → `pnpm-lock.yaml` → `yarn.lock` → `package-lock.json`
+2. Lockfile detection in order of precedence is Bun (`bun.lock` or `bun.lockb`), pnpm (`pnpm-lock.yaml`), Yarn (`yarn.lock`), and npm (`package-lock.json` or `npm-shrinkwrap.json`).
 3. Default: bun (if available) → npm
 
 ---

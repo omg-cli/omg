@@ -21,7 +21,7 @@ fn parse_env_vars(env: &[String]) -> Result<Vec<(String, String)>> {
                 anyhow::anyhow!("Invalid environment variable '{e}': expected KEY=VALUE")
             })?;
             if key.is_empty() {
-                anyhow::bail!("Invalid environment variable '{e}': empty KEY");
+                anyhow::bail!("Invalid environment variable: empty KEY");
             }
             Ok((key.to_string(), value.to_string()))
         })
@@ -36,12 +36,14 @@ fn parse_volumes(volumes: &[String]) -> Result<Vec<(String, String)>> {
     volumes
         .iter()
         .map(|v| {
-            let parts: Vec<&str> = v.split(':').collect();
-            match parts.as_slice() {
-                [host, container] if !host.is_empty() && !container.is_empty() => {
-                    Ok(((*host).to_string(), (*container).to_string()))
+            let mut parts = v.split(':');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(host), Some(container), None)
+                    if !host.is_empty() && !container.is_empty() =>
+                {
+                    Ok((host.to_string(), container.to_string()))
                 }
-                [_, _, mode, ..] => Err(anyhow::anyhow!(
+                (_, _, Some(mode)) => Err(anyhow::anyhow!(
                     "Volume mount options ('{mode}') are not supported in '{v}'"
                 )),
                 _ => Err(anyhow::anyhow!(
@@ -63,11 +65,10 @@ fn validate_container_ref(kind: &str, value: &str) -> Result<()> {
         _ => crate::core::security::validate_package_name(value).is_ok(),
     };
     if !valid {
-        execute_cmd(crate::cli::components::Components::error_with_suggestion(
+        return execute_cmd(crate::cli::components::Components::error_with_suggestion(
             format!("Invalid {kind} name"),
             "Names must match the expected character allowlist",
-        ))?;
-        anyhow::bail!("Invalid {kind} name");
+        ));
     }
     Ok(())
 }
@@ -205,7 +206,14 @@ pub fn status() -> Result<()> {
             Ok(containers) if !containers.is_empty() => {
                 let container_list: Vec<String> = containers
                     .iter()
-                    .map(|c| format!("{} {} ({})", "•", c.name, c.image))
+                    .map(|c| {
+                        format!(
+                            "{} {} ({})",
+                            "•",
+                            crate::cli::style::sanitize_terminal_text(&c.name),
+                            crate::cli::style::sanitize_terminal_text(&c.image)
+                        )
+                    })
                     .collect();
 
                 Cmd::batch([
@@ -254,11 +262,10 @@ pub fn run(
             || n.chars()
                 .any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
     {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "Invalid container name",
             "Container names must be alphanumeric with hyphens or underscores only",
-        ))?;
-        anyhow::bail!("Invalid container name");
+        ));
     }
 
     // Parse user inputs before emitting any UI so malformed env/volume
@@ -292,7 +299,10 @@ pub fn run(
     };
 
     if exit_code != 0 {
-        std::process::exit(exit_code);
+        // Propagate exit status through ProcessExit so bin/omg.rs::finish
+        // flushes pending audit events and telemetry instead of terminating
+        // immediately via std::process::exit.
+        return Err(crate::cli::ProcessExit(exit_code).into());
     }
 
     Ok(())
@@ -306,6 +316,10 @@ pub fn shell(
     volumes: &[String],
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
+
+    if let Some(ref img) = image {
+        validate_container_ref("image", img)?;
+    }
 
     let manager = ContainerManager::new()?;
     let cwd = std::env::current_dir()?;
@@ -331,9 +345,11 @@ pub fn shell(
         config.workdir = workdir;
     }
 
+    let safe_image = crate::cli::style::sanitize_terminal_text(&config.image);
+    let safe_cwd = crate::cli::style::sanitize_terminal_text(&cwd.display().to_string());
     let mut details = vec![
-        format!("Image: {}", config.image),
-        format!("Mount: {} → /app", cwd.display()),
+        format!("Image: {safe_image}"),
+        format!("Mount: {safe_cwd} → /app"),
     ];
 
     if !config.env.is_empty() {
@@ -344,14 +360,14 @@ pub fn shell(
     }
 
     execute_cmd(Cmd::batch([
-        Components::loading(format!("Starting shell in {} container...", config.image)),
+        Components::loading(format!("Starting shell in {safe_image} container...")),
         Cmd::card("Container Configuration", details),
     ]))?;
 
     let exit_code = manager.shell(&config)?;
 
     if exit_code != 0 {
-        std::process::exit(exit_code);
+        return Err(crate::cli::ProcessExit(exit_code).into());
     }
 
     Ok(())
@@ -367,22 +383,25 @@ pub fn build(
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    // SECURITY: Validate tag and paths
-    if tag.chars().any(|c| c.is_control() || c == ';') {
-        execute_cmd(Components::error_with_suggestion(
+    // Reject control, bidi, invisible formatting chars (ECMA-48 / Unicode TR36 /
+    // CVE-2021-42574) and shell separators in container tags.
+    if tag.is_empty()
+        || tag
+            .chars()
+            .any(|c| !crate::cli::style::terminal_character_allowed(c) || c == ';')
+    {
+        return execute_cmd(Components::error_with_suggestion(
             "Invalid tag name",
-            "Tags must not contain control characters or semicolons",
-        ))?;
-        anyhow::bail!("Invalid tag name");
+            "Tags must not be empty or contain control, bidi/invisible characters, or semicolons",
+        ));
     }
     if let Some(ref df) = dockerfile
         && let Err(e) = crate::core::security::validate_relative_path(df)
     {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "Invalid Dockerfile path",
             format!("Path validation failed: {e}"),
-        ))?;
-        return Err(e.into());
+        ));
     }
 
     let manager = ContainerManager::new()?;
@@ -394,17 +413,22 @@ pub fn build(
     );
 
     if !dockerfile_path.exists() {
-        let error_msg = format!("Dockerfile not found: {}", dockerfile_path.display());
-        execute_cmd(Components::error_with_suggestion(
+        let error_msg = format!(
+            "Dockerfile not found: {}",
+            crate::cli::style::sanitize_terminal_text(&dockerfile_path.display().to_string())
+        );
+        return execute_cmd(Components::error_with_suggestion(
             &error_msg,
             "Use -f/--dockerfile to specify a path",
-        ))?;
-        anyhow::bail!("{error_msg}");
+        ));
     }
 
+    let safe_tag = crate::cli::style::sanitize_terminal_text(tag);
+    let safe_dockerfile =
+        crate::cli::style::sanitize_terminal_text(&dockerfile_path.display().to_string());
     let mut build_details = vec![
-        format!("Tag: {}", tag),
-        format!("Dockerfile: {}", dockerfile_path.display()),
+        format!("Tag: {safe_tag}"),
+        format!("Dockerfile: {safe_dockerfile}"),
     ];
 
     if no_cache {
@@ -412,11 +436,14 @@ pub fn build(
     }
 
     if let Some(t) = target {
-        build_details.push(format!("Target: {t}"));
+        build_details.push(format!(
+            "Target: {}",
+            crate::cli::style::sanitize_terminal_text(t)
+        ));
     }
 
     execute_cmd(Cmd::batch([
-        Components::loading(format!("Building image: {tag}")),
+        Components::loading(format!("Building image: {safe_tag}")),
         Cmd::card("Build Configuration", build_details),
     ]))?;
 
@@ -430,7 +457,7 @@ pub fn build(
     )?;
 
     execute_cmd(Components::complete(format!(
-        "Image {tag} built successfully"
+        "Image {safe_tag} built successfully"
     )))?;
 
     Ok(())
@@ -455,12 +482,16 @@ pub fn list() -> Result<()> {
     let container_list: Vec<String> = containers
         .iter()
         .map(|c| {
+            let safe_id: String = crate::cli::style::sanitize_terminal_text(&c.id)
+                .chars()
+                .take(12)
+                .collect();
             format!(
                 "{:<12} {:<20} {:<25} {}",
-                &c.id[..12.min(c.id.len())],
-                c.name,
-                c.image,
-                c.status
+                safe_id,
+                crate::cli::style::sanitize_terminal_text(&c.name),
+                crate::cli::style::sanitize_terminal_text(&c.image),
+                crate::cli::style::sanitize_terminal_text(&c.status)
             )
         })
         .collect();
@@ -496,12 +527,16 @@ pub fn images() -> Result<()> {
     let image_list: Vec<String> = images
         .iter()
         .map(|img| {
+            let safe_id: String = crate::cli::style::sanitize_terminal_text(&img.id)
+                .chars()
+                .take(12)
+                .collect();
             format!(
                 "{:<30} {:<15} {:<12} {}",
-                img.repository,
-                img.tag,
-                &img.id[..12.min(img.id.len())],
-                img.size
+                crate::cli::style::sanitize_terminal_text(&img.repository),
+                crate::cli::style::sanitize_terminal_text(&img.tag),
+                safe_id,
+                crate::cli::style::sanitize_terminal_text(&img.size)
             )
         })
         .collect();
@@ -572,7 +607,7 @@ pub fn exec(container: &str, command: &[String]) -> Result<()> {
     let exit_code = manager.exec(container, &cmd_refs, interactive)?;
 
     if exit_code != 0 {
-        std::process::exit(exit_code);
+        return Err(crate::cli::ProcessExit(exit_code).into());
     }
 
     Ok(())
@@ -608,11 +643,10 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
     let dockerfile_path = cwd.join("Dockerfile.omg");
 
     if dockerfile_path.exists() {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "Dockerfile.omg already exists",
             "Remove it first or use a different name",
-        ))?;
-        anyhow::bail!("Dockerfile.omg already exists");
+        ));
     }
 
     let requested_base = base_image.unwrap_or_else(|| "ubuntu:24.04".to_string());
@@ -635,16 +669,22 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
 
     create_new_dockerfile(&dockerfile_path, dockerfile.as_bytes())?;
 
-    let mut details = vec![format!("Base image: {}", base)];
+    let mut details = vec![format!(
+        "Base image: {}",
+        crate::cli::style::sanitize_terminal_text(&base)
+    )];
     if !runtimes.is_empty() {
         details.push("Detected runtimes:".to_string());
         for (rt, ver) in &runtimes {
             let request = if ver == "system" {
-                "distribution default (no version pin)"
+                "distribution default (no version pin)".to_string()
             } else {
-                ver.as_str()
+                crate::cli::style::sanitize_terminal_text(ver)
             };
-            details.push(format!("  • {rt}: {request}"));
+            details.push(format!(
+                "  • {}: {request}",
+                crate::cli::style::sanitize_terminal_text(rt)
+            ));
         }
     }
 
@@ -801,6 +841,7 @@ mod tests {
         let err =
             parse_env_vars(&["=novalue".to_string()]).expect_err("empty keys must be rejected");
         assert!(err.to_string().contains("empty KEY"), "got: {err}");
+        assert!(!err.to_string().contains("novalue"));
     }
 
     #[test]
@@ -842,6 +883,16 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            shell(Some("evil;rm".to_string()), None, &[], &[]).is_err(),
+            "shell() must validate image references before probing container runtimes"
+        );
+        for bad_tag in ["", "app\u{202e}tag", "app\u{200b}tag", "app;rm"] {
+            assert!(
+                build(None, bad_tag, false, &[], &None).is_err(),
+                "build() must reject invalid tag {bad_tag:?}"
+            );
+        }
     }
 
     /// Go tarball digests come from go.dev's published release metadata,

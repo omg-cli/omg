@@ -131,7 +131,7 @@ pub fn validate_debian_package_specs(specs: &[String]) -> Result<(), ValidationE
     Ok(())
 }
 
-fn validate_debian_package_selector(name: &str) -> Result<(), ValidationError> {
+pub fn validate_debian_package_selector(name: &str) -> Result<(), ValidationError> {
     if name.len() > MAX_PACKAGE_NAME_LENGTH {
         return Err(ValidationError::PackageNameTooLong {
             max: MAX_PACKAGE_NAME_LENGTH,
@@ -191,19 +191,25 @@ pub fn validate_image_ref(image: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Check if a string is a valid local package file path
-///
-/// Local package files are allowed to bypass normal package name validation
-/// because they are paths to actual .pkg.tar.* files on disk.
+fn has_safe_archive_path_chars(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 4096
+        && !name.contains('\0')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(crate::cli::style::terminal_character_allowed)
+}
+
+/// Recognize an absolute Arch archive path without accessing the filesystem.
 #[must_use]
 pub fn is_local_package_file(name: &str) -> bool {
-    // Must be an absolute path
-    if !name.starts_with('/') {
+    if !name.starts_with('/') || !has_safe_archive_path_chars(name) {
         return false;
     }
 
     // Must end with a valid package extension
-    let valid_extensions = [
+    const VALID_EXTENSIONS: [&str; 5] = [
         ".pkg.tar.zst",
         ".pkg.tar.xz",
         ".pkg.tar.gz",
@@ -211,16 +217,7 @@ pub fn is_local_package_file(name: &str) -> bool {
         ".pkg.tar",
     ];
 
-    if !valid_extensions.iter().any(|ext| name.ends_with(ext)) {
-        return false;
-    }
-
-    // Must not contain path traversal
-    if name.contains("..") {
-        return false;
-    }
-
-    true
+    VALID_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
 }
 
 /// Return whether `name` is a local Debian package archive path.
@@ -232,8 +229,7 @@ pub fn is_local_debian_package_file(name: &str) -> bool {
         Some(extension) if extension.eq_ignore_ascii_case("deb")
             || extension.eq_ignore_ascii_case("ddeb")
     ) && !name.starts_with('-')
-        && !name.contains("..")
-        && !name.contains('\0')
+        && has_safe_archive_path_chars(name)
 }
 
 /// Resolve a local package archive through an ownership and mode boundary.
@@ -247,21 +243,24 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
     use std::os::unix::fs::MetadataExt;
 
     anyhow::ensure!(supported, "not a supported local package archive path");
+    let safe_path = crate::cli::style::sanitize_terminal_text(path);
     let input = std::path::Path::new(path);
-    let link_metadata = std::fs::symlink_metadata(input)
-        .map_err(|error| anyhow::anyhow!("Cannot inspect local package archive {path}: {error}"))?;
+    let link_metadata = std::fs::symlink_metadata(input).map_err(|error| {
+        anyhow::anyhow!("Cannot inspect local package archive {safe_path}: {error}")
+    })?;
     anyhow::ensure!(
         !link_metadata.file_type().is_symlink(),
-        "local package archive must not be a symlink: {path}"
+        "local package archive must not be a symlink: {safe_path}"
     );
 
-    let canonical = std::fs::canonicalize(input)
-        .map_err(|error| anyhow::anyhow!("Cannot resolve local package archive {path}: {error}"))?;
+    let canonical = std::fs::canonicalize(input).map_err(|error| {
+        anyhow::anyhow!("Cannot resolve local package archive {safe_path}: {error}")
+    })?;
     let metadata = std::fs::metadata(&canonical)?;
     anyhow::ensure!(
         metadata.is_file(),
         "local package archive is not a regular file: {}",
-        canonical.display()
+        crate::cli::style::sanitize_terminal_text(&canonical.display().to_string())
     );
 
     let invoking_uid = crate::core::privilege::invoking_uid()?;
@@ -302,16 +301,11 @@ pub fn validate_local_debian_package_file(path: &str) -> anyhow::Result<std::pat
     validate_local_archive_file(path, is_local_debian_package_file(path))
 }
 
-/// Validates a package name or local package file path
-///
-/// Accepts either a valid package name OR an existing local package file.
+/// Check package name or archive path syntax without checking file existence.
 pub fn validate_package_name_or_file(name: &str) -> Result<(), ValidationError> {
-    // Allow local package files
     if is_local_package_file(name) {
         return Ok(());
     }
-
-    // Otherwise validate as package name
     validate_package_name(name)
 }
 
@@ -752,6 +746,16 @@ mod tests {
         assert!(!is_local_package_file("brave"));
         assert!(!is_local_package_file("brave-bin"));
         assert!(!is_local_package_file("python3"));
+    }
+
+    #[test]
+    fn local_archive_paths_reject_embedded_null_bytes() {
+        let arch = "/tmp/pkg\0.pkg.tar.zst";
+        let debian = "/tmp/pkg\0.deb";
+        assert!(!is_local_package_file(arch));
+        assert!(!is_local_debian_package_file(debian));
+        assert!(validate_package_name_or_file(arch).is_err());
+        assert!(validate_debian_package_name_or_file(debian).is_err());
     }
 
     #[test]

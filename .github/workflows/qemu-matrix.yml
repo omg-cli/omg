@@ -290,7 +290,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.prepare.outputs.build-arm64) }}
     container:
-      image: ${{ matrix.image }}
+      image: ${{ matrix.image }} # zizmor: ignore[unpinned-images] -- every build-arm64 image is pinned by @sha256 digest in prepare
     steps:
       - name: Setup environment
         run: ${{ matrix.setup }}

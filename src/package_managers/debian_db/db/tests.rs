@@ -1,7 +1,7 @@
 use super::apt_lists::{parse_packages_file_sync, parse_paragraph_str};
 use super::installed::list_installed_from_paths;
 use super::native::read_packages_file_content;
-use super::search::{fst_mmap_search, fst_search, simd_search_fallback};
+use super::search::{fst_mmap_search, fst_search, mmap_qualified_search, simd_search_fallback};
 use super::sizes::{package_size_from_status, packages_with_sizes_from_status};
 use super::status::{
     auto_installed_names_from_extended_states, build_dependency_map, dependencies_from_status,
@@ -124,12 +124,15 @@ fn fst_rejects_different_mapping_with_the_same_timestamp() -> Result<()> {
         "zsh",
         "the old timestamp guard admitted the wrong row for a native prefix lookup"
     );
-    // The mmap helper re-resolves names rather than trusting row numbers;
-    // unchanged name sets do not misroute its exact lookup.
-    let mmap_exact = fst_mmap_search(&fst.map, &mapped, "bash", &AHashSet::new());
+    // Both native and mmap FST helpers index `packages[idx]` directly in O(1),
+    // so `fst_mapping` validation is required to prevent row misrouting.
+    let mmap_unchecked = fst_mmap_search(&fst.map, &mapped, "bash", &AHashSet::new());
     assert_eq!(
-        mmap_exact.first().context("mmap exact lookup")?.name,
-        "bash"
+        mmap_unchecked
+            .first()
+            .context("unchecked mmap exact lookup")?
+            .name,
+        "zsh"
     );
     assert_ne!(
         fst.mapping, mapped.fst_mapping,
@@ -602,6 +605,29 @@ fn parse_paragraph_reads_required_and_numeric_fields() -> Result<()> {
 }
 
 #[test]
+fn apt_fields_ignore_case_and_surrounding_whitespace() -> Result<()> {
+    let paragraph = "Package: demo \t\nVersion: 1 \nArchitecture: amd64 \nSiZe: 42 \ninstalled-size: 2\npre-DEPENDS: libc6,\n bash\nsha256: abc\n";
+    let package = parse_paragraph_str(paragraph, "main", "bookworm", "mirror")?;
+    assert_eq!(package.name, "demo");
+    assert_eq!(package.version, "1");
+    assert_eq!(package.architecture, "amd64");
+    assert_eq!(package.size, 42);
+    assert_eq!(package.installed_size, 2048);
+    assert_eq!(package.depends, ["libc6", "bash"]);
+    assert_eq!(package.sha256, "abc");
+    assert!(
+        parse_paragraph_str(
+            &paragraph.replace("42", "invalid"),
+            "main",
+            "bookworm",
+            "mirror"
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn parse_paragraph_preserves_description_continuations() -> Result<()> {
     let paragraph = "Package: curl\nVersion: 8.5.0-1\nArchitecture: amd64\nDescription: command line tool for transferring data\n curl is a tool to transfer data from or to a server\n .\n using one of the supported protocols.\nSection: net\n";
 
@@ -626,7 +652,13 @@ fn status_parser_preserves_description_continuations() {
 #[test]
 fn parse_paragraph_rejects_missing_package_name() {
     assert!(
-        parse_paragraph_str("Version: 1.0\n", "main", "bookworm", "deb.example_debian").is_err()
+        parse_paragraph_str(
+            "Version: 1.0\nArchitecture: amd64\n",
+            "main",
+            "bookworm",
+            "deb.example_debian"
+        )
+        .is_err()
     );
 }
 
@@ -645,7 +677,7 @@ fn parse_paragraph_rejects_invalid_numeric_fields() {
 
 #[test]
 fn parse_paragraph_reads_multiline_dependencies() -> Result<()> {
-    let paragraph = "Package: bash\nVersion: 1\nArchitecture: amd64\nDepends: libc6 (>= 2.38),\n libreadline8 (>= 8.1), libtinfo6 | ncurses-term\n";
+    let paragraph = "Package: bash\nVersion: 1\nArchitecture: amd64\nDepends: libc6 (>=\n 2.38), libreadline8 (>= 8.1), libtinfo6 |\n ncurses-term\n";
 
     let package = parse_paragraph_str(paragraph, "main", "bookworm", "deb.example_debian")?;
 
@@ -855,10 +887,10 @@ fn installed_status_accepts_held_packages_but_not_partial_states() {
 }
 
 #[test]
-fn installed_version_lookup_rejects_foreign_architectures() {
-    let mut installed = std::collections::HashMap::new();
-    installed.insert("libc6:amd64".to_string(), "2.36-1");
-    installed.insert("libc6:i386".to_string(), "2.35-1");
+fn installed_version_lookup_matches_exact_installed_architectures() {
+    let mut installed = AHashMap::new();
+    installed.insert(("libc6", "amd64"), "2.36-1");
+    installed.insert(("libc6", "i386"), "2.35-1");
 
     assert_eq!(
         installed_version_for_arch(&installed, "libc6", "amd64", "amd64"),
@@ -866,11 +898,21 @@ fn installed_version_lookup_rejects_foreign_architectures() {
     );
     assert_eq!(
         installed_version_for_arch(&installed, "libc6", "i386", "amd64"),
+        Some("2.35-1")
+    );
+    assert_eq!(
+        installed_version_for_arch(&installed, "libc6", "arm64", "amd64"),
         None
     );
     assert_eq!(
         installed_version_for_arch(&installed, "libc6", "all", "amd64"),
         Some("2.36-1")
+    );
+
+    let native_only = AHashMap::from([(("libc6", "amd64"), "2.36-1")]);
+    assert_eq!(
+        installed_version_for_arch(&native_only, "libc6", "i386", "amd64"),
+        None
     );
 }
 
@@ -1042,14 +1084,21 @@ fn mmap_lookup_preserves_qualified_query_selection() -> Result<()> {
         assert_eq!(package.component.as_str(), component);
         assert_eq!(package.version.as_str(), version);
     }
-    for query in ["demo", "demo:unknown", "demo:unknown:absent"] {
-        let expected = index.get_query(query).context("normal index result")?;
-        let actual = mapped.get(query)?.context("mapped index result")?;
-        assert_eq!(actual.architecture.as_str(), expected.architecture);
-        assert_eq!(actual.component.as_str(), expected.component);
-        assert_eq!(actual.version.as_str(), expected.version);
+    let expected = index.get_query("demo").context("normal index result")?;
+    let actual = mapped.get("demo")?.context("mapped index result")?;
+    assert_eq!(actual.architecture.as_str(), expected.architecture);
+    assert_eq!(actual.component.as_str(), expected.component);
+    assert_eq!(actual.version.as_str(), expected.version);
+    for query in ["demo:unknown", "demo:unknown:absent", "missing:amd64:main"] {
+        assert!(
+            index.get_query(query).is_none(),
+            "normal index must not fall back to another architecture for {query}"
+        );
+        assert!(
+            mapped.get(query)?.is_none(),
+            "mapped index must not fall back to another architecture for {query}"
+        );
     }
-    assert!(mapped.get("missing:amd64:main")?.is_none());
     Ok(())
 }
 
@@ -1160,9 +1209,16 @@ fn read_auto_installed_names_missing_file_is_empty_set() {
 
 #[test]
 fn auto_installed_names_from_extended_states_reads_auto_flag() {
-    let content = "Package: libc6\nAuto-Installed: 1\n\nPackage: bash\nAuto-Installed: 0\n";
+    let content = concat!(
+        "Package: libc6\nAuto-Installed: 1\n\n",
+        "package: libcase\narchitecture: i386\nauto-installed: 1\n",
+        "Description: folded\n Auto-Installed: 0\n\n",
+        "Package: bash\nAuto-Installed: 0\n",
+        "Description: folded\n Auto-Installed: 1\n",
+    );
     let names = auto_installed_names_from_extended_states(content);
     assert!(names.contains("libc6"));
+    assert!(names.contains("libcase:i386"));
     assert!(!names.contains("bash"));
 }
 
@@ -1693,4 +1749,179 @@ fn virtual_providers_survive_continuations_and_compact_versions() {
         "Package: gone\nStatus: deinstall ok config-files\nProvides: virtual-two\n"
     ));
     assert_eq!(graph["app"], ["virtual-two", "provider"]);
+}
+
+#[test]
+fn pure_multiarch_reads_preserve_selectors_and_installed_identity() -> Result<()> {
+    let host_arch = debian_arch();
+    let foreign_arch = if host_arch == "i386" { "amd64" } else { "i386" };
+    let mut index = DebianPackageIndex::new();
+    index.add_package(parse_paragraph_str(
+        &format!(
+            "Package: libdemo\nVersion: 1.0-1\nArchitecture: {host_arch}\nDescription: native lib\n"
+        ),
+        "main",
+        "stable",
+        "fixture",
+    )?);
+    index.add_package(parse_paragraph_str(
+        &format!(
+            "Package: libdemo\nVersion: 1.0-2\nArchitecture: {foreign_arch}\nDescription: foreign lib\n"
+        ),
+        "main",
+        "stable",
+        "fixture",
+    )?);
+    let foreign_selector = format!("libdemo:{foreign_arch}");
+    let installed_native_only = AHashSet::from(["libdemo".to_string()]);
+    let native_pkg = index
+        .get_query(&format!("libdemo:{host_arch}"))
+        .context("native")?;
+    let foreign_pkg = index.get_query(&foreign_selector).context("foreign")?;
+
+    let native_view = package_with_installed_state(native_pkg, &installed_native_only);
+    let foreign_view = package_with_installed_state(foreign_pkg, &installed_native_only);
+    assert_eq!(native_view.name, "libdemo");
+    assert!(native_view.installed);
+    assert_eq!(foreign_view.name, foreign_selector);
+    assert!(
+        !foreign_view.installed,
+        "installed native libdemo must not mark foreign libdemo:{foreign_arch} installed"
+    );
+
+    let status_text = format!(
+        "Package: libdemo\nStatus: install ok installed\nArchitecture: {host_arch}\nVersion: 1.0-1\nDepends: libc6\n\n\
+         Package: libdemo\nStatus: install ok installed\nArchitecture: {foreign_arch}\nVersion: 0.9-1\nDepends: libc6\n\n\
+         Package: client\nStatus: install ok installed\nArchitecture: {foreign_arch}\nVersion: 1.0-1\nDepends: libdemo\n"
+    );
+    assert_eq!(
+        installed_version_from_status(&status_text, "libdemo").as_deref(),
+        Some("1.0-1")
+    );
+    assert_eq!(
+        installed_version_from_status(&status_text, &foreign_selector).as_deref(),
+        Some("0.9-1")
+    );
+    let (_deps, reverse_foreign) = dependencies_from_status(&status_text, &foreign_selector);
+    assert_eq!(reverse_foreign, vec![format!("client:{foreign_arch}")]);
+    let (_deps, reverse_native) = dependencies_from_status(&status_text, "libdemo");
+    assert!(
+        reverse_native.is_empty(),
+        "foreign client's bare Depends: libdemo must not attach to native libdemo"
+    );
+    Ok(())
+}
+
+#[test]
+fn multiarch_all_to_host_arch_and_bare_reverse_deps() {
+    let host_arch = debian_arch();
+    let foreign_arch = if host_arch == "i386" { "amd64" } else { "i386" };
+    let status = format!(
+        "Package: libcore\nStatus: install ok installed\nArchitecture: {host_arch}\nVersion: 1.0\nDepends: common-data\n\n\
+         Package: libcore\nStatus: install ok installed\nArchitecture: {foreign_arch}\nVersion: 1.0\n\n\
+         Package: common-data\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0\nDepends: base-files\n\n\
+         Package: script-all\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0\nDepends: libcore\n\n\
+         Package: foreign-app\nStatus: install ok installed\nArchitecture: {foreign_arch}\nVersion: 1.0\nDepends: libcore\n"
+    );
+
+    // Architecture: all satisfies bare and host_arch queries, never foreign_arch.
+    let (all_deps, all_rev) =
+        dependencies_from_status(&status, &format!("common-data:{host_arch}"));
+    assert_eq!(all_deps, vec!["base-files"]);
+    assert_eq!(all_rev, vec!["libcore"]);
+    assert_eq!(
+        dependencies_from_status(&status, &format!("common-data:{foreign_arch}")),
+        (vec![], vec![])
+    );
+
+    // Bare native libcore reverse deps include Architecture: all consumers, not foreign-arch bare consumers.
+    let (native_deps, native_rev) = dependencies_from_status(&status, "libcore");
+    assert_eq!(native_deps, vec!["common-data"]);
+    assert_eq!(native_rev, vec!["script-all"]);
+
+    // Foreign libcore reverse deps include only foreign-arch consumers.
+    let (foreign_deps, foreign_rev) =
+        dependencies_from_status(&status, &format!("libcore:{foreign_arch}"));
+    assert!(foreign_deps.is_empty());
+    assert_eq!(foreign_rev, vec![format!("foreign-app:{foreign_arch}")]);
+}
+
+#[test]
+fn sorted_fst_entries_prefers_better_name_candidate_on_case_collision() -> Result<()> {
+    let host_arch = debian_arch();
+    let foreign_arch = if host_arch == "i386" { "amd64" } else { "i386" };
+    let mut index = DebianPackageIndex::new();
+    // Insert better candidate FIRST (idx 0) and worse candidate SECOND (idx 1)
+    // to prove case-fold resolution uses `is_better_name_candidate`, not `.max(idx)`.
+    index.add_package(parse_paragraph_str(
+        &format!(
+            "Package: Demo\nVersion: 2.0-1\nArchitecture: {host_arch}\nDescription: host pkg\n"
+        ),
+        "main",
+        "stable",
+        "fixture",
+    )?);
+    index.add_package(parse_paragraph_str(
+        &format!(
+            "Package: demo\nVersion: 1.0-1\nArchitecture: {foreign_arch}\nDescription: foreign pkg\n"
+        ),
+        "contrib",
+        "stable",
+        "fixture",
+    )?);
+
+    let entries = sorted_fst_entries(&index);
+    assert_eq!(entries, vec![("demo".to_owned(), 0)]);
+
+    let directory = tempfile::tempdir()?;
+    let mmap_path = directory.path().join("index.mmap");
+    fs::write(&mmap_path, rkyv::to_bytes::<rkyv::rancor::Error>(&index)?)?;
+    let mapped = DebianMmapIndex::open(&mmap_path)?;
+    assert_eq!(mapped.fst_mapping, FstMappingId::from_index(&index));
+
+    let foreign_selector = format!("demo:{foreign_arch}");
+    let installed = AHashSet::from([foreign_selector.clone()]);
+    let qualified = mmap_qualified_search(&mapped, &foreign_selector, &installed)?
+        .context("qualified mmap search")?;
+    assert_eq!(qualified.name, foreign_selector);
+    assert!(qualified.installed);
+    Ok(())
+}
+
+#[test]
+fn simd_search_fallback_skips_repeated_hits_and_keeps_late_exact_match() -> Result<()> {
+    let mut index = DebianPackageIndex::new();
+    for i in 0..120 {
+        index.add_package(parse_paragraph_str(
+            &format!(
+                "Package: filler-{i:03}\nVersion: 1.0\nArchitecture: amd64\nDescription: needle needle needle in description\n"
+            ),
+            "main",
+            "stable",
+            "fixture",
+        )?);
+    }
+    index.add_package(parse_paragraph_str(
+        "Package: needle\nVersion: 2.0\nArchitecture: amd64\nDescription: exact target\n",
+        "main",
+        "stable",
+        "fixture",
+    )?);
+
+    let mut cache = DebianIndexCache::default();
+    hydrate_index_cache(&mut cache, index, HashMap::new());
+    let index = cache.index.as_ref().context("hydrated index")?;
+    let results = simd_search_fallback(
+        index,
+        "needle",
+        &cache.search_buffer,
+        &cache.package_offsets,
+        &AHashSet::new(),
+    );
+    assert_eq!(results.len(), 100);
+    assert_eq!(
+        results[0].name, "needle",
+        "exact match after >100 description hits must not be truncated away"
+    );
+    Ok(())
 }

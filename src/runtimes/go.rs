@@ -1,11 +1,4 @@
-//! Native Go runtime manager - PURE RUST
-//!
-//! Downloads and manages Go versions from go.dev.
-//!
-//! Features:
-//! - Official binaries from go.dev
-//! - Checksum verification (SHA256)
-//! - GOROOT auto-configuration
+//! Installs Go distributions from go.dev and configures GOROOT.
 
 use crate::core::http::BoundedResponseExt;
 use std::{
@@ -19,7 +12,7 @@ use serde::Deserialize;
 #[cfg(test)]
 use super::common::extract_tar_gz;
 use super::common::{
-    activate_version, begin_download, begin_staged_install, complete_staged_install,
+    activate_version_with_lease, begin_download, begin_staged_install, complete_staged_install,
     download_with_progress, normalize_version, parse_sha256_digest, print_already_installed,
     print_installed,
 };
@@ -86,10 +79,17 @@ impl GoManager {
             .context("Failed to parse Go version list from go.dev")
     }
 
-    /// Install Go - PURE RUST, NO SUBPROCESS
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
-        let version = self.resolve_requested_version(&version).await?;
+        // Resolve and verify against one go.dev snapshot. Exact installed versions work offline.
+        let (version, releases) = if super::common::is_partial_version(&version) {
+            let releases = self.list_available().await?;
+            let names = available_version_names(&releases);
+            let resolved = super::resolve_version_request(&names, &version);
+            (resolved, Some(releases))
+        } else {
+            (version, None)
+        };
         crate::core::security::validate_runtime_version(&version)?;
         let version_dir = self.versions_dir.join(&version);
 
@@ -110,8 +110,11 @@ impl GoManager {
         fs::create_dir_all(&self.versions_dir)?;
 
         // A vendor checksum is required before installing a downloaded runtime.
-        let releases = self.list_available().await?;
-        let checksum = checksum_for_file(&releases, &filename)?;
+        let releases = match releases {
+            Some(releases) => releases,
+            None => self.list_available().await?,
+        };
+        let checksum = checksum_for_file(&releases, &version, &filename)?;
 
         println!("{} Downloading {filename}...", style::informative("→"));
         let download = begin_download(&self.versions_dir)?;
@@ -137,37 +140,20 @@ impl GoManager {
         complete_staged_install(staging, &self.versions_dir.join(version), version)
     }
 
-    /// Resolve a partial version request (`1`, `1.21`) to the newest matching
-    /// stable go.dev release before any download URL is built; the filename
-    /// interpolation is exact-string, so an unresolved partial would 404.
-    /// Only stable releases participate: `include=all` also lists RC tags such
-    /// as `go1.22rc1`, and a partial request must never resolve into one.
-    /// Exact and non-numeric requests pass through unchanged, preserving the
-    /// already-installed fast path and the existing not-found UX.
-    async fn resolve_requested_version(&self, version: &str) -> Result<String> {
-        if !crate::runtimes::common::is_partial_version(version) {
-            return Ok(version.to_owned());
-        }
-        let available = self.list_available().await?;
-        Ok(crate::runtimes::resolve_version_request(
-            &available_version_names(&available),
-            version,
-        ))
-    }
-
     /// Switch to a specific version
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         let version_dir = self.versions_dir.join(&version);
         crate::core::security::validate_runtime_version(&version)?;
-        super::common::require_regular_file(&self.versions_dir.join(&version).join("bin/go"))?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        super::common::require_regular_file(&version_dir.join("bin/go"))?;
         let admission = self.security.installed(
             "go",
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
-        activate_version(&self.versions_dir, &version, Path::new("bin/go"))?;
+        admission.verify(&version_dir)?;
+        activate_version_with_lease(&self.versions_dir, &version, Path::new("bin/go"), &lease)?;
 
         let bin_dir = self.versions_dir.join("current/bin");
         Self::print_version_info(&version, &version_dir, &bin_dir);
@@ -198,7 +184,6 @@ impl GoManager {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 crate::runtimes::common::impl_runtime_common!(GoManager);
 
 /// Flatten a go.dev manifest into unprefixed stable version numbers.
@@ -210,12 +195,15 @@ fn available_version_names(versions: &[GoVersion]) -> Vec<String> {
         .collect()
 }
 
-fn checksum_for_file(releases: &[GoVersion], filename: &str) -> Result<String> {
+fn checksum_for_file(releases: &[GoVersion], version: &str, filename: &str) -> Result<String> {
     let checksum = releases
         .iter()
+        .filter(|release| release.version() == version)
         .flat_map(|release| &release.files)
         .find(|file| file.filename == filename)
-        .with_context(|| format!("Go release manifest has no checksum for {filename}"))?;
+        .with_context(|| {
+            format!("Go release manifest has no checksum for {filename} in Go {version}")
+        })?;
     parse_sha256_digest(&checksum.sha256, GO_VERSIONS_URL)
 }
 
@@ -267,7 +255,7 @@ mod tests {
             client: download_client(),
         };
         manager
-            .install(version)
+            .install("1.27")
             .await
             .expect("public verified Go installation");
         let installed = fixture.versions.join(version);
@@ -395,20 +383,31 @@ mod tests {
 
     #[test]
     fn checksum_comes_from_the_matching_release_manifest_file() {
-        let releases = vec![GoVersion {
-            version: "go1.27.0".to_string(),
-            stable: true,
-            files: vec![GoVersionFile {
-                filename: "go1.27.0.linux-amd64.tar.gz".to_string(),
-                sha256: "a".repeat(64),
-            }],
-        }];
+        let releases = vec![
+            GoVersion {
+                version: "go1.27.0".to_string(),
+                stable: true,
+                files: vec![GoVersionFile {
+                    filename: "go1.27.0.linux-amd64.tar.gz".to_string(),
+                    sha256: "a".repeat(64),
+                }],
+            },
+            GoVersion {
+                version: "go1.26.9".to_string(),
+                stable: true,
+                files: vec![GoVersionFile {
+                    filename: "go1.27.0.darwin-amd64.tar.gz".to_string(),
+                    sha256: "b".repeat(64),
+                }],
+            },
+        ];
 
         assert_eq!(
-            checksum_for_file(&releases, "go1.27.0.linux-amd64.tar.gz").unwrap(),
+            checksum_for_file(&releases, "1.27.0", "go1.27.0.linux-amd64.tar.gz").unwrap(),
             "a".repeat(64)
         );
-        assert!(checksum_for_file(&releases, "go1.27.0.darwin-amd64.tar.gz").is_err());
+        assert!(checksum_for_file(&releases, "1.27.0", "go1.27.0.darwin-amd64.tar.gz").is_err());
+        assert!(checksum_for_file(&releases, "1.26.9", "go1.27.0.linux-amd64.tar.gz").is_err());
     }
 
     #[tokio::test]

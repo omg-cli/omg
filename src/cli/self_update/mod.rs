@@ -30,12 +30,29 @@ use self::download::{
 use self::download::{fetch_release_archive, parse_version, release_artifact};
 #[cfg(test)]
 use self::install::{
-    extract_update_binary, install_binary_atomically, install_update_pair,
-    install_update_pair_with, persist_update_binary,
+    extract_update_binaries, install_update_pair, install_update_pair_with, persist_update_binary,
 };
 use self::install::{extract_update_pair, install_checked_update_pair};
 
 pub(super) use self::download::fetch_latest_version;
+
+fn should_install(
+    current: &semver::Version,
+    target: &semver::Version,
+    force: bool,
+) -> Result<bool> {
+    if force {
+        return Ok(true);
+    }
+    // Build metadata identifies an artifact but cannot make a release newer.
+    match target.cmp_precedence(current) {
+        std::cmp::Ordering::Equal => Ok(false),
+        std::cmp::Ordering::Greater => Ok(true),
+        std::cmp::Ordering::Less => anyhow::bail!(
+            "Refusing to downgrade from {current} to {target} (use --force to override)"
+        ),
+    }
+}
 
 /// Update OMG to the latest version.
 ///
@@ -45,7 +62,7 @@ pub(super) use self::download::fetch_latest_version;
 /// # Errors
 ///
 /// Returns an error when the update check fails, the target version is not
-/// newer (without `--force`), the artifact checksum sidecar is missing or
+/// at least as new (without `--force`), the artifact checksum sidecar is missing or
 /// malformed, the download exceeds the size cap or its digest mismatches,
 /// the attestation fails to verify, provenance cannot be verified (no `gh`)
 /// without the explicit opt-in, or extraction / binary replacement fails.
@@ -81,24 +98,12 @@ pub async fn run(force: bool, version: Option<String>) -> Result<()> {
         None => fetch_latest_version().await?,
     };
 
-    // Downgrade protection (audit25 aud-dep-installer): without --force,
-    // only strictly newer releases may be installed. Equality and older
-    // versions both stop here so a compromised/misconfigured release feed
-    // cannot roll a user back to a vulnerable version.
-    if !force {
-        if target_version == current_version {
-            println!(
-                "  {} You are already on the latest version.",
-                style::maybe_color("✓", |t| t.green().to_string())
-            );
-            return Ok(());
-        }
-        if target_version < current_version {
-            anyhow::bail!(
-                "Refusing to downgrade from {current_version} to {target_version} \
-                 (use --force to override)"
-            );
-        }
+    if !should_install(&current_version, &target_version, force)? {
+        println!(
+            "  {} You are already on the latest version.",
+            style::maybe_color("✓", |t| t.green().to_string())
+        );
+        return Ok(());
     }
 
     let artifact = release_artifact(&target_version)?;
@@ -114,22 +119,49 @@ pub async fn run(force: bool, version: Option<String>) -> Result<()> {
     let attestation_tag = format!("v{target_version}");
 
     // Provenance gate: `gh attestation verify` requires a file on disk, so
-    // stage the digest-verified bytes on the blocking pool, then await the
-    // async attestation verifier directly without nested `block_on`.
-    let (attestation_file, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let attestation_file = tempfile::NamedTempFile::new()
-            .context("Failed to stage archive for attestation verification")?;
-        fs::write(attestation_file.path(), &bytes)
-            .context("Failed to write archive for attestation verification")?;
-        Ok((attestation_file, bytes))
-    })
-    .await
-    .context("Failed to stage archive for attestation verification")??;
+    // stage the digest-verified bytes in a private temp dir via the open file
+    // handle (never re-opening by path), then await the async attestation verifier.
+    let (attestation_dir, attestation_path, bytes) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            use std::io::Write as _;
+            let base = if crate::core::privilege::is_root() {
+                std::path::PathBuf::from("/var/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let dir = tempfile::Builder::new()
+                .prefix("omg-self-update-attestation-")
+                .tempdir_in(&base)
+                .context("Failed to create private directory for attestation verification")?;
+            let mut file = tempfile::Builder::new()
+                .prefix("archive-")
+                .tempfile_in(dir.path())
+                .context("Failed to stage archive for attestation verification")?;
+            file.as_file_mut()
+                .write_all(&bytes)
+                .context("Failed to write archive for attestation verification")?;
+            file.as_file_mut()
+                .sync_all()
+                .context("Failed to sync archive for attestation verification")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o400))
+                    .context("Failed to lock archive permissions for attestation verification")?;
+            }
+            let (_, path) = file
+                .keep()
+                .context("Failed to retain staged archive for attestation verification")?;
+            Ok((dir, path, bytes))
+        })
+        .await
+        .context("Failed to stage archive for attestation verification")??;
 
-    if !verify_attestation(attestation_file.path(), &attestation_tag).await? {
+    if !verify_attestation(&attestation_path, &attestation_tag).await? {
         refuse_unverified_provenance()?;
     }
-    drop(attestation_file);
+    drop(attestation_dir);
 
     let (temp_dir, new_binary, new_daemon) = tokio::task::spawn_blocking(move || -> Result<_> {
         let temp_dir = tempfile::tempdir().context("Failed to create temp directory for update")?;

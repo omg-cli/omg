@@ -81,6 +81,9 @@ pub enum AdvisoryProvenance {
     Osv {
         ecosystem: String,
     },
+    OmgSecurity {
+        ecosystem: String,
+    },
     NativeDnf,
     RuntimeSnapshot {
         runtime: String,
@@ -124,6 +127,43 @@ pub struct Vulnerability {
     pub affected_installed: Vec<InstalledIdentity>,
 }
 
+/// Parse a qualitative advisory severity label into [`AdvisorySeverity`].
+pub(super) fn parse_qualitative_severity(raw: &str) -> Option<AdvisorySeverity> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CRITICAL" => Some(AdvisorySeverity::Critical),
+        "HIGH" | "IMPORTANT" => Some(AdvisorySeverity::Important),
+        "MODERATE" | "MEDIUM" => Some(AdvisorySeverity::Moderate),
+        "LOW" => Some(AdvisorySeverity::Low),
+        _ => None,
+    }
+}
+
+fn score_meets_minimum(score: f64, minimum: MinimumSeverity) -> bool {
+    score
+        >= match minimum {
+            MinimumSeverity::Low => 0.0,
+            MinimumSeverity::Medium => 4.0,
+            MinimumSeverity::High => 7.0,
+            MinimumSeverity::Critical => 9.0,
+        }
+}
+
+fn advisory_severity_meets_minimum(severity: AdvisorySeverity, minimum: MinimumSeverity) -> bool {
+    matches!(
+        (severity, minimum),
+        (AdvisorySeverity::Critical, _)
+            | (
+                AdvisorySeverity::Important,
+                MinimumSeverity::Low | MinimumSeverity::Medium | MinimumSeverity::High,
+            )
+            | (
+                AdvisorySeverity::Moderate,
+                MinimumSeverity::Low | MinimumSeverity::Medium
+            )
+            | (AdvisorySeverity::Low, MinimumSeverity::Low)
+    )
+}
+
 impl Vulnerability {
     #[must_use]
     pub fn meets_minimum(&self, minimum: MinimumSeverity) -> bool {
@@ -131,29 +171,20 @@ impl Vulnerability {
             .score
             .as_deref()
             .and_then(parse_severity_score)
-            .is_some_and(|score| {
-                score
-                    >= match minimum {
-                        MinimumSeverity::Low => 0.0,
-                        MinimumSeverity::Medium => 4.0,
-                        MinimumSeverity::High => 7.0,
-                        MinimumSeverity::Critical => 9.0,
-                    }
-            });
-        let severity_meets = matches!(
-            (self.advisory_severity, minimum),
-            (Some(AdvisorySeverity::Critical), _)
-                | (
-                    Some(AdvisorySeverity::Important),
-                    MinimumSeverity::Low | MinimumSeverity::Medium | MinimumSeverity::High,
-                )
-                | (
-                    Some(AdvisorySeverity::Moderate),
-                    MinimumSeverity::Low | MinimumSeverity::Medium
-                )
-                | (Some(AdvisorySeverity::Low), MinimumSeverity::Low)
-        );
-        score_meets || severity_meets
+            .is_some_and(|score| score_meets_minimum(score, minimum));
+        let severity_meets = self
+            .advisory_severity
+            .is_some_and(|severity| advisory_severity_meets_minimum(severity, minimum));
+        let native_meets = self.native_advisory.as_ref().is_some_and(|native| {
+            let raw = native.published_severity.trim();
+            if let Some(score) = parse_severity_score(raw) {
+                score_meets_minimum(score, minimum)
+            } else {
+                parse_qualitative_severity(raw)
+                    .is_some_and(|severity| advisory_severity_meets_minimum(severity, minimum))
+            }
+        });
+        score_meets || severity_meets || native_meets
     }
 }
 
@@ -224,6 +255,16 @@ impl SecurityAuditResult {
                 assessed.is_empty() || !sources.is_empty(),
                 "Audit coverage claims assessed packages without source provenance"
             );
+            for source in sources {
+                if let AdvisoryProvenance::OmgSecurity { ecosystem }
+                | AdvisoryProvenance::Osv { ecosystem } = source
+                {
+                    anyhow::ensure!(
+                        !ecosystem.trim().is_empty() && !ecosystem.contains(char::is_control),
+                        "Audit source lacks a valid advisory ecosystem"
+                    );
+                }
+            }
             let mut scope = std::collections::BTreeSet::new();
             for identity in assessed
                 .iter()
@@ -383,7 +424,14 @@ mod tests {
         result
             .validate()
             .expect("complete scope and matching totals");
-        let corruptions: [(&str, fn(&mut serde_json::Value)); 12] = [
+        let corruptions: [(&str, fn(&mut serde_json::Value)); 14] = [
+            ("blank OMG Security ecosystem", |v| {
+                v["coverage"]["sources"][0] =
+                    serde_json::json!({"kind":"omg_security", "ecosystem":"  "});
+            }),
+            ("invalid OSV ecosystem", |v| {
+                v["coverage"]["sources"][0]["ecosystem"] = "Debian:12\n".into();
+            }),
             ("duplicate assessed identity", |v| {
                 let identity = v["coverage"]["assessed"][0].clone();
                 v["coverage"]["assessed"] = serde_json::json!([identity.clone(), identity]);
@@ -679,6 +727,47 @@ mod tests {
             finding.score = Some(score.into());
             assert_eq!(finding.meets_minimum(MinimumSeverity::High), high);
             assert_eq!(finding.meets_minimum(MinimumSeverity::Critical), critical);
+        }
+    }
+
+    #[test]
+    fn native_published_severity_is_honored_in_meets_minimum() {
+        for (published, expected) in [
+            ("Critical", [true, true, true, true]),
+            ("High", [true, true, true, false]),
+            ("Important", [true, true, true, false]),
+            ("Medium", [true, true, false, false]),
+            ("Moderate", [true, true, false, false]),
+            ("Low", [true, false, false, false]),
+            ("9.8", [true, true, true, true]),
+            ("unknown", [false; 4]),
+        ] {
+            let finding = Vulnerability {
+                applicability: FindingApplicability::Applicable,
+                id: "CVE-fixture".into(),
+                summary: "fixture".into(),
+                score: None,
+                advisory_severity: None,
+                native_advisory: Some(NativeAdvisory {
+                    source: "fixture".into(),
+                    advisory_nevra: String::new(),
+                    published_severity: published.into(),
+                    description: String::new(),
+                    references: Vec::new(),
+                }),
+                affected_installed: Vec::new(),
+            };
+            for (minimum, want) in [
+                MinimumSeverity::Low,
+                MinimumSeverity::Medium,
+                MinimumSeverity::High,
+                MinimumSeverity::Critical,
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(finding.meets_minimum(minimum), want, "{published}");
+            }
         }
     }
 }

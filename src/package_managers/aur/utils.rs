@@ -147,17 +147,11 @@ pub fn validate_build_dir(build_root: &Path, package_name: &str) -> Result<PathB
 #[inline]
 #[must_use]
 pub fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
-    for (pos, _) in haystack.match_indices(needle) {
-        if pos == 0
-            || haystack.as_bytes()[pos - 1].is_ascii_whitespace()
-            || haystack.as_bytes()[pos - 1] == b'-'
-            || haystack.as_bytes()[pos - 1] == b'_'
-            || haystack.as_bytes()[pos - 1] == b'.'
-        {
-            return true;
-        }
-    }
-    false
+    haystack.starts_with(needle)
+        || haystack.bytes().enumerate().any(|(index, byte)| {
+            (byte.is_ascii_whitespace() || matches!(byte, b'-' | b'_' | b'.'))
+                && haystack.as_bytes()[index + 1..].starts_with(needle.as_bytes())
+        })
 }
 
 /// User name of the original (pre-`sudo`/`doas`) invoker, regardless of
@@ -341,17 +335,29 @@ pub(in crate::package_managers) fn open_build_lifecycle_lock(
 ) -> Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    let expected_owner = if let Some(user) = original_user() {
+        let account = nix::unistd::User::from_name(&user)?
+            .with_context(|| format!("Original user '{user}' has no system account"))?;
+        Some((account.uid, account.gid))
+    } else {
+        None
+    };
+    let expected_uid =
+        expected_owner.map_or_else(|| nix::unistd::geteuid().as_raw(), |(uid, _)| uid.as_raw());
+
     let lock_path = build_dir.with_added_extension("lifecycle.lock");
     let parent = lock_path
         .parent()
         .context("AUR build directory has no parent")?;
     create_dir_as_user_sync(parent)?;
+    // open(2): O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC prevents symlink/FIFO
+    // substitution and descriptor leaks across exec (CWE-59, CWE-367).
     let mut options = std::fs::OpenOptions::new();
     options
         .read(true)
         .write(true)
         .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
     let (file, created) = match options.create_new(true).open(&lock_path) {
         Ok(file) => (file, true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -363,37 +369,44 @@ pub(in crate::package_managers) fn open_build_lifecycle_lock(
             });
         }
     };
-    let metadata = file.metadata()?;
+    let mut metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file() && metadata.nlink() == 1,
         "AUR lifecycle lock must be a single-link regular file"
     );
-    if let Some(user) = original_user() {
-        let account = nix::unistd::User::from_name(&user)?
-            .with_context(|| format!("Original user '{user}' has no system account"))?;
-        if created {
-            nix::unistd::fchown(&file, Some(account.uid), Some(account.gid))
-                .context("Failed to set AUR lifecycle lock ownership")?;
-        } else {
-            anyhow::ensure!(
-                metadata.uid() == account.uid.as_raw(),
-                "Existing AUR lifecycle lock is not owned by the original user"
-            );
-        }
+    if created && let Some((uid, gid)) = expected_owner {
+        nix::unistd::fchown(&file, Some(uid), Some(gid))
+            .context("Failed to set AUR lifecycle lock ownership")?;
+        metadata = file.metadata()?;
     }
+    if metadata.uid() != expected_uid {
+        if expected_owner.is_some() {
+            bail!("Existing AUR lifecycle lock is not owned by the original user");
+        }
+        bail!("Existing AUR lifecycle lock is not owned by the effective user");
+    }
+    // flock(2) on Linux succeeds on O_RDONLY descriptors; require low 6 mode bits
+    // zero (mode & 0o077 == 0) so other local users cannot open O_RDONLY and DoS builders.
+    anyhow::ensure!(
+        metadata.mode().trailing_zeros() >= 6,
+        "AUR lifecycle lock must not be group/other accessible: {}",
+        lock_path.display()
+    );
     Ok(file)
 }
 
-/// Open an effective-user-owned coordination inode that is not group/other writable.
+/// Open an effective-user-owned coordination inode with no group/other access.
 pub(in crate::package_managers) fn open_effective_user_lock(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    // open(2): O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC prevents symlink/FIFO
+    // substitution and descriptor leaks across exec (CWE-59, CWE-367).
     let mut options = std::fs::OpenOptions::new();
     options
         .read(true)
         .write(true)
         .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
     let file = match options.create_new(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -410,9 +423,11 @@ pub(in crate::package_managers) fn open_effective_user_lock(path: &Path) -> Resu
         "AUR lock must be a single-link regular file: {}",
         path.display()
     );
+    // flock(2) on Linux succeeds on O_RDONLY descriptors; require low 6 mode bits
+    // zero (mode & 0o077 == 0) so other local users cannot open O_RDONLY and DoS builders.
     anyhow::ensure!(
-        metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 0o022 == 0,
-        "AUR lock must be owned by the effective user and not group/other writable: {}",
+        metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode().trailing_zeros() >= 6,
+        "AUR lock must be owned by the effective user and not group/other writable or readable: {}",
         path.display()
     );
     Ok(file)
@@ -421,6 +436,12 @@ pub(in crate::package_managers) fn open_effective_user_lock(path: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_substring_does_not_hide_a_word_boundary() {
+        assert!(has_word_boundary_match("libx-x-x", "x-x"));
+        assert!(!has_word_boundary_match("libx-x", "x-x"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -818,5 +839,38 @@ mod tests {
             validate_path_inside(&base, &internal).expect("internal symlink allowed"),
             inner_file.canonicalize().expect("canonical inner")
         );
+    }
+
+    #[test]
+    fn lock_helpers_reject_group_and_other_readable_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private lock owner");
+
+        let effective_path = owner.path().join("effective.lock");
+        drop(open_effective_user_lock(&effective_path).expect("fresh effective lock"));
+        for mode in [0o640, 0o604] {
+            std::fs::set_permissions(&effective_path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod effective lock");
+            assert!(
+                open_effective_user_lock(&effective_path).is_err(),
+                "effective lock must reject mode {mode:#o} to block O_RDONLY flock(2) DoS"
+            );
+        }
+
+        let build_dir = owner.path().join("aur");
+        let lifecycle_path = build_dir.with_added_extension("lifecycle.lock");
+        drop(open_build_lifecycle_lock(&build_dir).expect("fresh lifecycle lock"));
+        for mode in [0o640, 0o604] {
+            std::fs::set_permissions(&lifecycle_path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod lifecycle lock");
+            assert!(
+                open_build_lifecycle_lock(&build_dir).is_err(),
+                "lifecycle lock must reject mode {mode:#o} to block O_RDONLY flock(2) DoS"
+            );
+        }
     }
 }

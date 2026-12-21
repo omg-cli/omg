@@ -143,6 +143,11 @@ class ScopeTests(unittest.TestCase):
             self.assertIn('needs: scope', header)
             self.assertIn("!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.required != 'false')", header)
 
+    def test_distro_workflow_pull_request_filter_includes_task_runner_and_security(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/distro-e2e.yml').read_text()
+        pull_request = workflow.split('\n  pull_request:\n', 1)[1].split('\n  push:\n', 1)[0]
+        self.assertIn('      - "src/**"', pull_request.splitlines())
+
     def test_malformed_identity_fails(self):
         with self.assertRaises(ValueError):
             scope.requires_build('pull_request', {'pull_request': {

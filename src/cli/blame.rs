@@ -60,14 +60,18 @@ async fn build_blame_fedora(package: &str) -> Result<Cmd<()>> {
         .identity
         .rsplit_once('.')
         .context("Missing RPM architecture")?;
+    let safe_identity = crate::cli::style::sanitize_terminal_text(&root.identity);
+    let safe_name = crate::cli::style::sanitize_terminal_text(&root.name);
+    let safe_version = crate::cli::style::sanitize_terminal_text(&root.version);
+    let safe_reason = crate::cli::style::sanitize_terminal_text(&root.reason);
     let mut commands = vec![
-        Cmd::header("Package History", &root.identity),
+        Cmd::header("Package History", safe_identity),
         Components::kv_list(
             Some("Native Package Information"),
             vec![
-                ("Name", root.name.as_str()),
-                ("Version", root.version.as_str()),
-                ("Install Reason", root.reason.as_str()),
+                ("Name", safe_name.as_str()),
+                ("Version", safe_version.as_str()),
+                ("Install Reason", safe_reason.as_str()),
             ],
         ),
     ];
@@ -82,7 +86,10 @@ async fn build_blame_fedora(package: &str) -> Result<Cmd<()>> {
     } else {
         commands.push(Cmd::card(
             format!("Currently required by ({} packages)", dependents.len()),
-            dependents.into_iter().map(|entry| entry.identity).collect(),
+            dependents
+                .into_iter()
+                .map(|entry| crate::cli::style::sanitize_terminal_text(&entry.identity))
+                .collect(),
         ));
     }
     Ok(Cmd::batch(commands))
@@ -131,14 +138,19 @@ fn build_blame_output(package: &str) -> Result<Cmd<()>> {
         ));
     };
 
-    let mut commands = vec![Cmd::header("Package History", package), Cmd::spacer()];
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
+    let safe_version = crate::cli::style::sanitize_terminal_text(&version);
+    let mut commands = vec![
+        Cmd::header("Package History", safe_package.as_str()),
+        Cmd::spacer(),
+    ];
 
     use crate::cli::components::Components;
     commands.push(Components::kv_list(
         Some("Package Information"),
         vec![
-            ("Name", package),
-            ("Version", &version),
+            ("Name", safe_package.as_str()),
+            ("Version", safe_version.as_str()),
             ("Install Reason", &install_reason),
         ],
     ));
@@ -193,9 +205,18 @@ fn history_report(
                     .filter(move |change| subject.matches(change))
                     .map(move |change| {
                         let version_info = match (&change.old_version, &change.new_version) {
-                            (None, Some(new)) => format!("→ {new}"),
-                            (Some(old), Some(new)) => format!("{old} → {new}"),
-                            (Some(old), None) => format!("{old} → (removed)"),
+                            (None, Some(new)) => {
+                                format!("→ {}", crate::cli::style::sanitize_terminal_text(new))
+                            }
+                            (Some(old), Some(new)) => format!(
+                                "{} → {}",
+                                crate::cli::style::sanitize_terminal_text(old),
+                                crate::cli::style::sanitize_terminal_text(new)
+                            ),
+                            (Some(old), None) => format!(
+                                "{} → (removed)",
+                                crate::cli::style::sanitize_terminal_text(old)
+                            ),
                             (None, None) => String::new(),
                         };
                         let legacy =
@@ -206,7 +227,10 @@ fn history_report(
                             };
                         format!(
                             "{} {} {} ({}{legacy})",
-                            time, action, version_info, change.source
+                            time,
+                            action,
+                            version_info,
+                            crate::cli::style::sanitize_terminal_text(&change.source)
                         )
                     })
             })
@@ -300,7 +324,10 @@ fn show_required_by(package: &str) -> Result<Cmd<()>> {
     }
 
     let handle = crate::cli::open_local_alpm()?;
-    let required_by = crate::cli::local_reverse_deps(&handle, package);
+    let required_by: Vec<String> = crate::cli::local_reverse_deps(&handle, package)
+        .into_iter()
+        .map(|dep| crate::cli::style::sanitize_terminal_text(&dep))
+        .collect();
 
     if required_by.is_empty() {
         Ok(Cmd::info("Nothing depends on this package"))
@@ -319,7 +346,11 @@ fn show_required_by_debian(package: &str) -> Result<Cmd<()>> {
 
     let (_, reverse_deps) = debian_db::get_package_dependencies(package)?;
 
-    let deps: Vec<_> = reverse_deps.into_iter().filter(|d| !d.is_empty()).collect();
+    let deps: Vec<_> = reverse_deps
+        .into_iter()
+        .filter(|d| !d.is_empty())
+        .map(|d| crate::cli::style::sanitize_terminal_text(&d))
+        .collect();
 
     if deps.is_empty() {
         Ok(Cmd::info("Nothing depends on this package"))

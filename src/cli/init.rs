@@ -769,10 +769,16 @@ pub(crate) fn shell_from_env() -> Option<Shell> {
 }
 
 /// Whether shell rc content contains an active (uncommented) `omg hook` invocation.
-fn content_has_active_hook(content: &str) -> bool {
+fn content_has_active_hook(content: &str, shell: Shell) -> bool {
+    let invocation = format!("omg hook {}", shell.name());
     content.lines().any(|line| {
-        let trimmed = line.trim();
-        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.contains("omg hook")
+        let command = line.split_once('#').map_or(line, |(code, _)| code);
+        command.match_indices(&invocation).any(|(index, _)| {
+            let before = &command[..index];
+            let after = &command[index + invocation.len()..];
+            (before.is_empty() || before.ends_with(['(', ' ', '\t', '/', ';', '&']))
+                && (after.is_empty() || after.starts_with([')', ' ', '\t', '|', ';']))
+        })
     })
 }
 
@@ -785,7 +791,7 @@ pub(crate) fn shell_rc_has_hook(shell: Shell) -> bool {
         .ok()
         .and_then(|path| read_optional_shell_rc(&path.to_string_lossy()).ok())
         .flatten()
-        .is_some_and(|content| content_has_active_hook(&content))
+        .is_some_and(|content| content_has_active_hook(&content, shell))
 }
 
 fn ensure_shell_config_parent(config_path: &Path) -> Result<()> {
@@ -814,7 +820,7 @@ fn install_shell_hook(stdout: &mut io::Stdout, shell: Shell, start_daemon: bool)
     write!(stdout, " Installing {} hook...", shell.name())?;
 
     if let Some(content) = read_optional_shell_rc(&config_path.to_string_lossy())?
-        && content_has_active_hook(&content)
+        && content_has_active_hook(&content, shell)
     {
         writeln!(stdout, " (already installed)")?;
         return Ok(());
@@ -1074,6 +1080,23 @@ fn print_completion(stdout: &mut io::Stdout, state: &WizardState) -> Result<()> 
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_hook_detection_distinguishes_commands_and_shells() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            assert!(content_has_active_hook(&shell.hook_command(), shell));
+        }
+        for line in [
+            "omg hooks status",
+            "omg hook-env",
+            "export X=1 # omg hook bash",
+            "eval \"$(other-omg hook bash)\"",
+            "eval \"$(omg hook bashful)\"",
+            &Shell::Zsh.hook_command(),
+        ] {
+            assert!(!content_has_active_hook(line, Shell::Bash), "{line}");
+        }
+    }
 
     #[test]
     fn macos_init_skips_linux_aur_hardware_detection() {

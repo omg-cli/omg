@@ -114,15 +114,12 @@ impl TrigramIndex {
     }
 
     fn insert(&mut self, name_lower: &str, idx: u32) {
-        let bytes = name_lower.as_bytes();
-        if bytes.len() < 3 {
-            return;
-        }
-        let mut seen = ahash::AHashSet::with_capacity(bytes.len().saturating_sub(2));
-        for window in bytes.windows(3) {
+        for window in name_lower.as_bytes().windows(3) {
             let trigram = [window[0], window[1], window[2]];
-            if seen.insert(trigram) {
-                self.postings.entry(trigram).or_default().push(idx);
+            let posting = self.postings.entry(trigram).or_default();
+            // Packages arrive in index order, so only the tail can duplicate idx.
+            if posting.last() != Some(&idx) {
+                posting.push(idx);
             }
         }
     }
@@ -132,9 +129,14 @@ impl TrigramIndex {
         if bytes.len() < 3 {
             return None;
         }
+        if bytes.len() == 3 {
+            let trigram = [bytes[0], bytes[1], bytes[2]];
+            return Some(self.postings.get(&trigram).cloned().unwrap_or_default());
+        }
 
-        // Gather posting lists for all query trigrams; any missing trigram
-        // immediately rules out all candidates.
+        // Look up posting lists directly without allocating an intermediate
+        // trigram vector; any missing trigram short-circuits immediately
+        // (Rust Performance Book: Heap Allocations).
         let mut lists: Vec<&[u32]> = Vec::with_capacity(bytes.len() - 2);
         for window in bytes.windows(3) {
             let trigram = [window[0], window[1], window[2]];
@@ -144,10 +146,10 @@ impl TrigramIndex {
             }
         }
 
-        // Start from the shortest posting list and intersect in ascending
-        // order. Every posting list is strictly sorted because `insert`
-        // appends monotonically increasing package indices.
-        lists.sort_unstable_by_key(|list| list.len());
+        // Start from the shortest posting list and deduplicate repeated
+        // trigrams by slice pointer (distinct posting Vecs have distinct buffers).
+        lists.sort_unstable_by_key(|list| (list.len(), list.as_ptr()));
+        lists.dedup_by_key(|list| list.as_ptr());
         let mut result = lists[0].to_vec();
         for posting in &lists[1..] {
             if result.is_empty() {
@@ -183,6 +185,9 @@ fn intersect_sorted_in_place(acc: &mut Vec<u32>, other: &[u32]) {
 pub struct PackageIndex {
     name_kind: SearchNameKind,
     items: Vec<CompactPackageInfo>,
+    /// Shared interned names aligned with `items` so `suggest()` avoids
+    /// allocating a full `Vec<&str>` of every package name per query.
+    names: Vec<Arc<str>>,
     pool: StringPool,
     name_to_idx: AHashMap<Arc<str>, usize>,
     bloom: PackageBloomFilter,
@@ -206,23 +211,12 @@ struct CompactPackageInfo {
     source: WirePackageSource,
 }
 
-/// Relevance score for a search match
-/// Higher scores = better matches
-///
-/// Ordering: We use reverse sort (b.cmp(a)), so:
-/// - Higher rank values are better (5 > 4 > 3 > 2 > 1 > 0)
-/// - Lower `name_len` is better (shorter = more specific)
-/// - Lower idx is better (stable sort tiebreaker)
+/// Descending scores prefer higher ranks, shorter names, then earlier rows.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RelevanceScore {
-    /// Primary rank: exact name match > prefix match > word boundary > substring
     rank: u8,
-    /// Secondary sort: shorter package names preferred (more specific)
-    /// We use reverse length for proper ordering with reverse sort
-    name_len_rev: usize, // usize::MAX - name_len, so shorter names have higher values
-    /// Package index (tiebreaker for stable sorting)
-    /// We use reverse index for proper ordering with reverse sort
-    idx_rev: usize, // usize::MAX - idx, so earlier indices have higher values
+    name_len_rev: usize,
+    idx_rev: usize,
 }
 
 impl RelevanceScore {
@@ -246,10 +240,14 @@ impl PackageIndex {
         Self {
             name_kind,
             items: Vec::with_capacity(capacity),
+            names: Vec::with_capacity(capacity),
             pool: StringPool::default(),
             name_to_idx: AHashMap::with_capacity(capacity),
             bloom: PackageBloomFilter::new(capacity),
-            trigrams: (name_kind == SearchNameKind::Literal).then(|| TrigramIndex::new(capacity)),
+            // Enable trigrams for both Literal and RpmIdentity so Fedora queries
+            // >= 3 bytes prefilter candidates instead of linearly scanning ~70k rows
+            // (Rust Performance Book: Cache Locality / avoiding O(n) scans).
+            trigrams: Some(TrigramIndex::new(capacity)),
             rpm_summary_aliases: AHashMap::new(),
         }
     }
@@ -294,10 +292,13 @@ impl PackageIndex {
         });
         if let Some(trigrams) = &mut self.trigrams {
             trigrams.insert(&name_lower, idx as u32);
+            if self.name_kind == SearchNameKind::RpmIdentity {
+                trigrams.insert(&description_lower, idx as u32);
+            }
         }
-        self.name_to_idx
-            .entry(self.pool.get_arc(name_offset))
-            .or_insert(idx);
+        let name_arc = self.pool.get_arc(name_offset);
+        self.names.push(Arc::clone(&name_arc));
+        self.name_to_idx.entry(name_arc).or_insert(idx);
         self.bloom.insert(name);
     }
 
@@ -378,6 +379,15 @@ impl PackageIndex {
             );
             // Keep original source provenance for ranking without changing wire output.
             index.items[idx].rpm_eligible = package.source == crate::core::PackageSource::Official;
+            // Index deduplicated RPM summary aliases while `idx` is monotonic so
+            // every trigram posting list stays strictly sorted with unique IDs.
+            if let Some(trigrams) = &mut index.trigrams
+                && let Some(aliases) = index.rpm_summary_aliases.get(&idx)
+            {
+                for &offset in aliases {
+                    trigrams.insert(index.pool.get(offset), idx as u32);
+                }
+            }
         }
         index.finish_building();
         index
@@ -390,7 +400,7 @@ impl PackageIndex {
 
     pub fn for_package_manager_blocking(package_manager: Arc<dyn PackageManager>) -> Result<Self> {
         if !Self::uses_manager_inventory(package_manager.as_ref()) {
-            return Self::new();
+            return Self::native_index(Some(package_manager.name()));
         }
 
         std::thread::Builder::new()
@@ -417,11 +427,20 @@ impl PackageIndex {
             ));
         }
 
-        tokio::task::spawn_blocking(Self::new).await?
+        let manager = package_manager.name();
+        tokio::task::spawn_blocking(move || Self::native_index(Some(manager))).await?
     }
 
     pub fn new() -> Result<Self> {
-        match crate::package_managers::resolve_backend()? {
+        Self::native_index(None)
+    }
+
+    fn native_index(manager: Option<&str>) -> Result<Self> {
+        let backend = crate::package_managers::resolve_backend()?;
+        if let Some(name) = manager {
+            Self::check_native_manager(backend, name)?;
+        }
+        match backend {
             #[cfg(feature = "arch")]
             crate::package_managers::Backend::Arch => Self::new_alpm(),
             #[cfg(feature = "debian")]
@@ -430,6 +449,20 @@ impl PackageIndex {
                 "The selected {backend:?} backend needs its package manager inventory"
             ),
         }
+    }
+
+    fn check_native_manager(backend: crate::package_managers::Backend, name: &str) -> Result<()> {
+        use crate::package_managers::Backend;
+
+        // A daemon refresh must never publish another distro's database.
+        anyhow::ensure!(
+            matches!(
+                (backend, name),
+                (Backend::Arch, "pacman") | (Backend::Debian, "apt")
+            ),
+            "Cannot build a {backend:?} package index for {name}"
+        );
+        Ok(())
     }
 
     #[cfg(feature = "debian")]
@@ -480,8 +513,7 @@ impl PackageIndex {
 
     #[cfg(feature = "arch")]
     fn new_alpm() -> Result<Self> {
-        use crate::package_managers::pacman_db;
-        let db_packages = pacman_db::get_detailed_packages()?;
+        let db_packages = crate::package_managers::alpm_ops::validated_search_catalog()?;
         let mut index = Self::with_capacity(db_packages.len(), SearchNameKind::Literal);
         for pkg in db_packages {
             index.push(
@@ -502,21 +534,25 @@ impl PackageIndex {
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<PackageInfo> {
         if query.is_empty() || limit == 0 {
-            // limit == 0 previously underflowed at `limit - 1` below,
-            // panicking inside the daemon's blocking pool.
             return Vec::new();
         }
         if self.name_kind == SearchNameKind::RpmIdentity {
             return self.search_rpm(query, limit);
         }
-        let query_lower = query.to_ascii_lowercase();
+        // Avoid allocating when the query is already ASCII lowercase
+        // (Rust Performance Book: Heap Allocations).
+        let query_lower: std::borrow::Cow<'_, str> =
+            if query.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(query.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(query)
+            };
         let query_bytes = query_lower.as_bytes();
 
         let desc_finder = memchr::memmem::Finder::new(query_bytes);
 
         let mut scored_matches: Vec<(RelevanceScore, u32)> =
             Vec::with_capacity(limit.saturating_mul(2).min(self.items.len()));
-        let mut name_match_count: usize = 0;
 
         // Use trigram index for queries >= 3 chars to narrow candidates
         if let Some(candidates) = self
@@ -528,23 +564,20 @@ impl PackageIndex {
                 let item = &self.items[idx as usize];
                 let name_lower = self.pool.get(item.name_lower_offset);
 
-                if let Some(score) = Self::score_name_match(&query_lower, name_lower, idx as usize)
+                if let Some(score) =
+                    Self::score_name_match(&query_lower, &desc_finder, name_lower, idx as usize)
                 {
                     scored_matches.push((score, idx));
-                    name_match_count += 1;
                 }
             }
 
-            // Fall through to description scan if we need more results
-            if name_match_count < limit {
+            // A shorter name can outrank any earlier description hit.
+            if scored_matches.len() < limit {
                 for (idx, item) in self.items.iter().enumerate() {
-                    if scored_matches.len() >= limit.saturating_mul(4) {
-                        break;
-                    }
                     let desc_lower = self.pool.get(item.description_lower_offset);
                     if desc_finder.find(desc_lower.as_bytes()).is_some() {
                         let name_lower = self.pool.get(item.name_lower_offset);
-                        if Self::score_name_match(&query_lower, name_lower, idx).is_none() {
+                        if desc_finder.find(name_lower.as_bytes()).is_none() {
                             scored_matches.push((
                                 RelevanceScore::new(
                                     RelevanceScore::DESCRIPTION_ONLY,
@@ -559,10 +592,13 @@ impl PackageIndex {
             }
         } else {
             // Short queries (< 3 chars): full scan (trigrams need 3+ chars)
+            let mut name_match_count = 0;
             for (idx, item) in self.items.iter().enumerate() {
                 let name_lower = self.pool.get(item.name_lower_offset);
 
-                if let Some(score) = Self::score_name_match(&query_lower, name_lower, idx) {
+                if let Some(score) =
+                    Self::score_name_match(&query_lower, &desc_finder, name_lower, idx)
+                {
                     scored_matches.push((score, idx as u32));
                     name_match_count += 1;
                 } else if name_match_count < limit {
@@ -601,16 +637,51 @@ impl PackageIndex {
             .collect()
     }
 
+    fn is_langpack_lower(lower: &str) -> bool {
+        lower.contains("-i18n-")
+            || lower.ends_with("-i18n")
+            || lower.ends_with("-l10n")
+            || lower.ends_with("-lang")
+            || lower.ends_with("-locale")
+    }
+
+    /// Cheap deterministic pre-tier matching `SearchRanker::score()` ordering:
+    /// buckets `0..=7` correspond to `(Exact..=WordBoundary) x (non-langpack, langpack)`
+    /// and bucket `8` holds `Fuzzy`/`Substring` candidates (which must not be
+    /// split by langpack before `nucleo_matcher` distinguishes `Fuzzy` from `Substring`).
+    fn rpm_pre_tier_bucket(query_lower: &str, name_lower: &str, kind: SearchNameKind) -> usize {
+        let langpack = usize::from(Self::is_langpack_lower(name_lower));
+        if name_lower == query_lower {
+            return langpack;
+        }
+        if kind.exact_key(query_lower, name_lower).is_some() {
+            return 2 + langpack;
+        }
+        if name_lower.starts_with(query_lower) {
+            return 4 + langpack;
+        }
+        if name_lower
+            .split(['-', '_', ' '])
+            .any(|word| word == query_lower)
+        {
+            return 6 + langpack;
+        }
+        8
+    }
+
     fn search_rpm(&self, query: &str, limit: usize) -> Vec<PackageInfo> {
         use crate::core::packages::search::{SearchRanker, SearchScore};
 
-        let query_lower = query.to_lowercase();
+        let query_lower: std::borrow::Cow<'_, str> = if query.chars().any(char::is_uppercase) {
+            std::borrow::Cow::Owned(query.to_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
         let finder = memchr::memmem::Finder::new(query_lower.as_bytes());
-        let mut ranker = SearchRanker::new(query);
-        let mut scored: Vec<(SearchScore, usize)> = Vec::new();
-        // DNF admits name OR description substrings across the complete catalog.
-        // Score every eligible row before the bounded cache prefix is selected.
-        for (idx, item) in self.items.iter().enumerate() {
+        let mut buckets: [Vec<usize>; 9] = std::array::from_fn(|_| Vec::new());
+
+        let mut classify_candidate = |idx: usize| {
+            let item = &self.items[idx];
             let name_lower = self.pool.get(item.name_lower_offset);
             if finder.find(name_lower.as_bytes()).is_none()
                 && finder
@@ -622,15 +693,34 @@ impl PackageIndex {
                         .any(|&offset| finder.find(self.pool.get(offset).as_bytes()).is_some())
                 })
             {
-                continue;
+                return;
             }
             let kind = if item.rpm_eligible && item.source == WirePackageSource::Official {
                 SearchNameKind::RpmIdentity
             } else {
                 SearchNameKind::Literal
             };
-            scored.push((ranker.score(name_lower, kind), idx));
+            let bucket = Self::rpm_pre_tier_bucket(&query_lower, name_lower, kind);
+            buckets[bucket].push(idx);
+        };
+
+        // Prefilter via `TrigramIndex` for queries >= 3 bytes (`memchr::memmem`
+        // still verifies exact substring match on each candidate); fall back to
+        // linear scan only for 1-2 byte queries.
+        if let Some(candidates) = self
+            .trigrams
+            .as_ref()
+            .and_then(|index| index.candidates(&query_lower))
+        {
+            for idx in candidates {
+                classify_candidate(idx as usize);
+            }
+        } else {
+            for idx in 0..self.items.len() {
+                classify_candidate(idx);
+            }
         }
+
         let compare = |a: &(SearchScore, usize), b: &(SearchScore, usize)| {
             a.0.cmp(&b.0)
                 .then_with(|| {
@@ -640,11 +730,41 @@ impl PackageIndex {
                 })
                 .then_with(|| a.1.cmp(&b.1))
         };
-        if scored.len() > limit {
-            scored.select_nth_unstable_by(limit - 1, compare);
-            scored.truncate(limit);
+
+        // Lazy fuzzy scoring: only invoke `SearchRanker::score()` (`nucleo_matcher`
+        // Smith-Waterman DP) on buckets needed to fill `limit`. Because buckets
+        // `0..=8` partition `SearchScore` in strict ascending order, skipping
+        // lower buckets once `scored.len() >= limit` preserves exact top-`limit`
+        // ranking and tie-breaks.
+        let mut ranker = SearchRanker::new(query);
+        let mut scored: Vec<(SearchScore, usize)> = Vec::with_capacity(limit.min(self.items.len()));
+        for bucket in buckets {
+            if scored.len() >= limit {
+                break;
+            }
+            if bucket.is_empty() {
+                continue;
+            }
+            let remaining = limit - scored.len();
+            let start = scored.len();
+            for idx in bucket {
+                let item = &self.items[idx];
+                let name_lower = self.pool.get(item.name_lower_offset);
+                let kind = if item.rpm_eligible && item.source == WirePackageSource::Official {
+                    SearchNameKind::RpmIdentity
+                } else {
+                    SearchNameKind::Literal
+                };
+                scored.push((ranker.score(name_lower, kind), idx));
+            }
+            if scored.len() - start > remaining {
+                let slice = &mut scored[start..];
+                slice.select_nth_unstable_by(remaining - 1, compare);
+                scored.truncate(limit);
+            }
+            scored[start..].sort_unstable_by(compare);
         }
-        scored.sort_unstable_by(compare);
+
         scored
             .into_iter()
             .map(|(_, idx)| {
@@ -659,38 +779,30 @@ impl PackageIndex {
             .collect()
     }
 
-    fn score_name_match(query_lower: &str, name_lower: &str, idx: usize) -> Option<RelevanceScore> {
-        let query_len = query_lower.len();
-        let mut found_substring = false;
-
-        for (pos, _) in name_lower.match_indices(query_lower) {
-            if pos == 0 && name_lower.len() == query_len {
-                return Some(RelevanceScore::new(
-                    RelevanceScore::EXACT_NAME_MATCH,
-                    name_lower.len(),
-                    idx,
-                ));
-            }
-            if pos == 0 {
-                return Some(RelevanceScore::new(
-                    RelevanceScore::PREFIX_MATCH,
-                    name_lower.len(),
-                    idx,
-                ));
-            }
-            let prev = name_lower.as_bytes()[pos - 1];
-            if prev == b'-' || prev == b'_' || prev == b'.' || prev.is_ascii_whitespace() {
-                return Some(RelevanceScore::new(
-                    RelevanceScore::WORD_BOUNDARY_MATCH,
-                    name_lower.len(),
-                    idx,
-                ));
-            }
-            found_substring = true;
-        }
-
-        found_substring
-            .then(|| RelevanceScore::new(RelevanceScore::SUBSTRING_MATCH, name_lower.len(), idx))
+    fn score_name_match(
+        query_lower: &str,
+        finder: &memchr::memmem::Finder<'_>,
+        name_lower: &str,
+        idx: usize,
+    ) -> Option<RelevanceScore> {
+        let first = finder.find(name_lower.as_bytes())?;
+        let rank = if name_lower.len() == query_lower.len() {
+            RelevanceScore::EXACT_NAME_MATCH
+        } else if first == 0 {
+            RelevanceScore::PREFIX_MATCH
+        } else if name_lower.as_bytes()[first - 1..]
+            .windows(query_lower.len() + 1)
+            .any(|window| {
+                // A later word-boundary match may overlap the first substring.
+                (matches!(window[0], b'-' | b'_' | b'.') || window[0].is_ascii_whitespace())
+                    && &window[1..] == query_lower.as_bytes()
+            })
+        {
+            RelevanceScore::WORD_BOUNDARY_MATCH
+        } else {
+            RelevanceScore::SUBSTRING_MATCH
+        };
+        Some(RelevanceScore::new(rank, name_lower.len(), idx))
     }
 
     #[inline]
@@ -728,18 +840,16 @@ impl PackageIndex {
         self.items.is_empty()
     }
 
+    /// Return up to `limit` fuzzy package name suggestions via `nucleo_matcher`
+    /// without allocating a per-call `Vec<&str>` over the full catalog
+    /// (Rust Performance Book: Heap Allocations / Cache Locality).
     pub fn suggest(&self, query: &str, limit: usize) -> Vec<String> {
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let names: Vec<_> = self
-            .items
-            .iter()
-            .map(|item| self.pool.get(item.name_offset))
-            .collect();
-        crate::core::completion::CompletionEngine::fuzzy_indices(query, &names, limit)
+        crate::core::completion::CompletionEngine::fuzzy_indices(query, &self.names, limit)
             .into_iter()
-            .map(|index| names[index].to_owned())
+            .map(|index| self.names[index].to_string())
             .collect()
     }
 }
@@ -1325,6 +1435,17 @@ mod tests {
     }
 
     #[test]
+    fn native_index_rejects_a_changed_backend_before_loading() {
+        use crate::package_managers::Backend;
+
+        assert!(PackageIndex::check_native_manager(Backend::Arch, "pacman").is_ok());
+        assert!(PackageIndex::check_native_manager(Backend::Debian, "apt").is_ok());
+        assert!(PackageIndex::check_native_manager(Backend::Arch, "apt").is_err());
+        assert!(PackageIndex::check_native_manager(Backend::Debian, "pacman").is_err());
+        assert!(PackageIndex::check_native_manager(Backend::Mock, "pacman").is_err());
+    }
+
+    #[test]
     fn portable_managers_supply_the_initial_daemon_index() {
         for (manager, expected) in portable_manager_cases() {
             let index = PackageIndex::for_package_manager_blocking(Arc::new(manager)).unwrap();
@@ -1383,6 +1504,24 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "aaaa");
+    }
+
+    #[test]
+    fn overlapping_word_boundary_outranks_a_shorter_substring() {
+        let index = PackageIndex::from_records(&[("xa-a", "1", ""), ("xa-a-a", "1", "")]);
+        assert_eq!(index.search("a-a", 1)[0].name, "xa-a-a");
+    }
+
+    #[test]
+    fn description_hits_are_ranked_before_limiting() {
+        let index = PackageIndex::from_records(&[
+            ("first", "1", "needle"),
+            ("second", "1", "needle"),
+            ("third", "1", "needle"),
+            ("fourth", "1", "needle"),
+            ("x", "1", "needle"),
+        ]);
+        assert_eq!(index.search("needle", 1)[0].name, "x");
     }
 
     #[test]
@@ -1697,21 +1836,16 @@ mod tests {
     }
 
     #[test]
-    fn search_handles_huge_limit_without_overflow() {
-        let index = PackageIndex::from_records(&[
-            ("alpha", "1.0", "widget tool"),
-            ("beta", "1.0", "another widget"),
-        ]);
-        let results = index.search("widget", usize::MAX);
-        assert_eq!(results.len(), 2);
-    }
-
-    #[test]
     fn search_with_usize_max_limit_does_not_overflow() {
         let index = PackageIndex::from_records(&[
             ("alpha", "1.0", "alpha tool"),
             ("beta", "1.0", "beta tool"),
         ]);
+
+        let description_hits = index.search("tool", usize::MAX);
+        assert_eq!(description_hits.len(), 2);
+        assert_eq!(description_hits[0].name, "beta");
+        assert_eq!(description_hits[1].name, "alpha");
 
         let trigram_hits = index.search("alp", usize::MAX);
         assert_eq!(trigram_hits.len(), 1);
@@ -1742,5 +1876,79 @@ mod tests {
             .candidates("firefox")
             .expect("query >= 3 bytes uses trigrams");
         assert_eq!(candidates, vec![0, 1]);
+    }
+
+    #[test]
+    fn rpm_trigram_prefilter_lazy_ranking_parity_and_zero_alloc_suggest() {
+        use crate::core::packages::search::SearchRanker;
+
+        let records = [
+            ("tree.x86_64", "2.2.1-4.fc44", "File system tree viewer"),
+            ("tree-i18n-fr.noarch", "2.2.1-4.fc44", "French locale"),
+            ("tree-cli.x86_64", "1.0-1.fc44", "CLI helper"),
+            ("my-tree-tool.x86_64", "1.0-1.fc44", "Word boundary hit"),
+            ("t-r-e-e.noarch", "1.0-1.fc44", "fuzzy tree description"),
+            ("zzztree-i18n-de.noarch", "1.0-1.fc44", "langpack substring"),
+            ("unrelated.noarch", "1.0-1.fc44", "no match here"),
+            ("desc-only.noarch", "1.0-1.fc44", "contains tree in summary"),
+        ];
+        let index = PackageIndex::from_rpm_records(&records);
+
+        // Verify TrigramIndex is populated for RPM indices (names + descriptions)
+        // and excludes unrelated rows before SearchRanker scoring.
+        let candidates = index
+            .trigrams
+            .as_ref()
+            .expect("RPM index must build trigrams")
+            .candidates("tree")
+            .expect("4-byte query must use trigrams");
+        assert!(candidates.contains(&0));
+        assert!(candidates.contains(&4));
+        assert!(candidates.contains(&7));
+        assert!(!candidates.contains(&6));
+
+        // Verify exact ranking parity against exhaustive SearchRanker scoring
+        // across every limit cutoff (exercising lazy bucket short-circuiting).
+        let mut exhaustive_ranker = SearchRanker::new("tree");
+        let mut expected: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _, desc))| {
+                name.to_lowercase().contains("tree") || desc.to_lowercase().contains("tree")
+            })
+            .map(|(idx, (name, _, _))| {
+                (
+                    exhaustive_ranker.score(&name.to_lowercase(), SearchNameKind::RpmIdentity),
+                    *name,
+                    idx,
+                )
+            })
+            .collect();
+        expected.sort_unstable();
+        let expected_names: Vec<&str> = expected.iter().map(|(_, name, _)| *name).collect();
+
+        for limit in [1, 2, 3, 4, 5, 7, 20] {
+            let actual = index.search("tree", limit);
+            let actual_names: Vec<&str> = actual.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(
+                actual_names,
+                expected_names[..limit.min(expected_names.len())],
+                "RPM lazy bucket ranking diverged at limit={limit}"
+            );
+        }
+
+        // Verify suggest() uses cached `names` slice and preserves fuzzy ranking.
+        assert_eq!(index.names.len(), records.len());
+        let suggestions = index.suggest("tree", 3);
+        assert_eq!(suggestions.len(), 3);
+        assert_eq!(suggestions[0], "tree.x86_64");
+        assert!(
+            index
+                .suggest("trcli", 5)
+                .iter()
+                .any(|n| n == "tree-cli.x86_64")
+        );
+        assert!(index.suggest("tree", 0).is_empty());
+        assert!(index.suggest("", 5).is_empty());
     }
 }

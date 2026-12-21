@@ -7,7 +7,7 @@ declare const Response: typeof Workers.Response;
 
 type File = { absolutePath: string; type: 'file' | 'symlink'; size: number };
 
-type Listing = { success: true; files: File[] };
+type Listing = { success: true; count: number; files: File[] };
 
 type Ctx = {
   id: { toString(): string };
@@ -35,7 +35,7 @@ const teardownKey = 'omg:runner-teardown';
 
 function file(absolutePath: string, size = 0, type: 'file' | 'symlink' = 'file'): File { return { absolutePath, size, type }; }
 
-function listing(...files: File[]): Listing { return { success: true, files }; }
+function listing(...files: File[]): Listing { return { success: true, count: files.length, files }; }
 
 function stream(bytes: Uint8Array): Workers.ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } });

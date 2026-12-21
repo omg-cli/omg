@@ -9,11 +9,13 @@ use crate::runtimes::common::{BudgetedReader, BudgetedWriter, decode_xz_to};
 
 /// Bound work from empty frames independently of decompressed-byte limits.
 const MAX_ZSTD_FRAMES: usize = 100_000;
+const IO_BUFFER_BYTES: usize = 64 * 1024;
 
-/// ruzstd's StreamingDecoder stops after one frame. Keep its buffered source
-/// across frame boundaries so archive inspection matches native libarchive.
+/// ruzstd's StreamingDecoder stops after one frame. Reuse a single boxed
+/// `FrameDecoder` and its buffered source across frame boundaries so multi-frame
+/// archives match native libarchive without reallocating the ring buffer per frame.
 enum ZstdState<R: BufRead> {
-    Active(Box<ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDecoder>>),
+    Active(ruzstd::decoding::StreamingDecoder<R, Box<ruzstd::decoding::FrameDecoder>>),
     Finished,
     Failed,
 }
@@ -25,10 +27,13 @@ struct ZstdFrames<R: BufRead> {
 
 impl<R: BufRead> ZstdFrames<R> {
     fn new(source: R) -> io::Result<Self> {
+        let decoder = ruzstd::decoding::StreamingDecoder::new_with_decoder(
+            source,
+            Box::new(ruzstd::decoding::FrameDecoder::new()),
+        )
+        .map_err(io::Error::other)?;
         Ok(Self {
-            state: ZstdState::Active(Box::new(
-                ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?,
-            )),
+            state: ZstdState::Active(decoder),
             frames: 1,
         })
     }
@@ -69,10 +74,12 @@ impl<R: BufRead> Read for ZstdFrames<R> {
             if self.frames >= MAX_ZSTD_FRAMES {
                 return Err(io::Error::other("AUR archive has too many zstd frames"));
             }
-            let decoder = ruzstd::decoding::StreamingDecoder::new(decoder.into_inner())
-                .map_err(io::Error::other)?;
+            let (source, frame_decoder) = decoder.into_parts();
+            let decoder =
+                ruzstd::decoding::StreamingDecoder::new_with_decoder(source, frame_decoder)
+                    .map_err(io::Error::other)?;
             self.frames += 1;
-            self.state = ZstdState::Active(Box::new(decoder));
+            self.state = ZstdState::Active(decoder);
         }
     }
 }
@@ -82,35 +89,46 @@ pub(super) fn decode(mut file: File, limit: u64) -> Result<Box<dyn Read>> {
     let length = file.read(&mut magic)?;
     file.rewind()?;
     let magic = &magic[..length];
+    let buffered = BufReader::with_capacity(IO_BUFFER_BYTES, file);
     if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Ok(Box::new(BudgetedReader::new(
-            ZstdFrames::new(BufReader::new(file))?,
+            ZstdFrames::new(buffered)?,
             limit,
         )))
     } else if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
         let temporary = tempfile::tempfile()?;
         let mut output = BudgetedWriter::new(std::io::BufWriter::new(temporary), limit);
-        decode_xz_to(BufReader::new(file), &mut output)
+        decode_xz_to(buffered, &mut output)
             .context("Invalid, corrupt or oversized xz AUR archive")?;
         let mut output = output.into_inner().into_inner()?;
         output.rewind()?;
         Ok(Box::new(output))
     } else if magic.starts_with(&[0x1f, 0x8b]) {
         Ok(Box::new(BudgetedReader::new(
-            flate2::read::MultiGzDecoder::new(file),
+            flate2::bufread::MultiGzDecoder::new(buffered),
+            limit,
+        )))
+    } else if magic.starts_with(b"BZh") {
+        Ok(Box::new(BudgetedReader::new(
+            bzip2::bufread::MultiBzDecoder::new(buffered),
             limit,
         )))
     } else {
-        Ok(Box::new(BudgetedReader::new(file, limit)))
+        Ok(Box::new(BudgetedReader::new(buffered, limit)))
     }
 }
 
-/// Package archive filename suffixes supported by `open_archive_decoder`.
-pub(super) const SUPPORTED_PACKAGE_ARCHIVE_SUFFIXES: &[&str] =
-    &[".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz", ".pkg.tar"];
+/// Package archive filename suffixes supported by `decode`.
+const SUPPORTED_PACKAGE_ARCHIVE_SUFFIXES: &[&str] = &[
+    ".pkg.tar.zst",
+    ".pkg.tar.xz",
+    ".pkg.tar.gz",
+    ".pkg.tar.bz2",
+    ".pkg.tar",
+];
 
 /// Returns true when `filename` uses one of the package archive suffixes
-/// supported by `open_archive_decoder`.
+/// supported by `decode`.
 pub(super) fn is_supported_package_archive_filename(filename: &str) -> bool {
     SUPPORTED_PACKAGE_ARCHIVE_SUFFIXES
         .iter()

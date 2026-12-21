@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 
 use super::{
-    DebianPackage, DpkgPackageEntry, debian_arch, get_detailed_best_candidates, list_installed_fast,
+    DebianPackage, DpkgPackageEntry, debian_arch, get_detailed_arch_candidates, list_installed_fast,
 };
 
 /// A dependency specification parsed from the Depends: field
@@ -81,10 +81,12 @@ pub struct ResolutionResult {
 
 /// Dependency resolver
 pub struct DependencyResolver {
-    /// Available packages (from repository index)
+    /// Available packages keyed by canonical selector (`name` for host/`all`, `name:arch` for foreign)
     available: HashMap<String, DebianPackage>,
-    /// Currently installed packages
-    installed: HashMap<String, String>, // name -> version
+    /// Currently installed packages keyed by canonical selector -> version
+    installed: HashMap<String, String>,
+    /// Bare names in `installed` whose installed architecture is `"all"`
+    installed_all: HashSet<String>,
     /// Packages selected for installation
     selected: HashSet<String>,
     /// Resolved dependency graph
@@ -94,7 +96,7 @@ pub struct DependencyResolver {
 impl DependencyResolver {
     /// Create a new resolver with current system state
     pub fn new() -> Result<Self> {
-        let packages = get_detailed_best_candidates()?;
+        let packages = get_detailed_arch_candidates()?;
         let installed_list = list_installed_fast()?;
         Ok(Self::from_state(packages, installed_list))
     }
@@ -105,31 +107,45 @@ impl DependencyResolver {
         packages: Vec<DebianPackage>,
         installed_list: Vec<super::db::DpkgPackageEntry>,
     ) -> Self {
-        let mut available = HashMap::with_capacity(packages.len());
+        let mut available: HashMap<String, DebianPackage> = HashMap::with_capacity(packages.len());
+        let host_arch = debian_arch();
         for pkg in packages {
-            available.insert(pkg.name.clone(), pkg);
+            let selector = DpkgPackageEntry::selector(pkg.name.clone(), &pkg.architecture);
+            let replace = match available.get(&selector) {
+                None => true,
+                Some(existing) => {
+                    (pkg.architecture == host_arch && existing.architecture != host_arch)
+                        || (pkg.architecture == existing.architecture
+                            && compare_versions(&pkg.version, &existing.version).is_gt())
+                }
+            };
+            if replace {
+                available.insert(selector, pkg);
+            }
         }
-        let installed = installed_versions_for_resolver(installed_list);
+        let (installed, installed_all) = installed_versions_for_resolver(installed_list);
         Self {
             available,
             installed,
+            installed_all,
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         }
     }
 
-    /// Add a package to resolve
+    /// Add a package to resolve (`name`, `name:host_arch`, `name:native`, or `name:foreign_arch`)
     pub fn add_package(&mut self, name: &str) -> Result<()> {
-        if !self.available.contains_key(name) {
+        let selector = normalize_selector(name);
+        if !self.available.contains_key(&selector) {
             // Try to find similar package names for helpful suggestions
             let similar: Vec<_> = self
                 .available
                 .keys()
                 .filter(|k| {
                     // Simple similarity check: starts with same prefix or contains substring
-                    k.starts_with(similarity_prefix(name))
-                        || k.contains(name)
-                        || name.contains(k.as_str())
+                    k.starts_with(similarity_prefix(&selector))
+                        || k.contains(&selector)
+                        || selector.contains(k.as_str())
                 })
                 .take(5)
                 .map(String::as_str)
@@ -154,7 +170,7 @@ impl DependencyResolver {
             };
             anyhow::bail!(error_message);
         }
-        self.selected.insert(name.to_string());
+        self.selected.insert(selector);
         Ok(())
     }
 
@@ -213,30 +229,31 @@ impl DependencyResolver {
         let sorted = self.topological_sort(&to_install);
         self.validate_projected_dependencies(&sorted)?;
 
-        // Calculate sizes and determine upgrades
         let mut final_install = Vec::with_capacity(sorted.len());
         for name in sorted {
-            if let Some(pkg) = self.available.get(&name) {
-                if let Some(installed_ver) = self.installed.get(&name) {
-                    // Package already installed - check if upgrade needed
-                    if compare_versions(installed_ver, &pkg.version) == std::cmp::Ordering::Less {
-                        to_upgrade.push((name.clone(), installed_ver.clone(), pkg.version.clone()));
-                        download_size += pkg.size;
-                        installed_size += pkg.installed_size;
-                    }
-                } else {
-                    // New package
-                    final_install.push(name.clone());
-                    download_size += pkg.size;
-                    installed_size += pkg.installed_size;
+            let pkg = self
+                .available
+                .get(&name)
+                .context("Missing resolved package")?;
+            if let Some(installed_ver) = self.installed.get(&name) {
+                if !compare_versions(installed_ver, &pkg.version).is_lt() {
+                    continue;
                 }
+                to_upgrade.push((name, installed_ver.clone(), pkg.version.clone()));
+            } else {
+                final_install.push(name);
             }
+            download_size = download_size
+                .checked_add(pkg.size)
+                .context("Total download size overflow")?;
+            installed_size = installed_size
+                .checked_add(pkg.installed_size)
+                .context("Total installed size overflow")?;
         }
 
         Ok(ResolutionResult {
             to_install: final_install,
             to_upgrade,
-            // Future enhancement: Parse Conflicts/Breaks fields for automatic conflict resolution
             to_remove: Vec::new(),
             download_size,
             installed_size,
@@ -265,6 +282,9 @@ impl DependencyResolver {
                 .available
                 .get(&package_name)
                 .with_context(|| format!("Package '{package_name}' not found in repository"))?;
+            if self.is_downgrade(package) {
+                continue;
+            }
             tracing::debug!(
                 package = package_name,
                 version = package.version,
@@ -276,7 +296,7 @@ impl DependencyResolver {
                 let dependency = parse_dependency(raw).with_context(|| {
                     format!("Invalid dependency '{raw}' for package '{package_name}'")
                 })?;
-                match self.resolve_dependency_target(&dependency) {
+                match self.resolve_dependency_target(&dependency, &package.architecture) {
                     Ok(Some(name)) => stack.push((name, false)),
                     Ok(None) => {}
                     Err(error) => {
@@ -310,10 +330,10 @@ impl DependencyResolver {
                     let dependency = parse_dependency(raw).with_context(|| {
                         format!("Invalid dependency '{raw}' for package '{name}'")
                     })?;
-                    if let Some(DependencyTarget::Available(name)) =
-                        self.dependency_target(&dependency)
+                    if let Some(DependencyTarget::Available(dep_name)) =
+                        self.dependency_target(&dependency, &pkg.architecture)
                     {
-                        dependencies.insert(name);
+                        dependencies.insert(dep_name);
                     }
                 }
                 self.dep_graph.insert(name.clone(), dependencies);
@@ -324,8 +344,12 @@ impl DependencyResolver {
 
     /// Resolve one dependency to the available package that should be added
     /// to the work stack. `None` means the installed state already satisfies it.
-    fn resolve_dependency_target(&self, dep: &Dependency) -> Result<Option<String>> {
-        match self.dependency_target(dep) {
+    fn resolve_dependency_target(
+        &self,
+        dep: &Dependency,
+        parent_arch: &str,
+    ) -> Result<Option<String>> {
+        match self.dependency_target(dep, parent_arch) {
             Some(DependencyTarget::Installed) => return Ok(None),
             Some(DependencyTarget::Available(name)) => return Ok(Some(name)),
             None => {}
@@ -360,29 +384,73 @@ impl DependencyResolver {
         anyhow::bail!(error_msg)
     }
 
+    fn is_downgrade(&self, package: &DebianPackage) -> bool {
+        let selector = DpkgPackageEntry::selector(package.name.clone(), &package.architecture);
+        self.installed
+            .get(&selector)
+            .is_some_and(|version| compare_versions(version, &package.version).is_gt())
+    }
+
+    /// Candidate selectors that may satisfy `candidate` when required by a
+    /// package of `parent_arch`: explicit selectors stay exact; unqualified
+    /// dependencies of a foreign-architecture package match same-arch or `all`.
+    fn candidate_selectors(candidate_name: &str, parent_arch: &str) -> (String, Option<String>) {
+        if !candidate_name.contains(':')
+            && !parent_arch.is_empty()
+            && parent_arch != debian_arch()
+            && parent_arch != "all"
+        {
+            (
+                format!("{candidate_name}:{parent_arch}"),
+                Some(candidate_name.to_owned()),
+            )
+        } else {
+            (candidate_name.to_owned(), None)
+        }
+    }
+
     /// Select the first satisfiable dependency using Debian alternative order.
-    fn dependency_target(&self, dep: &Dependency) -> Option<DependencyTarget> {
+    fn dependency_target(&self, dep: &Dependency, parent_arch: &str) -> Option<DependencyTarget> {
         std::iter::once(dep)
             .chain(dep.alternatives.iter())
             .find_map(|candidate| {
-                if self.installed.get(&candidate.name).is_some_and(|version| {
+                let (primary, all_fallback) =
+                    Self::candidate_selectors(&candidate.name, parent_arch);
+                let constraint_ok = |version: &str| {
                     candidate
                         .version_constraint
                         .as_ref()
                         .is_none_or(|constraint| Self::version_satisfies(version, constraint))
-                }) {
+                };
+                if self
+                    .installed
+                    .get(&primary)
+                    .is_some_and(|v| constraint_ok(v))
+                {
+                    return Some(DependencyTarget::Installed);
+                }
+                if let Some(bare) = &all_fallback
+                    && self.installed_all.contains(bare)
+                    && self.installed.get(bare).is_some_and(|v| constraint_ok(v))
+                {
                     return Some(DependencyTarget::Installed);
                 }
 
-                self.available.get(&candidate.name).and_then(|package| {
-                    candidate
-                        .version_constraint
-                        .as_ref()
-                        .is_none_or(|constraint| {
-                            Self::version_satisfies(&package.version, constraint)
-                        })
-                        .then(|| DependencyTarget::Available(candidate.name.clone()))
-                })
+                if let Some(package) = self.available.get(&primary)
+                    && !self.is_downgrade(package)
+                    && constraint_ok(&package.version)
+                {
+                    return Some(DependencyTarget::Available(primary));
+                }
+                if let Some(bare) = all_fallback
+                    && let Some(package) = self.available.get(&bare)
+                    && package.architecture == "all"
+                    && !self.is_downgrade(package)
+                    && constraint_ok(&package.version)
+                {
+                    return Some(DependencyTarget::Available(bare));
+                }
+                None
             })
     }
 
@@ -392,9 +460,15 @@ impl DependencyResolver {
     /// installed state during the initial walk.
     fn validate_projected_dependencies(&self, packages: &[String]) -> Result<()> {
         let mut projected = self.installed.clone();
+        let mut projected_all = self.installed_all.clone();
         for name in packages {
             if let Some(package) = self.available.get(name) {
                 projected.insert(name.clone(), package.version.clone());
+                if package.architecture == "all" {
+                    projected_all.insert(name.clone());
+                } else {
+                    projected_all.remove(name);
+                }
             }
         }
 
@@ -408,14 +482,21 @@ impl DependencyResolver {
                 let satisfied = std::iter::once(&dependency)
                     .chain(dependency.alternatives.iter())
                     .any(|candidate| {
-                        projected.get(&candidate.name).is_some_and(|version| {
+                        let (primary, all_fallback) =
+                            Self::candidate_selectors(&candidate.name, &package.architecture);
+                        let matches = |version: &str| {
                             candidate
                                 .version_constraint
                                 .as_ref()
                                 .is_none_or(|constraint| {
                                     Self::version_satisfies(version, constraint)
                                 })
-                        })
+                        };
+                        projected.get(&primary).is_some_and(|v| matches(v))
+                            || all_fallback.is_some_and(|bare| {
+                                projected_all.contains(&bare)
+                                    && projected.get(&bare).is_some_and(|v| matches(v))
+                            })
                     });
                 anyhow::ensure!(
                     satisfied,
@@ -530,26 +611,52 @@ fn parse_dependency(s: &str) -> Result<Dependency> {
     Ok(dependency)
 }
 
-/// Keep only installed versions that can satisfy dependencies for the host
-/// architecture. Native entries win over architecture-independent entries,
-/// and foreign-architecture entries never overwrite either.
-fn installed_versions_for_resolver(
-    installed: impl IntoIterator<Item = DpkgPackageEntry>,
-) -> HashMap<String, String> {
-    let mut versions = HashMap::new();
-    for package in installed {
-        if package.architecture == debian_arch() {
-            versions.insert(package.name, package.version);
-        } else if package.architecture == "all" {
-            versions.entry(package.name).or_insert(package.version);
-        }
+fn normalize_selector(raw: &str) -> String {
+    if let Some((name, arch)) = raw.split_once(':')
+        && (arch == debian_arch() || arch == "native")
+    {
+        return name.to_owned();
     }
-    versions
+    raw.to_owned()
 }
 
-/// Parse and validate a dependency package name. The pure resolver has only
-/// native and architecture-independent repository candidates, so qualifiers
-/// that require Multi-Arch metadata or a foreign candidate fail explicitly.
+/// Preserve host, architecture-independent, and foreign-architecture installed
+/// versions under canonical selectors (`name` for host/`all`, `name:arch` for
+/// foreign). Native entries win over `"all"`, and foreign entries never shadow
+/// either.
+fn installed_versions_for_resolver(
+    installed: impl IntoIterator<Item = DpkgPackageEntry>,
+) -> (HashMap<String, String>, HashSet<String>) {
+    let mut versions = HashMap::new();
+    let mut installed_all = HashSet::new();
+    let host_arch = debian_arch();
+    for package in installed {
+        if package.architecture == host_arch {
+            installed_all.remove(&package.name);
+            versions.insert(package.name, package.version);
+        } else if package.architecture == "all" {
+            if let std::collections::hash_map::Entry::Vacant(entry) = versions.entry(package.name) {
+                installed_all.insert(entry.key().clone());
+                entry.insert(package.version);
+            }
+        } else if !package.architecture.is_empty() {
+            versions.insert(
+                format!("{}:{}", package.name, package.architecture),
+                package.version,
+            );
+        } else {
+            tracing::warn!(
+                package = %package.name,
+                "Skipping installed Debian record with missing Architecture"
+            );
+        }
+    }
+    (versions, installed_all)
+}
+
+/// Parse and validate a dependency package name, preserving concrete foreign
+/// architecture qualifiers (`name:arch`). `:any` still fails closed because it
+/// requires `Multi-Arch: allowed` metadata not carried in the pure index.
 fn parse_dependency_name(raw_name: &str) -> Result<String> {
     let raw_name = raw_name.trim();
     let (name, qualifier) = raw_name
@@ -557,19 +664,39 @@ fn parse_dependency_name(raw_name: &str) -> Result<String> {
         .map_or((raw_name, None), |(name, qualifier)| {
             (name, Some(qualifier))
         });
-    anyhow::ensure!(!name.is_empty(), "dependency package name is empty");
+    anyhow::ensure!(
+        name.as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'+' | b'-' | b'.')
+            }),
+        "invalid dependency package name '{name}'"
+    );
     if let Some(qualifier) = qualifier {
         anyhow::ensure!(
-            qualifier == "native" || qualifier == debian_arch(),
+            qualifier != "any",
+            "dependency architecture qualifier ':any' is not supported by the pure Debian resolver"
+        );
+        if qualifier == "native" || qualifier == debian_arch() {
+            return Ok(name.to_string());
+        }
+        anyhow::ensure!(
+            !qualifier.is_empty()
+                && qualifier.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                }),
             "dependency architecture qualifier ':{qualifier}' is not supported by the pure Debian resolver"
         );
+        return Ok(format!("{name}:{qualifier}"));
     }
     Ok(name.to_string())
 }
 
 #[inline]
 fn parse_single_dep(s: &str) -> Result<Dependency> {
-    // OPTIMIZATION: Use memchr for faster parenthesis search (SIMD)
     if let Some(paren_start) = memchr::memchr(b'(', s.as_bytes()) {
         let raw_name = s[..paren_start].trim();
         let name = parse_dependency_name(raw_name)?;
@@ -577,6 +704,10 @@ fn parse_single_dep(s: &str) -> Result<Dependency> {
         let remainder = &s[constraint_start..];
         let relative_end = memchr::memchr(b')', remainder.as_bytes())
             .context("dependency version constraint is missing a closing parenthesis")?;
+        anyhow::ensure!(
+            remainder[relative_end + 1..].trim().is_empty(),
+            "unexpected text after dependency version constraint"
+        );
         let constraint_str = &remainder[..relative_end];
         let constraint = parse_version_constraint(constraint_str)?;
         return Ok(Dependency {
@@ -598,8 +729,7 @@ fn parse_single_dep(s: &str) -> Result<Dependency> {
     })
 }
 
-/// Parse a version constraint like `">= 2.38"`
-/// OPTIMIZATION: Inline and use byte comparisons for faster parsing
+/// Parse a version constraint like `">= 2.38"`.
 #[inline]
 fn parse_version_constraint(s: &str) -> Result<VersionConstraint> {
     let s = s.trim();
@@ -623,7 +753,8 @@ fn parse_version_constraint(s: &str) -> Result<VersionConstraint> {
         anyhow::bail!("unsupported dependency version constraint '{s}'");
     };
     let version = version.trim();
-    anyhow::ensure!(!version.is_empty(), "dependency version is empty");
+    crate::core::security::validation::validate_version(version)
+        .context("invalid dependency version")?;
     Ok(VersionConstraint {
         op,
         version: version.to_string(),
@@ -712,6 +843,9 @@ mod tests {
         assert!(parse_dependency("libc6 (!= 2.38)").is_err());
         assert!(parse_dependency("libc6 (>= )").is_err());
         assert!(parse_dependency(" | libc6").is_err());
+        assert!(parse_dependency("libc6 (= 1) unexpected").is_err());
+        assert!(parse_dependency("libc6 (>= >= 1)").is_err());
+        assert!(parse_dependency("libc6 extra-name").is_err());
     }
 
     #[test]
@@ -750,12 +884,15 @@ mod tests {
     #[test]
     fn unsupported_dependency_architectures_fail_closed() {
         assert!(parse_dependency("libc6:any").is_err());
+        assert!(parse_dependency("libc6:").is_err());
+        assert!(parse_dependency("libc6:AMD64").is_err());
         let foreign_arch = if super::super::debian_arch() == "i386" {
             "amd64"
         } else {
             "i386"
         };
-        assert!(parse_dependency(&format!("libc6:{foreign_arch}")).is_err());
+        let dep = parse_dependency(&format!("libc6:{foreign_arch}")).unwrap();
+        assert_eq!(dep.name, format!("libc6:{foreign_arch}"));
     }
 
     #[test]
@@ -783,14 +920,84 @@ mod tests {
             is_explicit: false,
         };
 
-        let versions = installed_versions_for_resolver([
+        let (versions, _) = installed_versions_for_resolver([
             entry(host_arch, "2.36"),
             entry(foreign_arch, "2.31"),
         ]);
         assert_eq!(versions.get("libc6").map(String::as_str), Some("2.36"));
+        assert_eq!(
+            versions
+                .get(&format!("libc6:{foreign_arch}"))
+                .map(String::as_str),
+            Some("2.31")
+        );
 
-        let foreign_only = installed_versions_for_resolver([entry(foreign_arch, "2.31")]);
+        let (foreign_only, _) = installed_versions_for_resolver([entry(foreign_arch, "2.31")]);
         assert!(!foreign_only.contains_key("libc6"));
+        assert_eq!(
+            foreign_only
+                .get(&format!("libc6:{foreign_arch}"))
+                .map(String::as_str),
+            Some("2.31")
+        );
+    }
+
+    #[test]
+    fn resolver_preserves_multiarch_selectors_for_foreign_dependencies_and_upgrades() -> Result<()>
+    {
+        let host_arch = super::super::debian_arch();
+        let foreign_arch = if host_arch == "i386" { "amd64" } else { "i386" };
+        let mut lib_native = test_package("libfoo", "2.0-1", &[]);
+        lib_native.architecture = host_arch.into();
+        let mut lib_foreign = test_package("libfoo", "2.0-1", &[]);
+        lib_foreign.architecture = foreign_arch.into();
+        let mut common_all = test_package("common-data", "1.0-1", &[]);
+        common_all.architecture = "all".into();
+        let mut app_foreign = test_package(
+            "app",
+            "1.0-1",
+            &["libfoo (>= 2.0-1)", "common-data (>= 1.0-1)"],
+        );
+        app_foreign.architecture = foreign_arch.into();
+
+        // Installed native libfoo 2.0-1 must NOT satisfy app:foreign's libfoo dependency;
+        // installed foreign libfoo 1.0-1 should upgrade to 2.0-1 as libfoo:foreign.
+        let installed = vec![
+            DpkgPackageEntry {
+                name: "libfoo".into(),
+                version: "2.0-1".into(),
+                description: String::new(),
+                architecture: host_arch.into(),
+                is_explicit: true,
+            },
+            DpkgPackageEntry {
+                name: "libfoo".into(),
+                version: "1.0-1".into(),
+                description: String::new(),
+                architecture: foreign_arch.into(),
+                is_explicit: false,
+            },
+        ];
+
+        let mut resolver = DependencyResolver::from_state(
+            vec![lib_native, lib_foreign, common_all, app_foreign],
+            installed,
+        );
+        resolver.add_package(&format!("app:{foreign_arch}"))?;
+        let plan = resolver.resolve()?;
+        assert_eq!(
+            plan.to_install,
+            vec!["common-data".to_owned(), format!("app:{foreign_arch}")]
+        );
+        assert_eq!(
+            plan.to_upgrade,
+            vec![(
+                format!("libfoo:{foreign_arch}"),
+                "1.0-1".to_owned(),
+                "2.0-1".to_owned()
+            )]
+        );
+        Ok(())
     }
 
     #[test]
@@ -810,6 +1017,7 @@ mod tests {
         let mut resolver = DependencyResolver {
             available: HashMap::new(),
             installed: HashMap::new(),
+            installed_all: HashSet::new(),
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         };
@@ -829,6 +1037,7 @@ mod tests {
                 ("pkg-a".to_string(), test_package("pkg-a", "1.0", &["base"])),
             ]),
             installed: HashMap::new(),
+            installed_all: HashSet::new(),
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         };
@@ -858,6 +1067,7 @@ mod tests {
                     ),
                 ]),
                 installed: HashMap::new(),
+                installed_all: HashSet::new(),
                 selected: HashSet::new(),
                 dep_graph: HashMap::new(),
             };
@@ -896,6 +1106,7 @@ mod tests {
         let mut resolver = DependencyResolver {
             available,
             installed: HashMap::new(),
+            installed_all: HashSet::new(),
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         };
@@ -931,6 +1142,7 @@ mod tests {
                 ),
             ]),
             installed: HashMap::new(),
+            installed_all: HashSet::new(),
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         };
@@ -960,6 +1172,7 @@ mod tests {
                 ),
             ]),
             installed: HashMap::new(),
+            installed_all: HashSet::new(),
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         };
@@ -981,6 +1194,36 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_downgrade_cannot_satisfy_a_dependency() -> Result<()> {
+        let mut resolver = DependencyResolver::from_state(
+            vec![
+                test_package("app", "1", &["shared (= 1) | fallback"]),
+                test_package("shared", "1", &["obsolete"]),
+                test_package("fallback", "1", &[]),
+            ],
+            vec![],
+        );
+        resolver.installed.insert("shared".into(), "2".into());
+        resolver.add_package("shared")?;
+        resolver.add_package("app")?;
+        assert_eq!(resolver.resolve()?.to_install, ["fallback", "app"]);
+        Ok(())
+    }
+
+    #[test]
+    fn resolution_rejects_overflowing_download_totals() -> Result<()> {
+        let mut app = test_package("app", "1", &["shared"]);
+        app.size = u64::MAX;
+        let mut shared = test_package("shared", "1", &[]);
+        shared.size = 1;
+        let mut resolver = DependencyResolver::from_state(vec![app, shared], vec![]);
+        resolver.add_package("app")?;
+        let error = resolver.resolve().expect_err("size overflow");
+        assert!(error.to_string().contains("Total download size overflow"));
+        Ok(())
+    }
+
+    #[test]
     fn planned_upgrade_cannot_break_another_planned_dependency() {
         let mut resolver = DependencyResolver {
             available: HashMap::from([
@@ -995,6 +1238,7 @@ mod tests {
                 ),
             ]),
             installed: HashMap::from([("shared".to_string(), "1.0".to_string())]),
+            installed_all: HashSet::new(),
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         };
@@ -1021,6 +1265,7 @@ mod tests {
                 ("pkg-b".to_string(), test_package("pkg-b", "1.0", &["base"])),
             ]),
             installed: HashMap::new(),
+            installed_all: HashSet::new(),
             selected: HashSet::new(),
             dep_graph: HashMap::new(),
         };

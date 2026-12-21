@@ -1,11 +1,4 @@
-//! Native Python runtime manager - PURE RUST
-//!
-//! Downloads pre-built Python binaries from python-build-standalone.
-//!
-//! Features:
-//! - Pre-built binaries (no compilation required)
-//! - Automatic version detection
-//! - Virtual environment support
+//! Installs prebuilt Python distributions from python-build-standalone.
 
 use anyhow::{Context, Result};
 use std::fs;
@@ -14,7 +7,7 @@ use std::path::{Path, PathBuf};
 mod catalog;
 
 use super::common::{
-    GithubRelease, activate_version_with_linked_binary, begin_download, begin_staged_install,
+    activate_version_with_linked_binary_with_lease, begin_download, begin_staged_install,
     complete_staged_install, download_with_progress, fetch_github_releases, normalize_version,
     parse_sha256_digest, print_already_installed, print_installed, print_using,
     validate_download_filename, version_cmp,
@@ -78,135 +71,60 @@ impl PythonManager {
             .map(|download| PythonVersion {
                 version: download.version.clone(),
                 prerelease: Self::parse_python_version(&download.version)
-                    .is_some_and(|(_, prerelease)| prerelease.is_some()),
+                    .is_some_and(|(_, prerelease)| prerelease),
             })
             .collect()
-    }
-
-    /// Build the newest-first version list from standard gzip assets for the
-    /// host target. Duplicate versions across release pages collapse to one
-    /// entry.
-    fn parse_python_versions(releases: &[GithubRelease], target: &str) -> Vec<PythonVersion> {
-        let suffix = format!("{target}-install_only.tar.gz");
-        let mut seen = std::collections::HashSet::new();
-        for release in releases {
-            for asset in &release.assets {
-                let Some(version) = Self::parse_cpython_version(&asset.name) else {
-                    continue;
-                };
-                if asset.name.ends_with(&suffix) {
-                    seen.insert(version);
-                }
-            }
-        }
-
-        let mut result: Vec<PythonVersion> = seen
-            .into_iter()
-            .map(|version| PythonVersion {
-                prerelease: Self::parse_python_version(&version)
-                    .is_some_and(|(_, prerelease)| prerelease.is_some()),
-                version,
-            })
-            .collect();
-        result.sort_by(|a, b| Self::python_version_cmp(&b.version, &a.version));
-        result
-    }
-
-    /// Parse a PBS asset version only from the text after `cpython-` and
-    /// before the required build-stamp `+`, e.g. `3.14.7` or `3.15.0rc2`.
-    fn parse_cpython_version(asset_name: &str) -> Option<String> {
-        let (_, tail) = asset_name.split_once("cpython-")?;
-        let (raw, _) = tail.split_once('+')?;
-        Self::is_python_version(raw).then(|| raw.to_owned())
     }
 
     fn is_python_version(raw: &str) -> bool {
         Self::parse_python_version(raw).is_some()
     }
 
-    /// Split a raw CPython version into its numeric base and prerelease suffix.
-    /// The prerelease rank is `a`=0, `b`=1, `rc`=2. Freethreaded `t` tags and
-    /// malformed suffixes are rejected.
-    fn parse_python_version(raw: &str) -> Option<(&str, Option<(u8, u32)>)> {
+    /// Return the numeric base and whether this is a CPython prerelease.
+    fn parse_python_version(raw: &str) -> Option<(&str, bool)> {
         let (base, suffix) = raw.split_at(
             raw.find(|c: char| c.is_ascii_alphabetic())
                 .unwrap_or(raw.len()),
         );
-        let prerelease = if suffix.is_empty() {
-            None
-        } else {
-            let (rank, number) = if let Some(rest) = suffix.strip_prefix("rc") {
-                (2u8, rest)
-            } else if let Some(rest) = suffix.strip_prefix('b') {
-                (1u8, rest)
-            } else if let Some(rest) = suffix.strip_prefix('a') {
-                (0u8, rest)
-            } else {
+        if !suffix.is_empty() {
+            let serial = suffix
+                .strip_prefix("rc")
+                .or_else(|| suffix.strip_prefix('b'))
+                .or_else(|| suffix.strip_prefix('a'))?;
+            if !serial.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
-            };
-            Some((rank, number.parse::<u32>().ok()?))
-        };
+            }
+            serial.parse::<u32>().ok()?;
+        }
         let mut parts = base.split('.');
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(major), Some(minor), Some(patch), None)
-                if [major, minor, patch]
-                    .iter()
-                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())) => {}
-            _ => return None,
-        }
-        Some((base, prerelease))
-    }
-
-    /// Order CPython versions by numeric precedence with `a` < `b` < `rc`
-    /// and every prerelease below its own stable version (`3.15.0rc2` <
-    /// `3.15.0`). Unparsable inputs fall back to the shared version order.
-    fn python_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        match (Self::parse_python_version(a), Self::parse_python_version(b)) {
-            (Some((base_a, pre_a)), Some((base_b, pre_b))) => {
-                let base = Self::numeric_component_cmp(base_a, base_b);
-                if base != Ordering::Equal {
-                    return base;
-                }
-                match (pre_a, pre_b) {
-                    (None, None) => Ordering::Equal,
-                    (None, Some(_)) => Ordering::Greater,
-                    (Some(_), None) => Ordering::Less,
-                    (Some((rank_a, serial_a)), Some((rank_b, serial_b))) => {
-                        rank_a.cmp(&rank_b).then(serial_a.cmp(&serial_b))
-                    }
-                }
-            }
-            _ => version_cmp(a, b),
-        }
-    }
-
-    fn numeric_component_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        let mut left = a.split('.');
-        let mut right = b.split('.');
-        loop {
-            match (left.next(), right.next()) {
-                (None, None) => return Ordering::Equal,
-                (l, r) => {
-                    let l = l.unwrap_or("0").parse::<u64>().unwrap_or(0);
-                    let r = r.unwrap_or("0").parse::<u64>().unwrap_or(0);
-                    if l != r {
-                        return l.cmp(&r);
-                    }
-                }
+        for _ in 0..3 {
+            let part = parts.next()?;
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
             }
         }
+        parts.next().is_none().then_some((base, !suffix.is_empty()))
     }
 
     /// Match only the exact standard gzip suffix `{target}-install_only.tar.gz`
     /// so freethreaded, stripped, and alternate-compression variants never win.
     fn asset_matches_version(name: &str, version: &str, target: &str) -> bool {
-        Self::parse_cpython_version(name).as_deref() == Some(version)
-            && name.ends_with(&format!("{target}-install_only.tar.gz"))
+        let Some((raw, artifact)) = name
+            .strip_prefix("cpython-")
+            .and_then(|s| s.split_once('+'))
+        else {
+            return false;
+        };
+        let Some((build, payload)) = artifact.split_once('-') else {
+            return false;
+        };
+        raw == version
+            && Self::is_python_version(raw)
+            && build.len() == 8
+            && build.bytes().all(|byte| byte.is_ascii_digit())
+            && payload.strip_suffix("-install_only.tar.gz") == Some(target)
     }
 
-    /// Install Python - PURE RUST, NO SUBPROCESS
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         // A partial request needs the catalog for resolution. Keep that same
@@ -322,17 +240,15 @@ impl PythonManager {
         .await
         .context("Failed to fetch Python releases")?;
 
-        anyhow::ensure!(
-            Self::parse_python_versions(&releases, target)
-                .iter()
-                .any(|entry| entry.version == version),
-            "Python {version} not found. Try: omg list python --available"
-        );
-
-        let asset = releases
+        let (release, asset) = releases
             .iter()
-            .flat_map(|release| &release.assets)
-            .find(|asset| Self::asset_matches_version(&asset.name, version, target))
+            .find_map(|release| {
+                release
+                    .assets
+                    .iter()
+                    .find(|asset| Self::asset_matches_version(&asset.name, version, target))
+                    .map(|asset| (release, asset))
+            })
             .ok_or_else(|| {
                 anyhow::anyhow!("Python {version} not found. Try: omg list python --available")
             })?;
@@ -342,6 +258,7 @@ impl PythonManager {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Python release asset has no browser download URL"))?;
         let asset_name = validate_download_filename(&asset.name)?;
+        validate_pbs_asset_url(url, &release.tag_name, asset_name)?;
         let checksum = asset
             .digest
             .as_deref()
@@ -402,20 +319,20 @@ impl PythonManager {
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
-        super::common::require_internal_runtime_binary(
-            &self.versions_dir.join(&version),
-            Path::new("bin/python3"),
-        )?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        let version_dir = self.versions_dir.join(&version);
+        super::common::require_internal_runtime_binary(&version_dir, Path::new("bin/python3"))?;
         let admission = self.security.installed(
             "python",
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
-        activate_version_with_linked_binary(
+        admission.verify(&version_dir)?;
+        activate_version_with_linked_binary_with_lease(
             &self.versions_dir,
             &version,
             Path::new("bin/python3"),
+            &lease,
         )?;
         print_using("Python", &version, &self.versions_dir.join("current/bin"));
         Ok(())
@@ -428,7 +345,6 @@ impl PythonManager {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 crate::runtimes::common::impl_runtime_common!(PythonManager);
 
 fn begin_python_mock_install(versions_dir: &Path, version_dir: &Path) -> Result<()> {
@@ -440,16 +356,30 @@ fn begin_python_mock_install(versions_dir: &Path, version_dir: &Path) -> Result<
     Ok(())
 }
 
+/// Pin historical `python-build-standalone` release asset downloads strictly
+/// to `https://github.com/{astral-sh|indygreg}/python-build-standalone/releases/download/{tag}/{asset}`.
+fn validate_pbs_asset_url(raw_url: &str, tag: &str, asset_name: &str) -> Result<()> {
+    let encoded_name = asset_name.replace('+', "%2B");
+    let matched = [
+        "astral-sh/python-build-standalone",
+        "indygreg/python-build-standalone",
+    ]
+    .iter()
+    .any(|repo| {
+        super::common::ensure_github_asset_url(raw_url, repo, tag, asset_name).is_ok()
+            || super::common::ensure_github_asset_url(raw_url, repo, tag, &encoded_name).is_ok()
+    });
+    anyhow::ensure!(
+        matched,
+        "Python release asset URL does not match the pinned python-build-standalone GitHub release"
+    );
+    Ok(())
+}
+
 fn python_target() -> Result<String> {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" | "aarch64" => std::env::consts::ARCH,
-        arch => anyhow::bail!("Unsupported architecture for Python: {arch}"),
-    };
-    match std::env::consts::OS {
-        "linux" => Ok(format!("{arch}-unknown-linux-gnu")),
-        "macos" => Ok(format!("{arch}-apple-darwin")),
-        other => anyhow::bail!("Unsupported operating system for Python: {other}"),
-    }
+    let arch = super::common::host_arch_tag("Python", "x86_64", "aarch64")?;
+    let os = super::common::host_os_tag("Python", "unknown-linux-gnu", "apple-darwin")?;
+    Ok(format!("{arch}-{os}"))
 }
 
 #[cfg(test)]
@@ -853,27 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_cpython_version() {
-        assert_eq!(
-            PythonManager::parse_cpython_version(
-                "cpython-3.12.0+20231002-x86_64-unknown-linux-gnu-install_only.tar.gz"
-            ),
-            Some("3.12.0".to_string())
-        );
-        assert_eq!(
-            PythonManager::parse_cpython_version(
-                "cpython-3.15.0rc2+20250708-x86_64-unknown-linux-gnu-install_only.tar.gz"
-            ),
-            Some("3.15.0rc2".to_string())
-        );
-        // A `+` build stamp is required.
-        assert_eq!(
-            PythonManager::parse_cpython_version("cpython-3.11.5-x86_64.tar.gz"),
-            None
-        );
-    }
-
-    #[test]
     fn rc_and_stable_prerelease_forms_parse() {
         assert!(PythonManager::is_python_version("3.14.7"));
         assert!(PythonManager::is_python_version("3.15.0rc2"));
@@ -899,6 +808,7 @@ mod tests {
             "3.14.7r1",
             "3.13.0t",
             "3.14.7a-1",
+            "3.14.7rc+1",
             "3.14.7-x86_64",
         ] {
             assert!(
@@ -915,8 +825,25 @@ mod tests {
         assert!(PythonManager::asset_matches_version(
             matching, "3.14.7", target
         ));
+        assert!(PythonManager::asset_matches_version(
+            "cpython-3.15.0rc2+20250708-x86_64-unknown-linux-gnu-install_only.tar.gz",
+            "3.15.0rc2",
+            target
+        ));
 
         for (name, requested) in [
+            (
+                "cpython-3.14.7-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                "3.14.7",
+            ),
+            (
+                "other-cpython-3.14.7+20260825-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                "3.14.7",
+            ),
+            (
+                "cpython-3.14.7+20260825-alt-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                "3.14.7",
+            ),
             (
                 "cpython-3.14.7t+20260825-x86_64-unknown-linux-gnu-freethreaded-install_only.tar.gz",
                 "3.14.7",
@@ -939,150 +866,6 @@ mod tests {
                 "variant asset {name:?} must not match"
             );
         }
-    }
-
-    fn single_asset_release(tag: &str, prerelease: bool, asset: &str) -> GithubRelease {
-        GithubRelease {
-            tag_name: tag.to_string(),
-            prerelease,
-            assets: vec![super::super::common::GithubAsset {
-                name: asset.to_string(),
-                browser_download_url: None,
-                digest: None,
-            }],
-        }
-    }
-
-    fn stable_release(tag: &str, asset: &str) -> GithubRelease {
-        single_asset_release(tag, false, asset)
-    }
-
-    fn prerelease_release(tag: &str, asset: &str) -> GithubRelease {
-        single_asset_release(tag, true, asset)
-    }
-
-    #[test]
-    fn versions_dedupe_and_sort_newest_first_with_prerelease_precedence() {
-        let versions = PythonManager::parse_python_versions(
-            &[
-                stable_release(
-                    "20260825",
-                    "cpython-3.14.7+20260825-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-                prerelease_release(
-                    "20260710",
-                    "cpython-3.15.0rc2+20260710-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-                stable_release(
-                    "20260701",
-                    "cpython-3.14.7+20260701-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-                stable_release(
-                    "20260620",
-                    "cpython-3.15.0+20260620-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-                prerelease_release(
-                    "20260601",
-                    "cpython-3.15.0rc1+20260601-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-                stable_release(
-                    "20260501",
-                    "cpython-3.13.9+20260501-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-            ],
-            "x86_64-unknown-linux-gnu",
-        );
-
-        assert_eq!(
-            versions,
-            vec![
-                PythonVersion {
-                    version: "3.15.0".to_string(),
-                    prerelease: false
-                },
-                PythonVersion {
-                    version: "3.15.0rc2".to_string(),
-                    prerelease: true
-                },
-                PythonVersion {
-                    version: "3.15.0rc1".to_string(),
-                    prerelease: true
-                },
-                PythonVersion {
-                    version: "3.14.7".to_string(),
-                    prerelease: false
-                },
-                PythonVersion {
-                    version: "3.13.9".to_string(),
-                    prerelease: false
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn duplicate_assets_dedupe_independent_of_the_github_release_flag() {
-        for releases in [
-            vec![
-                prerelease_release(
-                    "a",
-                    "cpython-3.14.0+20260101-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-                stable_release(
-                    "b",
-                    "cpython-3.14.0+20260201-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-            ],
-            vec![
-                stable_release(
-                    "b",
-                    "cpython-3.14.0+20260201-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-                prerelease_release(
-                    "a",
-                    "cpython-3.14.0+20260101-x86_64-unknown-linux-gnu-install_only.tar.gz",
-                ),
-            ],
-        ] {
-            let versions =
-                PythonManager::parse_python_versions(&releases, "x86_64-unknown-linux-gnu");
-            assert_eq!(
-                versions,
-                vec![PythonVersion {
-                    version: "3.14.0".to_string(),
-                    prerelease: false
-                }]
-            );
-        }
-    }
-
-    #[test]
-    fn python_version_cmp_orders_prerelease_serials_numerically() {
-        use std::cmp::Ordering;
-        assert_eq!(
-            PythonManager::python_version_cmp("3.15.0rc2", "3.15.0rc10"),
-            Ordering::Less
-        );
-        assert_eq!(
-            PythonManager::python_version_cmp("3.15.0", "3.15.0rc2"),
-            Ordering::Greater
-        );
-        assert_eq!(
-            PythonManager::python_version_cmp("3.15.0a1", "3.15.0b1"),
-            Ordering::Less
-        );
-        assert_eq!(
-            PythonManager::python_version_cmp("3.14.7", "3.15.0rc2"),
-            Ordering::Less
-        );
-    }
-
-    #[test]
-    fn python_prerelease_compares_below_its_stable_version_directly() {
-        assert_eq!(
-            PythonManager::python_version_cmp("3.15.0rc2", "3.15.0"),
-            std::cmp::Ordering::Less,
-        );
     }
 
     #[test]
@@ -1135,6 +918,53 @@ mod tests {
             "3.10",
             "x86_64-unknown-linux-gnu"
         ));
+    }
+
+    #[test]
+    fn pbs_asset_url_pins_origin_repo_tag_and_filename() {
+        let asset = "cpython-3.12.14+20260901-x86_64-unknown-linux-gnu-install_only.tar.gz";
+        let encoded = "cpython-3.12.14%2B20260901-x86_64-unknown-linux-gnu-install_only.tar.gz";
+        assert!(
+            validate_pbs_asset_url(
+                &format!("https://github.com/astral-sh/python-build-standalone/releases/download/20260901/{encoded}"),
+                "20260901",
+                asset,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_pbs_asset_url(
+                &format!("https://github.com/indygreg/python-build-standalone/releases/download/20260901/{asset}"),
+                "20260901",
+                asset,
+            )
+            .is_ok()
+        );
+        for bad in [
+            format!(
+                "http://github.com/astral-sh/python-build-standalone/releases/download/20260901/{encoded}"
+            ),
+            format!(
+                "https://evil.example/astral-sh/python-build-standalone/releases/download/20260901/{encoded}"
+            ),
+            format!(
+                "https://github.com/other/python-build-standalone/releases/download/20260901/{encoded}"
+            ),
+            format!(
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20260902/{encoded}"
+            ),
+            format!(
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/{encoded}?token=1"
+            ),
+            format!(
+                "https://github.com:8443/astral-sh/python-build-standalone/releases/download/20260901/{encoded}"
+            ),
+        ] {
+            assert!(
+                validate_pbs_asset_url(&bad, "20260901", asset).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[cfg(unix)]

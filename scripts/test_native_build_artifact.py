@@ -444,6 +444,10 @@ class NativeBuildAdmission(unittest.TestCase):
             selected, _, identity, attempt = BUILD.find_native_artifact(
                 Path(directory), 'debian', context, event)
             self.assertEqual((selected['id'], attempt, identity['head_sha']), (9, 1, 'a'*40))
+            # An API lookup may begin within budget and return after the cutoff.
+            with patch.object(BUILD.time, 'monotonic', side_effect=[0, 1, 6]), \
+                    self.assertRaisesRegex(BUILD.ArtifactUnavailable, 'deadline'):
+                BUILD.find_native_artifact(Path(directory), 'debian', context, event, timeout=5)
             for change in ({'head_sha': 'b'*40}, {'event': 'push'}, {'id': 456}, {'run_attempt': 2}):
                 original = dict(run)
                 run.update(change)

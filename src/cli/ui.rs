@@ -225,18 +225,18 @@ pub fn print_success(msg: impl Display) {
     println!("  {} {}", icon_style.render("✓"), msg);
 }
 
-/// A standard warning message with an amber Lipgloss icon.
+/// A standard warning message with an amber Lipgloss icon (routed to `stderr`).
 pub fn print_warning(msg: impl Display) {
     let icon_style = Style::new().foreground(Color::Yellow).bold(true);
     let text_style = Style::new().foreground(Color::Yellow);
-    println!("  {} {}", icon_style.render("⚠"), text_style.render(msg));
+    eprintln!("  {} {}", icon_style.render("⚠"), text_style.render(msg));
 }
 
-/// A standard error message with a vivid crimson Lipgloss icon.
+/// A standard error message with a vivid crimson Lipgloss icon (routed to `stderr`).
 pub fn print_error(msg: impl Display) {
     let icon_style = Style::new().foreground(Color::Red).bold(true);
     let text_style = Style::new().foreground(Color::Red).bold(true);
-    println!("  {} {}", icon_style.render("✗"), text_style.render(msg));
+    eprintln!("  {} {}", icon_style.render("✗"), text_style.render(msg));
 }
 
 /// Dry-run footer: confirms no mutations occurred.
@@ -644,8 +644,18 @@ pub(crate) fn render_security_review_card(
     let critical = kind == AdvisoryReviewKind::CriticalAdvisory;
     let phrase = kind.confirmation_phrase();
     let footer = format!("Review ID: {short_id}  •  Enter cancels safely  •  --yes cannot bypass");
-    let highlighted_details = highlight_security_details(details, critical);
-    let mut card = render_panel(tone, badge, title, &highlighted_details, Some(&footer));
+    let sanitized_details = crate::cli::style::sanitize_terminal_multiline(details);
+    let sanitized_badge = crate::cli::style::sanitize_terminal_multiline(badge);
+    let sanitized_title = crate::cli::style::sanitize_terminal_multiline(title);
+    let sanitized_footer = crate::cli::style::sanitize_terminal_multiline(&footer);
+    let highlighted_details = highlight_security_details(&sanitized_details, critical);
+    let mut card = render_panel(
+        tone,
+        &sanitized_badge,
+        &sanitized_title,
+        &highlighted_details,
+        Some(&sanitized_footer),
+    );
 
     let accent_color = if critical { Color::Red } else { Color::Yellow };
     let accent_style = Style::new().foreground(accent_color).bold(true);
@@ -667,19 +677,23 @@ pub(crate) fn render_security_review_card(
     card
 }
 
-/// Print a vivid amber Lipgloss warning callout card.
+/// Print a vivid amber Lipgloss warning callout card (routed to `stderr`).
 pub fn print_warning_card(title: &str, body: &str) {
-    print!(
+    let title = crate::cli::style::sanitize_terminal_multiline(title);
+    let body = crate::cli::style::sanitize_terminal_multiline(body);
+    eprint!(
         "{}",
-        render_panel(BadgeTone::Warning, "WARNING", title, body, None)
+        render_panel(BadgeTone::Warning, "WARNING", &title, &body, None)
     );
 }
 
-/// Print a vivid crimson Lipgloss critical alert callout card.
+/// Print a vivid crimson Lipgloss critical alert callout card (routed to `stderr`).
 pub fn print_critical_card(title: &str, body: &str) {
-    print!(
+    let title = crate::cli::style::sanitize_terminal_multiline(title);
+    let body = crate::cli::style::sanitize_terminal_multiline(body);
+    eprint!(
         "{}",
-        render_panel(BadgeTone::Critical, "CRITICAL", title, body, None)
+        render_panel(BadgeTone::Critical, "CRITICAL", &title, &body, None)
     );
 }
 
@@ -722,6 +736,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
     fn colored_background_covers_component_padding() {
         temp_env::with_vars(
             [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("always"))],
@@ -739,6 +754,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn colored_key_value_labels_keep_plain_text_alignment() {
         temp_env::with_vars(
             [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("always"))],
@@ -750,6 +766,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn styles_are_plain_when_no_color_is_set() {
         temp_env::with_var("NO_COLOR", Some("1"), || {
             let rendered = Style::new()
@@ -764,6 +781,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn charm_security_review_card_renders_cleanly_in_plain_and_color_modes() {
         use crate::core::security::advisory_review::AdvisoryReviewKind;
         temp_env::with_var("NO_COLOR", Some("1"), || {
@@ -844,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn lipgloss_colors_badges_panels_and_printers_cover_all_tones() {
         temp_env::with_vars(
             [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("always"))],
@@ -907,5 +926,27 @@ mod tests {
                 let _theme = prompt_theme();
             },
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn security_review_card_sanitizes_untrusted_text_and_preserves_newlines() {
+        use crate::core::security::advisory_review::AdvisoryReviewKind;
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let card = render_security_review_card(
+                "line1 \x1b]52;c;secret\x07 CVE-2026-0001\nline2 \u{202e}spoof",
+                "id\x1b[31m\u{202e}1",
+                AdvisoryReviewKind::CriticalAdvisory,
+            );
+            assert!(!card.contains('\u{1b}'), "{card:?}");
+            assert!(!card.contains('\u{07}'), "{card:?}");
+            assert!(!card.contains('\u{202e}'), "{card:?}");
+            assert!(
+                card.contains("line1 ]52;c;secret CVE-2026-0001"),
+                "{card:?}"
+            );
+            assert!(card.contains("line2 spoof"), "{card:?}");
+            assert!(card.contains("Review ID: id[31m1"), "{card:?}");
+        });
     }
 }

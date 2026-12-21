@@ -218,6 +218,13 @@ grep -q '"result":"HARNESS_ERROR"' "$(results_file "$scratch/missing-evidence")"
 
 make_stage "$scratch/valid"
 export FAKE_CONTAINER_STATE="$scratch/container-state"
+make_stage "$scratch/binary"
+binary_archive=omg-v9.9.9-x86_64-linux-arch.tar.gz
+binary_digest=$(sha256sum "$scratch/binary/$binary_archive" | awk '{print $1}')
+printf '%s *%s\n' "$binary_digest" "$binary_archive" > "$scratch/binary/$binary_archive.sha256"
+assert_rc 0 "$runner" "${base_args[@]}" --staged-dir "$scratch/binary" --evidence-dir "$scratch/binary-evidence"
+printf '%s  %s \n' "$binary_digest" "$binary_archive" > "$scratch/binary/$binary_archive.sha256"
+assert_rc 3 "$runner" "${base_args[@]}" --staged-dir "$scratch/binary" --evidence-dir "$scratch/space-evidence"
 if [[ -r /proc/self/status && -x /usr/bin/setpriv ]]; then
   arch_probe="$scratch/arch-mutation-probe"
   arch_bin=omg-v9.9.9-x86_64-linux-arch/omg

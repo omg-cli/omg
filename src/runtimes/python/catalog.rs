@@ -123,7 +123,7 @@ fn parse_catalog(value: serde_json::Value, target: &str) -> Result<Vec<Download>
         !downloads.is_empty(),
         "Python catalog contains no supported downloads for {target}"
     );
-    downloads.sort_by(|a, b| super::PythonManager::python_version_cmp(&b.version, &a.version));
+    downloads.sort_by(|a, b| super::version_cmp(&b.version, &a.version));
     Ok(downloads)
 }
 
@@ -289,7 +289,14 @@ mod tests {
     fn excludes_other_platforms_and_variants_and_orders_prereleases() {
         let target = "x86_64-unknown-linux-gnu";
         let mut entries = serde_json::Map::new();
-        for version in ["3.9.20", "3.15.0rc2", "3.15.0", "3.15.0b4"] {
+        for version in [
+            "3.9.20",
+            "3.15.0rc2",
+            "3.15.0",
+            "3.15.0b4",
+            "3.15.0rc10",
+            "3.15.0a1",
+        ] {
             entries.extend(catalog(entry(target, version)).as_object().unwrap().clone());
         }
         entries.extend(
@@ -310,7 +317,14 @@ mod tests {
                 .iter()
                 .map(|d| d.version.as_str())
                 .collect::<Vec<_>>(),
-            ["3.15.0", "3.15.0rc2", "3.15.0b4", "3.9.20"]
+            [
+                "3.15.0",
+                "3.15.0rc10",
+                "3.15.0rc2",
+                "3.15.0b4",
+                "3.15.0a1",
+                "3.9.20"
+            ]
         );
     }
 

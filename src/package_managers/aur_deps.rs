@@ -170,13 +170,12 @@ fn runtime_sibling(
     declared_packages: &[MergedPackage],
 ) -> Result<Option<String>> {
     let name = dependency_name(dependency);
-    if let Some(sibling) = packages.get(name) {
+    let direct_sibling = packages.get(name);
+    if let Some(sibling) = direct_sibling {
         let version = sibling.version.to_string();
-        anyhow::ensure!(
-            output_version_satisfies(dependency, &version),
-            "Same-base runtime dependency '{dependency}' cannot be satisfied by output '{name}' at version {version}; correct the recipe's dependency or output version"
-        );
-        return Ok(Some(name.to_owned()));
+        if output_version_satisfies(dependency, &version) {
+            return Ok(Some(name.to_owned()));
+        }
     }
     let candidates = packages
         .values()
@@ -198,6 +197,12 @@ fn runtime_sibling(
     );
     if let Some(package) = candidates.first() {
         return Ok(Some(package.name.to_string()));
+    }
+    if let Some(sibling) = direct_sibling {
+        anyhow::bail!(
+            "Same-base runtime dependency '{dependency}' cannot be satisfied by output '{name}' at version {}; correct the recipe's dependency or output version",
+            sibling.version
+        );
     }
     let declares_relation = |package: &MergedPackage| {
         package.name.to_string() == name
@@ -295,6 +300,18 @@ mod tests {
             "pkgbase = example\n\tpkgdesc = dependency plan fixture\n\tpkgver = 1.0.0\n\tpkgrel = 1\n\tarch = any\n{base_dependencies}\n{packages}"
         ))
         .expect("valid split .SRCINFO")
+    }
+
+    #[test]
+    fn runtime_sibling_checks_provisions_when_the_direct_version_is_incompatible() {
+        let srcinfo = split_fixture(
+            "",
+            "pkgname = example-cli\n\tdepends = example-lib>=2\npkgname = example-lib\npkgname = example-compat\n\tprovides = example-lib=2\n",
+        );
+        let (dependencies, outputs) = dependency_plan(&srcinfo, &["example-cli".into()])
+            .expect("compatible provision from a different output");
+        assert_eq!(outputs, ["example-cli", "example-compat"]);
+        assert!(dependencies.is_empty());
     }
 
     #[test]

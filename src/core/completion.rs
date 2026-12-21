@@ -167,11 +167,8 @@ impl CompletionEngine {
     }
 
     fn probe_context_from(start: &Path, runtime: &str) -> Result<Vec<String>> {
-        let mut suggestions = Vec::new();
-        let mut dir = Some(start);
-
-        while let Some(path) = dir {
-            let suggestion_checkpoint = suggestions.len();
+        for path in start.ancestors() {
+            let mut suggestions = Vec::new();
             let probe_result = (|| -> Result<bool> {
                 match runtime {
                     "node" => {
@@ -194,6 +191,8 @@ impl CompletionEngine {
                                 .get("engines")
                                 .and_then(|engines| engines.get("node"))
                                 .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|version| !version.is_empty())
                             {
                                 suggestions.push(s.to_string());
                             }
@@ -201,7 +200,9 @@ impl CompletionEngine {
                     }
                     "python" => {
                         let py_version = path.join(".python-version");
-                        if let Some(content) = read_optional_file(&py_version)? {
+                        if let Some(content) = read_optional_file(&py_version)?
+                            && !content.trim().is_empty()
+                        {
                             suggestions.push(content.trim().to_string());
                         }
                     }
@@ -220,16 +221,15 @@ impl CompletionEngine {
                             }
                         }
                     }
-                    _ => {}
+                    _ => return Ok(true),
                 }
                 Ok(!suggestions.is_empty())
             })();
 
             match probe_result {
-                Ok(true) => break,
+                Ok(true) => return Ok(suggestions),
                 Ok(false) => {}
                 Err(error) => {
-                    suggestions.truncate(suggestion_checkpoint);
                     if path == start {
                         return Err(error);
                     }
@@ -239,10 +239,9 @@ impl CompletionEngine {
                     );
                 }
             }
-            dir = path.parent();
         }
 
-        Ok(suggestions)
+        Ok(Vec::new())
     }
 
     pub(crate) fn cached_aur_package_names() -> Option<Vec<String>> {
@@ -296,7 +295,6 @@ impl CompletionEngine {
     }
 
     async fn fetch_aur_names(&self) -> Result<Vec<String>> {
-        // Use the AUR RPC to get all package names
         let url = "https://aur.archlinux.org/packages.gz";
         // Shared client: bounded timeouts (a bare reqwest::get has none and
         // hung shell completions when aur.archlinux.org black-holed).
@@ -338,7 +336,10 @@ fn decode_aur_names(compressed: &[u8], decompressed_limit: u64) -> Result<Vec<St
         .context("AUR completion index exceeds decompressed-size limit")?;
 
     let mut names = Vec::new();
-    for name in text.lines().filter(|name| !name.is_empty()) {
+    for name in text
+        .lines()
+        .filter(|name| !name.is_empty() && !name.starts_with('#'))
+    {
         anyhow::ensure!(
             names.len() < MAX_AUR_COMPLETION_PACKAGES,
             "AUR completion index exceeds package-count limit"
@@ -347,6 +348,7 @@ fn decode_aur_names(compressed: &[u8], decompressed_limit: u64) -> Result<Vec<St
             .context("AUR completion index contains an invalid package name")?;
         names.push(name.to_string());
     }
+    anyhow::ensure!(!names.is_empty(), "AUR completion index is empty");
     Ok(names)
 }
 
@@ -391,11 +393,15 @@ mod tests {
 
     #[test]
     fn aur_completion_index_is_bounded_and_validated() {
-        let valid = gzip_text(b"package-one\npackage-two\n");
+        let valid =
+            gzip_text(b"# AUR package list, generated on Monday\npackage-one\npackage-two\n");
         assert_eq!(
             decode_aur_names(&valid, 1024).expect("valid package index"),
             vec!["package-one", "package-two"]
         );
+
+        let empty = gzip_text(b"# AUR package list\n\n");
+        assert!(decode_aur_names(&empty, 1024).is_err());
 
         let bomb = gzip_text(&vec![b'a'; 64 * 1024]);
         let error = decode_aur_names(&bomb, 1024).expect_err("inflation must be bounded");
@@ -482,6 +488,26 @@ mod tests {
         .unwrap();
         let suggestions = CompletionEngine::probe_context_from(project.path(), "rust").unwrap();
         assert_eq!(suggestions, ["stable"]);
+    }
+
+    #[test]
+    fn empty_runtime_pins_do_not_hide_ancestor_versions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let child = root.path().join("app");
+        std::fs::create_dir(&child)?;
+        std::fs::write(root.path().join(".python-version"), "3.12")?;
+        std::fs::write(child.join(".python-version"), "  \n")?;
+        std::fs::write(root.path().join(".nvmrc"), "22")?;
+        std::fs::write(child.join("package.json"), r#"{"engines":{"node":" "}}"#)?;
+        assert_eq!(
+            CompletionEngine::probe_context_from(&child, "python")?,
+            ["3.12"]
+        );
+        assert_eq!(
+            CompletionEngine::probe_context_from(&child, "node")?,
+            ["22"]
+        );
+        Ok(())
     }
 
     #[test]

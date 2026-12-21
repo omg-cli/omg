@@ -31,3 +31,27 @@ name = "package_names"
 path = "fuzz_targets/package_names.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "debian_version_order"
+path = "fuzz_targets/debian_version_order.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "secrets_scan"
+path = "fuzz_targets/secrets_scan.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "security_policy_license"
+path = "fuzz_targets/security_policy_license.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "security_validators"
+path = "fuzz_targets/security_validators.rs"
+test = false
+doc = false

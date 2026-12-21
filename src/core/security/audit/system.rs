@@ -115,6 +115,70 @@ pub(super) fn snapshot_audit_tree(root: &Path) -> io::Result<Vec<(PathBuf, [u8; 
     Ok(entries)
 }
 
+/// Create a directory with mode `0o700` and apply ownership and owner-only
+/// permission bits via open file descriptor (`O_NOFOLLOW | O_NONBLOCK |
+/// O_DIRECTORY`), never copying setuid/setgid/sticky or group/world bits
+/// (CWE-59, CWE-276).
+#[cfg(target_os = "linux")]
+fn create_and_harden_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    std::fs::DirBuilder::new().mode(0o700).create(path)?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECTORY)
+        .open(path)?;
+    nix::unistd::fchown(
+        &dir,
+        Some(nix::unistd::Uid::from_raw(uid)),
+        Some(nix::unistd::Gid::from_raw(gid)),
+    )?;
+    dir.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))?;
+    Ok(())
+}
+
+/// Copy one regular file across filesystems using descriptor-bound operations:
+/// open source and destination with `O_NOFOLLOW | O_NONBLOCK`, `create_new` +
+/// `0o600`, verify `is_file()`, copy bytes, then `fchown`, `fchmod` masked to
+/// `& 0o750` (preserving owner bits and read-only group access such as `0o640`
+/// while never preserving setuid/setgid/sticky, group-write, or world bits),
+/// and `sync_all()` on the open descriptor (CWE-59, CWE-276).
+#[cfg(target_os = "linux")]
+fn copy_audit_file_hardened(source: &Path, target: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)?;
+    let src_meta = src_file.metadata()?;
+    anyhow::ensure!(
+        src_meta.is_file(),
+        "Refusing cross-filesystem audit migration of non-regular file at {}; move the history while OMG is stopped",
+        source.display()
+    );
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target)?;
+    anyhow::ensure!(
+        dst_file.metadata()?.is_file(),
+        "Refusing cross-filesystem audit migration to non-regular destination at {}",
+        target.display()
+    );
+    io::copy(&mut src_file, &mut dst_file)?;
+    nix::unistd::fchown(
+        &dst_file,
+        Some(nix::unistd::Uid::from_raw(src_meta.uid())),
+        Some(nix::unistd::Gid::from_raw(src_meta.gid())),
+    )?;
+    dst_file.set_permissions(std::fs::Permissions::from_mode(src_meta.mode() & 0o750))?;
+    dst_file.sync_all()?;
+    Ok(())
+}
+
 /// Copy an audit history tree byte-for-byte across filesystems.
 ///
 /// Fallback when `rename` fails with EXDEV because the legacy (`/var/log/omg`)
@@ -123,9 +187,9 @@ pub(super) fn snapshot_audit_tree(root: &Path) -> io::Result<Vec<(PathBuf, [u8; 
 /// the legacy lock, so no writer can change the source mid-copy. Content is
 /// staged under a temporary sibling and renamed into place, so a crash cannot
 /// leave a half-written history at the destination; a stale staging directory
-/// from a previous crash is removed on entry. Ownership and permission bits
-/// are preserved from the source, and every copied file is fsynced before the
-/// copy is verified and the staging directory is renamed into place.
+/// from a previous crash is removed on entry. Ownership and owner-only
+/// permission bits (`& 0o700`) are applied via open file descriptors, and every
+/// copied file is fsynced on its open descriptor before verification and rename.
 #[cfg(target_os = "linux")]
 pub(super) fn copy_audit_history(legacy: &Path, directory: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -146,49 +210,38 @@ pub(super) fn copy_audit_history(legacy: &Path, directory: &Path) -> anyhow::Res
         Err(error) => return Err(error.into()),
     }
     let expected = snapshot_audit_tree(legacy)?;
-    std::fs::create_dir(&staging)?;
     let root_metadata = std::fs::symlink_metadata(legacy)?;
-    // fchown the exact node we created; a path-based chown here could be
-    // raced into following a symlink (csf_5eef98bc).
-    crate::core::safe_ops::fchown_path_no_follow(
+    create_and_harden_dir(
         &staging,
-        Some(root_metadata.uid()),
-        Some(root_metadata.gid()),
+        root_metadata.uid(),
+        root_metadata.gid(),
+        root_metadata.mode(),
     )?;
-    std::fs::set_permissions(&staging, root_metadata.permissions())?;
     let mut stack = vec![(legacy.to_path_buf(), staging.clone())];
     while let Some((source, dest)) = stack.pop() {
         for entry in std::fs::read_dir(&source)? {
             let entry = entry?;
-            let metadata = std::fs::symlink_metadata(entry.path())?;
+            let entry_path = entry.path();
+            let metadata = std::fs::symlink_metadata(&entry_path)?;
             if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
                 anyhow::bail!(
                     "Refusing cross-filesystem audit migration at {}; move the history while OMG is stopped",
-                    entry.path().display()
+                    entry_path.display()
                 );
             }
             let target = dest.join(entry.file_name());
             if metadata.is_dir() {
-                std::fs::create_dir(&target)?;
-                crate::core::safe_ops::fchown_path_no_follow(
-                    &target,
-                    Some(metadata.uid()),
-                    Some(metadata.gid()),
-                )?;
-                std::fs::set_permissions(&target, metadata.permissions())?;
-                stack.push((entry.path(), target));
+                create_and_harden_dir(&target, metadata.uid(), metadata.gid(), metadata.mode())?;
+                stack.push((entry_path, target));
             } else {
-                std::fs::copy(entry.path(), &target)?;
-                crate::core::safe_ops::fchown_path_no_follow(
-                    &target,
-                    Some(metadata.uid()),
-                    Some(metadata.gid()),
-                )?;
-                std::fs::set_permissions(&target, metadata.permissions())?;
-                File::open(&target)?.sync_all()?;
+                copy_audit_file_hardened(&entry_path, &target)?;
             }
         }
-        File::open(&dest)?.sync_all()?;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECTORY)
+            .open(&dest)?
+            .sync_all()?;
     }
     if snapshot_audit_tree(&staging)? != expected {
         let _ = std::fs::remove_dir_all(&staging);
@@ -290,15 +343,22 @@ pub fn record_operation(operation: &str, targets: &[String], outcome: &str) -> a
     #[cfg(not(target_os = "linux"))]
     let mut logger = if crate::core::privilege::is_root() {
         use std::os::unix::fs::MetadataExt;
-        let directory = Path::new("/var/log/omg");
-        paths::create_private_data_directory(directory)?;
-        for path in directory.ancestors() {
+        // Validate existing ancestors before creating the log directory so a
+        // symlinked or group/world-writable parent is rejected first (CWE-59, CWE-276).
+        let check_dir = |path: &Path| -> anyhow::Result<()> {
             let metadata = std::fs::symlink_metadata(path)?;
             anyhow::ensure!(
                 metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
                 "Untrusted system audit directory"
             );
+            Ok(())
+        };
+        for path in Path::new("/var/log").ancestors() {
+            check_dir(path)?;
         }
+        let directory = Path::new("/var/log/omg");
+        paths::create_private_data_directory(directory)?;
+        check_dir(directory)?;
         AuditLogger::new_in(directory.join("audit.jsonl"))?
     } else {
         AuditLogger::new()?

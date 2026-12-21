@@ -1,0 +1,23 @@
+# Debian deb822 APT source configuration fixture (sources.list(5))
+# Synthetic inert test fixture; inline OpenPGP block is non-functional test data.
+
+Types: deb deb-src
+URIs: https://deb.debian.org/debian
+Suites: bookworm bookworm-updates
+Components: main contrib non-free-firmware
+Architectures: amd64 i386
+Enabled: yes
+Signed-By:
+ -----BEGIN PGP PUBLIC KEY BLOCK-----
+ .
+ mQENBFixtureTestKeyOnlyNotForProductionUse0000000000000000000000
+ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+ =TEST
+ -----END PGP PUBLIC KEY BLOCK-----
+
+Types: deb
+URIs: https://security.debian.org/debian-security
+Suites: bookworm-security
+Components: main contrib non-free-firmware
+Architectures: amd64 i386
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg

@@ -117,6 +117,7 @@ pub struct App {
     pub search_results: Vec<crate::package_managers::SyncPackage>,
     pub search_error: Option<String>,
     pub action_error: Option<String>,
+    pub(super) action_summary: Option<String>,
 
     // System metrics
     pub system_metrics: SystemMetrics,
@@ -173,6 +174,7 @@ impl App {
             search_results: Vec::new(),
             search_error: None,
             action_error: None,
+            action_summary: None,
             system_metrics: SystemMetrics::default(),
             last_update: Instant::now(),
             prev_cpu_sample: None,
@@ -230,6 +232,20 @@ impl App {
 
     pub(super) fn read_recent_history() -> Result<Vec<Transaction>> {
         crate::core::history::HistoryManager::load_recent_existing(50)
+    }
+
+    pub(super) fn activity_entries(&self) -> &[Transaction] {
+        &self.history[..self.history.len().min(20)]
+    }
+
+    pub(super) fn apply_history(&mut self, history: Vec<Transaction>) {
+        self.history = history;
+        self.history_loaded = true;
+        if self.current_tab == Tab::Activity {
+            self.selected_index = self
+                .selected_index
+                .min(self.activity_entries().len().saturating_sub(1));
+        }
     }
 
     #[cfg(unix)]
@@ -525,9 +541,14 @@ impl App {
 
     pub async fn run_security_audit() -> Result<usize> {
         let audit = crate::cli::security::security_audit_result().await?;
+        Self::audit_findings(&audit)
+    }
+
+    fn audit_findings(audit: &crate::core::security::scan::SecurityAuditResult) -> Result<usize> {
         if let Some(warning) = crate::cli::security::audit_coverage_warning(&audit.coverage) {
+            // The one-line status bar clips the detailed coverage warning.
             anyhow::bail!(
-                "{warning} Reported findings: {}",
+                "Reported findings: {}. Coverage incomplete. {warning}",
                 audit.total_vulnerabilities
             );
         }
@@ -604,7 +625,6 @@ impl App {
                     // mistake a cancelled search for a committed one.
                     self.search_mode = false;
                     self.search_query.clear();
-                    self.search_results.clear();
                     self.note_query_change();
                 }
                 KeyCode::Enter => {
@@ -649,7 +669,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 let max = match self.current_tab {
                     Tab::Packages => self.search_results.len().saturating_sub(1),
-                    Tab::Activity => self.history.len().min(20).saturating_sub(1),
+                    Tab::Activity => self.activity_entries().len().saturating_sub(1),
                     _ => 0,
                 };
                 if self.selected_index < max {
@@ -661,9 +681,6 @@ impl App {
             KeyCode::Char('/') if self.current_tab == Tab::Packages => {
                 self.search_mode = true;
                 self.search_query.clear();
-                self.search_results.clear();
-                self.search_error = None;
-                self.selected_index = 0;
                 self.note_query_change();
             }
             KeyCode::Esc => {
@@ -752,6 +769,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_audit_keeps_count_and_coverage_in_narrow_status_bar() {
+        let audit = crate::core::security::scan::SecurityAuditResult {
+            coverage: crate::core::security::scan::AuditCoverage::Unreported,
+            total_vulnerabilities: 7,
+            high_severity: 0,
+            vulnerabilities: Vec::new(),
+        };
+        let result = App::audit_findings(&audit).map(|count| count.to_string());
+        let mut app = test_app();
+        super::super::report_action_result(&mut app, result, "security audit");
+        let status = app.action_error.expect("missing coverage must fail");
+        let visible: String = status.chars().take(79).collect();
+        assert!(visible.contains("Reported findings: 7. Coverage incomplete"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1124,6 +1157,22 @@ mod tests {
         }
 
         assert_eq!(app.selected_index, 19);
+
+        app.apply_history(app.history[..3].to_vec());
+        assert_eq!(app.selected_index, 2);
+        app.apply_history(Vec::new());
+        assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn late_history_refresh_preserves_package_selection() {
+        let mut app = test_app();
+        app.current_tab = Tab::Packages;
+        app.selected_index = 3;
+        app.history_loaded = false;
+        app.apply_history(Vec::new());
+        assert!(app.history_loaded);
+        assert_eq!(app.selected_index, 3);
     }
 
     #[test]

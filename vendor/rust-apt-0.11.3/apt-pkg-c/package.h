@@ -37,7 +37,7 @@ struct PrvIterator : public pkgCache::PrvIterator {
 	void raw_next() { (*this)++; }
 	std::size_t index() const { return this->Index(); }
 
-	str name() const { return this->Name(); }
+	str name() const { return this->end() ? str() : safe_str(this->Name()); }
 	str version_str() const { return handle_str(this->ProvideVersion()); }
 
 	UniquePtr<PkgIterator> target_pkg() const;
@@ -96,16 +96,16 @@ struct VerIterator : public pkgCache::VerIterator {
 	void raw_next() { (*this)++; }
 	std::size_t index() const { return this->Index(); }
 
-	str version() const { return this->VerStr(); }
-	str arch() const { return this->Arch(); }
+	str version() const { return this->end() ? str() : safe_str(this->VerStr()); }
+	str arch() const { return this->end() ? str() : safe_str(this->Arch()); }
 	str section() const { return handle_str(this->Section()); }
 	str priority_str() const { return handle_str(this->PriorityType()); }
-	str source_name() const { return this->SourcePkgName(); }
-	str source_version() const { return this->SourceVerStr(); }
+	str source_name() const { return this->end() ? str() : safe_str(this->SourcePkgName()); }
+	str source_version() const { return this->end() ? str() : safe_str(this->SourceVerStr()); }
 	u64 size() const { return (*this)->Size; }
 	u64 installed_size() const { return (*this)->InstalledSize; }
 	u8 multi_arch() const { return (*this)->MultiArch; }
-	str multi_arch_type() const { return this->MultiArchType(); }
+	str multi_arch_type() const { return this->end() ? str() : safe_str(this->MultiArchType()); }
 	// TODO: Move this into rust?
 	bool is_installed() const { return this->ParentPkg().CurrentVer() == *this; }
 
@@ -139,8 +139,8 @@ struct PkgIterator : public pkgCache::PkgIterator {
 	void raw_next() { (*this)++; }
 	std::size_t index() const { return this->Index(); }
 
-	str name() const { return this->Name(); }
-	str arch() const { return this->Arch(); }
+	str name() const { return this->end() ? str() : safe_str(this->Name()); }
+	str arch() const { return this->end() ? str() : safe_str(this->Arch()); }
 	String fullname(bool Pretty) const { return this->FullName(Pretty); }
 	u8 current_state() const { return (*this)->CurrentState; }
 	u8 inst_state() const { return (*this)->InstState; }
@@ -203,7 +203,7 @@ inline UniquePtr<std::vector<VerIterator>> DepIterator::all_targets() const {
 		list.push_back(VerIterator(pkgCache::VerIterator(*this->Cache(), *I)));
 	}
 
-	return std::make_unique<std::vector<VerIterator>>(list);
+	return std::make_unique<std::vector<VerIterator>>(std::move(list));
 }
 
 inline UniquePtr<PkgIterator> VerIterator::parent_pkg() const {

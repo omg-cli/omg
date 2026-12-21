@@ -2,6 +2,21 @@ use super::*;
 use std::fs;
 
 #[test]
+fn generated_recipe_recognizes_editor_formatting_without_changing_bytes() -> Result<()> {
+    let owner = tempfile::tempdir()?;
+    let path = owner.path().join("renamed.Dockerfile");
+    for prefix in ["\u{feff}", "# syntax=docker/dockerfile:1\r\n\t"] {
+        let recipe = format!("{prefix}{GENERATED_RECIPE_MARKER}  \r\nFROM scratch\r\n");
+        fs::write(&path, &recipe)?;
+        assert_eq!(generated_recipe(&path)?, Some(recipe));
+    }
+    let padding = "#\n".repeat(512 * 1024);
+    fs::write(&path, format!("{padding}{GENERATED_RECIPE_MARKER}\n"))?;
+    assert!(generated_recipe(&path).is_err());
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn generated_recipe_distinguishes_an_owned_directory_from_a_regular_recipe() -> Result<()> {
     let owner = tempfile::tempdir()?;
@@ -478,7 +493,7 @@ fn known_container_image_leaves_keep_their_native_providers() {
     let image = "registry.example/fedora/custom:latest";
     let unknown = manager.generate_dockerfile(
         image,
-        &[("python", "system"), ("go", "system")],
+        &[("python", "system"), ("go", "system"), ("node", "22")],
         &InstallerDigests::new(),
     );
     assert_eq!(
@@ -486,9 +501,11 @@ fn known_container_image_leaves_keep_their_native_providers() {
         [
             format!("python: no system package installer for base image {image}"),
             format!("go: no system package installer for base image {image}"),
+            format!("node: no system package installer for base image {image}"),
         ]
     );
-    assert_eq!(unknown.content.matches("exit 1").count(), 2);
+    assert_eq!(unknown.content.matches("exit 1").count(), 3);
+    assert!(!unknown.content.contains("process.versions.node"));
 }
 
 #[test]
@@ -751,7 +768,7 @@ fn container_review_go_archive_refuses_a_foreign_platform() -> Result<()> {
         .expect("hardcoded amd64 archive must guard target architecture");
     let archive = generated
         .content
-        .find("curl -fsSL -o /tmp/omg-go.tar.gz")
+        .find("curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /tmp/omg-go.tar.gz")
         .expect("archive install");
     assert!(guard < archive);
     assert!(generated.content.contains("amd64"));
@@ -835,6 +852,7 @@ fn unresolved_runtime_aliases_are_refused_before_installer_generation() {
         ("node", "lts"),
         ("go", "latest"),
         ("bun", "latest"),
+        ("bun", "system"),
         ("rust", "default"),
         ("go", "default"),
     ] {
@@ -1103,7 +1121,7 @@ fn pinned_installers_are_checksum_verified_before_execution() {
     assert_eq!(generated.content.matches("sha256sum -c -").count(), 4);
 
     let commands = [
-        "RUN curl -fsSL -o /tmp/nodesource-setup.sh https://deb.nodesource.com/setup_20.x",
+        "RUN curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /tmp/nodesource-setup.sh https://deb.nodesource.com/setup_20.x",
         "&& echo \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /tmp/nodesource-setup.sh\" | sha256sum -c -",
         "&& bash /tmp/nodesource-setup.sh",
     ];
@@ -1267,4 +1285,104 @@ fn detached_run_command_omits_interactive_tty_flag() -> Result<()> {
         "detached container must not pass -it: {args:?}"
     );
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn generated_recipe_refuses_symlinks_with_o_nofollow() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("real.Dockerfile");
+    fs::write(
+        &target,
+        format!("{GENERATED_RECIPE_MARKER}\nFROM scratch\n"),
+    )?;
+    let link = dir.path().join("link.Dockerfile");
+    std::os::unix::fs::symlink(&target, &link)?;
+
+    assert!(
+        generated_recipe(&link).is_err(),
+        "O_NOFOLLOW must reject symlinked recipe paths"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_dockerfile_symlink_escaping_build_context_is_rejected() -> Result<()> {
+    const NAME: &str =
+        "core::container::tests::custom_dockerfile_symlink_escaping_build_context_is_rejected";
+    if crate::core::testing::run_isolated_test(NAME) {
+        return Ok(());
+    }
+    let outer = tempfile::tempdir()?;
+    let project = outer.path().join("project");
+    let outside_dir = outer.path().join("outside");
+    fs::create_dir(&project)?;
+    fs::create_dir(&outside_dir)?;
+    // Intermediate directory symlink pointing outside the build context; leaf
+    // is a regular file so O_NOFOLLOW alone does not reject it, exercising the
+    // canonical containment check in `build_with_options`.
+    fs::write(outside_dir.join("Dockerfile"), "FROM scratch\n")?;
+    std::os::unix::fs::symlink(&outside_dir, project.join("sub"))?;
+
+    let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
+    let previous = std::env::current_dir()?;
+    std::env::set_current_dir(&project)?;
+    let result = manager.build_with_options(
+        Path::new("sub/Dockerfile"),
+        "fixture:escaped",
+        &project,
+        false,
+        &[],
+        None,
+    );
+    std::env::set_current_dir(previous)?;
+
+    let error = result.expect_err("custom Dockerfile escaping build context must fail");
+    assert!(
+        format!("{error:#}").contains("escapes build context"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn dockerignore_includes_recursive_patterns_for_nested_secrets() {
+    let dir = tempfile::tempdir().expect("temp project");
+    ensure_dockerignore(dir.path()).expect("dockerignore created");
+    let content = fs::read_to_string(dir.path().join(".dockerignore")).expect("read");
+    for entry in [
+        "**/.git",
+        "**/.env",
+        "**/.env.*",
+        "!**/.env.example",
+        "**/*.pem",
+        "**/*.key",
+        "**/id_rsa*",
+        "**/.omg/",
+    ] {
+        assert!(
+            content.lines().any(|line| line.trim() == entry),
+            "missing recursive ignore pattern {entry}: {content}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn require_successful_output_sanitizes_terminal_escapes_and_bidi_in_stderr() {
+    let output = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf 'bad\\033]52;c;secret\\007\\342\\200\\256err' >&2; exit 1",
+        ])
+        .output()
+        .expect("run fixture");
+
+    let error = require_successful_output(output, "Container listing")
+        .expect_err("non-zero status must fail")
+        .to_string();
+    assert!(!error.contains('\u{1b}'), "ESC leaked: {error:?}");
+    assert!(!error.contains('\u{7}'), "BEL leaked: {error:?}");
+    assert!(!error.contains('\u{202e}'), "RLO bidi leaked: {error:?}");
 }

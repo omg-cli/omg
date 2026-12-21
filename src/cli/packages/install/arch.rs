@@ -61,7 +61,7 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
             enforce_install_policy(
                 &policy,
                 &vulnerability_scanner,
-                pkg,
+                &info.name,
                 &info.version,
                 policy.arch_repository_origin(&info.repo),
                 crate::core::security::policy::combined_license_expression(
@@ -71,6 +71,10 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
             )
             .await?;
         } else {
+            anyhow::ensure!(
+                !pkg.contains('/'),
+                "Package '{pkg}' was not found in its explicitly selected repository"
+            );
             missing_packages.push(pkg.clone());
         }
     }
@@ -86,59 +90,34 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
         ),
     );
 
-    // Officially-resolvable packages must be installed even when other
-    // requested names need the AUR fallback. Previously a request with
-    // exactly one unresolved name skipped `pm.install` entirely, silently
-    // dropping its official siblings from the transaction while still
-    // reporting success for them.
-    let operation_result = if official.len() == packages.len() {
-        match pm.install(packages).await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let message = error.to_string();
-                if let Some(package_name) = extract_missing_package(&message, packages) {
-                    missing_packages.push(package_name.clone());
-                    let retry_official = packages_excluding(packages, &missing_packages);
-                    async {
-                        // ALPM transactions are atomic: the failed transaction
-                        // installed none of its siblings. Install those siblings
-                        // explicitly before routing the missing name to AUR.
-                        if !retry_official.is_empty() {
-                            pm.install(&retry_official).await?;
-                        }
-                        handle_missing_package(package_name, error, yes, replacement_hops).await
-                    }
-                    .await
-                } else {
-                    Err(error)
-                }
+    // Record the ALPM transaction before any independent AUR operation can fail.
+    if !official.is_empty() {
+        let outcome = pm.install(&official).await;
+        if let Err(error) = outcome {
+            let Some(name) = extract_missing_package(&error.to_string(), &official)
+                .filter(|name| !name.contains('/'))
+            else {
+                return record_install_history(&official, Err(error));
+            };
+            // The failed ALPM transaction was atomic. Retry only its siblings.
+            let siblings = packages_excluding(&official, std::slice::from_ref(&name));
+            if !siblings.is_empty() {
+                record_install_history(&siblings, pm.install(&siblings).await)?;
             }
+            handle_missing_package(name, error, yes, replacement_hops).await?;
+        } else {
+            record_install_history(&official, Ok(()))?;
         }
-    } else {
-        async {
-            if !official.is_empty() {
-                pm.install(&official).await?;
-            }
+    }
 
-            for missing_pkg in &missing_packages {
-                handle_missing_package(
-                    missing_pkg.clone(),
-                    anyhow::anyhow!("Package not found in official repos"),
-                    yes,
-                    replacement_hops,
-                )
-                .await?;
-            }
-            Ok(())
-        }
-        .await
-    };
-
-    record_install_history(packages, &missing_packages, operation_result)?;
-
-    let completed_requests = packages_excluding(packages, &missing_packages);
-    if !completed_requests.is_empty() {
-        crate::core::usage::track_install_result(&completed_requests, true);
+    for missing_pkg in missing_packages {
+        handle_missing_package(
+            missing_pkg,
+            anyhow::anyhow!("Package not found in official repos"),
+            yes,
+            replacement_hops,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -151,39 +130,25 @@ fn packages_excluding(packages: &[String], excluded: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn record_install_history(
-    packages: &[String],
-    aur_packages: &[String],
-    operation_result: Result<()>,
-) -> Result<()> {
+fn record_install_history(packages: &[String], operation_result: Result<()>) -> Result<()> {
     use crate::core::history::{HistoryManager, TransactionType};
 
-    let changes = parent_install_changes(packages, aur_packages);
-    if changes.is_empty() {
-        return operation_result;
-    }
-
-    HistoryManager::new()?.finish_operation(TransactionType::Install, changes, operation_result)
+    let changes = parent_install_changes(packages);
+    HistoryManager::new()?.finish_operation(TransactionType::Install, changes, operation_result)?;
+    crate::core::usage::track_install_result(packages, true);
+    Ok(())
 }
 
-fn parent_install_changes(
-    packages: &[String],
-    aur_packages: &[String],
-) -> Vec<crate::core::history::PackageChange> {
+fn parent_install_changes(packages: &[String]) -> Vec<crate::core::history::PackageChange> {
     use crate::core::history::PackageChange;
 
-    // Packages handled by the dedicated AUR path record their own entries
-    // with the actual installed identity; skip them here to avoid doubles.
     packages
         .iter()
-        .filter(|package| !aur_packages.contains(*package))
         .map(|package| PackageChange {
             architecture: None,
             name: history_package_name(package),
             old_version: None,
             new_version: None,
-            // AUR candidates never reach this recorder: they are
-            // handled (and recorded) by record_aur_history.
             source: if is_local_package_file(package) {
                 "local"
             } else {
@@ -196,7 +161,10 @@ fn parent_install_changes(
 
 fn history_package_name(package: &str) -> String {
     if !is_local_package_file(package) {
-        return package.to_string();
+        return package
+            .split_once('/')
+            .map_or(package, |(_, name)| name)
+            .to_owned();
     }
 
     try_local_package_name(package).unwrap_or_else(|error| {
@@ -260,7 +228,9 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
                 ]);
             }
             Ok(None) => {
-                if !permits_live_lookup(crate::package_managers::resolve_backend()?) {
+                if pkg_name.contains('/')
+                    || !permits_live_lookup(crate::package_managers::resolve_backend()?)
+                {
                     anyhow::bail!("Package '{pkg_name}' was not found");
                 }
                 let (info, _) = resolve_aur_package(pkg_name)
@@ -304,11 +274,15 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
 /// mention a package name (conflicts, commit errors, disk-full) are never
 /// misrouted.
 fn extract_missing_package(msg: &str, packages: &[String]) -> Option<String> {
-    let line = msg
+    // A policy or commit failure can quote a lookup diagnostic in its details.
+    // Only the transaction's own leading diagnostic permits retrying siblings.
+    let reported = msg
         .lines()
-        .find(|l| l.contains(MISSING_FROM_REPOS_MARKER))?;
-    let reported = line.split("Package '").nth(1)?;
-    let reported = reported.split("' not found").next()?;
+        .next()?
+        .strip_prefix("✗ Package '")?
+        .strip_suffix('.')?
+        .strip_suffix(MISSING_FROM_REPOS_MARKER)?
+        .strip_suffix("' ")?;
     packages.iter().find(|p| p.as_str() == reported).cloned()
 }
 
@@ -532,8 +506,6 @@ async fn handle_aur_package(aur_pkg: crate::core::Package, yes: bool) -> Result<
     };
 
     if !should_install {
-        // Record the aborted attempt once. The parent recorder skips its empty
-        // official-package change set, so this remains the sole history entry.
         modern_ui::print_error("Installation cancelled");
         return record_aur_history(
             &aur_pkg.name,
@@ -585,13 +557,10 @@ fn record_aur_history(
 
 /// Version of `name` in the local pacman database, if installed.
 fn installed_package_version(name: &str) -> Option<String> {
-    // installed_package_version returns Option: an unusable ALPM handle
-    // simply means "cannot determine" -> no version.
-    let Ok(alpm) = crate::package_managers::alpm_ops::open_default_alpm() else {
-        return None;
-    };
-    let pkg = alpm.localdb().pkg(name).ok()?;
-    Some(pkg.version().to_string())
+    crate::package_managers::get_local_package(name)
+        .ok()
+        .flatten()
+        .map(|package| package.version.to_string())
 }
 
 #[cfg(test)]
@@ -1308,7 +1277,6 @@ mod tests {
     #[test]
     fn parent_outcome_excludes_packages_recorded_by_the_aur_path() {
         let requested = vec!["aur-only".to_string()];
-        assert!(parent_install_changes(&requested, &requested).is_empty());
         assert!(packages_excluding(&requested, &requested).is_empty());
 
         let mixed = vec![
@@ -1325,11 +1293,9 @@ mod tests {
                 new_version: None,
                 source: "pacman".to_string(),
             });
-        assert_eq!(parent_install_changes(&mixed, &aur), expected);
-        assert_eq!(
-            packages_excluding(&mixed, &aur),
-            ["official-a", "official-b"]
-        );
+        let official = packages_excluding(&mixed, &aur);
+        assert_eq!(parent_install_changes(&official), expected);
+        assert_eq!(official, ["official-a", "official-b"]);
     }
 
     #[test]
@@ -1342,6 +1308,7 @@ mod tests {
         }
         let data = tempfile::tempdir()?;
         temp_env::with_var("OMG_DATA_DIR", Some(data.path()), || -> Result<()> {
+            record_install_history(&["official-fixture".to_string()], Ok(()))?;
             let result = record_aur_history(
                 "history-fixture",
                 None,
@@ -1353,8 +1320,16 @@ mod tests {
             );
 
             let history = crate::core::history::HistoryManager::load_existing()?;
-            assert_eq!(history.len(), 1);
-            let attempt = &history[0];
+            assert_eq!(history.len(), 2);
+            let official = history
+                .iter()
+                .find(|tx| tx.success)
+                .context("missing success")?;
+            assert_eq!(official.changes[0].name, "official-fixture");
+            let attempt = history
+                .iter()
+                .find(|tx| !tx.success)
+                .context("missing cancellation")?;
             assert!(!attempt.success);
             assert_eq!(attempt.changes.len(), 1);
             let change = &attempt.changes[0];
@@ -1388,6 +1363,18 @@ mod tests {
             extract_missing_package(error, &["firefox".to_string()]),
             None
         );
+    }
+
+    #[test]
+    fn embedded_lookup_diagnostic_cannot_redirect_a_denied_transaction() {
+        let missing = "✗ Package 'firefox' not found in any configured repository.";
+        for error in [
+            format!("Admission denied: {missing}"),
+            format!("Admission denied\n{missing}"),
+            format!("{missing} Transaction rejected"),
+        ] {
+            assert_eq!(extract_missing_package(&error, &["firefox".into()]), None);
+        }
     }
 
     #[test]

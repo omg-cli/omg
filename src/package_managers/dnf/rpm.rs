@@ -4,9 +4,32 @@ use anyhow::Result;
 
 use super::DnfPackageManager;
 
-mod evr;
+pub(in crate::package_managers) mod evr;
 
 const MAX_EVR_BYTES: usize = 64 * 1024;
+
+fn validate_pair(left: &str, right: &str) -> Result<()> {
+    anyhow::ensure!(
+        left.len() + right.len() + 2 <= MAX_EVR_BYTES,
+        "Native RPM comparison input exceeds limit"
+    );
+    anyhow::ensure!(
+        [left, right]
+            .iter()
+            .all(|value| !value.is_empty() && !value.chars().any(char::is_control)),
+        "Invalid native comparison input"
+    );
+    Ok(())
+}
+
+pub(super) async fn compare_update_versions(left: &str, right: &str) -> Result<std::cmp::Ordering> {
+    validate_pair(left, right)?;
+    if left.len() + right.len() <= 512 {
+        return Ok(evr::compare_pair(left, right));
+    }
+    let (left, right) = (left.to_owned(), right.to_owned());
+    Ok(tokio::task::spawn_blocking(move || evr::compare_pair(&left, &right)).await?)
+}
 
 impl DnfPackageManager {
     pub(super) async fn compare_native_evrs(pairs: Vec<(String, String)>) -> Result<Vec<i32>> {
@@ -14,16 +37,7 @@ impl DnfPackageManager {
             return Ok(Vec::new());
         }
         for (left, right) in &pairs {
-            anyhow::ensure!(
-                left.len() + right.len() + 2 <= MAX_EVR_BYTES,
-                "Native RPM comparison input exceeds limit"
-            );
-            anyhow::ensure!(
-                [left, right]
-                    .iter()
-                    .all(|value| !value.is_empty() && !value.chars().any(char::is_control)),
-                "Invalid native comparison input"
-            );
+            validate_pair(left, right)?;
         }
         // Small comparisons no longer need I/O or a blocking worker. Keep
         // large advisory and catalog batches off the async executor.

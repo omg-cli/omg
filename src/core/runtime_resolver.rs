@@ -45,8 +45,7 @@ pub(crate) fn resolve_nvm_alias(nvm_dir: &Path, alias: &str) -> Result<Option<St
 
     let mut current = alias.to_owned();
     let mut seen = HashSet::new();
-    let mut resolved_alias = false;
-    for _ in 0..64 {
+    loop {
         validate(&current)?;
         if !seen.insert(current.clone()) {
             return Err(NvmAliasRejection::Cycle(current).into());
@@ -59,13 +58,17 @@ pub(crate) fn resolve_nvm_alias(nvm_dir: &Path, alias: &str) -> Result<Option<St
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(resolved_alias.then_some(current));
+                return Ok((seen.len() > 1).then_some(current));
             }
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("Failed to inspect nvm alias {}", candidate.display())
                 });
             }
+        }
+        // A terminal version after 64 aliases needs a lookup, but no file read.
+        if seen.len() > 64 {
+            return Err(NvmAliasRejection::TooDeep.into());
         }
         let canonical = candidate
             .canonicalize()
@@ -86,9 +89,7 @@ pub(crate) fn resolve_nvm_alias(nvm_dir: &Path, alias: &str) -> Result<Option<St
             return Ok(None);
         };
         next.clone_into(&mut current);
-        resolved_alias = true;
     }
-    Err(NvmAliasRejection::TooDeep.into())
 }
 
 /// Find an executable in the system `PATH`.
@@ -100,11 +101,31 @@ pub fn find_in_path(binary: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn test_find_in_path_finds_known_binaries() {
-        // sh should exist on all Unix systems
-        #[cfg(unix)]
         assert!(find_in_path("sh").is_some());
+    }
+
+    #[test]
+    fn nvm_depth_limit_counts_alias_files_only() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let aliases = directory.path().join("alias");
+        std::fs::create_dir(&aliases)?;
+        for i in 0..64 {
+            std::fs::write(aliases.join(format!("v{i}")), format!("v{}", i + 1))?;
+        }
+        assert_eq!(
+            resolve_nvm_alias(directory.path(), "v0")?.as_deref(),
+            Some("v64")
+        );
+        std::fs::write(aliases.join("v64"), "v65")?;
+        let error = resolve_nvm_alias(directory.path(), "v0").expect_err("65 aliases");
+        assert!(matches!(
+            error.downcast_ref::<NvmAliasRejection>(),
+            Some(NvmAliasRejection::TooDeep)
+        ));
+        Ok(())
     }
 
     #[test]

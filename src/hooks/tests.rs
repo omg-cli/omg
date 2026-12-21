@@ -296,7 +296,7 @@ fn hook_uninstall_preserves_symlink_managed_rc_files() {
             ("fish", ".config/fish/config.fish"),
         ] {
             let target = home.path().join(format!("managed-{shell}"));
-            let content = format!("# OMG Package Manager\n{}\n", hook_lines(shell)[0]);
+            let content = format!("# OMG Package Manager\n{}\n", hook_line(shell));
             fs::write(&target, &content).unwrap();
             let rc = home.path().join(relative);
             fs::create_dir_all(rc.parent().unwrap()).unwrap();
@@ -583,8 +583,33 @@ fn deno_two_component_request_selects_newest_installed_patch() {
 }
 
 #[test]
+fn uninstall_preserves_unrelated_legacy_headers() {
+    let keep = "# OMG Package Manager\r\nalias packages=omg\r\n# OMG Package Manager\r\neval \"$(omg hook zsh)\"\r\n";
+    let input = format!("{keep}# OMG Package Manager\r\neval \"$(omg hook bash)\"");
+    assert_eq!(without_hook(&input, "bash"), keep);
+    assert_eq!(without_hook(keep, "bash"), keep);
+}
+
+#[test]
+fn uninstall_removes_init_block_and_preserves_manual_daemon_command() {
+    let manual = "omg daemon >/dev/null 2>&1 &\r\n";
+    let config = format!(
+        "{manual}# OMG shell integration\n# Start OMG daemon if not running (for 22x faster searches)\nomg daemon >/dev/null 2>&1 &\neval \"$(omg hook bash)\"\nalias ll=ls"
+    );
+    assert_eq!(
+        without_hook(&config, "bash"),
+        format!("{manual}alias ll=ls")
+    );
+    assert_eq!(
+        without_hook("# OMG shell integration\nomg hook fish | source\n", "fish"),
+        ""
+    );
+}
+
+#[test]
 fn version_request_semantics_match_compat_rules() {
     let render = |request: &str| normalize_version_req(request).map(|req| req.to_string());
+    assert_eq!(render("v1.2.3-rc.1").as_deref(), Some("=1.2.3-rc.1"));
     assert_eq!(
         render("3.12").as_deref(),
         Some("~3.12.0"),
@@ -795,6 +820,19 @@ fn test_detect_nvmrc() {
 }
 
 #[test]
+fn tool_named_multi_does_not_hide_package_engines() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".tool-versions"), "multi 1.0.0\n").unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"engines":{"node":"22"}}"#,
+    )
+    .unwrap();
+    let pins = detect_versions(dir.path()).unwrap();
+    assert_eq!(pins.get("node").map(String::as_str), Some("22"));
+}
+
+#[test]
 fn test_detect_tool_versions() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -842,7 +880,7 @@ fn runtime_path_builders_reject_parent_directory_versions() {
     fs::create_dir_all(dir.path().join("versions/bin")).unwrap();
 
     assert!(node_version_bin_path(&versions_dir, "..").is_none());
-    assert!(bun_version_bin_path(&versions_dir, "..").is_none());
+    assert!(flat_version_bin_path(&versions_dir, "..").is_none());
 }
 
 #[test]
@@ -871,6 +909,22 @@ fn node_partial_request_skips_an_interrupted_exact_directory() {
 }
 
 #[test]
+fn major_zero_selects_newest_matching_installed_directory() {
+    let dir = tempdir().unwrap();
+    for name in ["0.2.1", "v0.10.0", "1.0.0"] {
+        let version = dir.path().join(name);
+        fs::create_dir(&version).unwrap();
+        mark_test_runtime_complete(&version).unwrap();
+    }
+    assert_eq!(
+        resolve_installed_version_req(dir.path(), "0")
+            .unwrap()
+            .as_deref(),
+        Some("v0.10.0")
+    );
+}
+
+#[test]
 fn semver_range_skips_completed_versions_without_a_semver_name() {
     let dir = tempdir().unwrap();
     let legacy = dir.path().join("20.11");
@@ -890,10 +944,10 @@ fn dotnet_exact_path_requires_a_completed_version() {
     let versions = dir.path().join("dotnet");
     let version = versions.join("9.0.100");
     fs::create_dir_all(&version).unwrap();
-    assert!(dotnet_version_bin_path(&versions, "9.0.100").is_none());
+    assert!(flat_version_bin_path(&versions, "9.0.100").is_none());
 
     mark_test_runtime_complete(&version).unwrap();
-    assert_eq!(dotnet_version_bin_path(&versions, "9.0.100"), Some(version));
+    assert_eq!(flat_version_bin_path(&versions, "9.0.100"), Some(version));
 }
 
 #[test]
@@ -975,6 +1029,19 @@ fn pin_reads_are_bounded() {
 
 #[cfg(unix)]
 #[test]
+fn dangling_pin_is_reported_without_discarding_other_shell_pins() -> Result<()> {
+    let dir = tempdir()?;
+    std::os::unix::fs::symlink("missing", dir.path().join(".node-version"))?;
+    fs::write(dir.path().join(".nvmrc"), "22.1.0")?;
+    let error = detect_versions(dir.path()).unwrap_err();
+    assert!(error.to_string().contains(".node-version"));
+    let pins = detect_versions_for_hook(dir.path());
+    assert_eq!(pins.get("node").map(String::as_str), Some("22.1.0"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn pin_reads_reject_special_files() {
     let dir = tempdir().unwrap();
     let pin = dir.path().join(".nvmrc");
@@ -1037,8 +1104,8 @@ fn malformed_ancestor_pin_does_not_break_child_detection() {
 
 #[test]
 fn fish_hook_uses_command_guard() {
-    // W2-B-01: a user function named `omg` must not shadow or
-    // recursively invoke the hook's call into the real binary.
+    // A user function named `omg` must not shadow or recursively invoke the
+    // hook's call into the real binary.
     assert!(
         FISH_HOOK.contains("command omg hook-env -s fish"),
         "fish hook must invoke the binary via `command omg`, got:\n{FISH_HOOK}"
@@ -1132,20 +1199,13 @@ fn malformed_cwd_pin_degrades_to_empty_versions() {
 }
 
 #[test]
-#[serial_test::serial]
-fn malformed_cwd_pin_hook_env_succeeds_with_no_path_output() {
-    let dir = tempdir().unwrap();
-    fs::write(dir.path().join("package.json"), "not json").unwrap();
-    let original = std::env::current_dir().unwrap();
-    let _restore = scopeguard::guard(original, |dir| {
-        std::env::set_current_dir(dir).unwrap();
-    });
-    std::env::set_current_dir(dir.path()).unwrap();
-
-    // Exit 0: a malformed cwd pin must not fail every shell prompt.
-    hook_env("fish").expect("malformed cwd pin must not fail hook-env");
-    // No PATH additions are emitted, so the generated hook leaves PATH
-    // at the user's base PATH â€” the environment keeps working.
+fn malformed_cwd_pin_hook_env_succeeds_with_no_path_output() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(dir.path().join("package.json"), "not json")?;
+    for shell in ["fish", "bash", "zsh"] {
+        assert_eq!(hook_env_output(shell, dir.path())?, "", "{shell}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -1306,8 +1366,8 @@ mod nvm_path_traversal_tests {
 
     #[test]
     fn hostile_nvm_pin_cannot_escape_versions_tree() {
-        // Audit sec14 F1: a repo-supplied pin traversing out of the nvm
-        // versions tree must never reach PATH.
+        // A repo-supplied pin traversing out of the nvm versions tree must
+        // never reach PATH.
         for hostile in [
             "../../evil/bin",
             "../../../usr/local/bin",
@@ -1495,4 +1555,57 @@ fn selected_runtime_paths_are_deterministically_sorted() -> Result<()> {
 fn zsh_hook_preserves_previous_exit_status() {
     assert!(ZSH_HOOK.contains("local previous_exit_status=$?"));
     assert!(ZSH_HOOK.contains("return $previous_exit_status"));
+}
+
+#[test]
+fn hook_and_completion_scripts_bypass_aliases_and_functions() {
+    assert!(ZSH_HOOK.contains(r"\command omg explicit --count"));
+    assert!(BASH_HOOK.contains(r"\command omg explicit --count"));
+    assert!(!ZSH_HOOK.contains("{ command omg "));
+    assert!(!BASH_HOOK.contains("{ command omg "));
+
+    let bash_comp = include_str!("completions/bash.sh");
+    let zsh_comp = include_str!("completions/zsh.zsh");
+    let fish_comp = include_str!("completions/fish.fish");
+    assert!(bash_comp.contains(r"\command omg complete"));
+    assert!(zsh_comp.contains(r"\command omg complete"));
+    assert!(fish_comp.contains("command omg complete"));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_reset_path_filters_exact_segments_without_globbing() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("bash")
+        .args(["--noprofile", "--norc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("launch bash");
+    let script = format!(
+        r#"{BASH_HOOK}
+PATH="/venv/bin:/tmp/a[1]/bin:/tmp/a1/bin:/tmp/a[1]/bin:/usr/bin"
+VIRTUAL_ENV="/venv"
+_OLD_VIRTUAL_PATH="/tmp/a[1]/bin:/usr/bin"
+_OMG_PATH_ADDITIONS=("/tmp/a[1]/bin")
+_omg_reset_path
+printf '%s\n%s\n%s\n' "$PATH" "$_OMG_PATH_PREFIX" "$_OLD_VIRTUAL_PATH"
+"#
+    );
+    child
+        .stdin
+        .as_mut()
+        .expect("bash stdin")
+        .write_all(script.as_bytes())
+        .expect("write bash fixture");
+    let output = child.wait_with_output().expect("wait for bash");
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 bash output");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["/venv/bin:/tmp/a1/bin:/usr/bin", "/venv/bin", "/usr/bin",]
+    );
 }

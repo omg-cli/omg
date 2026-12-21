@@ -42,11 +42,10 @@ pub fn colors_enabled() -> bool {
 }
 
 fn detect_colors_enabled() -> bool {
-    if env::var("NO_COLOR").is_ok() {
+    if env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
         return false;
     }
 
-    // 2. Check if OMG_COLORS is explicitly disabled
     if let Ok(val) = env::var("OMG_COLORS") {
         if matches!(val.as_str(), "never" | "0" | "false") {
             return false;
@@ -56,7 +55,6 @@ fn detect_colors_enabled() -> bool {
         }
     }
 
-    // 3. Check terminal capabilities via supports-color crate
     supports_color::on(Stream::Stdout).is_some_and(|level| level.has_basic)
 }
 
@@ -248,23 +246,18 @@ pub fn command(cmd: &str) -> String {
 #[must_use]
 pub fn sanitize_terminal_text(text: &str) -> String {
     text.chars()
-        .filter(|character| {
-            !character.is_control()
-                && !matches!(
-                    character,
-                    // Bidi embedding/override/isolate (Trojan Source class)
-                    '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        // Zero-width + invisible formatting (LRM/RLM/ZWJ/WJ)
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2060}'..='\u{2064}'
-                        // Unicode line/paragraph separator (breaks single-line layout)
-                        | '\u{2028}' | '\u{2029}'
-                        // Zero-width no-break space / BOM in the middle of text
-                        | '\u{feff}'
-                )
-        })
+        .filter(|&character| terminal_character_allowed(character))
         .collect()
+}
+
+/// Remove terminal-control and bidi-override characters while preserving
+/// explicit `\n` line breaks for multi-line messages and panels.
+#[must_use]
+pub(crate) fn sanitize_terminal_multiline(text: &str) -> String {
+    text.split('\n')
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Remove terminal controls and private URL components from a diagnostic line.
@@ -283,21 +276,29 @@ pub(crate) fn sanitize_terminal_diagnostic(line: &str) -> String {
 }
 
 // Preserve the owned callback's coverage ownership; exhaustive scalar parity prevents drift.
-#[cfg(any(feature = "arch", test))]
-fn terminal_character_allowed(character: char) -> bool {
+#[must_use]
+pub(crate) fn terminal_character_allowed(character: char) -> bool {
     !character.is_control()
         && !matches!(
             character,
-            // Bidi embedding/override/isolate (Trojan Source class)
-            '\u{202a}'..='\u{202e}'
+            // Bidi embedding/override/isolate + Arabic Letter Mark (UAX #9 / Trojan Source)
+            '\u{061c}'
+                | '\u{202a}'..='\u{202e}'
                 | '\u{2066}'..='\u{2069}'
-                // Zero-width + invisible formatting (LRM/RLM/ZWJ/WJ)
+                // Soft hyphen, combining grapheme joiner, Mongolian vowel separator,
+                // zero-width & deprecated Cf invisible formatting characters
+                | '\u{00ad}'
+                | '\u{034f}'
+                | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2060}'..='\u{2064}'
+                | '\u{206a}'..='\u{206f}'
                 // Unicode line/paragraph separator (breaks single-line layout)
                 | '\u{2028}' | '\u{2029}'
                 // Zero-width no-break space / BOM in the middle of text
                 | '\u{feff}'
+                // Unicode Tag characters (invisible ASCII smuggling, Cf)
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -353,15 +354,7 @@ pub fn path(p: &str) -> String {
 /// Size formatting (e.g., "1.5 MB")
 #[must_use]
 pub fn size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
-    } else {
-        format!("{:.2} GB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
-    }
+    crate::core::format::format_bytes(bytes)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -372,6 +365,11 @@ pub fn size(bytes: u64) -> String {
 #[must_use]
 #[expect(clippy::expect_used, clippy::literal_string_with_formatting_args)] // Static indicatif templates are always valid; braces are template syntax not Rust format args
 pub fn spinner(msg: &str) -> ProgressBar {
+    if crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet {
+        let pb = ProgressBar::hidden();
+        pb.set_message(msg.to_string());
+        return pb;
+    }
     let pb = ProgressBar::new_spinner();
 
     // Use appropriate spinner style based on terminal capabilities
@@ -431,6 +429,17 @@ mod tests {
         temp_env::with_var("NO_COLOR", Some("1"), || {
             assert!(!colors_enabled());
         });
+    }
+
+    #[test]
+    #[serial]
+    fn test_empty_no_color_does_not_disable_colors() {
+        temp_env::with_vars(
+            [("NO_COLOR", Some("")), ("OMG_COLORS", Some("always"))],
+            || {
+                assert!(colors_enabled());
+            },
+        );
     }
 
     #[test]
@@ -623,10 +632,19 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_terminal_multiline_preserves_newlines_and_strips_controls() {
+        assert_eq!(
+            sanitize_terminal_multiline("line1\x1b[31m\nline2\u{202e}\x07\r\nline3"),
+            "line1[31m\nline2\nline3"
+        );
+    }
+
+    #[test]
     fn test_size_formatting() {
         assert_eq!(size(500), "500 B");
         assert_eq!(size(1024), "1.0 KB");
         assert_eq!(size(1024 * 1024), "1.0 MB");
-        assert_eq!(size(1024 * 1024 * 1024), "1.00 GB");
+        assert_eq!(size(1024 * 1024 * 1024), "1.0 GB");
+        assert_eq!(size(1024_u64.pow(4)), "1.0 TB");
     }
 }

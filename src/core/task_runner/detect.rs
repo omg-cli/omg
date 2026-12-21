@@ -111,7 +111,7 @@ struct DenoJson {
 
 #[derive(Deserialize)]
 struct ComposerJson {
-    scripts: Option<HashMap<String, String>>,
+    scripts: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -204,12 +204,6 @@ fn package_manager_from_manifest(current_dir: &Path, pkg: &PackageJson) -> Resul
     if current_dir.join("yarn.lock").exists() {
         return Ok("yarn".to_string());
     }
-    if current_dir.join("package-lock.json").exists()
-        || current_dir.join("npm-shrinkwrap.json").exists()
-    {
-        return Ok("npm".to_string());
-    }
-
     Ok("npm".to_string())
 }
 
@@ -350,7 +344,15 @@ impl TaskDetector {
         let Some(scripts) = pkg.scripts else {
             return Ok(());
         };
-        for (name, _) in scripts {
+        for (name, script) in scripts {
+            anyhow::ensure!(
+                script.is_string()
+                    || script
+                        .as_array()
+                        .is_some_and(|steps| steps.iter().all(serde_json::Value::is_string)),
+                "Invalid script '{name}' in {}: expected a string or list of strings",
+                path.display()
+            );
             tasks.push(Task {
                 name: name.clone(),
                 command: "composer".to_string(),
@@ -500,15 +502,16 @@ impl TaskDetector {
                 });
             }
         }
-        if self.current_dir.join("build.gradle").exists()
-            || self.current_dir.join("build.gradle.kts").exists()
+        if let Some(source) = ["build.gradle", "build.gradle.kts"]
+            .into_iter()
+            .find(|file| self.current_dir.join(file).exists())
         {
             for t in ["build", "test", "run", "clean"] {
                 tasks.push(Task {
                     name: t.to_string(),
                     command: "./gradlew".to_string(),
                     args: vec![t.to_string()],
-                    source: "build.gradle".to_string(),
+                    source: source.to_string(),
                     ecosystem: Ecosystem::Java,
                 });
             }
@@ -516,25 +519,47 @@ impl TaskDetector {
     }
 
     pub fn detect(&self) -> Result<Vec<Task>> {
+        self.detect_for(None)
+    }
+
+    fn detect_for(&self, using: Option<&str>) -> Result<Vec<Task>> {
         let mut tasks = Vec::new();
+        let selected = |ecosystem: Ecosystem| using.is_none_or(|name| ecosystem.matches(name));
 
-        self.detect_js_tasks(&mut tasks)?;
-        self.detect_deno_tasks(&mut tasks)?;
-        self.detect_php_tasks(&mut tasks)?;
-        self.detect_rust_tasks(&mut tasks);
-        self.detect_makefile_tasks(&mut tasks)?;
-        self.detect_python_tasks(&mut tasks)?;
-        self.detect_java_tasks(&mut tasks);
-        self.detect_mise_tasks(&mut tasks)?;
+        if selected(Ecosystem::Node) {
+            self.detect_js_tasks(&mut tasks)?;
+        }
+        if selected(Ecosystem::Deno) {
+            self.detect_deno_tasks(&mut tasks)?;
+        }
+        if selected(Ecosystem::Php) {
+            self.detect_php_tasks(&mut tasks)?;
+        }
+        if selected(Ecosystem::Rust) {
+            self.detect_rust_tasks(&mut tasks);
+        }
+        if selected(Ecosystem::Make) {
+            self.detect_makefile_tasks(&mut tasks)?;
+        }
+        if selected(Ecosystem::Python) {
+            self.detect_python_tasks(&mut tasks)?;
+        }
+        if selected(Ecosystem::Java) {
+            self.detect_java_tasks(&mut tasks);
+        }
+        if selected(Ecosystem::Mise) {
+            self.detect_mise_tasks(&mut tasks)?;
+        }
 
-        if self.current_dir.join("Taskfile.yml").exists()
-            || self.current_dir.join("Taskfile.yaml").exists()
+        if let Some(source) = ["Taskfile.yml", "Taskfile.yaml"]
+            .into_iter()
+            .find(|file| self.current_dir.join(file).exists())
         {
             tasks.push(Task {
                 name: "list".to_string(),
                 command: "task".to_string(),
                 args: vec!["--list".to_string()],
-                source: "Taskfile.yml".to_string(),
+                source: source.to_string(),
                 ecosystem: Ecosystem::Go,
             });
         }
@@ -553,21 +578,12 @@ impl TaskDetector {
     }
 
     pub fn resolve(&self, task_name: &str, using: Option<&str>, all: bool) -> Result<Vec<Task>> {
-        let all_tasks = self.detect()?;
+        let all_tasks = self.detect_for(using)?;
         let mut matches: Vec<Task> = all_tasks
             .into_iter()
             .filter(|t| t.name == task_name)
             .collect();
 
-        if matches.is_empty() {
-            if let Some(ecosystem_name) = using {
-                anyhow::bail!("No task '{task_name}' found for ecosystem '{ecosystem_name}'");
-            }
-            // Fallback logic moved here for better encapsulation
-            return Ok(Vec::new());
-        }
-
-        // 1. Filter by explicit ecosystem selector first
         if let Some(ecosystem_name) = using {
             matches.retain(|t| t.ecosystem.matches(ecosystem_name));
 
@@ -576,12 +592,10 @@ impl TaskDetector {
             }
         }
 
-        // 2. If --all, return all matches before applying single-ecosystem preferences
-        if all {
+        if all || matches.len() <= 1 {
             return Ok(matches);
         }
 
-        // 3. Filter by .omg.toml mapping
         if let Some(preferred_ecosystem) = self.config.scripts.get(task_name)
             && matches
                 .iter()
@@ -590,17 +604,12 @@ impl TaskDetector {
             matches.retain(|task| task.ecosystem.matches(preferred_ecosystem));
         }
 
-        // 4. If multiple matches, resolve ambiguity
         if matches.len() > 1 {
-            // Sort by priority
             matches.sort_by_key(|m| std::cmp::Reverse(m.ecosystem.priority()));
-
-            // If priorities are different, and the first one is higher than second, prefer it
             if matches[0].ecosystem.priority() > matches[1].ecosystem.priority() {
                 return Ok(vec![matches.swap_remove(0)]);
             }
 
-            // Otherwise, interactive selection
             let items: Vec<String> = matches
                 .iter()
                 .map(|t| format!("{} (via {})", t.ecosystem, t.source))

@@ -387,8 +387,9 @@ class HelperAdmissionTests(unittest.TestCase):
         with patch.object(api, 'listing', wraps=api.listing) as listing, \
                 patch.object(api, 'request', wraps=api.request) as request, \
                 patch.object(self.module.subprocess, 'check_output', return_value=self.tree):
-            with self.assertRaises(self.module.Pending):
+            with self.assertRaisesRegex(self.module.Pending, 'latest helper owner is incomplete'):
                 self.module.admit_pair(api, self.root, self.repository, self.run, self.sha)
+        listing.assert_called()
         self.assertTrue(all(call.args[1] == 'jobs' for call in listing.call_args_list))
         request.assert_not_called()
 

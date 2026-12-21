@@ -223,8 +223,9 @@ fn percent_encode_path(path: &str) -> String {
 
 #[cfg(any(feature = "arch", test))]
 fn osc8(url: &str, label: &str) -> String {
+    let label = crate::cli::style::sanitize_terminal_text(label);
     if !hyperlinks_enabled() {
-        return label.to_string();
+        return label;
     }
     format!("\u{1b}]8;;{url}\u{1b}\\{label}\u{1b}]8;;\u{1b}\\")
 }
@@ -244,7 +245,7 @@ pub(crate) fn osc8_http(url: &str, label: &str) -> String {
     if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
         osc8(&cleaned, label)
     } else {
-        label.to_string()
+        crate::cli::style::sanitize_terminal_text(label)
     }
 }
 
@@ -416,6 +417,9 @@ pub(crate) fn rail_line(body: &str) -> String {
 
 #[cfg(any(feature = "arch", test))]
 pub(crate) fn truncate_chars(line: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     let mut chars = line.chars();
     let taken: String = chars.by_ref().take(max).collect();
     if chars.next().is_none() {
@@ -577,5 +581,16 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    #[serial]
+    fn osc8_sanitizes_label_against_escape_st_bel_and_bidi() {
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let hostile = "pkg\u{1b}\\\u{9c}\u{07}\u{202e}name";
+            assert_eq!(osc8_file(Path::new("/tmp/PKGBUILD"), hostile), "pkg\\name");
+            assert_eq!(osc8_http("https://example.test/pkg", hostile), "pkg\\name");
+            assert_eq!(osc8_http("javascript:alert(1)", hostile), "pkg\\name");
+        });
     }
 }

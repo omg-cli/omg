@@ -287,7 +287,7 @@ pub(crate) fn tree(root: &Path) -> Result<String> {
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt as _;
-                metadata.permissions().mode() & 0o777
+                metadata.permissions().mode() & 0o7777
             };
             #[cfg(not(unix))]
             let mode = 0;
@@ -325,14 +325,14 @@ pub(crate) fn tree(root: &Path) -> Result<String> {
                 let mut file = options.open(&path)?;
                 let before = file.metadata()?;
                 ensure!(before.is_file(), "Registry content changed type");
+                // Walk-time fstat(2) TOCTOU check (stat(2), CWE-367): verify the
+                // opened descriptor matches lstat metadata (not persisted in hash).
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    ensure!(
-                        before.dev() == metadata.dev() && before.ino() == metadata.ino(),
-                        "Registry content was replaced while opening"
-                    );
-                }
+                ensure!(
+                    super::common::fstat_identity(&before)
+                        == super::common::fstat_identity(&metadata),
+                    "Registry content was replaced while opening"
+                );
                 let mut digest = Sha256::new();
                 let mut count = 0u64;
                 let mut buffer = vec![0u8; 65536].into_boxed_slice();
@@ -350,6 +350,11 @@ pub(crate) fn tree(root: &Path) -> Result<String> {
                     digest.update(&buffer[..size]);
                 }
                 let after = file.metadata()?;
+                #[cfg(unix)]
+                ensure!(
+                    super::common::fstat_identity(&before) == super::common::fstat_identity(&after),
+                    "Registry source changed while hashing"
+                );
                 ensure!(
                     count == before.len()
                         && before.len() == after.len()
@@ -489,7 +494,7 @@ pub(super) mod tests {
     use crate::core::security::vulnerability::{
         AssessmentUse, PackageAssessment, PackageCoverage, VulnerabilityError,
     };
-    use crate::package_managers::types::SecurityPackage;
+    use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::PathBuf;
 
@@ -514,11 +519,38 @@ pub(super) mod tests {
         > {
             Box::pin(async move {
                 *self.seen.lock().unwrap() = packages.to_vec();
-                Ok(packages.iter().map(|package| PackageAssessment {
-                    package: package.clone(),
-                    coverage: PackageCoverage::Assessed { provenance: AdvisoryProvenance::Osv { ecosystem: match package.origin { crate::package_managers::types::SecurityOrigin::CargoRegistry => "crates.io", crate::package_managers::types::SecurityOrigin::GoModule => "Go", _ => "PyPI" }.into() } },
-                    findings: if !self.no_findings && (package.name.ends_with("dependency") || (self.bootstrap_vulnerable && package.name == "pip")) { vec![Vulnerability { applicability: FindingApplicability::Applicable, id:"CVE-2021-23337".into(), summary:"Controlled transitive advisory fixture".into(), score:None, advisory_severity:None, native_advisory:None, affected_installed:vec![] }] } else { vec![] }
-                }).collect())
+                Ok(packages
+                    .iter()
+                    .map(|package| PackageAssessment {
+                        package: package.clone(),
+                        coverage: PackageCoverage::Assessed {
+                            provenance: AdvisoryProvenance::Osv {
+                                ecosystem: match package.origin {
+                                    SecurityOrigin::CargoRegistry => "crates.io",
+                                    SecurityOrigin::GoModule => "Go",
+                                    _ => "PyPI",
+                                }
+                                .into(),
+                            },
+                        },
+                        findings: if !self.no_findings
+                            && (package.name.ends_with("dependency")
+                                || (self.bootstrap_vulnerable && package.name == "pip"))
+                        {
+                            vec![Vulnerability {
+                                applicability: FindingApplicability::Applicable,
+                                id: "CVE-2021-23337".into(),
+                                summary: "Controlled transitive advisory fixture".into(),
+                                score: None,
+                                advisory_severity: None,
+                                native_advisory: None,
+                                affected_installed: vec![],
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    })
+                    .collect())
             })
         }
     }
@@ -566,13 +598,16 @@ pub(super) mod tests {
         destination: &Path,
         source: &TransitiveFinding,
         phases: &str,
+        origin: &SecurityOrigin,
+        expected: [(&str, &str); 2],
     ) -> Result<()> {
         let error = result
             .err()
             .context("Disclosed transitive CVE was installed without consent")?;
         let error = format!("{error:#}");
         ensure!(
-            error.contains("terminal") || error.contains("review") || error.contains("accept"),
+            error.contains("Security review requires an attended controlling terminal")
+                && error.contains("CVE-2021-23337"),
             "Unexpected pre-admission failure: {error}"
         );
         assert_eq!(fs::read_to_string(data.join("phases"))?, phases);
@@ -581,15 +616,15 @@ pub(super) mod tests {
             b"previous reviewed tool"
         );
         let seen = source.seen.lock().unwrap();
-        assert_eq!(
-            seen.len(),
-            2,
-            "Full transitive graph must reach the real advisory decision"
-        );
-        assert!(
-            seen.iter()
-                .any(|package| package.name.ends_with("dependency"))
-        );
+        let mut identities = seen
+            .iter()
+            .map(|package| {
+                assert_eq!(&package.origin, origin);
+                (package.name.as_str(), package.version.as_str())
+            })
+            .collect::<Vec<_>>();
+        identities.sort_unstable();
+        assert_eq!(identities, expected);
         Ok(())
     }
     pub(in crate::runtimes) fn crate_archive(
@@ -718,6 +753,8 @@ esac
             &destination,
             &source,
             "metadata\nmetadata\nfetch\n",
+            &SecurityOrigin::CargoRegistry,
+            [("fixture-dependency", "2.3.4"), ("fixture-tool", "1.0.0")],
         )
         .expect("require transitive Cargo CVE refusal before build");
         assert!(!data.join("MATERIALIZED").exists());
@@ -798,16 +835,13 @@ esac
             &destination,
             &source,
             "list -m\nmod download\nmod edit\nmod download\nlist -mod=readonly\nmod verify\n",
+            &SecurityOrigin::GoModule,
+            [
+                ("example.com/dependency", "v2.3.4"),
+                ("example.com/tool", "v1.2.3"),
+            ],
         )
         .expect("require transitive Go CVE refusal before build");
-        assert!(
-            source
-                .seen
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|package| !package.name.contains("/cmd/"))
-        );
         assert!(!data.join("MATERIALIZED").exists());
         Ok(())
     }
@@ -859,7 +893,7 @@ esac
         }
         nix::unistd::setsid()?;
         let (owner, data, stage) = fixture("python", "python3", PYTHON)?;
-        let item = |name: &str, requested: bool| serde_json::json!({"metadata":{"name":name,"version":"1.2.3"},"requested":requested,"download_info":{"url":format!("https://files.pythonhosted.org/packages/{name}-1.2.3-py3-none-any.whl"),"archive_info":{"hashes":{"sha256":"a".repeat(64)}}}});
+        let item = |name: &str, requested: bool| serde_json::json!({"metadata":{"name":name,"version":"1.2.3"},"is_direct":false,"requested":requested,"download_info":{"url":format!("https://files.pythonhosted.org/packages/{name}-1.2.3-py3-none-any.whl"),"archive_info":{"hashes":{"sha256":"a".repeat(64)}}}});
         fs::write(
             data.join("report.json"),
             serde_json::to_vec(
@@ -876,7 +910,15 @@ esac
             source.clone(),
             &super::super::security::RuntimeSecurity::fixture(),
         );
-        assert_refused(result, &data, &destination, &source, "venv\nresolve\n")?;
+        assert_refused(
+            result,
+            &data,
+            &destination,
+            &source,
+            "venv\nresolve\n",
+            &SecurityOrigin::PyPiRegistry,
+            [("fixture-dependency", "1.2.3"), ("fixture-tool", "1.2.3")],
+        )?;
         assert!(!data.join("MATERIALIZED").exists());
         Ok(())
     }
@@ -929,7 +971,11 @@ esac
         let root = owner.path().join("prefix");
         fs::create_dir(&root)?;
         fs::write(root.join("payload"), b"reviewed")?;
+        fs::set_permissions(root.join("payload"), fs::Permissions::from_mode(0o755))?;
         let before = tree(&root)?;
+        fs::set_permissions(root.join("payload"), fs::Permissions::from_mode(0o4755))?;
+        assert_ne!(tree(&root)?, before);
+        fs::set_permissions(root.join("payload"), fs::Permissions::from_mode(0o755))?;
         fs::write(root.join("payload"), b"changed")?;
         assert_ne!(tree(&root)?, before);
         symlink("../outside", root.join("redirect"))?;
@@ -1174,7 +1220,7 @@ esac
             let url = format!(
                 "https://files.pythonhosted.org/packages/{distribution}-1.2.3-py3-none-any.whl"
             );
-            rows.push(serde_json::json!({"metadata":{"name":name,"version":"1.2.3"},"requested":name=="fixture-tool","download_info":{"url":url,"archive_info":{"hashes":{"sha256":hash(&bytes)}}}}));
+            rows.push(serde_json::json!({"metadata":{"name":name,"version":"1.2.3"},"is_direct":false,"requested":name=="fixture-tool","download_info":{"url":url,"archive_info":{"hashes":{"sha256":hash(&bytes)}}}}));
             bodies.insert(url, bytes);
         }
         fs::write(
@@ -1502,8 +1548,6 @@ esac
     #[test]
     fn receipt_publication_errors_and_missing_payload_never_yield_install_authority() -> Result<()>
     {
-        use crate::package_managers::types::SecurityOrigin;
-
         for obstruction in [
             Some(".omg-package-advisory-review.json"),
             Some(".omg-security-receipt.json"),

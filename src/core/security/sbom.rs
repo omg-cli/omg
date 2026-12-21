@@ -1,7 +1,7 @@
-//! Software Bill of Materials (SBOM) generation in `CycloneDX` format
+//! Software Bill of Materials (SBOM) generation in `CycloneDX` format.
 //!
-//! Generates industry-standard `CycloneDX` 1.5 SBOMs for compliance,
-//! supply chain security, and vulnerability tracking.
+//! Generates `CycloneDX` 1.5 SBOMs (with `CycloneDX` 1.6 / CISA 2025 SBOM
+//! cleanliness) for compliance, supply chain security, and vulnerability tracking.
 
 use std::io;
 use std::path::Path;
@@ -47,6 +47,7 @@ pub struct SbomMetadata {
 pub struct SbomTool {
     pub vendor: String,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
     pub version: String,
 }
 
@@ -67,6 +68,7 @@ pub struct SbomComponent {
     #[serde(rename = "bom-ref", skip_serializing_if = "Option::is_none")]
     pub bom_ref: Option<String>,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -169,8 +171,19 @@ pub struct SbomVulnerability {
     pub references: Vec<SbomVulnReference>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub advisories: Vec<SbomVulnAdvisory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<SbomVulnAnalysis>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub properties: Vec<SbomProperty>,
+}
+
+/// CycloneDX 1.5/1.6 VEX impact analysis metadata (ECMA-424).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SbomVulnAnalysis {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -201,6 +214,8 @@ pub struct SbomVulnRating {
     pub severity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -222,7 +237,7 @@ impl Default for SbomGenerator {
 
 impl SbomGenerator {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             include_vulns: true,
         }
@@ -270,19 +285,28 @@ impl SbomGenerator {
             source,
         })?;
 
-        let timestamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
-        let filename = format!("sbom-{timestamp}.json");
-        let path = sbom_dir.join(&filename);
+        let path = sbom_dir.join(default_filename(&jiff::Zoned::now()));
 
         self.export_json(sbom, &path)?;
         Ok(path)
     }
 }
 
+fn default_filename(now: &jiff::Zoned) -> String {
+    let timestamp = now.strftime("%Y%m%d-%H%M%S");
+    format!("sbom-{timestamp}-{}.json", uuid::Uuid::new_v4())
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used)] // Idiomatic in tests: panics on failure with clear error context
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_exports_have_distinct_filenames() {
+        let now = jiff::Zoned::now();
+        assert_ne!(default_filename(&now), default_filename(&now));
+    }
 
     #[test]
     fn test_sbom_serialization() {

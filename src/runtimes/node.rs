@@ -1,12 +1,4 @@
-//! Native Node.js runtime manager
-//!
-//! Downloads and extracts Node.js in Rust, then verifies candidate execution.
-//!
-//! Features:
-//! - Automatic LTS detection
-//! - Publisher-authenticated checksums (SHASUMS256.txt.asc)
-//! - Pure Rust XZ extraction
-//! - Version aliasing (latest, lts, lts/iron, etc.)
+//! Downloads Node.js releases and checks their publisher-signed checksums.
 
 use crate::core::http::BoundedResponseExt;
 use anyhow::{Context, Result};
@@ -49,11 +41,20 @@ fn node_release_verifier() -> Result<crate::core::security::pgp::PgpVerifier> {
 
 #[cfg(feature = "pgp")]
 fn checksum_for_filename(text: &str, filename: &str, source: &str) -> Result<String> {
-    let line = text
-        .lines()
-        .find(|line| line.split_whitespace().nth(1) == Some(filename))
+    let mut matches = text.lines().filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let name = parts.next()?;
+        (name == filename && parts.next().is_none()).then_some(digest)
+    });
+    let digest = matches
+        .next()
         .ok_or_else(|| anyhow::anyhow!("Checksum not found for {filename}"))?;
-    parse_sha256_digest(line, source)
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "Duplicate checksum entries found for {filename}"
+    );
+    parse_sha256_digest(digest, source)
 }
 
 /// Node.js version info from nodejs.org.
@@ -89,11 +90,17 @@ impl<'de> Deserialize<'de> for LtsStatus {
                 formatter.write_str("an LTS codename string or false")
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _flag: bool) -> Result<Self::Value, E> {
+            fn visit_bool<E: serde::de::Error>(self, flag: bool) -> Result<Self::Value, E> {
+                if flag {
+                    return Err(E::invalid_value(serde::de::Unexpected::Bool(true), &self));
+                }
                 Ok(LtsStatus::NotLts)
             }
 
             fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                if name.trim().is_empty() {
+                    return Ok(LtsStatus::NotLts);
+                }
                 Ok(LtsStatus::Lts(name.to_owned()))
             }
         }
@@ -152,16 +159,18 @@ impl NodeManager {
             "latest" => {
                 let versions = self.list_available().await?;
                 versions
-                    .first()
-                    .map(|v| v.version.trim_start_matches('v').to_string())
+                    .iter()
+                    .find_map(stable_version)
+                    .map(str::to_owned)
                     .ok_or_else(|| anyhow::anyhow!("No Node.js versions found upstream"))?
             }
             "lts" => {
                 let versions = self.list_available().await?;
                 versions
                     .iter()
-                    .find(|v| v.lts.codename().is_some())
-                    .map(|v| v.version.trim_start_matches('v').to_string())
+                    .filter(|v| v.lts.codename().is_some())
+                    .find_map(stable_version)
+                    .map(str::to_owned)
                     .ok_or_else(|| anyhow::anyhow!("No LTS version found"))?
             }
             _ => match alias.strip_prefix("lts/") {
@@ -216,7 +225,7 @@ impl NodeManager {
             super::security::record_download("node", &version, &version_dir, &download_path, &url)?;
         let staging = begin_staged_install(&self.versions_dir)?;
         let staging = super::common::extract_tar_xz_staged(&download_path, staging, 1).await?;
-        self.publish_install(&staging, &version)?;
+        self.publish_install(&staging, &version).await?;
         publisher.commit();
 
         print_installed("Node.js", &version);
@@ -225,7 +234,7 @@ impl NodeManager {
         Ok(())
     }
 
-    fn publish_install(&self, staging: &tempfile::TempDir, version: &str) -> Result<()> {
+    async fn publish_install(&self, staging: &tempfile::TempDir, version: &str) -> Result<()> {
         super::common::require_regular_file(&staging.path().join("bin/node"))?;
         let admission = self
             .security
@@ -237,7 +246,9 @@ impl NodeManager {
             )
             .context("Failed to review staged Node.js runtime")?;
         admission.before_execution(staging.path())?;
-        smoke_node(staging.path(), version)?;
+        let directory =
+            fs::canonicalize(staging.path()).context("Failed to resolve Node.js candidate")?;
+        probe_node(&directory, version, std::time::Duration::from_secs(5)).await?;
         complete_staged_install(staging, &self.versions_dir.join(version), version)
     }
 
@@ -855,20 +866,11 @@ async fn probe_node_with_signals(
     Ok(())
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 crate::runtimes::common::impl_runtime_common!(NodeManager);
 
 fn node_platform() -> Result<String> {
-    let os = match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "darwin",
-        other => anyhow::bail!("Unsupported operating system for Node.js: {other}"),
-    };
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        arch => anyhow::bail!("Unsupported architecture for Node.js: {arch}"),
-    };
+    let os = super::common::host_os_tag("Node.js", "linux", "darwin")?;
+    let arch = super::common::host_arch_tag("Node.js", "x64", "arm64")?;
     Ok(format!("{os}-{arch}"))
 }
 
@@ -876,8 +878,18 @@ fn node_platform() -> Result<String> {
 fn available_version_names(versions: &[NodeVersion]) -> Vec<String> {
     versions
         .iter()
-        .map(|version| normalize_version(&version.version))
+        .filter_map(stable_version)
+        .map(str::to_owned)
         .collect()
+}
+
+fn stable_version(release: &NodeVersion) -> Option<&str> {
+    let version = release
+        .version
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(&release.version);
+    let parsed = semver::Version::parse(version).ok()?;
+    parsed.pre.is_empty().then_some(version)
 }
 
 /// Find the newest release carrying an LTS codename matching `codename`
@@ -885,12 +897,12 @@ fn available_version_names(versions: &[NodeVersion]) -> Vec<String> {
 fn find_lts_codename<'a>(versions: &'a [NodeVersion], codename: &str) -> Option<&'a str> {
     versions
         .iter()
-        .find(|v| {
+        .filter(|v| {
             v.lts
                 .codename()
                 .is_some_and(|name| name.eq_ignore_ascii_case(codename))
         })
-        .map(|v| v.version.trim_start_matches('v'))
+        .find_map(stable_version)
 }
 
 /// Get LTS version name if applicable
@@ -939,7 +951,35 @@ mod tests {
             SIGNED_NODE_ARCHIVE_SHA256
         );
         assert!(checksum_for_filename(text, "node-v24.22.4-linux-x64.tar.xz", "fixture").is_err());
+        assert!(
+            checksum_for_filename(
+                &format!("{SIGNED_NODE_ARCHIVE_SHA256}  node-v24.22.3-linux-x64.tar.xz extra\n"),
+                "node-v24.22.3-linux-x64.tar.xz",
+                "fixture"
+            )
+            .is_err()
+        );
+        let duplicate = format!(
+            "{SIGNED_NODE_ARCHIVE_SHA256}  node-v24.22.3-linux-x64.tar.xz\n\
+             {SIGNED_NODE_ARCHIVE_SHA256}  node-v24.22.3-linux-x64.tar.xz\n"
+        );
+        assert!(
+            checksum_for_filename(&duplicate, "node-v24.22.3-linux-x64.tar.xz", "fixture").is_err()
+        );
         Ok(())
+    }
+
+    #[test]
+    fn node_lts_status_rejects_true_boolean() {
+        let valid_false: NodeVersion =
+            serde_json::from_str(r#"{"version":"v24.0.0","lts":false}"#).unwrap();
+        assert_eq!(get_lts_name(&valid_false), None);
+        let valid_codename: NodeVersion =
+            serde_json::from_str(r#"{"version":"v22.14.0","lts":"Jod"}"#).unwrap();
+        assert_eq!(get_lts_name(&valid_codename), Some("Jod"));
+        assert!(
+            serde_json::from_str::<NodeVersion>(r#"{"version":"v24.0.0","lts":true}"#).is_err()
+        );
     }
 
     #[tokio::test]
@@ -1587,8 +1627,8 @@ mod tests {
         fixture.assert_previous();
     }
 
-    #[test]
-    fn incomplete_node_install_is_not_published_and_can_be_retried() -> Result<()> {
+    #[tokio::test]
+    async fn incomplete_node_install_is_not_published_and_can_be_retried() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
@@ -1596,7 +1636,7 @@ mod tests {
             client: download_client(),
         };
         let staging = begin_staged_install(directory.path())?;
-        assert!(manager.publish_install(&staging, "22.0.0").is_err());
+        assert!(manager.publish_install(&staging, "22.0.0").await.is_err());
         assert!(!directory.path().join("22.0.0").exists());
         assert!(manager.list_installed()?.is_empty());
         drop(staging);
@@ -1611,7 +1651,7 @@ mod tests {
             &manager.versions_dir.join("22.0.0"),
         )
         .context("Bind complete Node publication retry fixture")?;
-        manager.publish_install(&staging, "22.0.0")?;
+        manager.publish_install(&staging, "22.0.0").await?;
         assert_eq!(manager.list_installed()?, vec!["22.0.0"]);
         Ok(())
     }
@@ -1706,7 +1746,10 @@ mod tests {
         .context("Bind candidate Node refusal-control runtime")?;
         let candidate_bytes = fs::read(candidate.join("bin/node"))?;
         let result = if publication {
-            manager.publish_install(&staging, "22.0.0")
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(manager.publish_install(&staging, "22.0.0"))
         } else {
             manager.use_version("22.0.0")
         };
@@ -2273,7 +2316,7 @@ mod tests {
             &manager.versions_dir.join("22.0.0"),
         )
         .context("Bind Node staging fixture before current-thread publication")?;
-        manager.publish_install(&staging, "22.0.0")?;
+        manager.publish_install(&staging, "22.0.0").await?;
         crate::runtimes::security::fixture_bind_candidate(
             "node",
             "22.0.0",
@@ -2365,13 +2408,22 @@ mod tests {
         let not_lts: Wire = serde_json::from_str(r#"{ "lts": false }"#).unwrap();
         assert_eq!(not_lts.lts.codename(), None);
 
+        let blank: Wire = serde_json::from_str(r#"{ "lts": " " }"#).unwrap();
+        assert_eq!(blank.lts.codename(), None);
+
         // Anything else is rejected at the boundary instead of leaking through.
         assert!(serde_json::from_str::<Wire>(r#"{ "lts": 42 }"#).is_err());
     }
 
     #[tokio::test]
     async fn https_alias_resolution_requires_the_exact_release_identity() -> Result<()> {
-        let body = br#"[{"version":"v21.0.0","lts":false},{"version":"v20.10.0","lts":"Iron"},{"version":"v18.19.0","lts":"Hydrogen"}]"#;
+        let body = br#"[
+            {"version":"vv22.0.0","lts":"Iron"},
+            {"version":"v22.0.0-rc.1","lts":false},
+            {"version":"v21.0.0","lts":""},
+            {"version":"V20.10.0","lts":"Iron"},
+            {"version":"v18.19.0","lts":"Hydrogen"}
+        ]"#;
         let fixture = super::super::test_https::HttpsFixture::new(
             "nodejs.org",
             (0..6)

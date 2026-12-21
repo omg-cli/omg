@@ -40,7 +40,14 @@ fn check_git_staging_budget(path: &Path, limits: GitLimits) -> Result<()> {
             limits.staging_entries
         );
         if metadata.is_dir() {
-            for entry in std::fs::read_dir(&path)? {
+            let dir_entries = match std::fs::read_dir(&path) {
+                Ok(dir_entries) => dir_entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Reading {}", path.display()));
+                }
+            };
+            for entry in dir_entries {
                 entries = entries
                     .checked_add(1)
                     .context("AUR Git entry count overflowed")?;

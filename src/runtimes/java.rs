@@ -1,12 +1,4 @@
-//! Native Java runtime manager - PURE RUST
-//!
-//! Downloads JDK from Eclipse Adoptium (Temurin).
-//!
-//! Features:
-//! - Official Eclipse Adoptium builds
-//! - Publisher-authenticated JDK archives
-//! - LTS version detection
-//! - `JAVA_HOME` auto-configuration
+//! Installs Eclipse Temurin JDKs from Adoptium and configures JAVA_HOME.
 
 use crate::core::http::BoundedResponseExt;
 use std::collections::HashSet;
@@ -24,7 +16,7 @@ use super::common::{
     GITHUB_USER_AGENT, begin_download, download_with_progress, parse_sha256_digest,
     print_installed, validate_download_filename,
 };
-use super::common::{activate_version, normalize_version, print_already_installed};
+use super::common::{activate_version_with_lease, normalize_version, print_already_installed};
 #[cfg(any(feature = "pgp", test))]
 use super::common::{begin_staged_install, complete_staged_install};
 #[cfg(feature = "pgp")]
@@ -162,22 +154,17 @@ impl JavaManager {
 
         let lts_set: HashSet<u32> = releases.available_lts_releases.into_iter().collect();
 
-        let mut versions: Vec<JavaVersion> = releases
-            .available_releases
+        let mut features = releases.available_releases;
+        features.sort_unstable_by_key(|&feature| std::cmp::Reverse(feature));
+        Ok(features
             .into_iter()
             .map(|v| JavaVersion {
                 version: v.to_string(),
                 lts: lts_set.contains(&v),
             })
-            .collect();
-
-        versions.sort_by_key(|v| std::cmp::Reverse(v.version.parse::<u32>().unwrap_or(0)));
-
-        Ok(versions)
+            .collect())
     }
 
-    /// Install Java - PURE RUST, NO SUBPROCESS
-    ///
     /// Only Adoptium feature-number requests are accepted; anything else
     /// fails before any network request.
     #[cfg_attr(
@@ -314,17 +301,18 @@ impl JavaManager {
         let version = java_feature_number(version)?;
         let version_dir = self.versions_dir.join(&version);
         crate::core::security::validate_runtime_version(&version)?;
-        super::common::require_regular_file(&self.versions_dir.join(&version).join("bin/java"))?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        super::common::require_regular_file(&version_dir.join("bin/java"))?;
         let admission = self
             .security
             .installed(
                 "java",
-                &self.versions_dir.join(&version),
+                &version_dir,
                 super::security::ReviewMode::FreshAttended,
             )
             .context("Failed to review installed Java runtime")?;
-        admission.verify(&self.versions_dir.join(&version))?;
-        activate_version(&self.versions_dir, &version, Path::new("bin/java"))?;
+        admission.verify(&version_dir)?;
+        activate_version_with_lease(&self.versions_dir, &version, Path::new("bin/java"), &lease)?;
 
         println!("{} Now using Java {version}", style::positive("✓"));
         println!("  {} {}", style::dim("JAVA_HOME:"), version_dir.display());
@@ -411,7 +399,12 @@ fn normalize_java_home(staging: &Path) -> Result<()> {
 pub(crate) fn java_feature_number(requested: &str) -> Result<String> {
     let version = normalize_version(requested);
     let is_feature = |component: &str| {
-        !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
+        component
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+            && component.bytes().all(|byte| byte.is_ascii_digit())
+            && component.parse::<u32>().is_ok()
     };
     let components: Vec<&str> = version.split('.').collect();
     match components.as_slice() {
@@ -423,7 +416,6 @@ pub(crate) fn java_feature_number(requested: &str) -> Result<String> {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 crate::runtimes::common::impl_runtime_common!(JavaManager);
 
 #[cfg(any(feature = "pgp", test))]

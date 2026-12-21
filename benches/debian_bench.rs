@@ -68,7 +68,9 @@ fn bench_info(c: &mut Criterion) {
     for pkg in packages {
         group.bench_with_input(BenchmarkId::new("get_info_fast", pkg), &pkg, |b, &p| {
             b.iter(|| {
-                let info = get_info_fast(p);
+                let info = get_info_fast(p)
+                    .expect("package lookup failed")
+                    .expect("benchmark package missing from index");
                 std::hint::black_box(info)
             });
         });
@@ -99,10 +101,10 @@ fn bench_dependencies(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(10));
     group.sample_size(50);
 
-    for (name, pkg) in debian_common::RESOLVE_SCENARIOS {
+    for (name, pkg) in debian_common::installed_scenarios() {
         group.bench_with_input(BenchmarkId::new("get_dependencies", *name), pkg, |b, &p| {
             b.iter(|| {
-                let deps = get_package_dependencies(p);
+                let deps = get_package_dependencies(p).expect("dependency lookup failed");
                 std::hint::black_box(deps)
             });
         });
@@ -117,43 +119,24 @@ fn bench_resolver(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(15));
     group.sample_size(30);
 
-    group.bench_function("resolve_single_package", |b| {
-        b.iter(|| {
-            let mut resolver = DependencyResolver::new().expect("resolver creation should succeed");
-            resolver
-                .add_package("vim")
-                .expect("add_package should succeed");
-            let result = resolver.resolve();
-            std::hint::black_box(result)
+    let scenarios: [(&str, &[&str]); 3] = [
+        ("resolve_single_package", &["vim"]),
+        ("resolve_multiple_packages", &["vim", "git", "curl"]),
+        ("resolve_large_package", &["build-essential"]),
+    ];
+    for (name, packages) in scenarios {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let mut resolver = DependencyResolver::new().expect("create resolver");
+                for &package in packages {
+                    resolver
+                        .add_package(package)
+                        .expect("add benchmark package");
+                }
+                std::hint::black_box(resolver.resolve().expect("resolve benchmark packages"))
+            });
         });
-    });
-
-    group.bench_function("resolve_multiple_packages", |b| {
-        b.iter(|| {
-            let mut resolver = DependencyResolver::new().expect("resolver creation should succeed");
-            resolver
-                .add_package("vim")
-                .expect("add_package should succeed");
-            resolver
-                .add_package("git")
-                .expect("add_package should succeed");
-            resolver
-                .add_package("curl")
-                .expect("add_package should succeed");
-            let result = resolver.resolve();
-            std::hint::black_box(result)
-        });
-    });
-
-    group.bench_function("resolve_large_package", |b| {
-        b.iter(|| {
-            let mut resolver = DependencyResolver::new().expect("resolver creation should succeed");
-            // Large packages with many dependencies
-            resolver.add_package("build-essential").ok();
-            let result = resolver.resolve();
-            std::hint::black_box(result)
-        });
-    });
+    }
 
     group.finish();
 }

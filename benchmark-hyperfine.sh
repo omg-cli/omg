@@ -261,7 +261,7 @@ preflight_match() {
     local needle="$2"
     local outfile="$3"
     shift 3
-    if ! "$@" >"$outfile" 2>&1; then
+    if ! "$@" >"$outfile"; then
         echo -e "${RED}❌ Preflight failed: ${label} (non-zero exit)${NC}" >&2
         cat "$outfile" >&2
         exit 1
@@ -624,7 +624,7 @@ if [[ "$GUEST_MODE" == true ]]; then
           .[0].exit_codes == [0] and (.[0].times|length == 1)
         ' "$EXPORT_DIR/$GUEST_TRANSACTION.json" >/dev/null
         if [[ "$GUEST_TOOL" == omg && "$GUEST_TRANSACTION" == install ]]; then
-            jq -e '.cli_exit_code==0 and (.reviews|type=="array" and length<=64 and all(.[]; type=="string" and test("^([a-f0-9]{64}|proceed|install-unsafe)$")))' \
+            jq -se 'length == 1 and (.[0] | .cli_exit_code==0 and (.reviews|type=="array" and length<=64 and all(.[]; type=="string" and test("\\A([a-f0-9]{64}|install-unsafe)\\z"))))' \
                 "$EXPORT_DIR/security-review.json" >/dev/null
         fi
         cmp "$EXPORT_DIR/installed-expected.tsv" "$EXPORT_DIR/installed-after.tsv"
@@ -1126,14 +1126,14 @@ preflight_match "omg search firefox --no-aur" "firefox" "$PRE_DIR/search.txt" \
     "$OMG" search firefox --no-aur
 preflight_match "omg info firefox" "firefox" "$PRE_DIR/info.txt" \
     "$OMG" info firefox
-preflight_match "omg status" "." "$PRE_DIR/status.txt" "$OMG" status
-if ! "$OMG" ec >"$PRE_DIR/explicit.txt" 2>&1; then
+preflight_match "omg status" "[^[:space:]]" "$PRE_DIR/status.txt" "$OMG" status
+if ! "$OMG" ec >"$PRE_DIR/explicit.txt"; then
     echo -e "${RED}❌ Preflight failed: omg ec${NC}" >&2
     cat "$PRE_DIR/explicit.txt" >&2
     exit 1
 fi
-EXPLICIT_COUNT="$(tr -d '[:space:]' < "$PRE_DIR/explicit.txt")"
-if ! [[ "$EXPLICIT_COUNT" =~ ^[0-9]+$ ]] || [ "$EXPLICIT_COUNT" -le 0 ]; then
+EXPLICIT_COUNT="$(< "$PRE_DIR/explicit.txt")"
+if ! [[ "$EXPLICIT_COUNT" =~ ^0*[1-9][0-9]*$ ]]; then
     echo -e "${RED}❌ Preflight failed: explicit count was '${EXPLICIT_COUNT}'${NC}" >&2
     exit 1
 fi
@@ -1143,10 +1143,14 @@ if command -v pacman >/dev/null 2>&1; then
         pacman -Ss firefox
     preflight_match "pacman -Si firefox" "firefox" "$PRE_DIR/pacman-info.txt" \
         pacman -Si firefox
+    preflight_match "pacman -Qe" "[^[:space:]]" "$PRE_DIR/pacman-explicit.txt" pacman -Qe
 fi
 if command -v yay >/dev/null 2>&1; then
     preflight_match "yay -Ss --repo firefox" "firefox" "$PRE_DIR/yay-search.txt" \
         yay -Ss --repo firefox
+    preflight_match "yay -Si --repo firefox" "firefox" "$PRE_DIR/yay-info.txt" \
+        yay -Si --repo firefox
+    preflight_match "yay -Qe" "[^[:space:]]" "$PRE_DIR/yay-explicit.txt" yay -Qe
 fi
 
 python3 - "$EXPORT_DIR/preflight.json" "$PRE_DIR" "$EXPLICIT_COUNT" << 'PY'

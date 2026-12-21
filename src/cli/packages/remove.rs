@@ -1,6 +1,6 @@
 //! Remove functionality for packages
 
-#[cfg(feature = "fedora")]
+#[cfg(any(feature = "fedora", feature = "debian"))]
 use anyhow::Context as _;
 use anyhow::Result;
 
@@ -9,6 +9,25 @@ use super::dispatch_backend;
 #[cfg(feature = "arch")]
 mod arch;
 mod generic;
+
+fn validate_removal_targets(
+    packages: &[String],
+    backend: Option<crate::package_managers::Backend>,
+) -> Result<()> {
+    #[cfg(not(feature = "debian"))]
+    let _ = backend;
+    #[cfg(feature = "debian")]
+    if backend == Some(crate::package_managers::Backend::Debian) {
+        return crate::package_managers::apt::validate_removal_selectors(packages)
+            .context("Invalid package name");
+    }
+    for pkg in packages {
+        if let Err(e) = crate::core::security::validate_package_name(pkg) {
+            anyhow::bail!("Invalid package name '{pkg}': {e}");
+        }
+    }
+    Ok(())
+}
 
 /// Remove packages.
 ///
@@ -21,24 +40,25 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
     if packages.is_empty() {
         anyhow::bail!("No packages specified");
     }
+    let targets = super::deduplicate_packages(packages);
+    let packages = targets.as_slice();
+    let backend = crate::package_managers::resolve_backend().ok();
 
     #[cfg(feature = "fedora")]
-    if crate::package_managers::resolve_backend()
-        .is_ok_and(|backend| backend == crate::package_managers::Backend::Fedora)
-    {
+    if backend == Some(crate::package_managers::Backend::Fedora) {
         crate::package_managers::DnfPackageManager::validate_package_selectors(packages)
             .context("Invalid package name")?;
         validate_removal_mode(recursive)?;
         return remove_fedora(packages, yes, dry_run).await;
     }
 
-    for pkg in packages {
-        if let Err(e) = crate::core::security::validate_package_name(pkg) {
-            anyhow::bail!("Invalid package name '{pkg}': {e}");
-        }
-    }
-
+    validate_removal_targets(packages, backend)?;
     validate_removal_mode(recursive)?;
+
+    #[cfg(feature = "debian")]
+    if backend == Some(crate::package_managers::Backend::Debian) && !dry_run {
+        return remove_debian(packages, yes).await;
+    }
 
     if dry_run {
         return remove_dry_run(
@@ -56,6 +76,59 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
     }
 
     remove_packages(packages, recursive).await
+}
+
+#[cfg(feature = "debian")]
+async fn remove_debian(packages: &[String], yes: bool) -> Result<()> {
+    use crate::package_managers::{AptPackageManager, PackageManager as _};
+
+    if !crate::core::is_root() {
+        // Run the preview and approval in the process that will apply the APT plan.
+        let mut args = vec!["remove"];
+        if yes {
+            args.push("--yes");
+        }
+        args.push("--");
+        args.extend(packages.iter().map(String::as_str));
+        return crate::core::privilege::run_privileged_child(&args).await;
+    }
+
+    let plan = AptPackageManager::new().removal_plan(packages).await?;
+    if plan.is_empty() {
+        crate::cli::modern_ui::print_info("APT reported no packages to remove");
+        return Ok(());
+    }
+    generic::report_preview(&plan, true, false);
+    if !super::common::confirm_package_mutation("removal", plan.len(), yes).await? {
+        crate::cli::modern_ui::print_warning("Removal cancelled");
+        return Ok(());
+    }
+    use crate::core::history::{HistoryManager, PackageChange, TransactionType};
+
+    let history = HistoryManager::new()?;
+    let changes = plan
+        .iter()
+        .map(|package| {
+            let (name, architecture) = package
+                .name
+                .split_once(':')
+                .map_or((package.name.as_str(), None), |(name, arch)| {
+                    (name, Some(arch.to_owned()))
+                });
+            PackageChange {
+                architecture,
+                name: name.to_owned(),
+                old_version: Some(package.version.clone()),
+                new_version: None,
+                source: "apt".to_owned(),
+            }
+        })
+        .collect();
+    super::common::report_removal(packages, async {
+        let outcome = AptPackageManager::replay_removal(packages, &plan).await;
+        history.finish_operation(TransactionType::Remove, changes, outcome)
+    })
+    .await
 }
 
 #[cfg(feature = "fedora")]
@@ -111,9 +184,6 @@ async fn removal_confirmation_count(packages: &[String]) -> Result<usize> {
     }
 }
 
-// The Arch-only build cannot fail this check, while Debian/generic builds
-// reject unsupported recursion. Keep one cross-feature contract at the call site.
-#[cfg_attr(feature = "arch", allow(clippy::unnecessary_wraps))]
 fn validate_removal_mode(recursive: bool) -> Result<()> {
     #[cfg(feature = "arch")]
     if super::mock_arch_backend()? {
@@ -133,11 +203,6 @@ fn validate_removal_mode(recursive: bool) -> Result<()> {
 }
 
 async fn remove_packages(packages: &[String], recursive: bool) -> Result<()> {
-    if crate::core::paths::test_mode() {
-        let manager = crate::package_managers::get_package_manager()?;
-        return super::common::remove_with_manager(packages, manager).await;
-    }
-
     dispatch_backend! {
         debian: {
             let _ = recursive;
@@ -184,7 +249,35 @@ async fn remove_dry_run(
 
 #[cfg(test)]
 mod tests {
-    use super::{remove, validate_removal_mode};
+    use super::remove;
+    #[cfg(any(not(feature = "arch"), debug_assertions))]
+    use super::validate_removal_mode;
+
+    #[cfg(feature = "debian")]
+    #[test]
+    fn only_debian_removes_architecture_qualified_targets_without_pins() {
+        use crate::package_managers::Backend;
+
+        let targets = ["libfoo:amd64".to_owned()];
+        assert!(super::validate_removal_targets(&targets, Some(Backend::Debian)).is_ok());
+        for backend in [
+            Backend::Arch,
+            Backend::Fedora,
+            Backend::MacOS,
+            Backend::Mock,
+        ] {
+            assert!(super::validate_removal_targets(&targets, Some(backend)).is_err());
+        }
+        for invalid in [
+            "libfoo:amd64=1",
+            "libfoo=1",
+            "libfoo:",
+            "libfoo:amd64:arm64",
+        ] {
+            let result = super::validate_removal_targets(&[invalid.into()], Some(Backend::Debian));
+            assert!(result.is_err(), "{invalid}");
+        }
+    }
 
     #[tokio::test]
     async fn removal_targets_are_validated_before_backend_dispatch() {
@@ -196,26 +289,78 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "arch")]
+    #[cfg(debug_assertions)]
     #[test]
-    fn arch_accepts_explicit_and_recursive_removal_modes() {
+    fn repeated_removal_target_records_one_change() -> anyhow::Result<()> {
         const NAME: &str =
-            "cli::packages::remove::tests::arch_accepts_explicit_and_recursive_removal_modes";
+            "cli::packages::remove::tests::repeated_removal_target_records_one_change";
+        if crate::core::testing::run_isolated_test(NAME) {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
+                ("OMG_DATA_DIR", Some(fixture.path().as_os_str())),
+                ("OMG_CONFIG_DIR", Some(fixture.path().as_os_str())),
+            ],
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        assert_eq!(
+                            crate::package_managers::resolve_backend()?,
+                            crate::package_managers::Backend::Mock
+                        );
+                        let manager = crate::package_managers::get_package_manager()?;
+                        manager.install(&["git".to_owned()]).await?;
+                        remove(&["git".to_owned(), "git".to_owned()], false, true, false).await?;
+                        assert!(!manager.is_installed("git").await?);
+                        let history = crate::core::history::HistoryManager::load_existing()?;
+                        assert_eq!(history.len(), 1);
+                        assert_eq!(history[0].changes.len(), 1);
+                        assert_eq!(history[0].changes[0].name, "git");
+                        Ok(())
+                    })
+            },
+        )
+    }
+
+    #[cfg(all(feature = "arch", debug_assertions))]
+    #[test]
+    fn only_arch_allows_recursive_mock_removal() {
+        const NAME: &str = "cli::packages::remove::tests::only_arch_allows_recursive_mock_removal";
         if crate::core::testing::run_isolated_test(NAME) {
             return;
         }
-        temp_env::with_vars(
-            [("OMG_TEST_MODE", None::<&str>), ("OMG_TEST_DISTRO", None)],
-            || {
-                assert_eq!(
-                    crate::core::env::distro::detect_distro(),
-                    crate::core::env::distro::Distro::Arch,
-                    "this test requires a native Arch host"
-                );
-                validate_removal_mode(false).unwrap();
-                validate_removal_mode(true).unwrap();
-            },
-        );
+        for distro in ["arch", "debian", "ubuntu", "fedora", "macos"] {
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", Some("1")),
+                    ("OMG_TEST_DISTRO", Some(distro)),
+                ],
+                || {
+                    assert_eq!(
+                        crate::package_managers::resolve_backend().unwrap(),
+                        crate::package_managers::Backend::Mock
+                    );
+                    validate_removal_mode(false).unwrap();
+                    if distro == "arch" {
+                        validate_removal_mode(true).unwrap();
+                    } else {
+                        let error = validate_removal_mode(true).unwrap_err();
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("Recursive removal is not supported"),
+                            "{distro}: {error}"
+                        );
+                    }
+                },
+            );
+        }
     }
 
     #[cfg(not(feature = "arch"))]

@@ -31,15 +31,27 @@ pub struct GeneratedDockerfile {
 
 /// Entries that keep untracked credentials and repository internals out of
 /// the build context of a generated dev-container image.
+///
+/// Includes recursive `**/` Docker `.dockerignore` patterns so nested
+/// directories (e.g. `services/api/.env`, `certs/server.key`, `sub/.omg/`)
+/// are excluded alongside root-level matches.
 const DOCKERIGNORE_ENTRIES: &[&str] = &[
     ".git",
+    "**/.git",
     ".env",
+    "**/.env",
     ".env.*",
+    "**/.env.*",
     "!.env.example",
+    "!**/.env.example",
     "*.pem",
+    "**/*.pem",
     "*.key",
+    "**/*.key",
     "id_rsa*",
+    "**/id_rsa*",
     ".omg/",
+    "**/.omg/",
 ];
 
 const DOCKERIGNORE_MARKER: &str = "# added by omg container init";
@@ -95,7 +107,8 @@ pub(crate) fn normalized_base_image(image: &str) -> &str {
     if crate::core::security::validate_image_ref(image).is_ok() {
         image
     } else {
-        tracing::warn!("Refusing unsafe base image {image:?}; falling back to ubuntu:24.04");
+        let safe_image = crate::cli::style::sanitize_terminal_text(image);
+        tracing::warn!("Refusing unsafe base image {safe_image:?}; falling back to ubuntu:24.04");
         "ubuntu:24.04"
     }
 }
@@ -196,8 +209,21 @@ fn runtime_system_package(base_image: &str, runtime: &str, version: &str) -> Opt
 
 /// Append the distribution-appropriate package-install command for `package`
 /// to a generated Dockerfile. Emits a warning comment for unknown base-image
-/// families instead of guessing a package manager.
+/// families instead of guessing a package manager, and fails closed if
+/// `package` does not pass strict package-name validation.
 fn push_package_install(dockerfile: &mut String, base_image: &str, package: &str) {
+    if let Err(error) = crate::core::security::validate_package_name(package) {
+        tracing::warn!(
+            package = %crate::cli::style::sanitize_terminal_text(package),
+            %error,
+            "Refusing unsafe system package name in generated Dockerfile"
+        );
+        let _ = writeln!(
+            dockerfile,
+            "RUN printf '%s\\n' 'OMG refused unsafe package name' >&2; exit 1\n"
+        );
+        return;
+    }
     let _ = writeln!(dockerfile, "# Install {package}");
     match image_family(base_image) {
         ImageFamily::Debian => {
@@ -252,6 +278,10 @@ fn runtime_version_check(runtime: &str, version: &str) -> Result<Option<String>>
     anyhow::ensure!(
         runtime != "rust" || version != "system",
         "Rust container system requests are unsupported; choose an explicit toolchain or a custom Dockerfile"
+    );
+    anyhow::ensure!(
+        runtime != "bun" || version != "system",
+        "Bun container system requests are unsupported; choose an explicit version or a custom Dockerfile"
     );
     if version.is_empty() || version == "system" || runtime == "rust" {
         return Ok(None);
@@ -388,19 +418,25 @@ pub(super) fn generate_dockerfile(
                     .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             })
             .unwrap_or(version);
-        let version = if version.is_empty() {
-            String::new()
-        } else if let Err(error) = crate::core::security::validate_runtime_version(version) {
+        let version = if !version.is_empty()
+            && let Err(error) = crate::core::security::validate_runtime_version(version)
+        {
             runtime_errors.push(format!(
                 "{runtime}: unsupported version request {version:?}: {error}; use a numeric pin or system"
             ));
             push_runtime_request_failure(&mut dockerfile, runtime);
-            String::new()
+            ""
         } else {
-            version.to_string()
+            version
         };
-        let version = version.as_str();
-        if version == "system" && !push_package_install_supported(base_image) {
+        let system_package = if version == "system" || !is_debian_base(base_image) {
+            runtime_system_package(base_image, runtime, version)
+        } else {
+            None
+        };
+        if (version == "system" || system_package.is_some())
+            && !push_package_install_supported(base_image)
+        {
             runtime_errors.push(format!(
                 "{runtime}: no system package installer for base image {base_image}"
             ));
@@ -415,14 +451,22 @@ pub(super) fn generate_dockerfile(
                 continue;
             }
         };
-        if version == "system"
-            && let Some(package) = runtime_system_package(base_image, runtime, version)
-        {
-            let _ = writeln!(
-                dockerfile,
-                "# {runtime}: distribution default (no version pin)"
-            );
+        if let Some(package) = system_package {
+            if version == "system" {
+                let _ = writeln!(
+                    dockerfile,
+                    "# {runtime}: distribution default (no version pin)"
+                );
+            } else {
+                let _ = writeln!(
+                    dockerfile,
+                    "# {runtime}: distribution default; required version {version}"
+                );
+            }
             push_package_install(&mut dockerfile, base_image, &package);
+            if let Some(check) = &version_check {
+                let _ = writeln!(dockerfile, "{check}\n");
+            }
             continue;
         }
         if *runtime == "go" && !is_debian_base(base_image) {
@@ -431,19 +475,6 @@ pub(super) fn generate_dockerfile(
                     .to_string(),
             );
             push_runtime_request_failure(&mut dockerfile, runtime);
-            continue;
-        }
-        if !is_debian_base(base_image)
-            && let Some(package) = runtime_system_package(base_image, runtime, version)
-        {
-            let _ = writeln!(
-                dockerfile,
-                "# {runtime}: distribution default; required version {version}"
-            );
-            push_package_install(&mut dockerfile, base_image, &package);
-            if let Some(check) = &version_check {
-                let _ = writeln!(dockerfile, "{check}\n");
-            }
             continue;
         }
         match *runtime {
@@ -468,7 +499,7 @@ pub(super) fn generate_dockerfile(
                 }
                 let _ = writeln!(
                     dockerfile,
-                    "RUN curl -fsSL -o /tmp/nodesource-setup.sh {setup_url} \\"
+                    "RUN curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /tmp/nodesource-setup.sh {setup_url} \\"
                 );
                 if let Some(line) = digest_check {
                     let _ = writeln!(dockerfile, "{line}");
@@ -510,7 +541,7 @@ pub(super) fn generate_dockerfile(
                 }
                 let _ = writeln!(
                     dockerfile,
-                    "RUN curl --proto '=https' --tlsv1.2 -sSf -o /tmp/omg-rustup-init.sh \\"
+                    "RUN curl --proto '=https' --proto-redir '=https' --tlsv1.2 -sSf -o /tmp/omg-rustup-init.sh \\"
                 );
                 let _ = writeln!(dockerfile, "    {RUSTUP_INIT_URL} \\");
                 if let Some(line) = digest_check {
@@ -528,7 +559,7 @@ pub(super) fn generate_dockerfile(
                 // The tarball URL embeds the version, so it must be a real
                 // release number, never empty or "latest".
                 // https://go.dev/doc/install
-                let go_ver = if version.is_empty() || version == "latest" {
+                let go_ver = if version.is_empty() {
                     "1.22.0"
                 } else {
                     version
@@ -548,7 +579,7 @@ pub(super) fn generate_dockerfile(
                 }
                 let _ = writeln!(
                     dockerfile,
-                    "RUN curl -fsSL -o /tmp/omg-go.tar.gz {go_url} \\"
+                    "RUN curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /tmp/omg-go.tar.gz {go_url} \\"
                 );
                 if let Some(line) = digest_check {
                     let _ = writeln!(dockerfile, "{line}");
@@ -572,18 +603,18 @@ pub(super) fn generate_dockerfile(
                 }
                 let _ = writeln!(
                     dockerfile,
-                    "RUN curl -fsSL -o /tmp/omg-bun-install.sh {BUN_INSTALL_URL} \\"
+                    "RUN curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /tmp/omg-bun-install.sh {BUN_INSTALL_URL} \\"
                 );
                 if let Some(line) = digest_check {
                     let _ = writeln!(dockerfile, "{line}");
                 }
-                if !version.is_empty() && version != "latest" && version != "system" {
+                if version.is_empty() {
+                    dockerfile.push_str("    && bash /tmp/omg-bun-install.sh \\\n");
+                } else {
                     let _ = writeln!(
                         dockerfile,
                         "    && bash /tmp/omg-bun-install.sh \"bun-v{version}\" \\"
                     );
-                } else {
-                    dockerfile.push_str("    && bash /tmp/omg-bun-install.sh \\\n");
                 }
                 dockerfile.push_str("    && rm -f /tmp/omg-bun-install.sh\n");
                 dockerfile.push_str("ENV PATH=$PATH:/root/.bun/bin\n\n");
@@ -644,5 +675,33 @@ pub(super) fn generate_dockerfile(
         content: dockerfile,
         unpinned_urls,
         runtime_errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_package_install_rejects_malformed_package_names() {
+        for bad in [
+            "curl; id",
+            "pkg && whoami",
+            "$(reboot)",
+            "pkg\nRUN evil",
+            "-flag",
+            "",
+        ] {
+            let mut out = String::new();
+            push_package_install(&mut out, "ubuntu:24.04", bad);
+            assert!(
+                out.contains("exit 1") && !out.contains("apt-get install"),
+                "unsafe package {bad:?} must not interpolate into RUN: {out}"
+            );
+        }
+
+        let mut ok = String::new();
+        push_package_install(&mut ok, "ubuntu:24.04", "nodejs");
+        assert!(ok.contains("apt-get install -y nodejs"));
     }
 }

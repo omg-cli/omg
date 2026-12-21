@@ -1,11 +1,4 @@
-//! Native Bun runtime manager - PURE RUST
-//!
 //! Downloads and manages Bun versions from GitHub.
-//!
-//! Features:
-//! - Fast JavaScript/TypeScript runtime
-//! - Pre-built binaries from GitHub releases
-//! - Version aliasing (latest)
 
 use crate::core::http::BoundedResponseExt;
 use anyhow::{Context, Result};
@@ -15,9 +8,10 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use super::common::extract_zip;
 use super::common::{
-    GITHUB_USER_AGENT, GithubRelease, activate_version, begin_download, begin_staged_install,
-    complete_staged_install, download_with_progress, normalize_version, parse_sha256_digest,
-    print_already_installed, print_installed, print_using, version_cmp,
+    GITHUB_USER_AGENT, GithubRelease, activate_version_with_lease, begin_download,
+    begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
+    normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
+    resolve_partial_version, version_cmp,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -47,21 +41,13 @@ impl BunManager {
         }
     }
 
-    /// List available Bun versions from GitHub releases
+    /// List available Bun versions from GitHub releases.
+    /// Requests the GitHub REST API maximum (`per_page=100`) so frequent canary
+    /// prereleases do not crowd out stable releases on the first page.
     pub async fn list_available(&self) -> Result<Vec<BunVersion>> {
-        let releases: Vec<GithubRelease> = self
-            .client
-            .get(format!("{BUN_API_URL}?per_page=20"))
-            .header("User-Agent", GITHUB_USER_AGENT)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
+        let releases = fetch_github_releases(self.client, BUN_API_URL, 100, 1, |_| false)
             .await
-            .context("Failed to fetch Bun releases from GitHub")?
-            .error_for_status()
-            .context("Bun releases request failed")?
-            .bounded_json()
-            .await
-            .context("Failed to parse Bun release data")?;
+            .context("Failed to fetch Bun releases from GitHub")?;
 
         Ok(parse_bun_versions(releases))
     }
@@ -77,7 +63,6 @@ impl BunManager {
         }
     }
 
-    /// Install Bun - PURE RUST, NO SUBPROCESS
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = self.resolve_alias(version).await?;
         let version = self.resolve_requested_version(&version).await?;
@@ -132,7 +117,7 @@ impl BunManager {
     }
 
     fn publish_install(&self, staging: &tempfile::TempDir, version: &str) -> Result<()> {
-        super::common::require_regular_file(&staging.path().join("bun"))?;
+        require_bun_launcher(&staging.path().join("bun"))?;
         let _admission = self.security.prepare_staged(
             "bun",
             version,
@@ -152,11 +137,10 @@ impl BunManager {
         if !crate::runtimes::common::is_partial_version(version) {
             return Ok(version.to_owned());
         }
-        let available = self.list_available().await?;
-        Ok(crate::runtimes::resolve_version_request(
-            &available_version_names(&available),
-            version,
-        ))
+        let releases = fetch_github_releases(self.client, BUN_API_URL, 100, 3, |_| false).await?;
+        let available = parse_bun_versions(releases);
+        resolve_partial_version(&available_version_names(&available), version)
+            .with_context(|| format!("No matching stable Bun release found for {version}"))
     }
 
     async fn fetch_checksum(&self, version: &str, filename: &str) -> Result<String> {
@@ -174,6 +158,14 @@ impl BunManager {
             .await
             .context("Failed to parse Bun release metadata")?;
 
+        Self::release_checksum(&release, version, filename)
+    }
+
+    fn release_checksum(release: &GithubRelease, version: &str, filename: &str) -> Result<String> {
+        anyhow::ensure!(
+            release.tag_name == format!("bun-v{version}"),
+            "Bun release metadata does not match the requested version"
+        );
         let asset = release
             .assets
             .iter()
@@ -189,14 +181,16 @@ impl BunManager {
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
-        super::common::require_regular_file(&self.versions_dir.join(&version).join("bun"))?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        let version_dir = self.versions_dir.join(&version);
+        require_bun_launcher(&version_dir.join("bun"))?;
         let admission = self.security.installed(
             "bun",
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
-        activate_version(&self.versions_dir, &version, Path::new("bun"))?;
+        admission.verify(&version_dir)?;
+        activate_version_with_lease(&self.versions_dir, &version, Path::new("bun"), &lease)?;
         print_using("Bun", &version, &self.versions_dir.join("current"));
         Ok(())
     }
@@ -208,7 +202,24 @@ impl BunManager {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
+fn require_bun_launcher(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("Cannot inspect Bun launcher {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "Bun launcher must be a nonempty regular file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o111 != 0,
+            "Bun launcher is not executable"
+        );
+    }
+    Ok(())
+}
+
 crate::runtimes::common::impl_runtime_common!(BunManager);
 
 /// Parse GitHub releases into deterministic newest-first Bun versions.
@@ -216,16 +227,16 @@ fn parse_bun_versions(releases: Vec<GithubRelease>) -> Vec<BunVersion> {
     let mut versions: Vec<BunVersion> = releases
         .into_iter()
         .filter_map(|r| {
-            // Tags are like "bun-v1.0.0"
             let version = r
                 .tag_name
                 .strip_prefix("bun-v")
                 .or_else(|| r.tag_name.strip_prefix('v'))
                 .unwrap_or(&r.tag_name);
 
-            (!version.is_empty()).then(|| BunVersion {
+            let parsed = semver::Version::parse(version).ok()?;
+            Some(BunVersion {
                 version: version.to_owned(),
-                prerelease: r.prerelease,
+                prerelease: r.prerelease || !parsed.pre.is_empty(),
             })
         })
         .collect();
@@ -368,6 +379,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn bun_refuses_empty_and_non_executable_launchers() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let launcher = directory.path().join("bun");
+        fs::write(&launcher, b"")?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+        assert!(require_bun_launcher(&launcher).is_err());
+        fs::write(&launcher, b"nonempty fixture")?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o644))?;
+        assert!(require_bun_launcher(&launcher).is_err());
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+        require_bun_launcher(&launcher)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_bun_manager_new() -> Result<()> {
         #[cfg(not(debug_assertions))]
         if crate::core::is_root() {
@@ -457,6 +486,18 @@ mod tests {
     }
 
     #[test]
+    fn bun_checksum_requires_the_requested_release() {
+        let mut metadata = release("bun-v1.2.3", false);
+        metadata.assets.push(super::super::common::GithubAsset {
+            name: "bun.zip".to_owned(),
+            browser_download_url: None,
+            digest: Some(format!("sha256:{}", "a".repeat(64))),
+        });
+        assert!(BunManager::release_checksum(&metadata, "1.2.3", "bun.zip").is_ok());
+        assert!(BunManager::release_checksum(&metadata, "1.2.4", "bun.zip").is_err());
+    }
+
+    #[test]
     fn bun_versions_are_sorted_newest_first() {
         let versions = parse_bun_versions(vec![
             release("bun-v1.1.5", false),
@@ -472,11 +513,14 @@ mod tests {
     #[test]
     fn latest_alias_never_picks_a_prerelease() {
         let versions = parse_bun_versions(vec![
+            release("canary-999", false),
+            release("bun-v1.3.0-rc.1", false),
             release("bun-v1.2.0", true),
             release("bun-v1.1.5", false),
             release("bun-v1.0.0", false),
         ]);
 
+        assert_eq!(available_version_names(&versions), ["1.1.5", "1.0.0"]);
         assert_eq!(pick_latest_stable(versions), Some("1.1.5".to_string()));
         assert_eq!(pick_latest_stable(Vec::new()), None);
         assert_eq!(pick_latest_stable(vec![ver("1.2.0-rc.1", true)]), None);
@@ -540,7 +584,23 @@ mod tests {
         std::os::unix::fs::symlink("1.0.0", fixture.versions.join("current"))
             .expect("restore prior selection");
         fixture.corrupt_identity("1.4.0");
-        assert!(manager.use_version("1.4.0").is_err());
+        let lease = super::super::common::try_lock_runtime_use(&fixture.versions)
+            .expect("hold the selected runtime in use");
+        let busy = manager
+            .install("1.4.0")
+            .await
+            .expect_err("active use must block review");
+        assert!(busy.to_string().contains("active use"), "{busy:#}");
+        fixture.assert_previous();
+        drop(lease);
+        let error = manager
+            .install("1.4.0")
+            .await
+            .expect_err("reject invalid installed identity");
+        assert!(
+            format!("{error:#}").contains("Invalid runtime publisher identity"),
+            "{error:#}"
+        );
         fixture.assert_previous();
     }
 }

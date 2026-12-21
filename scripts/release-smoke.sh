@@ -282,16 +282,13 @@ validate_checksum() {
   local archive_path=$1 sidecar_path=$2 archive_name=$3
   [[ -f "$archive_path" && ! -L "$archive_path" ]] || return 1
   [[ -f "$sidecar_path" && ! -L "$sidecar_path" ]] || return 1
-  local checksum_lines=() line
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    checksum_lines+=("$line")
-  done < "$sidecar_path"
-  [[ ${#checksum_lines[@]} -eq 1 ]] || return 1
-  local sidecar_digest sidecar_filename sidecar_extra
-  read -r sidecar_digest sidecar_filename sidecar_extra <<< "${checksum_lines[0]}"
-  [[ -z "${sidecar_extra:-}" ]] || return 1
+  # Match collect-release-artifacts.sh, including the binary-mode marker.
+  local line='' sidecar_digest
+  if IFS= read -r -d '' line < "$sidecar_path"; then return 1; fi
+  line=${line%$'\n'}
+  sidecar_digest=${line:0:64}
   [[ "$sidecar_digest" =~ ^[0-9a-f]{64}$ ]] || return 1
-  [[ "$sidecar_filename" == "$archive_name" ]] || return 1
+  [[ "$line" == "$sidecar_digest  $archive_name" || "$line" == "$sidecar_digest *$archive_name" ]] || return 1
   # sha256sum (coreutils) or shasum -a 256 (macOS); selected once at startup.
   local actual
   if [[ "$(basename "$SHA256_BIN")" == "shasum" ]]; then
@@ -643,11 +640,12 @@ prepare_package_cache_image() {
   printf 'FROM %s\n' "$distro_image" > "$recipe" || return 1
   case "$distro" in
     fedora)
-      build_timeout=180
+      build_timeout=300
       cat >> "$recipe" <<'DOCKERFILE' || return 1
 RUN dnf config-manager setopt '*.skip_if_unavailable=False'
-RUN dnf install -y --setopt=install_weak_deps=False python3
-RUN dnf makecache --refresh
+RUN dnf install -y --setopt=install_weak_deps=False --setopt=retries=3 --setopt=timeout=30 python3
+RUN dnf makecache --refresh --setopt=retries=3 --setopt=timeout=30 \
+ || (sleep 5 && dnf makecache --refresh --setopt=retries=3 --setopt=timeout=30)
 DOCKERFILE
       ;;
     debian)

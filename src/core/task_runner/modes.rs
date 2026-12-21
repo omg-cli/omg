@@ -31,9 +31,24 @@ pub(super) fn is_ignored_watch_path(path: &Path) -> bool {
     })
 }
 
-fn is_ignored_watch_path_relative(project_root: &Path, path: &Path) -> bool {
-    let relative = path.strip_prefix(project_root).unwrap_or(path);
-    is_ignored_watch_path(relative)
+pub(super) fn should_rerun(project_root: &Path, event: &notify::Event) -> bool {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+
+    if event.need_rescan() {
+        return true;
+    }
+    // inotify reports opens from the task itself, even for read-only inputs.
+    if let EventKind::Access(access) = event.kind
+        && access != AccessKind::Close(AccessMode::Write)
+    {
+        return false;
+    }
+    // A rename across the ignored directory boundary still affects sources.
+    event.paths.is_empty()
+        || event
+            .paths
+            .iter()
+            .any(|path| !is_ignored_watch_path(path.strip_prefix(project_root).unwrap_or(path)))
 }
 
 /// Run a task in watch mode - re-run on file changes
@@ -56,30 +71,17 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
         style::package(task_name)
     );
 
-    // Initial run; surface failures in watch mode instead of discarding them.
-    if let Err(error) = run_task(task_name, extra_args) {
-        eprintln!("{} Task failed: {error}", style::caution("!"));
-    }
-
     // Set up file watcher. Events under build-artifact/VCS directories relative
     // to the project root are dropped, and notifications coalesce into a single
     // pending trigger so slow jobs cannot accumulate unbounded event queues.
     let (tx, rx) = sync_channel::<()>(1);
     let mut watcher = RecommendedWatcher::new(
-        move |res: std::result::Result<notify::Event, notify::Error>| {
-            if let Ok(event) = res {
-                // Mixed-path events (for example a rename from source into an
-                // output directory) still matter when any path is outside the
-                // ignored trees.
-                let ignored = !event.paths.is_empty()
-                    && event
-                        .paths
-                        .iter()
-                        .all(|path| is_ignored_watch_path_relative(&watch_root, path));
-                if !ignored {
-                    let _ = tx.try_send(());
-                }
+        move |res: std::result::Result<notify::Event, notify::Error>| match res {
+            Ok(event) if should_rerun(&watch_root, &event) => {
+                let _ = tx.try_send(());
             }
+            Ok(_) => {}
+            Err(error) => eprintln!("{} Watch error: {error}", style::caution("!")),
         },
         Config::default().with_poll_interval(Duration::from_millis(500)),
     )?;
@@ -112,6 +114,10 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
             })?;
     }
 
+    // Subscribe first so edits during the initial run queue a follow-up.
+    if let Err(error) = run_task(task_name, extra_args) {
+        eprintln!("{} Task failed: {error}", style::caution("!"));
+    }
     println!("  {} Watching for changes...\n", style::dim("→"));
 
     process_watch_events(&rx, Duration::from_millis(300), || {
@@ -155,19 +161,15 @@ fn rerun_task_in_watch(task_name: &str, extra_args: &[String]) {
 }
 
 pub(super) fn parse_parallel_task_names(tasks: &str) -> Result<Vec<String>> {
-    let task_names = tasks
-        .split(',')
-        .map(str::trim)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    if task_names.iter().any(String::is_empty) {
-        anyhow::bail!("Parallel task names must not be empty");
+    let count = tasks.split(',').count();
+    if count > MAX_PARALLEL_TASKS {
+        anyhow::bail!("At most {MAX_PARALLEL_TASKS} parallel tasks are allowed (received {count})");
     }
-    if task_names.len() > MAX_PARALLEL_TASKS {
-        anyhow::bail!(
-            "At most {MAX_PARALLEL_TASKS} parallel tasks are allowed (received {})",
-            task_names.len()
-        );
+    let mut task_names = Vec::with_capacity(count);
+    for name in tasks.split(',').map(str::trim) {
+        anyhow::ensure!(!name.is_empty(), "Parallel task names must not be empty");
+        validate_task_name(name)?;
+        task_names.push(name.to_owned());
     }
     Ok(task_names)
 }

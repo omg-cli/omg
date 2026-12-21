@@ -172,10 +172,103 @@ use alpm_types::Version as AlpmVersion;
 #[cfg(feature = "arch")]
 use std::str::FromStr;
 
-/// Version type - uses `alpm_types::Version` on Arch, a dpkg-style ordered
-/// newtype everywhere else.
-#[cfg(feature = "arch")]
+#[cfg(all(feature = "arch", not(feature = "fedora")))]
 pub type Version = AlpmVersion;
+
+/// RPM releases can contain text that is invalid in an ALPM pkgrel.
+#[cfg(all(feature = "arch", feature = "fedora"))]
+#[derive(Debug, Clone, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Version {
+    Arch(AlpmVersion),
+    Rpm(String),
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Arch(a), Self::Arch(b)) => a == b,
+            (Self::Rpm(a), Self::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b).is_eq(),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+impl From<alpm_types::FullVersion> for Version {
+    fn from(value: alpm_types::FullVersion) -> Self {
+        Self::Arch(value.into())
+    }
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+impl FromStr for Version {
+    type Err = <AlpmVersion as FromStr>::Err;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        AlpmVersion::from_str(raw).map(Self::Arch)
+    }
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Arch(version) => std::fmt::Display::fmt(version, f),
+            Self::Rpm(version) => f.write_str(version),
+        }
+    }
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+impl std::hash::Hash for Version {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Arch(version) => {
+                0_u8.hash(state);
+                version.hash(state);
+            }
+            Self::Rpm(version) => {
+                1_u8.hash(state);
+                super::dnf::rpm::evr::hash_value(version, state);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+fn cmp_alpm_total(a: &AlpmVersion, b: &AlpmVersion) -> std::cmp::Ordering {
+    a.epoch
+        .cmp(&b.epoch)
+        .then_with(|| alpm::vercmp(a.pkgver.as_ref(), b.pkgver.as_ref()))
+        .then_with(|| a.pkgver.as_ref().cmp(b.pkgver.as_ref()))
+        .then_with(|| a.pkgrel.cmp(&b.pkgrel))
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(all(feature = "arch", feature = "fedora"))]
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Arch(a), Self::Arch(b)) => cmp_alpm_total(a, b),
+            (Self::Rpm(a), Self::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b),
+            (Self::Arch(_), Self::Rpm(_)) => std::cmp::Ordering::Less,
+            (Self::Rpm(_), Self::Arch(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+#[cfg(feature = "fedora")]
+pub(crate) fn rpm_version(raw: &str) -> Version {
+    Version::Rpm(raw.to_owned())
+}
 
 /// Ordered version for non-Arch backends (homebrew, debian-pure).
 ///
@@ -247,9 +340,12 @@ mod debian_version {
     /// dependency constraint resolution. Numeric runs are compared as strings,
     /// so repository-controlled versions cannot overflow an integer parser.
     pub(crate) fn compare_deb_versions(a: &str, b: &str) -> std::cmp::Ordering {
+        if a == b {
+            return std::cmp::Ordering::Equal;
+        }
         let (epoch_a, rest_a) = split_deb_epoch(a);
         let (epoch_b, rest_b) = split_deb_epoch(b);
-        match epoch_a.cmp(&epoch_b) {
+        match compare_deb_numeric_strings(epoch_a, epoch_b) {
             std::cmp::Ordering::Equal => {}
             other => return other,
         }
@@ -267,7 +363,7 @@ mod debian_version {
         use std::hash::Hash;
 
         let (epoch, rest) = split_deb_epoch(version);
-        epoch.hash(state);
+        epoch.trim_start_matches('0').hash(state);
         let parts: [&str; 2] = split_deb_revision(rest).into();
         for mut part in parts {
             while !part.is_empty() {
@@ -288,10 +384,15 @@ mod debian_version {
         }
     }
 
-    fn split_deb_epoch(version: &str) -> (u64, &str) {
+    fn split_deb_epoch(version: &str) -> (&str, &str) {
         match version.split_once(':') {
-            Some((epoch, rest)) => (epoch.parse().unwrap_or(0), rest),
-            None => (0, version),
+            Some((epoch, rest))
+                if !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                (epoch, rest)
+            }
+            Some((_, rest)) => ("0", rest),
+            None => ("0", version),
         }
     }
 
@@ -324,13 +425,17 @@ mod debian_version {
 
     fn split_at_deb_digit(value: &str) -> (&str, &str) {
         value
-            .find(|character: char| character.is_ascii_digit())
+            .as_bytes()
+            .iter()
+            .position(u8::is_ascii_digit)
             .map_or((value, ""), |index| value.split_at(index))
     }
 
     fn split_at_deb_non_digit(value: &str) -> (&str, &str) {
         value
-            .find(|character: char| !character.is_ascii_digit())
+            .as_bytes()
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
             .map_or((value, ""), |index| value.split_at(index))
     }
 
@@ -341,26 +446,29 @@ mod debian_version {
     }
 
     fn compare_deb_non_digits(a: &str, b: &str) -> std::cmp::Ordering {
-        let mut a = a.chars();
-        let mut b = b.chars();
+        if a == b {
+            return std::cmp::Ordering::Equal;
+        }
+        let mut a = a.as_bytes().iter().copied();
+        let mut b = b.as_bytes().iter().copied();
         loop {
             match (a.next(), b.next()) {
                 (None, None) => return std::cmp::Ordering::Equal,
-                (Some(character), None) => {
-                    return if character == '~' {
+                (Some(byte), None) => {
+                    return if byte == b'~' {
                         std::cmp::Ordering::Less
                     } else {
                         std::cmp::Ordering::Greater
                     };
                 }
-                (None, Some(character)) => {
-                    return if character == '~' {
+                (None, Some(byte)) => {
+                    return if byte == b'~' {
                         std::cmp::Ordering::Greater
                     } else {
                         std::cmp::Ordering::Less
                     };
                 }
-                (Some(a), Some(b)) => match deb_character_order(a).cmp(&deb_character_order(b)) {
+                (Some(a), Some(b)) => match deb_byte_order(a).cmp(&deb_byte_order(b)) {
                     std::cmp::Ordering::Equal => {}
                     other => return other,
                 },
@@ -368,11 +476,11 @@ mod debian_version {
         }
     }
 
-    fn deb_character_order(character: char) -> i64 {
-        match character {
-            '~' => -1,
-            character if character.is_ascii_alphabetic() => i64::from(u32::from(character)),
-            character => i64::from(u32::from(character)) + 256,
+    fn deb_byte_order(byte: u8) -> i16 {
+        match byte {
+            b'~' => -1,
+            byte if byte.is_ascii_alphabetic() => i16::from(byte),
+            byte => i16::from(byte) + 256,
         }
     }
 }
@@ -385,8 +493,108 @@ mod debian_version {
 ))]
 pub(crate) use debian_version::compare_deb_versions;
 
-#[cfg(not(feature = "arch"))]
+#[cfg(all(not(feature = "arch"), not(feature = "fedora")))]
 pub type Version = DebVersion;
+
+/// Backend-aware ordered version on Fedora builds without Arch ALPM.
+/// RPM versions compare using RPM EVR semantics (`^`, missing release, epoch),
+/// while generic/Debian versions retain dpkg ordering.
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+#[derive(Debug, Clone, Eq)]
+pub enum Version {
+    Deb(DebVersion),
+    Rpm(String),
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl Version {
+    #[must_use]
+    pub fn new(s: impl Into<String>) -> Self {
+        Self::Deb(DebVersion::new(s))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Deb(version) => version.as_str(),
+            Self::Rpm(version) => version.as_str(),
+        }
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Deb(a), Self::Deb(b)) => a == b,
+            (Self::Rpm(a), Self::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b).is_eq(),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl std::hash::Hash for Version {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Deb(version) => {
+                0_u8.hash(state);
+                version.hash(state);
+            }
+            Self::Rpm(version) => {
+                1_u8.hash(state);
+                super::dnf::rpm::evr::hash_value(version, state);
+            }
+        }
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Deb(a), Self::Deb(b)) => a.cmp(b),
+            (Self::Rpm(a), Self::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b),
+            (Self::Deb(_), Self::Rpm(_)) => std::cmp::Ordering::Less,
+            (Self::Rpm(_), Self::Deb(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl serde::Serialize for Version {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl<'de> serde::Deserialize<'de> for Version {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
+#[cfg(all(not(feature = "arch"), feature = "fedora"))]
+impl VersionDisplay for Version {
+    fn version_string(&self) -> String {
+        self.as_str().to_owned()
+    }
+}
 
 /// Uniform borrowed rendering for the backend-dependent [`Version`] type.
 pub(crate) trait VersionDisplay {
@@ -394,7 +602,7 @@ pub(crate) trait VersionDisplay {
 }
 
 #[cfg(feature = "arch")]
-impl VersionDisplay for AlpmVersion {
+impl VersionDisplay for Version {
     #[allow(
         clippy::implicit_clone,
         reason = "alpm-types Display consumes self; centralize the required clone"
@@ -433,7 +641,7 @@ pub fn parse_version(s: &str) -> Option<Version> {
     if s.as_bytes().contains(&0) {
         return None;
     }
-    AlpmVersion::from_str(s).ok()
+    Version::from_str(s).ok()
 }
 
 /// Strictly parse a version string - infallible on non-Arch backends.
@@ -497,10 +705,10 @@ pub(crate) fn provision_satisfies(dependency: &str, provision: &str) -> bool {
 #[cfg(feature = "arch")]
 pub(crate) fn dependency_version_satisfies(dependency: &str, candidate: &str) -> bool {
     use alpm_types::{PackageRelation, SonameV2};
-    if dependency.as_bytes().contains(&0) {
+    if dependency.as_bytes().contains(&0) || candidate.as_bytes().contains(&0) {
         return false;
     }
-    let Some(candidate) = parse_version(candidate) else {
+    let Ok(candidate) = AlpmVersion::from_str(candidate) else {
         return false;
     };
     let Ok(dependency) = dependency.parse::<PackageRelation>() else {
@@ -518,7 +726,7 @@ fn matches_version_requirement(
     candidate: &AlpmVersion,
 ) -> bool {
     use alpm_types::VersionComparison;
-    let ordering = compare_versions(candidate, &requirement.version);
+    let ordering = compare_alpm_versions(candidate, &requirement.version);
     match requirement.comparison {
         VersionComparison::Equal => ordering.is_eq(),
         VersionComparison::Less => ordering.is_lt(),
@@ -536,6 +744,19 @@ mod tests {
     fn version_display_is_borrowed_and_backend_independent() {
         let version = parse_version("1:2.3.4-5").expect("valid version must parse");
         assert_eq!(version.version_string(), "1:2.3.4-5");
+    }
+
+    #[cfg(all(feature = "arch", feature = "fedora"))]
+    #[test]
+    fn rpm_release_round_trips_without_relaxing_arch_parsing() {
+        let evr = "2:1.0-1.fc44";
+        assert!(parse_version(evr).is_none());
+        for version in [rpm_version(evr), parse_version("1:2.3-4").unwrap()] {
+            let encoded = serde_json::to_string(&version).unwrap();
+            let decoded: Version = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, version);
+        }
+        assert_eq!(rpm_version(evr).version_string(), evr);
     }
 
     #[cfg(feature = "arch")]
@@ -821,6 +1042,121 @@ mod tests {
         assert!(contains_ignore_case("abc", ""));
         assert!(!contains_ignore_case("ab", "abc"));
     }
+
+    #[test]
+    fn debian_epoch_comparison_never_overflows_u64() {
+        assert_eq!(
+            compare_deb_versions("18446744073709551616:1.0", "1:1.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_deb_versions("+1:1.0", "1:1.0"),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[cfg(feature = "fedora")]
+    #[test]
+    fn rpm_version_uses_rpm_caret_ordering_and_agrees_with_eq() {
+        let caret = rpm_version("1.0^git1-1.fc44");
+        let point = rpm_version("1.0.1-1.fc44");
+        assert!(caret < point, "RPM caret snapshot must sort before 1.0.1");
+
+        let zero_epoch = rpm_version("0:1.0-1");
+        let plain = rpm_version("1.0-1");
+        assert_eq!(
+            zero_epoch.partial_cmp(&plain),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert_eq!(zero_epoch, plain);
+    }
+
+    #[cfg(all(feature = "arch", feature = "fedora"))]
+    #[test]
+    fn arch_fedora_version_ord_eq_hash_and_compare_versions_contracts() {
+        use std::cmp::Ordering;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let hash_of = |v: &Version| {
+            let mut hasher = DefaultHasher::new();
+            v.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let arch_zero = parse_version("0:1.0-1").expect("valid arch version");
+        let arch_plain = parse_version("1.0-1").expect("valid arch version");
+        let arch_9 = parse_version("1.9-1").expect("valid arch version");
+        let arch_10 = parse_version("1.10-1").expect("valid arch version");
+        let rpm_caret = rpm_version("1.0^git1-1.fc44");
+        let rpm_point = rpm_version("1.0.1-1.fc44");
+        let rpm_zero = rpm_version("0:1.0-1");
+        let rpm_plain = rpm_version("1.0-1");
+        let rpm_1_2 = rpm_version("1.2-1");
+
+        // compare_versions uses native semantics on matching variants and
+        // discriminant order across variants (never lexicographical cycles).
+        assert_eq!(compare_versions(&arch_zero, &arch_plain), Ordering::Equal);
+        assert_eq!(compare_versions(&arch_9, &arch_10), Ordering::Less);
+        assert_eq!(compare_versions(&rpm_caret, &rpm_point), Ordering::Less);
+        assert_eq!(compare_versions(&rpm_zero, &rpm_plain), Ordering::Equal);
+        assert_eq!(compare_versions(&arch_10, &rpm_1_2), Ordering::Less);
+        assert_eq!(compare_versions(&rpm_1_2, &arch_9), Ordering::Greater);
+
+        // Eq, Ord, PartialOrd, and Hash agree on every pair and are transitive.
+        let samples = [
+            arch_zero, arch_plain, arch_9, arch_10, rpm_caret, rpm_point, rpm_zero, rpm_plain,
+            rpm_1_2,
+        ];
+        for a in &samples {
+            for b in &samples {
+                let ord = a.cmp(b);
+                assert_eq!(a.partial_cmp(b), Some(ord));
+                assert_eq!(a == b, ord.is_eq(), "{a} vs {b}");
+                assert_eq!(b.cmp(a), ord.reverse(), "{b} vs {a}");
+                if a == b {
+                    assert_eq!(hash_of(a), hash_of(b), "equal versions must hash equally");
+                }
+                for c in &samples {
+                    if a <= b && b <= c {
+                        assert!(a <= c, "transitivity failed: {a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "arch"), feature = "fedora"))]
+    #[test]
+    fn deb_fedora_version_ord_eq_hash_contracts() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let hash_of = |v: &Version| {
+            let mut hasher = DefaultHasher::new();
+            v.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let samples = [
+            Version::new("0:1.0-0"),
+            Version::new("1.0"),
+            Version::new("1.10"),
+            rpm_version("0:1.0-1"),
+            rpm_version("1.0-01"),
+            rpm_version("1.0^git1-1.fc44"),
+            rpm_version("1.0.1-1.fc44"),
+        ];
+        for a in &samples {
+            for b in &samples {
+                let ord = a.cmp(b);
+                assert_eq!(a.partial_cmp(b), Some(ord));
+                assert_eq!(a == b, ord.is_eq(), "{a} vs {b}");
+                assert_eq!(b.cmp(a), ord.reverse(), "{b} vs {a}");
+                if a == b {
+                    assert_eq!(hash_of(a), hash_of(b), "equal versions must hash equally");
+                }
+            }
+        }
+    }
 }
 
 /// Returns a default zero version.
@@ -831,7 +1167,7 @@ mod tests {
 pub fn zero_version() -> Version {
     // "0" parsing is trivial - avoids static overhead
     #[expect(clippy::expect_used)]
-    AlpmVersion::from_str("0").expect("0 is always valid")
+    Version::from_str("0").expect("0 is always valid")
 }
 
 /// Returns a default zero version - on non-Arch returns "0".
@@ -857,7 +1193,20 @@ pub fn zero_version() -> Version {
 /// Matching component presence and non-overflowing numeric runs use Rust.
 #[cfg(feature = "arch")]
 #[must_use]
-pub fn compare_versions(a: &AlpmVersion, b: &AlpmVersion) -> std::cmp::Ordering {
+pub fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
+    #[cfg(feature = "fedora")]
+    return match (a, b) {
+        (Version::Arch(a), Version::Arch(b)) => compare_alpm_versions(a, b),
+        (Version::Rpm(a), Version::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b),
+        (Version::Arch(_), Version::Rpm(_)) => std::cmp::Ordering::Less,
+        (Version::Rpm(_), Version::Arch(_)) => std::cmp::Ordering::Greater,
+    };
+    #[cfg(not(feature = "fedora"))]
+    compare_alpm_versions(a, b)
+}
+
+#[cfg(feature = "arch")]
+fn compare_alpm_versions(a: &AlpmVersion, b: &AlpmVersion) -> std::cmp::Ordering {
     if a.epoch.is_some() != b.epoch.is_some()
         || a.pkgrel.is_some() != b.pkgrel.is_some()
         || pkgver_has_overflowing_numeric_segment(a.pkgver.as_ref())

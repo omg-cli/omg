@@ -12,7 +12,6 @@ pub mod alpm_direct;
 pub mod alpm_ops;
 #[cfg(feature = "arch")]
 pub mod alpm_worker;
-// apt module is available with debian feature
 #[cfg(feature = "debian")]
 pub mod apt;
 #[cfg(feature = "arch")]
@@ -66,13 +65,13 @@ fn block_on_live<T: Send>(
     future: impl std::future::Future<Output = anyhow::Result<T>> + Send,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
                     .block_on(future)
-            })
+            })?
             .join()
             .map_err(|_| anyhow::anyhow!("Package backend worker panicked"))?
     })
@@ -92,14 +91,15 @@ fn package_to_sync_package(pkg: crate::core::Package) -> SyncPackage {
 
 #[cfg(feature = "arch")]
 pub fn search_sync(query: &str) -> anyhow::Result<Vec<SyncPackage>> {
-    match resolve_backend()? {
+    let backend = resolve_backend()?;
+    match backend {
         Backend::Mock => {
-            let pm = get_package_manager()?;
+            let pm = manager_for(backend)?;
             let results = futures::executor::block_on(pm.search(query))?;
             Ok(results.into_iter().map(package_to_sync_package).collect())
         }
         Backend::Fedora | Backend::MacOS => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             let results = block_on_live(manager.search(query))?;
             Ok(results.into_iter().map(package_to_sync_package).collect())
         }
@@ -118,13 +118,14 @@ pub fn search_sync(query: &str) -> anyhow::Result<Vec<SyncPackage>> {
 }
 
 pub fn list_explicit_fast() -> anyhow::Result<Vec<String>> {
-    match resolve_backend()? {
+    let backend = resolve_backend()?;
+    match backend {
         Backend::Mock => {
-            let pm = get_package_manager()?;
+            let pm = manager_for(backend)?;
             futures::executor::block_on(pm.list_explicit())
         }
         Backend::Fedora | Backend::MacOS => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             block_on_live(manager.list_explicit())
         }
         Backend::Debian => {
@@ -154,54 +155,50 @@ pub fn list_explicit_fast() -> anyhow::Result<Vec<String>> {
 fn local_packages_from_debian_db() -> anyhow::Result<Vec<LocalPackage>> {
     Ok(debian_db::list_installed_fast()?
         .into_iter()
-        .map(|pkg| LocalPackage {
-            name: pkg.name,
-            version: parse_version_or_zero(&pkg.version),
-            description: pkg.description,
-            install_size: 0,
-            reason: if pkg.is_explicit {
+        .map(|entry| {
+            let reason = if entry.is_explicit {
                 "explicit"
             } else {
                 "dependency"
-            },
-            licenses: Vec::new(),
+            };
+            let pkg = entry.into_package();
+            LocalPackage {
+                name: pkg.name,
+                version: pkg.version,
+                description: pkg.description,
+                install_size: 0,
+                reason,
+                licenses: Vec::new(),
+            }
         })
         .collect())
 }
 
 pub fn list_installed_fast() -> anyhow::Result<Vec<LocalPackage>> {
-    match resolve_backend()? {
-        Backend::Mock => {
-            let manager = get_package_manager()?;
-            futures::executor::block_on(manager.list_installed()).map(|packages| {
-                packages
-                    .into_iter()
-                    .map(|package| LocalPackage {
-                        name: package.name,
-                        version: package.version,
-                        description: package.description,
-                        install_size: 0,
-                        reason: "explicit",
-                        licenses: Vec::new(),
-                    })
-                    .collect()
-            })
-        }
-        Backend::Fedora | Backend::MacOS => {
-            let manager = get_package_manager()?;
-            block_on_live(manager.list_installed()).map(|packages| {
-                packages
-                    .into_iter()
-                    .map(|package| LocalPackage {
-                        name: package.name,
-                        version: package.version,
-                        description: package.description,
-                        install_size: 0,
-                        reason: "unknown",
-                        licenses: Vec::new(),
-                    })
-                    .collect()
-            })
+    let backend = resolve_backend()?;
+    match backend {
+        Backend::Mock | Backend::Fedora | Backend::MacOS => {
+            let manager = manager_for(backend)?;
+            let packages = if backend == Backend::Mock {
+                futures::executor::block_on(manager.list_installed())?
+            } else {
+                block_on_live(manager.list_installed())?
+            };
+            Ok(packages
+                .into_iter()
+                .map(|package| LocalPackage {
+                    name: package.name,
+                    version: package.version,
+                    description: package.description,
+                    install_size: 0,
+                    reason: if backend == Backend::Mock {
+                        "explicit"
+                    } else {
+                        "unknown"
+                    },
+                    licenses: Vec::new(),
+                })
+                .collect())
         }
         Backend::Debian => {
             #[cfg(feature = "debian")]
@@ -227,13 +224,14 @@ pub fn list_installed_fast() -> anyhow::Result<Vec<LocalPackage>> {
 }
 
 pub fn is_installed_fast(name: &str) -> anyhow::Result<bool> {
-    match resolve_backend()? {
+    let backend = resolve_backend()?;
+    match backend {
         Backend::Mock => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             futures::executor::block_on(manager.is_installed(name))
         }
         Backend::MacOS => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             block_on_live(manager.is_installed(name))
         }
         Backend::Fedora => {
@@ -270,10 +268,15 @@ pub fn is_installed_fast(name: &str) -> anyhow::Result<bool> {
 }
 
 pub fn get_package_info(name: &str) -> anyhow::Result<Option<types::PackageInfo>> {
-    match resolve_backend()? {
-        Backend::Mock => {
-            let manager = get_package_manager()?;
-            let package = futures::executor::block_on(manager.info(name))?;
+    let backend = resolve_backend()?;
+    match backend {
+        Backend::Mock | Backend::Fedora | Backend::MacOS => {
+            let manager = manager_for(backend)?;
+            let package = if backend == Backend::Mock {
+                futures::executor::block_on(manager.info(name))?
+            } else {
+                block_on_live(manager.info(name))?
+            };
             Ok(package.map(|package| types::PackageInfo {
                 name: package.name,
                 version: package.version,
@@ -291,24 +294,6 @@ pub fn get_package_info(name: &str) -> anyhow::Result<Option<types::PackageInfo>
                 licenses: Vec::new(),
                 installed: package.installed,
             }))
-        }
-        Backend::Fedora | Backend::MacOS => {
-            let manager = get_package_manager()?;
-            block_on_live(manager.info(name)).map(|package| {
-                package.map(|package| types::PackageInfo {
-                    name: package.name,
-                    version: package.version,
-                    description: package.description,
-                    url: None,
-                    size: 0,
-                    install_size: None,
-                    download_size: None,
-                    repo: "official".to_string(),
-                    depends: Vec::new(),
-                    licenses: Vec::new(),
-                    installed: package.installed,
-                })
-            })
         }
         Backend::Debian => {
             #[cfg(feature = "debian")]
@@ -334,7 +319,8 @@ pub fn get_package_info(name: &str) -> anyhow::Result<Option<types::PackageInfo>
 }
 
 pub fn list_orphans_fast() -> anyhow::Result<Vec<String>> {
-    match resolve_backend()? {
+    let backend = resolve_backend()?;
+    match backend {
         Backend::Mock => Ok(Vec::new()),
         Backend::Fedora => {
             #[cfg(feature = "fedora")]
@@ -385,9 +371,10 @@ fn counts_from_debian_db() -> anyhow::Result<(usize, usize, usize)> {
 }
 
 pub fn get_counts() -> anyhow::Result<(usize, usize, usize)> {
-    match resolve_backend()? {
+    let backend = resolve_backend()?;
+    match backend {
         Backend::Mock => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             let (total, explicit, orphans, _) =
                 futures::executor::block_on(manager.get_status(false))?;
             Ok((total, explicit, orphans))
@@ -403,7 +390,7 @@ pub fn get_counts() -> anyhow::Result<(usize, usize, usize)> {
             }
         }
         Backend::Fedora => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             let (total, explicit, orphans, _) = block_on_live(manager.get_status(false))?;
             Ok((total, explicit, orphans))
         }
@@ -431,13 +418,14 @@ pub fn get_counts() -> anyhow::Result<(usize, usize, usize)> {
 }
 
 pub fn get_system_status() -> anyhow::Result<(usize, usize, usize, usize)> {
-    match resolve_backend()? {
+    let backend = resolve_backend()?;
+    match backend {
         Backend::Mock => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             futures::executor::block_on(manager.get_status(false))
         }
         Backend::Fedora | Backend::MacOS => {
-            let manager = get_package_manager()?;
+            let manager = manager_for(backend)?;
             block_on_live(manager.get_status(false))
         }
         Backend::Debian => {
@@ -597,7 +585,11 @@ pub fn resolve_backend() -> anyhow::Result<Backend> {
 
 /// Get the appropriate package manager for the current distribution.
 pub fn get_package_manager() -> anyhow::Result<Arc<dyn PackageManager>> {
-    match resolve_backend()? {
+    manager_for(resolve_backend()?)
+}
+
+pub(crate) fn manager_for(backend: Backend) -> anyhow::Result<Arc<dyn PackageManager>> {
+    match backend {
         Backend::Mock => {
             let distro = std::env::var("OMG_TEST_DISTRO").unwrap_or_else(|_| "arch".to_string());
             Ok(Arc::new(mock::MockPackageManager::new(&distro)))
@@ -610,11 +602,16 @@ pub fn get_package_manager() -> anyhow::Result<Arc<dyn PackageManager>> {
         Backend::Fedora => Ok(Arc::new(dnf::DnfPackageManager::new())),
         #[cfg(any(feature = "macos", target_os = "macos"))]
         Backend::MacOS => Ok(Arc::new(homebrew::HomebrewPackageManager::new())),
+        #[cfg(not(all(
+            feature = "arch",
+            feature = "debian",
+            feature = "fedora",
+            any(feature = "macos", target_os = "macos")
+        )))]
         other => anyhow::bail!("The selected {other:?} package backend is not compiled in"),
     }
 }
 
-// apt exports are available with debian feature
 #[cfg(feature = "debian")]
 pub use apt::{
     AptPackageManager, get_sync_pkg_info as apt_get_sync_pkg_info,
@@ -635,11 +632,9 @@ pub use debian_db::{
 ))]
 pub use debian_db::list_installed_fast as apt_list_installed_fast;
 
-// Homebrew exports are available on macOS
 #[cfg(any(feature = "macos", target_os = "macos"))]
 pub use homebrew::HomebrewPackageManager;
 
-// DNF/RPM exports are available with fedora feature
 #[cfg(feature = "fedora")]
 pub use dnf::DnfPackageManager;
 

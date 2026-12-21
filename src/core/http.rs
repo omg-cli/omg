@@ -34,6 +34,9 @@ fn validate_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
     if previous.len() > MAX_REDIRECTS {
         return Err("too many redirects");
     }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("refusing redirect with embedded credentials");
+    }
     if previous
         .last()
         .is_some_and(|url| url.scheme() == "https" && next.scheme() != "https")
@@ -44,6 +47,16 @@ fn validate_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
         return Err("refusing redirect to a private or local address");
     }
     Ok(())
+}
+
+fn normalize_host(host: &str) -> &str {
+    host.trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
 }
 
 /// Whether a URL host refers to a loopback, private, or link-local target.
@@ -57,8 +70,8 @@ pub fn is_private_or_local_host(host: Option<&str>) -> bool {
     let Some(host) = host else {
         return true;
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    let host = normalize_host(host);
+    if is_localhost_name(host) {
         return true;
     }
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
@@ -100,11 +113,18 @@ fn validate_resolved_addresses(
     addresses: &[std::net::SocketAddr],
     loopback_fixture: bool,
 ) -> anyhow::Result<()> {
+    if loopback_fixture {
+        anyhow::ensure!(
+            !addresses.is_empty() && addresses.iter().all(|address| address.ip().is_loopback()),
+            "HTTP test fixture must resolve exclusively to loopback"
+        );
+        return Ok(());
+    }
     anyhow::ensure!(
         !addresses.is_empty()
-            && addresses.iter().all(|address| {
-                is_public_address(address.ip()) || (loopback_fixture && address.ip().is_loopback())
-            }),
+            && addresses
+                .iter()
+                .all(|address| is_public_address(address.ip())),
         "Download resolves to a non-public address"
     );
     Ok(())
@@ -147,28 +167,23 @@ pub(crate) async fn fetch_public_download_fresh(
 ) -> anyhow::Result<reqwest::Response> {
     let request =
         || fetch_public_download_with_options(raw, user_agent, total_timeout, None, false, true);
-    match request().await {
-        // A transient transport error, outer deadline timeout, or retryable
-        // HTTP status could invalidate an advisory review already accepted by
-        // the user.
-        Err(error)
-            if error.chain().any(|source| {
-                source
-                    .downcast_ref::<reqwest::Error>()
-                    .is_some_and(is_retryable_error)
-                    || source.downcast_ref::<DownloadTimeoutError>().is_some()
-            }) =>
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            request().await
-        }
-        Ok(response) if is_retryable_status(response.status()) => {
-            drop(response);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            request().await
-        }
-        result => result,
+    let result = request().await;
+    let retry = match &result {
+        Err(error) => error.chain().any(|source| {
+            source
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(is_retryable_error)
+                || source.is::<DownloadTimeoutError>()
+                || source.is::<tokio::time::error::Elapsed>()
+        }),
+        Ok(response) => is_retryable_status(response.status()),
+    };
+    if !retry {
+        return result;
     }
+    drop(result);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    request().await
 }
 
 /// Request the remaining bytes of a public archive using a strong entity tag.
@@ -199,7 +214,7 @@ fn remaining_before_deadline(
     let remaining = deadline
         .checked_duration_since(tokio::time::Instant::now())
         .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| anyhow::anyhow!("Download exceeded overall timeout across redirects"))?;
+        .ok_or(DownloadTimeoutError)?;
     Ok(Some(remaining))
 }
 
@@ -211,34 +226,28 @@ async fn fetch_public_download_with_options(
     binary_transfer: bool,
     fresh: bool,
 ) -> anyhow::Result<reqwest::Response> {
-    let deadline = total_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let deadline = total_timeout
+        .map(|timeout| {
+            tokio::time::Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| anyhow::anyhow!("Download timeout is too large"))
+        })
+        .transpose()?;
     let mut url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid download URL"))?;
     for hop in 0..=MAX_REDIRECTS {
         let remaining = remaining_before_deadline(deadline)?;
-        validate_download_url(url.as_str())?;
-        anyhow::ensure!(
-            url.username().is_empty() && url.password().is_none(),
-            "Download URL must not contain credentials"
-        );
-        let host = url
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("Download URL has no host"))?
-            .to_owned();
+        let loopback_fixture = validate_download_target(&url)?;
+        let host = download_host(&url)?;
         let port = url
             .port_or_known_default()
             .ok_or_else(|| anyhow::anyhow!("Download URL has no port"))?;
         let lookup_timeout = remaining.map_or(DOWNLOAD_CONNECT_TIMEOUT, |budget| {
             budget.min(DOWNLOAD_CONNECT_TIMEOUT)
         });
-        let addresses: Vec<_> = tokio::time::timeout(
-            lookup_timeout,
-            tokio::net::lookup_host((host.as_str(), port)),
-        )
-        .await??
-        .collect();
-        let loopback_fixture = url.scheme() == "http"
-            && is_loopback_host(url.host_str())
-            && crate::core::paths::test_mode();
+        let addresses: Vec<_> =
+            tokio::time::timeout(lookup_timeout, tokio::net::lookup_host((host, port)))
+                .await??
+                .collect();
         validate_resolved_addresses(&addresses, loopback_fixture)?;
         let remaining = remaining_before_deadline(deadline)?;
         let connect_timeout = remaining.map_or(DOWNLOAD_CONNECT_TIMEOUT, |budget| {
@@ -247,17 +256,12 @@ async fn fetch_public_download_with_options(
         let read_timeout = remaining.map_or(DOWNLOAD_READ_TIMEOUT, |budget| {
             budget.min(DOWNLOAD_READ_TIMEOUT)
         });
-        let mut builder = Client::builder()
+        let mut builder = base_client_builder(connect_timeout, read_timeout)
             .no_proxy()
             .redirect(redirect::Policy::none())
-            .connect_timeout(connect_timeout)
-            .read_timeout(read_timeout)
-            .resolve_to_addrs(&host, &addresses);
+            .resolve_to_addrs(host, &addresses);
         if binary_transfer {
             builder = builder.no_gzip().no_brotli().no_zstd();
-        }
-        if let Some(timeout) = remaining {
-            builder = builder.timeout(timeout);
         }
         let client = builder.build()?;
         let mut request = client
@@ -274,8 +278,10 @@ async fn fetch_public_download_with_options(
                 .header(reqwest::header::RANGE, format!("bytes={offset}-"))
                 .header(reqwest::header::IF_RANGE, validator.clone());
         }
-        let response = if let Some(timeout) = remaining {
-            tokio::time::timeout(timeout, request.send())
+        // Client setup also consumes the budget. Carry only the time left
+        // into reqwest so the response body shares the same deadline.
+        let response = if let Some(timeout) = remaining_before_deadline(deadline)? {
+            tokio::time::timeout(timeout, request.timeout(timeout).send())
                 .await
                 .map_err(|_| anyhow::Error::new(DownloadTimeoutError))?
                 .map_err(reqwest::Error::without_url)?
@@ -301,6 +307,14 @@ async fn fetch_public_download_with_options(
     unreachable!("bounded redirect loop returns or errors")
 }
 
+fn download_host(url: &Url) -> anyhow::Result<&str> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Download URL has no host"))?;
+    // URL authorities bracket IPv6 literals, but lookup_host takes the port separately.
+    Ok(host.trim_start_matches('[').trim_end_matches(']'))
+}
+
 /// Pin a downloader entry-point URL: HTTPS only, on a routable host.
 ///
 /// Vendor metadata (release manifests, channel manifests, package indexes)
@@ -316,26 +330,37 @@ async fn fetch_public_download_with_options(
 /// loopback test-mode carve-out), and private or local hosts.
 pub fn validate_download_url(raw: &str) -> anyhow::Result<()> {
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid download URL"))?;
-    let local = is_private_or_local_host(url.host_str());
+    validate_download_target(&url).map(|_| ())
+}
+
+/// Return whether all resolved addresses must be loopback test fixtures.
+fn validate_download_target(url: &Url) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "Download URL must not contain credentials"
+    );
     if url.scheme() != "https" {
         // Plain HTTP is only ever tolerated for loopback targets under
         // hermetic test mode, where local fixture servers stand in for
         // vendors; every other local/private target is rejected outright.
-        let loopback_fixture = url.scheme() == "http"
+        if url.scheme() == "http"
             && is_loopback_host(url.host_str())
-            && crate::core::paths::test_mode();
-        if !loopback_fixture {
-            anyhow::bail!("Download must use HTTPS, refusing {}", redact_url(raw));
+            && crate::core::paths::test_mode()
+        {
+            return Ok(true);
         }
-        return Ok(());
-    }
-    if local {
         anyhow::bail!(
-            "Download must not target a private or local address, refusing {}",
-            redact_url(raw)
+            "Download must use HTTPS, refusing {}",
+            redact_url(url.as_str())
         );
     }
-    Ok(())
+    if is_private_or_local_host(url.host_str()) {
+        anyhow::bail!(
+            "Download must not target a private or local address, refusing {}",
+            redact_url(url.as_str())
+        );
+    }
+    Ok(false)
 }
 
 /// Whether a URL host is a loopback target (loopback IP literal or a
@@ -344,8 +369,8 @@ fn is_loopback_host(host: Option<&str>) -> bool {
     let Some(host) = host else {
         return false;
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    let host = normalize_host(host);
+    if is_localhost_name(host) {
         return true;
     }
     host.parse::<std::net::IpAddr>()
@@ -359,6 +384,21 @@ fn redirect_policy() -> redirect::Policy {
             Err(reason) => attempt.error(reason),
         },
     )
+}
+
+/// Shared base builder for [`SHARED_CLIENT`], [`DOWNLOAD_CLIENT`], and per-hop
+/// pinned-DNS download clients so TLS floor and timeout policy cannot drift.
+///
+/// Enforces TLS 1.2+ (RFC 8446 / RFC 8996) on every outgoing HTTPS connection.
+fn base_client_builder(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> reqwest::ClientBuilder {
+    Client::builder()
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .tcp_nodelay(true)
 }
 
 /// Build HTTP client with standard configuration.
@@ -379,14 +419,11 @@ fn build_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Client {
-    let mut builder = Client::builder()
+    let mut builder = base_client_builder(connect_timeout, read_timeout)
         .user_agent("omg-package-manager")
         .redirect(redirect_policy())
-        .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout)
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_nodelay(true);
+        .pool_idle_timeout(Duration::from_secs(90));
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
@@ -483,6 +520,8 @@ mod tests {
         assert!(validate_resolved_addresses(&[public, private], false).is_err());
         assert!(validate_resolved_addresses(&[loopback], false).is_err());
         assert!(validate_resolved_addresses(&[loopback], true).is_ok());
+        assert!(validate_resolved_addresses(&[public], true).is_err());
+        assert!(validate_resolved_addresses(&[loopback, public], true).is_err());
         assert!(validate_resolved_addresses(&[], false).is_err());
     }
 
@@ -704,6 +743,23 @@ mod tests {
     }
 
     #[test]
+    fn redirects_with_embedded_credentials_are_rejected() {
+        let origin = Url::parse("https://example.com/start").unwrap();
+        for target in [
+            "https://user@example.com/pkg",
+            "https://user:pass@example.com/pkg",
+            "https://:pass@example.com/pkg",
+        ] {
+            let next = Url::parse(target).unwrap();
+            assert_eq!(
+                validate_redirect(std::slice::from_ref(&origin), &next),
+                Err("refusing redirect with embedded credentials"),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
     fn private_and_local_hosts_are_never_redirect_targets() {
         for host in [
             "https://127.0.0.1/steal",
@@ -727,6 +783,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn invalid_download_budgets_fail_before_lookup() {
+        for (timeout, expected) in [
+            (Duration::ZERO, "overall timeout"),
+            (Duration::MAX, "timeout is too large"),
+        ] {
+            let error = fetch_public_download_with_timeout(
+                "https://example.invalid/archive",
+                "omg-test",
+                Some(timeout),
+            )
+            .await
+            .expect_err("invalid budget");
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn download_lookup_accepts_ipv6_literals_without_dns() -> anyhow::Result<()> {
+        let url = Url::parse("https://[2606:4700::1111]:8443/archive")?;
+        assert_eq!(download_host(&url)?, "2606:4700::1111");
+        Ok(())
+    }
+
     #[test]
     fn private_host_detection_matches_ip_literals_and_localhost_names() {
         for host in [
@@ -745,6 +825,8 @@ mod tests {
             "::ffff:192.168.1.1",
             "localhost",
             "foo.localhost",
+            "localhost.",
+            "foo.localhost.",
         ] {
             assert!(is_private_or_local_host(Some(host)), "{host}");
         }
@@ -762,6 +844,7 @@ mod tests {
     #[test]
     fn download_urls_pin_https_on_routable_hosts() {
         assert!(validate_download_url("https://static.rust-lang.org/dist/x.tar.xz").is_ok());
+        assert!(validate_download_url("https://user:password@example.com/archive").is_err());
         for url in [
             "http://static.rust-lang.org/dist/x.tar.xz",
             "http://192.168.1.5/evil.tar.xz",
@@ -1054,7 +1137,7 @@ mod metadata_limit_tests {
             let exhausted = RetryFixture::new(vec![Vec::new(), Vec::new()], false).await?;
             let error = fetch_public_download_fresh(&exhausted.url, "omg-runtime-security-fixture", timeout)
                 .await.expect_err("a second timeout must remain an error");
-            assert!(error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout));
+            assert!(error.is::<DownloadTimeoutError>() || error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout));
             assert_eq!(exhausted.finish().await?.len(), 2);
             Ok(())
         })
@@ -1354,6 +1437,7 @@ mod metadata_limit_tests {
         }
         for url in [
             "ftp://localhost/archive",
+            "http://user:password@localhost/archive",
             "http://8.8.8.8/archive",
             "https://127.0.0.1/archive",
         ] {

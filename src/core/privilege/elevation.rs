@@ -67,6 +67,9 @@ pub(super) const PRIVILEGED_ENV_SCRUB: &[&str] = &[
     "SUDO_ASKPASS",
     "SSH_ASKPASS",
     "SSH_ASKPASS_REQUIRE",
+    // Invoking-user spoofing vector: sudo sets SUDO_USER itself, so an
+    // inherited DOAS_USER must never be smuggled into a sudo child.
+    "DOAS_USER",
     // Cargo build environment
     "CARGO_PRIMARY_PACKAGE",
     "CARGO_MANIFEST_DIR",
@@ -86,35 +89,52 @@ pub(super) const PRIVILEGED_ENV_SCRUB: &[&str] = &[
     "DYLD_FALLBACK_LIBRARY_PATH",
     "DYLD_FALLBACK_FRAMEWORK_PATH",
     "DYLD_FRAMEWORK_PATH",
-    // Script execution vectors
+    // Script execution vectors (CWE-250 / CWE-426)
     "PYTHONPATH",
     "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
     "RUBYLIB",
     "RUBYOPT",
     "PERL5LIB",
     "PERL5OPT",
+    "PERLLIB",
     "NODE_PATH",
     "NODE_OPTIONS",
-    // Shell startup vectors: sourced by non-interactive sh/bash, which is
-    // exactly how package maintainer scripts run as root
+    // Shell startup and parsing vectors: sourced or honored by non-interactive
+    // sh/bash/zsh, which is how package maintainer scripts run as root.
     "BASH_ENV",
     "ENV",
     "PS4",
+    "CDPATH",
+    "IFS",
+    "GLOBIGNORE",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "BASHOPTS",
 ];
 
-/// DNF repository files may interpolate arbitrary `DNF_VAR_*` names. Remove
-/// every inherited instance because an exact-name denylist cannot cover them.
+/// Dynamic environment variable prefixes that cannot be enumerated statically
+/// (CWE-250):
+/// - `DNF_VAR_*`: DNF repository files interpolate arbitrary `DNF_VAR_*` names.
+/// - `LD_*` / `DYLD_*`: Linux glibc / macOS dyld dynamic linker controls.
+/// - `BASH_FUNC_*`: exported bash functions inherited across exec.
+///
+/// Operates on raw encoded bytes so non-UTF-8 keys are still removed.
 fn dangerous_prefixed_env_names() -> Vec<OsString> {
+    const PREFIXES: &[&[u8]] = &[b"DNF_VAR_", b"LD_", b"DYLD_", b"BASH_FUNC_"];
     std::env::vars_os()
         .filter_map(|(name, _)| {
-            name.to_str()
-                .is_some_and(|name| name.starts_with("DNF_VAR_"))
+            let bytes = name.as_encoded_bytes();
+            PREFIXES
+                .iter()
+                .any(|prefix| bytes.starts_with(prefix))
                 .then_some(name)
         })
         .collect()
 }
 
-fn scrub_std_env(command: &mut std::process::Command) {
+pub(crate) fn scrub_std_env(command: &mut std::process::Command) {
     command.env("PATH", SYSTEM_PATH);
     for name in PRIVILEGED_ENV_SCRUB {
         command.env_remove(name);
@@ -145,10 +165,24 @@ pub fn root_controlled_program_path(program: &str) -> anyhow::Result<PathBuf> {
             .map(|dir| Path::new(dir).join(input))
             .collect()
     };
+    let mut last_trust_error = None;
     for candidate in candidates {
-        if let Ok(path) = trusted_executable_path(&candidate) {
-            return Ok(path);
+        match trusted_executable_path(&candidate) {
+            Ok(path) => return Ok(path),
+            Err(error) => {
+                let not_found = error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
+                if !not_found {
+                    last_trust_error = Some(error);
+                }
+            }
         }
+    }
+    if let Some(error) = last_trust_error {
+        return Err(error.context(format!(
+            "Refusing untrusted system executable candidate for {program}"
+        )));
     }
     anyhow::bail!("No root-controlled system executable found for {program}")
 }
@@ -190,6 +224,37 @@ pub fn sudo_command() -> anyhow::Result<tokio::process::Command> {
     Ok(system_command("sudo")?.into())
 }
 
+fn is_valid_invoking_username(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
+        && name.len() <= 256
+}
+
+/// Resolve and validate the invoking account name from `SUDO_USER`/`DOAS_USER`.
+///
+/// Fails closed if either variable is present with an invalid username (empty,
+/// leading `-`, `/`, `..`, control characters, or over 256 bytes) or if both
+/// variables are set and disagree. Never falls through from an invalid
+/// `SUDO_USER` to `DOAS_USER`.
+pub(crate) fn resolve_invoking_user<'a>(
+    sudo_user: Option<&'a str>,
+    doas_user: Option<&'a str>,
+) -> anyhow::Result<Option<&'a str>> {
+    if let Some(user) = sudo_user {
+        anyhow::ensure!(is_valid_invoking_username(user), "Invalid SUDO_USER value");
+    }
+    if let Some(user) = doas_user {
+        anyhow::ensure!(is_valid_invoking_username(user), "Invalid DOAS_USER value");
+    }
+    if let (Some(sudo), Some(doas)) = (sudo_user, doas_user) {
+        anyhow::ensure!(sudo == doas, "Conflicting SUDO_USER and DOAS_USER values");
+    }
+    Ok(sudo_user.or(doas_user))
+}
+
 /// Effective identity of the account that initiated an elevated process.
 ///
 /// Numeric `SUDO_UID` is intentionally ignored: permissive sudoers `SETENV`
@@ -204,17 +269,21 @@ pub fn invoking_uid() -> anyhow::Result<u32> {
     if effective_uid != 0 {
         return Ok(effective_uid);
     }
-    let valid_user = |user: &String| {
-        !user.is_empty() && !user.starts_with('-') && !user.chars().any(char::is_control)
+    let read_env = |name: &str| -> anyhow::Result<Option<String>> {
+        match std::env::var_os(name) {
+            None => Ok(None),
+            Some(value) => value
+                .into_string()
+                .map(Some)
+                .map_err(|_| anyhow::anyhow!("{name} is not valid UTF-8")),
+        }
     };
-    let Some(user) = std::env::var("SUDO_USER")
-        .ok()
-        .filter(valid_user)
-        .or_else(|| std::env::var("DOAS_USER").ok().filter(valid_user))
-    else {
+    let sudo_user = read_env("SUDO_USER")?;
+    let doas_user = read_env("DOAS_USER")?;
+    let Some(user) = resolve_invoking_user(sudo_user.as_deref(), doas_user.as_deref())? else {
         return Ok(0);
     };
-    let account = nix::unistd::User::from_name(&user)
+    let account = nix::unistd::User::from_name(user)
         .with_context(|| format!("Failed to resolve invoking account '{user}'"))?
         .with_context(|| format!("Invoking account '{user}' does not exist"))?;
     Ok(account.uid.as_raw())
@@ -331,7 +400,49 @@ async fn sudo_preflight_status(sudo_program: &Path) -> std::io::Result<std::proc
         .await
 }
 
-/// Run an external program under sudo as one step inside a larger flow.
+// Direct sudo has no prepared transaction to review. Admit only the maintenance
+// forms emitted by our adapters, even when no explicit policy is configured.
+pub(super) fn validate_native_maintenance(program: &str, args: &[&str]) -> anyhow::Result<()> {
+    let allowed = match (program, args) {
+        ("apt-get", ["update"]) => true,
+        ("dnf", args) => {
+            let args = match args {
+                [comment, rest @ ..] if comment.starts_with("--comment=omg-") => rest,
+                _ => args,
+            };
+            match args {
+                ["remove", "-y", packages @ ..] => {
+                    !packages.is_empty()
+                        && packages
+                            .iter()
+                            .all(|name| !name.is_empty() && !name.starts_with('-'))
+                }
+                ["clean", "packages"]
+                | [
+                    "--refresh",
+                    "--setopt=*.skip_if_unavailable=false",
+                    "makecache",
+                    "-y",
+                ]
+                | ["autoremove", "--assumeyes"]
+                | [
+                    "autoremove",
+                    "--setopt=assumeyes=false",
+                    "--setopt=defaultyes=false",
+                ] => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    anyhow::ensure!(
+        allowed,
+        "Unsupported direct sudo operation for {program}; installs and upgrades require a reviewed transaction"
+    );
+    Ok(())
+}
+
+/// Run a supported native maintenance command under sudo.
 ///
 /// Unlike [`run_privileged_child`] this never re-executes omg: the native
 /// package manager runs directly with explicit arguments. Credentials are
@@ -350,19 +461,7 @@ pub async fn run_privileged_program(program: &str, args: &[&str]) -> anyhow::Res
         args,
     )?;
 
-    if matches!(
-        Path::new(program)
-            .file_name()
-            .and_then(|name| name.to_str()),
-        Some("apt-get" | "dnf")
-    ) && args.first().is_some_and(|arg| {
-        matches!(
-            *arg,
-            "install" | "upgrade" | "dist-upgrade" | "full-upgrade"
-        )
-    }) {
-        crate::core::security::policy::require_native_plan_support(program)?;
-    }
+    validate_native_maintenance(program, args)?;
     let program_path = root_controlled_program_path(program)?;
     let sudo_program = root_controlled_program_path("sudo")?;
     run_privileged_program_in(

@@ -90,10 +90,12 @@ def terminal_case(unit, case, environment, expected=(b"possible match", b"1-1", 
                 if not chunk:
                     break
                 transcript.extend(chunk)
-                assert len(transcript) <= 128 * 1024, "terminal capture exceeded limit"
+                if len(transcript) > 128 * 1024:
+                    raise AssertionError("terminal capture exceeded limit")
                 prompt = re.search(rb"Type '(?:\x1b\[[0-9;]*m)*([a-z-]+)(?:\x1b\[[0-9;]*m)*' within 60s to continue.*default: cancel", transcript)
                 if prompt and not sent:
-                    assert all(fragment in transcript for fragment in expected), transcript.decode(errors="replace")
+                    if not all(fragment in transcript for fragment in expected):
+                        raise AssertionError(transcript.decode(errors="replace"))
                     if before_answer:
                         before_answer()
                     if case in ("terminate", "hangup"):
@@ -116,7 +118,8 @@ def terminal_case(unit, case, environment, expected=(b"possible match", b"1-1", 
                 status = completed
                 break
             time.sleep(0.01)
-        assert status is not None and sent, transcript.decode(errors="replace")
+        if status is None or not sent:
+            raise AssertionError(transcript.decode(errors="replace"))
         return os.waitstatus_to_exitcode(status), bytes(transcript)
     finally:
         if status is None:
@@ -210,6 +213,8 @@ def inside(args):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("Native advisory fixture requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unit", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

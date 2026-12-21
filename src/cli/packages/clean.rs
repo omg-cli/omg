@@ -1,31 +1,26 @@
 //! Clean/orphan functionality for packages
 
-#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
+#[cfg(any(feature = "arch", feature = "debian"))]
 use anyhow::Context;
 use anyhow::Result;
 
 use crate::cli::style;
 
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-use crate::core::env::distro::is_debian_like;
-
+#[cfg(feature = "arch")]
+use crate::package_managers::alpm_ops::cache_deletion_candidate_versions;
 #[cfg(feature = "arch")]
 use crate::package_managers::{
     AurClient, clean_cache, clean_cache_preview, list_orphans_direct, remove_orphans,
 };
 
-#[cfg(all(feature = "debian-pure", not(feature = "debian")))]
-use crate::package_managers::debian_db::{clean_package_cache, list_orphans_fast};
-
-#[cfg(any(test, feature = "debian"))]
 fn apt_cleanup_requests_unsupported_work(cache: bool, aur: bool, all: bool) -> bool {
     cache || aur || all
 }
 
 /// Clean up orphans and caches.
-#[allow(
-    clippy::needless_return,
-    reason = "additive backend feature branches return before compiled fallbacks"
+#[cfg_attr(
+    not(any(feature = "arch", feature = "debian", feature = "fedora")),
+    allow(clippy::unused_async)
 )]
 pub async fn clean(
     orphans: bool,
@@ -35,162 +30,162 @@ pub async fn clean(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
+    use crate::package_managers::Backend;
+
+    #[cfg(not(any(feature = "arch", feature = "debian", feature = "fedora")))]
+    let _ = yes;
     let backend = crate::package_managers::resolve_backend()?;
-    if backend == crate::package_managers::Backend::Mock {
-        return clean_mock(orphans, cache, aur, all, dry_run);
+    if backend == Backend::Mock {
+        return clean_mock(
+            crate::core::env::distro::detect_distro(),
+            orphans,
+            cache,
+            aur,
+            all,
+            dry_run,
+        );
     }
     anyhow::ensure!(
-        backend != crate::package_managers::Backend::MacOS,
+        backend != Backend::MacOS,
         "Package cleanup is not implemented for the Homebrew backend"
     );
     #[cfg(feature = "fedora")]
-    if backend == crate::package_managers::Backend::Fedora {
+    if backend == Backend::Fedora {
         anyhow::ensure!(!aur, "AUR cleanup is not available on Fedora");
         return handle_fedora_clean(orphans, cache, all, dry_run, yes).await;
     }
     if dry_run {
         crate::cli::modern_ui::print_phase_header("🧹", "Clean Preview", "dry run");
     } else {
-        crate::cli::modern_ui::print_phase_header("🧹", "Clean", "removing orphans and cache");
+        let detail = if backend == Backend::Debian {
+            "removing orphan packages"
+        } else {
+            "removing orphans and cache"
+        };
+        crate::cli::modern_ui::print_phase_header("🧹", "Clean", detail);
     }
     println!();
 
-    #[cfg(not(feature = "arch"))]
-    if aur {
-        anyhow::bail!("AUR cleanup is not available without the Arch backend");
-    }
-
-    // AUR cleanup needs an Arch-style package database. On Debian-like hosts
-    // the Debian backends own routing below and cannot serve AUR, so fail
-    // explicitly instead of silently ignoring the flag — including when the
-    // Arch backend is compiled in for use on other hosts.
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if aur && is_debian_like() {
-        anyhow::bail!("AUR cleanup is not available on Debian-like systems");
-    }
-
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if is_debian_like() {
-        #[cfg(all(feature = "debian-pure", not(feature = "debian")))]
-        {
-            return handle_debian_pure_clean(orphans, cache, all, dry_run, yes).await;
+    #[cfg(feature = "debian")]
+    if backend == Backend::Debian {
+        if aur {
+            #[cfg(feature = "arch")]
+            anyhow::bail!("AUR cleanup is not available on Debian-like systems");
+            #[cfg(not(feature = "arch"))]
+            anyhow::bail!("AUR cleanup is not available without the Arch backend");
         }
-
-        #[cfg(feature = "debian")]
-        {
-            if apt_cleanup_requests_unsupported_work(cache, aur, all) {
-                anyhow::bail!("Cache and AUR cleanup are not supported on the APT backend");
-            }
-            let do_orphans = orphans || all;
-            if !do_orphans {
-                println!(
-                    "  {} To remove orphan packages: {}",
-                    style::dim("·"),
-                    style::accent("omg clean --orphans")
-                );
-                println!();
-                return Ok(());
-            }
-            let orphan_list =
-                tokio::task::spawn_blocking(crate::package_managers::apt::list_orphans)
-                    .await
-                    .context("APT orphan listing task failed")??;
-            if orphan_list.is_empty() {
-                println!("  {} No orphan packages found", style::positive("✓"));
-                if dry_run {
-                    println!();
-                    println!("  {} No changes made (dry run)", style::info("ℹ"));
-                }
-                return Ok(());
-            }
-            if dry_run {
-                println!(
-                    "  {} Would remove {} orphan packages:",
-                    style::accent("→"),
-                    orphan_list.len()
-                );
-                for pkg in orphan_list.iter().take(10) {
-                    println!("    {} {}", style::dim("·"), pkg);
-                }
-                if orphan_list.len() > 10 {
-                    println!(
-                        "    {} and {} more...",
-                        style::dim("·"),
-                        orphan_list.len() - 10
-                    );
-                }
-                println!(
-                    "    Run: {} without --dry-run to apply",
-                    style::accent("omg clean --orphans")
-                );
-                println!();
-                println!("  {} No changes made (dry run)", style::info("ℹ"));
-                return Ok(());
-            }
-            if !yes {
-                println!(
-                    "  {} Orphan packages to remove ({}):",
-                    style::accent("→"),
-                    orphan_list.len()
-                );
-                for pkg in &orphan_list {
-                    println!("    {} {}", style::dim("·"), pkg);
-                }
-                print!("  Proceed with removal? [y/N] ");
-                use std::io::Write;
-                std::io::stdout().flush().ok();
-                let mut answer = String::new();
-                std::io::stdin()
-                    .read_line(&mut answer)
-                    .context("Failed to read confirmation input")?;
-                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    println!("  {} Cancelled orphan removal", style::info("ℹ"));
-                    return Ok(());
-                }
-            }
-            let removed = crate::package_managers::apt::remove_orphan_list(orphan_list).await?;
-            let noun = if removed == 1 { "package" } else { "packages" };
-            println!("  {} Removed {removed} orphan {noun}", style::positive("✓"));
+        if apt_cleanup_requests_unsupported_work(cache, aur, all) {
+            anyhow::bail!("Cache and AUR cleanup are not supported on the APT backend");
+        }
+        if !orphans {
+            println!(
+                "  {} To remove orphan packages: {}",
+                style::dim("·"),
+                style::accent("omg clean --orphans")
+            );
+            println!();
             return Ok(());
         }
+        if !dry_run && !crate::core::is_root() {
+            // Elevate before planning and confirmation so the exact approved
+            // orphan plan is revalidated under the native APT lock.
+            let mut elevated_args = vec!["clean", "--orphans"];
+            if yes {
+                elevated_args.push("--yes");
+            }
+            return crate::core::privilege::run_privileged_child(&elevated_args).await;
+        }
+        let orphan_list = tokio::task::spawn_blocking(crate::package_managers::apt::list_orphans)
+            .await
+            .context("APT orphan listing task failed")??;
+        if orphan_list.is_empty() {
+            println!("  {} No orphan packages found", style::positive("✓"));
+            if dry_run {
+                println!();
+                println!("  {} No changes made (dry run)", style::info("ℹ"));
+            }
+            return Ok(());
+        }
+        let plan = {
+            let targets = orphan_list.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::package_managers::apt::plan_orphan_removal(&targets)
+            })
+            .await
+            .context("APT orphan planning task failed")??
+        };
+        if dry_run {
+            println!(
+                "  {} Would remove {} orphan packages:",
+                style::accent("→"),
+                plan.len()
+            );
+            for pkg in plan.iter().take(10) {
+                println!(
+                    "    {} {} ({})",
+                    style::dim("·"),
+                    style::sanitize_terminal_text(&pkg.name),
+                    style::sanitize_terminal_text(&pkg.version)
+                );
+            }
+            if plan.len() > 10 {
+                println!("    {} and {} more...", style::dim("·"), plan.len() - 10);
+            }
+            println!(
+                "    Run: {} without --dry-run to apply",
+                style::accent("omg clean --orphans")
+            );
+            println!();
+            println!("  {} No changes made (dry run)", style::info("ℹ"));
+            return Ok(());
+        }
+        if !yes {
+            println!(
+                "  {} Orphan packages to remove ({}):",
+                style::accent("→"),
+                plan.len()
+            );
+            for pkg in &plan {
+                println!(
+                    "    {} {} ({})",
+                    style::dim("·"),
+                    style::sanitize_terminal_text(&pkg.name),
+                    style::sanitize_terminal_text(&pkg.version)
+                );
+            }
+            if !super::common::confirm_cleanup(yes).await? {
+                crate::cli::modern_ui::print_warning("Cancelled orphan removal");
+                return Ok(());
+            }
+        }
+        let removed =
+            crate::package_managers::apt::replay_orphan_removal(orphan_list, plan).await?;
+        let noun = if removed == 1 { "package" } else { "packages" };
+        crate::cli::modern_ui::print_success(&format!("Removed {removed} orphan {noun}"));
+        return Ok(());
     }
 
-    // Compiled with only the Debian backends but running somewhere that is
-    // not Debian-like: there is no Debian package database here to clean.
-    // (With the Arch backend also compiled in, execution continues into the
-    // Arch-capable block below instead.)
-    #[cfg(all(
-        feature = "debian-pure",
-        not(feature = "arch"),
-        not(feature = "debian")
-    ))]
-    {
-        anyhow::bail!(
-            "Clean requires a Debian-like system (or an Arch-enabled build); \
-             no supported package database was found"
-        );
-    }
+    #[cfg(not(feature = "arch"))]
+    anyhow::bail!("The selected {backend:?} package backend is not compiled in");
 
-    #[cfg(any(feature = "arch", feature = "debian", not(feature = "debian-pure")))]
+    #[cfg(feature = "arch")]
     {
         let do_orphans = orphans || all;
         let do_cache = cache || all;
         let do_aur = aur || all;
 
         if !do_orphans && !do_cache && !do_aur {
-            // Default: show what can be cleaned
-            #[cfg(feature = "arch")]
-            {
-                let orphan_list =
-                    list_orphans_direct().context("Failed to list orphan packages")?;
-                if !orphan_list.is_empty() {
-                    println!(
-                        "  {} {} orphan packages can be removed",
-                        style::dim("·"),
-                        style::caution(&orphan_list.len().to_string())
-                    );
-                    println!("    Run: {}", style::accent("omg clean --orphans"));
-                }
+            let orphan_list = tokio::task::spawn_blocking(list_orphans_direct)
+                .await
+                .context("Orphan listing task failed")?
+                .context("Failed to list orphan packages")?;
+            if !orphan_list.is_empty() {
+                println!(
+                    "  {} {} orphan packages can be removed",
+                    style::dim("·"),
+                    style::caution(&orphan_list.len().to_string())
+                );
+                println!("    Run: {}", style::accent("omg clean --orphans"));
             }
 
             println!(
@@ -198,7 +193,6 @@ pub async fn clean(
                 style::dim("·"),
                 style::accent("omg clean --cache")
             );
-            #[cfg(feature = "arch")]
             println!(
                 "  {} To clear AUR builds: {}",
                 style::dim("·"),
@@ -213,11 +207,13 @@ pub async fn clean(
             return Ok(());
         }
 
-        #[cfg(feature = "arch")]
-        if !dry_run && do_cache {
-            // Warn BEFORE confirmation, and intersect rollback-referenced
-            // versions with the actual archive versions that cleanup will delete.
-            warn_rollback_referenced_cache_deletions(1);
+        // Check caller-owned history before confirmation and elevation so the
+        // user sees rollback-referenced versions from their own history store,
+        // without duplicating the check inside an elevated `--yes` child.
+        if !dry_run && do_cache && !(yes && crate::core::privilege::is_root()) {
+            tokio::task::spawn_blocking(|| warn_rollback_referenced_cache_deletions(1))
+                .await
+                .context("Rollback history inspection task failed")?;
         }
 
         if !dry_run && !super::common::confirm_cleanup(yes).await? {
@@ -228,25 +224,17 @@ pub async fn clean(
         // Perform caller-owned AUR cache cleanup in the unprivileged process
         // before elevating system-scoped orphan/cache operations.
         if do_aur {
-            #[cfg(feature = "arch")]
-            {
-                if dry_run {
-                    println!(
-                        "  {} Would clean all AUR build directories",
-                        style::accent("→")
-                    );
-                } else {
-                    let aur_client = AurClient::new()?;
-                    aur_client.clean_all()?;
-                }
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("AUR cleanup is not available without the Arch backend");
+            if dry_run {
+                println!(
+                    "  {} Would clean all AUR build directories",
+                    style::accent("→")
+                );
+            } else {
+                let aur_client = AurClient::new()?;
+                aur_client.clean_all()?;
             }
         }
 
-        #[cfg(feature = "arch")]
         if !dry_run
             && (do_orphans || do_cache)
             && !crate::core::paths::test_mode()
@@ -259,102 +247,51 @@ pub async fn clean(
             if do_cache {
                 elevated_args.push("--cache");
             }
-            return crate::core::privilege::run_self_sudo(&elevated_args).await;
+            return crate::core::privilege::run_privileged_child(&elevated_args).await;
         }
 
         if do_orphans {
-            #[cfg(feature = "arch")]
-            {
-                if dry_run {
-                    let orphan_list =
-                        list_orphans_direct().context("Failed to list orphan packages")?;
+            if dry_run {
+                let orphan_list = tokio::task::spawn_blocking(list_orphans_direct)
+                    .await
+                    .context("Orphan listing task failed")?
+                    .context("Failed to list orphan packages")?;
+                println!(
+                    "  {} Would remove {} orphan packages:",
+                    style::accent("→"),
+                    orphan_list.len()
+                );
+                for pkg in orphan_list.iter().take(10) {
                     println!(
-                        "  {} Would remove {} orphan packages:",
-                        style::accent("→"),
-                        orphan_list.len()
+                        "    {} {}",
+                        style::dim("·"),
+                        style::sanitize_terminal_text(pkg)
                     );
-                    for pkg in orphan_list.iter().take(10) {
-                        println!("    {} {}", style::dim("·"), pkg);
-                    }
-                    if orphan_list.len() > 10 {
-                        println!(
-                            "    {} and {} more...",
-                            style::dim("·"),
-                            orphan_list.len() - 10
-                        );
-                    }
-                } else {
-                    remove_orphans().await?;
                 }
-            }
-            #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-            {
-                anyhow::bail!(
-                    "Orphan removal is not available without an Arch or Debian package backend"
-                );
-            }
-            #[cfg(all(
-                feature = "debian",
-                not(feature = "arch"),
-                not(feature = "debian-pure")
-            ))]
-            {
-                anyhow::bail!(
-                    "Clean requires a Debian-like system (or an Arch-enabled build); \
-                     no supported package database was found"
-                );
+                if orphan_list.len() > 10 {
+                    println!(
+                        "    {} and {} more...",
+                        style::dim("·"),
+                        orphan_list.len() - 10
+                    );
+                }
+            } else {
+                remove_orphans().await?;
             }
         }
 
         if do_cache {
-            #[cfg(feature = "arch")]
-            {
-                if dry_run {
-                    match clean_cache_preview(1) {
-                        Ok((removed, freed)) => {
-                            let freed_mb = freed as f64 / 1024.0 / 1024.0;
-                            println!(
-                                "  {} Would clear package cache: {} archive(s) ({:.2} MB, keep 1 recent version)",
-                                style::accent("→"),
-                                removed,
-                                freed_mb
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "  {} Would clear package cache (keep 1 recent version): {e}",
-                                style::accent("→")
-                            );
-                        }
-                    }
-                } else {
-                    crate::cli::modern_ui::print_info("Clearing package cache...");
-                    match clean_cache(1) {
-                        // Keep 1 version by default
-                        Ok((removed, freed)) => {
-                            println!(
-                                "  {} Removed {} files, freed {:.2} MB",
-                                style::positive("✓"),
-                                removed,
-                                freed as f64 / 1024.0 / 1024.0
-                            );
-                        }
-                        Err(e) => {
-                            return Err(e).context("Failed to clear package cache");
-                        }
-                    }
-                }
-            }
-            #[cfg(all(feature = "debian", not(feature = "arch")))]
-            {
-                anyhow::bail!("Package cache cleanup is not supported on the APT backend");
-            }
-            #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-            {
-                anyhow::bail!(
-                    "Package cache cleanup is not available without a package manager backend"
-                );
-            }
+            let result = if dry_run {
+                tokio::task::spawn_blocking(|| clean_cache_preview(1))
+                    .await
+                    .context("Package cache preview task failed")?
+            } else {
+                crate::cli::modern_ui::print_info("Clearing package cache...");
+                tokio::task::spawn_blocking(|| clean_cache(1))
+                    .await
+                    .context("Package cache cleanup task failed")?
+            };
+            report_cache_clean(result, dry_run)?;
         }
 
         if dry_run {
@@ -401,80 +338,25 @@ fn warn_rollback_referenced_cache_deletions(keep_versions: usize) {
         style::caution("⚠")
     );
     for (name, version) in &impacted {
-        println!("    - {name} {version}");
+        println!(
+            "    - {} {}",
+            style::sanitize_terminal_text(name),
+            style::sanitize_terminal_text(version)
+        );
     }
     println!("  After this, 'omg rollback' cannot restore those versions.");
 }
 
-#[cfg(feature = "arch")]
-fn cache_deletion_candidate_versions(
-    keep_versions: usize,
-) -> Result<std::collections::HashSet<(String, String)>> {
-    use std::collections::{HashMap, HashSet};
+fn clean_mock(
+    distro: crate::core::env::distro::Distro,
+    orphans: bool,
+    cache: bool,
+    aur: bool,
+    all: bool,
+    dry_run: bool,
+) -> Result<()> {
+    use crate::core::env::distro::Distro;
 
-    let mut groups: HashMap<(std::path::PathBuf, String, String), Vec<String>> = HashMap::new();
-    let mut visited_dirs = HashSet::new();
-
-    for cache_dir in crate::core::paths::pacman_cache_dirs_result()? {
-        let cache_dir = match std::fs::canonicalize(&cache_dir) {
-            Ok(dir) => dir,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if !visited_dirs.insert(cache_dir.clone()) {
-            continue;
-        }
-        for entry in std::fs::read_dir(&cache_dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Some(stem) = filename
-                .strip_suffix(".sig")
-                .unwrap_or(&filename)
-                .split_once(".pkg.tar")
-                .map(|(stem, _)| stem)
-            else {
-                continue;
-            };
-            let Some((rest, arch)) = stem.rsplit_once('-') else {
-                continue;
-            };
-            let Some((rest, release)) = rest.rsplit_once('-') else {
-                continue;
-            };
-            let Some((name, version)) = rest.rsplit_once('-') else {
-                continue;
-            };
-            if name.is_empty() || version.is_empty() || release.is_empty() || arch.is_empty() {
-                continue;
-            }
-            let full_version = format!("{version}-{release}");
-            groups
-                .entry((cache_dir.clone(), name.to_owned(), arch.to_owned()))
-                .or_default()
-                .push(full_version);
-        }
-    }
-
-    let mut deletions = HashSet::new();
-    for ((_, name, _), mut versions) in groups {
-        versions.sort_by(|a, b| alpm::vercmp(b.as_str(), a.as_str()));
-        versions.dedup();
-        for version in versions.into_iter().skip(keep_versions) {
-            deletions.insert((name.clone(), version));
-        }
-    }
-    Ok(deletions)
-}
-
-fn clean_mock(orphans: bool, cache: bool, aur: bool, all: bool, dry_run: bool) -> Result<()> {
-    use crate::core::env::distro::{Distro, detect_distro};
-
-    let distro = detect_distro();
     let requested = orphans || cache || aur || all;
     if requested {
         anyhow::ensure!(
@@ -482,23 +364,25 @@ fn clean_mock(orphans: bool, cache: bool, aur: bool, all: bool, dry_run: bool) -
             "Mock cleanup cannot mutate native package databases or caches; use --dry-run"
         );
     }
-    match distro {
-        Distro::Arch => {}
+    let options = match distro {
+        Distro::Arch => "--orphans, --cache, --aur, or --all",
         Distro::Debian | Distro::Ubuntu => {
             anyhow::ensure!(
-                !(cache || aur || all),
+                !apt_cleanup_requests_unsupported_work(cache, aur, all),
                 "Cache and AUR cleanup are not supported on the APT backend"
             );
+            "--orphans"
         }
         Distro::Fedora => {
             anyhow::ensure!(!aur, "AUR cleanup is not available on Fedora");
+            "--orphans, --cache, or --all"
         }
         Distro::MacOS => anyhow::bail!("Package cleanup is not implemented for Homebrew"),
         Distro::Unknown => anyhow::bail!("Package cleanup requires a supported distribution"),
-    }
+    };
 
     if !requested {
-        println!("Mock cleanup preview; use --orphans, --cache, or --all with --dry-run");
+        println!("Mock cleanup preview; use {options} with --dry-run");
         return Ok(());
     }
     crate::cli::modern_ui::print_phase_header("🧹", "Clean Preview", "dry run");
@@ -583,119 +467,25 @@ async fn handle_fedora_clean(
     Ok(())
 }
 
-#[cfg(all(feature = "debian-pure", not(feature = "debian")))]
-async fn handle_debian_pure_clean(
-    orphans: bool,
-    cache: bool,
-    all: bool,
-    dry_run: bool,
-    yes: bool,
-) -> Result<()> {
-    let do_orphans = orphans || all;
-    let do_cache = cache || all;
-
-    // Default behavior: show what can be cleaned
-    if !do_orphans && !do_cache {
-        let orphan_list = list_orphans_fast().context("Failed to list orphan packages")?;
-        if !orphan_list.is_empty() {
-            println!(
-                "  {} {} orphan packages can be removed",
-                style::dim("·"),
-                style::caution(&orphan_list.len().to_string())
-            );
-            println!("    Run: {}", style::accent("omg clean --orphans"));
-        }
-
+#[cfg(any(test, feature = "arch"))]
+fn report_cache_clean(result: Result<(usize, u64)>, dry_run: bool) -> Result<()> {
+    let (removed, freed) = result.map_err(|error| {
+        let action = if dry_run { "preview" } else { "clear" };
+        error.context(format!("Failed to {action} package cache"))
+    })?;
+    let freed_mb = freed as f64 / 1024.0 / 1024.0;
+    if dry_run {
         println!(
-            "  {} To clear package cache: {}",
-            style::dim("·"),
-            style::accent("omg clean --cache")
+            "  {} Would clear package cache: {removed} archive(s) ({freed_mb:.2} MB, keep 1 recent version)",
+            style::accent("→")
         );
+    } else {
         println!(
-            "  {} To clean everything: {}",
-            style::dim("·"),
-            style::accent("omg clean --all")
+            "  {} Removed {removed} files, freed {freed_mb:.2} MB",
+            style::positive("✓")
         );
-        println!();
-        return Ok(());
     }
-
-    // No top-level prompt on this backend: the destructive debian-pure run
-    // shares the piped-stdin failure contract asserted by debian_tests
-    // test_clean_orphans. `--yes` remains accepted for forward uniformity.
-    let _ = yes;
-
-    // Handle orphan removal
-    if do_orphans {
-        let orphan_list = list_orphans_fast().context("Failed to list orphan packages")?;
-
-        if orphan_list.is_empty() {
-            println!("  {} No orphan packages found", style::positive("✓"));
-        } else if dry_run {
-            println!(
-                "  {} Would remove {} orphan packages:",
-                style::accent("→"),
-                orphan_list.len()
-            );
-            for pkg in orphan_list.iter().take(10) {
-                println!("    {} {}", style::dim("·"), pkg);
-            }
-            if orphan_list.len() > 10 {
-                println!(
-                    "    {} and {} more...",
-                    style::dim("·"),
-                    orphan_list.len() - 10
-                );
-            }
-        } else {
-            crate::cli::modern_ui::print_info(&format!(
-                "Removing {} orphan packages...",
-                orphan_list.len()
-            ));
-
-            // Use the package manager's remove function
-            let pm = crate::package_managers::get_package_manager()?;
-            pm.remove(&orphan_list).await?;
-
-            println!(
-                "  {} Removed {} orphan packages",
-                style::positive("✓"),
-                orphan_list.len()
-            );
-        }
-    }
-
-    // Handle cache cleanup
-    if do_cache {
-        if dry_run {
-            println!("  {} Would clear APT package cache", style::accent("→"));
-        } else {
-            crate::cli::modern_ui::print_info("Clearing package cache...");
-
-            report_cache_clean(clean_package_cache())?;
-        }
-    }
-
     Ok(())
-}
-
-#[cfg(any(test, all(feature = "debian-pure", not(feature = "debian"))))]
-fn report_cache_clean(result: Result<(usize, u64)>) -> Result<()> {
-    match result {
-        Ok((removed, freed)) => {
-            println!(
-                "  {} Removed {} files, freed {:.2} MB",
-                style::positive("✓"),
-                removed,
-                freed as f64 / 1024.0 / 1024.0
-            );
-            Ok(())
-        }
-        Err(e) => {
-            crate::cli::modern_ui::print_error(&format!("Failed to clear cache: {e}"));
-            Err(e)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -723,33 +513,53 @@ mod tests {
     }
 
     #[test]
-    fn apt_all_requests_unsupported_cache_cleanup() {
-        assert!(apt_cleanup_requests_unsupported_work(false, false, true));
-        assert!(apt_cleanup_requests_unsupported_work(true, false, false));
-        assert!(apt_cleanup_requests_unsupported_work(false, true, false));
-        assert!(!apt_cleanup_requests_unsupported_work(false, false, false));
-        assert!(apt_cleanup_requests_unsupported_work(true, true, false));
+    fn mock_cleanup_respects_distribution_and_dry_run() {
+        use crate::core::env::distro::Distro;
+        for distro in [Distro::Debian, Distro::Ubuntu] {
+            clean_mock(distro, true, false, false, false, true).unwrap();
+            for (cache, aur, all) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let error = clean_mock(distro, true, cache, aur, all, true).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "Cache and AUR cleanup are not supported on the APT backend"
+                );
+            }
+        }
+        clean_mock(Distro::Fedora, false, false, false, true, true).unwrap();
+        let error = clean_mock(Distro::Fedora, false, false, true, true, true).unwrap_err();
+        assert_eq!(error.to_string(), "AUR cleanup is not available on Fedora");
+        clean_mock(Distro::Arch, false, false, true, false, true).unwrap();
+        let error = clean_mock(Distro::Arch, false, false, false, true, false).unwrap_err();
+        assert!(error.to_string().contains("use --dry-run"));
     }
 
     #[test]
     fn cache_clean_failure_returns_err() {
-        let result = report_cache_clean(Err(anyhow::anyhow!("permission denied")));
+        let result = report_cache_clean(Err(anyhow::anyhow!("permission denied")), false);
         assert!(
             result.is_err(),
             "failed cache cleanup must be a CLI error so the process exits non-zero"
         );
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("permission denied"),
+            format!("{:#}", result.unwrap_err()).contains("permission denied"),
             "original cache cleanup error must be preserved"
         );
     }
 
     #[test]
     fn cache_clean_success_returns_ok() {
-        assert!(report_cache_clean(Ok((3, 4096))).is_ok());
+        assert!(report_cache_clean(Ok((3, 4096)), false).is_ok());
+    }
+
+    #[test]
+    fn cache_preview_propagates_lookup_errors() {
+        let error = report_cache_clean(Err(anyhow::anyhow!("unreadable cache")), true).unwrap_err();
+        assert_eq!(error.to_string(), "Failed to preview package cache");
+        assert_eq!(error.root_cause().to_string(), "unreadable cache");
     }
 
     #[test]

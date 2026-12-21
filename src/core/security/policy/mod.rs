@@ -15,13 +15,16 @@ use thiserror::Error;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
+use crate::cli::style::sanitize_terminal_text;
 use crate::core::paths;
 use crate::package_managers::types::SecurityOrigin;
 
+#[cfg(test)]
+pub(crate) use license::classify_license_expression;
 pub use license::combined_license_expression;
 pub(crate) use license::{
-    LicenseClassification, assess_license_expression, classify_license_expression,
-    license_matches_allowlist, spdx_license_tokens,
+    LicenseClassification, assess_license_expression, license_matches_allowlist,
+    spdx_license_tokens,
 };
 
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
@@ -261,6 +264,7 @@ pub fn explicit_policy_exists() -> bool {
 
 pub fn policy_handoff() -> anyhow::Result<Option<String>> {
     if !explicit_policy_exists() {
+        reject_legacy_security_file(&paths::config_dir().join("config.toml"))?;
         return Ok(None);
     }
     let bytes = serde_json::to_vec(&SecurityPolicy::load_default()?)?;
@@ -280,12 +284,13 @@ impl SecurityPolicy {
     /// [`PolicyError::Parse`] for malformed TOML or unsupported policy fields.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
         let path = path.as_ref();
+        let safe_path = sanitize_terminal_text(&path.display().to_string());
         let content = read_policy_file(path).map_err(|source| PolicyError::Read {
-            path: path.display().to_string(),
+            path: safe_path.clone(),
             source,
         })?;
         toml::from_str(&content).map_err(|source| PolicyError::Parse {
-            path: path.display().to_string(),
+            path: safe_path,
             source,
         })
     }
@@ -369,10 +374,11 @@ impl SecurityPolicy {
     pub fn source_grade(origin: &crate::package_managers::types::SecurityOrigin) -> SecurityGrade {
         use crate::package_managers::types::SecurityOrigin;
         match origin {
-            SecurityOrigin::ArchRepository { .. }
-            | SecurityOrigin::OtherRepository { .. }
-            | SecurityOrigin::DistributionPackage => SecurityGrade::Verified,
-            SecurityOrigin::AurArchive
+            SecurityOrigin::ArchRepository { .. } | SecurityOrigin::DistributionPackage => {
+                SecurityGrade::Verified
+            }
+            SecurityOrigin::OtherRepository { .. }
+            | SecurityOrigin::AurArchive
             | SecurityOrigin::LocalArchive
             | SecurityOrigin::NpmRegistry
             | SecurityOrigin::CargoRegistry
@@ -406,7 +412,7 @@ impl SecurityPolicy {
                 )?;
             } else if !assessment.findings.is_empty() && self.minimum_grade > SecurityGrade::Risk {
                 return Err(PolicyError::PotentialFinding {
-                    name: crate::cli::style::sanitize_terminal_text(&package.name),
+                    name: sanitize_terminal_text(&package.name),
                     minimum: self.minimum_grade,
                 });
             }
@@ -442,7 +448,7 @@ impl SecurityPolicy {
     ) -> Result<(), PolicyError> {
         if grade < self.minimum_grade {
             return Err(PolicyError::GradeTooLow {
-                name: name.to_string(),
+                name: sanitize_terminal_text(name),
                 grade,
                 minimum: self.minimum_grade,
             });
@@ -450,19 +456,19 @@ impl SecurityPolicy {
 
         if self.banned_packages.iter().any(|banned| banned == name) {
             return Err(PolicyError::Banned {
-                name: name.to_string(),
+                name: sanitize_terminal_text(name),
             });
         }
 
         if is_aur && !self.allow_aur {
             return Err(PolicyError::AurDisabled {
-                name: name.to_string(),
+                name: sanitize_terminal_text(name),
             });
         }
 
         if self.require_pgp && grade < SecurityGrade::Verified {
             return Err(PolicyError::PgpRequired {
-                name: name.to_string(),
+                name: sanitize_terminal_text(name),
             });
         }
 
@@ -471,13 +477,13 @@ impl SecurityPolicy {
                 Some(lic) if license_matches_allowlist(lic, &self.allowed_licenses) => {}
                 Some(lic) => {
                     return Err(PolicyError::LicenseNotAllowed {
-                        name: name.to_string(),
-                        license: lic.to_string(),
+                        name: sanitize_terminal_text(name),
+                        license: sanitize_terminal_text(lic),
                     });
                 }
                 None => {
                     return Err(PolicyError::LicenseUnknown {
-                        name: name.to_string(),
+                        name: sanitize_terminal_text(name),
                     });
                 }
             }
@@ -488,17 +494,18 @@ impl SecurityPolicy {
 }
 
 fn reject_legacy_security_file(path: &Path) -> Result<(), PolicyError> {
+    let safe_path = sanitize_terminal_text(&path.display().to_string());
     match read_policy_file(path) {
         Ok(content) => {
             let table = toml::from_str(&content).map_err(|source| PolicyError::Parse {
-                path: path.display().to_string(),
+                path: safe_path,
                 source,
             })?;
             validate_legacy_security_config(&table, path)
         }
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(PolicyError::Read {
-            path: path.display().to_string(),
+            path: safe_path,
             source,
         }),
     }
@@ -512,7 +519,7 @@ pub(crate) fn validate_legacy_security_config(
         && !security.as_table().is_some_and(toml::Table::is_empty)
     {
         return Err(PolicyError::LegacySecurityConfig {
-            path: path.display().to_string(),
+            path: sanitize_terminal_text(&path.display().to_string()),
         });
     }
     Ok(())

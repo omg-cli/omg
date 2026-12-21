@@ -1,7 +1,8 @@
 //! Shared audit findings joined to exact installed SBOM components.
 use super::sbom::{
     Sbom, SbomComponent, SbomError, SbomLicense, SbomLicenseInfo, SbomMetadata, SbomProperty,
-    SbomTool, SbomVulnAdvisory, SbomVulnAffects, SbomVulnRating, SbomVulnSource, SbomVulnerability,
+    SbomTool, SbomVulnAdvisory, SbomVulnAffects, SbomVulnAnalysis, SbomVulnRating,
+    SbomVulnReference, SbomVulnSource, SbomVulnerability,
 };
 use super::scan::{AdvisorySeverity, AuditCoverage, SecurityAuditResult};
 use crate::core::env::distro::Distro;
@@ -62,17 +63,165 @@ pub(super) async fn generate_with_audit() -> Result<(Sbom, SecurityAuditResult),
     })
 }
 
+fn security_origin_key(
+    origin: &crate::package_managers::types::SecurityOrigin,
+) -> (u8, &str, &str) {
+    use crate::package_managers::types::SecurityOrigin;
+    match origin {
+        SecurityOrigin::ArchRepository { repository } => (0, repository.as_str(), ""),
+        SecurityOrigin::OtherRepository { repository } => (1, repository.as_str(), ""),
+        SecurityOrigin::AurArchive => (2, "", ""),
+        SecurityOrigin::LocalArchive => (3, "", ""),
+        SecurityOrigin::DistributionPackage => (4, "", ""),
+        SecurityOrigin::NpmRegistry => (5, "", ""),
+        SecurityOrigin::CargoRegistry => (6, "", ""),
+        SecurityOrigin::PyPiRegistry => (7, "", ""),
+        SecurityOrigin::GoModule => (8, "", ""),
+        SecurityOrigin::RuntimeVendor { runtime, vendor } => (9, runtime.as_str(), vendor.as_str()),
+        SecurityOrigin::Unknown => (10, "", ""),
+    }
+}
+
+/// Determine the CycloneDX 1.6 (ECMA-424) rating method and optional CVSS vector
+/// from a raw OSV/advisory score string.
+fn rating_method_and_vector(raw_score: Option<&str>) -> (&'static str, Option<String>) {
+    let Some(raw) = raw_score.map(str::trim) else {
+        return ("other", None);
+    };
+    if raw.starts_with("CVSS:4.0/") {
+        ("CVSSv4", Some(raw.to_owned()))
+    } else if raw.starts_with("CVSS:3.1/") {
+        ("CVSSv31", Some(raw.to_owned()))
+    } else if raw.starts_with("CVSS:3.0/") {
+        ("CVSSv3", Some(raw.to_owned()))
+    } else if raw.starts_with("AV:") || raw.starts_with("(AV:") {
+        ("CVSSv2", Some(raw.to_owned()))
+    } else {
+        ("other", None)
+    }
+}
+
+/// Classify a package license string into CycloneDX 1.6 (ECMA-424) `expression`
+/// (for compound SPDX expressions with `AND`/`OR`/`WITH`), `license.id` (for
+/// recognized SPDX identifiers), or `license.name` (for custom license strings).
+fn classify_license(raw: &str) -> SbomLicense {
+    let trimmed = raw.trim();
+    let is_compound_spdx =
+        trimmed.contains(" AND ") || trimmed.contains(" OR ") || trimmed.contains(" WITH ");
+    if is_compound_spdx {
+        return SbomLicense {
+            license: None,
+            expression: Some(trimmed.to_owned()),
+        };
+    }
+    const KNOWN_SPDX_IDS: &[&str] = &[
+        "0BSD",
+        "AGPL-3.0-only",
+        "AGPL-3.0-or-later",
+        "Apache-2.0",
+        "Artistic-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "BSL-1.0",
+        "CC-BY-4.0",
+        "CC-BY-SA-4.0",
+        "CC0-1.0",
+        "CDDL-1.0",
+        "EPL-2.0",
+        "EUPL-1.2",
+        "FTL",
+        "GPL-2.0-only",
+        "GPL-2.0-or-later",
+        "GPL-3.0-only",
+        "GPL-3.0-or-later",
+        "HPND",
+        "ISC",
+        "LGPL-2.1-only",
+        "LGPL-2.1-or-later",
+        "LGPL-3.0-only",
+        "LGPL-3.0-or-later",
+        "Libpng",
+        "MIT",
+        "MPL-2.0",
+        "NCSA",
+        "NTP",
+        "OFL-1.1",
+        "OpenSSL",
+        "PSF-2.0",
+        "PostgreSQL",
+        "Python-2.0",
+        "SGI-B-2.0",
+        "Unicode-3.0",
+        "Unicode-DFS-2016",
+        "Unlicense",
+        "WTFPL",
+        "X11",
+        "Zlib",
+        "bzip2-1.0.6",
+        "curl",
+    ];
+    if KNOWN_SPDX_IDS.contains(&trimmed) {
+        SbomLicense {
+            license: Some(SbomLicenseInfo {
+                id: Some(trimmed.to_owned()),
+                name: None,
+            }),
+            expression: None,
+        }
+    } else {
+        SbomLicense {
+            license: Some(SbomLicenseInfo {
+                id: None,
+                name: Some(trimmed.to_owned()),
+            }),
+            expression: None,
+        }
+    }
+}
+
+/// Map a native advisory's published severity string to the CycloneDX 1.5/1.6
+/// `vulnerability.ratings[].severity` enum (CISA 2025 SBOM / CycloneDX 1.6).
+fn normalize_cyclonedx_severity(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "critical" => Some("critical"),
+        "important" | "high" => Some("high"),
+        "moderate" | "medium" => Some("medium"),
+        "low" => Some("low"),
+        "info" | "informational" => Some("info"),
+        "none" => Some("none"),
+        "unknown" => Some("unknown"),
+        _ => None,
+    }
+}
+
+/// Sort both inventory snapshots by the full `SbomPackage` equality key so
+/// reordering never causes false-positive drift detection (CISA 2025 SBOM).
 fn verify_inventory(
     installed: &mut [SbomPackage],
     after: &mut [SbomPackage],
 ) -> anyhow::Result<()> {
     let compare = |left: &SbomPackage, right: &SbomPackage| {
-        let (left, right) = (&left.package, &right.package);
-        (&left.name, &left.version, &left.architecture).cmp(&(
-            &right.name,
-            &right.version,
-            &right.architecture,
-        ))
+        let (lp, rp) = (&left.package, &right.package);
+        (
+            &lp.name,
+            &lp.version,
+            &lp.architecture,
+            &lp.advisory_source,
+            &lp.description,
+            &lp.licenses,
+            &left.rpm_vendor,
+            security_origin_key(&lp.origin),
+        )
+            .cmp(&(
+                &rp.name,
+                &rp.version,
+                &rp.architecture,
+                &rp.advisory_source,
+                &rp.description,
+                &rp.licenses,
+                &right.rpm_vendor,
+                security_origin_key(&rp.origin),
+            ))
     };
     installed.sort_unstable_by(compare);
     after.sort_unstable_by(compare);
@@ -85,10 +234,10 @@ fn verify_inventory(
 
 fn purl(record: &SbomPackage, distro: Distro) -> anyhow::Result<Option<String>> {
     let package = &record.package;
-    let (kind, namespace) = match distro {
-        Distro::Arch => ("alpm", Some(Cow::Borrowed("arch"))),
-        Distro::Debian => ("deb", Some(Cow::Borrowed("debian"))),
-        Distro::Ubuntu => ("deb", Some(Cow::Borrowed("ubuntu"))),
+    let (kind, namespace, require_namespace) = match distro {
+        Distro::Arch => ("alpm", Some(Cow::Borrowed("arch")), true),
+        Distro::Debian => ("deb", Some(Cow::Borrowed("debian")), true),
+        Distro::Ubuntu => ("deb", Some(Cow::Borrowed("ubuntu")), true),
         Distro::Fedora => (
             "rpm",
             record.rpm_vendor.as_deref().map(|vendor| {
@@ -99,8 +248,10 @@ fn purl(record: &SbomPackage, distro: Distro) -> anyhow::Result<Option<String>> 
                     Cow::Owned(vendor.to_lowercase())
                 }
             }),
+            true,
         ),
-        _ => anyhow::bail!("Unsupported SBOM distribution"),
+        Distro::MacOS => ("brew", None, false),
+        Distro::Unknown => anyhow::bail!("Unsupported SBOM distribution"),
     };
     anyhow::ensure!(
         !package.name.is_empty() && !package.version.is_empty(),
@@ -127,19 +278,27 @@ fn purl(record: &SbomPackage, distro: Distro) -> anyhow::Result<Option<String>> 
     } else {
         &package.version
     };
-    Ok(namespace.map(|namespace| {
-        let mut value = format!(
+    if require_namespace && namespace.is_none() {
+        return Ok(None);
+    }
+    let mut value = match namespace {
+        Some(namespace) => format!(
             "pkg:{kind}/{}/{}@{}",
             urlencoding::encode(&namespace),
             urlencoding::encode(&package.name),
             urlencoding::encode(version)
-        );
-        if !qualifiers.is_empty() {
-            value.push('?');
-            value.push_str(&qualifiers.join("&"));
-        }
-        value
-    }))
+        ),
+        None => format!(
+            "pkg:{kind}/{}@{}",
+            urlencoding::encode(&package.name),
+            urlencoding::encode(version)
+        ),
+    };
+    if !qualifiers.is_empty() {
+        value.push('?');
+        value.push_str(&qualifiers.join("&"));
+    }
+    Ok(Some(value))
 }
 
 fn compose(
@@ -155,7 +314,8 @@ fn compose(
         Distro::Debian => "Debian",
         Distro::Ubuntu => "Ubuntu",
         Distro::Fedora => "Fedora",
-        _ => anyhow::bail!("Unsupported SBOM distribution"),
+        Distro::MacOS => "macOS",
+        Distro::Unknown => anyhow::bail!("Unsupported SBOM distribution"),
     };
     let mut components = Vec::new();
     let mut identities = std::collections::BTreeMap::new();
@@ -269,18 +429,13 @@ fn compose(
             bom_ref: Some(reference.clone()),
             name: package.name.clone(),
             version: package.version.clone(),
-            description: Some(package.description.clone()),
+            description: (!package.description.is_empty()).then(|| package.description.clone()),
             purl: package_url,
             licenses: package
                 .licenses
                 .iter()
-                .map(|license| SbomLicense {
-                    license: Some(SbomLicenseInfo {
-                        id: None,
-                        name: Some(license.clone()),
-                    }),
-                    expression: None,
-                })
+                .filter(|license| !license.trim().is_empty())
+                .map(|license| classify_license(license))
                 .collect(),
             hashes: vec![],
             external_references: vec![],
@@ -325,13 +480,23 @@ fn compose(
                     Some(AdvisorySeverity::Important) => Some("high"),
                     Some(AdvisorySeverity::Moderate) => Some("medium"),
                     Some(AdvisorySeverity::Low) => Some("low"),
-                    _ => None,
+                    Some(AdvisorySeverity::Unspecified) | None => {
+                        finding.native_advisory.as_ref().and_then(|native| {
+                            normalize_cyclonedx_severity(&native.published_severity)
+                        })
+                    }
+                };
+                let (method, vector) = if score.is_some() {
+                    rating_method_and_vector(finding.score.as_deref())
+                } else {
+                    ("other", None)
                 };
                 let ratings = if score.is_some() || severity.is_some() {
                     vec![SbomVulnRating {
                         score,
                         severity: severity.map(str::to_owned),
-                        method: Some("other".into()),
+                        method: Some(method.into()),
+                        vector,
                     }]
                 } else {
                     vec![]
@@ -384,34 +549,56 @@ fn compose(
                         .filter(|property| !property.value.is_empty()),
                     );
                 }
+                let (advisories, references) = finding.native_advisory.as_ref().map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |native| {
+                        let mut advisories = Vec::new();
+                        let mut references = Vec::new();
+                        for reference in &native.references {
+                            let Some(url) = super::advisory_review::safe_reference(&reference.url)
+                            else {
+                                continue;
+                            };
+                            advisories.push(SbomVulnAdvisory {
+                                title: Some(format!("{}: {}", reference.kind, reference.id)),
+                                url: url.clone(),
+                            });
+                            if !reference.id.trim().is_empty() {
+                                references.push(SbomVulnReference {
+                                    id: reference.id.clone(),
+                                    source: SbomVulnSource {
+                                        name: reference.kind.clone(),
+                                        url: Some(url),
+                                    },
+                                });
+                            }
+                        }
+                        (advisories, references)
+                    },
+                );
+                let analysis = Some(SbomVulnAnalysis {
+                    state: "in_triage".into(),
+                    detail: Some(
+                        match finding.applicability {
+                            super::scan::FindingApplicability::Applicable => {
+                                "Installed package version matches advisory coordinates"
+                            }
+                            super::scan::FindingApplicability::Possible => {
+                                "Possible source-level advisory match; manual review required"
+                            }
+                        }
+                        .into(),
+                    ),
+                });
                 vulnerabilities.push(SbomVulnerability {
                     id: finding.id.clone(),
                     source: Some(source),
                     ratings,
-                    description: Some(description),
+                    description: (!description.is_empty()).then_some(description),
                     affects,
-                    references: vec![],
-                    advisories: finding
-                        .native_advisory
-                        .as_ref()
-                        .map(|native| {
-                            native
-                                .references
-                                .iter()
-                                .filter_map(|reference| {
-                                    let url =
-                                        super::advisory_review::safe_reference(&reference.url)?;
-                                    Some(SbomVulnAdvisory {
-                                        title: Some(format!(
-                                            "{}: {}",
-                                            reference.kind, reference.id
-                                        )),
-                                        url,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    references,
+                    advisories,
+                    analysis,
                     properties,
                 });
             }
@@ -874,7 +1061,17 @@ mod tests {
             evidence.advisories[0].title.as_deref(),
             Some("bugzilla: BZ-fixture")
         );
-        assert!(evidence.references.is_empty());
+        assert_eq!(evidence.references.len(), 1);
+        assert_eq!(evidence.references[0].id, "BZ-fixture");
+        assert_eq!(evidence.references[0].source.name, "bugzilla");
+        assert_eq!(
+            evidence.references[0].source.url.as_deref(),
+            Some(public_reference)
+        );
+        assert_eq!(
+            evidence.analysis.as_ref().map(|a| a.state.as_str()),
+            Some("in_triage")
+        );
         assert!(evidence.properties.iter().any(|property| property.name
             == "omg:advisory:published-severity"
             && property.value == "Important"));
@@ -963,5 +1160,150 @@ mod tests {
             compose_fixture(&[package], Some(&missing), Distro::Debian).is_err(),
             "reported coverage may not omit an installed identity"
         );
+    }
+
+    #[test]
+    fn native_advisory_published_severity_populates_ratings_when_advisory_severity_absent() {
+        let package = SecurityPackage {
+            origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
+            name: "openssl".into(),
+            version: "1:3.2.1-1".into(),
+            advisory_source: None,
+            architecture: Some("x86_64".into()),
+            description: String::new(),
+            licenses: vec!["Apache-2.0".into(), "   ".into()],
+        };
+        let audit = SecurityAuditResult {
+            coverage: AuditCoverage::Unreported,
+            total_vulnerabilities: 1,
+            high_severity: 0,
+            vulnerabilities: vec![(
+                package.name.clone(),
+                vec![Vulnerability {
+                    applicability: crate::core::security::scan::FindingApplicability::Applicable,
+                    id: "FEDORA-2026-0001".into(),
+                    summary: "Moderate issue".into(),
+                    score: None,
+                    advisory_severity: Some(AdvisorySeverity::Unspecified),
+                    native_advisory: Some(crate::core::security::scan::NativeAdvisory {
+                        source: "dnf5".into(),
+                        advisory_nevra: "openssl-1:3.2.1-2.x86_64".into(),
+                        published_severity: "Moderate".into(),
+                        description: String::new(),
+                        references: vec![],
+                    }),
+                    affected_installed: vec![InstalledIdentity::from(&package)],
+                }],
+            )],
+        };
+        let sbom = compose_fixture(&[package], Some(&audit), Distro::Fedora).unwrap();
+        assert_eq!(sbom.components[0].description, None);
+        assert_eq!(sbom.components[0].licenses.len(), 1);
+        assert_eq!(sbom.vulnerabilities[0].ratings.len(), 1);
+        assert_eq!(
+            sbom.vulnerabilities[0].ratings[0].severity.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(sbom.vulnerabilities[0].description, None);
+    }
+
+    #[test]
+    fn verify_inventory_sorts_by_full_equality_key_for_same_identity_records() -> anyhow::Result<()>
+    {
+        let make = |vendor: Option<&str>| SbomPackage {
+            package: SecurityPackage {
+                origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
+                name: "dup".into(),
+                version: "1.0-1".into(),
+                advisory_source: None,
+                architecture: Some("x86_64".into()),
+                description: String::new(),
+                licenses: vec![],
+            },
+            rpm_vendor: vendor.map(str::to_owned),
+        };
+        let mut installed = [make(Some("VendorB")), make(Some("VendorA"))];
+        let mut after = [make(Some("VendorA")), make(Some("VendorB"))];
+        verify_inventory(&mut installed, &mut after)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cyclonedx_16_cvss_method_spdx_expression_vex_and_macos_brew_purl() {
+        let package = SecurityPackage {
+            origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
+            name: "ripgrep".into(),
+            version: "14.1.1".into(),
+            advisory_source: None,
+            architecture: Some("arm64".into()),
+            description: "Fast search tool".into(),
+            licenses: vec!["MIT OR Unlicense".into(), "Apache-2.0".into()],
+        };
+        let audit = SecurityAuditResult {
+            coverage: AuditCoverage::Unreported,
+            total_vulnerabilities: 2,
+            high_severity: 2,
+            vulnerabilities: vec![(
+                package.name.clone(),
+                vec![
+                    Vulnerability {
+                        applicability:
+                            crate::core::security::scan::FindingApplicability::Applicable,
+                        id: "CVE-2026-3100".into(),
+                        summary: "CVSS 3.1 vector".into(),
+                        score: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".into()),
+                        advisory_severity: None,
+                        native_advisory: None,
+                        affected_installed: vec![InstalledIdentity::from(&package)],
+                    },
+                    Vulnerability {
+                        applicability: crate::core::security::scan::FindingApplicability::Possible,
+                        id: "CVE-2026-4000".into(),
+                        summary: "CVSS 4.0 vector".into(),
+                        score: Some(
+                            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+                                .into(),
+                        ),
+                        advisory_severity: None,
+                        native_advisory: None,
+                        affected_installed: vec![InstalledIdentity::from(&package)],
+                    },
+                ],
+            )],
+        };
+        let sbom = compose_fixture(&[package], Some(&audit), Distro::MacOS).unwrap();
+        assert_eq!(sbom.metadata.component.as_ref().unwrap().name, "macOS");
+        assert_eq!(
+            sbom.components[0].purl.as_deref(),
+            Some("pkg:brew/ripgrep@14.1.1?arch=arm64")
+        );
+        assert_eq!(
+            sbom.components[0].licenses[0].expression.as_deref(),
+            Some("MIT OR Unlicense")
+        );
+        assert!(sbom.components[0].licenses[0].license.is_none());
+        assert_eq!(
+            sbom.components[0].licenses[1]
+                .license
+                .as_ref()
+                .unwrap()
+                .id
+                .as_deref(),
+            Some("Apache-2.0")
+        );
+        assert_eq!(
+            sbom.vulnerabilities[0].ratings[0].method.as_deref(),
+            Some("CVSSv31")
+        );
+        assert!(sbom.vulnerabilities[0].ratings[0].vector.is_some());
+        assert_eq!(
+            sbom.vulnerabilities[0].analysis.as_ref().unwrap().state,
+            "in_triage"
+        );
+        assert_eq!(
+            sbom.vulnerabilities[1].ratings[0].method.as_deref(),
+            Some("CVSSv4")
+        );
+        assert!(sbom.vulnerabilities[1].ratings[0].vector.is_some());
     }
 }

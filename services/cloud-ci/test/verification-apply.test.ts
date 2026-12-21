@@ -69,30 +69,40 @@ test("each fresh portable workspace receives only declared blob-matched patch by
             regression: { path: testPath },
         };
 
+        const source = path.join(workspace, "src/bug.rs");
+        const original = await readFile(source, "utf8");
+
+        const invalidPath = {
+            ...proposal,
+            changes: [{ ...proposal.changes[0], path: "../outside.mjs" }, proposal.changes[1]],
+        };
+
+        await expect(applyValidatedProposal(invalidPath, context)).rejects.toThrow(
+            "Invalid declared patch bytes",
+        );
+
+        const invalidDigest = {
+            ...proposal,
+            changes: [proposal.changes[0], { ...proposal.changes[1], sha256: "0".repeat(64) }],
+        };
+
+        await expect(applyValidatedProposal(invalidDigest, context)).rejects.toThrow(
+            "Invalid declared patch bytes",
+        );
+        expect(await readFile(source, "utf8")).toBe(original);
+
+        await writeFile(source, "tampered");
+        await expect(applyValidatedProposal(proposal, context)).rejects.toThrow(
+            "Patch original blob mismatch",
+        );
+        expect(await readFile(source, "utf8")).toBe("tampered");
+
+        await writeFile(source, original);
         await applyValidatedProposal(proposal, context);
         expect(await readFile(path.join(workspace, "src/bug.rs"), "utf8")).toBe(
             proposal.changes[0].newContent,
         );
         expect(await readFile(path.join(workspace, testPath), "utf8")).toBe("// regression\n");
-        await writeFile(path.join(workspace, "src/bug.rs"), "tampered");
-
-        for (const candidate of [
-            proposal,
-            {
-                ...proposal,
-                changes: [{ ...proposal.changes[0], path: "../outside.mjs" }, proposal.changes[1]],
-            },
-        ]) {
-            let rejected = false;
-
-            try {
-                await applyValidatedProposal(candidate, context);
-            } catch {
-                rejected = true;
-            }
-
-            expect(rejected).toBe(true);
-        }
     } finally {
         await rm(root, { recursive: true, force: true });
     }

@@ -85,6 +85,10 @@ impl TestPackageManager {
     /// Create with update scenario
     pub fn with_updates() -> Self {
         let pm = Self::with_defaults();
+        pm.add_package("firefox", "121.0-1", "Web browser");
+        pm.add_package("vim", "8.0-1", "Text editor");
+        pm.install_package("firefox");
+        pm.install_package("vim");
         pm.set_updates(vec![
             UpdateInfo {
                 architecture: None,
@@ -249,6 +253,7 @@ impl PackageManager for TestPackageManager {
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
         let package = package.to_string();
         Box::pin(async move {
+            self.ensure_operation_succeeds("Is installed")?;
             Ok(self
                 .installed
                 .lock()
@@ -337,6 +342,7 @@ mod tests {
         pm.set_fail_operations(true);
 
         assert!(pm.search("test").await.is_err());
+        assert!(pm.is_installed("test").await.is_err());
         assert!(pm.install(&["test".to_string()]).await.is_err());
         assert!(pm.update().await.is_err());
     }
@@ -353,10 +359,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mock_updates() {
+    async fn test_mock_updates() -> Result<()> {
         let pm = TestPackageManager::with_updates();
-        let updates = pm.list_updates().await.unwrap();
+        let updates = pm.list_updates().await?;
         assert_eq!(updates.len(), 2);
-        assert_eq!(updates[0].name, "firefox");
+        for update in &updates {
+            let package = pm.info(&update.name).await?.expect("installed package");
+            assert!(package.installed);
+            assert_eq!(package.version, parse_version_or_zero(&update.old_version));
+        }
+        pm.update().await?;
+        assert!(pm.list_updates().await?.is_empty());
+        for update in updates {
+            let package = pm.info(&update.name).await?.expect("updated package");
+            assert_eq!(package.version, parse_version_or_zero(&update.new_version));
+        }
+        Ok(())
     }
 }

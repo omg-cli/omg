@@ -272,11 +272,20 @@ fn native_preflight_free_space() -> Result<()> {
     check_free_space_bytes(available, false)
 }
 
-fn coordinator_attended_from(value: Option<&std::ffi::OsStr>, fallback: bool) -> bool {
-    match value.and_then(|value| value.to_str()) {
+/// Parse the outer terminal's attendance flag propagated across the PTY
+/// boundary. Missing or unrecognized values fail closed (`false`) so the
+/// inner PTY slave can never be mistaken for an attended outer terminal.
+fn coordinator_attended_from(value: Option<&std::ffi::OsStr>) -> bool {
+    match value.and_then(std::ffi::OsStr::to_str) {
         Some("1") => true,
         Some("0") => false,
-        _ => fallback,
+        other => {
+            tracing::warn!(
+                ?other,
+                "Missing or invalid {ATTENDED_ENV}; failing closed to unattended mode"
+            );
+            false
+        }
     }
 }
 
@@ -510,6 +519,7 @@ struct Commands {
     attended: bool,
     runtime: OmarchyRuntime,
     authorization: Option<tokio::task::JoinHandle<()>>,
+    authorization_attempted: bool,
     inhibitor_attempted: bool,
     active: Option<tokio::process::Child>,
     foreground: Option<nix::unistd::Pid>,
@@ -565,6 +575,7 @@ impl Commands {
             attended: false,
             runtime,
             authorization: None,
+            authorization_attempted: false,
             inhibitor_attempted: false,
             active: None,
             foreground: None,
@@ -619,12 +630,11 @@ impl Commands {
         )
         .context("Cannot build the selected Omarchy runtime's command path")?;
         let mut command = Command::new(program);
+        crate::core::privilege::scrub_std_env(command.as_std_mut());
         command
             .args(args)
             .kill_on_drop(true)
             .env("PATH", path)
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
             .env("OMARCHY_PATH", omarchy_root)
             .env("OMARCHY_MIGRATION_STATE", &self.runtime.migration_state)
             .env_remove(LOCK_FD)
@@ -714,14 +724,7 @@ impl Commands {
         crate::core::privilege::root_controlled_program_path(name).ok()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "uses self.migration_overrides in unit tests"
-        )
-    )]
-    fn is_package_installed(&self, name: &str) -> Result<bool> {
+    async fn is_package_installed(&self, name: &str) -> Result<bool> {
         #[cfg(test)]
         if let Some(packages) = self
             .migration_overrides
@@ -730,12 +733,15 @@ impl Commands {
         {
             return Ok(packages.contains(name));
         }
-        crate::package_managers::is_installed_fast(name)
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || crate::package_managers::is_installed_fast(&name))
+            .await
+            .context("Package installation check task failed")?
     }
 
     async fn run_sudo(&mut self, args: &[&str], error_context: &str) -> Result<()> {
         let mut command = self.sudo_command()?;
-        command.args(args);
+        command.args(["-n", "--"]).args(args);
         let label = format!("sudo {}", args.join(" "));
         let status = self.run_command(command, &label).await?;
         anyhow::ensure!(status.success(), "{error_context}: {status}");
@@ -896,12 +902,46 @@ impl Commands {
     }
 
     async fn release_authorization(&mut self) {
+        let should_invalidate = self.authorization.is_some() || self.authorization_attempted;
+        self.authorization_attempted = false;
         if let Some(task) = self.authorization.take() {
             task.abort();
             if let Err(error) = task.await
                 && !error.is_cancelled()
             {
                 tracing::warn!("Omarchy authorization worker failed: {error}");
+            }
+        }
+        if should_invalidate {
+            // Invalidate the cached sudo timestamp (sudo(8) `-k`) so the
+            // elevated session does not outlive the Omarchy update.
+            match self.sudo_command() {
+                Ok(mut command) => {
+                    command
+                        .arg("-k")
+                        .kill_on_drop(true)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    match command.status().await {
+                        Ok(status) if status.success() => {}
+                        Ok(status) => {
+                            tracing::warn!(
+                                "Omarchy sudo credential invalidation (sudo -k) exited with {status}"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "Failed to invalidate Omarchy sudo credentials (sudo -k): {error}"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "Could not resolve sudo to invalidate Omarchy credentials: {error}"
+                    );
+                }
             }
         }
     }
@@ -925,13 +965,47 @@ impl StageExecutor for Commands {
                 native_preflight_free_space()?;
                 return Ok(Outcome::Success);
             }
-            Stage::Confirm => return native_confirm_update(self.attended),
+            Stage::Confirm => {
+                let attended = self.attended;
+                return tokio::task::spawn_blocking(move || native_confirm_update(attended))
+                    .await
+                    .context("Omarchy update confirmation task failed")?;
+            }
+            Stage::Authorize => {
+                self.authorization_attempted = true;
+                let mut command = self.sudo_command()?;
+                command.arg("true");
+                let status = self.run_command(command, "sudo true").await?;
+                if status.success() {
+                    self.authorization = Some(tokio::spawn(async {
+                        loop {
+                            tokio::time::sleep(AUTHORIZATION_INTERVAL).await;
+                            let result = async {
+                                let mut command = crate::core::privilege::sudo_command()?;
+                                command.args(["-n", "true"]).kill_on_drop(true);
+                                command.stdout(Stdio::null()).stderr(Stdio::null());
+                                Ok::<_, anyhow::Error>(command.status().await?.success())
+                            }
+                            .await;
+                            if !matches!(result, Ok(true)) {
+                                tracing::warn!("Omarchy update authorization refresh stopped");
+                                break;
+                            }
+                        }
+                    }));
+                    return Ok(Outcome::Success);
+                }
+                return stage_exit_outcome(stage, status, "sudo");
+            }
             Stage::NativePackage(operation) => {
                 self.run_native_package(operation).await?;
                 return Ok(Outcome::Success);
             }
             Stage::RebootPrompt => {
-                if let Some(reason) = native_reboot_reason()? {
+                if let Some(reason) = tokio::task::spawn_blocking(native_reboot_reason)
+                    .await
+                    .context("Omarchy reboot inspection task failed")??
+                {
                     if self.yes || !self.attended {
                         println!("{reason} Run omarchy-system reboot when ready.");
                     } else {
@@ -954,7 +1028,7 @@ impl StageExecutor for Commands {
                 return Ok(Outcome::Success);
             }
             Stage::NativeAur => {
-                super::arch::update_omarchy_aur(self.yes).await?;
+                super::arch::update_omarchy_aur(self.yes, self.attended).await?;
                 return Ok(Outcome::Success);
             }
             Stage::Migrations => {
@@ -1021,24 +1095,6 @@ impl StageExecutor for Commands {
             self.inhibitor_attempted = false;
         }
         if status.success() {
-            if stage == Stage::Authorize {
-                self.authorization = Some(tokio::spawn(async {
-                    loop {
-                        tokio::time::sleep(AUTHORIZATION_INTERVAL).await;
-                        let result = async {
-                            let mut command = crate::core::privilege::sudo_command()?;
-                            command.args(["-n", "true"]).kill_on_drop(true);
-                            command.stdout(Stdio::null()).stderr(Stdio::null());
-                            Ok::<_, anyhow::Error>(command.status().await?.success())
-                        }
-                        .await;
-                        if !matches!(result, Ok(true)) {
-                            tracing::warn!("Omarchy update authorization refresh stopped");
-                            break;
-                        }
-                    }
-                }));
-            }
             return Ok(Outcome::Success);
         }
         stage_exit_outcome(stage, status, program)
@@ -1114,6 +1170,26 @@ fn qualcomm_migration_for_machine(
     Ok(NativeMigration::SkipQualcommHardware)
 }
 
+fn migration_completed(marker: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(marker) {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_file(),
+                "Expected a regular Omarchy migration marker at {}",
+                marker.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Cannot inspect Omarchy migration marker {}",
+                marker.display()
+            )
+        }),
+    }
+}
+
 fn pending_migrations(migrations: &Path, state: &Path) -> Result<Vec<PendingMigration>> {
     let entries = match std::fs::read_dir(migrations) {
         Ok(entries) => entries,
@@ -1131,7 +1207,7 @@ fn pending_migrations(migrations: &Path, state: &Path) -> Result<Vec<PendingMigr
             continue;
         }
         let name = path.file_name().context("Invalid Omarchy migration name")?;
-        if state.join(name).is_file() {
+        if migration_completed(&state.join(name))? {
             continue;
         }
         let contents = read_migration(&path)?;
@@ -1248,7 +1324,7 @@ async fn run_migration_plan(
                 .file_name()
                 .context("Migration name is missing")?,
         );
-        if marker.is_file() {
+        if migration_completed(&marker)? {
             continue;
         }
         anyhow::ensure!(
@@ -1344,7 +1420,7 @@ impl Commands {
                         "Omarchy hardware detection {name} failed: {status}"
                     );
                 }
-                if crate::package_managers::is_installed_fast("hp-omnibook-3-audio")? {
+                if self.is_package_installed("hp-omnibook-3-audio").await? {
                     return Ok(());
                 }
                 NativeOmarchyOperation::InstallOmnibookAudio
@@ -1421,12 +1497,14 @@ impl Commands {
             status.success(),
             "Omarchy hardware detection omarchy-hw-facetimehd failed: {status}"
         );
-        let missing_driver = !self.is_package_installed("facetimehd-dkms")?
-            && !self.is_package_installed("bcwc-pcie")?
-            && !self.is_package_installed("bcwc-pcie-dkms")?;
-        let missing_firmware = !self.is_package_installed("facetimehd-firmware")?
-            && !self.is_package_installed("bcwc-pcie-firmware")?
-            && !self.is_package_installed("facetimehd-firmware-fetcher")?;
+        let missing_driver = !self.is_package_installed("facetimehd-dkms").await?
+            && !self.is_package_installed("bcwc-pcie").await?
+            && !self.is_package_installed("bcwc-pcie-dkms").await?;
+        let missing_firmware = !self.is_package_installed("facetimehd-firmware").await?
+            && !self.is_package_installed("bcwc-pcie-firmware").await?
+            && !self
+                .is_package_installed("facetimehd-firmware-fetcher")
+                .await?;
         if missing_driver || missing_firmware {
             self.run_native_package(NativeOmarchyOperation::InstallFacetimeHd)
                 .await?;
@@ -1435,7 +1513,10 @@ impl Commands {
             )
             .await?;
         }
-        if self.is_package_installed("facetimehd-firmware-fetcher")? {
+        if self
+            .is_package_installed("facetimehd-firmware-fetcher")
+            .await?
+        {
             self.run_sudo(
                 &["systemctl", "enable", "facetimehd-firmware-fetcher.service"],
                 "Failed to enable facetimehd-firmware-fetcher.service",
@@ -1502,15 +1583,16 @@ impl Commands {
             if mise_output.status.success() {
                 let items: serde_json::Value = serde_json::from_slice(&mise_output.stdout)
                     .context("Invalid JSON from `mise ls pi --json`")?;
-                let user_declared = items.as_array().is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry.get("source").is_some_and(|source| {
-                            !source.is_null() && *source != serde_json::Value::Bool(false)
-                        })
+                let entries = items
+                    .as_array()
+                    .context("Expected JSON array from `mise ls pi --json`")?;
+                let user_declared = entries.iter().any(|entry| {
+                    entry.get("source").is_some_and(|source| {
+                        !source.is_null() && *source != serde_json::Value::Bool(false)
                     })
                 });
                 if !user_declared {
-                    if items.as_array().is_some_and(|entries| !entries.is_empty()) {
+                    if !entries.is_empty() {
                         let status = self
                             .run_program(&mise, &["uninstall", "--all", "pi"])
                             .await?;
@@ -1668,10 +1750,47 @@ fn reboot_reason_at(
     Ok(None)
 }
 
+fn lock_path_from(xdg_runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        let candidate = dir.join("omarchy-update.lock");
+        if crate::core::paths::validate_socket_parent(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    crate::core::paths::data_dir().join("run/omarchy-update.lock")
+}
+
 fn lock_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
-        .join("omarchy-update.lock")
+    lock_path_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+}
+
+fn private_log_path() -> PathBuf {
+    lock_path().with_file_name("omarchy-update.log")
+}
+
+fn open_log_file_at(primary: &Path, fallback: &Path) -> Result<File> {
+    match open_owned_file(primary) {
+        Ok(file) => Ok(file),
+        Err(error) => {
+            tracing::warn!(
+                primary = %primary.display(),
+                fallback = %fallback.display(),
+                %error,
+                "Cannot open shared Omarchy update log; falling back to UID-private log"
+            );
+            crate::core::paths::prepare_socket_parent(fallback).with_context(|| {
+                format!(
+                    "Cannot prepare private log directory for {}",
+                    fallback.display()
+                )
+            })?;
+            open_owned_file(fallback)
+        }
+    }
 }
 
 fn open_owned_file(path: &Path) -> Result<File> {
@@ -2209,7 +2328,15 @@ async fn execute_logged(
                     interrupt_coordinator(&child)?;
                 }
                 Some(terminal) = async { resized.recv().await.and(resize_terminal.as_ref()) }, if resize_terminal.is_some() => {
-                    rustix::termios::tcsetwinsize(master.get_ref(), rustix::termios::tcgetwinsize(terminal)?)?;
+                    match rustix::termios::tcgetwinsize(terminal)
+                        .and_then(|winsize| rustix::termios::tcsetwinsize(master.get_ref(), winsize))
+                    {
+                        Ok(()) => {}
+                        Err(rustix::io::Errno::NOTTY | rustix::io::Errno::IO) => {
+                            tracing::debug!("Ignoring transient PTY resize error on detached terminal during Omarchy update");
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
         }
@@ -2268,10 +2395,17 @@ pub(super) async fn maybe_coordinate(intent: UpdateIntent) -> Result<bool> {
     match transport {
         None => {
             runtime.notice_normalization();
-            let lock = open_owned_file(&lock_path())?;
+            let lock_file_path = lock_path();
+            crate::core::paths::prepare_socket_parent(&lock_file_path).with_context(|| {
+                format!(
+                    "Cannot prepare Omarchy update lock directory for {}",
+                    lock_file_path.display()
+                )
+            })?;
+            let lock = open_owned_file(&lock_file_path)?;
             lock.try_lock()
                 .context("An Omarchy update is already running")?;
-            let log = open_owned_file(Path::new(LOG_PATH))?;
+            let log = open_log_file_at(Path::new(LOG_PATH), &private_log_path())?;
             use std::os::unix::fs::PermissionsExt;
             log.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .context("Cannot make the current Omarchy transcript private")?;
@@ -2286,6 +2420,9 @@ pub(super) async fn maybe_coordinate(intent: UpdateIntent) -> Result<bool> {
             if settings.aur.review_pkgbuild {
                 arguments.push("--review");
             }
+            if crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet {
+                arguments.push("--quiet");
+            }
             execute_logged(&executable, &arguments, &lock, &log, &runtime).await?;
         }
         Some(transport) => {
@@ -2297,7 +2434,8 @@ pub(super) async fn maybe_coordinate(intent: UpdateIntent) -> Result<bool> {
                 "Omarchy runtime changed during coordinator handoff"
             );
             let lock = inherited_lock(transport.lock, &lock_path())?;
-            let log = duplicate_inherited(transport.log, Path::new(LOG_PATH))?;
+            let log = duplicate_inherited(transport.log, Path::new(LOG_PATH))
+                .or_else(|_| duplicate_inherited(transport.log, &private_log_path()))?;
             use std::io::IsTerminal;
             anyhow::ensure!(
                 std::io::stdin().is_terminal()
@@ -2305,10 +2443,7 @@ pub(super) async fn maybe_coordinate(intent: UpdateIntent) -> Result<bool> {
                     && log.metadata()?.len() > 0,
                 "Omarchy update transport has no active PTY transcript"
             );
-            let attended = coordinator_attended_from(
-                std::env::var_os(ATTENDED_ENV).as_deref(),
-                console::user_attended(),
-            );
+            let attended = coordinator_attended_from(std::env::var_os(ATTENDED_ENV).as_deref());
             let mut executor = Commands::new(yes, runtime).with_attended(attended);
             let result = tokio::select! {
                 result = workflow(&mut executor, yes) => result,
@@ -4147,8 +4282,9 @@ omarchy-state set reboot-required
         let state = owner.path().join("state-file");
         std::fs::create_dir(&migrations)?;
         std::fs::write(migrations.join("0001.sh"), "echo configuration\n")?;
-        std::fs::write(&state, "preserve state file\n")?;
         let plan = pending_migrations(&migrations, &state)?;
+        std::fs::write(&state, "preserve state file\n")?;
+        assert!(pending_migrations(&migrations, &state).is_err());
         let mut executor = Recorder { calls: 0 };
         run_migration_plan(&plan, &state, &mut executor)
             .await
@@ -4159,6 +4295,25 @@ omarchy-state set reboot-required
         );
         assert_eq!(std::fs::read_to_string(&state)?, "preserve state file\n");
         std::fs::remove_file(&state)?;
+        let marker = state.join("0001.sh");
+        std::fs::create_dir_all(&marker)?;
+        assert!(pending_migrations(&migrations, &state).is_err());
+        assert!(
+            run_migration_plan(&plan, &state, &mut executor)
+                .await
+                .is_err()
+        );
+        assert_eq!(executor.calls, 0);
+        std::fs::remove_dir(&marker)?;
+        std::os::unix::fs::symlink(migrations.join("0001.sh"), &marker)?;
+        assert!(pending_migrations(&migrations, &state).is_err());
+        assert!(
+            run_migration_plan(&plan, &state, &mut executor)
+                .await
+                .is_err()
+        );
+        assert_eq!(executor.calls, 0);
+        std::fs::remove_file(&marker)?;
         run_migration_plan(&plan, &state, &mut executor).await?;
         assert_eq!(
             executor.calls, 1,
@@ -6945,15 +7100,122 @@ omarchy-state set reboot-required
     }
 
     #[test]
-    fn coordinator_attended_from_respects_outer_attendance_env() {
+    fn coordinator_attended_from_fails_closed_on_missing_or_invalid_env() {
         use std::ffi::OsStr;
 
-        assert!(coordinator_attended_from(Some(OsStr::new("1")), false));
-        assert!(!coordinator_attended_from(Some(OsStr::new("0")), true));
-        assert!(coordinator_attended_from(None, true));
-        assert!(!coordinator_attended_from(None, false));
-        assert!(coordinator_attended_from(Some(OsStr::new("other")), true));
-        assert!(!coordinator_attended_from(Some(OsStr::new("other")), false));
+        assert!(coordinator_attended_from(Some(OsStr::new("1"))));
+        assert!(!coordinator_attended_from(Some(OsStr::new("0"))));
+        assert!(!coordinator_attended_from(None));
+        assert!(!coordinator_attended_from(Some(OsStr::new("other"))));
+        assert!(!coordinator_attended_from(Some(OsStr::new(""))));
+    }
+
+    #[tokio::test]
+    async fn run_sudo_passes_non_interactive_end_of_options_and_release_runs_sudo_k() {
+        let owner = private_directory();
+        let runtime = OmarchyRuntime {
+            root: owner.path().to_path_buf(),
+            migration_state: owner.path().join("markers"),
+        };
+        let log = owner.path().join("sudo.log");
+        let sudo_stub = owner.path().join("sudo-stub");
+        write_test_executable(
+            &sudo_stub,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        );
+        let mut commands = Commands::new(false, runtime);
+        commands.migration_overrides = Some(MigrationTestOverrides {
+            sudo_program: Some(sudo_stub),
+            ..Default::default()
+        });
+        commands.authorization_attempted = true;
+        commands
+            .run_sudo(&["systemctl", "daemon-reload"], "test sudo")
+            .await
+            .expect("sudo stub succeeds");
+        commands.release_authorization().await;
+        let recorded = std::fs::read_to_string(&log).expect("sudo invocations logged");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, ["-n -- systemctl daemon-reload", "-k"]);
+    }
+
+    #[test]
+    fn build_program_command_scrubs_dangerous_env_vars() {
+        let owner = private_directory();
+        let runtime = OmarchyRuntime {
+            root: owner.path().to_path_buf(),
+            migration_state: owner.path().join("markers"),
+        };
+        let commands = Commands::new(false, runtime.clone());
+        let envs = temp_env::with_vars(
+            [
+                ("SUDO_ASKPASS", Some("/tmp/fake-askpass")),
+                ("LD_PRELOAD", Some("/tmp/evil.so")),
+                ("SHELLOPTS", Some("xtrace")),
+                ("BASH_FUNC_test%%", Some("() { echo pwned; }")),
+            ],
+            || {
+                let command = commands
+                    .build_program_command(Path::new("/usr/bin/true"), &[], &runtime.root)
+                    .expect("build scrubbed program command");
+                command
+                    .as_std()
+                    .get_envs()
+                    .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            },
+        );
+        for key in [
+            "SUDO_ASKPASS",
+            "LD_PRELOAD",
+            "SHELLOPTS",
+            "BASH_FUNC_test%%",
+        ] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(key)),
+                Some(&None),
+                "{key} must be explicitly scrubbed from Omarchy helper commands"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_path_rejects_empty_and_relative_xdg_runtime_dir_and_avoids_tmp() {
+        use std::ffi::OsStr;
+
+        let expected_fallback = crate::core::paths::data_dir().join("run/omarchy-update.lock");
+        for invalid in [None, Some(OsStr::new("")), Some(OsStr::new("relative/dir"))] {
+            let resolved = lock_path_from(invalid);
+            assert_eq!(resolved, expected_fallback, "input={invalid:?}");
+            assert_ne!(resolved, Path::new("/tmp/omarchy-update.lock"));
+        }
+
+        let valid_runtime = private_directory();
+        let resolved = lock_path_from(Some(valid_runtime.path().as_os_str()));
+        assert_eq!(resolved, valid_runtime.path().join("omarchy-update.lock"));
+    }
+
+    #[test]
+    fn open_log_file_falls_back_to_private_path_when_primary_is_contested() {
+        let dir = private_directory();
+        let target = dir.path().join("target.log");
+        std::fs::write(&target, b"other").expect("create symlink target");
+        let contested = dir.path().join("contested.log");
+        std::os::unix::fs::symlink(&target, &contested).expect("create contested symlink");
+        let fallback = dir.path().join("run/omarchy-update.log");
+
+        let file = open_log_file_at(&contested, &fallback)
+            .expect("contested primary log must fall back cleanly to private path");
+        assert!(fallback.is_file());
+        assert_eq!(
+            file.metadata().expect("opened fallback metadata").ino(),
+            std::fs::metadata(&fallback)
+                .expect("fallback metadata")
+                .ino()
+        );
     }
 
     #[test]
@@ -7033,7 +7295,7 @@ omarchy-state set reboot-required
         let _ = bare.sudo_command();
         let _ = bare.resolve_migration_helper("sh");
         let _ = bare.resolve_optional_helper("sh");
-        let _ = bare.is_package_installed("nonexistent-omg-pkg");
+        let _ = bare.is_package_installed("nonexistent-omg-pkg").await;
 
         let empty_fixture = || NativeMigrationFixture {
             operations: Vec::new(),

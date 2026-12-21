@@ -5,8 +5,8 @@ use serde::Serialize;
 
 use crate::cli::tea::{Cmd, UpdateType};
 use crate::core::packages::PackageService;
-use crate::package_managers::get_package_manager;
 use crate::package_managers::types::qualified_package_name;
+use crate::package_managers::{manager_for, resolve_backend};
 
 #[cfg(feature = "fedora")]
 use anyhow::Context;
@@ -31,6 +31,10 @@ impl OutdatedPackage {
     }
 
     fn other_update_line(&self) -> String {
+        use crate::cli::style::sanitize_terminal_text;
+        let label = sanitize_terminal_text(&self.package_label());
+        let new_ver = sanitize_terminal_text(&self.new_version);
+        let repo = sanitize_terminal_text(&self.repo);
         #[cfg(feature = "fedora")]
         if !self.replaces.is_empty() {
             let replaced = self
@@ -39,24 +43,18 @@ impl OutdatedPackage {
                 .map(|package| {
                     format!(
                         "{}.{} {}",
-                        package.name, package.architecture, package.version
+                        sanitize_terminal_text(&package.name),
+                        sanitize_terminal_text(&package.architecture),
+                        sanitize_terminal_text(&package.version)
                     )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            return format!(
-                "{} {} ({}) replaces {replaced}",
-                self.package_label(),
-                self.new_version,
-                self.repo
-            );
+            return format!("{label} {new_ver} ({repo}) replaces {replaced}");
         }
         format!(
-            "{} {} → {} ({})",
-            self.package_label(),
-            self.current_version,
-            self.new_version,
-            self.repo
+            "{label} {} → {new_ver} ({repo})",
+            sanitize_terminal_text(&self.current_version),
         )
     }
 }
@@ -92,31 +90,44 @@ fn group_updates(updates: &[OutdatedPackage]) -> UpdateGroups<'_> {
     groups
 }
 
+#[cfg(feature = "fedora")]
+type ReplacementMap = std::collections::BTreeMap<
+    (String, String),
+    crate::package_managers::dnf::ReplacementCandidate,
+>;
+
+#[cfg(feature = "fedora")]
+async fn fedora_replacements(
+    backend: crate::package_managers::Backend,
+    query: impl Future<Output = Result<ReplacementMap>>,
+) -> Result<ReplacementMap> {
+    // A Fedora mock also calls itself "dnf". Only the live backend may query the host.
+    if backend == crate::package_managers::Backend::Fedora {
+        query.await
+    } else {
+        Ok(ReplacementMap::new())
+    }
+}
+
 /// Show outdated packages
 pub async fn run(json: bool) -> Result<()> {
     use crate::cli::components::Components;
 
-    // SECURITY: This command has no string inputs, but we validate environment state
     if !json {
         crate::cli::packages::execute_cmd(Components::loading("Checking for updates"))?;
     }
 
-    let pm = get_package_manager()?;
-    #[cfg(feature = "fedora")]
-    let fedora = pm.name() == "dnf";
+    let backend = resolve_backend()?;
+    let pm = manager_for(backend)?;
     let service = PackageService::builder(pm).without_history().build()?;
     #[cfg(feature = "fedora")]
-    let (updates, mut replacement_candidates) = if fedora {
-        tokio::try_join!(
-            service.list_updates(),
+    let (updates, mut replacement_candidates) = tokio::try_join!(
+        service.list_updates(),
+        fedora_replacements(
+            backend,
             crate::package_managers::DnfPackageManager::replacement_candidates(),
-        )?
-    } else {
-        (
-            service.list_updates().await?,
-            std::collections::BTreeMap::new(),
         )
-    };
+    )?;
     #[cfg(not(feature = "fedora"))]
     let updates = service.list_updates().await?;
 
@@ -127,9 +138,18 @@ pub async fn run(json: bool) -> Result<()> {
             let replaces = u
                 .architecture
                 .as_ref()
-                .and_then(|arch| replacement_candidates.remove(&(u.name.clone(), arch.clone())))
-                .filter(|candidate| {
-                    candidate.new_version == u.new_version && candidate.repo == u.repo
+                .and_then(|arch| {
+                    use std::collections::btree_map::Entry;
+
+                    match replacement_candidates.entry((u.name.clone(), arch.clone())) {
+                        Entry::Occupied(entry)
+                            if entry.get().new_version == u.new_version
+                                && entry.get().repo == u.repo =>
+                        {
+                            Some(entry.remove())
+                        }
+                        _ => None,
+                    }
                 })
                 .map_or_else(Vec::new, |candidate| candidate.replaces);
             let update_type = classify_update(&u.old_version, &u.new_version);
@@ -208,10 +228,10 @@ pub async fn run(json: bool) -> Result<()> {
                 .map(|p| {
                     format!(
                         "{} {} → {} ({})",
-                        p.package_label(),
-                        p.current_version,
-                        p.new_version,
-                        p.repo
+                        crate::cli::style::sanitize_terminal_text(&p.package_label()),
+                        crate::cli::style::sanitize_terminal_text(&p.current_version),
+                        crate::cli::style::sanitize_terminal_text(&p.new_version),
+                        crate::cli::style::sanitize_terminal_text(&p.repo)
                     )
                 })
                 .collect(),
@@ -238,9 +258,9 @@ pub async fn run(json: bool) -> Result<()> {
                 .map(|p| {
                     format!(
                         "{} {} → {}",
-                        p.package_label(),
-                        p.current_version,
-                        p.new_version
+                        crate::cli::style::sanitize_terminal_text(&p.package_label()),
+                        crate::cli::style::sanitize_terminal_text(&p.current_version),
+                        crate::cli::style::sanitize_terminal_text(&p.new_version)
                     )
                 })
                 .collect(),
@@ -268,9 +288,9 @@ pub async fn run(json: bool) -> Result<()> {
                 .map(|p| {
                     format!(
                         "{} {} → {}",
-                        p.package_label(),
-                        p.current_version,
-                        p.new_version
+                        crate::cli::style::sanitize_terminal_text(&p.package_label()),
+                        crate::cli::style::sanitize_terminal_text(&p.current_version),
+                        crate::cli::style::sanitize_terminal_text(&p.new_version)
                     )
                 })
                 .collect(),
@@ -336,6 +356,26 @@ fn classify_update(old: &str, new: &str) -> UpdateType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "fedora")]
+    #[tokio::test]
+    async fn only_live_fedora_polls_the_native_replacement_query() {
+        use crate::package_managers::Backend;
+        let query = || async { anyhow::bail!("native query polled") };
+        for backend in [
+            Backend::Mock,
+            Backend::Arch,
+            Backend::Debian,
+            Backend::MacOS,
+        ] {
+            let replacements = fedora_replacements(backend, query())
+                .await
+                .expect("skip native DNF");
+            assert!(replacements.is_empty());
+        }
+        let result = fedora_replacements(Backend::Fedora, query()).await;
+        assert!(matches!(result, Err(error) if error.to_string() == "native query polled"));
+    }
 
     #[test]
     fn unknown_versions_remain_visible_in_output_groups() {

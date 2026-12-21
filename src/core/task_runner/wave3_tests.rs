@@ -109,7 +109,7 @@ fn makefile_parser_dedupes_repeated_targets() {
 #[test]
 fn arg_separator_only_applies_to_flag_swallowing_managers() {
     assert!(needs_arg_separator("npm"));
-    assert!(needs_arg_separator("pnpm"));
+    assert!(!needs_arg_separator("pnpm"));
     assert!(needs_arg_separator("yarn"));
     assert!(needs_arg_separator("composer"));
     assert!(!needs_arg_separator("cargo"));
@@ -128,6 +128,19 @@ fn arg_separator_only_applies_to_flag_swallowing_managers() {
         with_arg_separator("npm", vec!["run".into()], &[]),
         vec!["run".to_string()]
     );
+    assert_eq!(
+        with_arg_separator("npm", vec!["install".into()], &["--offline".into()]),
+        ["install"]
+    );
+}
+
+#[cfg(unix)]
+const MISE_STEP_SHELL: &str = "/bin/sh";
+#[cfg(not(unix))]
+const MISE_STEP_SHELL: &str = "sh";
+
+fn expected_mise_step(cmd: &str) -> String {
+    format!("{MISE_STEP_SHELL} -c '{cmd}' \"$0\" \"$@\"")
 }
 
 #[test]
@@ -142,11 +155,25 @@ fn mise_toml_tasks_detect_string_and_array_runs() {
     let tasks = detector.detect().unwrap();
     let hello = tasks.iter().find(|task| task.name == "hello").unwrap();
     assert_eq!(hello.command, "sh");
-    assert_eq!(hello.args, vec!["-c", "{\necho hi\n}", "hello"]);
+    assert_eq!(
+        hello.args,
+        vec![
+            "-c".to_string(),
+            expected_mise_step("echo hi"),
+            "hello".to_string()
+        ]
+    );
     assert_eq!(hello.source, "mise.toml");
     assert!(matches!(hello.ecosystem, Ecosystem::Mise));
     let build = tasks.iter().find(|task| task.name == "build").unwrap();
-    assert_eq!(build.args[1], "{\necho a\n} && {\necho b\n}");
+    assert_eq!(
+        build.args[1],
+        format!(
+            "{} && {}",
+            expected_mise_step("echo a"),
+            expected_mise_step("echo b")
+        )
+    );
     assert!(tasks.iter().all(|task| task.name != "nodeps"));
 }
 
@@ -171,7 +198,7 @@ fn mise_task_environment_is_passed_without_argv_secrets() {
         dir.path(),
     )
     .unwrap();
-    apply_resolved_environment(&mut command, &resolved).unwrap();
+    apply_resolved_environment(&mut command, &resolved);
     let output = command.output().unwrap();
     assert!(output.status.success());
     assert_eq!(
@@ -204,7 +231,7 @@ fn mise_child_source_sees_parent_path_directives() {
         crate::config::mise_env::Strictness::Strict,
     )
     .unwrap();
-    apply_resolved_environment(&mut command, &resolved).unwrap();
+    apply_resolved_environment(&mut command, &resolved);
     let environment = command_environment(&command).unwrap();
     assert!(
         environment["SOURCE_PATH"]
@@ -238,7 +265,7 @@ fn mise_child_paths_survive_parent_source_path_changes() {
         crate::config::mise_env::Strictness::Strict,
     )
     .unwrap();
-    apply_resolved_environment(&mut command, &resolved).unwrap();
+    apply_resolved_environment(&mut command, &resolved);
     let environment = command_environment(&command).unwrap();
     assert!(
         environment["PATH"]
@@ -266,14 +293,14 @@ fn mise_task_env_detection_never_embeds_values() {
     let detector = TaskDetector::new(dir.path().to_path_buf()).unwrap();
     let tasks = detector.detect().unwrap();
     let with_env = tasks.iter().find(|task| task.name == "with_env").unwrap();
-    assert_eq!(with_env.args[1], "{\necho hi\n}");
+    assert_eq!(with_env.args[1], expected_mise_step("echo hi"));
     let plain = tasks.iter().find(|task| task.name == "plain").unwrap();
-    assert_eq!(plain.args[1], "{\necho yo\n}");
+    assert_eq!(plain.args[1], expected_mise_step("echo yo"));
     let with_object = tasks
         .iter()
         .find(|task| task.name == "with_object")
         .unwrap();
-    assert_eq!(with_object.args[1], "{\necho obj\n}");
+    assert_eq!(with_object.args[1], expected_mise_step("echo obj"));
 }
 
 #[test]

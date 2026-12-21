@@ -66,18 +66,43 @@ pub(super) fn locate_gh(candidates: &[&str]) -> Option<PathBuf> {
         .find_map(|path| trusted_attestation_helper(Path::new(path)))
 }
 
+/// Whether `path` sits under a Linux system-managed binary prefix where the
+/// attestation helper and its ancestors must be owned by root (`uid == 0`).
+///
+/// On macOS, Homebrew installs `/opt/homebrew/bin/gh` under the local admin
+/// user rather than root, so caller-owned helpers remain permitted there and
+/// for non-system test fixtures.
+#[cfg(unix)]
+fn requires_root_ownership(path: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && ["/usr/bin", "/usr/local/bin", "/snap/bin"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+}
+
+#[cfg(unix)]
+fn is_trusted_helper_owner(require_root: bool, entry_uid: u32, caller_uid: u32) -> bool {
+    if require_root {
+        entry_uid == 0
+    } else {
+        entry_uid == 0 || entry_uid == caller_uid
+    }
+}
+
 pub(super) fn trusted_attestation_helper(path: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let owner = nix::unistd::geteuid().as_raw();
-        let trusted_namespace = |path: &Path| {
+        let require_root = requires_root_ownership(path);
+        let trusted_namespace = |path: &Path, must_be_root: bool| {
             path.is_absolute()
                 && path.ancestors().all(|entry| {
                     let Ok(metadata) = std::fs::symlink_metadata(entry) else {
                         return false;
                     };
-                    let trusted_owner = metadata.uid() == 0 || metadata.uid() == owner;
+                    let trusted_owner =
+                        is_trusted_helper_owner(must_be_root, metadata.uid(), owner);
                     // A root-owned sticky directory protects each owned child
                     // from replacement by other users (e.g. /tmp).
                     let sticky_root_directory =
@@ -90,15 +115,18 @@ pub(super) fn trusted_attestation_helper(path: &Path) -> Option<PathBuf> {
         };
         // Validate the original name too: an attacker-owned symlink to a
         // root-owned program such as `true` is not an attestation verifier.
-        if !trusted_namespace(path) {
+        if !trusted_namespace(path, require_root) {
             return None;
         }
         let resolved = std::fs::canonicalize(path).ok()?;
         let metadata = std::fs::metadata(&resolved).ok()?;
+        let resolved_require_root = require_root || requires_root_ownership(&resolved);
         // Execute the vetted launcher rather than its canonical target: Snap
         // aliases dispatch based on argv[0].
-        (metadata.is_file() && metadata.mode() & 0o111 != 0 && trusted_namespace(&resolved))
-            .then_some(path.to_path_buf())
+        (metadata.is_file()
+            && metadata.mode() & 0o111 != 0
+            && trusted_namespace(&resolved, resolved_require_root))
+        .then_some(path.to_path_buf())
     }
     #[cfg(not(unix))]
     {
@@ -117,20 +145,36 @@ pub(super) async fn verify_attestation(archive_path: &Path, tag: &str) -> Result
     verify_attestation_with_candidates(archive_path, tag, GH_CANDIDATES, ATTESTATION_TIMEOUT).await
 }
 
-pub(super) async fn verify_attestation_with_candidates(
+fn build_attestation_command(
+    gh: &Path,
+    isolated_config: &Path,
     archive_path: &Path,
+    repository: &str,
     tag: &str,
-    candidates: &[&str],
-    deadline: Duration,
-) -> Result<bool> {
+    signer_workflow: &str,
+) -> tokio::process::Command {
     use std::process::Stdio;
 
-    let repository = attestation_repository(tag)?;
-    let signer_workflow = format!("{repository}/.github/workflows/release.yml");
-    let Some(gh) = locate_gh(candidates) else {
-        return Ok(false);
-    };
-    let mut child = tokio::process::Command::new(gh)
+    let mut command = tokio::process::Command::new(gh);
+    command
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("GH_CONFIG_DIR", isolated_config)
+        .env("HOME", isolated_config);
+    // Forward only GitHub API auth tokens. Never forward proxy/CA overrides
+    // (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, SSL_CERT_FILE, SSL_CERT_DIR) or
+    // GH_HOST/extensions, so an untrusted environment cannot MITM or redirect
+    // Sigstore provenance verification.
+    for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Some(value) = std::env::var_os(var) {
+            command.env(var, value);
+        }
+    }
+    #[cfg(test)]
+    if let Some(marker) = std::env::var_os("OMG_ATTESTATION_TEST_MARKER") {
+        command.env("OMG_ATTESTATION_TEST_MARKER", marker);
+    }
+    command
         .args(["attestation", "verify"])
         .arg(archive_path)
         .args([
@@ -139,17 +183,52 @@ pub(super) async fn verify_attestation_with_candidates(
             "--source-ref",
             &format!("refs/tags/{tag}"),
             "--signer-workflow",
-            &signer_workflow,
+            signer_workflow,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
+pub(super) async fn verify_attestation_with_candidates(
+    archive_path: &Path,
+    tag: &str,
+    candidates: &[&str],
+    deadline: Duration,
+) -> Result<bool> {
+    let repository = attestation_repository(tag)?;
+    let signer_workflow = format!("{repository}/.github/workflows/release.yml");
+    let Some(gh) = locate_gh(candidates) else {
+        return Ok(false);
+    };
+    let isolated_config = tempfile::Builder::new()
+        .prefix("omg-gh-attestation-")
+        .tempdir()
+        .context("Failed to create isolated GitHub CLI config directory")?;
+    let mut command = build_attestation_command(
+        &gh,
+        isolated_config.path(),
+        archive_path,
+        repository,
+        tag,
+        &signer_workflow,
+    );
+    let mut child = command
         .spawn()
         .context("Failed to execute GitHub CLI attestation check")?;
+    #[cfg(unix)]
+    let child_group = child.id();
 
     let Ok(status) = tokio::time::timeout(deadline, child.wait()).await else {
         let timeout = || format!("GitHub CLI attestation check timed out after {deadline:?}");
+        #[cfg(unix)]
+        if let Some(group) = child_group {
+            let _ = super::install::kill_probe_group(group);
+        }
         tokio::time::timeout(Duration::from_secs(2), child.kill())
             .await
             .context("Timed out waiting for the attestation verifier to exit")
@@ -160,10 +239,12 @@ pub(super) async fn verify_attestation_with_candidates(
     let status = status.context("Failed to collect GitHub CLI attestation result")?;
 
     if status.success() {
-        println!(
-            "  {} build provenance verified",
-            style::maybe_color("🔒", |t| t.green().to_string())
-        );
+        if crate::cli::modern_ui::output_mode() != crate::cli::modern_ui::OutputMode::Quiet {
+            println!(
+                "  {} build provenance verified",
+                style::maybe_color("🔒", |t| t.green().to_string())
+            );
+        }
         Ok(true)
     } else {
         Err(anyhow::anyhow!(
@@ -183,7 +264,7 @@ pub(super) async fn verify_attestation_with_candidates(
 /// downgrades the refusal to a loud warning.
 pub(super) fn decide_unverified_provenance(allow_unverified: bool) -> Result<()> {
     if allow_unverified {
-        println!(
+        eprintln!(
             "  {} PROVENANCE NOT VERIFIED: continuing because \
              {ALLOW_UNVERIFIED_PROVENANCE_ENV} is set",
             style::maybe_color("⚠", |t| t.yellow().to_string())
@@ -219,4 +300,83 @@ pub(super) fn refuse_unverified_provenance() -> Result<()> {
 /// keep the gate closed.
 pub(super) fn parse_allow_unverified(value: Option<&str>) -> bool {
     matches!(value, Some("1" | "true" | "yes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attestation_command_strips_proxy_and_ca_overrides() {
+        temp_env::with_vars(
+            [
+                ("GH_TOKEN", Some("test-token")),
+                ("HTTPS_PROXY", Some("http://attacker.invalid:8080")),
+                ("HTTP_PROXY", Some("http://attacker.invalid:8080")),
+                ("ALL_PROXY", Some("socks5://attacker.invalid:1080")),
+                ("SSL_CERT_FILE", Some("/tmp/attacker-ca.pem")),
+                ("SSL_CERT_DIR", Some("/tmp/attacker-certs")),
+                ("GH_HOST", Some("attacker.invalid")),
+            ],
+            || {
+                let command = build_attestation_command(
+                    Path::new("/usr/bin/gh"),
+                    Path::new("/tmp/isolated"),
+                    Path::new("/tmp/archive.tar.gz"),
+                    ATTESTATION_REPO,
+                    "v0.2.0",
+                    "omg-cli/omg/.github/workflows/release.yml",
+                );
+                let envs: std::collections::HashMap<String, Option<String>> = command
+                    .as_std()
+                    .get_envs()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string_lossy().into_owned(),
+                            v.map(|val| val.to_string_lossy().into_owned()),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    envs.get("GH_TOKEN").and_then(Option::as_deref),
+                    Some("test-token")
+                );
+                for blocked in [
+                    "HTTPS_PROXY",
+                    "HTTP_PROXY",
+                    "ALL_PROXY",
+                    "SSL_CERT_FILE",
+                    "SSL_CERT_DIR",
+                    "GH_HOST",
+                ] {
+                    assert!(
+                        !envs.contains_key(blocked),
+                        "{blocked} must not be forwarded to gh attestation verify"
+                    );
+                }
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_system_gh_paths_require_root_ownership() {
+        for path in ["/usr/bin/gh", "/usr/local/bin/gh", "/snap/bin/gh"] {
+            assert_eq!(
+                requires_root_ownership(Path::new(path)),
+                cfg!(target_os = "linux"),
+                "{path}"
+            );
+        }
+        assert!(!requires_root_ownership(Path::new("/opt/homebrew/bin/gh")));
+        assert!(!requires_root_ownership(Path::new("/tmp/test/gh")));
+
+        // Root-required paths reject non-root owner even when matching caller UID.
+        assert!(is_trusted_helper_owner(true, 0, 1000));
+        assert!(!is_trusted_helper_owner(true, 1000, 1000));
+        // Non-root-required paths (macOS Homebrew, test fixtures) allow root or caller.
+        assert!(is_trusted_helper_owner(false, 0, 1000));
+        assert!(is_trusted_helper_owner(false, 1000, 1000));
+        assert!(!is_trusted_helper_owner(false, 65534, 1000));
+    }
 }

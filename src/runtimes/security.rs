@@ -21,6 +21,7 @@ use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
 
 const ENDPOINT: &str = "https://omg-advisories.latham.workers.dev/v1/runtimes/";
 const MAX_REPORT: usize = 2 * 1024 * 1024;
+const MAX_IDENTITY_BYTES: usize = 1024 * 1024;
 const MAX_TREE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_TREE_ENTRIES: usize = 200_000;
 const MAX_AGE_SECONDS: i64 = 30 * 60;
@@ -44,6 +45,10 @@ pub(crate) struct RuntimeQuery {
 
 pub(crate) trait RuntimeEvidenceSource: Send + Sync {
     fn read(&self, query: &RuntimeQuery) -> Result<Vec<u8>>;
+
+    fn confirmed_kevs(&self, _findings: &mut [Vulnerability]) -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
+    }
 }
 
 #[derive(Clone)]
@@ -59,6 +64,15 @@ impl Default for RuntimeSecurity {
 
 struct HttpSource;
 impl RuntimeEvidenceSource for HttpSource {
+    fn confirmed_kevs(&self, findings: &mut [Vulnerability]) -> Result<BTreeSet<String>> {
+        super::tool_artifacts::scoped_future(async move {
+            Ok(
+                crate::core::security::vulnerability::enrich_native_findings(findings.iter_mut())
+                    .await,
+            )
+        })
+    }
+
     fn read(&self, query: &RuntimeQuery) -> Result<Vec<u8>> {
         let mut url = reqwest::Url::parse(&format!("{ENDPOINT}{}", query.runtime))?;
         url.query_pairs_mut()
@@ -165,7 +179,40 @@ struct CacheRecord {
     uid: u32,
     euid: u32,
     report: Envelope,
+    #[serde(default)]
+    confirmed_kevs: BTreeSet<String>,
     accepted_review: Option<String>,
+}
+
+impl CacheRecord {
+    fn reviewed_assessments(&self) -> Result<Vec<PackageAssessment>> {
+        let mut evaluated = assessments(&self.report)?;
+        for finding in evaluated.iter_mut().flat_map(|item| &mut item.findings) {
+            if self.confirmed_kevs.contains(&finding.id) {
+                crate::core::security::vulnerability::annotate_native_finding(
+                    finding,
+                    &self.confirmed_kevs,
+                );
+            }
+        }
+        Ok(evaluated)
+    }
+
+    fn refresh_assessments(
+        &mut self,
+        source: &dyn RuntimeEvidenceSource,
+    ) -> Result<Vec<PackageAssessment>> {
+        // Keep prior positive evidence for surviving CVEs when a lookup times out.
+        self.confirmed_kevs
+            .retain(|id| self.report.findings.iter().any(|item| &item.id == id));
+        if !self.report.findings.is_empty() {
+            for mut assessment in assessments(&self.report)? {
+                self.confirmed_kevs
+                    .extend(source.confirmed_kevs(&mut assessment.findings)?);
+            }
+        }
+        self.reviewed_assessments()
+    }
 }
 
 #[derive(Debug)]
@@ -293,7 +340,10 @@ pub(crate) fn admit_installed_with_source(
         super::common::is_valid_version_dir(version_dir),
         "Runtime is not fully installed"
     );
-    let _admission_lease = lock_admission(version_dir)?;
+    let _admission_lease = match mode {
+        ReviewMode::CachedOnly => lock_admission_shared(version_dir)?,
+        ReviewMode::FreshAttended => lock_admission(version_dir)?,
+    };
     let version = version_dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -429,6 +479,15 @@ pub(crate) fn admit_selected_path(
                 == Some("versions"),
         "System or unversioned runtime has no managed advisory identity; install and select it with omg use {runtime} <version>"
     );
+    let expected = match runtime {
+        "bun" | "dotnet" => root.clone(),
+        "swift" => root.join("usr/bin"),
+        _ => root.join("bin"),
+    };
+    ensure!(
+        binary_dir == expected,
+        "Unexpected executable directory for managed {runtime}"
+    );
     let lease = super::common::try_lock_runtime_use(versions)?;
     let admission = admit_installed(runtime, &root, mode)?;
     ensure!(
@@ -533,6 +592,11 @@ fn admit_tree(
         report.gaps.extend(local_gaps.iter().cloned());
     }
     validate_envelope(&report, &query, jiff::Timestamp::now())?;
+    let confirmed_kevs = prior
+        .as_ref()
+        .filter(|previous| previous.query == query)
+        .map(|previous| previous.confirmed_kevs.clone())
+        .unwrap_or_default();
     let mut record = CacheRecord {
         schema_version: 1,
         destination,
@@ -544,11 +608,25 @@ fn admit_tree(
         uid,
         euid,
         report,
+        confirmed_kevs,
         accepted_review: None,
     };
-    let evaluated = assessments(&record.report)?;
+    let evaluated = record.refresh_assessments(source)?;
+    let enforce_findings = crate::core::security::policy::explicit_policy_exists()
+        || policy.minimum_grade > crate::core::security::policy::SecurityGrade::Community;
     for assessment in &evaluated {
-        policy.check_source(&assessment.package.name, &assessment.package.origin, None)?;
+        ensure!(
+            !assessment.has_malware_rejection(),
+            "Runtime {} {} is flagged as known malware; installation refused without override",
+            assessment.package.name,
+            assessment.package.version
+        );
+        if !enforce_findings {
+            policy.check_source(&assessment.package.name, &assessment.package.origin, None)?;
+        }
+    }
+    if enforce_findings {
+        policy.check_sources_and_findings(&evaluated)?;
     }
     let context = context(&record)?;
     let mut pending = AdvisoryRiskReview::new_with_unknown(&evaluated, &context)?;
@@ -592,9 +670,10 @@ fn admit_tree(
             current.coverage = Coverage::Unknown;
             current.gaps.extend(local_gaps.iter().cloned());
         }
-        pending = AdvisoryRiskReview::new_with_unknown(&assessments(&current)?, &context)?;
-        let acceptance = review.accept(&format!("accept {}", review.id()))?;
         record.report = current;
+        pending =
+            AdvisoryRiskReview::new_with_unknown(&record.refresh_assessments(source)?, &context)?;
+        let acceptance = review.accept(&format!("accept {}", review.id()))?;
         if pending
             .as_ref()
             .is_some_and(|current| acceptance.matches(current))
@@ -644,8 +723,16 @@ fn validate_acceptance(record: &CacheRecord) -> Result<()> {
                     .all(|gap| record.report.gaps.contains(gap))),
         "Unresolved local runtime integrity cannot become assessed coverage"
     );
-    let review =
-        AdvisoryRiskReview::new_with_unknown(&assessments(&record.report)?, &context(record)?)?;
+    let assessments = record.reviewed_assessments()?;
+    for assessment in &assessments {
+        ensure!(
+            !assessment.has_malware_rejection(),
+            "Runtime {} {} is flagged as known malware; cached admission refused",
+            assessment.package.name,
+            assessment.package.version
+        );
+    }
+    let review = AdvisoryRiskReview::new_with_unknown(&assessments, &context(record)?)?;
     ensure!(
         match review {
             Some(review) => record.accepted_review.as_deref() == Some(review.id()),
@@ -854,7 +941,8 @@ fn assessments(report: &Envelope) -> Result<Vec<PackageAssessment>> {
 }
 
 fn fresh(checked: jiff::Timestamp, now: jiff::Timestamp) -> Result<()> {
-    let valid = checked <= now && now.as_second() - checked.as_second() <= MAX_AGE_SECONDS;
+    let age = now.as_nanosecond() - checked.as_nanosecond();
+    let valid = (0..=i128::from(MAX_AGE_SECONDS) * 1_000_000_000).contains(&age);
     if !valid {
         tracing::warn!(%checked, %now, maximum_age_seconds = MAX_AGE_SECONDS,
             "Runtime advisory evidence is stale or future-dated");
@@ -1087,12 +1175,35 @@ fn state_path(destination: &Path, suffix: &str) -> Result<PathBuf> {
             metadata.is_dir()
                 && !metadata.is_symlink()
                 && metadata.uid() == nix::unistd::geteuid().as_raw()
-                && metadata.mode().trailing_zeros() >= 6,
+                && super::common::is_owner_only_mode(metadata.mode()),
             "Unsafe runtime advisory state directory"
         );
     }
     let key = hex::encode(Sha256::digest(serde_json::to_vec(&destination)?));
     Ok(directory.join(format!("{key}.{suffix}.json")))
+}
+
+/// Remove `.security/{key}.{identity,admission}.json` after a version directory
+/// has been removed. Never unlinks `*.lock` files per `flock(2)` semantics.
+pub(super) fn cleanup_version_state(version_dir: &Path) -> Result<()> {
+    let absolute = std::path::absolute(version_dir)?;
+    let destination = canonical_destination(&absolute)?;
+    for suffix in ["identity", "admission"] {
+        let path = state_path(&destination, suffix)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to remove runtime advisory state: {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_regular(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
@@ -1106,21 +1217,29 @@ fn read_regular(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("Read runtime advisory metadata"),
     };
-    let metadata = file.metadata()?;
+    let before = file.metadata()?;
     ensure!(
-        metadata.is_file()
-            && metadata.len() <= limit as u64
-            && metadata.uid() == nix::unistd::geteuid().as_raw()
-            && metadata.permissions().mode() & 0o022 == 0,
+        before.is_file()
+            && before.len() <= limit as u64
+            && before.uid() == nix::unistd::geteuid().as_raw()
+            && before.permissions().mode() & 0o022 == 0,
         "Unsafe runtime advisory metadata"
     );
     let mut bytes = Vec::new();
     file.by_ref()
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
     ensure!(
         bytes.len() <= limit,
         "Runtime advisory metadata exceeds its bound"
+    );
+    // Verify fstat(2) identity across the read to detect concurrent mutation (CWE-367).
+    ensure!(
+        super::common::fstat_identity(&before) == super::common::fstat_identity(&after)
+            && before.modified()? == after.modified()?
+            && bytes.len() as u64 == after.len(),
+        "Runtime advisory metadata changed while reading"
     );
     Ok(Some(bytes))
 }
@@ -1138,9 +1257,17 @@ fn load_cache(destination: &Path) -> Result<Option<CacheRecord>> {
     Ok(Some(record))
 }
 fn read_identity(destination: &Path) -> Result<Option<InstallIdentity>> {
-    read_regular(&state_path(destination, "identity")?, 1024 * 1024)?
+    read_regular(&state_path(destination, "identity")?, MAX_IDENTITY_BYTES)?
         .map(|bytes| serde_json::from_slice(&bytes).context("Invalid runtime publisher identity"))
         .transpose()
+}
+fn write_identity(destination: &Path, identity: &InstallIdentity) -> Result<()> {
+    let bytes = serde_json::to_vec(identity)?;
+    ensure!(
+        bytes.len() <= MAX_IDENTITY_BYTES,
+        "Runtime publisher identity exceeds its bound"
+    );
+    write_state(&state_path(destination, "identity")?, &bytes)
 }
 fn write_state(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -1153,7 +1280,7 @@ fn write_state(path: &Path, bytes: &[u8]) -> Result<()> {
         metadata.is_dir()
             && !metadata.is_symlink()
             && metadata.uid() == nix::unistd::geteuid().as_raw()
-            && metadata.permissions().mode().trailing_zeros() >= 6,
+            && super::common::is_owner_only_mode(metadata.permissions().mode()),
         "Unsafe runtime advisory state ownership"
     );
     crate::core::safe_ops::atomic_write_file_sync_private(path, bytes)
@@ -1166,18 +1293,29 @@ fn save_cache(record: &CacheRecord) -> Result<()> {
 }
 
 fn lock_admission(destination: &Path) -> Result<super::common::RuntimeLease> {
+    lock_admission_with(destination, false)
+}
+
+fn lock_admission_shared(destination: &Path) -> Result<super::common::RuntimeLease> {
+    lock_admission_with(destination, true)
+}
+
+fn lock_admission_with(destination: &Path, shared: bool) -> Result<super::common::RuntimeLease> {
     let destination = canonical_destination(destination)?;
     let version = destination
         .file_name()
         .and_then(|value| value.to_str())
         .context("Runtime admission version is missing")?;
     crate::core::security::validate_runtime_version(version)?;
-    super::common::try_lock_runtime_file(
-        destination
-            .parent()
-            .context("Runtime admission parent is missing")?,
-        &format!(".admission-{version}.lock"),
-    )
+    let parent = destination
+        .parent()
+        .context("Runtime admission parent is missing")?;
+    let lock_name = format!(".admission-{version}.lock");
+    if shared {
+        super::common::try_lock_runtime_file_shared(parent, &lock_name)
+    } else {
+        super::common::try_lock_runtime_file(parent, &lock_name)
+    }
 }
 
 /// Preserve the published authority until its candidate is actually published.
@@ -1192,9 +1330,13 @@ impl PublisherTransaction {
     fn begin(destination: &Path) -> Result<Self> {
         let lease = lock_admission(destination)?;
         let mut state = Vec::new();
-        for (suffix, limit) in [("identity", MAX_REPORT), ("admission", MAX_REPORT * 2)] {
+        for (suffix, limit) in [
+            ("identity", MAX_IDENTITY_BYTES),
+            ("admission", MAX_REPORT * 2),
+        ] {
             let path = state_path(destination, suffix)?;
-            state.push((path.clone(), read_regular(&path, limit)?));
+            let prior = read_regular(&path, limit)?;
+            state.push((path, prior));
         }
         Ok(Self {
             state,
@@ -1251,10 +1393,7 @@ pub(crate) fn record_download(
         artifact_sha256: file_digest(archive, MAX_TREE_BYTES)?.0,
         components: BTreeMap::new(),
     };
-    write_state(
-        &state_path(&destination, "identity")?,
-        &serde_json::to_vec(&identity)?,
-    )?;
+    write_identity(&destination, &identity)?;
     Ok(transaction)
 }
 
@@ -1283,10 +1422,7 @@ pub(crate) fn record_manifest(
         artifact_sha256: hex::encode(Sha256::digest(manifest)),
         components: BTreeMap::new(),
     };
-    write_state(
-        &state_path(&destination, "identity")?,
-        &serde_json::to_vec(&identity)?,
-    )?;
+    write_identity(&destination, &identity)?;
     Ok(transaction)
 }
 
@@ -1303,10 +1439,7 @@ pub(crate) fn record_exact_release(
     version.clone_into(&mut identity.version);
     build.clone_into(&mut identity.build);
     identity.components = components;
-    write_state(
-        &state_path(&destination, "identity")?,
-        &serde_json::to_vec(&identity)?,
-    )
+    write_identity(&destination, &identity)
 }
 
 #[cfg(any(feature = "pgp", test))]
@@ -1358,6 +1491,14 @@ pub(crate) fn validate_java_release(tree: &Path, destination: &Path) -> Result<(
 }
 
 pub(crate) fn file_digest(path: &Path, limit: u64) -> Result<(String, u64)> {
+    file_digest_checked(path, limit, None)
+}
+
+fn file_digest_checked(
+    path: &Path,
+    limit: u64,
+    expected_lstat: Option<&fs::Metadata>,
+) -> Result<(String, u64)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -1368,6 +1509,14 @@ pub(crate) fn file_digest(path: &Path, limit: u64) -> Result<(String, u64)> {
         before.is_file() && before.len() <= limit,
         "Runtime content is not a bounded regular file"
     );
+    // Walk-time fstat(2) TOCTOU check (stat(2), CWE-367): ensure the opened
+    // descriptor matches the lstat metadata observed during directory traversal.
+    if let Some(lstat) = expected_lstat {
+        ensure!(
+            super::common::fstat_identity(&before) == super::common::fstat_identity(lstat),
+            "Runtime content was replaced while opening"
+        );
+    }
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
     let mut count = 0_u64;
@@ -1381,8 +1530,10 @@ pub(crate) fn file_digest(path: &Path, limit: u64) -> Result<(String, u64)> {
         hasher.update(&buffer[..read]);
     }
     let after = file.metadata()?;
+    // Verify full fstat(2) tuple (dev, ino, ctime, ctime_nsec, mode, len) did
+    // not change during hashing (not persisted in the digest string; CWE-367).
     ensure!(
-        before.len() == after.len()
+        super::common::fstat_identity(&before) == super::common::fstat_identity(&after)
             && before.modified()? == after.modified()?
             && count == after.len(),
         "Runtime content changed while being reviewed"
@@ -1417,7 +1568,7 @@ fn tree_digest(root: &Path) -> Result<String> {
                 "Runtime inventory exceeds its entry budget"
             );
             let metadata = fs::symlink_metadata(&path)?;
-            let mode = metadata.permissions().mode() & 0o777;
+            let mode = metadata.permissions().mode() & 0o7777;
             if metadata.is_dir() {
                 rows.insert(relative, ("directory", mode, String::new(), 0));
                 pending.push(path);
@@ -1441,7 +1592,11 @@ fn tree_digest(root: &Path) -> Result<String> {
                         semantic.len() as u64,
                     )
                 } else {
-                    file_digest(&path, MAX_TREE_BYTES.saturating_sub(bytes))?
+                    file_digest_checked(
+                        &path,
+                        MAX_TREE_BYTES.saturating_sub(bytes),
+                        Some(&metadata),
+                    )?
                 };
                 bytes += size;
                 rows.insert(relative, ("file", mode, hash, size));
@@ -1494,7 +1649,11 @@ fn verify_pi_dependency(tree: &Path) -> Result<()> {
             && node_root.file_name().and_then(|name| name.to_str()) == Some(node_version),
         "Pi npm advisory Node identity mismatch"
     );
-    let node_admission = admit_installed("node", &node_root, ReviewMode::CachedOnly)?;
+    let node_versions = node_root
+        .parent()
+        .context("Pi npm advisory Node path has no versions directory")?;
+    let _node_use_lease = super::common::try_lock_runtime_use(node_versions)?;
+    let _node_admission = admit_installed("node", &node_root, ReviewMode::CachedOnly)?;
     let node_path = PathBuf::from(
         receipt["node_path"]
             .as_str()
@@ -1516,7 +1675,7 @@ fn verify_pi_dependency(tree: &Path) -> Result<()> {
         hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)) == expected,
         "Pi Node/npm implementation changed since tool review; run explicit omg use pi <version> to re-review its dependencies"
     );
-    node_admission.verify(&node_root)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1602,8 +1761,7 @@ pub(crate) fn fixture_install_identity(runtime: &str, version_dir: &Path) -> Res
         artifact_sha256: tree_digest(version_dir)?,
         components: BTreeMap::new(),
     };
-    let path = state_path(&destination, "identity")?;
-    write_state(&path, &serde_json::to_vec(&identity)?)?;
+    write_identity(&destination, &identity)?;
     super::common::mark_test_runtime_complete(version_dir)
 }
 
@@ -1628,8 +1786,7 @@ pub(crate) fn fixture_bind_candidate(
         artifact_sha256: tree_digest(tree)?,
         components: BTreeMap::new(),
     };
-    let path = state_path(&destination, "identity")?;
-    write_state(&path, &serde_json::to_vec(&identity)?)?;
+    write_identity(&destination, &identity)?;
     if published {
         super::common::mark_test_runtime_complete(tree)?;
     }
@@ -1651,6 +1808,16 @@ pub(crate) fn fixture_prepare(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn advisory_freshness_includes_only_the_exact_age_limit() -> Result<()> {
+        let checked = jiff::Timestamp::from_second(0)?;
+        let limit = jiff::Timestamp::from_second(MAX_AGE_SECONDS)?;
+        fresh(checked, limit)?;
+        assert!(fresh(checked, jiff::Timestamp::new(MAX_AGE_SECONDS, 1)?).is_err());
+        assert!(fresh(jiff::Timestamp::new(0, 1)?, checked).is_err());
+        Ok(())
+    }
 
     #[test]
     fn occupied_advisory_destination_names_the_untouched_file() -> Result<()> {
@@ -1783,7 +1950,7 @@ mod tests {
         RuntimeSecurity::fixture()
             .installed("node", &root, ReviewMode::FreshAttended)?
             .verify(&root)?;
-        let identity_before = read_regular(&state_path(&root, "identity")?, MAX_REPORT)?;
+        let identity_before = read_regular(&state_path(&root, "identity")?, MAX_IDENTITY_BYTES)?;
         let admission_before = read_regular(&state_path(&root, "admission")?, MAX_REPORT * 2)?;
         {
             let archive = owner.path().join("controlled-verified-archive");
@@ -1813,7 +1980,7 @@ mod tests {
             );
         }
         assert_eq!(
-            read_regular(&state_path(&root, "identity")?, MAX_REPORT)?,
+            read_regular(&state_path(&root, "identity")?, MAX_IDENTITY_BYTES)?,
             identity_before,
             "failed publication changed the active publisher identity"
         );
@@ -1878,10 +2045,25 @@ mod tests {
             "https://nodejs.org/dist/controlled.tar.gz",
         )
         .expect("candidate publication fixture setup failed");
-        RuntimeSecurity::fixture().prepare_staged("node", "24.22.3", staging.path(), &root)?;
+        let source = Arc::new(CountingSource {
+            calls: AtomicUsize::new(0),
+        });
+        let security = RuntimeSecurity::with_source(source.clone());
+        security.prepare_staged("node", "24.22.3", staging.path(), &root)?;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
         super::super::common::complete_staged_install(&staging, &root, "24.22.3")?;
         publisher.commit();
-        admit_installed("node", &root, ReviewMode::CachedOnly)?.verify(&root)?;
+        security
+            .installed("node", &root, ReviewMode::CachedOnly)?
+            .verify(&root)?;
+        security
+            .installed("node", &root, ReviewMode::FreshAttended)?
+            .verify(&root)?;
+        assert_eq!(
+            source.calls.load(Ordering::SeqCst),
+            1,
+            "publication and selection must reuse the staged review"
+        );
         Ok(())
     }
 
@@ -2310,12 +2492,82 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
             "https://nodejs.org/dist/controlled.tar.gz",
         )
         .expect("durable integrity gap fixture setup failed");
+        let before_repair = source.calls.load(Ordering::SeqCst);
         security.prepare_staged("node", "24.22.3", staging.path(), &root)?;
         super::super::common::replace_staged_install(&staging, &root, "24.22.3")?;
         publisher.commit();
         let repaired = security.installed("node", &root, ReviewMode::CachedOnly)?;
+        assert_eq!(source.calls.load(Ordering::SeqCst), before_repair + 1);
         assert_eq!(repaired.record.report.coverage, Coverage::Assessed);
         assert!(repaired.record.local_gaps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_runtime_kev_survives_offline_review_and_binds_acceptance() -> Result<()> {
+        struct Confirmed;
+        impl RuntimeEvidenceSource for Confirmed {
+            fn read(&self, query: &RuntimeQuery) -> Result<Vec<u8>> {
+                fixture_runtime_report(query)
+            }
+
+            fn confirmed_kevs(&self, findings: &mut [Vulnerability]) -> Result<BTreeSet<String>> {
+                Ok(BTreeSet::from([findings[0].id.clone()]))
+            }
+        }
+
+        let (_owner, root) = node_fixture()?;
+        let mut record = RuntimeSecurity::fixture()
+            .installed("node", &root, ReviewMode::FreshAttended)?
+            .record;
+        let id = "CVE-2026-7000";
+        record.report.findings.push(Finding {
+            id: id.into(),
+            summary: "Vendor finding".into(),
+            applicability: FindingApplicability::Applicable,
+            severity: Some("low".into()),
+            urls: Vec::new(),
+        });
+        record.refresh_assessments(&Confirmed)?;
+        assert!(record.confirmed_kevs.contains(id));
+        let source = CountingSource {
+            calls: AtomicUsize::new(0),
+        };
+        let evaluated = record.refresh_assessments(&source)?;
+        let finding = &evaluated[0].findings[0];
+        assert_eq!(finding.advisory_severity, Some(AdvisorySeverity::Critical));
+        assert!(finding.summary.contains("CISA KEV"));
+        assert_eq!(record.report.findings[0].severity.as_deref(), Some("low"));
+        let review = AdvisoryRiskReview::new_with_unknown(&evaluated, &context(&record)?)?
+            .context("Expected runtime advisory review")?;
+        record.accepted_review = Some(review.id().to_owned());
+        save_cache(&record)?;
+        admit_installed_with_source("node", &root, ReviewMode::CachedOnly, &source)?;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+        record.confirmed_kevs.clear();
+        assert!(validate_acceptance(&record).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selected_path_rejects_sibling_directories_in_the_same_reviewed_tree() -> Result<()> {
+        let (_owner, root) = node_fixture()?;
+        RuntimeSecurity::fixture().installed("node", &root, ReviewMode::FreshAttended)?;
+        assert!(require_selected_path("node", &root.join("lib")).is_err());
+        require_selected_path("node", &root.join("bin"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn special_permission_changes_invalidate_runtime_admission() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_owner, root) = node_fixture()?;
+        let launcher = root.join("bin/node");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+        let admission =
+            RuntimeSecurity::fixture().installed("node", &root, ReviewMode::FreshAttended)?;
+        fs::set_permissions(launcher, fs::Permissions::from_mode(0o4755))?;
+        assert!(admission.verify_before_execution().is_err());
         Ok(())
     }
 
@@ -2411,9 +2663,10 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         security
             .installed("node", &root, ReviewMode::FreshAttended)?
             .verify(&root)?;
-        assert!(
-            source.calls.load(Ordering::SeqCst) > initial_calls,
-            "expired installation admission must refresh upstream evidence"
+        assert_eq!(
+            source.calls.load(Ordering::SeqCst),
+            initial_calls + 1,
+            "expired installation admission must refresh upstream evidence exactly once"
         );
         Ok(())
     }
@@ -3052,6 +3305,34 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         security
             .installed("node", &root, ReviewMode::CachedOnly)?
             .verify(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn admit_tree_unconditionally_rejects_malware_findings() -> Result<()> {
+        struct MalwareSource;
+        impl RuntimeEvidenceSource for MalwareSource {
+            fn read(&self, query: &RuntimeQuery) -> Result<Vec<u8>> {
+                let mut report: Envelope = serde_json::from_slice(&fixture_runtime_report(query)?)?;
+                report.findings.push(Finding {
+                    id: "MAL-2026-0001".to_owned(),
+                    summary: "Known malicious runtime artifact".to_owned(),
+                    applicability: FindingApplicability::Applicable,
+                    severity: Some("critical".to_owned()),
+                    urls: vec!["https://osv.dev/vulnerability/MAL-2026-0001".to_owned()],
+                });
+                Ok(serde_json::to_vec(&report)?)
+            }
+        }
+        let (_owner, root) = node_fixture()?;
+        let security = RuntimeSecurity::with_source(Arc::new(MalwareSource));
+        let err = security
+            .installed("node", &root, ReviewMode::FreshAttended)
+            .expect_err("malware findings must be unconditionally hard-rejected");
+        assert!(
+            format!("{err:#}").contains("known malware"),
+            "unexpected error: {err:#}"
+        );
         Ok(())
     }
 }

@@ -8,8 +8,6 @@
 //! - `download_sources`: hostile filename rejection, cache skip,
 //!   non-regular destination failure, unreachable URL failure, empty input
 //!
-//! Every test pins an exact observable contract; each one has been mutation
-//! verified to fail when the guarded product logic is broken.
 
 pub mod common;
 
@@ -318,9 +316,7 @@ async fn download_sources_empty_input_zero_summary() {
 
 /// Hostile filenames from a malicious PKGBUILD's rename syntax must be
 /// rejected before any network request and without writing anywhere —
-/// especially outside SRCDEST. A live local HTTP server proves the requests
-/// are never made: if rejection were removed, `../escape.txt` would be
-/// fetched from the server and materialize OUTSIDE SRCDEST.
+/// especially outside SRCDEST.
 #[tokio::test]
 async fn download_sources_rejects_hostile_filenames_without_writes() {
     let parent = tempfile::tempdir().unwrap();
@@ -368,11 +364,33 @@ async fn download_sources_rejects_hostile_filenames_without_writes() {
         "hostile filenames escaped SRCDEST, created: {leaked:?}"
     );
     // And no nested directories were created inside SRCDEST either.
-    if let Ok(entries) = fs::read_dir(&srcdest) {
-        assert!(
-            entries.count() == 0,
-            "SRCDEST should stay empty after rejections"
-        );
+    assert!(
+        fs::read_dir(&srcdest)
+            .expect("read SRCDEST")
+            .next()
+            .is_none(),
+        "SRCDEST should stay empty after rejections"
+    );
+}
+
+/// A missing file could fail solely because the URL is blocked. Existing files
+/// would count as cache hits if filename validation ran after the cache lookup.
+#[tokio::test]
+async fn download_sources_rejects_unsafe_paths_before_cache_lookup() {
+    let parent = tempfile::tempdir().unwrap();
+    let srcdest = parent.path().join("srcdest");
+    fs::create_dir_all(srcdest.join("sub")).unwrap();
+    for filename in ["../escape.txt", "sub/dir.txt", "..\\backslash.txt"] {
+        let path = srcdest.join(filename);
+        fs::write(&path, b"existing").unwrap();
+        let source = SourceFile {
+            url: "https://unreachable.invalid/payload".to_string(),
+            filename: filename.to_string(),
+        };
+        let summary = download_sources(vec![source], &srcdest).await;
+        assert_eq!(summary.succeeded, 0, "unsafe cache hit for {filename}");
+        assert_eq!(summary.failed, 1);
+        assert_eq!(fs::read(path).unwrap(), b"existing");
     }
 }
 

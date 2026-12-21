@@ -123,8 +123,7 @@ impl AdvisoryRiskReview {
         if standard_arch_untracked {
             details.push_str(
                 "Hint: standard Arch repositories (core, extra, multilib) are not declared for advisory tracking.\n\
-                 To enable Arch Security Tracker coverage for them, add to ~/.config/omg/policy.toml:\n\
-                   advisory_requirement = \"optional\"\n\
+                 To enable Arch Security Tracker coverage for them, add to policy.toml:\n\
                    arch_advisory_repositories = [\"core\", \"extra\", \"multilib\"]\n",
             );
         }
@@ -221,7 +220,15 @@ impl AdvisoryRiskReview {
                     let _ = writeln!(details, "  {url}");
                 }
                 if let Some(native) = &finding.native_advisory {
-                    if displayed_provider_details.insert((&native.source, &native.description)) {
+                    if native.description == finding.summary {
+                        let _ = writeln!(
+                            details,
+                            "  Source: {}",
+                            serde_json::to_string(&native.source)?
+                        );
+                    } else if displayed_provider_details
+                        .insert((&native.source, &native.description))
+                    {
                         let source = serde_json::to_string(&native.source)?;
                         let description = serde_json::to_string(&native.description)?;
                         let _ = writeln!(
@@ -279,6 +286,16 @@ impl AdvisoryRiskReview {
                     );
                     if let Some(url) = primary_advisory_link(finding) {
                         let _ = writeln!(details, "  {url}");
+                        for link in finding
+                            .native_advisory
+                            .iter()
+                            .flat_map(|native| &native.references)
+                            .filter(|reference| reference.kind == "OMG Security")
+                            .filter_map(|reference| safe_reference(&reference.url))
+                            .filter(|link| link != &url)
+                        {
+                            let _ = writeln!(details, "  {link}");
+                        }
                     } else {
                         let _ = writeln!(details, "  {}", serde_json::to_string(&finding.summary)?);
                     }
@@ -413,7 +430,7 @@ fn advisory_link(id: &str) -> Option<String> {
 }
 
 /// Validate a provider's advisory URL before display or export.
-pub(super) fn safe_reference(value: &str) -> Option<String> {
+pub(crate) fn safe_reference(value: &str) -> Option<String> {
     if value != crate::cli::style::sanitize_terminal_text(value) {
         return None;
     }
@@ -1069,6 +1086,36 @@ mod tests {
             .url
             .push_str("-changed");
         assert!(!accepted.matches(&AdvisoryRiskReview::new(&changed, "native-mixed")?.unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn condensed_review_keeps_omg_cve_links_alongside_the_primary_advisory() -> anyhow::Result<()> {
+        use super::super::scan::{AdvisoryReference, NativeAdvisory};
+        let mut assessment = package("app");
+        let mut item = finding("CVE-2026-12345", FindingApplicability::Applicable);
+        item.summary = "Detailed evidence. ".repeat(4000);
+        let link = "https://security.getomg.dev/cves/CVE-2026-12345";
+        item.native_advisory = Some(NativeAdvisory {
+            source: "OMG Security".into(),
+            advisory_nevra: String::new(),
+            published_severity: "high".into(),
+            description: item.summary.clone(),
+            references: vec![AdvisoryReference {
+                id: item.id.clone(),
+                kind: "OMG Security".into(),
+                url: link.into(),
+            }],
+        });
+        assessment.findings.push(item);
+        let review = AdvisoryRiskReview::new(&[assessment], "install")?.unwrap();
+        assert!(review.details().contains("Condensed review"));
+        assert!(
+            review
+                .details()
+                .contains("https://www.cve.org/CVERecord?id=CVE-2026-12345")
+        );
+        assert_eq!(review.details().matches(link).count(), 1);
         Ok(())
     }
 

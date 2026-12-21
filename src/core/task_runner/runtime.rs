@@ -1,16 +1,16 @@
 //! Runtime version resolution, interactive installation, and execution admission.
 
+use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use dialoguer::{Confirm, theme::ColorfulTheme};
-use semver::{Version, VersionReq};
+use semver::Version;
 
 use super::command_environment;
 use super::detect::read_optional_file;
-use crate::core::runtime_resolver::find_in_path;
 use crate::runtimes::{BunManager, NodeManager};
 
 pub(super) fn confirm_interactively(prompt: &str) -> Result<bool> {
@@ -48,8 +48,6 @@ where
                 .map_err(|_| anyhow::anyhow!("async task worker panicked"))?
         })
     } else {
-        // No runtime exists, create a minimal one
-        // Use current_thread for sync operations - faster startup than multi_thread
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -57,9 +55,6 @@ where
     }
 }
 
-/// Generic runtime installation helper - DRY implementation for all runtimes.
-///
-/// Handles version normalization, installation check, and interactive prompting.
 macro_rules! ensure_runtime_impl {
     ($runtime_name:expr, $normalized:expr, $manager:expr) => {{
         let normalized = $normalized;
@@ -221,6 +216,12 @@ pub(super) fn admitted_runtime_for_command(
     let runtime = match name {
         "node" | "nodejs" => "node",
         "python" | "python3" => "python",
+        _ if name.strip_prefix("python3.").is_some_and(|minor| {
+            !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit())
+        }) =>
+        {
+            "python"
+        }
         "rustc" | "cargo" => "rust",
         "java" | "javac" => "java",
         "erl" | "erlc" => "erlang",
@@ -443,7 +444,11 @@ pub(super) fn runtime_version_satisfies(actual: &str, requested: &str) -> bool {
     if is_floating_runtime_request(requested) {
         return true;
     }
-    VersionReq::parse(requested).is_ok_and(|requirement| requirement.matches(&actual))
+    if let Ok(exact) = Version::parse(requested) {
+        return actual == exact;
+    }
+    crate::hooks::normalize_version_req(requested)
+        .is_some_and(|requirement| requirement.matches(&actual))
 }
 
 fn nvm_resolve_version(version: &str) -> Result<Option<String>> {
@@ -474,23 +479,57 @@ pub(super) fn resolve_nvm_alias(nvm_dir: &Path, alias: &str) -> Result<Option<St
     crate::core::runtime_resolver::resolve_nvm_alias(nvm_dir, alias)
 }
 
-pub(super) fn ensure_js_package_manager(command: &str) -> Result<()> {
-    let command = command.to_lowercase();
-    if command != "pnpm" && command != "yarn" {
+/// Resolve an executable from absolute `PATH` entries only, never probing an
+/// untrusted project working directory or relative `PATH` segments (CWE-426/494).
+pub(super) fn resolve_program_from_path(
+    program: &OsStr,
+    path_env: Option<&str>,
+) -> Result<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.is_absolute() {
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+        if let (Some(parent), Some(file_name)) = (candidate.parent(), candidate.file_name())
+            && let Ok(mut matches) = which::which_in_global(file_name, Some(parent.as_os_str()))
+            && let Some(found) = matches.find(|path| path.is_file())
+        {
+            return Ok(found);
+        }
+        anyhow::bail!("Executable {} is missing", candidate.display());
+    }
+    anyhow::ensure!(
+        candidate.components().count() == 1 && !program.to_string_lossy().contains(['/', '\\']),
+        "Refusing to resolve package manager from a relative path"
+    );
+    let path_env = path_env.context("PATH is not set")?;
+    let absolute_entries: Vec<PathBuf> = std::env::split_paths(path_env)
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    let filtered_path = std::env::join_paths(absolute_entries)?;
+    let mut matches = which::which_in_global(program, Some(&filtered_path))?;
+    matches
+        .find(|path| path.is_file())
+        .with_context(|| format!("Executable {} is missing from PATH", candidate.display()))
+}
+
+pub(super) fn ensure_js_package_manager(command: &mut Command) -> Result<()> {
+    let Some(name) = super::normalize_js_manager(command.get_program()) else {
+        return Ok(());
+    };
+    if !matches!(name, "pnpm" | "yarn" | "npm") {
         return Ok(());
     }
-
-    if find_in_path(&command).is_some() {
-        return Ok(());
+    // A manager already on PATH can itself be a Corepack shim. Apply this
+    // after project and task overlays so it cannot bootstrap a missing pin.
+    command.env("COREPACK_ENABLE_NETWORK", "0");
+    if name != "npm" {
+        let environment = command_environment(command)?;
+        resolve_program_from_path(
+            command.get_program(),
+            environment.get("PATH").map(String::as_str),
+        )
+        .with_context(|| format!("Missing {name}. Install it with omg tool install {name}"))?;
     }
-
-    if find_in_path("corepack").is_none() {
-        anyhow::bail!(
-            "{command} is missing and corepack is unavailable. Install {command} or enable corepack."
-        );
-    }
-
-    anyhow::bail!(
-        "{command} is missing. Install it through the reviewed npm tool path: omg tool install {command}. Automatic corepack bootstrap cannot establish package advisory or signature admission."
-    )
+    Ok(())
 }

@@ -131,7 +131,7 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     let app_result = std::panic::AssertUnwindSafe(run_app(&mut terminal, &mut app))
         .catch_unwind()
         .await;
-    let cleanup_result = cleanup_terminal(&mut terminal);
+    let cleanup_result = restore_terminal(&mut terminal);
 
     match app_result {
         Ok(result) => result.and(cleanup_result),
@@ -160,15 +160,6 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
         Some(err) => Err(err),
         None => Ok(()),
     }
-}
-
-/// Cleanup terminal state - extracted to ensure consistent cleanup
-fn cleanup_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    restore_terminal(terminal)
-}
-
-fn suspend_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    restore_terminal(terminal)
 }
 
 fn resume_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
@@ -215,17 +206,15 @@ async fn run_app(
     let mut last_search = String::new();
     let mut next_search_id = 0;
     let mut search_request = None;
-    let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ActionResult>();
-    let (search_tx, mut search_rx) = tokio::sync::mpsc::unbounded_channel::<SearchCompletion>();
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<ActionResult>(1);
+    let (search_tx, mut search_rx) = tokio::sync::mpsc::channel::<SearchCompletion>(8);
     let (team_tx, mut team_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Option<crate::core::env::team::TeamStatus>>();
+        tokio::sync::mpsc::channel::<Option<crate::core::env::team::TeamStatus>>(1);
     let mut history_refresh = None;
     let mut history_refresh_requested = app.external_refresh_enabled;
     #[cfg(unix)]
-    let (daemon_tx, mut daemon_rx) = tokio::sync::mpsc::unbounded_channel::<(
-        bool,
-        Option<crate::daemon::protocol::StatusResult>,
-    )>();
+    let (daemon_tx, mut daemon_rx) =
+        tokio::sync::mpsc::channel::<(bool, Option<crate::daemon::protocol::StatusResult>)>(1);
     #[cfg(unix)]
     let mut daemon_refresh_in_flight = false;
     #[cfg(unix)]
@@ -278,8 +267,7 @@ async fn run_app(
             && let Some(task) = history_refresh.take()
             && let Ok(Ok(history)) = task.join()
         {
-            app.history = history;
-            app.history_loaded = true;
+            app.apply_history(history);
         }
         if history_refresh_requested
             && history_refresh.is_none()
@@ -399,7 +387,7 @@ async fn run_app(
             let sender = daemon_tx.clone();
             tokio::spawn(async move {
                 let status = app::App::fetch_daemon_status().await;
-                let _ = sender.send(status);
+                let _ = sender.send(status).await;
             });
         }
 
@@ -413,7 +401,7 @@ async fn run_app(
             let sender = team_tx.clone();
             tokio::spawn(async move {
                 let status = app::App::fetch_remote_team_status().await;
-                let _ = sender.send(status);
+                let _ = sender.send(status).await;
             });
         }
 
@@ -424,7 +412,7 @@ async fn run_app(
 fn dispatch_search(
     app: &mut app::App,
     query: &str,
-    sender: &tokio::sync::mpsc::UnboundedSender<SearchCompletion>,
+    sender: &tokio::sync::mpsc::Sender<SearchCompletion>,
     next_search_id: &mut u64,
 ) -> SearchRequest {
     app.search_results.clear();
@@ -439,7 +427,7 @@ fn dispatch_search(
         let result = app::App::search_packages(&query)
             .await
             .map_err(|error| crate::cli::style::sanitize_terminal_text(&format!("{error:#}")));
-        let _ = sender.send(SearchCompletion { request_id, result });
+        let _ = sender.send(SearchCompletion { request_id, result }).await;
     });
     SearchRequest::Running { request_id, task }
 }
@@ -484,7 +472,7 @@ fn apply_search_completion(
 fn spawn_action(
     app: &mut app::App,
     label: &'static str,
-    action_tx: &tokio::sync::mpsc::UnboundedSender<ActionResult>,
+    action_tx: &tokio::sync::mpsc::Sender<ActionResult>,
     fut: impl Future<Output = anyhow::Result<String>> + Send + 'static,
 ) {
     if app.action_in_flight {
@@ -492,17 +480,19 @@ fn spawn_action(
         return;
     }
     app.action_in_flight = true;
+    app.action_error = None;
+    app.action_summary = Some(format!("{label} in progress"));
     let sender = action_tx.clone();
     tokio::spawn(async move {
         let outcome = fut.await;
-        let _ = sender.send((label, outcome));
+        let _ = sender.send((label, outcome)).await;
     });
 }
 
 fn handle_special_key_actions(
     app: &mut app::App,
     key_code: KeyCode,
-    action_tx: &tokio::sync::mpsc::UnboundedSender<ActionResult>,
+    action_tx: &tokio::sync::mpsc::Sender<ActionResult>,
 ) -> Option<app::ConfirmationAction> {
     if app.pending_confirmation.is_some() {
         match key_code {
@@ -526,16 +516,10 @@ fn handle_special_key_actions(
         KeyCode::Char('a') if app.current_tab == app::Tab::Security => {
             spawn_action(app, "security audit", action_tx, async {
                 let vulns = app::App::run_security_audit().await?;
-                match vulns {
-                    0 => {
-                        tracing::info!("No vulnerabilities found!");
-                        Ok("0 vulnerabilities found".to_string())
-                    }
-                    found => {
-                        tracing::warn!("Found {found} vulnerabilities");
-                        Ok(format!("{found} vulnerabilities found"))
-                    }
+                if vulns > 0 {
+                    tracing::warn!("Found {vulns} vulnerabilities");
                 }
+                Ok(format!("{vulns} reported vulnerabilities"))
             });
         }
         _ => app.handle_key(key_code),
@@ -549,7 +533,7 @@ async fn run_terminal_action(
     action: app::ConfirmationAction,
 ) -> Result<()> {
     app.action_in_flight = true;
-    if let Err(error) = suspend_terminal(terminal) {
+    if let Err(error) = restore_terminal(terminal) {
         app.action_in_flight = false;
         return Err(error);
     }
@@ -583,11 +567,13 @@ async fn run_terminal_action(
 }
 
 fn report_action_result(app: &mut app::App, result: anyhow::Result<String>, action: &str) {
+    app.action_summary = None;
     match result {
         Ok(summary) => {
             app.action_error = None;
             if !summary.is_empty() {
                 tracing::info!("{action}: {summary}");
+                app.action_summary = Some(format!("{action}: {summary}"));
             }
         }
         Err(e) => {
@@ -700,7 +686,7 @@ mod tests {
             });
         app.search_error = Some("stale error".to_string());
         app.selected_index = 3;
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
         let mut next_search_id = 0;
 
         let mut active_search = Some(dispatch_search(&mut app, "", &sender, &mut next_search_id));
@@ -762,7 +748,7 @@ mod tests {
 
     #[test]
     fn mutation_shortcuts_require_confirmation_before_dispatch() {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
 
         for (key, expected) in [
             (KeyCode::Char('u'), app::ConfirmationAction::UpdateSystem),

@@ -22,7 +22,7 @@ use crate::core::security::{AuditEventType, AuditSeverity, audit_log_nonblocking
 use crate::package_managers::PackageManager;
 use crate::package_managers::VersionDisplay;
 #[cfg(feature = "arch")]
-use crate::package_managers::search_detailed;
+use crate::package_managers::aur::{AUR_RPC_URL, info_detailed_at};
 
 const PING_RESPONSE: &str = "pong";
 const CACHE_CLEARED_MSG: &str = "cleared";
@@ -50,12 +50,10 @@ const HEALTH_UNHEALTHY_CACHE_THRESHOLD: usize = 100_000;
 const HEALTH_UNHEALTHY_FAILURES_THRESHOLD: u64 = 1000;
 
 /// Handle an incoming request
-#[tracing::instrument(skip(state), fields(request_type = %request.variant_name()))]
+#[tracing::instrument(skip(state, request), fields(request_type = %request.variant_name(), id = request.id()))]
 pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Response {
-    // METRICS: Track total requests handled
     GLOBAL_METRICS.inc_requests_total();
 
-    // SECURITY: Enforce rate limiting
     if state.rate_limiter.check().is_err() {
         tracing::warn!("Rate limit exceeded for request");
         audit_log_nonblocking(
@@ -106,10 +104,20 @@ pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Respon
         }
     }
 
-    #[cfg(feature = "arch")]
-    if request.reads_arch_sync_catalog()
-        && let Err(error) = state.heal_index_if_catalog_changed().await
+    if let Request::Info { id, package } = &request
+        && let Err(error) = validate_info_package_name(state.package_manager.name(), package)
     {
+        return validation_error(*id, format!("Invalid package name: {error}"));
+    }
+
+    // `AlpmWorker::list_updates()` already observes `AlpmCatalogEpoch` and
+    // reloads its own handle if needed; avoid a redundant observation and
+    // unrelated `PackageIndex` rebuild on `ListUpdates`.
+    #[cfg(feature = "arch")]
+    let needs_index_heal = request.reads_arch_sync_catalog()
+        && !(matches!(request, Request::ListUpdates { .. }) && state.has_alpm_worker());
+    #[cfg(feature = "arch")]
+    if needs_index_heal && let Err(error) = state.heal_index_if_catalog_changed().await {
         return internal_error(
             request.id(),
             format!("Failed to refresh stale package index: {error:#}"),
@@ -192,7 +200,16 @@ async fn handle_refresh_index(state: Arc<DaemonState>, id: RequestId) -> Respons
     let disk_newer_than_loaded = {
         #[cfg(feature = "arch")]
         {
-            state.catalog_needs_heal()
+            match state.catalog_needs_heal().await {
+                Ok(changed) => changed,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "ALPM catalog observation failed during explicit refresh; forcing refresh"
+                    );
+                    true
+                }
+            }
         }
         #[cfg(not(feature = "arch"))]
         {
@@ -244,21 +261,36 @@ pub(super) async fn search_index_blocking(
     index: Arc<PackageIndex>,
     query: String,
 ) -> Result<Vec<PackageInfo>, String> {
-    let task_index = Arc::clone(&index);
-    tokio::task::spawn_blocking(move || task_index.search(&query, MAX_SEARCH_LIMIT))
+    tokio::task::spawn_blocking(move || index.search(&query, MAX_SEARCH_LIMIT))
         .await
-        .map_err(|error| format!("Search task failed: {error}"))
+        .map_err(|error| error.to_string())
+}
+
+/// Return up to `limit` packages from an `Arc<Vec<PackageInfo>>` without
+/// cloning the full cached vector. Moves in-place when uniquely owned, or
+/// clones only the bounded `..limit` slice when shared with the cache
+/// (Rust Performance Book: Heap Allocations).
+fn take_packages(packages: Arc<Vec<PackageInfo>>, limit: usize) -> Vec<PackageInfo> {
+    match Arc::try_unwrap(packages) {
+        Ok(mut owned) => {
+            owned.truncate(limit);
+            owned
+        }
+        Err(shared) => {
+            let count = shared.len().min(limit);
+            shared[..count].to_vec()
+        }
+    }
 }
 
 /// Handle Debian search request
-#[tracing::instrument(skip(state), fields(query_len = query.len()))]
+#[tracing::instrument(skip(state, query), fields(query_len = query.len()))]
 async fn handle_debian_search(
     state: Arc<DaemonState>,
     id: RequestId,
     query: String,
     limit: Option<usize>,
 ) -> Response {
-    // METRICS: Track search requests
     GLOBAL_METRICS.inc_search_requests();
 
     if query.is_empty() {
@@ -275,8 +307,7 @@ async fn handle_debian_search(
         );
     }
 
-    if !cfg!(test)
-        && !crate::core::paths::test_mode()
+    if !crate::core::paths::test_mode()
         && !matches!(state.package_manager.name(), "apt" | "apt-pure")
     {
         return validation_error(
@@ -290,17 +321,14 @@ async fn handle_debian_search(
 
     let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
 
-    // Check cache first (Arc clone is cheap - just pointer copy)
     if let Some(cached) = state.cache.get_debian(&query) {
-        // METRICS: Cache hit
         GLOBAL_METRICS.inc_cache_hits();
         return Response::Success {
             id,
-            result: ResponseResult::DebianSearch(cached.iter().take(limit).cloned().collect()),
+            result: ResponseResult::DebianSearch(take_packages(cached, limit)),
         };
     }
 
-    // METRICS: Cache miss - will perform search
     GLOBAL_METRICS.inc_cache_misses();
 
     // The daemon index is the authoritative, already-loaded package catalog.
@@ -319,10 +347,9 @@ async fn handle_debian_search(
     state.with_current_index_at(&index, cache_gen, || {
         state.cache.insert_debian_arc(query, Arc::clone(&results));
     });
-    let response_results = results.iter().take(limit).cloned().collect();
     Response::Success {
         id,
-        result: ResponseResult::DebianSearch(response_results),
+        result: ResponseResult::DebianSearch(take_packages(results, limit)),
     }
 }
 
@@ -373,39 +400,32 @@ async fn handle_suggest(
 }
 
 /// Handle search request
-#[tracing::instrument(skip(state), fields(query_len = query.len()))]
+#[tracing::instrument(skip(state, query), fields(query_len = query.len()))]
 async fn handle_search(
     state: Arc<DaemonState>,
     id: RequestId,
     query: String,
     limit: Option<usize>,
 ) -> Response {
-    // METRICS: Track search requests
     GLOBAL_METRICS.inc_search_requests();
 
-    let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT); // Cap limit to prevent resource exhaustion
+    let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
 
-    // Check cache first (Arc clone is cheap - just pointer copy)
     if let Some(cached) = state.cache.get(&query) {
-        // METRICS: Cache hit
         GLOBAL_METRICS.inc_cache_hits();
         let total = cached.len();
-        let packages: Vec<_> = cached.iter().take(limit).cloned().collect();
+        let packages = take_packages(cached, limit);
         return Response::Success {
             id,
             result: ResponseResult::Search(SearchResult { packages, total }),
         };
     }
 
-    // METRICS: Cache miss - will perform search
     GLOBAL_METRICS.inc_cache_misses();
 
-    // 1. Instant Official Search (Sub-millisecond)
-    // Cache the full result set (up to MAX_SEARCH_LIMIT) so subsequent requests
-    // with different limits are served correctly from cache.
     let index = state.index_snapshot();
     let cache_gen = state.cache_generation();
-    let official = match search_index_blocking(index.clone(), query.clone()).await {
+    let official = match search_index_blocking(Arc::clone(&index), query.clone()).await {
         Ok(res) => res,
         Err(e) => return internal_error(id, format!("Search task failed: {e}")),
     };
@@ -417,7 +437,7 @@ async fn handle_search(
         state.cache.insert_arc(query, Arc::clone(&official));
     });
 
-    let packages: Vec<_> = official.iter().take(limit).cloned().collect();
+    let packages = take_packages(official, limit);
 
     Response::Success {
         id,
@@ -425,24 +445,26 @@ async fn handle_search(
     }
 }
 
+fn validate_info_package_name(manager_name: &str, package: &str) -> anyhow::Result<()> {
+    #[cfg(feature = "fedora")]
+    if manager_name == "dnf" {
+        return crate::package_managers::DnfPackageManager::validate_query_selector(package);
+    }
+    #[cfg(any(feature = "debian", feature = "debian-pure"))]
+    if matches!(manager_name, "apt" | "apt-pure") {
+        return crate::core::security::validation::validate_debian_package_selector(package)
+            .map_err(anyhow::Error::from);
+    }
+    let _ = manager_name;
+    crate::core::security::validate_package_name(package).map_err(anyhow::Error::from)
+}
+
 /// Handle info request
-#[tracing::instrument(skip(state))]
+#[tracing::instrument(skip(state, package))]
 async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) -> Response {
-    // METRICS: Track info requests
     GLOBAL_METRICS.inc_info_requests();
 
-    // SECURITY: Validate package name to prevent command injection
-    let validate_generic =
-        || crate::core::security::validate_package_name(&package).map_err(anyhow::Error::from);
-    #[cfg(feature = "fedora")]
-    let validation = if state.package_manager.name() == "dnf" {
-        crate::package_managers::DnfPackageManager::validate_query_selector(&package)
-    } else {
-        validate_generic()
-    };
-    #[cfg(not(feature = "fedora"))]
-    let validation = validate_generic();
-    if let Err(e) = validation {
+    if let Err(e) = validate_info_package_name(state.package_manager.name(), &package) {
         return validation_error(id, format!("Invalid package name: {e}"));
     }
 
@@ -451,9 +473,7 @@ async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) ->
     // selection, including a canonical name cached by a prior full NEVRA query.
     let cache_info = state.package_manager.name() != "dnf";
 
-    // 1. Check cache first (Arc clone is cheap - just pointer copy)
     if cache_info && let Some(cached) = state.cache.get_info(&package) {
-        // METRICS: Cache hit
         GLOBAL_METRICS.inc_cache_hits();
         return Response::Success {
             id,
@@ -465,7 +485,6 @@ async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) ->
         return not_found_error(id, format!("Package not found: {package}"));
     }
 
-    // METRICS: Cache miss - will fetch package info
     GLOBAL_METRICS.inc_cache_misses();
 
     // 2. Try official index (instant hash lookup).
@@ -542,35 +561,38 @@ async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) ->
     // 4. Try AUR (arch only). AUR is best-effort for availability, but a
     // failed or timed-out lookup is surfaced loudly (mirroring step 3's
     // backend semantics) instead of silently masquerading as "not found".
-    // Only a genuine miss (empty results or no exact name match) falls
-    // through to the negative cache.
+    // Only an empty exact lookup falls through to the negative cache.
     #[cfg(feature = "arch")]
     if cache_info && state.has_alpm_worker() {
-        match tokio::time::timeout(DAEMON_INFO_AUR_TIMEOUT, search_detailed(&package)).await {
-            Ok(Ok(details)) => {
-                if let Some(pkg) = details.into_iter().find(|p| p.name == package) {
-                    let detailed = Arc::new(DetailedPackageInfo {
-                        name: pkg.name,
-                        version: pkg.version,
-                        description: pkg.description.unwrap_or_default(),
-                        url: pkg.url.unwrap_or_default(),
-                        size: 0,
-                        download_size: 0,
-                        repo: "aur".to_string(),
-                        depends: pkg.depends.unwrap_or_default(),
-                        licenses: pkg.license.unwrap_or_default(),
-                        source: WirePackageSource::Aur,
-                    });
+        match tokio::time::timeout(
+            DAEMON_INFO_AUR_TIMEOUT,
+            info_detailed_at(AUR_RPC_URL, &package),
+        )
+        .await
+        {
+            Ok(Ok(Some(pkg))) => {
+                let detailed = Arc::new(DetailedPackageInfo {
+                    name: pkg.name,
+                    version: pkg.version,
+                    description: pkg.description.unwrap_or_default(),
+                    url: pkg.url.unwrap_or_default(),
+                    size: 0,
+                    download_size: 0,
+                    repo: "aur".to_string(),
+                    depends: pkg.depends.unwrap_or_default(),
+                    licenses: pkg.license.unwrap_or_default(),
+                    source: WirePackageSource::Aur,
+                });
 
-                    state.with_current_index_at(&index, cache_gen, || {
-                        state.cache.insert_info_arc(Arc::clone(&detailed));
-                    });
-                    return Response::Success {
-                        id,
-                        result: ResponseResult::Info(Arc::unwrap_or_clone(detailed)),
-                    };
-                }
+                state.with_current_index_at(&index, cache_gen, || {
+                    state.cache.insert_info_arc(Arc::clone(&detailed));
+                });
+                return Response::Success {
+                    id,
+                    result: ResponseResult::Info(Arc::unwrap_or_clone(detailed)),
+                };
             }
+            Ok(Ok(None)) => {}
             Ok(Err(error)) => {
                 tracing::warn!("AUR lookup failed for {package}: {error:#}");
                 return internal_error(id, format!("AUR lookup failed for {package}: {error}"));
@@ -805,10 +827,6 @@ async fn handle_explicit_count(state: Arc<DaemonState>, id: RequestId) -> Respon
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Handler Dispatch Helpers - Reduce Boilerplate
-// ═══════════════════════════════════════════════════════════════════════════════
-
 /// Create a validation error response with logging and metrics
 #[cold]
 #[inline(never)]
@@ -845,7 +863,9 @@ fn parse_process_rss_mb(status: &str) -> Option<u64> {
 
 fn handle_health(state: &Arc<DaemonState>, id: RequestId) -> Response {
     let uptime_seconds = state.start_time.elapsed().as_secs();
-    let cache_size = state.cache.stats().size;
+    // Use O(1) approximate entry count on the Health hot path instead of
+    // forcing `moka::sync::Cache::run_pending_tasks()` (moka docs).
+    let cache_size = state.cache.approx_stats().size;
     let metrics = GLOBAL_METRICS.snapshot();
     let active_connections = metrics.active_connections;
     let recent_failures = GLOBAL_METRICS.recent_request_failures();
@@ -867,33 +887,8 @@ fn handle_health(state: &Arc<DaemonState>, id: RequestId) -> Response {
     }
 }
 
-/// Names listed in pacman.conf `IgnorePkg` must never appear in update lists.
-///
-/// The hot ALPM worker owns a bare `Alpm` handle without
-/// `configure_package_filters`, so unlike the CLI path
-/// (`alpm_ops::get_update_list`, which relies on `should_ignore()` at the
-/// source) it would report ignored packages as updatable. This replicates
-/// the name-level filter on the daemon side so both surfaces agree.
-/// Group-based ignores (`IgnoreGroup`) need ALPM group membership and are
-/// still only applied on the direct CLI path.
-#[cfg(feature = "arch")]
-fn filter_ignored_updates<T>(
-    updates: Vec<T>,
-    ignored_pkgs: &[String],
-    name: impl Fn(&T) -> &str,
-) -> Vec<T> {
-    if ignored_pkgs.is_empty() {
-        return updates;
-    }
-    let ignored: std::collections::HashSet<&str> =
-        ignored_pkgs.iter().map(String::as_str).collect();
-    updates
-        .into_iter()
-        .filter(|update| !ignored.contains(name(update)))
-        .collect()
-}
-
-/// Handle list updates request using the hot ALPM worker (zero ALPM init overhead)
+// The ALPM worker applies IgnorePkg and IgnoreGroup to its own catalog snapshot.
+// Reopening pacman.conf here would mix two generations of configuration.
 async fn handle_list_updates(state: Arc<DaemonState>, id: RequestId) -> Response {
     #[cfg(feature = "arch")]
     let updates_result = match state.clone_alpm_worker() {
@@ -904,48 +899,11 @@ async fn handle_list_updates(state: Arc<DaemonState>, id: RequestId) -> Response
     #[cfg(not(feature = "arch"))]
     let updates_result = state.package_manager.list_updates().await;
 
-    // `mut` is only consumed by the arch-gated IgnorePkg filter below.
-    #[cfg_attr(not(feature = "arch"), allow(unused_mut))]
     match updates_result {
-        Ok(mut updates) => {
-            // PARITY: apply the same IgnorePkg filter as the CLI path; a
-            // pacman.conf parse failure is an error, mirroring
-            // `alpm_ops::get_update_list`. Offload the file parse so reading
-            // pacman.conf (and its includes) never stalls the async executor.
-            #[cfg(feature = "arch")]
-            if state.has_alpm_worker() {
-                let conf_path = crate::core::paths::pacman_conf_path();
-                let parsed = tokio::task::spawn_blocking(move || {
-                    crate::core::pacman_conf::PacmanConfig::parse(conf_path)
-                })
-                .await;
-                match parsed {
-                    Ok(Ok(pacman_config)) => {
-                        updates =
-                            filter_ignored_updates(updates, &pacman_config.ignore_pkg, |update| {
-                                update.name.as_str()
-                            });
-                    }
-                    Ok(Err(error)) => {
-                        return internal_error(
-                            id,
-                            format!("Failed to load update filters from pacman.conf: {error}"),
-                        );
-                    }
-                    Err(error) => {
-                        return internal_error(
-                            id,
-                            format!("Failed to load update filters from pacman.conf: {error}"),
-                        );
-                    }
-                }
-            }
-
-            Response::Success {
-                id,
-                result: ResponseResult::ListUpdates(updates),
-            }
-        }
+        Ok(updates) => Response::Success {
+            id,
+            result: ResponseResult::ListUpdates(updates),
+        },
         Err(error) => internal_error(id, format!("Failed to list updates: {error}")),
     }
 }

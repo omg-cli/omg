@@ -119,8 +119,11 @@ try{const results=await Promise.race([deadline,(async()=>{const results=[];for(c
 
     expect(code, errors).toBe(0);
     const results = JSON.parse(output);
+    expect(results.map((result) => result.mode)).toEqual(modes);
 
     for (const result of results) {
+        expect(result.body.mode).toBe(result.mode);
+
         if (result.mode === "permanent") {
             expect(result.status).toBe(500);
             expect(result.body.receipt.conclusion).toBe("failure");

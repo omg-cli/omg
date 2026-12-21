@@ -48,13 +48,14 @@ pub async fn capture() -> Result<()> {
     let state = EnvironmentState::capture().await?;
     state.save("omg.lock")?;
 
+    let short_hash: String = state.hash.chars().take(16).collect();
     execute_cmd(Cmd::batch([
         Cmd::success("Environment state captured"),
         Components::kv_list(
             Some("Capture Details"),
             vec![
                 ("File", "omg.lock"),
-                ("Hash", &state.hash[..16]),
+                ("Hash", short_hash.as_str()),
                 ("Packages", &state.packages.len().to_string()),
             ],
         ),
@@ -69,11 +70,10 @@ pub async fn check() -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
     if !std::path::Path::new("omg.lock").exists() {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "No omg.lock file found",
             "Run 'omg env capture' to create an environment lockfile",
-        ))?;
-        anyhow::bail!("No omg.lock file found");
+        ));
     }
 
     execute_cmd(Components::loading("Checking for environment drift..."))?;
@@ -173,16 +173,14 @@ pub async fn share(description: String, public: bool) -> Result<()> {
 
     // SECURITY: Validate description
     if description.len() > 1000 {
-        execute_cmd(Cmd::error("Description too long (max 1000 characters)"))?;
-        anyhow::bail!("Description too long");
+        return execute_cmd(Cmd::error("Description too long (max 1000 characters)"));
     }
 
     if !std::path::Path::new("omg.lock").exists() {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "No omg.lock file found",
             "Run 'omg env capture' to create an environment lockfile",
-        ))?;
-        anyhow::bail!("No omg.lock file found");
+        ));
     }
 
     let token =
@@ -219,10 +217,9 @@ pub async fn share(description: String, public: bool) -> Result<()> {
             .unwrap_or_else(|error| format!("<unreadable error body: {error}>"));
         let safe_body = sanitize_remote_error_body(&body);
         tracing::debug!(status = %status, body_bytes = body.len(), "GitHub Gist request failed");
-        execute_cmd(Cmd::error(format!(
+        return execute_cmd(Cmd::error(format!(
             "Failed to create gist: {status} - {safe_body}"
-        )))?;
-        anyhow::bail!("Failed to create gist: {status} - {safe_body}");
+        )));
     }
 
     let gist_resp: GistResponse = response
@@ -230,12 +227,13 @@ pub async fn share(description: String, public: bool) -> Result<()> {
         .await
         .context("Failed to read gist response (is it larger than the 16 MiB limit?)")?;
 
+    let safe_url = crate::cli::style::sanitize_terminal_text(&gist_resp.html_url);
     execute_cmd(Cmd::batch([
         Cmd::success("Environment shared successfully!"),
         Components::kv_list(
             Some("Gist Details"),
             vec![
-                ("URL", &gist_resp.html_url),
+                ("URL", safe_url.as_str()),
                 (
                     "Visibility",
                     &(if public {
@@ -255,13 +253,16 @@ pub async fn share(description: String, public: bool) -> Result<()> {
 pub async fn sync(url_or_id: String) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    if url_or_id.len() > 255 || url_or_id.chars().any(char::is_control) {
-        execute_cmd(Cmd::error("Invalid Gist URL or ID"))?;
-        anyhow::bail!("Invalid Gist URL or ID");
+    if url_or_id.len() > 255
+        || url_or_id
+            .chars()
+            .any(|c| !crate::cli::style::terminal_character_allowed(c))
+    {
+        return execute_cmd(Cmd::error("Invalid Gist URL or ID"));
     }
 
     execute_cmd(Components::loading("Syncing environment..."))?;
-    sync_lockfile(&url_or_id, Path::new(".")).await?;
+    sync_at(&url_or_id, Path::new(".")).await?;
     execute_cmd(Cmd::batch([
         Cmd::success("omg.lock updated from Gist"),
         Cmd::info("Running environment check..."),
@@ -274,10 +275,6 @@ pub async fn sync(url_or_id: String) -> Result<()> {
 /// Team pulls use this entry point so a caller's process directory cannot
 /// redirect the lockfile write away from the team workspace.
 pub(crate) async fn sync_at(url_or_id: &str, root: &Path) -> Result<()> {
-    sync_lockfile(url_or_id, root).await
-}
-
-async fn sync_lockfile(url_or_id: &str, root: &Path) -> Result<()> {
     sync_lockfile_with_api_base(url_or_id, root, "https://api.github.com").await
 }
 
@@ -299,28 +296,31 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
 
     let response = req.send().await?.error_for_status()?;
     // Gist metadata and raw lockfile content are remote input: cap both
-    // before allocation so a huge response cannot exhaust memory
-    // (csf_08340651, csf_4fe23b28).
-    let gist_resp: GistResponse = response
+    // before allocation so a huge response cannot exhaust memory.
+    let mut gist_resp: GistResponse = response
         .bounded_json()
         .await
         .context("Failed to read gist response (is it larger than the 16 MiB limit?)")?;
     let file = gist_resp
         .files
-        .get("omg.lock")
+        .remove("omg.lock")
         .context("Gist does not contain omg.lock")?;
     // GitHub includes a partial `content` field when `truncated` is true.
-    let content = if let (Some(content), false) = (&file.content, file.truncated) {
-        content.clone()
+    let content = if let (Some(content), false) = (file.content, file.truncated) {
+        content
     } else {
         validate_gist_raw_url(&file.raw_url, api_base)?;
-        client
-            .get(&file.raw_url)
-            .send()
+        let raw_response = if api_base == "https://api.github.com" {
+            crate::core::http::fetch_public_download(
+                &file.raw_url,
+                concat!("omg/", env!("CARGO_PKG_VERSION")),
+            )
             .await?
-            .error_for_status()?
-            .bounded_text()
-            .await?
+        } else {
+            client.get(&file.raw_url).send().await?
+        };
+        validate_gist_raw_url(raw_response.url().as_str(), api_base)?;
+        raw_response.error_for_status()?.bounded_text().await?
     };
 
     EnvironmentState::parse_lockfile(&content)
@@ -331,15 +331,33 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
     Ok(())
 }
 
-/// Ensure Gist raw lockfile downloads from GitHub stay on the expected
-/// `https://gist.githubusercontent.com` origin.
+/// Ensure Gist raw lockfile downloads stay on `https://gist.githubusercontent.com`
+/// (or, for loopback test fixtures, on the same origin as `api_base`).
 fn validate_gist_raw_url(raw_url: &str, api_base: &str) -> Result<()> {
-    let parsed =
-        reqwest::Url::parse(raw_url).with_context(|| format!("Invalid Gist raw_url: {raw_url}"))?;
+    let parsed = reqwest::Url::parse(raw_url).with_context(|| {
+        format!(
+            "Invalid Gist raw_url: {}",
+            crate::cli::style::sanitize_terminal_text(raw_url)
+        )
+    })?;
     if api_base == "https://api.github.com" {
         anyhow::ensure!(
-            parsed.scheme() == "https" && parsed.host_str() == Some("gist.githubusercontent.com"),
-            "Refusing Gist raw_url outside https://gist.githubusercontent.com: {raw_url}"
+            parsed.scheme() == "https"
+                && parsed.host_str() == Some("gist.githubusercontent.com")
+                && parsed.port().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none(),
+            "Refusing Gist raw_url outside https://gist.githubusercontent.com"
+        );
+    } else {
+        let base = reqwest::Url::parse(api_base).context("Invalid Gist api_base")?;
+        anyhow::ensure!(
+            parsed.scheme() == base.scheme()
+                && parsed.host_str() == base.host_str()
+                && parsed.port_or_known_default() == base.port_or_known_default()
+                && parsed.username().is_empty()
+                && parsed.password().is_none(),
+            "Refusing Gist raw_url outside test api_base origin"
         );
     }
     Ok(())
@@ -359,8 +377,7 @@ fn backup_replaced_lock(root: &Path, incoming: &str) -> Result<bool> {
         }
     }
     // Read through the hardened lockfile reader: symlinks and oversized
-    // files are refused instead of being pulled into memory
-    // (csf_4fe23b28).
+    // files are refused instead of being pulled into memory.
     let existing = crate::core::env::fingerprint::read_lockfile(&lock_path)
         .context("Failed to read local omg.lock before pull")?;
     if existing == incoming {
@@ -817,6 +834,12 @@ mod tests {
 
     #[test]
     fn validate_gist_raw_url_enforces_https_gist_host_for_github_api() {
+        for url in [
+            "https://gist.githubusercontent.com:8443/omg.lock",
+            "https://user:pass@gist.githubusercontent.com/omg.lock",
+        ] {
+            assert!(super::validate_gist_raw_url(url, "https://api.github.com").is_err());
+        }
         assert!(
             super::validate_gist_raw_url(
                 "https://gist.githubusercontent.com/alice/0123/raw/omg.lock",
@@ -837,5 +860,86 @@ mod tests {
         )
         .is_err());
         assert!(super::validate_gist_raw_url("not a url", "https://api.github.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_raw_url_redirect_to_different_origin() {
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind api listener");
+        let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind other origin listener");
+        let api_base = format!("http://{}", api_listener.local_addr().expect("api address"));
+        let other_url = format!(
+            "http://{}/evil.lock",
+            other_listener.local_addr().expect("other address")
+        );
+        let raw_content = lockfile_with_package("evil-package");
+        let metadata = serde_json::json!({
+            "html_url": "https://gist.github.com/0123abcdef",
+            "files": {"omg.lock": {
+                "raw_url": format!("{api_base}/raw/omg.lock"),
+                "content": "truncated",
+                "truncated": true
+            }}
+        })
+        .to_string();
+
+        let other_server = tokio::spawn(async move {
+            if let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), other_listener.accept())
+                    .await
+            {
+                let mut req = [0_u8; 4096];
+                let _ = stream.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_content}",
+                    raw_content.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let api_server = tokio::spawn(async move {
+            for (expected, resp) in [
+                (
+                    "GET /gists/0123abcdef ",
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{metadata}",
+                        metadata.len()
+                    ),
+                ),
+                (
+                    "GET /raw/omg.lock ",
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {other_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                ),
+            ] {
+                let (mut stream, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), api_listener.accept())
+                        .await
+                        .expect("expected request")
+                        .expect("accept request");
+                let mut req = [0_u8; 4096];
+                let n = stream.read(&mut req).await.expect("read request");
+                assert!(req[..n].starts_with(expected.as_bytes()));
+                stream.write_all(resp.as_bytes()).await.expect("write resp");
+            }
+        });
+
+        let workspace = tempfile::TempDir::new().expect("workspace");
+        let err = sync_lockfile_with_api_base("0123abcdef", workspace.path(), &api_base)
+            .await
+            .expect_err("redirect to different origin must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Refusing Gist raw_url outside") || msg.contains("refusing redirect"),
+            "unexpected error: {msg}"
+        );
+        assert!(!workspace.path().join("omg.lock").exists());
+        let _ = api_server.await;
+        let _ = other_server.await;
     }
 }

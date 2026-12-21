@@ -21,7 +21,7 @@ bash tests/installer_source_features.sh
 task_dir=$(mktemp -d)
 trap 'rm -rf "$task_dir"' EXIT
 sed '$d' install.sh > "$task_dir/functions.sh"
-for scenario in missing rejected wrong_tag accepted loader_error wrong_version missing_daemon daemon_loader_error hung_probe forked_probe second_install_failure; do
+for scenario in staging_failure missing rejected wrong_tag accepted loader_error wrong_version missing_daemon daemon_loader_error hung_probe forked_probe second_install_failure; do
   (
     set --
     source "$task_dir/functions.sh"
@@ -52,7 +52,13 @@ for scenario in missing rejected wrong_tag accepted loader_error wrong_version m
     if [[ "$scenario" == wrong_tag ]]; then
       resolve_version() { printf 'v1.2.2\n'; }
     fi
+    if [[ "$scenario" == staging_failure ]]; then
+      # Keep even a broken implementation's download inside the fixture.
+      mkdir "$scenario_dir/unsafe"
+      mktemp() { printf '%s\n' "$scenario_dir/unsafe"; return 1; }
+    fi
     curl() {
+      touch "$scenario_dir/downloaded"
       local url="${@: -1}"
       if [[ "$url" == *.sha256 ]]; then
         printf '%064d  archive\n' 0
@@ -145,7 +151,22 @@ for scenario in missing rejected wrong_tag accepted loader_error wrong_version m
           ;;
       esac
     else
-      [[ "$status" != 0 && ! -e "$scenario_dir/extracted" && ! -e "$INSTALL_DIR/omg" ]]
+      [[ ! -e "$scenario_dir/extracted" && ! -e "$INSTALL_DIR/omg" && ! -e "$INSTALL_DIR/omgd" ]]
+      case "$scenario" in
+        staging_failure)
+          [[ "$status" == 1 && -d "$scenario_dir/unsafe" && ! -e "$scenario_dir/downloaded" ]]
+          grep -Fq 'Failed to create a private release directory' "$scenario_dir/output" ;;
+        wrong_tag)
+          [[ "$status" == 1 && ! -e "$scenario_dir/downloaded" ]]
+          grep -Fq 'Release metadata does not match' "$scenario_dir/output" ;;
+        missing)
+          [[ "$status" == 1 && ! -e "$scenario_dir/gh-args" ]]
+          grep -Fq 'system-installed GitHub CLI is required' "$scenario_dir/output" ;;
+        rejected)
+          [[ "$status" == 2 && -s "$scenario_dir/gh-args" ]]
+          grep -Fq 'Sigstore attestation verification failed' "$scenario_dir/output" ;;
+        *) exit 1 ;;
+      esac
     fi
   )
 done
@@ -337,9 +358,17 @@ if [[ "$EUID" == 0 ]]; then
     mkdir -p "$task_dir/untrusted-gh"
     cp /usr/bin/true "$task_dir/untrusted-gh/gh"
     chmod 777 "$task_dir/untrusted-gh/gh"
-    ! gh_candidate_is_trusted "$task_dir/untrusted-gh/gh"
-    ln -s /usr/bin/true "$task_dir/untrusted-gh/link"
-    ! gh_candidate_is_trusted "$task_dir/untrusted-gh/link"
+    # Make the symlink's parent unsafe even when TMPDIR is private.
+    mkdir -m 0775 "$task_dir/untrusted-gh/writable"
+    ln -s /usr/bin/true "$task_dir/untrusted-gh/writable/link"
+    for candidate in "$task_dir/untrusted-gh/gh" "$task_dir/untrusted-gh/writable/link"; do
+      if gh_candidate_is_trusted "$candidate"; then
+        printf 'Installer trusted unsafe launcher %s\n' "$candidate" >&2
+        exit 1
+      else
+        [[ $? == 1 ]]
+      fi
+    done
   )
 fi
 (
@@ -350,7 +379,12 @@ fi
   DATA_DIR="$task_dir/config-data-fixture"
   setup_config
   [[ -f "$CONFIG_DIR/config.toml" ]]
-  ! grep -Eq '^\[(security|general|cache)\]' "$CONFIG_DIR/config.toml"
+  if grep -E '^\[(security|general|cache)\]' "$CONFIG_DIR/config.toml"; then
+    echo 'Installer wrote an unexpected config section' >&2
+    exit 1
+  else
+    [[ $? == 1 ]]
+  fi
   [[ ! -e "$CONFIG_DIR/policy.toml" ]]
   printf '[security]\nallow_aur = false\n' > "$CONFIG_DIR/config.toml"
   printf 'allow_aur = false\n' > "$CONFIG_DIR/policy.toml"

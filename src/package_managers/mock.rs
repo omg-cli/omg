@@ -6,21 +6,68 @@
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Package, PackageSource, paths};
 use crate::package_managers::traits::PackageManager;
-use crate::package_managers::types::{UpdateInfo, parse_version_or_zero};
+use crate::package_managers::types::{UpdateInfo, Version, parse_version, parse_version_or_zero};
+
+const MAX_MOCK_STATE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct MockState {
     installed: HashMap<String, String>,
     available: HashMap<String, String>,
+}
+
+impl MockState {
+    fn pending_updates(&self, manager: &MockPackageManager) -> Vec<UpdateInfo> {
+        let packages = manager.db.lock_packages();
+        self.installed
+            .iter()
+            .filter_map(|(name, installed)| {
+                let package = packages.get(name);
+                let available = self
+                    .available
+                    .get(name)
+                    .or_else(|| package.map(|p| &p.version))?;
+                MockPackageManager::is_upgrade(manager.distro_name, available, installed).then(
+                    || UpdateInfo {
+                        architecture: None,
+                        name: name.clone(),
+                        old_version: installed.clone(),
+                        new_version: available.clone(),
+                        repo: package.map_or_else(|| "unknown".to_string(), |p| p.repo.clone()),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn candidate(
+        &self,
+        manager: &MockPackageManager,
+        name: &str,
+        default: Option<&MockPackage>,
+    ) -> Option<Package> {
+        let version = self
+            .available
+            .get(name)
+            .or_else(|| default.map(|p| &p.version))?;
+        Some(Package {
+            name: name.to_owned(),
+            version: MockPackageManager::package_version(manager.distro_name, version),
+            description: default.map(|p| p.description.clone()).unwrap_or_default(),
+            source: PackageSource::Official,
+            installed: self.installed.contains_key(name),
+        })
+    }
 }
 
 /// Mock package database
@@ -42,19 +89,22 @@ impl MockPackageDb {
         Self::default()
     }
 
-    pub fn add_package(&self, name: &str, version: &str, description: &str, repo: &str) {
+    fn lock_packages(&self) -> MutexGuard<'_, HashMap<String, MockPackage>> {
         self.packages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                name.to_string(),
-                MockPackage {
-                    name: name.to_string(),
-                    version: version.to_string(),
-                    description: description.to_string(),
-                    repo: repo.to_string(),
-                },
-            );
+    }
+
+    pub fn add_package(&self, name: &str, version: &str, description: &str, repo: &str) {
+        self.lock_packages().insert(
+            name.to_string(),
+            MockPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                description: description.to_string(),
+                repo: repo.to_string(),
+            },
+        );
     }
 
     pub fn arch_defaults() -> Self {
@@ -113,6 +163,39 @@ pub fn backend_name_for_distro(distro: &str) -> &'static str {
 }
 
 impl MockPackageManager {
+    fn package_version(backend: &str, raw: &str) -> Version {
+        #[cfg(not(feature = "fedora"))]
+        let _ = backend;
+        #[cfg(feature = "fedora")]
+        if backend == "dnf" {
+            return super::types::rpm_version(raw);
+        }
+        parse_version_or_zero(raw)
+    }
+
+    fn is_upgrade(backend: &str, available: &str, installed: &str) -> bool {
+        if available == installed {
+            return false;
+        }
+        #[cfg(all(
+            feature = "arch",
+            not(any(feature = "debian", feature = "debian-pure", feature = "fedora"))
+        ))]
+        let _ = backend;
+        #[cfg(feature = "fedora")]
+        if backend == "dnf" {
+            return super::dnf::rpm::evr::compare_pair(available, installed).is_gt();
+        }
+        #[cfg(any(not(feature = "arch"), feature = "debian", feature = "debian-pure"))]
+        if backend == "apt" {
+            return super::types::compare_deb_versions(available, installed).is_gt();
+        }
+        matches!(
+            (parse_version(available), parse_version(installed)),
+            (Some(new), Some(old)) if new > old
+        )
+    }
+
     pub fn new(distro: &str) -> Self {
         // Root production paths deliberately ignore caller overrides. Mock
         // fixtures must never share that production state: the explicit debug
@@ -165,9 +248,12 @@ impl MockPackageManager {
         state
             .installed
             .insert(name.to_string(), version.to_string());
+        // Seed a candidate for standalone fixtures without overwriting a
+        // repository version configured before the installed inventory.
         state
             .available
-            .insert(name.to_string(), version.to_string());
+            .entry(name.to_string())
+            .or_insert_with(|| version.to_string());
         self.save_state(&state)?;
         Ok(())
     }
@@ -189,17 +275,48 @@ impl MockPackageManager {
         }
     }
 
-    fn load_state(&self) -> Result<MockState> {
-        let path = self.state_path();
-        let data = match fs::read_to_string(&path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(MockState::default());
-            }
+    fn read_state_file(path: &Path) -> Result<Option<String>> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("failed to read mock state at {}", path.display()));
             }
+        };
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to read mock state at {}", path.display()))?;
+        anyhow::ensure!(
+            meta.is_file(),
+            "failed to read mock state at {}: not a regular file",
+            path.display()
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_MOCK_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("failed to read mock state at {}", path.display()))?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_MOCK_STATE_BYTES,
+            "failed to read mock state at {}: exceeds {MAX_MOCK_STATE_BYTES} byte limit",
+            path.display()
+        );
+        let data = String::from_utf8(bytes)
+            .with_context(|| format!("failed to read mock state at {}", path.display()))?;
+        Ok(Some(data))
+    }
+
+    fn load_state(&self) -> Result<MockState> {
+        let path = self.state_path();
+        let Some(data) = Self::read_state_file(&path)? else {
+            return Ok(MockState::default());
         };
 
         let value: serde_json::Value = serde_json::from_str(&data)
@@ -251,42 +368,26 @@ impl PackageManager for MockPackageManager {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Package>>> + Send + '_>> {
         let query = query.to_lowercase();
         Box::pin(async move {
-            let db = self.db.clone();
             let state = self.load_state()?;
-            let pkgs = db
-                .packages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pkgs = self.db.lock_packages();
             let mut results: Vec<Package> = pkgs
                 .values()
                 .filter(|p| {
                     p.name.to_lowercase().contains(&query)
                         || p.description.to_lowercase().contains(&query)
                 })
-                .map(|p| Package {
-                    name: p.name.clone(),
-                    version: parse_version_or_zero(&p.version),
-                    description: p.description.clone(),
-                    source: PackageSource::Official,
-                    installed: state.installed.contains_key(&p.name),
-                })
+                .filter_map(|p| state.candidate(self, &p.name, Some(p)))
+                .chain(
+                    state
+                        .available
+                        .keys()
+                        .filter(|name| {
+                            !pkgs.contains_key(*name) && name.to_lowercase().contains(&query)
+                        })
+                        .filter_map(|name| state.candidate(self, name, None)),
+                )
                 .collect();
-            results.extend(
-                state
-                    .available
-                    .iter()
-                    .filter(|(name, _)| {
-                        !pkgs.contains_key(*name) && name.to_lowercase().contains(&query)
-                    })
-                    .map(|(name, version)| Package {
-                        name: name.clone(),
-                        version: parse_version_or_zero(version),
-                        description: String::new(),
-                        source: PackageSource::Official,
-                        installed: state.installed.contains_key(name),
-                    }),
-            );
-            results.sort_by(|left, right| left.name.cmp(&right.name));
+            results.sort_unstable_by(|left, right| left.name.cmp(&right.name));
             Ok(results)
         })
     }
@@ -298,27 +399,15 @@ impl PackageManager for MockPackageManager {
         let packages = packages.to_vec();
         Box::pin(async move {
             let mut state = self.load_state()?;
-            let pkgs = self
-                .db
-                .packages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pkgs = self.db.lock_packages();
 
-            for pkg in &packages {
-                let exists = state.available.contains_key(pkg) || pkgs.contains_key(pkg);
-                if !exists {
-                    anyhow::bail!("Package {pkg} not found in any repository");
-                }
-            }
-
-            for pkg in &packages {
+            for pkg in packages {
                 let version = state
                     .available
-                    .get(pkg)
-                    .or_else(|| pkgs.get(pkg).map(|p| &p.version))
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                state.installed.insert(pkg.clone(), version);
+                    .get(&pkg)
+                    .or_else(|| pkgs.get(&pkg).map(|p| &p.version))
+                    .with_context(|| format!("Package {pkg} not found in any repository"))?;
+                state.installed.insert(pkg, version.clone());
             }
             drop(pkgs);
             self.save_state(&state)?;
@@ -341,16 +430,11 @@ impl PackageManager for MockPackageManager {
     fn update(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
             let mut state = self.load_state()?;
-            let mut changed = false;
-            for (pkg_name, installed_ver) in &mut state.installed {
-                if let Some(available_ver) = state.available.get(pkg_name)
-                    && parse_version_or_zero(available_ver) > parse_version_or_zero(installed_ver)
-                {
-                    available_ver.clone_into(installed_ver);
-                    changed = true;
+            let updates = state.pending_updates(self);
+            if !updates.is_empty() {
+                for update in updates {
+                    state.installed.insert(update.name, update.new_version);
                 }
-            }
-            if changed {
                 self.save_state(&state)?;
             }
             Ok(())
@@ -389,65 +473,27 @@ impl PackageManager for MockPackageManager {
     ) -> Pin<Box<dyn Future<Output = Result<Option<Package>>> + Send + '_>> {
         let package = package.to_string();
         Box::pin(async move {
-            let db = self.db.clone();
             let state = self.load_state()?;
-            let pkgs = db
-                .packages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(pkgs.get(&package).map_or_else(
-                || {
-                    state.available.get(&package).map(|version| Package {
-                        name: package.clone(),
-                        version: parse_version_or_zero(version),
-                        description: String::new(),
-                        source: PackageSource::Official,
-                        installed: state.installed.contains_key(&package),
-                    })
-                },
-                |p| {
-                    Some(Package {
-                        name: p.name.clone(),
-                        version: parse_version_or_zero(&p.version),
-                        description: p.description.clone(),
-                        source: PackageSource::Official,
-                        installed: state.installed.contains_key(&p.name),
-                    })
-                },
-            ))
+            let pkgs = self.db.lock_packages();
+            Ok(state.candidate(self, &package, pkgs.get(&package)))
         })
     }
 
     fn list_installed(&self) -> Pin<Box<dyn Future<Output = Result<Vec<Package>>> + Send + '_>> {
         Box::pin(async move {
-            let db = self.db.clone();
             let state = self.load_state()?;
-            let pkgs = db
-                .packages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pkgs = self.db.lock_packages();
             Ok(state
                 .installed
-                .iter()
-                .map(|(name, version)| {
-                    if let Some(p) = pkgs.get(name) {
-                        Package {
-                            name: p.name.clone(),
-                            version: parse_version_or_zero(version),
-                            description: p.description.clone(),
-                            source: PackageSource::Official,
-                            installed: true,
-                        }
-                    } else {
-                        // Package installed but not in db (e.g. manually added to mock state)
-                        Package {
-                            name: name.clone(),
-                            version: parse_version_or_zero(version),
-                            description: "Mock package".to_string(),
-                            source: PackageSource::Official,
-                            installed: true,
-                        }
-                    }
+                .into_iter()
+                .map(|(name, version)| Package {
+                    description: pkgs
+                        .get(&name)
+                        .map_or_else(|| "Mock package".to_string(), |p| p.description.clone()),
+                    name,
+                    version: Self::package_version(self.distro_name, &version),
+                    source: PackageSource::Official,
+                    installed: true,
                 })
                 .collect())
         })
@@ -459,12 +505,9 @@ impl PackageManager for MockPackageManager {
     ) -> Pin<Box<dyn Future<Output = Result<(usize, usize, usize, usize)>> + Send + '_>> {
         Box::pin(async move {
             let state = self.load_state()?;
-            // total = all installed packages
-            // explicit = explicitly installed packages (in mock, all are explicit since no dependency tracking)
             let total = state.installed.len();
-            let explicit = total; // All installed packages are explicit in the mock
-            let updates = self.list_updates().await?.len();
-            Ok((total, explicit, 0, updates))
+            let updates = state.pending_updates(self);
+            Ok((total, total, 0, updates.len()))
         })
     }
 
@@ -476,39 +519,7 @@ impl PackageManager for MockPackageManager {
     }
 
     fn list_updates(&self) -> Pin<Box<dyn Future<Output = Result<Vec<UpdateInfo>>> + Send + '_>> {
-        Box::pin(async move {
-            let db = self.db.clone();
-            let state = self.load_state()?;
-            let pkgs = db
-                .packages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut updates = Vec::new();
-
-            for (pkg_name, installed_ver) in &state.installed {
-                if let Some(available_ver) = state.available.get(pkg_name) {
-                    // Use repo from db if available, else "unknown"
-                    let repo = pkgs
-                        .get(pkg_name)
-                        .map_or_else(|| "unknown".to_string(), |p| p.repo.clone());
-
-                    let is_update_needed =
-                        parse_version_or_zero(available_ver) > parse_version_or_zero(installed_ver);
-
-                    if is_update_needed {
-                        updates.push(UpdateInfo {
-                            architecture: None,
-                            name: pkg_name.clone(),
-                            old_version: installed_ver.clone(),
-                            new_version: available_ver.clone(),
-                            repo,
-                        });
-                    }
-                }
-            }
-
-            Ok(updates)
-        })
+        Box::pin(async move { Ok(self.load_state()?.pending_updates(self)) })
     }
 
     fn is_installed(
@@ -608,6 +619,23 @@ mod tests {
     }
 
     #[test]
+    fn available_version_overrides_the_default_across_operations() -> Result<()> {
+        let dir = tempdir()?;
+        let manager = MockPackageManager::new_in("arch", dir.path());
+        manager.set_available_version("git", "9.0")?;
+        let search = futures::executor::block_on(manager.search("git"))?;
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].version.to_string(), "9.0");
+        let info = futures::executor::block_on(manager.info("git"))?.context("git")?;
+        assert_eq!(info.version.to_string(), "9.0");
+        assert_eq!(info.description, "Version control");
+        futures::executor::block_on(manager.install(&["git".to_string()]))?;
+        let installed = futures::executor::block_on(manager.list_installed())?;
+        assert_eq!(installed[0].version.to_string(), "9.0");
+        Ok(())
+    }
+
+    #[test]
     fn available_only_packages_are_searchable_and_have_info() -> Result<()> {
         let dir = tempdir()?;
         let package_manager = MockPackageManager::new_in("arch", dir.path());
@@ -659,6 +687,56 @@ mod tests {
     }
 
     #[test]
+    fn installed_fixture_preserves_an_existing_repository_version() -> Result<()> {
+        let dir = tempdir()?;
+        let manager = MockPackageManager::new_in("debian", dir.path());
+        manager.set_available_version("fixture", "2.0")?;
+        manager.set_installed_version("fixture", "1.0")?;
+
+        let reopened = MockPackageManager::new_in("debian", dir.path());
+        let updates = futures::executor::block_on(reopened.list_updates())?;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].name, "fixture");
+        assert_eq!(updates[0].old_version, "1.0");
+        assert_eq!(updates[0].new_version, "2.0");
+        let other = MockPackageManager::new_in("arch", dir.path());
+        assert!(futures::executor::block_on(other.info("fixture"))?.is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "fedora")]
+    #[test]
+    fn fedora_mock_keeps_rpm_releases_during_updates() -> Result<()> {
+        let dir = tempdir()?;
+        let manager = MockPackageManager::new_in("fedora", dir.path());
+        manager.set_installed_version("git", "1.0-9.fc44")?;
+        manager.set_available_version("git", "1.0-10.fc44")?;
+        assert_eq!(futures::executor::block_on(manager.get_status(false))?.3, 1);
+        futures::executor::block_on(manager.update())?;
+        let installed = futures::executor::block_on(manager.list_installed())?;
+        assert_eq!(installed[0].version.to_string(), "1.0-10.fc44");
+        Ok(())
+    }
+
+    #[test]
+    fn mock_updates_follow_repository_changes_without_an_override() -> Result<()> {
+        let dir = tempdir()?;
+        let manager = MockPackageManager::new_in("arch", dir.path());
+        futures::executor::block_on(manager.install(&["git".to_string()]))?;
+        manager
+            .db
+            .add_package("git", "3.0", "Version control", "extra");
+        assert_eq!(futures::executor::block_on(manager.get_status(false))?.3, 1);
+        let updates = futures::executor::block_on(manager.list_updates())?;
+        assert_eq!(updates[0].new_version, "3.0");
+        futures::executor::block_on(manager.update())?;
+        let installed = futures::executor::block_on(manager.list_installed())?;
+        assert_eq!(installed[0].version.to_string(), "3.0");
+        assert!(futures::executor::block_on(manager.list_updates())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn legacy_mock_state_preserves_installed_and_available_inventory() -> Result<()> {
         let directory = tempdir()?;
         let package_manager = MockPackageManager::new_in("debian", directory.path());
@@ -689,6 +767,22 @@ mod tests {
         };
 
         assert!(error.to_string().contains("failed to parse mock state"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_mock_state_is_rejected() -> Result<()> {
+        let dir = tempdir()?;
+        let target = dir.path().join("target.json");
+        fs::write(&target, br#"{"installed":{},"available":{}}"#)?;
+        std::os::unix::fs::symlink(&target, dir.path().join("mock_state_pacman.json"))?;
+        let package_manager = MockPackageManager::new_in("arch", dir.path());
+
+        let Err(error) = futures::executor::block_on(package_manager.search("git")) else {
+            anyhow::bail!("symlinked mock state must be rejected");
+        };
+        assert!(error.to_string().contains("failed to read mock state"));
         Ok(())
     }
 }

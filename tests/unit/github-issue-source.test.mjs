@@ -183,6 +183,15 @@ test("image identity follows committed content and modes, excludes unrelated cod
     await assert.rejects(fingerprint(commit("unsupported image input")), /COPY input/);
     await writeFile(path.join(directory, "services/cloud-ci/Dockerfile"), "FROM pinned-base\nCOPY services/cloud-ci/runner/../other /runtime/\n");
     await assert.rejects(fingerprint(commit("escaped image input")), /COPY input/);
+
+    for (const escape of ["\\", "`"]) {
+        const dockerfile = [`# escape=${escape}`, "FROM pinned-base", `RUN ${escape}`,
+            "    --mount=type=bind,target=/source cat /source/untracked", ""].join("\n");
+
+        await writeFile(path.join(directory, "services/cloud-ci/Dockerfile"), dockerfile);
+        await assert.rejects(fingerprint(commit("continued build context mount")), /Unsupported Docker image input/);
+    }
+
     await writeFile(path.join(directory, "services/cloud-ci/Dockerfile"), "FROM pinned-base\nCOPY services/cloud-ci/runner/ /runtime/\n");
     await rm(path.join(directory, "scripts/check-qemu-cloud-init.sh"));
     await assert.rejects(fingerprint(commit("missing image input")), /missing/);

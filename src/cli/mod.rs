@@ -118,6 +118,21 @@ pub struct CliContext {
     pub json: bool,
 }
 
+/// Explicit process exit code returned by child-delegating commands.
+///
+/// Allows `bin/omg.rs::finish()` to flush pending audit events and telemetry
+/// before exiting with the requested status code (clig.dev, POSIX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessExit(pub i32);
+
+impl std::fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "process exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for ProcessExit {}
+
 /// Execute a CLI command using process-local terminal state.
 #[allow(
     async_fn_in_trait,

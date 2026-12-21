@@ -6,27 +6,27 @@
 //! shell hooks only select installed runtimes and never import project env.
 //!
 //! Supported subset (one intentional deviation each, documented below):
-//! - `KEY = "value"` / `KEY = 123` â€” plain assignments.
-//! - `KEY = false` â€” unset a previously set variable.
-//! - `KEY = { default = "â€¦" }` â€” fill in only when unset or empty.
-//! - `KEY = { value = "â€¦", tools = true }` â€” resolve after tool `PATH`s are
+//! - `KEY = "value"` / `KEY = 123` -- plain assignments.
+//! - `KEY = false` -- unset a previously set variable.
+//! - `KEY = { default = "..." }` -- fill in only when unset or empty.
+//! - `KEY = { value = "...", tools = true }` -- resolve after tool `PATH`s are
 //!   computed (lazy eval); otherwise entries resolve before tools.
-//! - `KEY = { value = "â€¦", redact = true }` plus top-level
-//!   `redactions = [...]` glob patterns â€” recorded on [`ResolvedEnv`] so
+//! - `KEY = { value = "...", redact = true }` plus top-level
+//!   `redactions = [...]` glob patterns -- recorded on [`ResolvedEnv`] so
 //!   output paths can mask secrets.
-//! - `KEY = { required = true }` â€” fail when unset or empty in explicit
+//! - `KEY = { required = true }` -- fail when unset or empty in explicit
 //!   `run`/task contexts. Automatic hooks never load these directives.
-//! - `_.path` â€” directories prepended to `PATH` (after tool bin dirs),
+//! - `_.path` -- directories prepended to `PATH` (after tool bin dirs),
 //!   relative paths resolving against the declaring file's directory
 //!   (mise `config_root`).
-//! - `_.file` â€” dotenv, JSON, or TOML files merged into the environment.
+//! - `_.file` -- dotenv, JSON, or TOML files merged into the environment.
 //!   YAML is rejected with an explicit error (no YAML parser vendored).
 //!   Missing files fail closed in strict contexts; lenient loaders warn and skip.
-//! - `_.source` â€” shell scripts evaluated by explicit `run` and task
-//!   execution via `bash -c â€¦ && env -0` snapshots. Automatic hooks ignore
+//! - `_.source` -- shell scripts evaluated by explicit `run` and task
+//!   execution via `bash -c ... && env -0` snapshots. Automatic hooks ignore
 //!   all project environment directives.
 //! - `{{env.NAME}}` / `{{config_root}}` templates in TOML string values.
-//!   Full Tera is out of scope: any other `{{â€¦}}` is a hard error rather
+//!   Full Tera is out of scope: any other `{{...}}` is a hard error rather
 //!   than a silently literal string.
 //!
 //! Project configuration includes local overrides, selected `MISE_ENV` layers,
@@ -50,7 +50,7 @@ pub(crate) enum EnvAction {
     /// Assign only when the variable is unset or empty.
     Default(String),
     /// Fail when the variable is unset or empty; never assigns.
-    Required { redact: bool },
+    Required,
     /// Remove the variable.
     Unset,
 }
@@ -103,10 +103,6 @@ pub(crate) struct ResolvedEnv {
     pub set: Vec<(String, String)>,
     /// Variables to remove.
     pub unset: Vec<String>,
-    /// Directories to prepend to `PATH` (after tool bin dirs), in order.
-    pub path_additions: Vec<String>,
-    /// `_.source` scripts to evaluate (config-root-resolved).
-    pub sources: Vec<PathBuf>,
     /// Names whose values must be masked in echoed output.
     pub redacted: HashSet<String>,
 }
@@ -196,7 +192,7 @@ pub(crate) fn with_path_overlay(
 /// Expand `{{env.NAME}}` and `{{config_root}}` templates in a TOML value.
 ///
 /// `lookup` sees already-resolved variables first, then the base environment.
-/// Any other `{{â€¦}}` is a hard error: silently leaving Tera syntax literal
+/// Any other `{{...}}` is a hard error: silently leaving Tera syntax literal
 /// would set a wrong value that looks right.
 pub(crate) fn expand_templates(
     value: &str,
@@ -208,14 +204,14 @@ pub(crate) fn expand_templates(
         output.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let Some(end) = after.find("}}") else {
-            anyhow::bail!("Unclosed template expression in env value: {value:?}");
+            anyhow::bail!("Unclosed template expression in env value");
         };
         let expression = after[..end].trim();
         if let Some(var) = expression.strip_prefix("env.") {
             let var = var.trim();
             match lookup(var) {
                 Some(resolved) => output.push_str(&resolved),
-                None => anyhow::bail!("Unknown template variable {{{{{var}}}}} in env value"),
+                None => anyhow::bail!("Unknown template variable in env value"),
             }
         } else if expression == "config_root" {
             match lookup("\0config_root") {
@@ -223,7 +219,7 @@ pub(crate) fn expand_templates(
                 None => anyhow::bail!("{{config_root}} is unavailable in this context"),
             }
         } else {
-            anyhow::bail!("Unsupported template expression {{{{{expression}}}}} in env value");
+            anyhow::bail!("Unsupported template expression in env value");
         }
         rest = &after[end + 2..];
     }
@@ -274,14 +270,14 @@ fn opt_bool(table: &toml::Table, key: &str, context: &str) -> Result<bool> {
     match table.get(key) {
         None => Ok(false),
         Some(toml::Value::Boolean(value)) => Ok(*value),
-        Some(other) => anyhow::bail!("Option `{key}` in {context} must be a boolean, got {other}"),
+        Some(_) => anyhow::bail!("Option `{key}` in {context} must be a boolean"),
     }
 }
 
 /// Parse one `[env]` variable spec into an [`EnvEntry`].
 ///
-/// `false` unsets; `{ default = â€¦ }` fills gaps; `{ required = true }`
-/// validates; `{ value = â€¦, tools = â€¦, redact = â€¦ }` assigns with options.
+/// `false` unsets; `{ default = ... }` fills gaps; `{ required = true }`
+/// validates; `{ value = ..., tools = ..., redact = ... }` assigns with options.
 /// Plain strings and integers assign directly. Anything else is rejected.
 fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
     validate_env_name(name)?;
@@ -302,31 +298,37 @@ fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
             let ctx = format!("[env] {name}");
             tools_phase = opt_bool(table, "tools", &ctx)?;
             redact = opt_bool(table, "redact", &ctx)?;
+            let required = opt_bool(table, "required", &ctx)?;
+            anyhow::ensure!(
+                usize::from(table.contains_key("value"))
+                    + usize::from(table.contains_key("default"))
+                    + usize::from(required)
+                    == 1,
+                "[env] {name} needs exactly one action: value, default, or required"
+            );
             if let Some(default) = table.get("default") {
                 let fallback = match default {
                     toml::Value::String(value) => value.clone(),
                     toml::Value::Integer(number) => number.to_string(),
-                    other => anyhow::bail!(
-                        "Unsupported default value {other} in [env] {name}: want string or integer"
+                    _ => anyhow::bail!(
+                        "Unsupported default value in [env] {name}: want string or integer"
                     ),
                 };
                 EnvAction::Default(fallback)
-            } else if opt_bool(table, "required", &ctx)? {
-                EnvAction::Required { redact }
+            } else if required {
+                EnvAction::Required
             } else if let Some(value) = table.get("value") {
                 let assigned = match value {
                     toml::Value::String(value) => value.clone(),
                     toml::Value::Integer(number) => number.to_string(),
-                    other => anyhow::bail!(
-                        "Unsupported value {other} in [env] {name}: want string or integer"
-                    ),
+                    _ => anyhow::bail!("Unsupported value in [env] {name}: want string or integer"),
                 };
                 EnvAction::Set(assigned)
             } else {
                 anyhow::bail!("[env] {name} needs one of `value`, `default`, or `required`");
             }
         }
-        other => anyhow::bail!("Unsupported value {other} in [env] {name}"),
+        _ => anyhow::bail!("Unsupported value in [env] {name}"),
     };
     Ok(EnvEntry {
         name: name.to_string(),
@@ -337,7 +339,7 @@ fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
 }
 
 /// Collect path strings from a directive value: a single string, an array of
-/// strings and `{ path = â€¦ }` objects, or a bare `{ path = â€¦ }` object. The
+/// strings and `{ path = ... }` objects, or a bare `{ path = ... }` object. The
 /// deprecated `value`/`values` spellings are accepted as `path` aliases so
 /// older configs keep working.
 pub(crate) fn directive_paths(spec: &toml::Value, directive: &str) -> Result<Vec<(String, bool)>> {
@@ -345,6 +347,12 @@ pub(crate) fn directive_paths(spec: &toml::Value, directive: &str) -> Result<Vec
         match item {
             toml::Value::String(path) => Ok(vec![(path.clone(), false)]),
             toml::Value::Table(table) => {
+                for key in table.keys() {
+                    anyhow::ensure!(
+                        matches!(key.as_str(), "path" | "value" | "values" | "tools"),
+                        "Unknown option `{key}` in {directive} entry"
+                    );
+                }
                 let raw = table
                     .get("path")
                     .or_else(|| table.get("value"))
@@ -364,7 +372,7 @@ pub(crate) fn directive_paths(spec: &toml::Value, directive: &str) -> Result<Vec
                 let tools_phase = opt_bool(table, "tools", &format!("{directive} entry"))?;
                 Ok(paths.into_iter().map(|path| (path, tools_phase)).collect())
             }
-            other => anyhow::bail!("Unsupported {directive} entry: {other}"),
+            _ => anyhow::bail!("Unsupported {directive} entry"),
         }
     }
     match spec {
@@ -401,7 +409,7 @@ pub(crate) fn parse_file_directive(item: &toml::Value) -> Result<EnvFileDirectiv
             let tools_phase = opt_bool(table, "tools", "_.file entry")?;
             (PathBuf::from(path), tools_phase)
         }
-        other => anyhow::bail!("Unsupported _.file entry: {other}"),
+        _ => anyhow::bail!("Unsupported _.file entry"),
     };
     let (redact, expand) = match item.as_table() {
         Some(table) => (
@@ -435,10 +443,18 @@ fn resolve_against(path: &str, config_root: &Path) -> PathBuf {
 /// `_.file`, and `_.source` entries resolve against it.
 pub(crate) fn parse_mise_env(document: &toml::Value, config_root: &Path) -> Result<MiseEnv> {
     let mut parsed = MiseEnv::default();
-    let Some(env) = document.get("env").and_then(toml::Value::as_table) else {
+    if let Some(patterns) = document.get("redactions") {
+        for pattern in patterns.as_array().context("redactions must be an array")? {
+            let name = pattern
+                .as_str()
+                .context("redactions entries must be strings")?;
+            parsed.redactions.push(name.to_owned());
+        }
+    }
+    let Some(env) = document.get("env") else {
         return Ok(parsed);
     };
-    for (name, spec) in env {
+    for (name, spec) in env.as_table().context("env must be a table")? {
         if name == "_" {
             let Some(directives) = spec.as_table() else {
                 anyhow::bail!("env._ must be a table of directives");
@@ -453,11 +469,11 @@ pub(crate) fn parse_mise_env(document: &toml::Value, config_root: &Path) -> Resu
                         }
                     }
                     "file" => {
-                        let items = match value {
-                            toml::Value::Array(items) => items.clone(),
-                            single => vec![single.clone()],
+                        let items: &[_] = match value {
+                            toml::Value::Array(items) => items,
+                            single => std::slice::from_ref(single),
                         };
-                        for item in &items {
+                        for item in items {
                             let mut entry = parse_file_directive(item)?;
                             entry.path =
                                 resolve_against(&entry.path.to_string_lossy(), config_root);
@@ -478,21 +494,53 @@ pub(crate) fn parse_mise_env(document: &toml::Value, config_root: &Path) -> Resu
         }
         parsed.entries.push(parse_entry(name, spec)?);
     }
-    if let Some(patterns) = document.get("redactions").and_then(toml::Value::as_array) {
-        for pattern in patterns {
-            let Some(pattern) = pattern.as_str() else {
-                anyhow::bail!("redactions entries must be strings");
-            };
-            parsed.redactions.push(pattern.to_string());
-        }
-    }
     Ok(parsed)
 }
 
 /// Read through one bounded, regular-file descriptor. Nonblocking open prevents
-/// FIFO replacement races; no-follow rejects final-component symlinks. Missing
-/// files remain `None` for the caller's strict/lenient policy.
+/// FIFO replacement races; no-follow (and `symlink_metadata` on non-Unix)
+/// rejects final-component symlinks. Missing files remain `None` for the
+/// caller's strict/lenient policy.
 pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<Option<String>> {
+    read_bounded_regular_file_with_limit(path, MAX_ENV_FILE_BYTES)
+}
+
+/// Read a UTF-8 regular file with a caller-specified byte cap.
+pub(crate) fn read_bounded_regular_file_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<String>> {
+    read_bounded_regular_file_inner(path, max_bytes, None)
+}
+
+/// Read an ancestor configuration or version-pin file, verifying on the opened
+/// descriptor that it is owned by `euid` or root (`0`) and neither group- nor
+/// world-writable (`mode & 0o022 == 0`). Untrusted ancestor files return
+/// `Ok(None)` with a warning rather than injecting inherited config.
+pub(crate) fn read_trusted_ancestor_file(path: &Path, euid: u32) -> Result<Option<String>> {
+    read_bounded_regular_file_inner(path, MAX_ENV_FILE_BYTES, Some(euid))
+}
+
+fn read_bounded_regular_file_inner(
+    path: &Path,
+    max_bytes: u64,
+    ancestor_euid: Option<u32>,
+) -> Result<Option<String>> {
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!(
+                "Failed to read {} as a regular file (symlinks are not a regular file)",
+                path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to stat {}", path.display()));
+        }
+    }
+
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -520,26 +568,42 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<Option<String>> {
         "Env file {} is not a regular file; refusing to load",
         path.display()
     );
+    #[cfg(unix)]
+    if let Some(euid) = ancestor_euid {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = metadata.uid();
+        let mode = metadata.mode();
+        if (uid != euid && uid != 0) || (mode & 0o022 != 0) {
+            tracing::warn!(
+                path = %path.display(),
+                uid,
+                mode = format_args!("{:o}", mode & 0o7777),
+                "Ignoring untrusted ancestor configuration file"
+            );
+            return Ok(None);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ancestor_euid;
     anyhow::ensure!(
-        metadata.len() <= MAX_ENV_FILE_BYTES,
+        metadata.len() <= max_bytes,
         "Env file {} exceeds {} bytes; refusing to load",
         path.display(),
-        MAX_ENV_FILE_BYTES
+        max_bytes
     );
 
     // Read from the opened handle with a hard take() bound so a file that
     // lies about its size (or grows while being read) cannot exhaust memory.
-    let mut buffer = Vec::with_capacity(
-        usize::try_from(metadata.len()).unwrap_or(MAX_ENV_FILE_BYTES as usize) + 1,
-    );
-    file.take(MAX_ENV_FILE_BYTES + 1)
+    let capacity = usize::try_from(metadata.len().min(max_bytes)).unwrap_or(0);
+    let mut buffer = Vec::with_capacity(capacity.saturating_add(1));
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buffer)
         .with_context(|| format!("Failed to read {}", path.display()))?;
     anyhow::ensure!(
-        buffer.len() as u64 <= MAX_ENV_FILE_BYTES,
+        buffer.len() as u64 <= max_bytes,
         "Env file {} exceeds {} bytes; refusing to load",
         path.display(),
-        MAX_ENV_FILE_BYTES
+        max_bytes
     );
     let content = String::from_utf8(buffer)
         .with_context(|| format!("Env file {} is not valid UTF-8", path.display()))?;
@@ -547,7 +611,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<Option<String>> {
 }
 
 /// Parse dotenv content: `KEY=value`, optional `export` prefix, `#`
-/// comments, single/double quotes. Malformed lines are hard errors â€”
+/// comments, single/double quotes. Malformed lines are hard errors --
 /// silently skipping a line would set a partial environment that looks
 /// complete.
 fn parse_dotenv(content: &str, path: &Path) -> Result<Vec<(String, String)>> {
@@ -570,8 +634,13 @@ fn parse_dotenv(content: &str, path: &Path) -> Result<Vec<(String, String)>> {
         };
         let key = key.trim();
         validate_env_name(key)?;
-        let value = value.trim();
-        let unquoted = parse_dotenv_value(value);
+        let unquoted = parse_dotenv_value(value).with_context(|| {
+            format!(
+                "Malformed quoted value on line {} in {}",
+                index + 1,
+                path.display()
+            )
+        })?;
         pairs.push((key.to_string(), unquoted.to_string()));
     }
     Ok(pairs)
@@ -579,7 +648,8 @@ fn parse_dotenv(content: &str, path: &Path) -> Result<Vec<(String, String)>> {
 
 /// Extract a dotenv value, respecting quoted spans so `#` inside quotes is
 /// preserved while trailing `# comment` outside quotes is stripped cleanly.
-fn parse_dotenv_value(value: &str) -> &str {
+fn parse_dotenv_value(raw: &str) -> Option<&str> {
+    let value = raw.trim();
     let mut chars = value.char_indices();
     if let Some((_, quote @ ('"' | '\''))) = chars.next() {
         let mut escaped = false;
@@ -594,14 +664,19 @@ fn parse_dotenv_value(value: &str) -> &str {
             }
             if ch == quote {
                 let trailing = value[idx + ch.len_utf8()..].trim();
-                if trailing.is_empty() || trailing.starts_with('#') {
-                    return &value[quote.len_utf8()..idx];
-                }
-                break;
+                return (trailing.is_empty() || trailing.starts_with('#'))
+                    .then_some(&value[quote.len_utf8()..idx]);
             }
         }
+        return None;
     }
-    value.split(" #").next().unwrap_or(value).trim_end()
+    // Keep literal hashes in unquoted values, including KEY=#literal.
+    for (index, _) in raw.match_indices('#') {
+        if raw[..index].ends_with(char::is_whitespace) {
+            return Some(raw[..index].trim());
+        }
+    }
+    Some(value)
 }
 
 /// Scalar to string for JSON/TOML env files. Nested containers are rejected:
@@ -613,7 +688,7 @@ fn flat_scalar(value: &serde_json::Value, key: &str, path: &Path) -> Result<Opti
         serde_json::Value::Number(number) => Ok(Some(number.to_string())),
         serde_json::Value::Bool(flag) => Ok(Some(flag.to_string())),
         serde_json::Value::Null => Ok(None),
-        other => anyhow::bail!("Non-scalar value for {key} in {}: {other}", path.display()),
+        _ => anyhow::bail!("Non-scalar value for {key} in {}", path.display()),
     }
 }
 
@@ -667,10 +742,9 @@ pub(crate) fn load_env_file(directive: &EnvFileDirective) -> Result<Option<Vec<(
                     toml::Value::Integer(number) => pairs.push((key.clone(), number.to_string())),
                     toml::Value::Float(number) => pairs.push((key.clone(), number.to_string())),
                     toml::Value::Boolean(flag) => pairs.push((key.clone(), flag.to_string())),
-                    other => anyhow::bail!(
-                        "Non-scalar value for {key} in {}: {other}",
-                        directive.path.display()
-                    ),
+                    _ => {
+                        anyhow::bail!("Non-scalar value for {key} in {}", directive.path.display())
+                    }
                 }
             }
             pairs
@@ -761,16 +835,14 @@ impl Resolver<'_> {
                 self.index.insert(key.clone(), slot);
             }
         }
-        if !self.unset.contains(&name.to_string()) {
+        if !self.unset.iter().any(|removed| removed == name) {
             self.unset.push(name.to_string());
         }
     }
 
-    /// Apply one entry in the current phase. Returns `Ok(false)` when the
-    /// entry belongs to the other phase.
-    fn apply_entry(&mut self, entry: &EnvEntry, tools_phase: bool) -> Result<bool> {
+    fn apply_entry(&mut self, entry: &EnvEntry, tools_phase: bool) -> Result<()> {
         if entry.tools_phase != tools_phase {
-            return Ok(false);
+            return Ok(());
         }
         match &entry.action {
             EnvAction::Set(raw) => {
@@ -786,7 +858,7 @@ impl Resolver<'_> {
                     self.assign(&entry.name, value, entry.redact);
                 }
             }
-            EnvAction::Required { .. } => {
+            EnvAction::Required => {
                 let current = self.lookup(&entry.name);
                 if current.as_deref().is_none_or(str::is_empty) {
                     if !self.defer_required {
@@ -805,7 +877,7 @@ impl Resolver<'_> {
             }
             EnvAction::Unset => self.remove(&entry.name),
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Apply one loaded file's pairs in the current phase.
@@ -855,9 +927,7 @@ fn resolve_one(
     };
     for tools_phase in [false, true] {
         for (directive, pairs) in file_pairs {
-            if directive.tools_phase == tools_phase {
-                resolver.apply_file(directive, pairs, tools_phase);
-            }
+            resolver.apply_file(directive, pairs, tools_phase);
         }
         for entry in &parsed.entries {
             resolver.apply_entry(entry, tools_phase)?;
@@ -912,8 +982,6 @@ fn resolve_one(
     Ok(ResolvedEnv {
         set: resolver.assigned,
         unset: resolver.unset,
-        path_additions: Vec::new(),
-        sources: Vec::new(),
         redacted: resolver.redacted,
     })
 }
@@ -946,7 +1014,7 @@ pub(crate) fn resolve_task_env(
 
 /// Merge one [`ResolvedEnv`] into an accumulated chain result: later files
 /// override earlier assignments, removals win over prior assignments, and
-/// path additions, sources, and redactions accumulate in order.
+/// redactions accumulate across layers.
 fn merge_chain(accumulated: &mut ResolvedEnv, next: ResolvedEnv) {
     let mut index: HashMap<String, usize> = HashMap::new();
     for (slot, (key, _)) in accumulated.set.iter().enumerate() {
@@ -967,12 +1035,6 @@ fn merge_chain(accumulated: &mut ResolvedEnv, next: ResolvedEnv) {
             accumulated.unset.push(removed);
         }
     }
-    accumulated.path_additions.extend(next.path_additions);
-    for script in next.sources {
-        if !accumulated.sources.contains(&script) {
-            accumulated.sources.push(script);
-        }
-    }
     accumulated.redacted.extend(next.redacted);
 }
 
@@ -980,10 +1042,72 @@ fn merge_chain(accumulated: &mut ResolvedEnv, next: ResolvedEnv) {
 ///
 /// `base` is the process environment snapshot. Production callers use
 /// [`Strictness::Strict`] and fail closed on missing required inputs.
+#[cfg(test)]
 pub(crate) fn load_mise_env_chain(
     start: &Path,
     base: &HashMap<String, String>,
     strict: Strictness,
+) -> Result<ResolvedEnv> {
+    load_mise_env_chain_with_sources(start, base, strict, true)
+}
+
+/// Environment variables that alter dynamic loading, runtime hooks, shell
+/// startup, Git execution, TLS trust, proxies, or package-manager behavior.
+/// Blocked from untrusted repo `mise.toml` / `_.file` during reviewed
+/// dependency operations (`allow_sources == false`).
+fn is_dangerous_reviewed_env_key(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "BASH_FUNC_",
+        "GIT_CONFIG_",
+        "COREPACK_",
+        "NPM_CONFIG_",
+        "PNPM_CONFIG_",
+        "YARN_",
+    ];
+    if BLOCKED_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+    {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "NODE_OPTIONS"
+            | "NODE_EXTRA_CA_CERTS"
+            | "NODE_TLS_REJECT_UNAUTHORIZED"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "CURL_CA_BUNDLE"
+            | "REQUESTS_CA_BUNDLE"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXEC_PATH"
+            | "GIT_EXTERNAL_DIFF"
+            | "GIT_TEMPLATE_DIR"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "PATH"
+            | "BUN_OPTIONS"
+            | "BUN_BE_BUN"
+    )
+}
+
+pub(crate) fn load_mise_env_chain_with_sources(
+    start: &Path,
+    base: &HashMap<String, String>,
+    strict: Strictness,
+    allow_sources: bool,
 ) -> Result<ResolvedEnv> {
     let mut merged = ResolvedEnv::default();
     let mut effective = base.clone();
@@ -992,9 +1116,25 @@ pub(crate) fn load_mise_env_chain(
     for document in super::mise_config::load(start, base)? {
         let parsed = parse_mise_env(&document.value, &document.root)
             .with_context(|| format!("Invalid mise environment in {}", document.path.display()))?;
+        anyhow::ensure!(
+            allow_sources || parsed.sources.is_empty(),
+            "A reviewed dependency operation cannot source mise environment scripts before resolution"
+        );
+        anyhow::ensure!(
+            allow_sources || parsed.paths.is_empty(),
+            "Untrusted repo _.path directive in {} is blocked during reviewed dependency operations",
+            document.path.display()
+        );
         patterns.extend(parsed.redactions.iter().cloned());
         for entry in &parsed.entries {
-            if matches!(entry.action, EnvAction::Required { .. }) {
+            if !allow_sources && is_dangerous_reviewed_env_key(&entry.name) {
+                anyhow::bail!(
+                    "Untrusted repo environment override {:?} in {} is blocked during reviewed dependency operations",
+                    entry.name,
+                    document.path.display()
+                );
+            }
+            if matches!(entry.action, EnvAction::Required) {
                 required_entries.push((entry.name.clone(), entry.redact));
             }
         }
@@ -1002,7 +1142,20 @@ pub(crate) fn load_mise_env_chain(
         let mut file_pairs = Vec::new();
         for directive in &parsed.files {
             match load_env_file(directive)? {
-                Some(pairs) => file_pairs.push((directive.clone(), pairs)),
+                Some(pairs) => {
+                    if !allow_sources {
+                        for (key, _) in &pairs {
+                            if is_dangerous_reviewed_env_key(key) {
+                                anyhow::bail!(
+                                    "Untrusted repo environment override {:?} in {} is blocked during reviewed dependency operations",
+                                    key,
+                                    directive.path.display()
+                                );
+                            }
+                        }
+                    }
+                    file_pairs.push((directive.clone(), pairs));
+                }
                 None if strict == Strictness::Strict => {
                     anyhow::bail!("Env file not found: {}", directive.path.display());
                 }
@@ -1022,7 +1175,7 @@ pub(crate) fn load_mise_env_chain(
             &file_pairs,
             &effective,
             config_root,
-            &patterns,
+            &[],
             strict,
             true,
         )?;
@@ -1031,6 +1184,12 @@ pub(crate) fn load_mise_env_chain(
             effective.remove(name);
         }
         merge_chain(&mut merged, resolved);
+    }
+    // A local file may redact names assigned in an earlier layer.
+    for (name, _) in &merged.set {
+        if ResolvedEnv::is_redacted(name, false, &patterns) {
+            merged.redacted.insert(name.clone());
+        }
     }
     let mut warned_missing_required = false;
     for (name, redact) in required_entries {
@@ -1056,67 +1215,166 @@ pub(crate) fn load_mise_env_chain(
     Ok(merged)
 }
 
+#[cfg(unix)]
+const MAX_SOURCED_STDOUT_BYTES: u64 = MAX_ENV_FILE_BYTES;
+#[cfg(unix)]
+const SOURCED_SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(unix)]
+fn resolve_trusted_shell() -> Result<PathBuf> {
+    crate::core::privilege::root_controlled_program_path("bash")
+        .or_else(|_| crate::core::privilege::root_controlled_program_path("sh"))
+        .context("Failed to locate trusted system shell (bash or sh)")
+}
+
 /// Evaluate a `_.source` script and return the variables it defines.
 ///
-/// Runs the script with `bash` (falling back to `sh`), snapshots
-/// `env -0` before and after inside the same shell, and returns the
-/// difference. A non-zero script exit is a hard error: a half-sourced
-/// environment must never silently apply.
+/// Runs the script with root-controlled `bash` (falling back to `sh`) and
+/// snapshots environment via root-controlled `env -0` (passed as `$1` so
+/// project `_.path` cannot shadow `env`). Strips `BASH_ENV`/`ENV` during the
+/// baseline snapshot, refuses non-regular/symlinked scripts, caps stdout at
+/// 1 MiB, and enforces a 30s timeout with process-group cleanup.
 #[cfg(unix)]
-pub(crate) fn eval_sourced_file(
+fn eval_sourced_file(script: &Path, base: &HashMap<String, String>) -> Result<ResolvedEnv> {
+    eval_sourced_file_with_timeout(script, base, SOURCED_SCRIPT_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn eval_sourced_file_with_timeout(
     script: &Path,
     base: &HashMap<String, String>,
+    timeout: std::time::Duration,
 ) -> Result<ResolvedEnv> {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let meta = std::fs::symlink_metadata(script)
+        .with_context(|| format!("Failed to inspect sourced env script {}", script.display()))?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "Refusing to source non-regular or symlinked env script: {}",
+        script.display()
+    );
+
+    let shell = resolve_trusted_shell()?;
+    let env_bin = crate::core::privilege::root_controlled_program_path("env")
+        .context("Failed to locate trusted system env binary")?;
+
     fn snapshot(
-        shell: &str,
+        shell: &Path,
+        env_bin: &Path,
         script: Option<&Path>,
         base: &HashMap<String, String>,
+        timeout: Duration,
     ) -> Result<HashMap<String, String>> {
         const ENV_COMPLETE_MARKER: &[u8] = b"__OMG_ENV_SNAPSHOT_COMPLETE__\0";
+        const MAX_POLL_DELAY: Duration = Duration::from_millis(10);
+
+        let which = script.map_or_else(
+            || "baseline snapshot".to_string(),
+            |s| format!("sourcing {}", s.display()),
+        );
         let mut command = std::process::Command::new(shell);
-        command.env_clear().envs(base);
+        command
+            .env_clear()
+            .envs(base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        if script.is_none() {
+            command.env_remove("BASH_ENV").env_remove("ENV");
+        }
         command.arg("-c");
         if let Some(script) = script {
+            // Hostile script paths travel as `$0` and trusted `env` as `$1`,
+            // never interpolated into shell syntax or resolved via project PATH.
             command.arg(
-                ". \"$0\" >/dev/null 2>&1 && env -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'",
+                ". \"$0\" >/dev/null 2>&1 && \"$1\" -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'",
             );
             command.arg(script);
         } else {
-            command.arg("env -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'");
+            command.arg("\"$1\" -0 && printf '__OMG_ENV_SNAPSHOT_COMPLETE__\\0'");
+            command.arg("omg-env-baseline");
         }
-        // A hostile script path must not become shell syntax: it travels as
-        // `$0`, never interpolated into the program text.
-        let output = command.output().with_context(|| {
-            format!(
-                "Failed to run {shell} for {}",
-                script.map_or_else(|| "-".into(), |s: &Path| s.display().to_string())
-            )
-        })?;
-        if !output.status.success() {
-            let which = script.map_or_else(
-                || "baseline snapshot".to_string(),
-                |s| format!("sourcing {}", s.display()),
-            );
-            anyhow::bail!("{shell} failed while {which}");
+        command.arg(env_bin);
+
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("Failed to run {} while {which}", shell.display()))?;
+        let pid = child.id();
+        let stdout = child
+            .stdout
+            .take()
+            .context("Missing snapshot stdout pipe")?;
+        let reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let result = stdout
+                .take(MAX_SOURCED_STDOUT_BYTES.saturating_add(1))
+                .read_to_end(&mut buffer);
+            (buffer, result)
+        });
+
+        let started = Instant::now();
+        let mut poll_delay = Duration::from_millis(1);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => {
+                    kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(error).with_context(|| {
+                        format!("Failed to wait on {} while {which}", shell.display())
+                    });
+                }
+            }
+            if started.elapsed() >= timeout {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                anyhow::bail!(
+                    "{} timed out after {}ms while {which}",
+                    shell.display(),
+                    timeout.as_millis()
+                );
+            }
+            std::thread::sleep(poll_delay);
+            poll_delay = (poll_delay * 2).min(MAX_POLL_DELAY);
+        };
+
+        let (stdout_bytes, read_result) = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("Snapshot stdout reader thread panicked while {which}"))?;
+        read_result
+            .with_context(|| format!("Failed to read {} stdout while {which}", shell.display()))?;
+        anyhow::ensure!(
+            stdout_bytes.len() as u64 <= MAX_SOURCED_STDOUT_BYTES,
+            "{} output exceeded {} bytes while {which}",
+            shell.display(),
+            MAX_SOURCED_STDOUT_BYTES
+        );
+        if !status.success() {
+            anyhow::bail!("{} failed while {which}", shell.display());
         }
         // Require the explicit completion marker so an early `exit 0` inside
         // the sourced script cannot masquerade as an empty environment and
         // unset the entire baseline.
-        let Some(env_bytes) = output.stdout.strip_suffix(ENV_COMPLETE_MARKER) else {
-            let which = script.map_or_else(
-                || "baseline snapshot".to_string(),
-                |s| format!("sourcing {}", s.display()),
-            );
+        let Some(env_bytes) = stdout_bytes.strip_suffix(ENV_COMPLETE_MARKER) else {
             anyhow::bail!(
-                "{shell} exited early before completing environment snapshot while {which}"
+                "{} exited early before completing environment snapshot while {which}",
+                shell.display()
             );
         };
         Ok(parse_nul_env(env_bytes))
     }
 
-    let shell = if which_shell("bash") { "bash" } else { "sh" };
-    let before = snapshot(shell, None, base)?;
-    let after = snapshot(shell, Some(script), base)?;
+    let before = snapshot(&shell, &env_bin, None, base, timeout)?;
+    let after = snapshot(&shell, &env_bin, Some(script), base, timeout)?;
     let mut unset: Vec<String> = before
         .keys()
         .filter(|key| !after.contains_key(*key))
@@ -1135,20 +1393,16 @@ pub(crate) fn eval_sourced_file(
     })
 }
 
-/// Whether `shell` resolves to an executable on `PATH` (checked without spawning it).
 #[cfg(unix)]
-fn which_shell(name: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(path_env) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_env).any(|dir| {
-        let candidate = dir.join(name);
-        candidate
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    })
+fn kill_process_group(pid: u32) {
+    if let Ok(raw) = i32::try_from(pid)
+        && raw > 0
+    {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
 }
 
 /// Parse NUL-separated `KEY=value` records from `env -0` output. Records

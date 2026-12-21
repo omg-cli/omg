@@ -11267,7 +11267,7 @@ def retained_replacement_obligations(name, old, new, before, after, inventories,
                 continue
             if complete_test_rewrite or not seeds:
                 continue
-        mapped = {}; spans = []; needed = set(); failed = False
+        mapped = {}; needed = set(); failed = False
         for old_row, new_row in seeds:
             needed.add(old_row['digest'])
         retained_sets = {id(candidate['retained_statements']): candidate['retained_statements']

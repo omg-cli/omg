@@ -16,9 +16,9 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
     let output_path = if let Some(dir) = output_dir {
         PathBuf::from(shellexpand(&dir))
     } else {
-        // Default to ~/.local/share/man/man1
+        // Default to the user's XDG/platform data dir (typically ~/.local/share/man/man1)
         dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+            .unwrap_or_else(|| PathBuf::from(shellexpand("~/.local/share")))
             .join("man")
             .join("man1")
     };
@@ -30,7 +30,7 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
     println!(
         "{} Generating man pages to {}",
         style::info("→"),
-        output_path.display()
+        style::sanitize_terminal_text(&output_path.display().to_string())
     );
 
     let cmd = Cli::command();

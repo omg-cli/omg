@@ -18,6 +18,10 @@ const MAX_UPDATE_ARCHIVE_ENTRIES: usize = 16;
 /// Cap on a single extracted update binary.
 const MAX_UPDATE_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Minimal POSIX system PATH for isolated preflight probes and `ps`.
+#[cfg(unix)]
+const MINIMAL_PROBE_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
 fn stage_update_binary(new_binary: &Path, destination: &Path) -> Result<tempfile::NamedTempFile> {
     let parent = destination
         .parent()
@@ -69,11 +73,6 @@ pub(super) fn persist_update_binary(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn install_binary_atomically(new_binary: &Path, destination: &Path) -> Result<()> {
-    persist_update_binary(stage_update_binary(new_binary, destination)?, destination)
-}
-
 pub(super) fn install_update_pair(cli: &Path, daemon: &Path, destination: &Path) -> Result<()> {
     install_update_pair_with(cli, daemon, destination, persist_update_binary)
 }
@@ -113,6 +112,8 @@ async fn probe_update_binary(
         "{name} update candidate is not a regular file"
     );
     let mut command = tokio::process::Command::new(binary);
+    #[cfg(unix)]
+    command.env_clear().env("PATH", MINIMAL_PROBE_PATH);
     command
         .arg("--version")
         .stdin(Stdio::null())
@@ -147,11 +148,20 @@ async fn probe_update_binary(
         Ok::<_, anyhow::Error>(bytes)
     };
     let probe = tokio::time::timeout(deadline, async {
-        tokio::try_join!(
-            read_output(Box::pin(stdout)),
-            read_output(Box::pin(stderr)),
-            wait_for_probe_exit_without_reaping(probe_group),
-        )
+        #[cfg(unix)]
+        {
+            tokio::try_join!(
+                read_output(Box::pin(stdout)),
+                read_output(Box::pin(stderr)),
+                wait_for_probe_exit_without_reaping(probe_group),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let (out, err) =
+                tokio::try_join!(read_output(Box::pin(stdout)), read_output(Box::pin(stderr)),)?;
+            Ok::<_, anyhow::Error>((out, err, ()))
+        }
     })
     .await
     .with_context(|| format!("{name} version probe timed out"))
@@ -163,11 +173,7 @@ async fn probe_update_binary(
             // may fork a helper which inherits the output pipes and otherwise
             // keeps the timed-out probe alive after its direct child exits.
             #[cfg(unix)]
-            if probe_group_has_descendants(probe_group).await? {
-                kill_probe_group(probe_group)?;
-            } else {
-                kill_probe_leader(probe_group)?;
-            }
+            kill_probe_group(probe_group)?;
             child
                 .wait()
                 .await
@@ -176,10 +182,10 @@ async fn probe_update_binary(
         }
     };
     #[cfg(unix)]
-    if probe_group_has_descendants(probe_group).await? {
+    if let Err(error) = ensure_probe_group_empty(probe_group, name).await {
         kill_probe_group(probe_group)?;
         child.wait().await.context("Failed to reap version probe")?;
-        anyhow::bail!("{name} version probe left descendant processes running");
+        return Err(error);
     }
     let status = child.wait().await.context("Failed to reap version probe")?;
     anyhow::ensure!(
@@ -217,7 +223,7 @@ async fn wait_for_probe_exit_without_reaping(group: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn probe_group_has_descendants(group: u32) -> Result<bool> {
+async fn ensure_probe_group_empty(group: u32, name: &str) -> Result<()> {
     let ps = if cfg!(target_os = "macos") {
         "/bin/ps"
     } else {
@@ -226,7 +232,10 @@ async fn probe_group_has_descendants(group: u32) -> Result<bool> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::process::Command::new(ps)
+            .env_clear()
+            .env("PATH", MINIMAL_PROBE_PATH)
             .args(["-eo", "pid=,pgid="])
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -254,14 +263,14 @@ async fn probe_group_has_descendants(group: u32) -> Result<bool> {
         let pid = pid.parse::<u32>().context("Invalid PID from ps")?;
         let pgid = pgid.parse::<u32>().context("Invalid PGID from ps")?;
         if pgid == group && pid != group {
-            return Ok(true);
+            anyhow::bail!("{name} version probe left descendant processes running");
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 #[cfg(unix)]
-fn kill_probe_group(group: u32) -> Result<()> {
+pub(super) fn kill_probe_group(group: u32) -> Result<()> {
     use nix::errno::Errno;
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
@@ -274,31 +283,15 @@ fn kill_probe_group(group: u32) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn kill_probe_leader(pid: u32) -> Result<()> {
-    use nix::errno::Errno;
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-
-    let pid = i32::try_from(pid).context("Version probe process ID exceeded i32")?;
-    match kill(Pid::from_raw(pid), Signal::SIGKILL) {
-        Ok(()) | Err(Errno::ESRCH) => Ok(()),
-        Err(error) => Err(error).context("Failed to kill version probe leader"),
-    }
-}
-
 pub(super) fn extract_update_pair(
     bytes: &[u8],
     directory: &Path,
     archive_name: &str,
 ) -> Result<(PathBuf, PathBuf)> {
-    let cli = extract_update_binary(bytes, directory, archive_name)?
-        .context("Update archive did not contain an 'omg' binary")?;
-    let daemon = cli.with_file_name("omgd");
-    anyhow::ensure!(
-        daemon.is_file(),
-        "Update archive did not contain an 'omgd' binary; refusing a partial update"
-    );
+    let (cli, daemon) = extract_update_binaries(bytes, directory, archive_name)?;
+    let cli = cli.context("Update archive did not contain an 'omg' binary")?;
+    let daemon = daemon
+        .context("Update archive did not contain an 'omgd' binary; refusing a partial update")?;
     Ok((cli, daemon))
 }
 
@@ -368,7 +361,8 @@ pub(super) fn install_update_pair_with(
     for (index, new_binary) in staged.into_iter().enumerate() {
         if let Err(error) = replace(new_binary, &destinations[index]) {
             let mut recovery_errors = Vec::new();
-            for (path, backup) in destinations.iter().zip(backups) {
+            // A sync failure can follow a successful rename at the current index.
+            for (path, backup) in destinations[..=index].iter().zip(backups) {
                 let restored = match backup {
                     Some(backup) => match backup.persist(path) {
                         Ok(_) => crate::core::safe_ops::sync_parent_directory_sync(path),
@@ -409,13 +403,11 @@ pub(super) fn install_update_pair_with(
 /// and special entries fail closed instead of being created, so a malicious
 /// archive cannot stage link-traversal writes or plant entries outside the
 /// temp dir, and the decompression budget stops bombs.
-pub(super) fn extract_update_binary(
+pub(super) fn extract_update_binaries(
     bytes: &[u8],
     extract_dir: &Path,
     archive_name: &str,
-) -> Result<Option<PathBuf>> {
-    use std::io::Read as _;
-
+) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
     let wrapper: Option<PathBuf> = archive_name
         .strip_suffix(".tar.gz")
         .map(|stem| PathBuf::from(stem).join("omg"));
@@ -447,17 +439,11 @@ pub(super) fn extract_update_binary(
         };
         let wanted_cli = Some(&relative) == wrapper.as_ref() || relative == flat;
         let wanted_daemon = Some(&relative) == daemon_wrapper.as_ref() || relative == daemon_flat;
-        let wanted = wanted_cli || wanted_daemon;
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() && !wanted {
-            continue;
-        }
-        if !wanted {
-            // Documentation is ignored rather than published.
+        if !wanted_cli && !wanted_daemon {
             continue;
         }
         anyhow::ensure!(
-            entry_type.is_file(),
+            entry.header().entry_type().is_file(),
             "Update binary entry is not a regular file: {}",
             relative.display()
         );
@@ -475,26 +461,27 @@ pub(super) fn extract_update_binary(
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create {}", parent.display()))?;
         }
-        let mut content = Vec::new();
+        let expected_size = entry.size();
         anyhow::ensure!(
-            entry.size() <= MAX_UPDATE_BINARY_BYTES,
+            expected_size <= MAX_UPDATE_BINARY_BYTES,
             "Update binary exceeds the size bound"
         );
-        entry
-            .read_to_end(&mut content)
-            .context("Failed to read update binary from archive")?;
-        anyhow::ensure!(
-            u64::try_from(content.len()).is_ok_and(|len| len <= MAX_UPDATE_BINARY_BYTES),
-            "Update binary exceeds the size bound"
-        );
-        fs::write(&dest_path, &content)
+        let mut output = fs::File::create_new(&dest_path)
             .with_context(|| format!("Failed to stage update binary {}", dest_path.display()))?;
+        let written = std::io::copy(&mut entry, &mut output)
+            .context("Failed to extract update binary from archive")?;
+        anyhow::ensure!(
+            written == expected_size,
+            "Incomplete update binary: {}",
+            relative.display()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             // Preflight executes these private candidates before installation.
             // Normalize executable permissions without trusting archive modes.
-            fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o755))
+            output
+                .set_permissions(fs::Permissions::from_mode(0o755))
                 .context("Failed to make staged update binary executable")?;
         }
         if wanted_cli {
@@ -511,5 +498,5 @@ pub(super) fn extract_update_binary(
             "Update binaries use inconsistent archive layouts"
         );
     }
-    Ok(found)
+    Ok((found, found_daemon))
 }

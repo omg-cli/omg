@@ -105,11 +105,7 @@ pub(super) fn recover_audit_logger(log_path: &Path) -> Result<AuditLogger, Audit
                 // Publish the known history gap before removing active history.
                 // Failure leaves the original bytes in place and refuses startup.
                 let marker = log_path.with_file_name("incomplete");
-                mark_audit_incomplete_at(&marker).map_err(|source| AuditError::Write {
-                    path: marker.display().to_string(),
-                    source,
-                })?;
-                sync_audit_directory(parent)?;
+                mark_audit_incomplete_at(&marker)?;
                 let quarantined = quarantine_corrupt_audit_log(log_path)?;
                 sync_audit_directory(parent)?;
                 let logger = AuditLogger::new_in_with_limits_unlocked(
@@ -156,10 +152,11 @@ pub fn init_audit_logger() -> Result<(), AuditError> {
 /// Isolated daemon state must not recover an ambient process data directory.
 pub(crate) fn init_audit_logger_in(log_path: impl AsRef<Path>) -> Result<(), AuditError> {
     let logger = recover_audit_logger(log_path.as_ref())?;
-    remember_audit_marker(&logger);
-    *AUDIT_LOGGER
+    let mut guard = AUDIT_LOGGER
         .lock()
-        .map_err(|_| AuditError::LoggerPoisoned)? = Some(logger);
+        .map_err(|_| AuditError::LoggerPoisoned)?;
+    remember_audit_marker(&logger);
+    *guard = Some(logger);
     Ok(())
 }
 
@@ -182,12 +179,14 @@ pub(super) fn record_global(
         );
         return;
     };
-    if guard.is_none() {
+    let logger = if let Some(logger) = guard.as_mut() {
+        logger
+    } else {
         let log_path = paths::data_dir().join("audit/audit.jsonl");
         match recover_audit_logger(&log_path) {
             Ok(logger) => {
                 remember_audit_marker(&logger);
-                *guard = Some(logger);
+                guard.insert(logger)
             }
             Err(error) => {
                 mark_audit_incomplete_at_or_log(&log_path.with_file_name("incomplete"));
@@ -198,10 +197,6 @@ pub(super) fn record_global(
                 return;
             }
         }
-    }
-    let Some(logger) = guard.as_mut() else {
-        mark_audit_incomplete_at_or_log(&paths::data_dir().join("audit/incomplete"));
-        return;
     };
     if let Err(error) = logger.log(event, severity, resource, description) {
         mark_audit_incomplete_at_or_log(&logger.log_path.with_file_name("incomplete"));
@@ -210,7 +205,7 @@ pub(super) fn record_global(
     }
 }
 
-/// Queue an audit event without performing filesystem I/O on the caller.
+/// Queue an audit event. Only a dropped event can require marker I/O here.
 ///
 /// The bounded queue deliberately drops events after emitting a tracing error
 /// when saturated: untrusted daemon clients cannot create unbounded memory or
@@ -335,40 +330,56 @@ pub fn ensure_complete_collection(marker: &Path) -> anyhow::Result<()> {
 }
 
 pub(super) fn mark_audit_incomplete() {
+    let guard = AUDIT_INCOMPLETE_MARKER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if AUDIT_INCOMPLETE_RECORDED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    let marker = {
-        let guard = AUDIT_INCOMPLETE_MARKER
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| paths::data_dir().join("audit/incomplete"))
-    };
-    mark_audit_incomplete_at_or_log(&marker);
+    let marker = guard
+        .clone()
+        .unwrap_or_else(|| paths::data_dir().join("audit/incomplete"));
+    drop(guard);
+    if !mark_audit_incomplete_at_or_log(&marker) {
+        AUDIT_INCOMPLETE_RECORDED.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn remember_audit_marker(logger: &AuditLogger) {
-    AUDIT_INCOMPLETE_RECORDED.store(false, std::sync::atomic::Ordering::Release);
-    *AUDIT_INCOMPLETE_MARKER
+    let mut marker = AUDIT_INCOMPLETE_MARKER
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(logger.log_path.with_file_name("incomplete"));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *marker = Some(logger.log_path.with_file_name("incomplete"));
+    AUDIT_INCOMPLETE_RECORDED.store(false, std::sync::atomic::Ordering::Release);
 }
 
-fn mark_audit_incomplete_at_or_log(path: &Path) {
+fn mark_audit_incomplete_at_or_log(path: &Path) -> bool {
     if let Err(error) = mark_audit_incomplete_at(path) {
         let error = tracing_safe_audit_text(&error.to_string());
         tracing::error!("Cannot persist audit incompleteness marker: {error}");
+        return false;
     }
+    true
 }
 
-pub(super) fn mark_audit_incomplete_at(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        paths::create_private_data_directory(parent)?;
-    }
+pub(super) fn mark_audit_incomplete_at(path: &Path) -> Result<(), AuditError> {
+    let parent = path.parent().ok_or_else(|| AuditError::CreateDir {
+        path: path.display().to_string(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "marker has no parent"),
+    })?;
+    paths::create_private_data_directory(parent).map_err(|source| AuditError::CreateDir {
+        path: parent.display().to_string(),
+        source,
+    })?;
+    write_audit_marker(path).map_err(|source| AuditError::Write {
+        path: path.display().to_string(),
+        source,
+    })?;
+    // A previous attempt may have created the file but failed to sync its name.
+    sync_audit_directory(parent)
+}
+
+fn write_audit_marker(path: &Path) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

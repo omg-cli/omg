@@ -66,15 +66,16 @@ fi
 
 for archive in "${archives[@]}"; do
   checksum_file="$release_dir/${archive}.sha256"
-  mapfile -t checksum_lines < "$checksum_file"
-  if [[ ${#checksum_lines[@]} -ne 1 ]]; then
-    echo "checksum sidecar for $archive must contain exactly one entry" >&2
+  # Read to EOF, rejecting embedded NULs. Preserve whitespace in the filename.
+  line=''
+  if IFS= read -r -d '' line < "$checksum_file"; then
+    echo "checksum sidecar for $archive is malformed" >&2
     exit 65
   fi
-
-  read -r digest recorded_name extra <<<"${checksum_lines[0]}"
-  recorded_name="${recorded_name#\*}"
-  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ || "$recorded_name" != "$archive" || -n "${extra:-}" ]]; then
+  line=${line%$'\n'}
+  digest=${line:0:64}
+  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ||
+        ( "$line" != "$digest  $archive" && "$line" != "$digest *$archive" ) ]]; then
     echo "checksum sidecar for $archive is malformed" >&2
     exit 65
   fi

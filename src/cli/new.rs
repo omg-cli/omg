@@ -55,6 +55,36 @@ fn validate_manifest_name(stack: ProjectStack, name: &str, path: &str) -> Result
     Ok(())
 }
 
+fn create_project_directory(root: &Path, relative: &Path) -> Result<()> {
+    let mut parent = root.to_path_buf();
+    for part in relative
+        .parent()
+        .context("Project directory needs a parent")?
+        .components()
+    {
+        if part == std::path::Component::CurDir {
+            continue;
+        }
+        let std::path::Component::Normal(name) = part else {
+            anyhow::bail!("Project path must stay under the current directory");
+        };
+        parent.push(name);
+        // Check each existing component before creating anything below it.
+        match fs::create_dir(&parent) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::ensure!(
+                    fs::symlink_metadata(&parent)?.is_dir(),
+                    "Project parent must be a directory, not a symlink or file: {}",
+                    parent.display()
+                );
+            }
+            Err(err) => return Err(err).context("Failed to create project parent directory"),
+        }
+    }
+    fs::create_dir(root.join(relative)).context("Failed to create project directory")
+}
+
 /// Create a new project
 pub fn run(stack: &str, name: &str) -> Result<()> {
     // SECURITY: Validate project name (reuse package name rules as they are safe for directories)
@@ -74,7 +104,8 @@ pub fn run(stack: &str, name: &str) -> Result<()> {
         }
     }
 
-    let target_dir = std::env::current_dir()?.join(name);
+    let root = std::env::current_dir()?;
+    let target_dir = root.join(name);
     if target_dir.exists() {
         anyhow::bail!("Directory '{name}' already exists");
     }
@@ -94,11 +125,7 @@ pub fn run(stack: &str, name: &str) -> Result<()> {
         .and_then(|name| name.to_str())
         .unwrap_or(name);
     validate_manifest_name(canonical_stack, project_name, name)?;
-    let parent = target_dir
-        .parent()
-        .context("Project directory needs a parent")?;
-    fs::create_dir_all(parent).context("Failed to create project parent directories")?;
-    fs::create_dir(&target_dir)?;
+    create_project_directory(&root, Path::new(name))?;
     match canonical_stack {
         ProjectStack::Rust => scaffold_rust(&target_dir, project_name)?,
         ProjectStack::React => scaffold_react(&target_dir, project_name)?,
@@ -356,6 +383,20 @@ fn lock_runtimes(target_dir: &Path, stack: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn scaffold_never_creates_parents_through_a_symlink() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked"))?;
+        assert!(create_project_directory(root.path(), Path::new("linked/sub/demo")).is_err());
+        assert!(!outside.path().join("sub").exists());
+        fs::create_dir(root.path().join("examples"))?;
+        create_project_directory(root.path(), Path::new("examples/sub/demo"))?;
+        assert!(root.path().join("examples/sub/demo").is_dir());
+        Ok(())
+    }
 
     #[test]
     fn stack_aliases_share_their_runtime_lock_family() {

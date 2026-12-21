@@ -21,6 +21,25 @@ use crate::core::archive::stripped_archive_path;
 pub(crate) const GITHUB_USER_AGENT: &str = "omg-package-manager/0.1";
 const MAX_RUNTIME_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Parse one key from `/etc/os-release` content (`ID`, `VERSION_ID`, `ID_LIKE`),
+/// delegating to `core::env::distro::parse_os_release` per `os-release(5)`.
+pub(crate) fn os_release_field(content: &str, key: &str) -> String {
+    crate::core::env::distro::parse_os_release(content)
+        .remove(key)
+        .unwrap_or_default()
+}
+
+/// Read and parse `/etc/os-release` (falling back to `/usr/lib/os-release`
+/// per `os-release(5)`) into a key-value map.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "shared helper for runtime distro mapping")
+)]
+pub(crate) fn read_os_release_map() -> std::io::Result<std::collections::HashMap<String, String>> {
+    let content = crate::core::env::distro::read_os_release()?;
+    Ok(crate::core::env::distro::parse_os_release(&content))
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct GithubRelease {
     pub(crate) tag_name: String,
@@ -119,6 +138,34 @@ pub(crate) fn host_os_tag(
     }
 }
 
+/// Return whether Unix `st_mode` grants no group or other permission bits (`0o077`).
+#[cfg(unix)]
+#[must_use]
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "POSIX 0o077 octal mask directly expresses group/other permission bits"
+)]
+pub(super) const fn is_owner_only_mode(mode: u32) -> bool {
+    mode & 0o077 == 0
+}
+
+/// Walk-time `fstat(2)` identity tuple `(dev, ino, ctime, ctime_nsec, mode, len)`
+/// for TOCTOU verification during file reads and tree hashing (`stat(2)`, CWE-367).
+/// Never persisted in digest strings.
+#[cfg(unix)]
+#[must_use]
+pub(super) fn fstat_identity(metadata: &fs::Metadata) -> (u64, u64, i64, i64, u32, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.mode(),
+        metadata.len(),
+    )
+}
+
 pub(crate) fn host_arch_tag(
     runtime: &str,
     x86_64: &'static str,
@@ -129,6 +176,209 @@ pub(crate) fn host_arch_tag(
         "aarch64" => Ok(aarch64),
         other => anyhow::bail!("Unsupported architecture for {runtime}: {other}"),
     }
+}
+
+/// Default size bound (16 KiB) for small checksum or detached-signature sidecars.
+pub(crate) const MAX_SIDECAR_BYTES: usize = 16 * 1024;
+const MAX_STAGED_BINARY_SEARCH_DEPTH: usize = 8;
+const MAX_STAGED_BINARY_SEARCH_ENTRIES: usize = 50_000;
+
+/// Compute the relative path from directory `from` to `to` for an internal
+/// staging symlink.
+///
+/// Rejects mixed absolute/relative inputs and `..` traversal components so
+/// callers cannot accidentally synthesize an escaping link (CWE-367).
+pub(crate) fn pathdiff_relative(from: &Path, to: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    anyhow::ensure!(
+        from.is_absolute() == to.is_absolute(),
+        "Cannot compute relative path between mismatched roots: {} -> {}",
+        from.display(),
+        to.display()
+    );
+    fn clean(path: &Path) -> Result<Vec<Component<'_>>> {
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    anyhow::bail!(
+                        "Refusing to compute relative path with parent traversal: {}",
+                        path.display()
+                    );
+                }
+                other => parts.push(other),
+            }
+        }
+        Ok(parts)
+    }
+    let from_parts = clean(from)?;
+    let to_parts = clean(to)?;
+    let shared = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if from.is_absolute() && shared == 0 {
+        anyhow::bail!(
+            "Cannot compute relative path across distinct path prefixes: {} -> {}",
+            from.display(),
+            to.display()
+        );
+    }
+    let mut relative = PathBuf::new();
+    for _ in &from_parts[shared..] {
+        relative.push("..");
+    }
+    for component in &to_parts[shared..] {
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    Ok(relative)
+}
+
+/// Pin a GitHub release asset URL to its exact `owner/repo`, `tag`, and
+/// `asset_name` under `https://github.com/` (rejecting redirects/queries/
+/// fragments/credentials and cross-repo substitution).
+pub(crate) fn ensure_github_asset_url(
+    url: &str,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+) -> Result<()> {
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.contains(['/', '\\', '?', '#', '\0'])
+            && !segment
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+    };
+    let (owner, name) = repo
+        .split_once('/')
+        .context("GitHub repository must be in owner/repo form")?;
+    anyhow::ensure!(
+        valid_segment(owner) && valid_segment(name),
+        "Invalid GitHub repository coordinate: {repo:?}"
+    );
+    anyhow::ensure!(valid_segment(tag), "Invalid GitHub release tag: {tag:?}");
+    anyhow::ensure!(
+        valid_segment(asset_name),
+        "Invalid GitHub release asset name: {asset_name:?}"
+    );
+    crate::core::http::validate_download_url(url)?;
+    let expected = format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}");
+    let expected_encoded_plus = tag.contains('+').then(|| {
+        format!(
+            "https://github.com/{repo}/releases/download/{}/{asset_name}",
+            tag.replace('+', "%2B")
+        )
+    });
+    anyhow::ensure!(
+        url == expected || expected_encoded_plus.as_deref() == Some(url),
+        "GitHub release asset URL does not match expected {repo} release {tag}"
+    );
+    Ok(())
+}
+
+/// Find a regular file named `binary_name` beneath `root`, returning the
+/// shallowest match (tie-breaking lexicographically).
+///
+/// Inspects `DirEntry::file_type()` directly and skips symlinks so link cycles
+/// or escaping symlinks are never followed (CWE-367).
+pub(crate) fn find_staged_binary(root: &Path, binary_name: &str) -> Result<Option<PathBuf>> {
+    validate_download_filename(binary_name)?;
+    let root_meta = fs::symlink_metadata(root)
+        .with_context(|| format!("Failed to inspect staging root: {}", root.display()))?;
+    anyhow::ensure!(
+        root_meta.is_dir() && !root_meta.file_type().is_symlink(),
+        "Staging root is not a real directory: {}",
+        root.display()
+    );
+    let target_name = std::ffi::OsStr::new(binary_name);
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in fs::read_dir(&dir)
+            .with_context(|| format!("Failed to read staging directory: {}", dir.display()))?
+        {
+            visited += 1;
+            anyhow::ensure!(
+                visited <= MAX_STAGED_BINARY_SEARCH_ENTRIES,
+                "Staged binary search exceeded its entry budget"
+            );
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                if depth < MAX_STAGED_BINARY_SEARCH_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if file_type.is_file() && entry.file_name() == target_name {
+                candidates.push((depth, path));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(candidates.into_iter().next().map(|(_, path)| path))
+}
+
+/// Fetch a small checksum or detached-signature sidecar over pinned-DNS HTTPS
+/// while enforcing a strict byte limit on both `Content-Length` and the
+/// streamed body.
+pub(crate) async fn download_bounded_sidecar(
+    url: &str,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    use futures::StreamExt as _;
+
+    crate::core::http::validate_download_url(url)?;
+    let redacted = crate::core::http::redact_url(url);
+    let response = crate::core::http::fetch_public_download_with_timeout(
+        url,
+        GITHUB_USER_AGENT,
+        Some(timeout),
+    )
+    .await
+    .with_context(|| format!("Failed to fetch sidecar from {redacted}"))?
+    .error_for_status()
+    .map_err(reqwest::Error::without_url)
+    .with_context(|| format!("Sidecar request failed: {redacted}"))?;
+
+    let max_bytes_u64 = u64::try_from(max_bytes).context("Sidecar byte limit is unsupported")?;
+    if let Some(declared) = response.content_length() {
+        anyhow::ensure!(
+            declared <= max_bytes_u64,
+            "Sidecar from {redacted} declares {declared} bytes, exceeding the {max_bytes}-byte limit"
+        );
+    }
+
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Failed to read sidecar body from {redacted}"))?;
+        let next_len = body
+            .len()
+            .checked_add(chunk.len())
+            .context("Sidecar byte count overflowed")?;
+        anyhow::ensure!(
+            next_len <= max_bytes,
+            "Sidecar from {redacted} exceeds the {max_bytes}-byte limit"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -244,8 +494,11 @@ pub(crate) fn decode_xz_to<R: Read, W: Write>(input: R, output: &mut W) -> io::R
 }
 
 #[cfg_attr(
-    not(any(feature = "arch", feature = "debian", feature = "debian-pure")),
-    allow(dead_code, reason = "used by platform package database readers")
+    not(test),
+    allow(
+        dead_code,
+        reason = "constructed in tests; max_budget used by arch/debian-pure readers"
+    )
 )]
 pub(crate) struct BudgetedSink {
     buf: Vec<u8>,
@@ -254,9 +507,11 @@ pub(crate) struct BudgetedSink {
 
 impl BudgetedSink {
     /// The configured maximum budget, for callers that delegate the choice.
-    /// Only Debian-side extraction delegates today.
-    #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
-    pub(crate) fn max_budget() -> u64 {
+    #[cfg(any(
+        feature = "arch",
+        all(any(feature = "debian", feature = "debian-pure"), test)
+    ))]
+    pub(crate) const fn max_budget() -> u64 {
         MAX_DECOMPRESSED_BYTES
     }
 
@@ -355,6 +610,20 @@ pub(crate) fn validate_download_filename(filename: &str) -> Result<&str> {
         "Invalid vendor download filename: {filename:?}"
     );
     Ok(filename)
+}
+
+/// Validate a strong HTTP entity-tag per RFC 9110 §8.8.3 (`DQUOTE *etagc DQUOTE`,
+/// where `etagc = %x21 / %x23-7E / obs-text`). Weak tags (`W/"..."`), inner
+/// quotes, spaces, and control characters are rejected so `If-Range` resumes
+/// only under a valid strong validator (RFC 9110 §13.1.5).
+fn is_strong_etag(value: &reqwest::header::HeaderValue) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2
+        && bytes.first() == Some(&b'"')
+        && bytes.last() == Some(&b'"')
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&b| b == 0x21 || (0x23..=0x7E).contains(&b) || b >= 0x80)
 }
 
 #[derive(Clone)]
@@ -545,10 +814,13 @@ where
                         host,
                         "Runtime download connection failed; retrying bounded download"
                     );
-                    tokio::time::sleep(crate::core::http::retry_backoff(
-                        std::time::Duration::from_millis(100),
-                        u32::try_from(attempt).unwrap_or(u32::MAX),
-                    ))
+                    tokio::time::sleep(
+                        crate::core::http::retry_backoff(
+                            std::time::Duration::from_millis(100),
+                            u32::try_from(attempt).unwrap_or(u32::MAX),
+                        )
+                        .min(remaining_budget()?),
+                    )
                     .await;
                     continue;
                 }
@@ -574,10 +846,13 @@ where
                     %status,
                     "Runtime download status failed; retrying bounded download"
                 );
-                tokio::time::sleep(crate::core::http::retry_backoff(
-                    std::time::Duration::from_millis(100),
-                    u32::try_from(attempt).unwrap_or(u32::MAX),
-                ))
+                tokio::time::sleep(
+                    crate::core::http::retry_backoff(
+                        std::time::Duration::from_millis(100),
+                        u32::try_from(attempt).unwrap_or(u32::MAX),
+                    )
+                    .min(remaining_budget()?),
+                )
                 .await;
                 continue;
             }
@@ -609,11 +884,7 @@ where
                 let validator = response
                     .headers()
                     .get(reqwest::header::ETAG)
-                    .filter(|value| {
-                        value.to_str().is_ok_and(|text| {
-                            text.len() >= 2 && text.starts_with('"') && text.ends_with('"')
-                        })
-                    })
+                    .filter(|value| is_strong_etag(value))
                     .cloned();
                 representation = total.zip(validator);
                 None
@@ -787,10 +1058,13 @@ where
                     retained_bytes = resume.as_ref().map_or(0, |range| range.offset),
                     "Runtime download body failed; retrying bounded download"
                 );
-                tokio::time::sleep(crate::core::http::retry_backoff(
-                    std::time::Duration::from_millis(100),
-                    u32::try_from(attempt).unwrap_or(u32::MAX),
-                ))
+                tokio::time::sleep(
+                    crate::core::http::retry_backoff(
+                        std::time::Duration::from_millis(100),
+                        u32::try_from(attempt).unwrap_or(u32::MAX),
+                    )
+                    .min(remaining_budget()?),
+                )
                 .await;
                 continue;
             }
@@ -982,33 +1256,74 @@ fn create_archive_links(links: Vec<PendingArchiveLink>, dest_dir: &Path) -> Resu
     for link in links {
         match link {
             PendingArchiveLink::Symbolic { path, target } => {
-                symbolic_paths.push(path.clone());
+                // Canonicalize the link's parent directory before creating the
+                // symlink so an earlier symlinked ancestor cannot redirect
+                // link creation outside `root` (CWE-367).
+                let parent = path
+                    .parent()
+                    .context("Archive symlink has no parent directory")?
+                    .canonicalize()
+                    .with_context(|| {
+                        format!(
+                            "Failed to resolve archive symlink parent: {}",
+                            path.display()
+                        )
+                    })?;
+                anyhow::ensure!(
+                    parent.starts_with(&root),
+                    "Archive symlink parent escapes the extraction directory: {}",
+                    path.display()
+                );
+                let safe_path = parent.join(
+                    path.file_name()
+                        .context("Archive symlink has no filename")?,
+                );
+                symbolic_paths.push(safe_path.clone());
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &path).with_context(|| {
+                std::os::unix::fs::symlink(&target, &safe_path).with_context(|| {
                     format!(
                         "Failed to create archive symlink {} -> {}",
-                        path.display(),
+                        safe_path.display(),
                         target.display()
                     )
                 })?;
                 #[cfg(not(unix))]
                 anyhow::bail!(
                     "Runtime archive contains a symbolic link unsupported on this platform: {}",
-                    path.display()
+                    safe_path.display()
                 );
             }
             PendingArchiveLink::Hard { path, target } => {
+                let parent = path
+                    .parent()
+                    .context("Archive hard link has no parent directory")?
+                    .canonicalize()
+                    .with_context(|| {
+                        format!(
+                            "Failed to resolve archive hard link parent: {}",
+                            path.display()
+                        )
+                    })?;
+                anyhow::ensure!(
+                    parent.starts_with(&root),
+                    "Archive hard link parent escapes the extraction directory: {}",
+                    path.display()
+                );
+                let safe_path = parent.join(
+                    path.file_name()
+                        .context("Archive hard link has no filename")?,
+                );
                 let target = target
                     .canonicalize()
                     .context("Invalid archive hard link target")?;
                 anyhow::ensure!(
-                    target.starts_with(&root),
-                    "Archive hard link escapes the extraction directory"
+                    target.starts_with(&root) && fs::symlink_metadata(&target)?.is_file(),
+                    "Archive hard link escapes the extraction directory or targets a non-regular file"
                 );
-                fs::hard_link(&target, &path).with_context(|| {
+                fs::hard_link(&target, &safe_path).with_context(|| {
                     format!(
                         "Failed to create archive hard link {} -> {}",
-                        path.display(),
+                        safe_path.display(),
                         target.display()
                     )
                 })?;
@@ -1049,12 +1364,21 @@ fn extract_tar_entries<R: std::io::Read>(
     select: TarEntrySelector<'_>,
     task: &ProgressTask,
 ) -> Result<()> {
+    // Explicitly enforce non-preserving extraction regardless of caller config
+    // (CWE-250 / CWE-276 / CWE-732).
+    archive.set_preserve_permissions(false);
+    archive.set_preserve_ownerships(false);
+    archive.set_unpack_xattrs(false);
     task.set_message("Extracting...");
     let mut pending_links = Vec::new();
 
     let mut entry_budget = ArchiveEntryBudget::default();
     for entry in archive.entries()? {
         let mut entry = entry?;
+        entry.set_preserve_permissions(false);
+        entry.set_unpack_xattrs(false);
+        #[cfg(unix)]
+        entry.set_mask(0o7000);
         let path = entry.path()?;
         entry_budget.charge(&path)?;
         let Some(stripped) = select(&path)? else {
@@ -1411,12 +1735,13 @@ fn extract_zip_sync(archive_path: &Path, dest_dir: &Path, strip_components: usiz
                 return Err(error).context("Runtime ZIP exceeded decompression budget");
             }
 
-            // Preserve ordinary permission bits on Unix; never restore
-            // setuid, setgid, or sticky bits from an untrusted archive.
+            // Preserve only owner rwx and group/other rx bits on Unix; never
+            // restore setuid, setgid, sticky, or group/world-write bits
+            // (`0o7022`) from an untrusted archive (CWE-276 / CWE-732).
             #[cfg(unix)]
             if let Some(mode) = file.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode & 0o777))?;
+                fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode & 0o755))?;
             }
         }
     }
@@ -1488,12 +1813,31 @@ pub(crate) fn remove_file_best_effort(path: &Path, kind: &str) {
     }
 }
 
+/// Default age threshold (24 hours) for best-effort reaping of crash-orphaned
+/// staging directories during [`begin_download`].
+const STALE_STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(24);
+
 /// Own download files until verification and extraction finish.
 ///
-/// The versions directory must already exist. The private directory is removed
-/// on ordinary return, error, or task cancellation; concurrent installs never
-/// share an archive path even when vendors reuse the same asset filename.
+/// Ensures `versions_dir` exists with private `0o700` permissions and performs
+/// a non-blocking, best-effort sweep of crash-orphaned staging directories
+/// older than 24 hours. The private download directory is removed on ordinary
+/// return, error, or task cancellation; concurrent installs never share an
+/// archive path even when vendors reuse the same asset filename.
 pub(crate) fn begin_download(versions_dir: &Path) -> Result<tempfile::TempDir> {
+    crate::core::paths::create_private_data_directory(versions_dir).with_context(|| {
+        format!(
+            "Failed to create runtime versions directory: {}",
+            versions_dir.display()
+        )
+    })?;
+    if let Err(error) = reap_stale_staging_dirs(versions_dir, STALE_STAGING_MAX_AGE) {
+        tracing::debug!(
+            dir = %versions_dir.display(),
+            %error,
+            "Skipped best-effort stale staging directory sweep"
+        );
+    }
     tempfile::Builder::new()
         .prefix(".download-")
         .tempdir_in(versions_dir)
@@ -1518,6 +1862,163 @@ pub(crate) fn clear_dir_contents(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Remove stale crash-orphaned staging directories (`.download-*`, `.install-*`,
+/// `.rust-component-*`) older than `max_age` beneath `versions_dir`.
+///
+/// Safety invariants (`open(2)`, `flock(2)`, `stat(2)`, CWE-367):
+/// - Acquires the versions-directory `.mutation.lock` non-blockingly so active
+///   mutations are never raced.
+/// - Inspects `DirEntry::file_type().is_dir()` (never follows symlinks).
+/// - Never touches `*.lock` files, `.security`, `current`, or version dirs.
+/// - Opens each candidate directory with `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK`
+///   on Unix and verifies `fstat(2)` `is_dir() && uid == geteuid()` and mtime
+///   age `>= max_age` before removal.
+pub(crate) fn reap_stale_staging_dirs(
+    versions_dir: &Path,
+    max_age: std::time::Duration,
+) -> Result<usize> {
+    const STAGING_PREFIXES: &[&str] = &[".download-", ".install-", ".rust-component-"];
+
+    match fs::symlink_metadata(versions_dir) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "Runtime versions directory is not a real directory: {}",
+                versions_dir.display()
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to inspect runtime versions directory: {}",
+                    versions_dir.display()
+                )
+            });
+        }
+    }
+
+    // Fast-path pre-check: avoid creating `.mutation.lock` or taking flock(2)
+    // when no aged staging directory exists.
+    let mut has_stale_candidate = false;
+    for entry in fs::read_dir(versions_dir).with_context(|| {
+        format!(
+            "Failed to read runtime versions directory: {}",
+            versions_dir.display()
+        )
+    })? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !STAGING_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        if fs::symlink_metadata(entry.path())
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= max_age))
+        {
+            has_stale_candidate = true;
+            break;
+        }
+    }
+    if !has_stale_candidate {
+        return Ok(0);
+    }
+
+    let _mutation_lease = try_lock_runtime_file(versions_dir, ".mutation.lock")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let dir_fd = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_NONBLOCK)
+            .open(versions_dir)
+            .with_context(|| {
+                format!(
+                    "Failed to open runtime versions directory: {}",
+                    versions_dir.display()
+                )
+            })?;
+        let dir_meta = dir_fd.metadata()?;
+        anyhow::ensure!(
+            dir_meta.is_dir() && dir_meta.uid() == nix::unistd::geteuid().as_raw(),
+            "Unsafe runtime versions directory ownership: {}",
+            versions_dir.display()
+        );
+    }
+
+    let mut reaped = 0usize;
+    for entry in fs::read_dir(versions_dir).with_context(|| {
+        format!(
+            "Failed to read runtime versions directory: {}",
+            versions_dir.display()
+        )
+    })? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !STAGING_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+
+        #[cfg(unix)]
+        let modified = {
+            use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+            let candidate = match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_NONBLOCK,
+                )
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let meta = candidate.metadata()?;
+            if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
+                continue;
+            }
+            meta.modified()?
+        };
+        #[cfg(not(unix))]
+        let modified = fs::symlink_metadata(&path)?.modified()?;
+
+        if modified.elapsed().is_ok_and(|age| age >= max_age) {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => reaped += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to reap stale staging directory: {}", path.display())
+                    });
+                }
+            }
+        }
+    }
+    Ok(reaped)
 }
 
 /// Begin a same-filesystem staged runtime install.
@@ -1599,7 +2100,9 @@ pub(crate) fn complete_staged_install_with_lease(
             } else {
                 error
             }
-        })
+        })?;
+        // Persist the renameat2(2) directory entry to disk.
+        crate::core::safe_ops::sync_parent_directory_sync(version_dir)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     anyhow::bail!("Atomic runtime publication is unsupported on this platform")
@@ -1654,7 +2157,9 @@ pub(crate) fn replace_staged_install_with_lease(
                 "Failed to atomically replace runtime version at {}",
                 version_dir.display()
             )
-        })
+        })?;
+        // Persist the renameat2(2) RENAME_EXCHANGE directory entry to disk.
+        crate::core::safe_ops::sync_parent_directory_sync(version_dir)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     anyhow::bail!("Atomic runtime replacement is unsupported on this platform")
@@ -1777,6 +2282,13 @@ pub(crate) fn try_lock_runtime_file(versions_dir: &Path, name: &str) -> Result<R
     lock_runtime_file(versions_dir, name, RuntimeLockMode::Mutation)
 }
 
+pub(crate) fn try_lock_runtime_file_shared(
+    versions_dir: &Path,
+    name: &str,
+) -> Result<RuntimeLease> {
+    lock_runtime_file(versions_dir, name, RuntimeLockMode::Use)
+}
+
 pub(crate) fn try_lock_runtime_use(versions_dir: &Path) -> Result<RuntimeLease> {
     lock_runtime_file(versions_dir, ".mutation.lock", RuntimeLockMode::Use)
 }
@@ -1803,8 +2315,13 @@ fn lock_runtime_file(
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(versions_dir.join(name))?;
     let metadata = lock.metadata()?;
+    // Verify owner-only regular file without hard-link aliasing via fstat(2)
+    // (stat(2), CWE-367) before acquiring flock(2).
     anyhow::ensure!(
-        metadata.is_file() && metadata.nlink() == 1,
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && is_owner_only_mode(metadata.mode()),
         "Unsafe runtime install lock"
     );
     match mode {
@@ -1849,7 +2366,7 @@ fn has_legacy_runtime_launcher(version_dir: &Path) -> bool {
         "python" => PathBuf::from("bin/python3"),
         "erlang" => PathBuf::from("bin/erl"),
         "rust" => PathBuf::from("bin/rustc"),
-        name if super::NATIVE_RUNTIMES.contains(&name) => Path::new("bin").join(name),
+        name if super::SUPPORTED_RUNTIMES.contains(&name) => Path::new("bin").join(name),
         name => {
             let Some(tool) = super::tool_registry::find_tool(name) else {
                 return false;
@@ -1991,8 +2508,16 @@ fn is_trusted_runtime_dir_chain(path: &Path, boundary: &Path) -> bool {
         {
             use std::os::unix::fs::MetadataExt as _;
             let current_uid = nix::unistd::geteuid().as_raw();
+            let mode = metadata.mode();
+            // POSIX sticky bit (`S_ISVTX`, `0o1000`) on a root-owned strict
+            // ancestor (e.g. `/tmp`, `/var/tmp`) prevents non-owners from
+            // renaming or unlinking owned subdirectories. Non-sticky
+            // world/group-writable ancestors and writable leaf `bin` dirs
+            // remain rejected (CWE-426 / CWE-732).
+            let root_sticky_ancestor =
+                directory != path && metadata.uid() == 0 && mode & 0o1000 != 0;
             if (metadata.uid() != 0 && metadata.uid() != current_uid)
-                || metadata.mode() & 0o022 != 0
+                || (mode & 0o022 != 0 && !root_sticky_ancestor)
             {
                 return false;
             }
@@ -2015,10 +2540,17 @@ pub(crate) fn is_trusted_runtime_bin_dir(path: &Path) -> bool {
     {
         return is_trusted_runtime_dir_chain(path, &home);
     }
-    // Non-standard roots have no trustworthy ownership boundary. Keep the
-    // leaf-only fallback for system-managed paths such as `/opt`, while all
-    // user-controlled runtime layouts above validate their full chain.
-    is_trusted_runtime_dir_chain(path, path)
+    // Validate the full ancestor chain up to `/` on Unix so a world-writable
+    // parent outside `data_dir` and `$HOME` cannot host a trusted `bin` dir
+    // (CWE-426 / CWE-732).
+    #[cfg(unix)]
+    {
+        path.is_absolute() && is_trusted_runtime_dir_chain(path, Path::new("/"))
+    }
+    #[cfg(not(unix))]
+    {
+        is_trusted_runtime_dir_chain(path, path)
+    }
 }
 
 /// Require a regular file at `path`. Symlinks, directories, and missing paths fail closed.
@@ -2038,16 +2570,13 @@ pub(crate) fn require_regular_file(path: &Path) -> Result<()> {
 }
 
 /// Activate a runtime version only after its expected binary is a regular file.
-pub(crate) fn activate_version(
-    versions_dir: &Path,
-    version: &str,
-    expected_binary: &Path,
-) -> Result<()> {
+#[cfg(test)]
+fn activate_version(versions_dir: &Path, version: &str, expected_binary: &Path) -> Result<()> {
     let mutation_lease = try_lock_runtime_file(versions_dir, ".mutation.lock")?;
     activate_version_with_lease(versions_dir, version, expected_binary, &mutation_lease)
 }
 
-/// [`activate_version`] for a caller that already holds the mutation lease.
+/// Activate a version whose launcher is a regular file under the mutation lease.
 pub(crate) fn activate_version_with_lease(
     versions_dir: &Path,
     version: &str,
@@ -2063,7 +2592,8 @@ pub(crate) fn activate_version_with_lease(
 /// The resolved launcher must remain inside the real version directory and end
 /// at a regular file. Absolute or relative links that escape the version tree
 /// fail closed.
-pub(crate) fn activate_version_with_linked_binary(
+#[cfg(test)]
+fn activate_version_with_linked_binary(
     versions_dir: &Path,
     version: &str,
     expected_binary: &Path,
@@ -2077,8 +2607,7 @@ pub(crate) fn activate_version_with_linked_binary(
     )
 }
 
-/// [`activate_version_with_linked_binary`] for a caller that already holds
-/// the mutation lease.
+/// Activate a version whose launcher can be an internal symlink under the mutation lease.
 pub(crate) fn activate_version_with_linked_binary_with_lease(
     versions_dir: &Path,
     version: &str,
@@ -2096,10 +2625,7 @@ pub(crate) fn require_internal_runtime_binary(
     let candidate = version_dir.join(expected_binary);
     let metadata = fs::symlink_metadata(&candidate)
         .with_context(|| format!("Failed to inspect runtime binary: {}", candidate.display()))?;
-    if metadata.is_file() {
-        return Ok(());
-    }
-    if !metadata.file_type().is_symlink() {
+    if !metadata.is_file() && !metadata.file_type().is_symlink() {
         anyhow::bail!(
             "Expected a regular file or internal symlink at {}, found a special path",
             candidate.display()
@@ -2155,9 +2681,11 @@ pub(crate) fn uninstall_version_with_lease(
         }
         anyhow::bail!("Version {version} is not installed; nothing to remove");
     }
-    if fs::read_link(versions_dir.join("current"))
-        .ok()
-        .is_some_and(|target| target.ends_with(version))
+    let current = versions_dir.join("current");
+    if fs::read_link(&current).is_ok_and(|target| target.ends_with(version))
+        || fs::canonicalize(&current).is_ok_and(|active| {
+            fs::canonicalize(&version_dir).is_ok_and(|installed| installed == active)
+        })
     {
         anyhow::bail!("Version {version} is active; switch to another version before removing it");
     }
@@ -2167,6 +2695,9 @@ pub(crate) fn uninstall_version_with_lease(
             version_dir.display()
         )
     })?;
+    // Clean up `.security/{key}.{identity,admission}.json` only after removal
+    // succeeds; never unlink `*.lock` files per flock(2) inode semantics.
+    super::security::cleanup_version_state(&version_dir)?;
     Ok(())
 }
 
@@ -2237,7 +2768,8 @@ pub(crate) fn set_current_version_with_lease(
                 temp_link.display()
             )
         })?;
-        std::os::unix::fs::symlink(&version_dir, &temp_link).with_context(|| {
+        let target = std::path::absolute(&version_dir)?;
+        std::os::unix::fs::symlink(target, &temp_link).with_context(|| {
             format!(
                 "Failed to create temporary runtime link: {}",
                 temp_link.display()
@@ -2249,29 +2781,31 @@ pub(crate) fn set_current_version_with_lease(
                 current_link.display()
             )
         })?;
+        // Persist the atomic symlink replacement in `versions_dir` (renameat2(2)).
+        crate::core::safe_ops::sync_parent_directory_sync(&current_link)?;
 
         Ok(())
     }
 }
 
+fn visible_version_name(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    (!name.starts_with('.') && name != "current").then_some(name)
+}
+
 /// Get the current version from the "current" symlink
 pub(crate) fn get_current_version(versions_dir: &Path) -> Option<String> {
     let current_link = versions_dir.join("current");
-    let target = fs::read_link(&current_link).ok()?;
-    let version = target.file_name()?.to_string_lossy().into_owned();
-    let expected = versions_dir.join(&version);
+    let target = fs::read_link(current_link).ok()?;
+    let version = visible_version_name(&target)?;
+    let expected = versions_dir.join(version);
     if !is_valid_version_dir(&expected) {
         return None;
     }
 
-    let target = if target.is_absolute() {
-        target
-    } else {
-        current_link.parent()?.join(target)
-    };
-    let target = fs::canonicalize(target).ok()?;
+    let target = fs::canonicalize(versions_dir.join(&target)).ok()?;
     let expected = fs::canonicalize(expected).ok()?;
-    (target == expected).then_some(version)
+    (target == expected).then(|| version.to_owned())
 }
 
 /// List installed versions in a directory
@@ -2286,15 +2820,12 @@ pub(crate) fn list_installed_versions(versions_dir: &Path) -> Result<Vec<String>
 
     let mut versions = Vec::new();
     for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // Skip the "current" symlink and dot-prefixed entries (e.g. staging
-        // directories left by an interrupted install, which must never be
-        // reported as installed versions).
-        if name.starts_with('.') || name == "current" || !is_valid_version_dir(&entry.path()) {
-            continue;
+        let path = entry?.path();
+        if let Some(name) = visible_version_name(&path)
+            && is_valid_version_dir(&path)
+        {
+            versions.push(name.to_owned());
         }
-        versions.push(name);
     }
 
     versions.sort_by(|a, b| version_cmp(b, a).then_with(|| b.cmp(a)));
@@ -2422,7 +2953,6 @@ pub(crate) fn version_cmp(a: &str, b: &str) -> Ordering {
     })
 }
 
-/// Normalize version string (remove leading 'v' if present)
 /// Normalize a version string by stripping a single leading 'v' prefix.
 #[must_use]
 pub(crate) fn normalize_version(version: &str) -> String {
@@ -2471,8 +3001,11 @@ pub(crate) fn resolve_partial_version(available: &[String], requested: &str) -> 
     }
     let extends_request = |candidate: &str| -> bool {
         let candidate = normalize_version(candidate);
-        let candidate_parts: Vec<&str> = candidate.split('.').collect();
-        candidate_parts.len() >= parts.len() && candidate_parts[..parts.len()] == parts[..]
+        candidate == requested
+            || (parts.len() < 3
+                && candidate
+                    .strip_prefix(requested.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('.')))
     };
     available
         .iter()
@@ -2657,7 +3190,7 @@ where
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used)] // Idiomatic in tests: panics on failure with clear error context
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     fn prepare_runtime_fixture(
         tree: &std::path::Path,
@@ -3884,6 +4417,10 @@ mod tests {
         symlink(versions.join("20.10.0"), versions.join("9.9.9"))?;
         let linked = uninstall_version(versions, "9.9.9").expect_err("symlink refusal");
         assert!(linked.to_string().contains("not installed"), "{linked:#}");
+        fs::remove_file(versions.join("current"))?;
+        symlink("9.9.9", versions.join("current"))?;
+        let active = uninstall_version(versions, "20.10.0").expect_err("indirect active link");
+        assert!(active.to_string().contains("active"), "{active:#}");
         assert!(versions.join("20.10.0").exists());
         Ok(())
     }
@@ -4424,7 +4961,7 @@ mod tests {
 
     #[test]
     fn resolve_partial_version_passes_exact_versions_through() {
-        let available = ["20.10.0", "20.11.0"]
+        let available = ["20.10.0", "20.10.0.1", "20.11.0"]
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
@@ -5566,6 +6103,24 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn staging_and_non_utf8_versions_are_hidden_from_both_queries() -> anyhow::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = TempDir::new()?;
+        let current = temp.path().join("current");
+        for name in [b".staging-123".as_slice(), b"1.0.\xff"] {
+            let path = temp.path().join(std::ffi::OsStr::from_bytes(name));
+            fs::create_dir(&path)?;
+            fs::write(path.join(super::INSTALL_MARKER), b"1.0.0\n")?;
+            std::os::unix::fs::symlink(path, &current)?;
+            assert_eq!(get_current_version(temp.path()), None);
+            assert!(list_installed_versions(temp.path())?.is_empty());
+            fs::remove_file(&current)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn current_version_rejects_missing_or_external_targets() {
         let temp = TempDir::new().unwrap();
         fs::create_dir(temp.path().join("1.0.0")).unwrap();
@@ -6227,6 +6782,292 @@ mod entry_budget_tests {
             stall_err
                 .to_string()
                 .contains("stalled below minimum throughput")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn os_release_field_parses_quoted_unquoted_and_commented_entries() {
+        let content = "\
+# ID=ignored
+NAME=\"Ubuntu\"
+ID=ubuntu
+VERSION_ID='24.04'
+ID_LIKE=\"debian\"
+";
+        assert_eq!(os_release_field(content, "ID"), "ubuntu");
+        assert_eq!(os_release_field(content, "VERSION_ID"), "24.04");
+        assert_eq!(os_release_field(content, "ID_LIKE"), "debian");
+        assert_eq!(os_release_field(content, "MISSING"), "");
+    }
+
+    #[test]
+    fn is_strong_etag_enforces_rfc9110_etagc() {
+        use reqwest::header::HeaderValue;
+        for valid in [
+            "\"abc\"",
+            "\"\"",
+            "\"v1-!#$%&'()*+,-./09:;=?@AZ[]^_`az{|}~\"",
+        ] {
+            assert!(
+                is_strong_etag(&HeaderValue::from_str(valid).unwrap()),
+                "expected strong ETag: {valid}"
+            );
+        }
+        for invalid in [
+            "W/\"weak\"",
+            "\"has space\"",
+            "\"inner\"quote\"",
+            "unquoted",
+            "\"",
+            "",
+        ] {
+            assert!(
+                !is_strong_etag(&HeaderValue::from_str(invalid).unwrap()),
+                "expected rejection for invalid strong ETag: {invalid}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tar_extraction_strips_special_mode_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let archive_path = dir.path().join("special-modes.tar.gz");
+        {
+            let file = File::create(&archive_path)?;
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(encoder);
+            for (name, mode) in [
+                ("pkg/bin/suid", 0o4755),
+                ("pkg/bin/sgid", 0o2755),
+                ("pkg/bin/sticky", 0o1755),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(4);
+                header.set_mode(mode);
+                header.set_cksum();
+                tar.append_data(&mut header, name, &b"data"[..])?;
+            }
+            tar.into_inner()?.finish()?;
+        }
+
+        let staging = begin_staged_install(dir.path())?;
+        let staging = extract_tar_gz_staged(&archive_path, staging, 1).await?;
+        for rel in ["bin/suid", "bin/sgid", "bin/sticky"] {
+            let mode = fs::symlink_metadata(staging.path().join(rel))?
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o7000,
+                0,
+                "special mode bits must be stripped for {rel}: {mode:#o}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pathdiff_relative_computes_relative_paths_and_rejects_mismatched_roots() -> Result<()> {
+        assert_eq!(
+            pathdiff_relative(Path::new("/stage/bin"), Path::new("/stage/sub/tool"))?,
+            PathBuf::from("../sub/tool")
+        );
+        assert_eq!(
+            pathdiff_relative(Path::new("/stage/bin"), Path::new("/stage/bin"))?,
+            PathBuf::from(".")
+        );
+        assert!(pathdiff_relative(Path::new("/abs"), Path::new("rel")).is_err());
+        assert!(pathdiff_relative(Path::new("/a/../b"), Path::new("/b/c")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_github_asset_url_pins_repo_tag_and_asset() {
+        assert!(
+            ensure_github_asset_url(
+                "https://github.com/denoland/deno/releases/download/v2.3.4/deno.zip",
+                "denoland/deno",
+                "v2.3.4",
+                "deno.zip"
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_github_asset_url(
+                "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/jdk.tar.gz",
+                "adoptium/temurin21-binaries",
+                "jdk-21.0.13.1+2",
+                "jdk.tar.gz"
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_github_asset_url(
+                "https://github.com/evil/deno/releases/download/v2.3.4/deno.zip",
+                "denoland/deno",
+                "v2.3.4",
+                "deno.zip"
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_github_asset_url(
+                "https://github.com/denoland/deno/releases/download/v2.3.4/deno.zip?token=x",
+                "denoland/deno",
+                "v2.3.4",
+                "deno.zip"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_staged_binary_ignores_symlinks_and_picks_shallowest_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = dir.path().join("outside-bin");
+        fs::write(&outside, b"outside")?;
+        let root = dir.path().join("stage");
+        fs::create_dir_all(root.join("a/b"))?;
+        std::os::unix::fs::symlink(&outside, root.join("tool"))?;
+        fs::write(root.join("a/b/tool"), b"deep")?;
+        fs::write(root.join("a/tool"), b"shallow")?;
+        assert_eq!(
+            find_staged_binary(&root, "tool")?,
+            Some(root.join("a/tool"))
+        );
+        assert_eq!(find_staged_binary(&root, "missing")?, None);
+        assert!(find_staged_binary(&root, "../tool").is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_version_cleans_security_state_and_preserves_lock_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let versions = dir.path().join("versions/node");
+        let version_dir = versions.join("20.0.0");
+        fs::create_dir_all(version_dir.join("bin"))?;
+        fs::write(version_dir.join("bin/node"), b"node")?;
+        crate::runtimes::security::fixture_prepare("node", "20.0.0", &version_dir, &version_dir)?;
+
+        let security_dir = versions.join(".security");
+        assert_eq!(fs::read_dir(&security_dir)?.count(), 2);
+
+        uninstall_version(&versions, "20.0.0")?;
+        assert!(!version_dir.exists());
+        assert_eq!(
+            fs::read_dir(&security_dir)?.count(),
+            0,
+            "identity and admission receipts must be cleaned up after uninstall"
+        );
+        assert!(
+            versions.join(".mutation.lock").exists(),
+            "flock(2) lock files must never be unlinked"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_stale_staging_dirs_reaps_only_aged_staging_and_preserves_locks_and_fresh() -> Result<()>
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let versions = dir.path().join("versions/node");
+        fs::create_dir_all(versions.join(".security"))?;
+        fs::create_dir_all(versions.join("22.0.0"))?;
+        symlink("22.0.0", versions.join("current"))?;
+
+        // Create aged staging dirs across all 3 allowed prefixes.
+        let stale_dl = versions.join(".download-stale");
+        let stale_inst = versions.join(".install-stale");
+        let stale_comp = versions.join(".rust-component-stale");
+        for stale in [&stale_dl, &stale_inst, &stale_comp] {
+            fs::create_dir_all(stale)?;
+            fs::write(stale.join("partial"), b"bytes")?;
+            let old = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
+            File::open(stale)?.set_modified(old)?;
+        }
+
+        // Symlink disguised as a staging dir must never be removed or followed.
+        let outside = dir.path().join("outside-target");
+        fs::create_dir_all(&outside)?;
+        let sym_staging = versions.join(".download-symlink");
+        symlink(&outside, &sym_staging)?;
+
+        // Fresh staging dir and lock files must remain untouched.
+        let fresh_inst = versions.join(".install-fresh");
+        fs::create_dir_all(&fresh_inst)?;
+        let install_lock = versions.join(".install-22.0.0.lock");
+        fs::write(&install_lock, b"")?;
+
+        let reaped = reap_stale_staging_dirs(&versions, std::time::Duration::from_mins(10))?;
+        assert_eq!(reaped, 3);
+        assert!(!stale_dl.exists());
+        assert!(!stale_inst.exists());
+        assert!(!stale_comp.exists());
+        assert!(fresh_inst.is_dir(), "fresh staging dir must remain");
+        assert!(
+            sym_staging.is_symlink() && outside.is_dir(),
+            "symlinked staging entry and its target must remain untouched"
+        );
+        assert!(
+            install_lock.is_file() && versions.join(".mutation.lock").is_file(),
+            "flock(2) lock files must never be unlinked"
+        );
+        assert!(versions.join(".security").is_dir());
+        assert!(versions.join("22.0.0").is_dir());
+        assert!(versions.join("current").is_symlink());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zip_extraction_strips_special_and_group_world_write_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join("suid-writable.zip");
+        {
+            let mut archive = zip::ZipWriter::new(File::create(&zip_path)?);
+            let opts =
+                zip::write::SimpleFileOptions::default().external_attributes(0o104_777 << 16);
+            archive.start_file("tool", opts)?;
+            archive.write_all(b"#!/bin/sh\n")?;
+            archive.finish()?;
+        }
+        let staging = begin_staged_install(dir.path())?;
+        let staging = extract_zip_staged(&zip_path, staging, None, 0).await?;
+        let mode = fs::symlink_metadata(staging.path().join("tool"))?
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o7777,
+            0o755,
+            "ZIP extraction must strip suid/sgid/sticky and group/world-write bits: {mode:#o}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_world_writable_ancestor_outside_home_is_rejected() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("world-writable");
+        let bin = parent.join("bin");
+        fs::create_dir_all(&bin)?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+        assert!(
+            !is_trusted_runtime_bin_dir(&bin),
+            "0o755 bin dir inside 0o777 parent outside data_dir and $HOME must be rejected"
         );
         Ok(())
     }

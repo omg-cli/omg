@@ -103,7 +103,54 @@ fn edit_value(value: toml::Value) -> toml_edit::Value {
     }
 }
 
-/// Validate a path doesn't contain path traversal sequences
+fn canonicalize_deepest_ancestor(path: &Path, field_name: &str) -> Result<PathBuf> {
+    let mut tail = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(meta) => {
+                let resolved = current.canonicalize().with_context(|| {
+                    if meta.file_type().is_symlink() {
+                        format!(
+                            "Config error: {field_name} contains a dangling or unresolvable symlink: {}",
+                            current.display()
+                        )
+                    } else {
+                        format!(
+                            "Config error: failed to canonicalize {field_name} ancestor {}",
+                            current.display()
+                        )
+                    }
+                })?;
+                let mut rebuilt = resolved;
+                for component in tail.into_iter().rev() {
+                    rebuilt.push(component);
+                }
+                return Ok(rebuilt);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(file_name) = current.file_name() else {
+                    return Ok(path.to_path_buf());
+                };
+                tail.push(file_name.to_os_string());
+                let Some(parent) = current.parent() else {
+                    return Ok(path.to_path_buf());
+                };
+                current = parent;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Config error: failed to inspect {field_name} ancestor {}",
+                        current.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// Validate a path doesn't contain path traversal sequences or symlink escapes.
 fn validate_config_path(path: &Path, field_name: &str) -> Result<()> {
     let path_str = path.to_string_lossy();
 
@@ -121,14 +168,34 @@ fn validate_config_path(path: &Path, field_name: &str) -> Result<()> {
     if path.is_absolute() {
         let home = dirs::home_dir();
         let temp = std::env::temp_dir();
-        let is_safe = home.as_ref().is_some_and(|home| path.starts_with(home))
-            || path.starts_with(&temp)
-            || path.starts_with("/var/cache")
-            || path.starts_with("/var/tmp");
+        let allowed_roots: Vec<PathBuf> = home
+            .into_iter()
+            .chain([
+                temp.clone(),
+                PathBuf::from("/var/cache"),
+                PathBuf::from("/var/tmp"),
+            ])
+            .collect();
+        let matches_allowed = |candidate: &Path| {
+            allowed_roots.iter().any(|root| {
+                candidate.starts_with(root)
+                    || root
+                        .canonicalize()
+                        .is_ok_and(|canonical_root| candidate.starts_with(canonical_root))
+            })
+        };
 
-        if !is_safe {
+        if !matches_allowed(path) {
             anyhow::bail!(
                 "Config error: {field_name} absolute path must be under the current home directory, {}, /var/cache, or /var/tmp",
+                temp.display()
+            );
+        }
+
+        let resolved = canonicalize_deepest_ancestor(path, field_name)?;
+        if !matches_allowed(&resolved) {
+            anyhow::bail!(
+                "Config error: {field_name} resolves outside the current home directory, {}, /var/cache, or /var/tmp",
                 temp.display()
             );
         }
@@ -142,7 +209,7 @@ fn validate_config_path(path: &Path, field_name: &str) -> Result<()> {
             if meta.mode() & 0o022 != 0 {
                 eprintln!(
                     "Warning: {field_name} '{}' is group/world-writable; another local user could plant build inputs there.",
-                    path.display()
+                    crate::cli::style::sanitize_terminal_text(&path.display().to_string())
                 );
             }
         }
@@ -308,7 +375,6 @@ impl Default for AurBuildSettings {
 }
 
 impl Settings {
-    /// Load settings from config file
     /// Reject unknown top-level and `aur`-table keys before deserialization.
     ///
     /// Serde would otherwise silently ignore typos, fabricating a working-looking
@@ -437,6 +503,9 @@ impl Settings {
             let fixture = tempfile::TempDir::new_in("/var/tmp").expect("test executable directory");
             std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o755))
                 .expect("allow fixture account to traverse executable directory");
+            let home = tempfile::TempDir::new_in(fixture.path()).expect("fixture home directory");
+            nix::unistd::chown(home.path(), Some(account.uid), Some(account.gid))
+                .expect("give the fixture account its own home");
             let executable = fixture.path().join("unprivileged-test");
             std::fs::copy(
                 std::env::current_exe().expect("test executable"),
@@ -459,6 +528,14 @@ impl Settings {
                 ])
                 .current_dir(fixture.path())
                 .env("TMPDIR", "/var/tmp")
+                .env("HOME", home.path())
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_STATE_HOME")
+                .env_remove("OMG_CONFIG_DIR")
+                .env_remove("OMG_CACHE_DIR")
+                .env_remove("OMG_DATA_DIR")
                 .env(
                     "OMG_TEST_FIXTURE_PARENT_PID",
                     std::process::id().to_string(),
@@ -586,36 +663,7 @@ impl Settings {
             let settings: Self = toml::from_str(&content)
                 .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
 
-            // Security: Validate all path fields to prevent path traversal
-            settings.validate_paths()?;
-
-            // Security: Validate TTL bounds
-            if settings.aur.metadata_cache_ttl_secs > MAX_CACHE_TTL_SECS {
-                anyhow::bail!(
-                    "aur.metadata_cache_ttl_secs too large: {} (max {} = 7 days)",
-                    settings.aur.metadata_cache_ttl_secs,
-                    MAX_CACHE_TTL_SECS
-                );
-            }
-            // Security: the `omg config set` CLI validates MAKEFLAGS, but
-            // the file itself is a trust boundary (shared dotfiles,
-            // OMG_CONFIG_DIR). Enforce the same allowlist here so
-            // direct-TOML edits cannot smuggle shell metacharacters into
-            // build commands.
-            // Note: build_concurrency is deliberately NOT range-checked
-            // here. The pinned contract
-            // (tests/coverage_1.rs
-            // `build_concurrency_clamps_configured_zero_to_one`) requires
-            // that a configured 0 loads and clamps to 1 at the consumer,
-            // and every consumer already bounds the value
-            // (`build_concurrency()` floors at 1, update checks clamp
-            // 4..=16, parallel builds clamp 1..=8). Rejecting here would
-            // hard-fail every command on out-of-range files for no gain.
-            if let Some(makeflags) = &settings.aur.makeflags {
-                validate_makeflags(makeflags)?;
-            }
-
-            settings.aur.validate_security_profile()?;
+            settings.validate()?;
             Ok(settings.with_runtime_overrides())
         } else {
             if let Some(dir) = std::env::var_os("OMG_CONFIG_DIR").filter(|v| !v.is_empty()) {
@@ -634,6 +682,39 @@ impl Settings {
             self.aur.review_pkgbuild = true;
         }
         self
+    }
+
+    fn validate(&self) -> Result<()> {
+        // Security: Validate all path fields to prevent path traversal
+        self.validate_paths()?;
+
+        // Security: Validate TTL bounds
+        if self.aur.metadata_cache_ttl_secs > MAX_CACHE_TTL_SECS {
+            anyhow::bail!(
+                "aur.metadata_cache_ttl_secs too large: {} (max {} = 7 days)",
+                self.aur.metadata_cache_ttl_secs,
+                MAX_CACHE_TTL_SECS
+            );
+        }
+        // Security: the `omg config set` CLI validates MAKEFLAGS, but
+        // the file itself is a trust boundary (shared dotfiles,
+        // OMG_CONFIG_DIR). Enforce the same allowlist here so
+        // direct-TOML edits cannot smuggle shell metacharacters into
+        // build commands.
+        // Note: build_concurrency is deliberately NOT range-checked
+        // here. The pinned contract
+        // (tests/coverage_1.rs
+        // `build_concurrency_clamps_configured_zero_to_one`) requires
+        // that a configured 0 loads and clamps to 1 at the consumer,
+        // and every consumer already bounds the value
+        // (`build_concurrency()` floors at 1, update checks clamp
+        // 4..=16, parallel builds clamp 1..=8). Rejecting here would
+        // hard-fail every command on out-of-range files for no gain.
+        if let Some(makeflags) = &self.aur.makeflags {
+            validate_makeflags(makeflags)?;
+        }
+
+        self.aur.validate_security_profile()
     }
 
     /// Validate all path fields to prevent path traversal attacks
@@ -659,6 +740,22 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("Failed to create config directory")?;
         }
+        #[cfg(not(unix))]
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "Configuration lock must not be a symlink: {}",
+                    path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to stat configuration lock: {}", path.display())
+                });
+            }
+        }
         let mut options = std::fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -667,8 +764,16 @@ impl Settings {
             options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
         }
         let lock = options
-            .open(path)
+            .open(&path)
             .context("Failed to open configuration lock")?;
+        anyhow::ensure!(
+            lock.metadata()
+                .context("Failed to stat configuration lock")?
+                .file_type()
+                .is_file(),
+            "Configuration lock must be a regular file: {}",
+            path.display()
+        );
         match lock.try_lock() {
             Ok(()) => Ok(lock),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -682,7 +787,7 @@ impl Settings {
 
     /// Save a complete settings value, replacing all managed values rather than patching a field.
     pub fn save(&self) -> Result<()> {
-        self.aur.validate_security_profile()?;
+        self.validate()?;
         let config_path = Self::config_path()?;
 
         if let Some(parent) = config_path.parent() {
@@ -693,15 +798,18 @@ impl Settings {
         // Merge into the existing document instead of reserializing: a full
         // rewrite destroys user comments and unknown keys. Only managed
         // tables are touched; everything else keeps its text verbatim.
-        let content = match std::fs::read_to_string(&config_path) {
-            Ok(existing) => match existing.parse::<toml_edit::DocumentMut>() {
-                Ok(mut document) => {
-                    self.merge_settings(&mut document)?;
-                    document.to_string()
-                }
-                Err(_) => self.serialize_full()?,
-            },
-            Err(_) => self.serialize_full()?,
+        let content = match Self::read_config_file(&config_path)? {
+            Some(existing) => {
+                let mut document =
+                    existing
+                        .parse::<toml_edit::DocumentMut>()
+                        .with_context(|| {
+                            format!("Failed to parse config: {}", config_path.display())
+                        })?;
+                self.merge_settings(&mut document)?;
+                document.to_string()
+            }
+            None => toml::to_string_pretty(self).context("Failed to serialize config")?,
         };
         if (content.len() as u64) > MAX_CONFIG_SIZE {
             anyhow::bail!(
@@ -712,10 +820,6 @@ impl Settings {
         }
         crate::core::safe_ops::atomic_write_file_sync(&config_path, content)
             .with_context(|| format!("Failed to write config: {}", config_path.display()))
-    }
-
-    fn serialize_full(&self) -> Result<String> {
-        toml::to_string_pretty(self).context("Failed to serialize config")
     }
 
     /// Known keys per managed table. A key present here but absent from the
@@ -754,9 +858,16 @@ impl Settings {
     /// Assign a merged value while keeping the key's existing decor
     /// (comments, whitespace). `Table::insert` replaces decor; occupied
     /// assignment keeps it.
-    fn set_preserving_decor(document: &mut toml_edit::Table, key: &str, item: toml_edit::Item) {
+    fn set_preserving_decor(
+        document: &mut dyn toml_edit::TableLike,
+        key: &str,
+        mut item: toml_edit::Item,
+    ) {
         match document.entry(key) {
             toml_edit::Entry::Occupied(mut entry) => {
+                if let (Some(old), Some(new)) = (entry.get().as_value(), item.as_value_mut()) {
+                    *new.decor_mut() = old.decor().clone();
+                }
                 *entry.get_mut() = item;
             }
             toml_edit::Entry::Vacant(entry) => {
@@ -766,7 +877,7 @@ impl Settings {
     }
 
     fn merge_table(
-        document: &mut toml_edit::Table,
+        document: &mut dyn toml_edit::TableLike,
         update: toml::map::Map<String, toml::Value>,
         known: &[&str],
     ) {
@@ -782,7 +893,7 @@ impl Settings {
                     let entry = document
                         .entry(&key)
                         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-                    if let Some(table) = entry.as_table_mut() {
+                    if let Some(table) = entry.as_table_like_mut() {
                         Self::merge_table(table, nested_update, nested_known);
                     } else {
                         *entry = edit_item(toml::Value::Table(nested_update));

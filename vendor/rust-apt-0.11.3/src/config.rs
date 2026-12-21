@@ -1,5 +1,7 @@
 //! Contains config related structs and functions.
 
+use std::sync::{Mutex, Once};
+
 use cxx::UniquePtr;
 
 /// Struct for Apt Configuration
@@ -35,8 +37,9 @@ impl Config {
 	/// Clears all configuratations, re-initialize, and returns the config
 	/// object.
 	pub fn new_clear() -> Self {
-		raw::clear_all();
-		Self::new()
+		let config = Self::new();
+		config.reset();
+		config
 	}
 
 	/// Resets the configurations.
@@ -44,8 +47,12 @@ impl Config {
 	/// If you'd like to clear everything and NOT reinit
 	/// you can call `self.clear_all` or `raw::clear_all` directly
 	pub fn reset(&self) {
+		let _guard = CONFIG_SYSTEM_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
 		self.clear_all();
-		init_config_system();
+		raw::init_config();
+		raw::init_system();
 	}
 
 	/// Clears all values from a key.
@@ -253,12 +260,28 @@ impl Iterator for IterConfigTree {
 	}
 }
 
+static CONFIG_SYSTEM_LOCK: Mutex<()> = Mutex::new(());
+static CONFIG_SYSTEM_INIT: Once = Once::new();
+
+/// Initialize APT configuration and system at most once per process.
+///
+/// Used by read-only helpers such as [`crate::util::cmp_versions`] that only
+/// need `_system->VS` to exist and must be safe to call concurrently from many
+/// threads without racing inside `pkgInitConfig` / `pkgInitSystem`.
+pub(crate) fn init_config_system_once() {
+	CONFIG_SYSTEM_INIT.call_once(init_config_system);
+}
+
 /// Safely Init Apt Configuration and System.
 ///
-/// If the configuration has already been initialized, don't reinit.
-///
-/// This could cause some things to get reset.
+/// Serialized via a process-wide mutex so concurrent callers cannot race inside
+/// `libapt-pkg`'s global `_config` / `_system` initialization, while still
+/// refreshing `_system` so `Dir::State::status` overrides take effect before
+/// opening a [`crate::Cache`].
 pub fn init_config_system() {
+	let _guard = CONFIG_SYSTEM_LOCK
+		.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner());
 	if !raw::exists("APT::Architecture".to_string()) {
 		raw::init_config();
 	}

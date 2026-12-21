@@ -1,6 +1,16 @@
 use super::*;
+#[cfg(feature = "arch")]
+use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Duration;
+
+#[test]
+fn unknown_runtime_support_counts_as_a_nonfatal_warning() -> Result<()> {
+    let (issues, warnings) =
+        check_eol_runtimes(|runtime| (runtime == "node").then(|| "99.1.0".to_owned()))?;
+    assert_eq!((issues, warnings), (0, 1));
+    finish_doctor(issues, warnings)
+}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -791,6 +801,29 @@ fn manager_scan_ignores_self_pid_but_finds_other_managers() {
     // A real second manager does count.
     std::fs::write(proc.path().join("999").join("comm"), "pacman\n").expect("pacman comm");
     assert!(any_manager_running(proc.path(), self_pid).expect("visible process list"));
+}
+
+#[cfg(feature = "arch")]
+#[test]
+fn manager_scan_matches_exact_process_name_bytes() -> Result<()> {
+    let proc = tempfile::tempdir()?;
+    std::fs::create_dir(proc.path().join("999"))?;
+    let comm = proc.path().join("999/comm");
+    for name in [b"\xff\n".as_slice(), b" pacman\n", b"pacman\n\n"] {
+        std::fs::write(&comm, name)?;
+        assert!(!any_manager_running(proc.path(), 4242)?);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "arch")]
+#[test]
+fn manager_activity_cannot_explain_a_directory_at_the_lock_path() -> Result<()> {
+    let database = tempfile::tempdir()?;
+    std::fs::create_dir(database.path().join("db.lck"))?;
+    let path = database.path().to_str().context("database fixture path")?;
+    assert_eq!(check_pacman_lock_with(Some(path), || Ok(true)), 1);
+    Ok(())
 }
 
 #[cfg(feature = "arch")]

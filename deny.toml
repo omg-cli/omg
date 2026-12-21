@@ -41,6 +41,9 @@ exceptions = [
     "GPL-3.0",
   ], crate = "alpm-sys" },
   { allow = [
+    "GPL-3.0-or-later",
+  ], crate = "rust-apt" },
+  { allow = [
     "LGPL-2.0-or-later",
   ], crate = "buffered-reader" },
   { allow = [

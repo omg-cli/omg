@@ -138,6 +138,16 @@ fn security_inventory_preserves_multiarch_epochs_and_refuses_partial_entries() {
 }
 
 #[test]
+fn security_inventory_keeps_trimmed_identities_for_advisory_lookup() {
+    let entry = "Package: libacl1 \t\nVersion: 1:2.3-2 \nArchitecture: amd64 \nStatus: hold ok installed\nsOuRcE: acl \n";
+    let packages = parse_security_inventory(entry).unwrap();
+    let package = &packages[0];
+    assert_eq!(package.name, "libacl1");
+    assert_eq!(package.architecture.as_deref(), Some("amd64"));
+    assert_eq!(package.advisory_identity(), ("acl", "1:2.3-2"));
+}
+
+#[test]
 fn security_inventory_uses_source_identity_only_for_advisory_lookups() {
     let status = "Status: install ok installed\nArchitecture: amd64\nDescription: fixture\n";
     let fixture = format!(
@@ -159,6 +169,8 @@ fn security_inventory_uses_source_identity_only_for_advisory_lookups() {
     for source in [
         "Source: acl (2.3.2-2\n",
         "Source: acl ()\n",
+        "Source: acl ((2.3.2-2)\n",
+        "sOuRcE: acl\n (2.3.2-2)\n",
         "Source: acl (2.3.2-2)\nSource: spoofed\n",
         "Source: BadName\n",
     ] {

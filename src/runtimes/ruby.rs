@@ -1,21 +1,17 @@
-//! Native Ruby runtime manager - PURE RUST
-//!
-//! Downloads pre-built Ruby binaries from ruby-builder.
-//!
-//! Features:
-//! - Pre-built binaries (no compilation required)
-//! - Compatible with Ubuntu/Debian glibc
+//! Installs prebuilt Ruby distributions from ruby-builder.
 
 use crate::core::http::BoundedResponseExt;
 use anyhow::{Context, Result};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use super::common::extract_tar_gz;
 use super::common::{
-    GITHUB_USER_AGENT, GithubRelease, activate_version, begin_download, begin_staged_install,
-    complete_staged_install, download_with_progress, normalize_version, parse_sha256_digest,
+    GITHUB_USER_AGENT, activate_version_with_lease, begin_download, begin_staged_install,
+    complete_staged_install, download_with_progress, ensure_github_asset_url,
+    fetch_github_releases, host_arch_tag, host_os_tag, normalize_version, parse_sha256_digest,
     print_already_installed, print_installed, print_using, validate_download_filename, version_cmp,
 };
 use crate::{cli::style, core::http::download_client};
@@ -45,19 +41,9 @@ impl RubyManager {
 
     /// List available Ruby versions from ruby-builder releases
     pub async fn list_available(&self) -> Result<Vec<RubyVersion>> {
-        let releases: Vec<GithubRelease> = self
-            .client
-            .get(format!("{RUBY_VERSIONS_URL}?per_page=100"))
-            .header("User-Agent", GITHUB_USER_AGENT)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
+        let releases = fetch_github_releases(self.client, RUBY_VERSIONS_URL, 100, 1, |_| false)
             .await
-            .context("Failed to fetch Ruby releases from GitHub")?
-            .error_for_status()
-            .context("GitHub Ruby release-list request failed")?
-            .bounded_json()
-            .await
-            .context("Failed to parse Ruby release data")?;
+            .context("Failed to fetch Ruby releases from GitHub")?;
 
         // Tags are `ruby-X.Y.Z`, plus engine tags such as `jruby-*` and `toolcache`.
         let versions: std::collections::HashSet<_> = releases
@@ -77,10 +63,30 @@ impl RubyManager {
         Ok(result)
     }
 
-    /// Install Ruby - PURE RUST, NO SUBPROCESS
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
-        let version = self.resolve_requested_version(&version).await?;
+        // Resolve partial requests (`3`, `3.2`) from the releases list and retain
+        // the matched release so we avoid a redundant `/tags/ruby-{version}` fetch.
+        let (version, matched_release) = if crate::runtimes::common::is_partial_version(&version) {
+            let releases = fetch_github_releases(self.client, RUBY_VERSIONS_URL, 100, 1, |_| false)
+                .await
+                .context("Failed to fetch Ruby releases from GitHub")?;
+            let mut names: Vec<String> = releases
+                .iter()
+                .filter_map(|release| parse_ruby_release_version(&release.tag_name))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            names.sort_by(|a, b| version_cmp(b, a));
+            let resolved = crate::runtimes::resolve_version_request(&names, &version);
+            let expected_tag = format!("ruby-{resolved}");
+            let matched = releases
+                .into_iter()
+                .find(|release| release.tag_name == expected_tag);
+            (resolved, matched)
+        } else {
+            (version, None)
+        };
         crate::core::security::validate_runtime_version(&version)?;
         let version_dir = self.versions_dir.join(&version);
 
@@ -95,25 +101,29 @@ impl RubyManager {
             style::caution(&version)
         );
 
-        // Use the release-specific, pre-built Ruby from GitHub ruby-builder.
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            arch => anyhow::bail!("Unsupported architecture: {arch}"),
+        let arch = host_arch_tag("Ruby", "x64", "arm64")?;
+        let expected_tag = format!("ruby-{version}");
+        let release = match matched_release {
+            Some(release) => release,
+            None => self
+                .client
+                .get(format!("{RUBY_VERSIONS_URL}/tags/{expected_tag}"))
+                .header("User-Agent", GITHUB_USER_AGENT)
+                .timeout(std::time::Duration::from_secs(30))
+                .send()
+                .await
+                .context("Failed to fetch Ruby release metadata")?
+                .error_for_status()
+                .with_context(|| format!("Ruby {version} release metadata was not found"))?
+                .bounded_json()
+                .await
+                .context("Failed to parse Ruby release metadata")?,
         };
-        let release: GithubRelease = self
-            .client
-            .get(format!("{RUBY_VERSIONS_URL}/tags/ruby-{version}"))
-            .header("User-Agent", GITHUB_USER_AGENT)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-            .context("Failed to fetch Ruby release metadata")?
-            .error_for_status()
-            .with_context(|| format!("Ruby {version} release metadata was not found"))?
-            .bounded_json()
-            .await
-            .context("Failed to parse Ruby release metadata")?;
+        anyhow::ensure!(
+            release.tag_name == expected_tag,
+            "Ruby release tag {:?} does not match requested {expected_tag}",
+            release.tag_name
+        );
         let expected_name = format!("ruby-{version}-{}-{arch}.tar.gz", ruby_platform()?);
         let asset = release
             .assets
@@ -125,8 +135,6 @@ impl RubyManager {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Ruby release asset has no SHA-256 digest"))
             .and_then(|digest| parse_sha256_digest(digest, "GitHub Ruby release"))?;
-
-        fs::create_dir_all(&self.versions_dir)?;
 
         println!(
             "{} Downloading pre-built Ruby {version}...",
@@ -140,15 +148,18 @@ impl RubyManager {
             .browser_download_url
             .as_deref()
             .context("Ruby release asset has no browser download URL")?;
+        ensure_github_asset_url(
+            download_url,
+            "ruby/ruby-builder",
+            &expected_tag,
+            archive_name,
+        )?;
         download_with_progress(self.client, download_url, &download_path, &checksum)
             .await
             .with_context(|| {
-                eprintln!(
-                    "{} Pre-built Ruby {version} not available",
-                    style::caution("!")
-                );
-                eprintln!("  Try: omg list ruby --available");
-                format!("Failed to download Ruby {version}")
+                format!(
+                    "Failed to download pre-built Ruby {version}. Try: omg list ruby --available"
+                )
             })?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
@@ -183,32 +194,20 @@ impl RubyManager {
         complete_staged_install(staging, &self.versions_dir.join(version), version)
     }
 
-    /// Resolve a partial version request (`3`, `3.2`) to the newest matching
-    /// ruby-builder release before any download URL is built; the tag lookup
-    /// is exact-string, so an unresolved partial would 404. Exact and
-    /// non-numeric requests pass through unchanged, preserving the
-    /// already-installed fast path and the existing not-found UX.
-    async fn resolve_requested_version(&self, version: &str) -> Result<String> {
-        if !crate::runtimes::common::is_partial_version(version) {
-            return Ok(version.to_owned());
-        }
-        let available = self.list_available().await?;
-        let names: Vec<String> = available.into_iter().map(|entry| entry.version).collect();
-        Ok(crate::runtimes::resolve_version_request(&names, version))
-    }
-
     /// Switch to a specific version
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
-        super::common::require_regular_file(&self.versions_dir.join(&version).join("bin/ruby"))?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        let version_dir = self.versions_dir.join(&version);
+        super::common::require_regular_file(&version_dir.join("bin/ruby"))?;
         let admission = self.security.installed(
             "ruby",
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
-        activate_version(&self.versions_dir, &version, Path::new("bin/ruby"))?;
+        admission.verify(&version_dir)?;
+        activate_version_with_lease(&self.versions_dir, &version, Path::new("bin/ruby"), &lease)?;
         print_using("Ruby", &version, &self.versions_dir.join("current/bin"));
         Ok(())
     }
@@ -220,7 +219,6 @@ impl RubyManager {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 crate::runtimes::common::impl_runtime_common!(RubyManager);
 
 fn parse_ruby_release_version(tag_name: &str) -> Option<String> {
@@ -239,11 +237,7 @@ fn parse_ruby_release_version(tag_name: &str) -> Option<String> {
 }
 
 fn ruby_platform() -> Result<&'static str> {
-    match std::env::consts::OS {
-        "linux" => Ok("ubuntu-22.04"),
-        "macos" => Ok("darwin"),
-        other => anyhow::bail!("Unsupported operating system for pre-built Ruby: {other}"),
-    }
+    host_os_tag("pre-built Ruby", "ubuntu-22.04", "darwin")
 }
 
 #[cfg(test)]
@@ -439,6 +433,26 @@ mod tests {
             crate::runtimes::common::resolve_partial_version(&names, "2.7"),
             None
         );
+    }
+
+    #[test]
+    fn ruby_asset_url_must_match_pinned_github_origin() {
+        let tag = "ruby-3.4.2";
+        let asset = "ruby-3.4.2-ubuntu-22.04-x64.tar.gz";
+        let valid = format!("https://github.com/ruby/ruby-builder/releases/download/{tag}/{asset}");
+        assert!(ensure_github_asset_url(&valid, "ruby/ruby-builder", tag, asset).is_ok());
+        for bad in [
+            format!("https://example.com/ruby/ruby-builder/releases/download/{tag}/{asset}"),
+            format!("https://github.com/other/ruby-builder/releases/download/{tag}/{asset}"),
+            format!("https://github.com/ruby/ruby-builder/releases/download/ruby-3.4.1/{asset}"),
+            format!("{valid}?download=1"),
+            format!("{valid}#frag"),
+        ] {
+            assert!(
+                ensure_github_asset_url(&bad, "ruby/ruby-builder", tag, asset).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

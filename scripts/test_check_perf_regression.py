@@ -29,6 +29,7 @@ def run_gate(
     current_status_stddev_ms: float | None = None,
     status_samples: int | None = None,
     search_overrides: dict[str, object] | None = None,
+    extra_result: dict[str, object] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -65,6 +66,8 @@ def run_gate(
             if pacman_samples is not None:
                 pacman_result["times"] = [current_pacman_ms / 1000] * pacman_samples
             results.append(pacman_result)
+        if extra_result is not None:
+            results.append(extra_result)
         (root / "benchmark_results" / "search.json").write_text(
             json.dumps({"results": results}), encoding="utf-8"
         )
@@ -145,6 +148,36 @@ class PerformanceRegressionGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Invalid baseline search time", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_fast_search_requires_successful_exit_codes_when_reported(self) -> None:
+        for codes, expected in (([0, 0], 0), ([0, 1], 1), ([0], 1), ([False, 0], 1), (None, 1)):
+            with self.subTest(codes=codes):
+                result = run_gate(
+                    baseline_search_ms=5,
+                    baseline_speedup=None,
+                    current_search_ms=1,
+                    current_pacman_ms=None,
+                    search_samples=2,
+                    search_overrides={"exit_codes": codes},
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected:
+                    self.assertIn("exit codes", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_first_success_cannot_mask_another_failed_measurement(self) -> None:
+        for command in ("OMG", "OMG (Daemon)", "pacman"):
+            with self.subTest(command=command):
+                result = run_gate(
+                    baseline_search_ms=5,
+                    baseline_speedup=None,
+                    current_search_ms=1,
+                    current_pacman_ms=2,
+                    daemon_command="OMG",
+                    extra_result={"command": command, "times": [0.001], "exit_codes": [1]},
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("duplicate measurements", result.stderr)
 
     def test_malformed_variance_cannot_hide_an_absolute_regression(self) -> None:
         for evidence in ({"stddev": 1e308}, {"stddev": 0.02, "times": ["invalid"] * 15}):

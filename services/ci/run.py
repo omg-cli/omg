@@ -187,6 +187,13 @@ def artifact(file, limit=LIMIT):
     return file.read_bytes()
 
 
+def verified_daemon_state(daemon):
+    state = daemon.get('native_state_unchanged')
+    return (isinstance(state, dict) and '/var/lib/dpkg/status' in state and
+            all(isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) for value in state.values()) and
+            state == daemon.get('native_state_after_shutdown'))
+
+
 def main(sha, build=False):
     receipt = {'schemaVersion': 1, 'accepted': False, 'sourceSha': sha, 'commands': [], 'tests': [],
         'runtimeOnly': not build, 'buildExecutor': 'github-actions-image-build', 'buildSourceSha': sha}
@@ -353,7 +360,7 @@ def main(sha, build=False):
         require(daemon.get('accepted') is True and daemon.get('source_sha') == sha and daemon.get('native_candidate_count', 0) >= 25000 and
             daemon.get('info_requests_delta') == 2 and daemon.get('shutdown_returncode') == 0 and daemon.get('socket_absent_after_shutdown') is True and
             all(daemon.get(name + '_sha256') == value for name, value in receipt['binaryHashes'].items()) and
-            daemon.get('native_state_unchanged') == daemon.get('native_state_after_shutdown'), 'native daemon proof failed')
+            verified_daemon_state(daemon), 'native daemon proof failed')
         after = json.loads(command(inventory_command, 'inventory-after'))
         require(before == after, 'native package state changed')
         if build:
@@ -371,7 +378,7 @@ def main(sha, build=False):
             except Exception as error:
                 receipt.update(accepted=False, candidateProcessesStopped=False, cleanupError=str(error)[:500])
             daemon_file = WORK / 'home/daemon/receipt.json'
-            if daemon_file.exists() and not daemon_file.is_symlink():
+            if 'daemon' not in receipt and daemon_file.exists() and not daemon_file.is_symlink():
                 try:
                     receipt['daemon'] = json.loads(artifact(daemon_file))
                 except (OSError, ValueError) as error:

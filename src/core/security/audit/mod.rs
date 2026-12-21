@@ -9,7 +9,7 @@ mod queue;
 mod storage;
 mod system;
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -324,32 +324,41 @@ impl AuditLogger {
     /// before a legacy `/var/log/omg` migration completes).
     pub fn open_existing() -> Result<Option<Self>, AuditError> {
         let primary = paths::data_dir().join("audit/audit.jsonl");
+        if let Some(logger) = Self::open_existing_in(&primary)? {
+            return Ok(Some(logger));
+        }
         #[cfg(target_os = "linux")]
-        let log_path = if crate::core::privilege::is_root() {
-            let legacy = std::path::PathBuf::from("/var/log/omg/audit.jsonl");
-            if primary.exists() {
-                primary
-            } else if legacy.exists() {
-                legacy
-            } else {
-                return Ok(None);
-            }
-        } else {
-            if !primary.exists() {
-                return Ok(None);
-            }
-            primary
-        };
-        #[cfg(not(target_os = "linux"))]
-        let log_path = {
-            if !primary.exists() {
-                return Ok(None);
-            }
-            primary
-        };
+        if crate::core::privilege::is_root() {
+            return Self::open_existing_in(Path::new("/var/log/omg/audit.jsonl"));
+        }
+        Ok(None)
+    }
 
-        Self::new_in_with_limits(&log_path, DEFAULT_MAX_AUDIT_BYTES, DEFAULT_AUDIT_ARCHIVES)
-            .map(Some)
+    fn open_existing_in(log_path: &Path) -> Result<Option<Self>, AuditError> {
+        // The containing directory stays present while the active file rotates.
+        // Taking the sidecar lock first avoids confusing rotation with absence.
+        match with_audit_read_lock(log_path, || match log_path.symlink_metadata() {
+            Ok(_) => Self::new_in_with_limits_unlocked(
+                log_path,
+                DEFAULT_MAX_AUDIT_BYTES,
+                DEFAULT_AUDIT_ARCHIVES,
+            )
+            .map(Some),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(AuditError::Open {
+                path: log_path.display().to_string(),
+                source,
+            }),
+        }) {
+            Err(AuditError::Open { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) fn ensure_complete_collection(&self) -> anyhow::Result<()> {
+        queue::ensure_complete_collection(&self.log_path.with_file_name("incomplete"))
     }
 
     /// Create an audit logger at an explicit path.
@@ -433,7 +442,7 @@ impl AuditLogger {
         resource: &str,
         description: &str,
     ) -> Result<(), AuditError> {
-        self.rotate_if_needed()?;
+        let create_active_file = self.rotate_if_needed()?;
         // Re-read the on-disk tail hash while holding the lock so entries
         // written by another process since this logger was created chain
         // correctly instead of sharing our stale prev_hash.
@@ -442,8 +451,23 @@ impl AuditLogger {
             .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         let id = uuid::Uuid::new_v4().to_string();
-        let user =
-            bounded_audit_field(&std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()));
+        let user = {
+            #[cfg(unix)]
+            {
+                match crate::core::privilege::invoking_uid() {
+                    Ok(uid) => nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| format!("uid:{uid}"), |account| account.name),
+                    Err(_) => format!("uid:{}", nix::unistd::geteuid().as_raw()),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
+            }
+        };
+        let user = bounded_audit_field(&user);
         let path_str = self.log_path.display().to_string();
 
         let mut entry = AuditEntry {
@@ -483,6 +507,9 @@ impl AuditLogger {
             path: path_str,
             source,
         })?;
+        if create_active_file && let Some(directory) = self.log_path.parent() {
+            storage::sync_audit_directory(directory)?;
+        }
         self.last_hash = entry.hash.take().ok_or(AuditError::EntryInvariant {
             message: "computed hash disappeared before publication",
         })?;
@@ -549,10 +576,10 @@ impl AuditLogger {
         Ok(())
     }
 
-    fn rotate_if_needed(&mut self) -> Result<(), AuditError> {
+    fn rotate_if_needed(&mut self) -> Result<bool, AuditError> {
         let metadata = match std::fs::symlink_metadata(&self.log_path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(source) => {
                 return Err(AuditError::Open {
                     path: self.log_path.display().to_string(),
@@ -570,7 +597,7 @@ impl AuditLogger {
             });
         }
         if metadata.len() < self.max_bytes {
-            return Ok(());
+            return Ok(false);
         }
 
         if self.max_archives == 0 {
@@ -611,7 +638,7 @@ impl AuditLogger {
             })?;
         }
         self.last_hash = "genesis".to_string();
-        Ok(())
+        Ok(true)
     }
 
     /// Verify the integrity of the entire audit log.
@@ -619,39 +646,37 @@ impl AuditLogger {
         with_audit_read_lock(&self.log_path, || self.verify_integrity_unlocked())
     }
 
-    fn verify_integrity_unlocked(&self) -> Result<AuditIntegrityReport, AuditError> {
-        let path_str = self.log_path.display().to_string();
-        let file = open_read_file(&self.log_path)?;
-        let reader = BufReader::new(file);
-
-        let mut total_entries = 0;
-        let mut valid_entries = 0;
-        let mut legacy_entries = 0usize;
-        let mut chain_valid = true;
+    fn verify_log_file(
+        file: std::fs::File,
+        path_str: &str,
+        total_entries: &mut usize,
+        valid_entries: &mut usize,
+        legacy_entries: &mut usize,
+        chain_valid: &mut bool,
+        first_invalid: &mut Option<String>,
+    ) -> Result<(), AuditError> {
         let mut expected_prev_hash = "genesis".to_string();
-        let mut first_invalid: Option<String> = None;
-
-        for line in reader.lines() {
+        for line in storage::audit_lines(file) {
             let line = line.map_err(|source| AuditError::Read {
-                path: path_str.clone(),
+                path: path_str.to_owned(),
                 source,
             })?;
-            total_entries += 1;
+            *total_entries += 1;
 
             if let Ok(entry) = serde_json::from_str::<AuditEntry>(&line) {
                 if entry.verify() {
-                    valid_entries += 1;
+                    *valid_entries += 1;
                     if entry.hash_version == HASH_VERSION_LEGACY {
-                        legacy_entries += 1;
+                        *legacy_entries += 1;
                     }
                 } else if first_invalid.is_none() {
-                    first_invalid = Some(entry.id.clone());
+                    *first_invalid = Some(entry.id.clone());
                 }
 
                 if entry.prev_hash != expected_prev_hash {
-                    chain_valid = false;
+                    *chain_valid = false;
                     if first_invalid.is_none() {
-                        first_invalid = Some(entry.id.clone());
+                        *first_invalid = Some(entry.id.clone());
                     }
                 }
 
@@ -659,10 +684,63 @@ impl AuditLogger {
                     expected_prev_hash = hash;
                 }
             } else {
-                chain_valid = false;
+                *chain_valid = false;
                 if first_invalid.is_none() {
-                    first_invalid = Some(format!("line_{total_entries}"));
+                    *first_invalid = Some(format!("line_{}", *total_entries));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_integrity_unlocked(&self) -> Result<AuditIntegrityReport, AuditError> {
+        let path_str = self.log_path.display().to_string();
+        let file = open_read_file(&self.log_path)?;
+
+        let mut total_entries = 0;
+        let mut valid_entries = 0;
+        let mut legacy_entries = 0usize;
+        let mut chain_valid = true;
+        let mut first_invalid: Option<String> = None;
+
+        Self::verify_log_file(
+            file,
+            &path_str,
+            &mut total_entries,
+            &mut valid_entries,
+            &mut legacy_entries,
+            &mut chain_valid,
+            &mut first_invalid,
+        )?;
+
+        // Also verify any retained rotated archives (`audit.jsonl.1..=max_archives`),
+        // each of which starts a fresh chain from `"genesis"` at rotation time.
+        // Keep `total_entries`/`valid_entries` scoped to the active log while
+        // failing `chain_valid` (and thus `is_valid()`) if any rotated archive
+        // has a tampered entry or broken chain.
+        for index in 1..=self.max_archives {
+            let archive_path = rotated_path(&self.log_path, index);
+            match open_read_file(&archive_path) {
+                Ok(archive_file) => {
+                    let archive_str = archive_path.display().to_string();
+                    let mut archive_total = 0;
+                    let mut archive_valid = 0;
+                    Self::verify_log_file(
+                        archive_file,
+                        &archive_str,
+                        &mut archive_total,
+                        &mut archive_valid,
+                        &mut legacy_entries,
+                        &mut chain_valid,
+                        &mut first_invalid,
+                    )?;
+                    if archive_valid != archive_total {
+                        chain_valid = false;
+                    }
+                }
+                Err(AuditError::Open { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
 
@@ -725,3 +803,49 @@ mod completeness_tests;
 mod recovery_diagnostic_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod archive_integrity_tests {
+    use super::*;
+
+    #[test]
+    fn verify_integrity_detects_tampering_in_rotated_archives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("audit.jsonl");
+        let mut logger = AuditLogger::new_in_with_limits(&log_path, 1, 3).expect("logger");
+        logger
+            .log(
+                AuditEventType::PackageInstall,
+                AuditSeverity::Info,
+                "pkg-a",
+                "first entry",
+            )
+            .expect("log 1");
+        logger
+            .log(
+                AuditEventType::PackageInstall,
+                AuditSeverity::Info,
+                "pkg-b",
+                "second entry rotates first",
+            )
+            .expect("log 2");
+
+        let report = logger.verify_integrity().expect("verify intact");
+        assert!(report.is_valid(), "{report:?}");
+        assert_eq!(report.total_entries, 1);
+        assert_eq!(report.valid_entries, 1);
+
+        // Tamper with the rotated archive (`audit.jsonl.1`).
+        let rotated = rotated_path(&log_path, 1);
+        let original = std::fs::read_to_string(&rotated).expect("read rotated");
+        std::fs::write(&rotated, original.replace("pkg-a", "pkg-tampered")).expect("tamper");
+
+        let tampered = logger.verify_integrity().expect("verify tampered");
+        assert!(
+            !tampered.is_valid(),
+            "tampered rotated archive must fail integrity verification"
+        );
+        assert!(!tampered.chain_valid);
+        assert!(tampered.first_invalid_entry.is_some());
+    }
+}

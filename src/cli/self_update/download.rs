@@ -164,8 +164,8 @@ pub(super) fn release_target(
         Distro::Arch if arch == "x86_64" => Some((arch, "linux-arch")),
         Distro::Debian | Distro::Ubuntu => Some((arch, apt_release_target(distro, arch, root)?)),
         Distro::Fedora if arch == "x86_64" => Some((arch, "linux-fedora")),
-        Distro::MacOS => Some(("aarch64", "darwin")),
-        Distro::Arch | Distro::Fedora | Distro::Unknown => None,
+        Distro::MacOS if arch == "aarch64" => Some((arch, "darwin")),
+        Distro::Arch | Distro::Fedora | Distro::MacOS | Distro::Unknown => None,
     }
 }
 
@@ -184,13 +184,6 @@ pub(super) fn release_artifact(version: &Version) -> Result<ReleaseArtifact> {
              download the archive manually from {GITHUB_RELEASES_PAGE}"
         );
     };
-    let host_arch = std::env::consts::ARCH;
-    if host_arch != release_arch {
-        anyhow::bail!(
-            "self-update publishes no {target} artifact for {host_arch}; \
-             download the archive manually from {GITHUB_RELEASES_PAGE}"
-        );
-    }
     Ok(ReleaseArtifact {
         version: version.clone(),
         arch: release_arch,

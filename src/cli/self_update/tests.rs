@@ -4,6 +4,20 @@ use crate::core::env::distro::Distro;
 
 use super::*;
 
+#[test]
+fn update_requires_newer_semver_precedence_unless_forced() {
+    let current = Version::parse("1.2.3+build.2").unwrap();
+    for raw in ["1.2.3", "1.2.3+build.2", "1.2.3+build.3"] {
+        let target = Version::parse(raw).unwrap();
+        assert!(!should_install(&current, &target, false).unwrap());
+        assert!(should_install(&current, &target, true).unwrap());
+    }
+    let older = Version::parse("1.2.3-rc.1").unwrap();
+    assert!(should_install(&current, &older, false).is_err());
+    assert!(should_install(&current, &older, true).unwrap());
+    assert!(should_install(&older, &current, false).unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn apt_release_selection_matches_installer_filesystem_cases() {
@@ -680,7 +694,11 @@ fn release_target_matches_ci_artifact_names() {
     assert_eq!(select(Distro::Debian), Some((linux_arch, "linux-debian")));
     assert_eq!(select(Distro::Ubuntu), Some((linux_arch, "linux-ubuntu")));
     assert_eq!(select(Distro::Fedora), Some((linux_arch, "linux-fedora")));
-    assert_eq!(select(Distro::MacOS), Some(("aarch64", "darwin")));
+    assert_eq!(select(Distro::MacOS), None);
+    assert_eq!(
+        release_target(Distro::MacOS, "aarch64", root.path()),
+        Some(("aarch64", "darwin"))
+    );
     assert_eq!(select(Distro::Unknown), None);
     assert_eq!(release_target(Distro::Arch, "aarch64", root.path()), None);
     assert_eq!(release_target(Distro::Fedora, "aarch64", root.path()), None);
@@ -701,7 +719,13 @@ fn install_binary_stages_replacement_in_destination_directory() {
     #[cfg(unix)]
     let mut previous_reader = std::fs::File::open(&destination).expect("open old binary");
 
-    install_binary_atomically(&source, &destination).expect("install binary");
+    let daemon = source_dir.join("omgd");
+    fs::write(&daemon, b"new daemon").unwrap();
+    install_update_pair(&source, &daemon, &destination).expect("install pair");
+    assert_eq!(
+        fs::read(destination_dir.join("omgd")).unwrap(),
+        b"new daemon"
+    );
 
     assert_eq!(
         std::fs::read(&destination).expect("installed"),
@@ -762,7 +786,7 @@ fn gzip_finalization_rejects_invalid_update_streams() {
     raw.resize(raw.len() + 64 * 1024, 0);
     let valid = gzip_bytes(&raw);
     let control = tempfile::tempdir().expect("control directory");
-    extract_update_binary(&valid, control.path(), "update.tar.gz")
+    extract_update_binaries(&valid, control.path(), "update.tar.gz")
         .expect("valid gzip stages the update");
     assert_eq!(fs::read(control.path().join("omg")).expect("cli"), b"cli");
     assert_eq!(
@@ -787,7 +811,7 @@ fn gzip_finalization_rejects_invalid_update_streams() {
     ] {
         let stage = tempfile::tempdir().expect("private stage");
         assert!(
-            extract_update_binary(&bytes, stage.path(), "update.tar.gz").is_err(),
+            extract_update_binaries(&bytes, stage.path(), "update.tar.gz").is_err(),
             "invalid update gzip {name} must be rejected"
         );
     }
@@ -814,7 +838,7 @@ fn retarget_first_entry(raw: &mut [u8], name: &[u8]) {
 fn update_extraction_stages_daemon_from_same_archive() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let bytes = update_test_archive(&[("omg", b"new cli"), ("omgd", b"new daemon")]);
-    extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
+    extract_update_binaries(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
         .expect("extract pair");
     assert_eq!(
         fs::read(tmp.path().join("omgd")).expect("daemon staged"),
@@ -832,6 +856,21 @@ fn update_pair_requires_both_binaries_before_installation() {
         let bytes = update_test_archive(&entries);
         assert!(extract_update_pair(&bytes, tmp.path(), "release.tar.gz").is_err());
     }
+}
+
+#[test]
+fn update_pair_rejects_a_daemon_left_over_from_another_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = tmp.path().join("omgd");
+    fs::write(&daemon, b"stale").unwrap();
+    let bytes = update_test_archive(&[("omg", b"new cli")]);
+    let error = extract_update_pair(&bytes, tmp.path(), "release.tar.gz").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("did not contain an 'omgd' binary")
+    );
+    assert_eq!(fs::read(daemon).unwrap(), b"stale");
 }
 
 #[test]
@@ -893,7 +932,7 @@ fn update_pair_rejects_daemon_link_and_directory_entries() {
             .expect("entry");
         let bytes = gzip_bytes(&builder.into_inner().expect("tar"));
         let tmp = tempfile::tempdir().expect("temp dir");
-        assert!(extract_update_binary(&bytes, tmp.path(), "release.tar.gz").is_err());
+        assert!(extract_update_binaries(&bytes, tmp.path(), "release.tar.gz").is_err());
     }
 }
 
@@ -954,6 +993,25 @@ fn update_pair_staging_failure_preserves_both_installed_files() {
 
 #[test]
 #[cfg(unix)]
+fn daemon_replacement_failure_leaves_cli_inode_intact() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_tmp, cli, daemon, destination) = pair_fixture(true);
+    let original = fs::metadata(&destination).unwrap();
+    let result = install_update_pair_with(&cli, &daemon, &destination, |staged, path| {
+        persist_update_binary(staged, path)?;
+        anyhow::bail!("injected daemon sync failure")
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::metadata(&destination).unwrap().ino(), original.ino());
+    assert_eq!(
+        fs::read(destination.with_file_name("omgd")).unwrap(),
+        b"old daemon"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn update_pair_restores_both_after_second_replace_or_sync_failure() {
     for old_daemon in [true, false] {
         for fail_after_rename in [true, false] {
@@ -1008,13 +1066,31 @@ fn update_pair_rejects_concurrent_updater_and_symlink_destination() {
 }
 
 #[test]
+fn update_extraction_rejects_a_short_binary_inside_valid_gzip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = update_test_tar(&[("omg", b"full payload")]);
+    let bytes = gzip_bytes(&raw[..512 + 4]);
+    assert!(extract_update_binaries(&bytes, tmp.path(), "release.tar.gz").is_err());
+}
+
+#[test]
+fn update_extraction_preserves_an_existing_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("omg");
+    fs::write(&path, b"original").unwrap();
+    let bytes = update_test_archive(&[("omg", b"replacement")]);
+    assert!(extract_update_binaries(&bytes, tmp.path(), "release.tar.gz").is_err());
+    assert_eq!(fs::read(path).unwrap(), b"original");
+}
+
+#[test]
 fn update_extraction_finds_wrapped_ci_layout() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let bytes = update_test_archive(&[("omg-v1.2.3-x86_64-linux-arch/omg", b"#!/bin/sh\n")]);
-    let found = extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
+    let found = extract_update_binaries(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
         .expect("extraction must succeed");
     let expected = tmp.path().join("omg-v1.2.3-x86_64-linux-arch/omg");
-    assert_eq!(found, Some(expected.clone()));
+    assert_eq!(found, (Some(expected.clone()), None));
     assert_eq!(std::fs::read(&expected).expect("binary"), b"#!/bin/sh\n");
 }
 
@@ -1022,10 +1098,10 @@ fn update_extraction_finds_wrapped_ci_layout() {
 fn update_extraction_finds_flat_layout_fallback() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let bytes = update_test_archive(&[("omg", b"#!/bin/sh\n")]);
-    let found = extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
+    let found = extract_update_binaries(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
         .expect("extraction must succeed");
     let expected = tmp.path().join("omg");
-    assert_eq!(found, Some(expected.clone()));
+    assert_eq!(found, (Some(expected.clone()), None));
     assert_eq!(std::fs::read(&expected).expect("binary"), b"#!/bin/sh\n");
 }
 
@@ -1034,9 +1110,9 @@ fn update_extraction_returns_none_when_archive_has_no_binary() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let bytes = update_test_archive(&[("omg-v1.2.3-x86_64-linux-arch/README", b"docs")]);
     assert_eq!(
-        extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz",)
+        extract_update_binaries(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz",)
             .expect("extraction must succeed"),
-        None
+        (None, None)
     );
 }
 
@@ -1046,7 +1122,7 @@ fn update_extraction_refuses_traversal_entry() {
     let mut raw = update_test_tar(&[("omg-v1.2.3-x86_64-linux-arch/omg", b"pwned")]);
     retarget_first_entry(&mut raw, b"omg-v1.2.3-x86_64-linux-arch/../../evil");
     let bytes = gzip_bytes(&raw);
-    extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
+    extract_update_binaries(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
         .expect_err("traversal entry must fail closed");
     assert!(!tmp.path().join("evil").exists());
 }
@@ -1073,7 +1149,7 @@ fn update_extraction_refuses_symlink_binary() {
     encoder.write_all(&raw).expect("gzip tar");
     let bytes = encoder.finish().expect("finish gzip");
     let tmp = tempfile::tempdir().expect("temp dir");
-    extract_update_binary(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
+    extract_update_binaries(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
         .expect_err("symlink binary must fail closed");
 }
 

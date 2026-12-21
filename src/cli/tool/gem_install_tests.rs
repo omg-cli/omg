@@ -1,10 +1,11 @@
 use super::*;
 use crate::core::security::vulnerability::{VulnerabilityScanner, gem_admission_fixture};
-use std::{fs, sync::Arc};
+use std::{fs, os::unix::fs::MetadataExt, sync::Arc};
 
 fn verdict(name: &str, rejected: bool) -> serde_json::Value {
     let mut result = serde_json::json!({
         "package":{"ecosystem":"RubyGems","name":name,"version":"1.0"},
+        "source":{"mode":"local_index","evaluated_at":jiff::Timestamp::now()},
         "status":"no_match","policy_verdict":"allow","findings":[],"gaps":[]
     });
     if rejected {
@@ -68,14 +69,20 @@ esac
     );
     replies.await??;
     let root = verdict("fixture", false);
+    let clean_root = response(std::slice::from_ref(&root));
     let clean = response(&[root.clone(), verdict("dep", false)]);
+    let blocked_dep = response(&[root, verdict("dep", true)]);
     let (scanner, server) = gem_admission_fixture(vec![
         response(&[verdict("fixture", true)]),
-        response(std::slice::from_ref(&root)),
-        response(&[root.clone(), verdict("dep", true)]),
-        response(std::slice::from_ref(&root)),
+        clean_root.clone(),
+        blocked_dep.clone(),
+        clean_root.clone(),
         clean.clone(),
+        clean.clone(),
+        // Replacement passes resolution but loses admission after staging.
+        clean_root,
         clean,
+        blocked_dep,
     ])
     .await?;
     let source = Arc::new(scanner);
@@ -96,6 +103,13 @@ esac
         assert!(!bin.join("fixture").exists() && !tools.join("gem/fixture").exists());
     }
     run().await?;
+    let published = fs::metadata(bin.join("fixture"))?;
+    let error = run().await.unwrap_err().to_string();
+    assert!(
+        error.contains("dep@1.0") && error.contains("MAL-fixture"),
+        "{error}"
+    );
+    assert_eq!(fs::metadata(bin.join("fixture"))?.ino(), published.ino());
     server.await??;
     assert!(super::super::installed_tool_names_in(&tools)?.contains(&"fixture".to_string()));
     assert_eq!(

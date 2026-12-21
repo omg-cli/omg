@@ -79,6 +79,7 @@ fn inventory(
     let mut packages = BTreeMap::new();
     let mut checksums = BTreeMap::new();
     let mut gaps = Vec::new();
+    let mut has_root = false;
     for item in lock.package {
         ensure!(crate_name(&item.name), "Invalid Cargo lock crate identity");
         let parsed = semver::Version::parse(&item.version)?;
@@ -87,6 +88,7 @@ fn inventory(
             "Cargo lock version is not exact"
         );
         let selected = item.name == root && item.version == version && item.source.is_none();
+        has_root |= selected;
         let known = selected || item.source.as_deref().is_some_and(public_source);
         if !known {
             gaps.push(format!(
@@ -130,10 +132,7 @@ fn inventory(
             "Cargo lock contains ambiguous duplicate coordinates"
         );
     }
-    ensure!(
-        packages.contains_key(&(root.into(), version.into())),
-        "Cargo lock omits the selected crate"
-    );
+    ensure!(has_root, "Cargo lock omits the selected local crate");
     Ok((packages.into_values().collect(), checksums, gaps))
 }
 
@@ -299,13 +298,13 @@ fn verify_extracted_archive(
     name: &str,
     version: &str,
     work: &Path,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let private = tempfile::Builder::new()
         .prefix("verified-crate-")
         .tempdir_in(work)?;
     let prefix = format!("{name}-{version}");
     let expected = extract_verified_archive(archive, checksum, private.path(), &prefix, work)?;
-    let mut found = false;
+    let mut found = None;
     for index in fs::read_dir(cache.join("registry/src"))? {
         let index = index?;
         ensure!(
@@ -315,18 +314,17 @@ fn verify_extracted_archive(
         let path = index.path().join(&prefix);
         if path.try_exists()? {
             ensure!(
-                !found && fs::symlink_metadata(&path)?.is_dir(),
+                found.is_none() && fs::symlink_metadata(&path)?.is_dir(),
                 "Cargo extracted source is ambiguous or redirected"
             );
             ensure!(
                 source_files(&path, true)? == expected,
                 "Cargo extracted dependency differs from its checksum-bound archive"
             );
-            found = true;
+            found = Some(path.join("Cargo.toml").canonicalize()?);
         }
     }
-    ensure!(found, "Cargo dependency has no verified extracted source");
-    Ok(())
+    found.context("Cargo dependency has no verified extracted source")
 }
 
 fn reject_config(source: &Path) -> Result<()> {
@@ -476,9 +474,12 @@ pub(crate) fn install_reviewed(
         .args(["fetch", "--locked", "--manifest-path"])
         .arg(project.join("Cargo.toml"));
     artifacts::run(fetch, "Cargo locked source download", false)?;
+    let root_manifest = project.join("Cargo.toml").canonicalize()?;
+    let mut manifests = BTreeMap::from([((name, version), root_manifest)]);
     for ((name, version), checksum) in &checksums {
         let archive = checked_cache_archive(&cache, name, version, checksum)?;
-        verify_extracted_archive(&cache, &archive, checksum, name, version, work)?;
+        let manifest = verify_extracted_archive(&cache, &archive, checksum, name, version, work)?;
+        manifests.insert((name.as_str(), version.as_str()), manifest);
     }
     let metadata: serde_json::Value = serde_json::from_slice(&resolved)?;
     let resolved_packages = metadata["packages"]
@@ -493,6 +494,8 @@ pub(crate) fn install_reviewed(
         .iter()
         .map(|package| (package.name.as_str(), package.version.as_str()))
         .collect::<BTreeSet<_>>();
+    let mut resolved_root = false;
+    let root = (name, version);
     for package in resolved_packages {
         let name = package["name"]
             .as_str()
@@ -514,8 +517,16 @@ pub(crate) fn install_reviewed(
             manifest.starts_with(&owned),
             "Cargo local dependency escapes the isolated frozen source tree"
         );
+        if let Some(expected) = manifests.get(&(name, version)) {
+            ensure!(
+                expected == &manifest,
+                "Cargo resolved {name} {version} outside its verified crate"
+            );
+        }
+        resolved_root |= (name, version) == root;
         reject_config(manifest.parent().context("Cargo manifest has no parent")?)?;
     }
+    ensure!(resolved_root, "Cargo metadata omitted the selected crate");
     let mut inputs = vec![
         project.clone(),
         cache.join("registry/src"),
@@ -724,6 +735,25 @@ printf '{}'
     }
 
     #[test]
+    fn cargo_lock_cannot_substitute_a_remote_dependency_for_the_unpacked_root() {
+        for source in [
+            "registry+https://github.com/rust-lang/crates.io-index",
+            "git+https://example.invalid/tool#abcd",
+        ] {
+            let lock = format!(
+                "[[package]]\nname='tool'\nversion='1.0.0'\nsource='{source}'\nchecksum='{}'\n",
+                "a".repeat(64)
+            );
+            let error = inventory(lock.as_bytes(), "tool", "1.0.0")
+                .expect_err("the selected crate must be the unpacked local package");
+            assert!(
+                error.to_string().contains("selected local crate"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn cargo_lock_binds_full_registry_coordinates_and_preserves_unknown_sources() -> Result<()> {
         let lock = format!(
             "[[package]]\nname='tool'\nversion='1.0.0'\n[[package]]\nname='dependency'\nversion='2.3.4'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\n[[package]]\nname='private-dependency'\nversion='3.0.0'\nsource='git+https://example.invalid/project#abcd'\n",
@@ -794,7 +824,10 @@ printf '{}'
         extract_verified_archive(&archive, &digest, &source, "tool-1.0.0", owner.path())?;
         fs::write(source.join(".cargo-ok"), b"local Cargo extraction marker")?;
         fs::write(source.join(".cargo-checksum.json"), b"{}")?;
-        verify_extracted_archive(&cache, &archive, &digest, "tool", "1.0.0", owner.path())?;
+        assert_eq!(
+            verify_extracted_archive(&cache, &archive, &digest, "tool", "1.0.0", owner.path())?,
+            source.join("Cargo.toml").canonicalize()?
+        );
         fs::write(source.join("src/main.rs"), b"fn main() { panic!(); }\n")?;
         assert!(
             verify_extracted_archive(&cache, &archive, &digest, "tool", "1.0.0", owner.path())
@@ -874,10 +907,18 @@ printf '{}'
             return Ok(());
         }
         nix::unistd::setsid()?;
-        for generated in [false, true] {
+        for (generated, redirected) in [(false, false), (true, false), (false, true)] {
             let script = fixtures::CARGO
                 .replace("fetch) ;;", "fetch) mkdir -p \"$CARGO_HOME/git\"; printf 'controlled cache data' > \"$CARGO_HOME/git/fixture\" ;;")
                 .replace("*) printf '{\"packages\":[", "*) cp \"$fixture/resolved.lock\" \"$(dirname \"$manifest\")/Cargo.lock\"; printf '{\"packages\":[");
+            let script = if redirected {
+                script.replace(
+                    "%s/registry/src/public/fixture-dependency-2.3.4/Cargo.toml",
+                    "%s/registry/src/public/fixture-tool-1.0.0/Cargo.toml",
+                )
+            } else {
+                script
+            };
             let (owner, data, stage) = fixtures::fixture("rust", "cargo", &script)?;
             let dependency = fixtures::crate_archive(
                 &data,
@@ -923,6 +964,13 @@ printf '{}'
                 source.clone(),
                 &crate::runtimes::security::RuntimeSecurity::fixture(),
             );
+            if redirected {
+                let error = result.err().context("Accepted redirected Cargo source")?;
+                assert!(error.to_string().contains("outside its verified crate"));
+                assert!(!data.join("MATERIALIZED").exists());
+                assert!(source.seen.lock().unwrap().is_empty());
+                continue;
+            }
             if generated {
                 let error = result
                     .err()
@@ -938,7 +986,18 @@ printf '{}'
                 capability.verify(&stage)?;
                 assert!(data.join("MATERIALIZED").is_dir());
             }
-            assert_eq!(source.seen.lock().unwrap().len(), 2);
+            let seen = source.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            for (name, version) in [("fixture-tool", "1.0.0"), ("fixture-dependency", "2.3.4")] {
+                assert!(
+                    seen.iter().any(|package| {
+                        package.origin == SecurityOrigin::CargoRegistry
+                            && package.name == name
+                            && package.version == version
+                    }),
+                    "missing crates.io assessment for {name}@{version}"
+                );
+            }
             assert_eq!(
                 fs::read(destination.join("bin/fixture-tool"))?,
                 b"previous reviewed tool"

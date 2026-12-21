@@ -2154,6 +2154,11 @@ class FreshAdmissionFixture(unittest.TestCase):
             'server-error': lambda r: r['cases'][0].update(server_errors=['failure']),
             'early-fetch': lambda r: r['cases'][0]['requests'][0].update(prompt_seen=False),
             'missing-fetch': lambda r: r['cases'][0].update(requests=[]),
+            'numeric-prompt': lambda r: r['cases'][0]['requests'][0].update(prompt_seen=1),
+            'preexisting-package': lambda r: r['cases'][0]['database_before'].update(
+                {'omg-fresh-archive-1-1/desc': 'c' * 64}),
+            'preexisting-payload': lambda r: r['cases'][0]['payload_before'].update(
+                r['cases'][0]['payload_after']),
             'wrong-committed-bytes': lambda r: r['cases'][0]['payload_after'].update(
                 {'usr/share/omg-fresh-archive.txt': 'c' * 64}),
         }

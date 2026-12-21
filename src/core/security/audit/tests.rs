@@ -879,7 +879,7 @@ fn concurrent_writers_keep_the_integrity_chain_valid() {
 
     let file_len = std::fs::metadata(&log_path).unwrap().len();
     assert!(
-        file_len > u64::try_from(MAX_AUDIT_ENTRY_BYTES + 2).unwrap_or(u64::MAX),
+        file_len > u64::try_from(MAX_AUDIT_ENTRY_BYTES + 3).unwrap_or(u64::MAX),
         "concurrent fixture must exceed the audit tail window: {file_len}"
     );
 
@@ -892,6 +892,86 @@ fn concurrent_writers_keep_the_integrity_chain_valid() {
         report.is_valid(),
         "chain broke under concurrency: {report:?}"
     );
+}
+
+#[test]
+fn full_audit_reads_enforce_entry_limit_before_the_tail() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("audit.jsonl");
+    let logger = AuditLogger::new_in(&path)?;
+    for extra in [0, 1] {
+        let mut log = serde_json::to_vec(&historical_entry())?;
+        log.resize(MAX_AUDIT_ENTRY_BYTES + extra, b' ');
+        log.extend_from_slice(b"\r\n");
+        log.extend_from_slice(HISTORICAL.as_bytes());
+        std::fs::write(&path, log)?;
+        if extra == 0 {
+            assert!(!logger.get_recent(1)?.is_empty());
+            logger.verify_integrity()?;
+        } else {
+            for result in [
+                logger.get_recent(1).map(drop),
+                logger.verify_integrity().map(drop),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(AuditError::Read { source, .. }) if source.kind() == io::ErrorKind::InvalidData
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_tail_rejects_hidden_history_and_oversized_entries() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("audit.jsonl");
+    let entry = historical_entry();
+    let mut line = serde_json::to_vec(&entry)?;
+    line.resize(MAX_AUDIT_ENTRY_BYTES, b' ');
+    let mut log = HISTORICAL.as_bytes().to_vec();
+    log.extend_from_slice(&line);
+    log.extend_from_slice(b"\r\n");
+    std::fs::write(&path, &log)?;
+    assert_eq!(Some(get_last_hash(&path)?), entry.hash);
+
+    line.push(b' ');
+    log.extend(std::iter::repeat_n(b'\n', MAX_AUDIT_ENTRY_BYTES + 3));
+    for invalid in [line, log] {
+        std::fs::write(&path, invalid)?;
+        assert!(matches!(
+            get_last_hash(&path),
+            Err(AuditError::Read { source, .. }) if source.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_archives_preserve_non_utf8_names() -> anyhow::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory
+        .path()
+        .join(OsStr::from_bytes(b"audit-\xff.jsonl"));
+    assert_eq!(
+        rotated_path(&path, 1),
+        directory
+            .path()
+            .join(OsStr::from_bytes(b"audit-\xff.jsonl.1"))
+    );
+    std::fs::write(&path, b"corrupt")?;
+    let quarantine = storage::quarantine_corrupt_audit_log(&path)?;
+    let name = quarantine
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("missing filename"))?;
+    assert!(name.as_bytes().starts_with(b"audit-\xff.jsonl.corrupt-"));
+    assert_eq!(std::fs::read(quarantine)?, b"corrupt");
+    Ok(())
 }
 
 #[cfg(unix)]

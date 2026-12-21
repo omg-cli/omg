@@ -32,10 +32,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::common::{
-    GithubAsset, GithubRelease, activate_version_with_linked_binary, begin_staged_install,
-    clear_dir_contents, complete_staged_install, download_with_progress, fetch_github_releases,
-    is_valid_version_dir, normalize_version, parse_sha256_digest, print_installed, print_using,
-    remove_file_best_effort, replace_staged_install, uninstall_version, validate_download_filename,
+    GithubAsset, GithubRelease, activate_version_with_linked_binary_with_lease, begin_download,
+    begin_staged_install, clear_dir_contents, complete_staged_install, download_with_progress,
+    fetch_github_releases, host_arch_tag, is_valid_version_dir, make_staged_executable,
+    normalize_version, parse_sha256_digest, pathdiff_relative, print_installed, print_using,
+    read_os_release_map, remove_file_best_effort, replace_staged_install, uninstall_version,
+    validate_download_filename,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -97,69 +99,68 @@ fn ensure_linux() -> Result<()> {
 /// (Debian publishes x86_64 only, so ARM Debian hosts fail later with a
 /// no-asset error naming the channel).
 fn host_arch_suffix() -> Result<&'static str> {
-    match std::env::consts::ARCH {
-        "x86_64" => Ok(""),
-        "aarch64" => Ok("_arm64"),
-        arch => anyhow::bail!("Unsupported architecture for PHP: {arch}"),
-    }
+    host_arch_tag("PHP", "", "_arm64")
 }
 
-/// Map `/etc/os-release` identity to a php-builder distro token.
+/// Map `os-release(5)` identity to a php-builder distro token.
 ///
-/// Ubuntu uses its own `VERSION_ID` (a bare major from derivatives maps to
-/// the matching LTS); Debian maps by major; anything else takes the latest
-/// LTS and relies on the post-install smoke test to reject incompatible
-/// builds.
-fn map_os_release(distro_id: &str, version_id: &str, id_like: &str) -> &'static str {
-    let family = match distro_id {
-        "ubuntu" | "debian" => distro_id,
-        _ => {
-            let likes: Vec<&str> = id_like.split_whitespace().collect();
-            if likes.contains(&"ubuntu") {
-                "ubuntu"
-            } else if likes.contains(&"debian") {
-                "debian"
-            } else {
-                "ubuntu"
-            }
-        }
-    };
-    match family {
+/// Exact Ubuntu/Debian hosts map by `VERSION_ID`. Ubuntu derivatives (such as
+/// Linux Mint 22, which is based on Ubuntu 24.04 Noble) use `UBUNTU_CODENAME`
+/// instead of blindly combining the derivative's own `VERSION_ID` with
+/// `ID_LIKE=ubuntu`. Anything else falls back to the latest LTS and relies on
+/// the post-install smoke test to reject incompatible builds.
+fn map_os_release(
+    distro_id: &str,
+    version_id: &str,
+    id_like: &str,
+    ubuntu_codename: &str,
+) -> &'static str {
+    match distro_id {
+        "ubuntu" => match version_id {
+            "22.04" => "ubuntu22.04",
+            "24.04" => "ubuntu24.04",
+            "26.04" => "ubuntu26.04",
+            _ => FALLBACK_DISTRO,
+        },
         "debian" => match version_id.split('.').next().unwrap_or("") {
             "11" => "debian11",
             "12" => "debian12",
             "13" => "debian13",
             _ => FALLBACK_DISTRO,
         },
-        _ => match version_id {
-            "22.04" => "ubuntu22.04",
-            "24.04" => "ubuntu24.04",
-            "26.04" => "ubuntu26.04",
-            _ => match version_id.split('.').next().unwrap_or("") {
-                "22" => "ubuntu22.04",
-                "24" => "ubuntu24.04",
-                "26" => "ubuntu26.04",
-                _ => FALLBACK_DISTRO,
-            },
-        },
+        _ => {
+            if !ubuntu_codename.is_empty() {
+                return match ubuntu_codename.to_ascii_lowercase().as_str() {
+                    "jammy" => "ubuntu22.04",
+                    "noble" => "ubuntu24.04",
+                    "resolute" => "ubuntu26.04",
+                    _ => FALLBACK_DISTRO,
+                };
+            }
+            let likes: Vec<&str> = id_like.split_whitespace().collect();
+            if likes.contains(&"debian") && !likes.contains(&"ubuntu") {
+                match version_id.split('.').next().unwrap_or("") {
+                    "11" => "debian11",
+                    "12" => "debian12",
+                    "13" => "debian13",
+                    _ => FALLBACK_DISTRO,
+                }
+            } else {
+                FALLBACK_DISTRO
+            }
+        }
     }
 }
 
-/// Parse one `ID=`/`VERSION_ID=`/`ID_LIKE=` field out of os-release content.
-fn os_release_field(content: &str, key: &str) -> String {
-    content
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .find(|(name, _)| name.trim() == key)
-        .map(|(_, value)| value.trim().trim_matches('"').to_string())
-        .unwrap_or_default()
-}
+#[cfg(test)]
+use super::common::os_release_field;
 
-/// Detect the php-builder distro token for this host.
+/// Detect the php-builder distro token for this host per `os-release(5)`
+/// (`/etc/os-release` with `/usr/lib/os-release` fallback).
 fn php_distro() -> Result<String> {
-    if let Ok(pinned) = std::env::var(DISTRO_OVERRIDE_ENV) {
-        let pinned = pinned.trim().to_string();
-        if !pinned.is_empty() {
+    match std::env::var(DISTRO_OVERRIDE_ENV) {
+        Ok(pinned) if !pinned.trim().is_empty() => {
+            let pinned = pinned.trim().to_string();
             if !KNOWN_DISTROS.contains(&pinned.as_str()) {
                 anyhow::bail!(
                     "{DISTRO_OVERRIDE_ENV}={pinned:?} is not a php-builder distro build; expected one of: {}",
@@ -168,12 +169,17 @@ fn php_distro() -> Result<String> {
             }
             return Ok(pinned);
         }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{DISTRO_OVERRIDE_ENV} must be valid UTF-8");
+        }
+        _ => {}
     }
-    let content = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let fields = read_os_release_map().unwrap_or_default();
     Ok(map_os_release(
-        &os_release_field(&content, "ID"),
-        &os_release_field(&content, "VERSION_ID"),
-        &os_release_field(&content, "ID_LIKE"),
+        fields.get("ID").map_or("", String::as_str),
+        fields.get("VERSION_ID").map_or("", String::as_str),
+        fields.get("ID_LIKE").map_or("", String::as_str),
+        fields.get("UBUNTU_CODENAME").map_or("", String::as_str),
     )
     .to_string())
 }
@@ -206,20 +212,10 @@ fn parse_channel_versions(releases: Vec<GithubRelease>) -> Vec<PhpVersion> {
     versions
 }
 
-/// Numeric dotted-version comparison; non-numeric components compare as zero
-/// so a malformed tag can never panic sorting.
-fn version_parts(version: &str) -> Vec<u64> {
-    version
-        .split('.')
-        .map(|part| part.parse().unwrap_or(0))
-        .collect()
-}
-
 /// Sort newest-first for `list_available` and `latest` resolution.
 fn sort_versions_desc(versions: &mut [PhpVersion]) {
     versions.sort_by(|left, right| {
-        version_parts(&right.version)
-            .cmp(&version_parts(&left.version))
+        super::common::version_cmp(&right.version, &left.version)
             .then_with(|| left.version.cmp(&right.version))
     });
 }
@@ -312,13 +308,20 @@ fn link_staged_php(staging: &Path, found: &Path) -> Result<PathBuf> {
             bin_dir.display()
         )
     })?;
-    if link.exists() || link.is_symlink() {
-        anyhow::bail!(
-            "Refusing to overwrite unexpected staging path: {}",
-            link.display()
-        );
+    match fs::symlink_metadata(&link) {
+        Ok(_) => {
+            anyhow::bail!(
+                "Refusing to overwrite unexpected staging path: {}",
+                link.display()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect staging path: {}", link.display()));
+        }
     }
-    let target = pathdiff_relative(found, &bin_dir);
+    let target = pathdiff_relative(&bin_dir, found)?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).with_context(|| {
         format!(
@@ -332,30 +335,6 @@ fn link_staged_php(staging: &Path, found: &Path) -> Result<PathBuf> {
         anyhow::bail!("PHP installs are unsupported on this platform");
     }
     Ok(link)
-}
-
-/// Relative path from `base` to `target` for an internal staging symlink.
-fn pathdiff_relative(target: &Path, base: &Path) -> PathBuf {
-    let mut target = target.components().peekable();
-    let mut base = base.components().peekable();
-    // Skip the shared prefix.
-    loop {
-        match (target.peek(), base.peek()) {
-            (Some(a), Some(b)) if a == b => {
-                target.next();
-                base.next();
-            }
-            _ => break,
-        }
-    }
-    let mut relative = PathBuf::new();
-    for _ in base {
-        relative.push("..");
-    }
-    for component in target {
-        relative.push(component.as_os_str());
-    }
-    relative
 }
 
 impl PhpManager {
@@ -379,38 +358,6 @@ impl PhpManager {
         .await
         .context("Failed to fetch PHP releases from GitHub")?;
         Ok(parse_channel_versions(releases))
-    }
-
-    /// Resolve `latest` and partial requests (`8`) against the upstream
-    /// channel list. Exact channels pass through so the installed fast path
-    /// and the existing not-found UX are preserved.
-    pub async fn resolve_alias(&self, alias: &str) -> Result<String> {
-        let alias = normalize_version(alias);
-        if alias == "latest" {
-            let versions = self.list_available().await?;
-            versions
-                .into_iter()
-                .find(|version| !version.prerelease)
-                .map(|version| version.version)
-                .context("No PHP versions found upstream")
-        } else {
-            Ok(alias)
-        }
-    }
-
-    /// Resolve a partial version against the upstream channel list.
-    /// Excludes prerelease channels consistently with `resolve_alias("latest")`.
-    async fn resolve_requested_version(&self, version: &str) -> Result<String> {
-        if !super::common::is_partial_version(version) {
-            return Ok(version.to_owned());
-        }
-        let available = self.list_available().await?;
-        let names: Vec<String> = available
-            .iter()
-            .filter(|version| !version.prerelease)
-            .map(|version| version.version.clone())
-            .collect();
-        Ok(super::resolve_version_request(&names, version))
     }
 
     /// Fetch the rolling release for one resolved channel.
@@ -437,17 +384,66 @@ impl PhpManager {
     /// Install PHP from a php-builder prebuilt tarball.
     pub async fn install(&self, version: &str) -> Result<()> {
         ensure_linux()?;
-        let version = self.resolve_alias(version).await?;
-        let version = self.resolve_requested_version(&version).await?;
+        let version = normalize_version(version);
+        // Resolve `latest` or partial requests in a single fetch and retain the
+        // matched release so we do not re-fetch the releases list.
+        let (version, matched_release) = if version == "latest"
+            || (!is_channel_tag(&version) && super::common::is_partial_version(&version))
+        {
+            let releases = fetch_github_releases(
+                self.client,
+                PHP_BUILDER_RELEASES_URL,
+                LIST_PER_PAGE,
+                LIST_MAX_PAGES,
+                |_| false,
+            )
+            .await
+            .context("Failed to fetch PHP releases from GitHub")?;
+            let mut channels: Vec<PhpVersion> = releases
+                .iter()
+                .filter(|release| is_channel_tag(&release.tag_name) && !release.prerelease)
+                .map(|release| PhpVersion {
+                    version: release.tag_name.clone(),
+                    prerelease: release.prerelease,
+                })
+                .collect();
+            sort_versions_desc(&mut channels);
+            let resolved = if version == "latest" {
+                channels
+                    .first()
+                    .map(|entry| entry.version.clone())
+                    .context("No PHP versions found upstream")?
+            } else {
+                let names: Vec<String> = channels.into_iter().map(|entry| entry.version).collect();
+                super::resolve_version_request(&names, &version)
+            };
+            let matched = releases
+                .into_iter()
+                .find(|release| release.tag_name == resolved);
+            (resolved, matched)
+        } else {
+            (version, None)
+        };
         crate::core::security::validate_runtime_version(&version)?;
         let version_dir = self.versions_dir.join(&version);
 
-        if version_dir.exists() {
-            anyhow::ensure!(
-                is_valid_version_dir(&version_dir),
-                "Refusing to replace an invalid PHP channel directory: {}",
-                version_dir.display()
-            );
+        match fs::symlink_metadata(&version_dir) {
+            Ok(_) => {
+                anyhow::ensure!(
+                    is_valid_version_dir(&version_dir),
+                    "Refusing to replace an invalid PHP channel directory: {}",
+                    version_dir.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to inspect PHP channel directory: {}",
+                        version_dir.display()
+                    )
+                });
+            }
         }
 
         println!(
@@ -458,7 +454,10 @@ impl PhpManager {
 
         let distro = php_distro()?;
         let arch_suffix = host_arch_suffix()?;
-        let release = self.release_for_version(&version).await?;
+        let release = match matched_release {
+            Some(release) => release,
+            None => self.release_for_version(&version).await?,
+        };
         let asset = select_asset(&release.assets, &version, &distro, arch_suffix).with_context(|| {
             format!(
                 "No installable PHP {version} asset for distro {distro} on {} (php-builder publishes Debian/Ubuntu builds only); try OMG_PHP_DISTRO=<distro>",
@@ -470,14 +469,16 @@ impl PhpManager {
             .browser_download_url
             .clone()
             .with_context(|| format!("PHP vendor asset has no download URL: {}", asset.name))?;
+        super::common::ensure_github_asset_url(
+            &url,
+            "shivammathur/php-builder",
+            &release.tag_name,
+            &asset.name,
+        )?;
         let checksum = checksum_for_asset(asset)?;
 
-        fs::create_dir_all(&self.versions_dir)?;
-
         println!("{} Downloading {}...", style::informative("→"), asset.name);
-        let downloads = tempfile::Builder::new()
-            .prefix(".download-")
-            .tempdir_in(&self.versions_dir)?;
+        let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&asset.name);
         download_with_progress(self.client, &url, &download_path, &checksum).await?;
 
@@ -536,6 +537,7 @@ impl PhpManager {
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
         super::common::require_internal_runtime_binary(
             &self.versions_dir.join(&version),
             Path::new("bin/php"),
@@ -546,7 +548,12 @@ impl PhpManager {
             super::security::ReviewMode::FreshAttended,
         )?;
         admission.verify(&self.versions_dir.join(&version))?;
-        activate_version_with_linked_binary(&self.versions_dir, &version, Path::new("bin/php"))?;
+        activate_version_with_linked_binary_with_lease(
+            &self.versions_dir,
+            &version,
+            Path::new("bin/php"),
+            &lease,
+        )?;
         print_using("PHP", &version, &self.versions_dir.join("current/bin"));
         Ok(())
     }
@@ -558,7 +565,6 @@ impl PhpManager {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 super::common::impl_runtime_common!(PhpManager);
 
 /// Smoke-test the installed runtime: the interpreter must start and report
@@ -577,8 +583,6 @@ async fn smoke_php(version_dir: &Path) -> Result<()> {
     .await?;
     Ok(())
 }
-
-use super::common::make_staged_executable;
 
 #[cfg(test)]
 mod tests {
@@ -634,11 +638,6 @@ mod tests {
             "assets":[{"name":filename,"browser_download_url":format!("https://github.com{path}"),"digest":format!("sha256:{}",hex::encode(Sha256::digest(&archive)))}]
         }])).unwrap();
         super::super::test_https::fixed_public_routes(&[
-            (
-                "api.github.com",
-                "/repos/shivammathur/php-builder/releases?per_page=50&page=1",
-                &metadata,
-            ),
             (
                 "api.github.com",
                 "/repos/shivammathur/php-builder/releases?per_page=50&page=1",
@@ -795,19 +794,30 @@ mod tests {
 
     #[test]
     fn os_release_mapping_matches_publisher_distros() {
-        assert_eq!(map_os_release("ubuntu", "24.04", ""), "ubuntu24.04");
-        assert_eq!(map_os_release("ubuntu", "22.04", ""), "ubuntu22.04");
-        assert_eq!(map_os_release("ubuntu", "26.04", ""), "ubuntu26.04");
-        assert_eq!(map_os_release("ubuntu", "25.10", ""), "ubuntu24.04");
-        assert_eq!(map_os_release("debian", "12", ""), "debian12");
-        assert_eq!(map_os_release("debian", "11", ""), "debian11");
-        assert_eq!(map_os_release("debian", "13", ""), "debian13");
-        assert_eq!(map_os_release("debian", "10", ""), "ubuntu24.04");
-        // Derivatives follow ID_LIKE; a bare major still maps to its LTS.
-        assert_eq!(map_os_release("linuxmint", "22", "ubuntu"), "ubuntu22.04");
-        assert_eq!(map_os_release("raspbian", "12", "debian"), "debian12");
-        assert_eq!(map_os_release("fedora", "42", ""), "ubuntu24.04");
-        assert_eq!(map_os_release("", "", ""), "ubuntu24.04");
+        assert_eq!(map_os_release("ubuntu", "24.04", "", ""), "ubuntu24.04");
+        assert_eq!(map_os_release("ubuntu", "22.04", "", ""), "ubuntu22.04");
+        assert_eq!(map_os_release("ubuntu", "26.04", "", ""), "ubuntu26.04");
+        assert_eq!(map_os_release("ubuntu", "25.10", "", ""), "ubuntu24.04");
+        assert_eq!(map_os_release("debian", "12", "", ""), "debian12");
+        assert_eq!(map_os_release("debian", "11", "", ""), "debian11");
+        assert_eq!(map_os_release("debian", "13", "", ""), "debian13");
+        assert_eq!(map_os_release("debian", "10", "", ""), "ubuntu24.04");
+        // Linux Mint 22 is Ubuntu 24.04 (noble), not 22.04; derivatives map via UBUNTU_CODENAME.
+        assert_eq!(
+            map_os_release("linuxmint", "22", "ubuntu", "noble"),
+            "ubuntu24.04"
+        );
+        assert_eq!(
+            map_os_release("linuxmint", "21", "ubuntu", "jammy"),
+            "ubuntu22.04"
+        );
+        assert_eq!(
+            map_os_release("linuxmint", "22", "ubuntu", ""),
+            "ubuntu24.04"
+        );
+        assert_eq!(map_os_release("raspbian", "12", "debian", ""), "debian12");
+        assert_eq!(map_os_release("fedora", "42", "", ""), "ubuntu24.04");
+        assert_eq!(map_os_release("", "", "", ""), "ubuntu24.04");
     }
 
     #[test]
@@ -833,6 +843,10 @@ mod tests {
     fn versions_sort_newest_first_numerically() {
         let mut versions = vec![
             PhpVersion {
+                version: "8.18446744073709551616".to_string(),
+                prerelease: false,
+            },
+            PhpVersion {
                 version: "7.4".to_string(),
                 prerelease: false,
             },
@@ -854,7 +868,10 @@ mod tests {
             .iter()
             .map(|version| version.version.as_str())
             .collect();
-        assert_eq!(names, vec!["8.6", "8.5", "7.4", "5.6"]);
+        assert_eq!(
+            names,
+            ["8.18446744073709551616", "8.6", "8.5", "7.4", "5.6"]
+        );
     }
 
     /// The staged sysroot layout unwraps one level (`usr/bin/php8.5` becomes
@@ -909,7 +926,7 @@ mod tests {
         let base = Path::new("/staging/bin");
         let target = Path::new("/staging/usr/bin/php8.5");
         assert_eq!(
-            pathdiff_relative(target, base),
+            pathdiff_relative(base, target).expect("relative path"),
             PathBuf::from("../usr/bin/php8.5")
         );
     }
@@ -1014,5 +1031,36 @@ mod tests {
         fs::create_dir_all(&sub).expect("create bin");
         std::os::unix::fs::symlink(&real, sub.join("php")).expect("create symlink");
         assert_eq!(find_php_binary(dir.path(), "8.5"), Some(real));
+    }
+
+    #[test]
+    fn php_asset_url_pins_php_builder_repo_and_rejects_substitution() {
+        assert!(
+            crate::runtimes::common::ensure_github_asset_url(
+                "https://github.com/shivammathur/php-builder/releases/download/8.4/php-8.4-ubuntu24.04-x86_64.tar.xz",
+                "shivammathur/php-builder",
+                "8.4",
+                "php-8.4-ubuntu24.04-x86_64.tar.xz",
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::runtimes::common::ensure_github_asset_url(
+                "https://github.com/shivammathur/php-builder/releases/download/8.4%2B1/php-8.4-ubuntu24.04-x86_64.tar.xz",
+                "shivammathur/php-builder",
+                "8.4+1",
+                "php-8.4-ubuntu24.04-x86_64.tar.xz",
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::runtimes::common::ensure_github_asset_url(
+                "https://github.com/attacker/php-builder/releases/download/8.4/php-8.4-ubuntu24.04-x86_64.tar.xz",
+                "shivammathur/php-builder",
+                "8.4",
+                "php-8.4-ubuntu24.04-x86_64.tar.xz",
+            )
+            .is_err()
+        );
     }
 }

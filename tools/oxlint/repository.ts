@@ -104,13 +104,27 @@ export default definePlugin({
 
             if (
               callee.type === "MemberExpression" &&
-              !callee.computed &&
               callee.object.type === "Identifier" &&
-              (callee.object.name === "test" || callee.object.name === "it" || callee.object.name === "describe") &&
-              callee.property.type === "Identifier" &&
-              (callee.property.name === "skip" || callee.property.name === "todo")
+              (callee.object.name === "test" || callee.object.name === "it" || callee.object.name === "describe")
             ) {
-              context.report({ node: callee, messageId: "skip" });
+              const { property } = callee;
+
+              const method = callee.computed && property.type === "Literal"
+                ? property.value
+                : !callee.computed && property.type === "Identifier" ? property.name : undefined;
+
+              const condition = node.arguments[0];
+
+              if (
+                method === "skip" ||
+                method === "todo" ||
+                (condition?.type === "Literal" && (
+                  (method === "skipIf" && condition.value === true) ||
+                  (method === "if" && condition.value === false)
+                ))
+              ) {
+                context.report({ node: callee, messageId: "skip" });
+              }
             }
           },
         };

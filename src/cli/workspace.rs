@@ -129,7 +129,7 @@ pub fn init(name: &str) -> Result<()> {
     println!(
         "{} Initializing workspace '{}'\n",
         style::header("OMG"),
-        name
+        style::sanitize_terminal_text(name)
     );
 
     let workspace = Workspace {
@@ -153,9 +153,6 @@ pub fn add(path: &str, name: Option<&str>) -> Result<()> {
     let mut workspace = Workspace::load()?;
 
     let project_path = PathBuf::from(path);
-    if !project_path.exists() {
-        anyhow::bail!("Project path does not exist: {path}");
-    }
 
     // Determine project name
     let project_name = name
@@ -168,7 +165,7 @@ pub fn add(path: &str, name: Option<&str>) -> Result<()> {
     }
 
     // Detect project type and commands
-    let commands = detect_project_commands(&project_path);
+    let commands = detect_project_commands(&project_path)?;
 
     let project = WorkspaceProject {
         path: path.to_string(),
@@ -180,8 +177,10 @@ pub fn add(path: &str, name: Option<&str>) -> Result<()> {
     workspace.save()?;
 
     println!(
-        "{} Added project '{project_name}' ({path})",
-        style::success("✓")
+        "{} Added project '{}' ({})",
+        style::success("✓"),
+        style::sanitize_terminal_text(&project_name),
+        style::sanitize_terminal_text(path)
     );
 
     Ok(())
@@ -202,7 +201,11 @@ pub fn remove(project: &str) -> Result<()> {
 
     workspace.save()?;
 
-    println!("{} Removed project '{project}'", style::success("✓"));
+    println!(
+        "{} Removed project '{}'",
+        style::success("✓"),
+        style::sanitize_terminal_text(project)
+    );
 
     Ok(())
 }
@@ -211,7 +214,11 @@ pub fn remove(project: &str) -> Result<()> {
 pub fn list() -> Result<()> {
     let workspace = Workspace::load()?;
 
-    println!("{} Workspace: {}\n", style::header("OMG"), workspace.name);
+    println!(
+        "{} Workspace: {}\n",
+        style::header("OMG"),
+        style::sanitize_terminal_text(&workspace.name)
+    );
 
     if workspace.projects.is_empty() {
         println!("  {}", style::dim("No projects in workspace"));
@@ -227,23 +234,28 @@ pub fn list() -> Result<()> {
             let deps = if project.depends_on.is_empty() {
                 String::new()
             } else {
-                format!(" (depends on: {})", project.depends_on.join(", "))
+                let safe_deps: Vec<String> = project
+                    .depends_on
+                    .iter()
+                    .map(|d| style::sanitize_terminal_text(d))
+                    .collect();
+                format!(" (depends on: {})", safe_deps.join(", "))
             };
 
             println!(
                 "  {}. {} → {}{}",
                 i + 1,
-                style::package(name),
-                style::dim(&project.path),
+                style::package(&style::sanitize_terminal_text(name)),
+                style::dim(&style::sanitize_terminal_text(&project.path)),
                 style::dim(&deps)
             );
 
             // Show available commands
             if !project.commands.is_empty() {
-                let cmds: Vec<&str> = project
+                let cmds: Vec<String> = project
                     .commands
                     .keys()
-                    .map(std::string::String::as_str)
+                    .map(|k| style::sanitize_terminal_text(k))
                     .collect();
                 println!("     {} {}", style::dim("commands:"), cmds.join(", "));
             }
@@ -263,14 +275,13 @@ pub async fn run(
     let workspace = Workspace::load()?;
 
     println!(
-        "{} Running '{command}' across workspace...\n",
-        style::header("OMG")
+        "{} Running '{}' across workspace...\n",
+        style::header("OMG"),
+        style::sanitize_terminal_text(command)
     );
 
-    // Get sorted projects
     let sorted = workspace.sorted_projects()?;
 
-    // Filter projects if requested
     let projects: Vec<&str> = sorted
         .iter()
         .filter(|name| filter.is_none_or(|f| name.contains(f)))
@@ -283,14 +294,10 @@ pub async fn run(
     }
 
     if parallel {
-        // Run in parallel using tokio
-        run_parallel(&workspace, &projects, command, args).await?;
+        run_parallel(&workspace, &projects, command, args).await
     } else {
-        // Run sequentially
-        run_sequential(&workspace, &projects, command, args)?;
+        run_sequential(&workspace, &projects, command, args)
     }
-
-    Ok(())
 }
 
 /// Print the outcome summary and fail loudly when anything failed.
@@ -323,7 +330,6 @@ fn run_sequential(
 ) -> Result<()> {
     let mut success = 0;
     let mut failed = 0;
-    let selected: HashSet<&str> = projects.iter().copied().collect();
     let mut failed_projects = HashSet::new();
 
     for name in dependency_levels(workspace, projects)?
@@ -331,19 +337,20 @@ fn run_sequential(
         .flatten()
     {
         if let Some(project) = workspace.projects.get(&name) {
-            if dependency_failed(project, &selected, &failed_projects) {
+            let safe_name = style::sanitize_terminal_text(&name);
+            if dependency_failed(project, &failed_projects) {
                 println!(
                     "{} {} skipped because a dependency failed",
                     style::error("✗"),
-                    style::package(&name)
+                    style::package(&safe_name)
                 );
                 failed_projects.insert(name);
                 failed += 1;
                 continue;
             }
-            println!("{} {}", style::arrow("→"), style::package(&name));
+            println!("{} {}", style::arrow("→"), style::package(&safe_name));
 
-            let result = run_project_command(&project.path, project, command, args);
+            let result = run_project_command(project, command, args);
 
             match result {
                 Ok(()) => {
@@ -351,7 +358,11 @@ fn run_sequential(
                     success += 1;
                 }
                 Err(e) => {
-                    println!("  {} {e}", style::error("✗"));
+                    println!(
+                        "  {} {}",
+                        style::error("✗"),
+                        style::sanitize_terminal_text(&e.to_string())
+                    );
                     failed_projects.insert(name);
                     failed += 1;
                 }
@@ -363,15 +374,11 @@ fn run_sequential(
     print_summary(command, success, failed)
 }
 
-fn dependency_failed(
-    project: &WorkspaceProject,
-    selected: &HashSet<&str>,
-    failed: &HashSet<String>,
-) -> bool {
+fn dependency_failed(project: &WorkspaceProject, failed: &HashSet<String>) -> bool {
     project
         .depends_on
         .iter()
-        .any(|dependency| selected.contains(dependency.as_str()) && failed.contains(dependency))
+        .any(|dependency| failed.contains(dependency))
 }
 
 fn dependency_levels(workspace: &Workspace, projects: &[&str]) -> Result<Vec<Vec<String>>> {
@@ -412,7 +419,6 @@ async fn run_parallel(
     use tokio::task;
 
     let levels = dependency_levels(workspace, projects)?;
-    let selected: HashSet<&str> = projects.iter().copied().collect();
     let mut failed_projects = HashSet::new();
     let mut success = 0;
     let mut failed = 0;
@@ -421,11 +427,11 @@ async fn run_parallel(
         let mut handles = Vec::new();
         for name in level {
             let project = &workspace.projects[&name];
-            if dependency_failed(project, &selected, &failed_projects) {
+            if dependency_failed(project, &failed_projects) {
                 println!(
                     "{} {} {}",
                     style::error("✗"),
-                    style::package(&name),
+                    style::package(&style::sanitize_terminal_text(&name)),
                     style::dim("skipped because a dependency failed")
                 );
                 failed_projects.insert(name);
@@ -436,28 +442,33 @@ async fn run_parallel(
             let project = project.clone();
             let command = command.to_string();
             let args = args.to_vec();
-            let project_name = name.clone();
             handles.push(task::spawn_blocking(move || {
-                let result = run_project_command(&project.path, &project, &command, &args);
-                (project_name, result)
+                let result = run_project_command(&project, &command, &args);
+                (name, result)
             }));
         }
 
         // Wait for the complete dependency level before starting dependents.
         for handle in handles {
             let (name, result) = handle.await?;
+            let safe_name = style::sanitize_terminal_text(&name);
             match result {
                 Ok(()) => {
                     println!(
                         "{} {} {}",
                         style::success("✓"),
-                        style::package(&name),
+                        style::package(&safe_name),
                         style::dim("completed")
                     );
                     success += 1;
                 }
                 Err(error) => {
-                    println!("{} {} {error}", style::error("✗"), style::package(&name));
+                    println!(
+                        "{} {} {}",
+                        style::error("✗"),
+                        style::package(&safe_name),
+                        style::sanitize_terminal_text(&error.to_string())
+                    );
                     failed_projects.insert(name);
                     failed += 1;
                 }
@@ -468,17 +479,9 @@ async fn run_parallel(
     print_summary(command, success, failed)
 }
 
-fn run_project_command(
-    path: &str,
-    project: &WorkspaceProject,
-    command: &str,
-    args: &[String],
-) -> Result<()> {
-    // Check for custom command first
+fn run_project_command(project: &WorkspaceProject, command: &str, args: &[String]) -> Result<()> {
+    let path = &project.path;
     if let Some(custom_cmd) = project.commands.get(command) {
-        // Repo-defined shell: ask before running it in an attended
-        // terminal. Automation without a terminal keeps working, and the
-        // command is always echoed so logs show what ran.
         println!(
             "  {} Running repo-defined command: {}",
             style::arrow("→"),
@@ -528,10 +531,8 @@ fn run_project_command(
         return Ok(());
     }
 
-    // Try to detect and run via omg run
-    let mut cmd = std::process::Command::new(sibling_omg());
-    cmd.arg("run").arg(command);
-    cmd.args(args);
+    let mut cmd = sibling_omg()?;
+    append_run_args(&mut cmd, command, args);
     cmd.current_dir(path);
 
     let status = cmd
@@ -548,10 +549,20 @@ fn run_project_command(
     Ok(())
 }
 
-/// Resolve the `omg` binary next to the running executable, falling back to
-/// PATH lookup. A PATH-shadowed `omg` must not run with workspace privileges.
-fn sibling_omg() -> std::ffi::OsString {
-    crate::core::paths::sibling_binary("omg").map_or_else(|| "omg".into(), PathBuf::into_os_string)
+fn append_run_args(cmd: &mut std::process::Command, task: &str, args: &[String]) {
+    cmd.arg("run").arg(task);
+    if !args.is_empty() {
+        cmd.arg("--").args(args);
+    }
+}
+
+/// A project-controlled PATH entry could shadow the running CLI.
+fn sibling_omg() -> Result<std::process::Command> {
+    crate::core::paths::sibling_binary("omg")
+        .map(std::process::Command::new)
+        .context(
+            "Could not locate sibling omg binary, refusing PATH fallback for workspace commands",
+        )
 }
 
 /// Text rendered from project-controlled strings in the consent UI.
@@ -572,20 +583,8 @@ fn consent_prompt(command: &str, path: &str) -> String {
     )
 }
 
-/// Command that runs `omg env check` for one workspace project.
-///
-/// Read-only workspace commands must resolve the CLI through the binary
-/// installed next to the running executable: a PATH-resolved `omg` can be
-/// shadowed by project-controlled directories (repo `bin/`, node_modules,
-/// cargo wrappers), which would hand arbitrary project code a trusted
-/// context.
 fn env_check_command(project_path: &Path) -> Result<std::process::Command> {
-    let binary = crate::core::paths::sibling_binary("omg").ok_or_else(|| {
-        anyhow::anyhow!(
-            "Could not locate the omg binary next to the running executable; \n             refusing PATH fallback for workspace commands"
-        )
-    })?;
-    let mut command = std::process::Command::new(binary);
+    let mut command = sibling_omg()?;
     command.args(["env", "check"]).current_dir(project_path);
     Ok(command)
 }
@@ -597,7 +596,7 @@ pub fn diff(branch: &str) -> Result<()> {
     println!(
         "{} Comparing workspace environments vs {}\n",
         style::header("OMG"),
-        branch
+        style::sanitize_terminal_text(branch)
     );
 
     // Sort names so output order is deterministic despite HashMap iteration
@@ -606,7 +605,11 @@ pub fn diff(branch: &str) -> Result<()> {
 
     for name in names {
         let project = &workspace.projects[name];
-        println!("{} {}", style::arrow("→"), style::package(name));
+        println!(
+            "{} {}",
+            style::arrow("→"),
+            style::package(&style::sanitize_terminal_text(name))
+        );
 
         let lock_path = PathBuf::from(&project.path).join("omg.lock");
         let diff_bytes = git_lockfile_diff(Path::new(&project.path), branch)?;
@@ -732,7 +735,11 @@ pub fn check() -> Result<()> {
 
     for name in names {
         let project = &workspace.projects[name];
-        println!("{} {}", style::arrow("→"), style::package(name));
+        println!(
+            "{} {}",
+            style::arrow("→"),
+            style::package(&style::sanitize_terminal_text(name))
+        );
 
         let result = env_check_command(Path::new(&project.path))
             .and_then(|mut command| command.status().map_err(anyhow::Error::from));
@@ -747,7 +754,11 @@ pub fn check() -> Result<()> {
                 attention_count += 1;
             }
             Err(e) => {
-                println!("  {} {}", style::error("✗"), e);
+                println!(
+                    "  {} {}",
+                    style::error("✗"),
+                    style::sanitize_terminal_text(&e.to_string())
+                );
                 error_count += 1;
             }
         }
@@ -777,7 +788,7 @@ pub fn status() -> Result<()> {
     println!(
         "{} Workspace Status: {}\n",
         style::header("OMG"),
-        workspace.name
+        style::sanitize_terminal_text(&workspace.name)
     );
 
     println!(
@@ -819,7 +830,7 @@ pub fn status() -> Result<()> {
         println!(
             "    {} {} - {}",
             status_icon,
-            style::package(name),
+            style::package(&style::sanitize_terminal_text(name)),
             style::dim(status_text)
         );
     }
@@ -840,7 +851,14 @@ pub fn status() -> Result<()> {
 }
 
 /// Detect project commands based on files present
-fn detect_project_commands(path: &Path) -> HashMap<String, String> {
+fn detect_project_commands(path: &Path) -> Result<HashMap<String, String>> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("Failed to inspect project path: {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "Project path is not a directory: {}",
+        path.display()
+    );
     let mut commands = HashMap::new();
 
     // Node.js (package.json)
@@ -876,12 +894,46 @@ fn detect_project_commands(path: &Path) -> HashMap<String, String> {
         commands.insert("test".to_string(), "make test".to_string());
     }
 
-    commands
+    Ok(commands)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_requires_a_project_directory_even_for_a_manifest() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let manifest = project.path().join("Cargo.toml");
+        fs::write(&manifest, "")?;
+        let error =
+            detect_project_commands(&manifest).expect_err("a file cannot be a working directory");
+        assert!(error.to_string().contains("not a directory"));
+        assert_eq!(
+            detect_project_commands(project.path())?
+                .get("build")
+                .map(String::as_str),
+            Some("cargo build")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delegated_run_preserves_task_flags_and_operands() -> Result<()> {
+        use clap::Parser;
+
+        let mut cmd = std::process::Command::new("omg");
+        let forwarded = ["--watch".to_string(), "two words".to_string()];
+        append_run_args(&mut cmd, "build", &forwarded);
+        let argv = std::iter::once(cmd.get_program()).chain(cmd.get_args());
+        let cli = crate::cli::Cli::try_parse_from(argv)?;
+        let crate::cli::Commands::Run { watch, args, .. } = cli.command else {
+            anyhow::bail!("expected run command");
+        };
+        assert!(!watch);
+        assert_eq!(args, forwarded);
+        Ok(())
+    }
 
     fn project(path: &str, depends_on: &[&str]) -> WorkspaceProject {
         WorkspaceProject {
@@ -995,7 +1047,7 @@ mod tests {
             depends_on: Vec::new(),
             commands,
         };
-        let error = run_project_command(&directory.path().to_string_lossy(), &project, "evil", &[])
+        let error = run_project_command(&project, "evil", &[])
             .expect_err("unattended repo-defined commands must refuse without --yes");
         assert!(error.to_string().contains("Refusing"));
         assert!(!directory.path().join("pwned").exists());
@@ -1014,7 +1066,7 @@ mod tests {
             depends_on: Vec::new(),
             commands,
         };
-        run_project_command(&directory.path().to_string_lossy(), &project, "ok", &[])
+        run_project_command(&project, "ok", &[])
             .expect("explicit --yes must allow unattended repo-defined commands");
     }
 
@@ -1113,6 +1165,8 @@ mod tests {
             }
         }
 
+        let entry = project(&project_dir.path().to_string_lossy(), &[]);
+        let run_error = run_project_command(&entry, "build", &[]);
         let error = env_check_command(project_dir.path())
             .and_then(|mut command| command.status().map_err(anyhow::Error::from));
 
@@ -1124,6 +1178,8 @@ mod tests {
             }
         }
 
+        let run_error = run_error.expect_err("workspace run must also refuse PATH fallback");
+        assert!(run_error.to_string().contains("refusing PATH fallback"));
         let error = error.expect_err("PATH fallback must be refused without a sibling binary");
         assert!(
             error.to_string().contains("refusing PATH fallback"),

@@ -9,11 +9,15 @@ use crate::cli::style;
 
 /// Initialize CI configuration
 pub fn init(provider: &str, advanced: bool) -> Result<()> {
-    // SECURITY: Validate provider
-    let valid_providers = ["github", "gitlab", "circleci"];
-    if !valid_providers.contains(&provider.to_lowercase().as_str()) {
-        anyhow::bail!("Unknown CI provider '{provider}'. Supported: github, gitlab, circleci");
-    }
+    let generate = match provider.to_ascii_lowercase().as_str() {
+        "github" => generate_github_actions,
+        "gitlab" => generate_gitlab_ci,
+        "circleci" => generate_circleci,
+        _ => anyhow::bail!(
+            "Unknown CI provider '{}'. Supported: github, gitlab, circleci",
+            style::sanitize_terminal_text(provider)
+        ),
+    };
 
     let mode_str = if advanced {
         style::maybe_color("advanced", |t| t.magenta().to_string())
@@ -28,14 +32,7 @@ pub fn init(provider: &str, advanced: bool) -> Result<()> {
         mode_str
     );
 
-    match provider.to_lowercase().as_str() {
-        "github" => generate_github_actions(advanced)?,
-        "gitlab" => generate_gitlab_ci(advanced)?,
-        "circleci" => generate_circleci(advanced)?,
-        _ => anyhow::bail!("Unknown CI provider '{provider}'. Supported: github, gitlab, circleci"),
-    }
-
-    Ok(())
+    generate(advanced)
 }
 
 /// Validate environment matches CI expectations
@@ -91,7 +88,7 @@ pub fn cache() -> Result<()> {
     println!();
 
     #[cfg(feature = "arch")]
-    {
+    if crate::core::env::distro::detect_distro() == crate::core::env::distro::Distro::Arch {
         println!("  # Pacman cache (Arch)");
         println!("  /var/cache/pacman/pkg/");
         println!();
@@ -198,9 +195,8 @@ fn ensure_safe_config_parent(path: &std::path::Path) -> Result<()> {
 
 // CI build/test jobs run project-defined OMG tasks. The advanced security job
 // inventories Cargo dependencies, never packages installed on the CI runner.
-fn github_actions_config(advanced: bool) -> &'static str {
-    if advanced {
-        r#"name: CI
+fn github_actions_config(advanced: bool) -> String {
+    let build = r#"name: CI
 
 on: [push, pull_request]
 
@@ -230,7 +226,9 @@ jobs:
         run: omg run build
       - name: Test project
         run: omg run test
-
+"#;
+    let security = if advanced {
+        r#"
   security:
     name: Rust dependency audit and SBOM
     runs-on: ubuntu-latest
@@ -262,42 +260,13 @@ jobs:
           if-no-files-found: error
 "#
     } else {
-        r#"name: CI
-
-on: [push, pull_request]
-
-permissions:
-  contents: read
-
-jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Require GitHub CLI for OMG provenance verification
-        run: |
-          command -v gh >/dev/null || {
-            echo "::error::Install GitHub CLI (gh) to verify OMG release provenance"
-            exit 1
-          }
-      - name: Install verified OMG release
-        run: |
-          curl -fsSLo omg-install.sh https://raw.githubusercontent.com/omg-cli/omg/v__OMG_VERSION__/install.sh
-          OMG_VERSION=v__OMG_VERSION__ OMG_NO_TELEMETRY=1 OMG_SKIP_SHELL=1 bash omg-install.sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Check committed OMG environment
-        run: |
-          if test -f omg.lock; then omg env check; else echo "No omg.lock; skipping environment check"; fi
-      - name: Build project
-        run: omg run build
-      - name: Test project
-        run: omg run test
-"#
-    }
+        ""
+    };
+    [build, security].concat()
 }
 
 fn generate_github_actions(advanced: bool) -> Result<()> {
-    write_config_file(".github/workflows/ci.yml", github_actions_config(advanced))?;
+    write_config_file(".github/workflows/ci.yml", &github_actions_config(advanced))?;
     println!();
     println!(
         "  {}",
@@ -309,16 +278,24 @@ fn generate_github_actions(advanced: bool) -> Result<()> {
     Ok(())
 }
 
-fn gitlab_ci_config(advanced: bool) -> &'static str {
-    if advanced {
-        r#"# Provision a runner or image from a verified OMG release before using this template.
+fn gitlab_ci_config(advanced: bool) -> String {
+    let header = r"# Provision a runner or image from a verified OMG release before using this template.
 # This preflight checks executable health, not release provenance.
-# Advanced security also requires Cargo.toml and a committed Cargo.lock.
+";
+    let stages = if advanced {
+        r"# Advanced security also requires Cargo.toml and a committed Cargo.lock.
 stages:
   - build
   - test
   - security
-
+"
+    } else {
+        r"stages:
+  - build
+  - test
+"
+    };
+    let jobs = r#"
 default:
   before_script:
     - |
@@ -339,7 +316,9 @@ test:
   stage: test
   script:
     - omg run test
-
+"#;
+    let security = if advanced {
+        r#"
 security:
   stage: security
   image: rust:latest
@@ -363,43 +342,17 @@ security:
       - security-sboms/
 "#
     } else {
-        r#"# Provision a runner or image from a verified OMG release before using this template.
-# This preflight checks executable health, not release provenance.
-stages:
-  - build
-  - test
-
-default:
-  before_script:
-    - |
-      if ! command -v omg >/dev/null 2>&1; then
-        echo "OMG is missing. Configure a runner/image with a verified OMG release; install with gh attestation verification." >&2
-        exit 1
-      fi
-      omg --version >/dev/null || { echo "OMG is present but cannot execute" >&2; exit 1; }
-    - |
-      if test -f omg.lock; then omg env check; else echo "No omg.lock; skipping environment check"; fi
-
-build:
-  stage: build
-  script:
-    - omg run build
-
-test:
-  stage: test
-  script:
-    - omg run test
-"#
-    }
+        ""
+    };
+    [header, stages, jobs, security].concat()
 }
 
 fn generate_gitlab_ci(advanced: bool) -> Result<()> {
-    write_config_file(".gitlab-ci.yml", gitlab_ci_config(advanced))
+    write_config_file(".gitlab-ci.yml", &gitlab_ci_config(advanced))
 }
 
-fn circleci_config(advanced: bool) -> &'static str {
-    if advanced {
-        r#"version: 2.1
+fn circleci_config(advanced: bool) -> String {
+    let build = r#"version: 2.1
 
 jobs:
   build-and-test:
@@ -425,7 +378,9 @@ jobs:
           command: |
             omg run build
             omg run test
-
+"#;
+    let security = if advanced {
+        r#"
   security:
     docker:
       - image: cimg/rust:1.97.1
@@ -453,51 +408,27 @@ jobs:
             git diff --exit-code -- Cargo.lock
       - store_artifacts:
           path: security-sboms/
-
-workflows:
-  build-and-test:
-    jobs:
-      - build-and-test
-      - security
 "#
     } else {
-        r#"version: 2.1
-
-jobs:
-  build-and-test:
-    docker:
-      # Replace this with an image built from a verified OMG release.
-      - image: cimg/base:stable
-    steps:
-      - checkout
-      - run:
-          name: Require working OMG on this runner
-          command: |
-            if ! command -v omg >/dev/null 2>&1; then
-              echo "OMG is missing. Use an image with a verified OMG release; install with gh attestation verification." >&2
-              exit 1
-            fi
-            omg --version >/dev/null || { echo "OMG is present but cannot execute" >&2; exit 1; }
-      - run:
-          name: Check committed OMG environment
-          command: |
-            if test -f omg.lock; then omg env check; else echo "No omg.lock; skipping environment check"; fi
-      - run:
-          name: Build and test project
-          command: |
-            omg run build
-            omg run test
-
+        ""
+    };
+    let workflow = r"
 workflows:
   build-and-test:
     jobs:
       - build-and-test
-"#
-    }
+";
+    let audit_job = if advanced {
+        r"      - security
+"
+    } else {
+        ""
+    };
+    [build, security, workflow, audit_job].concat()
 }
 
 fn generate_circleci(advanced: bool) -> Result<()> {
-    write_config_file(".circleci/config.yml", circleci_config(advanced))
+    write_config_file(".circleci/config.yml", &circleci_config(advanced))
 }
 #[cfg(test)]
 mod tests {
@@ -529,7 +460,7 @@ mod tests {
             assert!(config.contains("omg run test"));
             assert!(config.contains("if test -f omg.lock; then omg env check"));
             if provider == "github" {
-                let rendered = render_ci_config(config);
+                let rendered = render_ci_config(&config);
                 let pinned_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
                 assert!(rendered.contains(&format!(
                     "https://raw.githubusercontent.com/omg-cli/omg/{pinned_tag}/install.sh"

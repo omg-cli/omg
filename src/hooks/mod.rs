@@ -23,15 +23,14 @@ use self::detect::{
 };
 #[cfg(test)]
 use self::resolve::{
-    bun_version_bin_path, dotnet_version_bin_path, node_version_bin_path, normalize_version_req,
-    nvm_node_bin, resolve_installed_version_req, resolve_node_bin_path, resolve_nvm_alias,
-    selected_runtime_paths_in, validated_runtime_bin_dir,
+    flat_version_bin_path, node_version_bin_path, nvm_node_bin, resolve_installed_version_req,
+    resolve_node_bin_path, resolve_nvm_alias, selected_runtime_paths_in, validated_runtime_bin_dir,
 };
 use self::templates::{BASH_HOOK, FISH_HOOK, ZSH_HOOK, fish_single_quoted};
 
 pub use self::detect::{detect_versions, get_active_versions};
 pub use self::resolve::build_path_additions;
-pub(crate) use self::resolve::selected_runtime_paths;
+pub(crate) use self::resolve::{normalize_version_req, selected_runtime_paths};
 pub(crate) use self::templates::posix_single_quoted;
 
 /// Print the shell hook script to be added to shell rc file
@@ -61,13 +60,43 @@ pub fn print_hook(shell: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lines the shell integration owns inside rc files. `remove_hook` deletes
-/// exactly these (plus the `# OMG Package Manager` marker) and nothing else.
-fn hook_lines(shell: &str) -> Vec<String> {
+fn hook_line(shell: &str) -> String {
     match shell.to_lowercase().as_str() {
-        "fish" => vec!["omg hook fish | source".to_string()],
-        other => vec![format!("eval \"$(omg hook {other})\"")],
+        "fish" => "omg hook fish | source".to_string(),
+        other => format!("eval \"$(omg hook {other})\""),
     }
+}
+
+fn without_hook(content: &str, shell: &str) -> String {
+    let hook = hook_line(shell);
+    let mut kept: Vec<&str> = Vec::new();
+    for line in content.split_inclusive('\n') {
+        if line.trim() != hook {
+            kept.push(line);
+            continue;
+        }
+        // Only remove daemon startup when it belongs to the block written by omg init.
+        match kept.as_slice() {
+            [.., header, comment, command]
+                if header.trim() == "# OMG shell integration"
+                    && comment.trim()
+                        == "# Start OMG daemon if not running (for 22x faster searches)"
+                    && command.trim() == "omg daemon >/dev/null 2>&1 &" =>
+            {
+                kept.truncate(kept.len() - 3);
+            }
+            [.., header]
+                if matches!(
+                    header.trim(),
+                    "# OMG shell integration" | "# OMG Package Manager"
+                ) =>
+            {
+                kept.pop();
+            }
+            _ => {}
+        }
+    }
+    kept.concat()
 }
 
 fn rc_file_for_shell(shell: &str) -> Result<PathBuf> {
@@ -106,15 +135,8 @@ pub fn remove_hook(shell: &str) -> Result<bool> {
     );
     let content = fs::read_to_string(&rc)
         .with_context(|| format!("Failed to read shell config {}", rc.display()))?;
-    let owned = hook_lines(shell);
-    let kept: Vec<&str> = content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            trimmed != "# OMG Package Manager" && !owned.iter().any(|own| own == trimmed)
-        })
-        .collect();
-    if kept.len() == content.lines().count() {
+    let rewritten = without_hook(&content, shell);
+    if rewritten == content {
         return Ok(false);
     }
     let backup = rc.with_file_name(format!(
@@ -125,10 +147,6 @@ pub fn remove_hook(shell: &str) -> Result<bool> {
     ));
     crate::core::safe_ops::atomic_write_file_sync(&backup, content.as_bytes())
         .with_context(|| format!("Failed to back up {} to {}", rc.display(), backup.display()))?;
-    let mut rewritten = kept.join("\n");
-    if content.ends_with('\n') {
-        rewritten.push('\n');
-    }
     crate::core::safe_ops::atomic_write_file_sync(&rc, rewritten)
         .with_context(|| format!("Failed to rewrite {}", rc.display()))?;
     Ok(true)

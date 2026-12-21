@@ -1,5 +1,6 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -24,6 +25,14 @@ test("remaining-ledger page binds exact current blobs, holds ambiguity and pause
             path.join(directory, "src/value.rs"),
             "pub fn value()->u32 {1}\n#[cfg(test)] mod tests { #[test] fn checks_value(){ assert!(value()>0); } }\n",
         );
+
+        for (const file of ["one.rs", "two.rs"]) {
+            await writeFile(
+                path.join(directory, "src", file),
+                "#[test] fn shared_name() {}\n",
+            );
+        }
+
         git("add", ".");
         const tree = git("write-tree");
 
@@ -42,6 +51,16 @@ test("remaining-ledger page binds exact current blobs, holds ambiguity and pause
             { cwd: directory, encoding: "utf8" },
         ).trim();
 
+        const sourcePath = "src/value.rs";
+        const blobSha = git("rev-parse", `${sha}:${sourcePath}`);
+
+        const content = execFileSync("git", ["cat-file", "blob", blobSha], {
+            cwd: directory,
+            encoding: "utf8",
+        });
+
+        await writeFile(path.join(directory, sourcePath), "// local edit\n");
+
         const manifest = {
             version: 1,
             qualification: "Historical names only; no execution credit.",
@@ -56,7 +75,13 @@ test("remaining-ledger page binds exact current blobs, holds ambiguity and pause
                     cohort: "global-unjoined",
                     state: "pending",
                 },
-                { id: "native::case", cohort: "paused", state: "held" },
+                { id: "native::case", cohort: "paused", state: "pending" },
+                { id: "one::shared_name", state: "pending" },
+                {
+                    id: "other::case",
+                    state: "held",
+                    holdReason: "manual-review",
+                },
             ],
         };
 
@@ -69,7 +94,21 @@ test("remaining-ledger page binds exact current blobs, holds ambiguity and pause
         });
 
         assert.equal(first.rows[0].status, "selected");
-        assert.equal(first.rows[0].task.target, "lib");
+        assert.deepEqual(first.partition, { selected: 1, held: 0 });
+        assert.deepEqual(first.rows[0].task, {
+            target: "lib",
+            path: sourcePath,
+            testName: "value::tests::checks_value",
+            originalBlobSha: blobSha,
+        });
+        assert.deepEqual(first.rows[0].request.source.sourceFiles, [
+            { path: sourcePath, blobSha, content },
+        ]);
+        assert.deepEqual(first.rows[0].sourceIdentity, {
+            path: sourcePath,
+            blobSha,
+            sha256: createHash("sha256").update(content).digest("hex"),
+        });
         assert.equal(first.rows[0].request.source.changedPaths.length, 0);
         assert.equal(first.rows[0].request.source.diff, "");
         assert.equal(first.executionCredit, 0);
@@ -79,14 +118,34 @@ test("remaining-ledger page binds exact current blobs, holds ambiguity and pause
             sha,
             manifest,
             cursor: 1,
-            pageSize: 2,
+            pageSize: 4,
             directory,
             inventoryDigest: first.inventoryDigest,
         });
 
-        assert.equal(second.rows[0].status, "held");
-        assert.equal(second.rows[1].status, "held");
+        assert.deepEqual(second.partition, { selected: 0, held: 4 });
+        assert.deepEqual(
+            second.rows.map(({ id, status, reason }) => [id, status, reason]),
+            [
+                [
+                    "missing::tests::absent",
+                    "held",
+                    "exact-test-source-not-found",
+                ],
+                ["native::case", "held", "historically-paused-native-scope"],
+                [
+                    "one::shared_name",
+                    "held",
+                    "ambiguous-or-unsupported-test-source",
+                ],
+                ["other::case", "held", "manual-review"],
+            ],
+        );
         assert.equal(second.nextCursor, null);
+        await assert.rejects(
+            collectTestAuditPage({ sha, manifest, cursor: 1, directory }),
+            /cursor is invalid/,
+        );
         await assert.rejects(
             collectTestAuditPage({
                 sha,

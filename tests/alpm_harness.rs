@@ -72,10 +72,12 @@ impl AlpmHarness {
 
     #[allow(dead_code)]
     pub fn alpm(&self) -> Result<Alpm> {
-        let alpm = Alpm::new(
+        let mut alpm = Alpm::new(
             self.root_path.to_str().unwrap(),
             self.db_path.to_str().unwrap(),
         )?;
+        let cache = self.root_path.join("var/cache/pacman/pkg");
+        alpm.set_cachedirs(std::iter::once(cache.to_str().unwrap()))?;
         Ok(alpm)
     }
 
@@ -84,12 +86,31 @@ impl AlpmHarness {
     }
 
     pub fn add_sync_pkgs(&self, db_name: &str, pkgs: &[HarnessPkg]) -> Result<()> {
+        self.write_sync_db(db_name, pkgs, false)
+    }
+
+    /// Cache a placeholder payload for transaction preparation. It lacks the
+    /// metadata needed for a real package commit.
+    pub fn add_installable_sync_pkg(&self, db_name: &str, pkg: &HarnessPkg) -> Result<()> {
+        self.write_sync_db(db_name, std::slice::from_ref(pkg), true)
+    }
+
+    fn write_sync_db(&self, db_name: &str, pkgs: &[HarnessPkg], cache_payload: bool) -> Result<()> {
+        let parts = pkgs
+            .iter()
+            .flat_map(|p| [p.name.as_str(), p.version.as_str()]);
+        for part in std::iter::once(db_name).chain(parts) {
+            anyhow::ensure!(
+                Path::new(part).file_name() == Some(std::ffi::OsStr::new(part)),
+                "invalid fixture path component: {part:?}"
+            );
+        }
         let db_path = self.db_path.join("sync").join(format!("{}.db", db_name));
         anyhow::ensure!(
             !db_path.exists(),
             "Sync database '{db_name}' already exists; add all of its packages in one call"
         );
-        let file = File::create(&db_path)?;
+        let file = File::create_new(&db_path)?;
         let encoder = GzEncoder::new(file, Compression::default());
         let mut builder = Builder::new(encoder);
 
@@ -107,7 +128,19 @@ impl AlpmHarness {
             dir_header.set_cksum();
             builder.append(&dir_header, &mut std::io::empty())?;
 
-            let filename = format!("{}-{}-x86_64.pkg.tar.zst", pkg.name, pkg.version);
+            let (filename, csize, isize) = if cache_payload {
+                let filename = format!("{}-{}-x86_64.pkg.tar.gz", pkg.name, pkg.version);
+                let path = self.root_path.join("var/cache/pacman/pkg").join(&filename);
+                let (compressed, installed) =
+                    write_placeholder_package(&path, &pkg.name, &pkg.version)?;
+                (filename, compressed, installed)
+            } else {
+                (
+                    format!("{}-{}-x86_64.pkg.tar.zst", pkg.name, pkg.version),
+                    1,
+                    1,
+                )
+            };
             let package_desc = if pkg.desc.starts_with('%') {
                 pkg.desc.clone()
             } else {
@@ -119,7 +152,7 @@ impl AlpmHarness {
                 "%PACKAGER%\nFixture Maintainer <fixture@example.invalid>\n\n"
             };
             let desc = format!(
-                "%FILENAME%\n{filename}\n\n%CSIZE%\n1\n\n%ISIZE%\n1\n\n{packager}{package_desc}"
+                "%FILENAME%\n{filename}\n\n%CSIZE%\n{csize}\n\n%ISIZE%\n{isize}\n\n{packager}{package_desc}"
             );
             let mut file_header = Header::new_gnu();
             file_header.set_path(format!("{}desc", pkg_dir))?;
@@ -144,63 +177,18 @@ impl AlpmHarness {
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
-
-    /// Add a sync package backed by a placeholder payload in the harness
-    /// cache, with `%CSIZE%` and `%ISIZE%` matching that payload. Both this and
-    /// [`Self::add_sync_pkg`] support transaction preparation; use this form
-    /// when a test also depends on a cached package artifact or realistic sizes.
-    /// Commit still needs a configured sync server, which the harness does not
-    /// provide.
-    pub fn add_installable_sync_pkg(&self, db_name: &str, pkg: &HarnessPkg) -> Result<()> {
-        let filename = format!("{}-{}-x86_64.pkg.tar.gz", pkg.name, pkg.version);
-        let pkg_path = self.root_path.join("var/cache/pacman/pkg").join(&filename);
-        let csize = write_placeholder_package(&pkg_path, &pkg.name, &pkg.version)?;
-        let isize_ = csize + 4096;
-
-        let desc = format!(
-            "%FILENAME%\n{filename}\n\n%NAME%\n{}\n\n%VERSION%\n{}\n\n%DESC%\n{}\n\n%ARCH%\nx86_64\n\n%PACKAGER%\nFixture Maintainer <fixture@example.invalid>\n\n%CSIZE%\n{csize}\n\n%ISIZE%\n{isize_}\n\n",
-            pkg.name, pkg.version, pkg.desc
-        );
-
-        let db_file = self.db_path.join("sync").join(format!("{db_name}.db"));
-        let file = File::create(db_file)?;
-        let mut encoder = GzEncoder::new(file, Compression::default());
-        {
-            let mut builder = Builder::new(&mut encoder);
-            let dir = format!("{}-{}/", pkg.name, pkg.version);
-            let mut header = Header::new_gnu();
-            header.set_path(&dir)?;
-            header.set_size(0);
-            header.set_entry_type(EntryType::Directory);
-            header.set_mode(0o755);
-            header.set_mtime(0);
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_cksum();
-            builder.append(&header, &mut std::io::empty())?;
-
-            let mut header = Header::new_gnu();
-            header.set_path(format!("{dir}desc"))?;
-            header.set_size(desc.len() as u64);
-            header.set_entry_type(EntryType::Regular);
-            header.set_mode(0o644);
-            header.set_mtime(0);
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_cksum();
-            builder.append(&header, desc.as_bytes())?;
-            builder.finish()?;
-        }
-        encoder.finish()?;
-        Ok(())
-    }
 }
 
 /// Write a minimal gzip-compressed tar with one placeholder binary and return
-/// its compressed size on disk.
-fn write_placeholder_package(path: &Path, name: &str, version: &str) -> std::io::Result<u64> {
-    let file = File::create(path)?;
+/// its compressed and installed sizes in bytes.
+fn write_placeholder_package(
+    path: &Path,
+    name: &str,
+    version: &str,
+) -> std::io::Result<(u64, u64)> {
+    let file = File::create_new(path)?;
     let mut encoder = GzEncoder::new(file, Compression::default());
+    let content = format!("#!/bin/sh\necho {name}-{version}\n");
     {
         let mut builder = Builder::new(&mut encoder);
         for dir in ["usr/", "usr/bin/"] {
@@ -213,7 +201,6 @@ fn write_placeholder_package(path: &Path, name: &str, version: &str) -> std::io:
             header.set_cksum();
             builder.append(&header, &mut std::io::empty())?;
         }
-        let content = format!("#!/bin/sh\necho {name}-{version}\n");
         let mut header = Header::new_gnu();
         header.set_path(format!("usr/bin/{name}"))?;
         header.set_size(content.len() as u64);
@@ -224,7 +211,7 @@ fn write_placeholder_package(path: &Path, name: &str, version: &str) -> std::io:
         builder.finish()?;
     }
     let file = encoder.finish()?;
-    Ok(file.metadata()?.len())
+    Ok((file.metadata()?.len(), content.len() as u64))
 }
 
 pub fn generate_desc(name: &str, version: &str) -> String {

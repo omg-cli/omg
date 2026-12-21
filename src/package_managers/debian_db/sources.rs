@@ -15,9 +15,55 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+
+const MAX_SOURCES_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_REPOS_PER_FILE: usize = 1024;
+
+fn is_valid_suite(suite: &str) -> bool {
+    !suite.is_empty()
+        && !suite.starts_with('/')
+        && !suite.contains("..")
+        && !suite
+            .chars()
+            .any(|ch| matches!(ch, '?' | '#' | '\\') || ch.is_control())
+}
+
+fn read_sources_file(path: &Path, limit: u64) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("Failed to open APT sources file: {}", path.display()))?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "APT sources path must be a regular file: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        metadata.len() <= limit,
+        "APT sources file exceeds {limit} bytes: {}",
+        path.display()
+    );
+    let capacity = usize::try_from(metadata.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    Read::by_ref(&mut file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "APT sources file exceeds {limit} bytes: {}",
+        path.display()
+    );
+    String::from_utf8(bytes)
+        .with_context(|| format!("Invalid UTF-8 in APT sources file: {}", path.display()))
+}
 
 /// Represents a single APT repository source
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,14 +89,28 @@ pub struct Repository {
 }
 
 impl Repository {
-    /// Get the Release file URL
+    /// Validate `suite` and return the Release file URL.
+    pub fn checked_release_url(&self) -> Result<String> {
+        anyhow::ensure!(
+            is_valid_suite(&self.suite),
+            "Invalid APT suite in release URL: {:?}",
+            self.suite
+        );
+        let base = self.uri.trim_end_matches('/');
+        if self.suite.ends_with('/') {
+            Ok(format!("{base}/{}InRelease", self.suite))
+        } else {
+            Ok(format!("{base}/dists/{}/InRelease", self.suite))
+        }
+    }
+
+    /// Get the Release file URL.
+    ///
+    /// Returns an empty string if `suite` contains path traversal (`..`),
+    /// query/fragment delimiters (`?`, `#`), backslashes, or control chars.
     #[must_use]
     pub fn release_url(&self) -> String {
-        format!(
-            "{}/dists/{}/InRelease",
-            self.uri.trim_end_matches('/'),
-            self.suite
-        )
+        self.checked_release_url().unwrap_or_default()
     }
 }
 
@@ -84,7 +144,10 @@ pub fn parse_all_sources() -> Result<Vec<Repository>> {
 
     // Parse main sources.list
     let main_sources = Path::new("/etc/apt/sources.list");
-    if main_sources.exists() {
+    if main_sources
+        .try_exists()
+        .context("Failed to inspect the main APT sources file")?
+    {
         let parsed = require_parsed_apt_sources(parse_sources_list(main_sources))?;
         tracing::debug!(
             "Parsed {} repositories from {}",
@@ -100,9 +163,22 @@ pub fn parse_all_sources() -> Result<Vec<Repository>> {
     let sources_dir = Path::new("/etc/apt/sources.list.d");
     match sources_list_d_from_read_dir(fs::read_dir(sources_dir))? {
         Some(entries) => {
-            for entry in entries {
-                let entry = sources_list_d_entry(entry)?;
-                let path = entry.path();
+            let mut paths = entries
+                .map(|entry| sources_list_d_entry(entry).map(|entry| entry.path()))
+                .collect::<Result<Vec<_>>>()?;
+            paths.sort_unstable();
+            for path in paths {
+                if !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                        })
+                    })
+                {
+                    continue;
+                }
                 let Some(ext) = path.extension() else {
                     continue;
                 };
@@ -159,7 +235,7 @@ fn sources_list_d_entry(result: std::io::Result<fs::DirEntry>) -> Result<fs::Dir
 /// deb-src http://deb.debian.org/debian bookworm main
 /// ```
 pub fn parse_sources_list(path: &Path) -> Result<Vec<Repository>> {
-    let content = fs::read_to_string(path)
+    let content = read_sources_file(path, MAX_SOURCES_FILE_BYTES)
         .with_context(|| format!("Failed to read sources.list: {}", path.display()))?;
 
     parse_sources_list_content(&content, path)
@@ -168,10 +244,7 @@ pub fn parse_sources_list(path: &Path) -> Result<Vec<Repository>> {
 /// Parse sources.list content from a string
 pub fn parse_sources_list_content(content: &str, source_file: &Path) -> Result<Vec<Repository>> {
     let mut repos = Vec::new();
-    let mut line_num = 0;
-
-    for line in content.lines() {
-        line_num += 1;
+    for (index, line) in content.lines().enumerate() {
         let line = line.trim();
 
         if line.is_empty() {
@@ -183,7 +256,10 @@ pub fn parse_sources_list_content(content: &str, source_file: &Path) -> Result<V
         // while continuing to ignore ordinary prose comments.
         let (line, enabled) = if let Some(stripped) = line.strip_prefix('#') {
             let disabled_line = stripped.trim();
-            if !disabled_line.starts_with("deb ") && !disabled_line.starts_with("deb-src ") {
+            if !matches!(
+                disabled_line.split_whitespace().next(),
+                Some("deb" | "deb-src")
+            ) {
                 continue;
             }
             (disabled_line, false)
@@ -192,11 +268,16 @@ pub fn parse_sources_list_content(content: &str, source_file: &Path) -> Result<V
         };
 
         if let Some(repo) = parse_source_line(line, source_file, enabled) {
+            anyhow::ensure!(
+                repos.len() < MAX_REPOS_PER_FILE,
+                "APT sources file {} exceeds maximum {MAX_REPOS_PER_FILE} repositories",
+                source_file.display()
+            );
             repos.push(repo);
         } else {
             tracing::debug!(
                 "Skipped invalid line {} in {}: {}",
-                line_num,
+                index + 1,
                 source_file.display(),
                 line
             );
@@ -213,45 +294,28 @@ fn parse_source_line(line: &str, source_file: &Path, enabled: bool) -> Option<Re
         .map_or(line, |(before, _)| before)
         .trim();
 
-    // Determine type. The type must be a complete word so lines like
-    // "debsomething ..." are rejected instead of parsing "something" as URI.
-    let (type_token, rest) = match line.split_once(char::is_whitespace) {
-        Some((token, rest)) => (token, rest.trim_start()),
-        None => return None,
-    };
+    let (type_token, rest) = line.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
     let repo_type = match type_token {
         "deb" => RepoType::Binary,
         "deb-src" => RepoType::Source,
         _ => return None,
     };
 
-    // Parse options in brackets [arch=amd64 signed-by=/path]. An
-    // unterminated bracket is malformed and rejects the whole line rather
-    // than silently dropping security-relevant options like `signed-by`.
     let (options, rest) = if let Some(body) = rest.strip_prefix('[') {
-        // An unterminated bracket is malformed and rejects the whole line
-        // rather than silently dropping security-relevant options like
-        // `signed-by`.
-        let Some(end) = body.find(']') else {
-            tracing::debug!("Rejected source line with unterminated '[' options: {line}");
-            return None;
-        };
-        let opts_str = &body[..end];
-        let rest = body[end + 1..].trim();
+        let (opts_str, rest) = body.split_once(']')?;
         (parse_options(opts_str), rest)
     } else {
         (HashMap::new(), rest)
     };
 
-    // Split remaining parts: uri suite components...
-    let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() < 2 {
-        return None; // Need at least URI and suite
+    let mut parts = rest.split_whitespace();
+    let uri = parts.next()?.to_string();
+    let suite = parts.next()?.to_string();
+    if !is_valid_suite(&suite) {
+        return None;
     }
-
-    let uri = parts[0].to_string();
-    let suite = parts[1].to_string();
-    let components: Vec<String> = parts[2..].iter().map(|s| (*s).to_string()).collect();
+    let components = parts.map(String::from).collect();
 
     // Extract specific options
     let arch = options.get("arch").cloned();
@@ -294,7 +358,7 @@ fn parse_options(opts_str: &str) -> HashMap<String, String> {
 /// Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 /// ```
 pub fn parse_deb822_sources(path: &Path) -> Result<Vec<Repository>> {
-    let content = fs::read_to_string(path)
+    let content = read_sources_file(path, MAX_SOURCES_FILE_BYTES)
         .with_context(|| format!("Failed to read deb822 sources: {}", path.display()))?;
 
     parse_deb822_content(&content, path)
@@ -313,7 +377,12 @@ pub fn parse_deb822_content(content: &str, source_file: &Path) -> Result<Vec<Rep
         // Empty line separates stanzas
         if trimmed.is_empty() {
             if !current_stanza.is_empty() {
-                repos.extend(expand_deb822_stanza(&current_stanza, source_file));
+                let remaining = MAX_REPOS_PER_FILE.saturating_sub(repos.len());
+                repos.extend(expand_deb822_stanza(
+                    &current_stanza,
+                    source_file,
+                    remaining,
+                )?);
                 current_stanza.clear();
             }
             last_key = None;
@@ -340,6 +409,11 @@ pub fn parse_deb822_content(content: &str, source_file: &Path) -> Result<Vec<Rep
         // Parse key: value
         if let Some((key, value)) = trimmed.split_once(':') {
             let key = key.trim().to_lowercase();
+            anyhow::ensure!(
+                !current_stanza.contains_key(&key),
+                "Duplicate deb822 field '{key}' in {}",
+                source_file.display()
+            );
             let value = value.trim().to_string();
             current_stanza.insert(key.clone(), value);
             last_key = Some(key);
@@ -348,7 +422,12 @@ pub fn parse_deb822_content(content: &str, source_file: &Path) -> Result<Vec<Rep
 
     // Process final stanza
     if !current_stanza.is_empty() {
-        repos.extend(expand_deb822_stanza(&current_stanza, source_file));
+        let remaining = MAX_REPOS_PER_FILE.saturating_sub(repos.len());
+        repos.extend(expand_deb822_stanza(
+            &current_stanza,
+            source_file,
+            remaining,
+        )?);
     }
 
     Ok(repos)
@@ -358,9 +437,11 @@ pub fn parse_deb822_content(content: &str, source_file: &Path) -> Result<Vec<Rep
 ///
 /// A single stanza can specify multiple types, URIs, suites, and components,
 /// which we expand into individual Repository entries.
-fn expand_deb822_stanza(stanza: &HashMap<String, String>, source_file: &Path) -> Vec<Repository> {
-    let mut repos = Vec::new();
-
+fn expand_deb822_stanza(
+    stanza: &HashMap<String, String>,
+    source_file: &Path,
+    remaining: usize,
+) -> Result<Vec<Repository>> {
     // Parse types (deb, deb-src)
     let types: Vec<RepoType> = stanza.get("types").map_or_else(
         || vec![RepoType::Binary],
@@ -378,7 +459,7 @@ fn expand_deb822_stanza(stanza: &HashMap<String, String>, source_file: &Path) ->
         .unwrap_or_default();
 
     if uris.is_empty() {
-        return repos; // No URIs, skip this stanza
+        return Ok(Vec::new()); // No URIs, skip this stanza
     }
 
     // Parse suites
@@ -388,8 +469,32 @@ fn expand_deb822_stanza(stanza: &HashMap<String, String>, source_file: &Path) ->
         .unwrap_or_default();
 
     if suites.is_empty() {
-        return repos; // No suites, skip this stanza
+        return Ok(Vec::new()); // No suites, skip this stanza
     }
+
+    for suite in &suites {
+        anyhow::ensure!(
+            is_valid_suite(suite),
+            "Invalid APT suite '{suite}' in {}",
+            source_file.display()
+        );
+    }
+
+    let expanded_count = types
+        .len()
+        .checked_mul(uris.len())
+        .and_then(|count| count.checked_mul(suites.len()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "APT sources file {} exceeds maximum {MAX_REPOS_PER_FILE} repositories",
+                source_file.display()
+            )
+        })?;
+    anyhow::ensure!(
+        expanded_count <= remaining,
+        "APT sources file {} exceeds maximum {MAX_REPOS_PER_FILE} repositories",
+        source_file.display()
+    );
 
     // Parse components
     let components: Vec<String> = stanza
@@ -440,6 +545,7 @@ fn expand_deb822_stanza(stanza: &HashMap<String, String>, source_file: &Path) ->
     }
 
     // Expand all combinations
+    let mut repos = Vec::with_capacity(expanded_count);
     for repo_type in &types {
         for uri in &uris {
             for suite in &suites {
@@ -458,7 +564,7 @@ fn expand_deb822_stanza(stanza: &HashMap<String, String>, source_file: &Path) ->
         }
     }
 
-    repos
+    Ok(repos)
 }
 
 /// Get only enabled binary repositories
@@ -472,6 +578,18 @@ pub fn get_enabled_binary_repos() -> Result<Vec<Repository>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_sources_accept_tabs_after_type() -> Result<()> {
+        let repos = parse_sources_list_content(
+            "# deb-src\thttps://example.org stable main",
+            Path::new("/t.list"),
+        )?;
+        assert_eq!(repos.len(), 1);
+        assert!(!repos[0].enabled);
+        assert_eq!(repos[0].repo_type, RepoType::Source);
+        Ok(())
+    }
 
     #[test]
     fn test_parse_simple_source_line() {
@@ -561,6 +679,14 @@ Enabled: no
         assert_eq!(
             repo.release_url(),
             "http://deb.debian.org/debian/dists/bookworm/InRelease"
+        );
+        let exact_path = Repository {
+            suite: "mirror/stable/".into(),
+            ..repo
+        };
+        assert_eq!(
+            exact_path.release_url(),
+            "http://deb.debian.org/debian/mirror/stable/InRelease"
         );
     }
 
@@ -762,5 +888,112 @@ random text here
         assert!(!deb822_repos[0].enabled);
         assert!(!deb822_repos[1].enabled);
         assert!(deb822_repos[2].enabled);
+    }
+
+    #[test]
+    fn deb822_rejects_duplicate_keys_in_same_stanza() {
+        let dup_signed_by = "Types: deb\nURIs: https://example.com/debian\nSuites: stable\nSigned-By: /key1.gpg\nSigned-By: /key2.gpg\n";
+        let err = parse_deb822_content(dup_signed_by, Path::new("/t.sources"))
+            .expect_err("duplicate Signed-By in same stanza must fail");
+        assert!(err.to_string().contains("Duplicate deb822 field"), "{err}");
+
+        let dup_uris =
+            "Types: deb\nURIs: https://a.example\nuris: https://b.example\nSuites: stable\n";
+        assert!(parse_deb822_content(dup_uris, Path::new("/t.sources")).is_err());
+    }
+
+    #[test]
+    fn deb822_caps_cartesian_expansion_per_file() {
+        let uris = (0..32)
+            .map(|i| format!("https://mirror{i}.example/debian"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let suites = (0..17)
+            .map(|i| format!("suite-{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let content = format!("Types: deb deb-src\nURIs: {uris}\nSuites: {suites}\n");
+        let err = parse_deb822_content(&content, Path::new("/huge.sources"))
+            .expect_err("Cartesian product 2*32*17=1088 must exceed MAX_REPOS_PER_FILE");
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
+    }
+
+    #[test]
+    fn sources_file_reader_rejects_oversized_and_symlink_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.sources");
+        fs::write(
+            &path,
+            "Types: deb\nURIs: https://example.com\nSuites: stable\n",
+        )?;
+        assert!(read_sources_file(&path, 16).is_err());
+        assert!(read_sources_file(&path, 1024).is_ok());
+
+        let link = dir.path().join("link.sources");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(read_sources_file(&link, 1024).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_suite_is_rejected_by_parsers_and_release_url() {
+        for bad_suite in [
+            "../etc",
+            "bookworm?x=1",
+            "bookworm#frag",
+            "bookworm\x07",
+            "bookworm\x1b[31m",
+            "/abs",
+        ] {
+            let deb822 = format!("Types: deb\nURIs: https://example.com\nSuites: {bad_suite}\n");
+            assert!(
+                parse_deb822_content(&deb822, Path::new("/t.sources")).is_err(),
+                "deb822 accepted bad suite {bad_suite:?}"
+            );
+
+            let list = format!("deb https://example.com {bad_suite} main\n");
+            let repos =
+                parse_sources_list_content(&list, Path::new("/t.list")).expect("list parse");
+            if bad_suite.contains('#') {
+                // In legacy sources.list, `#` begins an inline comment rather than
+                // becoming part of `suite`, so the parsed suite never contains `#`.
+                assert!(
+                    repos.iter().all(|repo| !repo.suite.contains('#')),
+                    "sources.list retained '#' in suite for {bad_suite:?}"
+                );
+            } else {
+                assert!(
+                    repos.is_empty(),
+                    "sources.list accepted bad suite {bad_suite:?}"
+                );
+            }
+
+            let direct = Repository {
+                repo_type: RepoType::Binary,
+                uri: "https://example.com/debian".to_owned(),
+                suite: bad_suite.to_owned(),
+                components: vec!["main".to_owned()],
+                arch: None,
+                signed_by: None,
+                enabled: true,
+                source_file: PathBuf::new(),
+                options: HashMap::new(),
+            };
+            assert!(direct.checked_release_url().is_err());
+            assert!(direct.release_url().is_empty());
+        }
+        let cr_suite = Repository {
+            repo_type: RepoType::Binary,
+            uri: "https://example.com/debian".to_owned(),
+            suite: "bookworm\r".to_owned(),
+            components: vec!["main".to_owned()],
+            arch: None,
+            signed_by: None,
+            enabled: true,
+            source_file: PathBuf::new(),
+            options: HashMap::new(),
+        };
+        assert!(cr_suite.checked_release_url().is_err());
+        assert!(cr_suite.release_url().is_empty());
     }
 }

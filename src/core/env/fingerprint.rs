@@ -68,10 +68,7 @@ impl EnvironmentState {
             hash: String::new(),
         };
 
-        state.normalize();
-
-        // Calculate hash
-        state.hash = state.calculate_hash();
+        state.hash = state.normalize_and_hash();
 
         Ok(state)
     }
@@ -79,18 +76,33 @@ impl EnvironmentState {
     /// Calculate SHA256 hash of the state
     #[must_use]
     pub fn calculate_hash(&self) -> String {
+        self.clone().normalize_and_hash()
+    }
+
+    fn normalize_and_hash(&mut self) -> String {
+        self.runtimes = self
+            .runtimes
+            .iter()
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .collect();
+        self.packages.retain_mut(|pkg| {
+            if pkg.len() != pkg.trim().len() {
+                *pkg = pkg.trim().to_owned();
+            }
+            !pkg.is_empty()
+        });
+        self.packages.sort_unstable();
+        self.packages.dedup();
+
         let mut hasher = Sha256::new();
-
-        let (runtimes, packages) = self.normalized_parts();
-
-        for (key, value) in runtimes {
+        for (key, value) in &self.runtimes {
             hasher.update(key.as_bytes());
             hasher.update(b":");
             hasher.update(value.as_bytes());
             hasher.update(b";");
         }
 
-        for pkg in packages {
+        for pkg in &self.packages {
             hasher.update(pkg.as_bytes());
             hasher.update(b";");
         }
@@ -102,8 +114,7 @@ impl EnvironmentState {
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let mut normalized = self.clone();
         normalized.schema_version = Self::SCHEMA_VERSION;
-        normalized.normalize();
-        normalized.hash = normalized.calculate_hash();
+        normalized.hash = normalized.normalize_and_hash();
         let content = toml::to_string_pretty(&normalized)?;
         write_lockfile(path.as_ref(), content.as_bytes())
     }
@@ -138,40 +149,11 @@ impl EnvironmentState {
         // the same content, so anyone who can write the file can forge it.
         // Trust comes from the transport (gist ownership, file ownership),
         // never from this comparison.
-        let stored_hash = state.hash.clone();
-        state.normalize();
-        let calculated_hash = state.calculate_hash();
-        if stored_hash != calculated_hash {
+        let calculated_hash = state.normalize_and_hash();
+        if state.hash != calculated_hash {
             anyhow::bail!("Lockfile integrity check failed: stored hash does not match contents");
         }
-        state.hash = calculated_hash;
         Ok(state)
-    }
-
-    fn normalize(&mut self) {
-        let (runtimes, packages) = self.normalized_parts();
-        self.runtimes = runtimes.into_iter().collect();
-        self.packages = packages;
-    }
-
-    fn normalized_parts(&self) -> (Vec<(String, String)>, Vec<String>) {
-        let mut runtimes: Vec<(String, String)> = self
-            .runtimes
-            .iter()
-            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-            .collect();
-        runtimes.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut packages: Vec<String> = self
-            .packages
-            .iter()
-            .map(|pkg| pkg.trim().to_string())
-            .filter(|pkg| !pkg.is_empty())
-            .collect();
-        packages.sort_unstable();
-        packages.dedup();
-
-        (runtimes, packages)
     }
 }
 
@@ -328,13 +310,11 @@ impl DriftReport {
         report
     }
 
-    /// Print the drift report
     /// Render the drift report as terminal-safe lines.
     ///
     /// Lockfile fields (and package-manager metadata) are remote/user input;
     /// every dynamic string is stripped of terminal control sequences before
-    /// display so a hostile lockfile cannot inject OSC/CSI output
-    /// (csf_dd687683).
+    /// display so a hostile lockfile cannot inject OSC/CSI output.
     #[must_use]
     pub fn render_lines(&self) -> Vec<String> {
         let clean = |text: &str| crate::cli::style::sanitize_terminal_text(text);
@@ -535,8 +515,11 @@ mod tests {
         let path = directory.path().join("omg.lock");
         let state = EnvironmentState {
             schema_version: EnvironmentState::SCHEMA_VERSION,
-            runtimes: BTreeMap::from([("node".to_string(), " 22 ".to_string())]),
-            packages: vec!["zlib".to_string(), "curl".to_string()],
+            runtimes: BTreeMap::from([
+                (" node".into(), "18".into()),
+                ("node".into(), " 22 ".into()),
+            ]),
+            packages: vec!["zlib".into(), "curl".into(), " curl ".into(), " ".into()],
             timestamp: 0,
             hash: "stale".to_string(),
         };
@@ -545,6 +528,8 @@ mod tests {
         let loaded = EnvironmentState::load(&path).expect("load verified lockfile");
 
         assert_ne!(loaded.hash, "stale");
+        assert_eq!(loaded.hash, state.calculate_hash());
+        assert_eq!(loaded.packages, ["curl", "zlib"]);
         assert_eq!(loaded.hash, loaded.calculate_hash());
         assert_eq!(loaded.runtimes["node"], "22");
     }

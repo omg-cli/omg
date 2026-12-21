@@ -100,6 +100,30 @@ fn config_paths_accept_the_current_home_and_reject_unrelated_roots() {
     assert!(validate_config_path(Path::new("/etc/omg-output"), "pkgdest").is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn config_paths_reject_symlink_ancestor_escaping_allowed_roots() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let escape = dir.path().join("escape");
+    std::os::unix::fs::symlink("/etc", &escape).expect("create escaping symlink");
+    let err = validate_config_path(&escape.join("omg-output"), "pkgdest")
+        .expect_err("symlink escaping allowed roots must be rejected");
+    assert!(
+        err.to_string().contains("resolves outside"),
+        "unexpected error: {err:#}"
+    );
+
+    let dangling = dir.path().join("dangling");
+    std::os::unix::fs::symlink("/etc/definitely-missing-omg-target", &dangling)
+        .expect("create dangling symlink");
+    let err = validate_config_path(&dangling.join("omg-output"), "pkgdest")
+        .expect_err("dangling symlink ancestor must be rejected");
+    assert!(
+        err.to_string().contains("symlink"),
+        "unexpected error: {err:#}"
+    );
+}
+
 #[test]
 fn telemetry_requires_explicit_opt_in() {
     assert!(!Settings::default().telemetry_enabled);
@@ -154,8 +178,17 @@ fn cli_review_flag_enables_pkgbuild_review() {
         Settings::default().aur.review_pkgbuild,
         "PKGBUILD review is on by default"
     );
+    let mut settings = Settings::default();
+    settings.aur.review_pkgbuild = false;
+    assert!(
+        !settings
+            .clone()
+            .with_runtime_overrides()
+            .aur
+            .review_pkgbuild
+    );
     Settings::enable_cli_review_pkgbuild();
-    let settings = Settings::default().with_runtime_overrides();
+    let settings = settings.with_runtime_overrides();
     Settings::reset_cli_review_pkgbuild();
     assert!(
         settings.aur.review_pkgbuild,
@@ -165,6 +198,42 @@ fn cli_review_flag_enables_pkgbuild_review() {
         Settings::default().aur.review_pkgbuild,
         "the process flag must not mutate Settings::default"
     );
+}
+
+#[serial_test::serial]
+#[test]
+fn save_refuses_to_overwrite_malformed_config() {
+    if Settings::rerun_test_unprivileged(
+        "config::settings::tests::save_refuses_to_overwrite_malformed_config",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    temp_env::with_var("OMG_CONFIG_DIR", Some(dir.path()), || {
+        let path = Settings::config_path().unwrap();
+        let original = "# personal settings\n[aur\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(Settings::default().save().is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    });
+}
+
+#[test]
+fn merge_preserves_inline_aur_keys_and_trailing_comments() {
+    let mut document = "telemetry_enabled = false # preference\naur = { future = 42, makeflags = '-j8' } # builds\n"
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    let settings = Settings {
+        telemetry_enabled: true,
+        ..Settings::default()
+    };
+    settings.merge_settings(&mut document).unwrap();
+    let saved = document.to_string();
+    assert!(saved.contains("telemetry_enabled = true # preference"));
+    assert!(saved.contains("# builds"));
+    let parsed: toml::Value = toml::from_str(&saved).unwrap();
+    assert_eq!(parsed["aur"]["future"].as_integer(), Some(42));
+    assert!(parsed["aur"].get("makeflags").is_none());
 }
 
 /// Saving must preserve user comments and unknown keys, applying only

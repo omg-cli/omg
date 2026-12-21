@@ -563,7 +563,7 @@ fn init_generated_installer_chain_checks_bytes_before_execution() {
         .replace("/tmp/omg-rustup-init.sh", download_path);
     fs::write(&bytes, installer).expect("controlled installer bytes");
     let curl = fixture.path().join("curl");
-    fs::write(&curl, "#!/bin/sh\nset -eu\n[ \"$#\" -eq 7 ]\n[ \"$1\" = --proto ]\n[ \"$2\" = '=https' ]\n[ \"$3\" = --tlsv1.2 ]\n[ \"$4\" = -sSf ]\n[ \"$5\" = -o ]\n[ \"$6\" = \"$OMG_PRIVATE_DOWNLOAD\" ]\n[ \"$7\" = https://sh.rustup.rs ]\ncat \"$OMG_INSTALLER_BYTES\" > \"$6\"\n").expect("curl fixture");
+    fs::write(&curl, "#!/bin/sh\nset -eu\n[ \"$#\" -eq 9 ]\n[ \"$1\" = --proto ]\n[ \"$2\" = '=https' ]\n[ \"$3\" = --proto-redir ]\n[ \"$4\" = '=https' ]\n[ \"$5\" = --tlsv1.2 ]\n[ \"$6\" = -sSf ]\n[ \"$7\" = -o ]\n[ \"$8\" = \"$OMG_PRIVATE_DOWNLOAD\" ]\n[ \"$9\" = https://sh.rustup.rs ]\ncat \"$OMG_INSTALLER_BYTES\" > \"$8\"\n").expect("curl fixture");
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).expect("executable provider");
     let run = || {
         std::process::Command::new("/bin/sh")
@@ -800,7 +800,7 @@ fn init_repeatable_explicit_installer_pins_avoid_fetch_for_both_urls() {
         assert!(recipe.starts_with("FROM ubuntu:24.04\n"));
         assert!(recipe.contains("ENV NODE_VERSION=20\n"));
         assert!(recipe.contains(
-            "RUN curl -fsSL -o /tmp/nodesource-setup.sh https://deb.nodesource.com/setup_20.x \\\n"
+            "RUN curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /tmp/nodesource-setup.sh https://deb.nodesource.com/setup_20.x \\\n"
         ));
         assert!(recipe.contains("    https://sh.rustup.rs \\\n"));
         assert!(recipe.contains("    && echo \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /tmp/nodesource-setup.sh\" | sha256sum -c - \\\n"));
