@@ -774,7 +774,7 @@ fn try_fast_status(args: &[String]) -> Result<bool> {
     }
 
     if args.len() == 2 && args[1] == "status" {
-        commands::status_sync()?;
+        commands::status_sync().context("Status check failed")?;
         return Ok(true);
     }
     Ok(false)

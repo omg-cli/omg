@@ -80,10 +80,8 @@ pub async fn run() -> Result<()> {
 
                 if socket_uid != current_uid {
                     eprintln!(
-                        "  {} Socket belongs to UID {} (you are UID {})",
-                        style::warning("⚠"),
-                        socket_uid,
-                        current_uid
+                        "  {} Daemon socket is owned by another user; refusing to connect",
+                        style::warning("⚠")
                     );
                     eprintln!("    The daemon may have been started by a different user.");
                 }

@@ -63,6 +63,7 @@ which	["which","node"]	read	0	pass	-	hermetic	hermetic:pass	local:which	tempdir-
 status	["status","--fast"]	read	0	pass	-	container	arch:pass,debian:pass,ubuntu:pass,fedora:pass	status-native-fast	tempdir-drop
 doctor	["doctor"]	read	0	pass	-	container	arch:pass,debian:pass,ubuntu:pass,fedora:pass	doctor-native-backend	tempdir-drop
 audit	["audit"]	read	1	pass	-	hermetic	hermetic:pass	audit-source-failure	tempdir-drop
+audit-check	["audit","check","Arch","pkg","1.0.0"]	controlled-error	1	pass	-	hermetic	hermetic:pass	-	tempdir-drop
 audit-scan	["audit","scan"]	read	1	pass	-	hermetic	hermetic:pass	audit-source-failure	tempdir-drop
 audit-scan-fail-on-findings-offline	["audit","scan","--fail-on-findings"]	read	1	pass	-	hermetic	hermetic:pass	audit-source-failure	tempdir-drop
 audit-sbom-offline	["audit","sbom","--output","${ROOT}/sbom.json"]	isolated-write	1	pass	-	hermetic	hermetic:pass	sbom-source-failure	tempdir-drop
@@ -74,6 +75,7 @@ audit-verify	["audit","verify"]	read	0	pass	-	hermetic	hermetic:pass	local:audit
 audit-policy	["audit","policy"]	read	0	pass	-	hermetic	hermetic:pass	local:audit-policy	tempdir-drop
 audit-slsa	["audit","slsa","${ROOT}/project/README.md"]	controlled-error	2	pass	-	hermetic	hermetic:pass	-	tempdir-drop
 audit-slsa-identity	["audit","slsa","--certificate-identity","dev@example.invalid","--certificate-oidc-issuer","https://issuer.example.invalid","${ROOT}/project/README.md"]	controlled-error	1	pass	-	hermetic	hermetic:pass	-	tempdir-drop
+audit-slsa-bundle	["audit","slsa","--bundle","${ROOT}/project/missing.sigstore.json","--certificate-identity","dev@example.invalid","--certificate-oidc-issuer","https://issuer.example.invalid","${ROOT}/project/README.md"]	controlled-error	1	pass	-	hermetic	hermetic:pass	-	tempdir-drop
 audit-licenses	["audit","licenses","--format","json"]	read	arch:0,debian:1,ubuntu:1,fedora:1	pass	-	hermetic	hermetic:pass	license-audit-json	tempdir-drop
 audit-fix	["audit","fix","--dry-run"]	read	1	pass	-	hermetic	hermetic:pass	audit-fix-refusal	tempdir-drop
 audit-export	["audit","export","--output","${ROOT}/audit-evidence"]	isolated-write	1	pass	-	hermetic	hermetic:pass	local:audit-export	tempdir-drop

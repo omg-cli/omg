@@ -339,11 +339,20 @@ fn installed_total(packages: &[(String, i64)]) -> Result<i64> {
     feature = "fedora"
 ))]
 fn format_size(bytes: i64) -> String {
-    let formatted = crate::core::format::format_bytes(bytes.unsigned_abs());
-    if bytes < 0 {
-        format!("-{formatted}")
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+
+    let abs = bytes.unsigned_abs();
+    let sign = if bytes < 0 { "-" } else { "" };
+    if abs >= GB {
+        format!("{sign}{:.1} GB", abs as f64 / GB as f64)
+    } else if abs >= MB {
+        format!("{sign}{:.1} MB", abs as f64 / MB as f64)
+    } else if abs >= KB {
+        format!("{sign}{:.0} KB", abs as f64 / KB as f64)
     } else {
-        formatted
+        format!("{sign}{abs} B")
     }
 }
 
@@ -513,10 +522,11 @@ mod tests {
         feature = "fedora"
     ))]
     #[test]
-    fn format_size_delegates_to_format_bytes_and_handles_negatives() {
+    fn format_size_formats_units_and_handles_negatives() {
         assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_size(-1536), "-1.5 KB");
+        assert_eq!(format_size(2048), "2 KB");
+        assert_eq!(format_size(-2048), "-2 KB");
+        assert_eq!(format_size(1_572_864), "1.5 MB");
         assert!(format_size(i64::MIN).starts_with('-'));
     }
 }

@@ -75,11 +75,11 @@ fn create_project_directory(root: &Path, relative: &Path) -> Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 anyhow::ensure!(
                     fs::symlink_metadata(&parent)?.is_dir(),
-                    "Project parent must be a directory, not a symlink or file: {}",
+                    "Failed to create project parent directories: {} is not a directory",
                     parent.display()
                 );
             }
-            Err(err) => return Err(err).context("Failed to create project parent directory"),
+            Err(err) => return Err(err).context("Failed to create project parent directories"),
         }
     }
     fs::create_dir(root.join(relative)).context("Failed to create project directory")

@@ -685,7 +685,7 @@ esac
         ) {
             return Ok(());
         }
-        nix::unistd::setsid()?;
+        crate::runtimes::common::detach_test_session()?;
         use crate::core::security::vulnerability::{
             AssessmentUse, PackageAssessment, PackageCoverage, VulnerabilityError,
         };

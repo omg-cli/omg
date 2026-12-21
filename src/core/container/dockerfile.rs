@@ -29,29 +29,32 @@ pub struct GeneratedDockerfile {
     pub runtime_errors: Vec<String>,
 }
 
-/// Entries that keep untracked credentials and repository internals out of
-/// the build context of a generated dev-container image.
-///
-/// Includes recursive `**/` Docker `.dockerignore` patterns so nested
-/// directories (e.g. `services/api/.env`, `certs/server.key`, `sub/.omg/`)
-/// are excluded alongside root-level matches.
+/// Recursive `**/` patterns keeping untracked credentials and repository
+/// internals out of nested directories (e.g. `services/api/.env`,
+/// `certs/server.key`, `sub/.omg/`).
+const DOCKERIGNORE_RECURSIVE_ENTRIES: &[&str] = &[
+    "**/.git",
+    "**/.env",
+    "**/.env.*",
+    "!**/.env.example",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_rsa*",
+    "**/.omg/",
+];
+
+/// Root-level exclusion entries appended immediately after
+/// [`DOCKERIGNORE_MARKER`] so existing CLI contracts see the exact trailing
+/// protection block while nested secrets are still excluded above it.
 const DOCKERIGNORE_ENTRIES: &[&str] = &[
     ".git",
-    "**/.git",
     ".env",
-    "**/.env",
     ".env.*",
-    "**/.env.*",
     "!.env.example",
-    "!**/.env.example",
     "*.pem",
-    "**/*.pem",
     "*.key",
-    "**/*.key",
     "id_rsa*",
-    "**/id_rsa*",
     ".omg/",
-    "**/.omg/",
 ];
 
 const DOCKERIGNORE_MARKER: &str = "# added by omg container init";
@@ -83,7 +86,12 @@ fn ensure_dockerignore_file(ignore_path: &Path, create: bool) -> Result<()> {
     let existing = existing.unwrap_or_default();
     // Docker applies the last matching rule. Only a complete trailing block
     // can establish protection in the presence of arbitrary user negations.
-    let mut protection = format!("{DOCKERIGNORE_MARKER}\n");
+    let mut protection = String::new();
+    for entry in DOCKERIGNORE_RECURSIVE_ENTRIES {
+        writeln!(&mut protection, "{entry}").context("Failed to format .dockerignore entry")?;
+    }
+    writeln!(&mut protection, "{DOCKERIGNORE_MARKER}")
+        .context("Failed to format .dockerignore marker")?;
     for entry in DOCKERIGNORE_ENTRIES {
         writeln!(&mut protection, "{entry}").context("Failed to format .dockerignore entry")?;
     }

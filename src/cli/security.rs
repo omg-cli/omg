@@ -183,22 +183,17 @@ pub(super) async fn security_audit_result()
 -> Result<crate::core::security::scan::SecurityAuditResult> {
     #[cfg(unix)]
     if let Ok(mut client) = DaemonClient::connect().await {
-        match client.security_audit().await {
-            Ok(result)
-                if !matches!(
-                    result.coverage,
-                    crate::core::security::scan::AuditCoverage::Unreported
-                ) =>
-            {
-                return Ok(result);
-            }
-            Ok(_) => {
-                tracing::warn!("Daemon audit omitted coverage; using the native audit instead");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Daemon audit failed; using the native audit instead");
-            }
+        let result = client
+            .security_audit()
+            .await
+            .context("Failed to run security audit")?;
+        if !matches!(
+            result.coverage,
+            crate::core::security::scan::AuditCoverage::Unreported
+        ) {
+            return Ok(result);
         }
+        tracing::warn!("Daemon audit omitted coverage; using the native audit instead");
     }
     let manager = crate::package_managers::get_package_manager()?;
     let scanner = crate::core::security::VulnerabilityScanner::new();
@@ -837,19 +832,18 @@ pub fn show_policy(_ctx: &CliContext) -> Result<()> {
 }
 
 fn enforce_secret_scan_result(result: &crate::core::security::SecretScanResult) -> Result<()> {
-    if result.critical_count > 0 {
-        anyhow::bail!(
-            "Secret scan failed: {} critical secret and {} high secret finding(s) require remediation",
-            result.critical_count,
-            result.high_count
-        );
+    match (result.critical_count, result.high_count) {
+        (0, 0) => Ok(()),
+        (critical, 0) => anyhow::bail!(
+            "Secret scan failed: {critical} critical secret finding(s) require remediation"
+        ),
+        (0, high) => {
+            anyhow::bail!("Secret scan failed: {high} high secret finding(s) require remediation")
+        }
+        (critical, high) => anyhow::bail!(
+            "Secret scan failed: {critical} critical secret and {high} high secret finding(s) require remediation"
+        ),
     }
-    anyhow::ensure!(
-        result.high_count == 0,
-        "Secret scan failed: {} high secret finding(s) require remediation",
-        result.high_count
-    );
-    Ok(())
 }
 
 /// Scan for leaked secrets
@@ -1734,14 +1728,26 @@ pub async fn export_compliance(
     // - SBOM
     // - Configuration documentation
 
-    // 1. Export audit log (fail closed on incomplete collection or broken chain)
+    // 1. Export audit log (fail closed on incomplete collection or broken chain;
+    // treat an absent audit.jsonl on a fresh system as valid empty).
     let logger = AuditLogger::new().context("Failed to open audit log for compliance export")?;
     logger
         .ensure_complete_collection()
         .context("Cannot export compliance evidence: audit collection is incomplete")?;
-    let integrity = logger
-        .verify_integrity()
-        .context("Failed to verify audit log integrity for compliance export")?;
+    let integrity = match logger.verify_integrity() {
+        Ok(report) => report,
+        Err(error) if error.is_not_found() => crate::core::security::audit::AuditIntegrityReport {
+            total_entries: 0,
+            valid_entries: 0,
+            chain_valid: true,
+            first_invalid_entry: None,
+            log_path: crate::core::paths::data_dir().join("audit/audit.jsonl"),
+        },
+        Err(error) => {
+            return Err(error)
+                .context("Failed to verify audit log integrity for compliance export");
+        }
+    };
     anyhow::ensure!(
         integrity.is_valid(),
         "Cannot export compliance evidence: audit log integrity check failed (valid {}/{}, chain_valid={}, first_invalid={:?})",
@@ -1932,11 +1938,15 @@ fn check_eol_at(
 
 fn print_vulnerability_summary(total: usize, high: usize) {
     let summary = format!("Found {total} vulnerabilities ({high} high severity)");
-    if high > 0 {
-        ui::print_critical_card("Vulnerabilities Detected", &summary);
+    let (tone, badge) = if high > 0 {
+        (ui::BadgeTone::Critical, "CRITICAL")
     } else {
-        ui::print_warning_card("Vulnerabilities Detected", &summary);
-    }
+        (ui::BadgeTone::Warning, "WARNING")
+    };
+    print!(
+        "{}",
+        ui::render_panel(tone, badge, "Vulnerabilities Detected", &summary, None)
+    );
 }
 
 fn format_audit_severity_badge(severity: AuditSeverity) -> String {

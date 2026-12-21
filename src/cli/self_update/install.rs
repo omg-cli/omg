@@ -279,6 +279,10 @@ pub(super) fn kill_probe_group(group: u32) -> Result<()> {
     let group_pid = Pid::from_raw(group);
     match killpg(group_pid, Signal::SIGKILL) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        // On macOS, killpg(2) returns EPERM when the process group contains
+        // only an exited/zombie leader awaiting wait(2) (Linux returns ESRCH).
+        #[cfg(target_os = "macos")]
+        Err(Errno::EPERM) => Ok(()),
         Err(error) => Err(error).context("Failed to kill version probe group"),
     }
 }

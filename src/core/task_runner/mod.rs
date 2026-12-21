@@ -24,8 +24,8 @@ use self::modes::{
 use self::runtime::{
     admitted_runtime_for_command, confirm_interactively, ensure_bun_runtime, ensure_go_runtime,
     ensure_java_runtime, ensure_js_package_manager, ensure_node_runtime, ensure_python_runtime,
-    ensure_ruby_runtime, find_rust_toolchain_file, run_async, rustup_controls_system_rust,
-    validate_venv_python,
+    ensure_ruby_runtime, find_rust_toolchain_file, resolve_program_from_path, run_async,
+    rustup_controls_system_rust, validate_venv_python,
 };
 #[cfg(test)]
 use self::runtime::{
@@ -346,6 +346,26 @@ fn execute_process_in(
     let mut versions = hooks::detect_versions(current_dir)?;
     if let Some((runtime, default_version)) = detect_js_runtime(current_dir)? {
         versions.entry(runtime).or_insert(default_version);
+    }
+    if let Some(name @ ("pnpm" | "yarn")) = normalize_js_manager(OsStr::new(cmd)) {
+        let current_path = std::env::var("PATH").ok();
+        let has_manager =
+            resolve_program_from_path(OsStr::new(cmd), current_path.as_deref()).is_ok();
+        if !has_manager {
+            let has_managed_node = crate::runtimes::NodeManager::new()
+                .list_installed()
+                .is_ok_and(|installed| !installed.is_empty());
+            if !has_managed_node {
+                let has_corepack =
+                    resolve_program_from_path(OsStr::new("corepack"), current_path.as_deref())
+                        .is_ok();
+                if !has_corepack {
+                    anyhow::bail!(
+                        "{name} is missing and corepack is unavailable. Install {name} or enable corepack."
+                    );
+                }
+            }
+        }
     }
     // Resolve all required runtimes. Sequential processing is required because
     // individual resolvers may ask the user to confirm an installation.

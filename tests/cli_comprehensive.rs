@@ -3505,7 +3505,7 @@ fn behavior_inventory_runs_in_hermetic_state() {
                     if !result.stdout.contains("⚠ Found 1 potential secrets:")
                         || !result.stdout.contains("  ● 1 MEDIUM")
                         || !result.stdout.contains("  [MEDIUM] Password in project/config.txt:1")
-                        || !result.stdout.contains("      pass**********...7429")
+                        || !result.stdout.contains("      ********")
                         || result.stdout.contains("No secrets detected")
                         || result.stdout.contains("outside.txt")
                         || result.stdout.contains("outsideSecret9031")

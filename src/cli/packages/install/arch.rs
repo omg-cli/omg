@@ -90,34 +90,41 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
         ),
     );
 
-    // Record the ALPM transaction before any independent AUR operation can fail.
-    if !official.is_empty() {
-        let outcome = pm.install(&official).await;
-        if let Err(error) = outcome {
-            let Some(name) = extract_missing_package(&error.to_string(), &official)
+    let mut recorded_official = official;
+    let operation_result: Result<()> = async {
+        if !recorded_official.is_empty()
+            && let Err(error) = pm.install(&recorded_official).await
+        {
+            let Some(name) = extract_missing_package(&error.to_string(), &recorded_official)
                 .filter(|name| !name.contains('/'))
             else {
-                return record_install_history(&official, Err(error));
+                return Err(error);
             };
             // The failed ALPM transaction was atomic. Retry only its siblings.
-            let siblings = packages_excluding(&official, std::slice::from_ref(&name));
-            if !siblings.is_empty() {
-                record_install_history(&siblings, pm.install(&siblings).await)?;
+            recorded_official = packages_excluding(&recorded_official, std::slice::from_ref(&name));
+            if !recorded_official.is_empty() {
+                pm.install(&recorded_official).await?;
             }
             handle_missing_package(name, error, yes, replacement_hops).await?;
-        } else {
-            record_install_history(&official, Ok(()))?;
         }
-    }
 
-    for missing_pkg in missing_packages {
-        handle_missing_package(
-            missing_pkg,
-            anyhow::anyhow!("Package not found in official repos"),
-            yes,
-            replacement_hops,
-        )
-        .await?;
+        for missing_pkg in missing_packages {
+            handle_missing_package(
+                missing_pkg,
+                anyhow::anyhow!("Package not found in official repos"),
+                yes,
+                replacement_hops,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if recorded_official.is_empty() {
+        operation_result?;
+    } else {
+        record_install_history(&recorded_official, operation_result)?;
     }
     Ok(())
 }

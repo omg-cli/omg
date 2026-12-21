@@ -31,10 +31,6 @@ pub(crate) fn os_release_field(content: &str, key: &str) -> String {
 
 /// Read and parse `/etc/os-release` (falling back to `/usr/lib/os-release`
 /// per `os-release(5)`) into a key-value map.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "shared helper for runtime distro mapping")
-)]
 pub(crate) fn read_os_release_map() -> std::io::Result<std::collections::HashMap<String, String>> {
     let content = crate::core::env::distro::read_os_release()?;
     Ok(crate::core::env::distro::parse_os_release(&content))
@@ -2477,6 +2473,16 @@ pub(super) fn require_unoccupied_install_destination(version_dir: &Path) -> Resu
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn detach_test_session() -> Result<()> {
+    // Under `cargo nextest`, each test binary already runs as its own process
+    // group/session leader so `setsid(2)` returns `EPERM`.
+    match nix::unistd::setsid() {
+        Ok(_) | Err(nix::errno::Errno::EPERM) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn mark_test_runtime_complete(version_dir: &Path) -> Result<()> {
     let version = version_dir
@@ -2501,13 +2507,30 @@ fn is_trusted_runtime_dir_chain(path: &Path, boundary: &Path) -> bool {
         let Ok(metadata) = fs::symlink_metadata(directory) else {
             return false;
         };
-        if !metadata.file_type().is_dir() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
             let current_uid = nix::unistd::geteuid().as_raw();
+            if metadata.file_type().is_symlink() {
+                // Allow root-owned OS compatibility symlinks on strict ancestors
+                // (e.g. macOS `/var -> private/var`, `/tmp -> private/tmp`) only
+                // when their canonical target chain up to `/` is also trusted.
+                if directory != path
+                    && metadata.uid() == 0
+                    && let Ok(resolved) = fs::canonicalize(directory)
+                    && resolved != directory
+                    && is_trusted_runtime_dir_chain(&resolved, Path::new("/"))
+                {
+                    if directory == boundary {
+                        return true;
+                    }
+                    continue;
+                }
+                return false;
+            }
+            if !metadata.file_type().is_dir() {
+                return false;
+            }
             let mode = metadata.mode();
             // POSIX sticky bit (`S_ISVTX`, `0o1000`) on a root-owned strict
             // ancestor (e.g. `/tmp`, `/var/tmp`) prevents non-owners from
@@ -2521,6 +2544,10 @@ fn is_trusted_runtime_dir_chain(path: &Path, boundary: &Path) -> bool {
             {
                 return false;
             }
+        }
+        #[cfg(not(unix))]
+        if !metadata.file_type().is_dir() {
+            return false;
         }
         if directory == boundary {
             return true;

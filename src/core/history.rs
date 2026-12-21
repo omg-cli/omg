@@ -683,7 +683,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    // macOS APFS enforces valid UTF-8 filenames and rejects raw non-UTF-8 bytes with EILSEQ.
+    #[cfg(target_os = "linux")]
     #[test]
     fn archive_paths_preserve_non_utf8_names_and_ignore_symlink_markers() -> Result<()> {
         use std::ffi::OsStr;

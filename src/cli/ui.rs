@@ -225,11 +225,11 @@ pub fn print_success(msg: impl Display) {
     println!("  {} {}", icon_style.render("✓"), msg);
 }
 
-/// A standard warning message with an amber Lipgloss icon (routed to `stderr`).
+/// A standard warning message with an amber Lipgloss icon.
 pub fn print_warning(msg: impl Display) {
     let icon_style = Style::new().foreground(Color::Yellow).bold(true);
     let text_style = Style::new().foreground(Color::Yellow);
-    eprintln!("  {} {}", icon_style.render("⚠"), text_style.render(msg));
+    println!("  {} {}", icon_style.render("⚠"), text_style.render(msg));
 }
 
 /// A standard error message with a vivid crimson Lipgloss icon (routed to `stderr`).
@@ -677,21 +677,21 @@ pub(crate) fn render_security_review_card(
     card
 }
 
-/// Print a vivid amber Lipgloss warning callout card (routed to `stderr`).
+/// Print a vivid amber Lipgloss warning callout card.
 pub fn print_warning_card(title: &str, body: &str) {
     let title = crate::cli::style::sanitize_terminal_multiline(title);
     let body = crate::cli::style::sanitize_terminal_multiline(body);
-    eprint!(
+    print!(
         "{}",
         render_panel(BadgeTone::Warning, "WARNING", &title, &body, None)
     );
 }
 
-/// Print a vivid crimson Lipgloss critical alert callout card (routed to `stderr`).
+/// Print a vivid crimson Lipgloss critical alert callout card.
 pub fn print_critical_card(title: &str, body: &str) {
     let title = crate::cli::style::sanitize_terminal_multiline(title);
     let body = crate::cli::style::sanitize_terminal_multiline(body);
-    eprint!(
+    print!(
         "{}",
         render_panel(BadgeTone::Critical, "CRITICAL", &title, &body, None)
     );

@@ -55,6 +55,7 @@ EOF
   detect_os() { printf linux; }
   detect_distro() { printf arch; }
   install_binary() { cp "$1" "$2"; }
+  install_binary_pair() { install_binary "$1" "$2" && install_binary "$3" "$4"; }
   IS_SOURCE_INSTALL=true SCRIPT_DIR="$work/project" INSTALL_DIR="$work/installed"
   build_omg
   grep -qx 'fresh omg' "$INSTALL_DIR/omg" || fail 'source installer copied a stale binary'

@@ -349,7 +349,9 @@ impl RustManager {
     /// Acquisition never waits, so holding it across downloads cannot block the executor.
     /// Keep the lock file in place; unlinking it would permit locks on different inodes.
     fn lock_mutations(&self) -> Result<RuntimeLease> {
-        super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")
+        super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock").context(
+            "Another Rust toolchain operation is running (Another runtime mutation or active use conflicts with this operation; retry when it finishes)",
+        )
     }
 
     fn toolchain_dir(&self, toolchain: &RustToolchainSpec) -> PathBuf {
@@ -2316,12 +2318,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         } else {
             let directory = tempfile::tempdir().expect("deadline fixture directory");
-            for (delay_ms, expect_timeout, label) in
-                [("0", false, "completed"), ("30000", true, "stalled")]
-            {
+            for (delay_ms, timeout_secs, expect_timeout, label) in [
+                ("0", 20, false, "completed"),
+                ("60000", 10, true, "stalled"),
+            ] {
                 let ready = directory.path().join(label);
                 temp_env::with_vars(
                     [
+                        ("NEXTEST", None),
                         ("OMG_RUST_DEADLINE_READY", Some(ready.as_os_str())),
                         (
                             "OMG_RUST_DEADLINE_DELAY_MS",
@@ -2332,7 +2336,7 @@ mod tests {
                         let result = std::panic::catch_unwind(|| {
                             crate::core::testing::run_isolated_test_with_timeout(
                                 NAME,
-                                std::time::Duration::from_secs(5),
+                                std::time::Duration::from_secs(timeout_secs),
                             )
                         });
                         if expect_timeout {

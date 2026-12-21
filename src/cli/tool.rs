@@ -2352,7 +2352,10 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
             return;
         }
         use std::os::unix::fs::PermissionsExt as _;
-        nix::unistd::setsid().expect("disposable fixture owns a session without a terminal");
+        match nix::unistd::setsid() {
+            Ok(_) | Err(nix::errno::Errno::EPERM) => {}
+            Err(error) => panic!("disposable fixture owns a session without a terminal: {error}"),
+        }
         let temp = tempfile::tempdir().unwrap();
         let managers = temp.path().join("managers");
         let tools = temp.path().join("tools");

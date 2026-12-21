@@ -3845,7 +3845,7 @@ mod tests {
             rekor_url: "http://127.0.0.1:1".to_string(),
         };
         let oversized = "a".repeat(129);
-        for malicious_uuid in [
+        for (case_index, untrusted_entry_id) in [
             "",
             "../log/publicKey",
             "abc/../../etc/passwd",
@@ -3853,27 +3853,33 @@ mod tests {
             "abc#fragment",
             "abc%2fdef",
             oversized.as_str(),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let err = verifier
-                .get_rekor_entry(malicious_uuid)
+                .get_rekor_entry(untrusted_entry_id)
                 .await
-                .expect_err("malicious Rekor UUID must be rejected before HTTP request");
+                .expect_err("malformed Rekor entry ID must be rejected before HTTP request");
             assert!(
                 matches!(err, SlsaError::RekorEntryJson { .. }),
-                "uuid={malicious_uuid:?} got: {err}"
+                "case {case_index} got: {err}"
             );
         }
 
         let bad_hex = "g".repeat(64);
         let too_long = "a".repeat(65);
-        for invalid_hash in ["", "deadbeef", bad_hex.as_str(), too_long.as_str()] {
+        for (case_index, malformed_digest) in ["", "deadbeef", bad_hex.as_str(), too_long.as_str()]
+            .into_iter()
+            .enumerate()
+        {
             let err = verifier
-                .query_rekor(invalid_hash)
+                .query_rekor(malformed_digest)
                 .await
-                .expect_err("non-64-hex artifact_hash must fail before HTTP request");
+                .expect_err("non-64-hex artifact digest must fail before HTTP request");
             assert!(
                 matches!(err, SlsaError::InvalidArtifactHash),
-                "hash={invalid_hash:?} got: {err}"
+                "case {case_index} got: {err}"
             );
         }
     }

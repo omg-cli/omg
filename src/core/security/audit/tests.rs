@@ -948,7 +948,8 @@ fn audit_tail_rejects_hidden_history_and_oversized_entries() -> anyhow::Result<(
     Ok(())
 }
 
-#[cfg(unix)]
+// macOS APFS enforces valid UTF-8 filenames and rejects raw non-UTF-8 bytes with EILSEQ.
+#[cfg(target_os = "linux")]
 #[test]
 fn audit_archives_preserve_non_utf8_names() -> anyhow::Result<()> {
     use std::ffi::OsStr;

@@ -1521,8 +1521,11 @@ async fn rollback_with_aur_rebuild(
                     pacman.install(&cached_packages).await
                 } else {
                     // Preserve archive diagnostics and failure history in mock mode.
-                    crate::core::security::validate_package_names_or_files(&cached_packages)
-                        .map_err(anyhow::Error::from)
+                    cached_packages
+                        .iter()
+                        .try_for_each(|path| {
+                            crate::core::security::validate_local_package_file(path).map(|_| ())
+                        })
                         .and_then(|()| ensure_arch_rollback_backend(backend))
                 };
                 let changes = packages

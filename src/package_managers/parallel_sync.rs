@@ -879,8 +879,11 @@ fn prepare_sync() -> Result<SyncPreparation> {
     let config = crate::core::pacman_conf::PacmanConfig::parse(paths::pacman_conf_path())
         .context("Failed to load repository servers from pacman.conf")?;
     let repository_urls = repository_database_urls(&config)?;
-    let database_root = paths::pacman_db_dir_result()?;
     let sync_dir = paths::pacman_sync_dir_result()?;
+    let database_root = sync_dir
+        .parent()
+        .context("Package sync directory has no database root")?
+        .to_path_buf();
     std::fs::create_dir_all(&sync_dir)
         .with_context(|| format!("Failed to create {}", sync_dir.display()))?;
 

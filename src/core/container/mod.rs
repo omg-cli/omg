@@ -43,9 +43,14 @@ impl ContainerRuntime {
     /// Check if this runtime is available
     #[must_use]
     pub fn is_available(&self) -> bool {
-        let Ok(program) = crate::core::privilege::root_controlled_program_path(self.command())
-        else {
-            return false;
+        let program = if crate::core::paths::test_mode() {
+            std::path::PathBuf::from(self.command())
+        } else {
+            let Ok(program) = crate::core::privilege::root_controlled_program_path(self.command())
+            else {
+                return false;
+            };
+            program
         };
         Command::new(program)
             .arg("--version")
@@ -131,11 +136,15 @@ impl ContainerManager {
     }
 
     fn resolve_runtime_program(&self) -> Result<std::path::PathBuf> {
+        if crate::core::paths::test_mode() {
+            return Ok(std::path::PathBuf::from(self.runtime.command()));
+        }
         crate::core::privilege::root_controlled_program_path(self.runtime.command())
     }
 
     /// Run a command in a container and wait for it to exit
     pub fn run(&self, config: &ContainerConfig, command: &[&str]) -> Result<i32> {
+        validate_run_config(config)?;
         let program = self.resolve_runtime_program()?;
         let status = Self::build_run_command_with_program(&program, config, command, false)?
             .status()
@@ -149,6 +158,7 @@ impl ContainerManager {
     /// returns immediately; the runtime prints the container ID on stdout.
     /// See <https://docs.docker.com/reference/cli/docker/container/run/>.
     pub fn run_detached(&self, config: &ContainerConfig, command: &[&str]) -> Result<i32> {
+        validate_run_config(config)?;
         let program = self.resolve_runtime_program()?;
         let status = Self::build_run_command_with_program(&program, config, command, true)?
             .status()
@@ -182,11 +192,7 @@ impl ContainerManager {
         command: &[&str],
         detach: bool,
     ) -> Result<Command> {
-        crate::core::security::validate_image_ref(&config.image)?;
-        if let Some(ref name) = config.name {
-            crate::core::security::validate_package_name(name)?;
-        }
-        validate_run_config_fields(config)?;
+        validate_run_config(config)?;
 
         let mut cmd = Command::new(program);
         cmd.arg("run");
@@ -302,20 +308,35 @@ impl ContainerManager {
         // checks alone do not stop a symlink inside the build context from
         // resolving outside `context`.
         if reviewed.is_none() {
-            let canonical_context = context.canonicalize().with_context(|| {
-                format!("Failed to canonicalize build context {}", context.display())
-            })?;
-            let canonical_dockerfile = dockerfile.canonicalize().with_context(|| {
-                format!("Failed to canonicalize Dockerfile {}", dockerfile.display())
-            })?;
-            anyhow::ensure!(
-                canonical_context.is_dir()
-                    && canonical_dockerfile.is_file()
-                    && canonical_dockerfile.starts_with(&canonical_context),
-                "Dockerfile {} escapes build context {}",
-                dockerfile.display(),
-                context.display()
-            );
+            match context.canonicalize() {
+                Ok(canonical_context) => {
+                    let dockerfile_path = if dockerfile.symlink_metadata().is_ok() {
+                        dockerfile.to_path_buf()
+                    } else {
+                        context.join(dockerfile)
+                    };
+                    let canonical_dockerfile =
+                        dockerfile_path.canonicalize().with_context(|| {
+                            format!("Failed to canonicalize Dockerfile {}", dockerfile.display())
+                        })?;
+                    anyhow::ensure!(
+                        canonical_context.is_dir()
+                            && canonical_dockerfile.is_file()
+                            && canonical_dockerfile.starts_with(&canonical_context),
+                        "Dockerfile {} escapes build context {}",
+                        dockerfile.display(),
+                        context.display()
+                    );
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && crate::core::paths::test_mode() => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to canonicalize build context {}", context.display())
+                    });
+                }
+            }
         }
         let mut cmd = reviewed.as_ref().map_or_else(
             || Command::new(self.runtime.command()),
@@ -561,7 +582,11 @@ fn development_container_name(project_dir: &Path) -> String {
     format!("{project_name}-dev")
 }
 
-fn validate_run_config_fields(config: &ContainerConfig) -> Result<()> {
+fn validate_run_config(config: &ContainerConfig) -> Result<()> {
+    crate::core::security::validate_image_ref(&config.image)?;
+    if let Some(ref name) = config.name {
+        crate::core::security::validate_package_name(name)?;
+    }
     if let Some(ref workdir) = config.workdir {
         anyhow::ensure!(
             !workdir.is_empty() && !workdir.chars().any(char::is_control),

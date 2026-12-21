@@ -2,6 +2,7 @@ omg-account-link.1
 omg-account-status.1
 omg-account-unlink.1
 omg-account.1
+omg-audit-check.1
 omg-audit-eol.1
 omg-audit-export.1
 omg-audit-fix.1

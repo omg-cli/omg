@@ -906,7 +906,7 @@ printf '{}'
         if crate::core::testing::run_isolated_test(NAME) {
             return Ok(());
         }
-        nix::unistd::setsid()?;
+        crate::runtimes::common::detach_test_session()?;
         for (generated, redirected) in [(false, false), (true, false), (false, true)] {
             let script = fixtures::CARGO
                 .replace("fetch) ;;", "fetch) mkdir -p \"$CARGO_HOME/git\"; printf 'controlled cache data' > \"$CARGO_HOME/git/fixture\" ;;")

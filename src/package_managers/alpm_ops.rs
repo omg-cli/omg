@@ -1856,7 +1856,7 @@ fn prepare_alpm_transaction_in<'a>(
             let lock = std::path::Path::new(alpm.dbpath()).join("db.lck");
             return Err(error).with_context(|| {
                 format!(
-                    "Package database lock {} could not be acquired. Wait for any active package transaction and retry. Run `omg doctor` for lock diagnostics.",
+                    "Database is locked: package database lock {} could not be acquired. Wait for any active package transaction and retry. Run `omg doctor` for lock diagnostics.",
                     lock.display()
                 )
             });

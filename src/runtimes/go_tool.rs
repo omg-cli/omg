@@ -631,7 +631,7 @@ mod tests {
         if crate::core::testing::run_isolated_test(NAME) {
             return Ok(());
         }
-        nix::unistd::setsid()?;
+        crate::runtimes::common::detach_test_session()?;
         for fault in [
             "not-found",
             "version-mismatch",

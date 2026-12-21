@@ -18,7 +18,8 @@ use crate::core::{Package, PackageSource, paths};
 use crate::package_managers::traits::PackageManager;
 use crate::package_managers::types::{UpdateInfo, Version, parse_version, parse_version_or_zero};
 
-const MAX_MOCK_STATE_BYTES: usize = 16 * 1024 * 1024;
+// Keep a generous bound for test fixtures (e.g. >16 MiB inventory tests).
+const MAX_MOCK_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct MockState {

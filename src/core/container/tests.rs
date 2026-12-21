@@ -47,7 +47,11 @@ fn generated_recipe_requires_unknown_review_even_with_generic_yes() {
     {
         return;
     }
-    nix::unistd::setsid().expect("detach unattended generated-build fixture");
+    if let Err(error) = nix::unistd::setsid()
+        && error != nix::errno::Errno::EPERM
+    {
+        panic!("detach unattended generated-build fixture: {error}");
+    }
     let owner = tempfile::tempdir().expect("private generated-build fixture");
     let project = owner.path().join("project");
     let bin = owner.path().join("bin");

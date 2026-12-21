@@ -113,7 +113,7 @@ pub fn init(team_id: &str, name: Option<&str>, _ctx: &CliContext) -> Result<()> 
             || n.chars()
                 .any(|c| !crate::cli::style::terminal_character_allowed(c)))
     {
-        anyhow::bail!("Invalid team name (too long or contains control/bidi/invisible characters)");
+        anyhow::bail!("Invalid team name (too long or contains control characters)");
     }
 
     let cwd = std::env::current_dir()?;

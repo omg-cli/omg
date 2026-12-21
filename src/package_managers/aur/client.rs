@@ -12606,7 +12606,7 @@ mod update_error_tests {
             );
 
             // Sensitive host paths must never appear in sandbox mounts.
-            for secret in [
+            for excluded_path in [
                 "/etc/shadow",
                 "/etc/gshadow",
                 "/etc/ssh",
@@ -12620,8 +12620,8 @@ mod update_error_tests {
                 "/etc/fstab",
             ] {
                 assert!(
-                    !args.iter().any(|arg| *arg == secret),
-                    "sensitive host path {secret} must not be mounted"
+                    !args.iter().any(|arg| *arg == excluded_path),
+                    "sensitive host path {excluded_path} must not be mounted"
                 );
             }
         }
