@@ -250,4 +250,26 @@ mod tests {
         let mismatched = BTreeMap::from([("packages/local".to_owned(), "other".to_owned())]);
         assert!(parse_with_workspaces(lock, true, &mismatched).incomplete);
     }
+
+    #[test]
+    fn handles_oversized_malformed_entries_and_escaped_jsonc_strings() {
+        let oversized = vec![b' '; MAX_METADATA_BYTES + 1];
+        assert!(parse(&oversized, true).incomplete);
+
+        let lock = br#"{
+            "lockfileVersion": 2,
+            "packages": {
+                "good": ["good@1.0.0", "", {"note": "escaped \"quote\" \\\\"}, "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+                "no_at": ["no-at-sign", "", {}, "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+                "non_ws_single": ["not-a-workspace"],
+                "bad_meta": ["bad@1.0.0", "", [], "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+            }
+        }"#;
+        let parsed = parse(lock, true);
+        assert!(parsed.incomplete);
+        assert_eq!(
+            parsed.coordinates,
+            std::collections::BTreeSet::from([("good".into(), "1.0.0".into())])
+        );
+    }
 }

@@ -269,33 +269,33 @@ fn validate_with_limits(reader: impl Read, limits: ValidationLimits) -> Result<(
 mod tests {
     use super::*;
 
-    fn append_regular(builder: &mut tar::Builder<Vec<u8>>, path: &str, data: &[u8]) -> Result<()> {
+    fn append_regular(builder: &mut tar::Builder<Vec<u8>>, path: &str, data: &[u8]) {
         let mut header = tar::Header::new_gnu();
-        header.set_path(path)?;
+        header.set_path(path).expect("set regular path");
         header.set_size(data.len() as u64);
         header.set_mode(0o644);
         header.set_cksum();
-        builder.append(&header, data)?;
-        Ok(())
+        builder.append(&header, data).expect("append regular entry");
     }
 
     fn append_gnu_long(
         builder: &mut tar::Builder<Vec<u8>>,
         entry_type: tar::EntryType,
         bytes: &[u8],
-    ) -> Result<()> {
+    ) {
         let mut header = tar::Header::new_gnu();
-        header.set_path("././@LongLink")?;
+        header.set_path("././@LongLink").expect("set gnu long path");
         header.set_entry_type(entry_type);
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
         header.set_cksum();
-        builder.append(&header, bytes)?;
-        Ok(())
+        builder
+            .append(&header, bytes)
+            .expect("append gnu long entry");
     }
 
     #[test]
-    fn cumulative_extension_byte_cap_rejects_split_headers_and_counts_gnu_paths() -> Result<()> {
+    fn cumulative_extension_byte_cap_rejects_split_headers_and_counts_gnu_paths() {
         let limits = ValidationLimits {
             extension_bytes: 48,
             ..DEFAULT_LIMITS
@@ -303,39 +303,37 @@ mod tests {
 
         // Two PAX headers whose individual sizes fit under 48 bytes but whose sum exceeds it.
         let mut pax_split = tar::Builder::new(Vec::new());
-        pax_split.append_pax_extensions([("comment", b"0123456789012345".as_slice())])?;
-        pax_split.append_pax_extensions([("uname", b"0123456789012345".as_slice())])?;
-        append_regular(&mut pax_split, "usr/share/demo", b"ok")?;
-        let error = validate_with_limits(pax_split.into_inner()?.as_slice(), limits)
+        pax_split
+            .append_pax_extensions([("comment", b"0123456789012345".as_slice())])
+            .expect("pax comment");
+        pax_split
+            .append_pax_extensions([("uname", b"0123456789012345".as_slice())])
+            .expect("pax uname");
+        append_regular(&mut pax_split, "usr/share/demo", b"ok");
+        let bytes = pax_split.into_inner().expect("finish pax_split");
+        let error = validate_with_limits(bytes.as_slice(), limits)
             .expect_err("cumulative PAX byte cap must reject split headers");
         assert!(error.to_string().contains("PAX metadata exceeds limit"));
 
         // GNU longname bytes also charge against pending.bytes alongside PAX headers.
         let mut mixed = tar::Builder::new(Vec::new());
-        pax_split_fixture(
+        mixed
+            .append_pax_extensions([("comment", b"0123456789012345".as_slice())])
+            .expect("pax comment");
+        append_gnu_long(
             &mut mixed,
-            b"0123456789012345",
+            tar::EntryType::GNULongName,
             b"usr/share/long-member-path\0",
-        )?;
-        let error = validate_with_limits(mixed.into_inner()?.as_slice(), limits)
+        );
+        append_regular(&mut mixed, "placeholder", b"ok");
+        let bytes = mixed.into_inner().expect("finish mixed");
+        let error = validate_with_limits(bytes.as_slice(), limits)
             .expect_err("GNU longname bytes must count toward extension byte budget");
         assert!(error.to_string().contains("PAX metadata exceeds limit"));
-
-        Ok(())
-    }
-
-    fn pax_split_fixture(
-        builder: &mut tar::Builder<Vec<u8>>,
-        comment: &[u8],
-        gnu_path: &[u8],
-    ) -> Result<()> {
-        builder.append_pax_extensions([("comment", comment)])?;
-        append_gnu_long(builder, tar::EntryType::GNULongName, gnu_path)?;
-        append_regular(builder, "placeholder", b"ok")
     }
 
     #[test]
-    fn pending_header_limit_is_enforced_and_resets_per_member() -> Result<()> {
+    fn pending_header_limit_is_enforced_and_resets_per_member() {
         let limits = ValidationLimits {
             pending_headers: 2,
             ..DEFAULT_LIMITS
@@ -344,76 +342,92 @@ mod tests {
         // Two headers per member across two members must pass after reset.
         let mut ok_archive = tar::Builder::new(Vec::new());
         for member in ["usr/share/a", "usr/share/b"] {
-            ok_archive.append_pax_extensions([("uname", b"root".as_slice())])?;
-            ok_archive.append_pax_extensions([("gname", b"root".as_slice())])?;
-            append_regular(&mut ok_archive, member, b"ok")?;
+            ok_archive
+                .append_pax_extensions([("uname", b"root".as_slice())])
+                .expect("pax uname");
+            ok_archive
+                .append_pax_extensions([("gname", b"root".as_slice())])
+                .expect("pax gname");
+            append_regular(&mut ok_archive, member, b"ok");
         }
-        validate_with_limits(ok_archive.into_inner()?.as_slice(), limits)?;
+        let bytes = ok_archive.into_inner().expect("finish ok_archive");
+        validate_with_limits(bytes.as_slice(), limits).expect("reset per member passes");
 
         // Three consecutive extension headers before one member must fail.
         let mut too_many = tar::Builder::new(Vec::new());
-        too_many.append_pax_extensions([("uname", b"root".as_slice())])?;
-        too_many.append_pax_extensions([("gname", b"root".as_slice())])?;
-        too_many.append_pax_extensions([("comment", b"extra".as_slice())])?;
-        append_regular(&mut too_many, "usr/share/a", b"ok")?;
-        let error = validate_with_limits(too_many.into_inner()?.as_slice(), limits)
+        too_many
+            .append_pax_extensions([("uname", b"root".as_slice())])
+            .expect("pax uname");
+        too_many
+            .append_pax_extensions([("gname", b"root".as_slice())])
+            .expect("pax gname");
+        too_many
+            .append_pax_extensions([("comment", b"extra".as_slice())])
+            .expect("pax comment");
+        append_regular(&mut too_many, "usr/share/a", b"ok");
+        let bytes = too_many.into_inner().expect("finish too_many");
+        let error = validate_with_limits(bytes.as_slice(), limits)
             .expect_err("excess consecutive extension headers must fail");
         assert!(
             error
                 .to_string()
                 .contains("too many consecutive extension headers")
         );
-        Ok(())
     }
 
     #[test]
-    fn pending_key_limit_is_enforced_across_headers() -> Result<()> {
+    fn pending_key_limit_is_enforced_across_headers() {
         let limits = ValidationLimits {
             pending_keys: 2,
             ..DEFAULT_LIMITS
         };
 
         let mut builder = tar::Builder::new(Vec::new());
-        builder.append_pax_extensions([
-            ("uname", b"root".as_slice()),
-            ("gname", b"root".as_slice()),
-        ])?;
-        builder.append_pax_extensions([("comment", b"third".as_slice())])?;
-        append_regular(&mut builder, "usr/share/a", b"ok")?;
-        let error = validate_with_limits(builder.into_inner()?.as_slice(), limits)
-            .expect_err("excess pending keys must fail");
+        builder
+            .append_pax_extensions([("uname", b"root".as_slice()), ("gname", b"root".as_slice())])
+            .expect("pax keys");
+        builder
+            .append_pax_extensions([("comment", b"third".as_slice())])
+            .expect("third pax key");
+        append_regular(&mut builder, "usr/share/a", b"ok");
+        let bytes = builder.into_inner().expect("finish builder");
+        let error =
+            validate_with_limits(bytes.as_slice(), limits).expect_err("excess pending keys fail");
         assert!(error.to_string().contains("too many keys"));
-        Ok(())
     }
 
     #[test]
-    fn attribute_alias_collision_between_schily_and_libarchive_is_rejected() -> Result<()> {
+    fn attribute_alias_collision_between_schily_and_libarchive_is_rejected() {
         let mut builder = tar::Builder::new(Vec::new());
-        builder.append_pax_extensions([
-            ("SCHILY.xattr.security.capability", b"AQAAAA==".as_slice()),
-            (
-                "LIBARCHIVE.xattr.security%2Ecapability",
-                b"AQAAAA==".as_slice(),
-            ),
-        ])?;
-        append_regular(&mut builder, "usr/bin/demo", b"ok")?;
-        let error = validate(builder.into_inner()?.as_slice())
+        builder
+            .append_pax_extensions([
+                ("SCHILY.xattr.security.capability", b"AQAAAA==".as_slice()),
+                (
+                    "LIBARCHIVE.xattr.security%2Ecapability",
+                    b"AQAAAA==".as_slice(),
+                ),
+            ])
+            .expect("pax alias keys");
+        append_regular(&mut builder, "usr/bin/demo", b"ok");
+        let bytes = builder.into_inner().expect("finish builder");
+        let error = validate(bytes.as_slice())
             .expect_err("percent-decoded LIBARCHIVE alias must collide with SCHILY key");
         assert!(
             error
                 .to_string()
                 .contains("Duplicate AUR archive PAX key or attribute alias")
         );
-        Ok(())
     }
 
     #[test]
-    fn trailing_extension_header_at_eof_is_rejected() -> Result<()> {
+    fn trailing_extension_header_at_eof_is_rejected() {
         let mut pax_eof = tar::Builder::new(Vec::new());
-        append_regular(&mut pax_eof, "usr/share/demo", b"ok")?;
-        pax_eof.append_pax_extensions([("comment", b"dangling".as_slice())])?;
-        let error = validate(pax_eof.into_inner()?.as_slice())
-            .expect_err("trailing PAX header at EOF must fail");
+        append_regular(&mut pax_eof, "usr/share/demo", b"ok");
+        pax_eof
+            .append_pax_extensions([("comment", b"dangling".as_slice())])
+            .expect("trailing pax");
+        let bytes = pax_eof.into_inner().expect("finish pax_eof");
+        let error = validate(bytes.as_slice()).expect_err("trailing PAX header at EOF must fail");
         assert!(error.to_string().contains("unapplied extension metadata"));
 
         let mut gnu_eof = tar::Builder::new(Vec::new());
@@ -421,10 +435,10 @@ mod tests {
             &mut gnu_eof,
             tar::EntryType::GNULongName,
             b"usr/share/dangling\0",
-        )?;
-        let error = validate(gnu_eof.into_inner()?.as_slice())
-            .expect_err("trailing GNU longname header at EOF must fail");
+        );
+        let bytes = gnu_eof.into_inner().expect("finish gnu_eof");
+        let error =
+            validate(bytes.as_slice()).expect_err("trailing GNU longname header at EOF must fail");
         assert!(error.to_string().contains("unapplied extension metadata"));
-        Ok(())
     }
 }

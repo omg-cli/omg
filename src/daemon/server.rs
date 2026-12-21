@@ -153,6 +153,63 @@ fn verify_peer_uid(peer_uid: std::io::Result<u32>, expected_uid: u32) -> Result<
     }
 }
 
+fn accept_peer_authorized(peer_uid: std::io::Result<u32>, expected_uid: u32) -> bool {
+    match verify_peer_uid(peer_uid, expected_uid) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!("{error:#}");
+            false
+        }
+    }
+}
+
+fn evaluate_socket_health(
+    socket_path: &std::path::Path,
+    expected: SocketIdentity,
+    outcome: std::result::Result<std::io::Result<Option<SocketIdentity>>, tokio::task::JoinError>,
+) -> bool {
+    match outcome {
+        Ok(Ok(Some(current))) => current == expected,
+        Ok(Ok(None)) => false,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %error,
+                path = %socket_path.display(),
+                "Failed to inspect daemon socket during health check"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::error!(%error, "Socket health inspection task panicked");
+            false
+        }
+    }
+}
+
+fn persist_status_if_current(
+    state: &DaemonState,
+    index: &Arc<super::index::PackageIndex>,
+    cache_gen: u64,
+    res_arc: &Arc<super::protocol::StatusResult>,
+) {
+    let updated = state.with_current_index_at(index, cache_gen, || {
+        state.cache.update_status(Arc::clone(res_arc));
+    });
+    if updated {
+        state.with_current_disk_cache_at(index, cache_gen, || {
+            if let Err(error) = state.persistent.set_status(res_arc) {
+                tracing::warn!("Failed to persist status cache: {error}");
+            }
+        });
+    }
+}
+
+fn log_status_persist_join(outcome: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(error) = outcome {
+        tracing::error!("Status persistence task panicked: {error}");
+    }
+}
+
 /// Compute `(request_deadline, handler_deadline)` within one combined timeout
 /// budget, reserving a bounded flush window (`min(1s, write_cap)`) so a timed-out
 /// request can still deliver its error envelope before `request_deadline`.
@@ -418,22 +475,12 @@ async fn run_with_status_path(
             // disk under `disk_cache_lock` on the blocking pool so `index`
             // RwLock is never held across `fsync` (Tokio docs: spawn_blocking).
             let state_persist = Arc::clone(state);
-            if let Err(error) = tokio::task::spawn_blocking(move || {
-                let updated = state_persist.with_current_index_at(&index, cache_gen, || {
-                    state_persist.cache.update_status(Arc::clone(&res_arc));
-                });
-                if updated {
-                    state_persist.with_current_disk_cache_at(&index, cache_gen, || {
-                        if let Err(error) = state_persist.persistent.set_status(&res_arc) {
-                            tracing::warn!("Failed to persist status cache: {error}");
-                        }
-                    });
-                }
-            })
-            .await
-            {
-                tracing::error!("Status persistence task panicked: {error}");
-            }
+            log_status_persist_join(
+                tokio::task::spawn_blocking(move || {
+                    persist_status_if_current(&state_persist, &index, cache_gen, &res_arc);
+                })
+                .await,
+            );
         }
 
         async fn maintain(
@@ -469,25 +516,9 @@ async fn run_with_status_path(
                     // avoid blocking `stat(2)` on async worker threads) so both
                     // unlinked and replaced socket nodes trigger shutdown.
                     let path = socket_path.clone();
-                    let healthy = match tokio::task::spawn_blocking(move || socket_identity(&path))
-                        .await
-                    {
-                        Ok(Ok(Some(current))) => current == expected_socket_id,
-                        Ok(Ok(None)) => false,
-                        Ok(Err(error)) => {
-                            tracing::warn!(
-                                %error,
-                                path = %socket_path.display(),
-                                "Failed to inspect daemon socket during health check"
-                            );
-                            false
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "Socket health inspection task panicked");
-                            false
-                        }
-                    };
-                    if !healthy {
+                    let outcome =
+                        tokio::task::spawn_blocking(move || socket_identity(&path)).await;
+                    if !evaluate_socket_health(&socket_path, expected_socket_id, outcome) {
                         let failure = format!(
                             "Daemon socket {} was removed externally or replaced",
                             socket_path.display()
@@ -603,10 +634,7 @@ async fn run_with_status_path(
                     }
                 };
                 let expected_uid = nix::unistd::getuid().as_raw();
-                if let Err(error) =
-                    verify_peer_uid(stream.peer_cred().map(|cred| cred.uid()), expected_uid)
-                {
-                    tracing::warn!("{error:#}");
+                if !accept_peer_authorized(stream.peer_cred().map(|cred| cred.uid()), expected_uid) {
                     continue;
                 }
                 let state = Arc::clone(&state);
@@ -2489,5 +2517,223 @@ mod tests {
         drop(first_listener);
         drop(second_listener);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_health_peer_auth_and_persistence_error_paths() {
+        // fast_status_path_for_socket collision error
+        let collision = super::fast_status_path_for_socket(std::path::Path::new("/tmp/omg.status"))
+            .expect_err("colliding status path must fail");
+        assert!(collision.to_string().contains("collides"));
+
+        // socket_identity non-NotFound I/O error (ENOTDIR)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("regular");
+        std::fs::write(&file, b"x").expect("regular file");
+        assert!(super::socket_identity(&file.join("child.sock")).is_err());
+
+        // run_with_status_path missing socket error
+        let real_sock = dir.path().join("real.sock");
+        let listener = UnixListener::bind(&real_sock).expect("bind");
+        let pm = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "arch",
+            dir.path(),
+        ));
+        let state = Arc::new(
+            DaemonState::new_isolated(dir.path(), super::super::index::PackageIndex::empty(), pm)
+                .expect("state"),
+        );
+        let missing_err = super::run_with_status_path(
+            listener,
+            Arc::clone(&state),
+            dir.path().join("missing.sock"),
+            dir.path().join("omg.status"),
+        )
+        .await
+        .expect_err("missing socket must fail startup");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("missing or not a Unix socket")
+        );
+
+        // accept_peer_authorized true & false
+        assert!(super::accept_peer_authorized(Ok(1000), 1000));
+        assert!(!super::accept_peer_authorized(Ok(2000), 1000));
+
+        // evaluate_socket_health all outcomes
+        let id1 = super::SocketIdentity { dev: 1, ino: 10 };
+        let id2 = super::SocketIdentity { dev: 1, ino: 20 };
+        assert!(super::evaluate_socket_health(
+            &real_sock,
+            id1,
+            Ok(Ok(Some(id1)))
+        ));
+        assert!(!super::evaluate_socket_health(
+            &real_sock,
+            id1,
+            Ok(Ok(Some(id2)))
+        ));
+        assert!(!super::evaluate_socket_health(
+            &real_sock,
+            id1,
+            Ok(Ok(None))
+        ));
+        assert!(!super::evaluate_socket_health(
+            &real_sock,
+            id1,
+            Ok(Err(std::io::Error::other("stat failed")))
+        ));
+        let join_err =
+            tokio::task::spawn_blocking(|| -> std::io::Result<Option<super::SocketIdentity>> {
+                panic!("health panic")
+            })
+            .await
+            .expect_err("panic");
+        assert!(!super::evaluate_socket_health(
+            &real_sock,
+            id1,
+            Err(join_err)
+        ));
+
+        // persist_status_if_current warns on malformed disk cache without panicking
+        std::fs::write(dir.path().join("status-cache.json"), b"not json").expect("malformed");
+        let status = Arc::new(
+            crate::daemon::status_policy::status_snapshot(1, 1, 0, 0, vec![], Some((0, 0))).0,
+        );
+        super::persist_status_if_current(
+            &state,
+            &state.index_snapshot(),
+            state.cache_generation(),
+            &status,
+        );
+
+        // log_status_persist_join logs panics cleanly
+        super::log_status_persist_join(Ok(()));
+        let persist_panic = tokio::task::spawn_blocking(|| panic!("persist panic"))
+            .await
+            .expect_err("panic");
+        super::log_status_persist_join(Err(persist_panic));
+    }
+
+    #[tokio::test]
+    async fn drain_daemon_tasks_reports_panicked_workers_and_connections() {
+        let token = CancellationToken::new();
+        let mut workers = tokio::task::JoinSet::new();
+        let mut connections = tokio::task::JoinSet::new();
+        workers.spawn(async { panic!("worker failure") });
+        connections.spawn(async { panic!("connection failure") });
+        let err = super::drain_daemon_tasks(
+            &token,
+            &mut workers,
+            &mut connections,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("panicked tasks must fail drain");
+        assert!(
+            err.to_string()
+                .contains("Daemon task failed during shutdown")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_client_times_out_and_handles_closed_peer_on_timeout_and_success() {
+        use super::super::handlers::tests::{PausedInfoBackend, PausedLookup};
+        use super::super::protocol::{encode_frame, split_frame};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(PausedInfoBackend {
+            inner: crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path()),
+            started: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+            lookup: PausedLookup::Status,
+        });
+        let state = Arc::new(
+            DaemonState::new_isolated(
+                dir.path(),
+                super::super::index::PackageIndex::empty(),
+                backend.clone(),
+            )
+            .expect("state"),
+        );
+
+        // 1. Request times out and delivers timeout error envelope to client.
+        let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let mut client = tokio_util::codec::Framed::new(
+            client_stream,
+            LengthDelimitedCodec::builder()
+                .max_frame_length(super::super::protocol::MAX_FRAME_SIZE)
+                .new_codec(),
+        );
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(super::handle_client_with_idle_timeout(
+            server_stream,
+            Arc::clone(&state),
+            Duration::from_mins(1),
+            cancel.clone(),
+        ));
+        let req = encode_frame(&Request::Status { id: 101 }).expect("encode");
+        client.send(req.into()).await.expect("send");
+        backend.started.notified().await;
+        tokio::time::advance(super::REQUEST_TIMEOUT).await;
+        let reply_bytes = client.next().await.expect("frame").expect("ok");
+        let (_, payload) = split_frame(&reply_bytes).expect("split");
+        let reply: Response = bitcode::deserialize(payload).expect("decode");
+        assert!(matches!(
+            reply,
+            Response::Error {
+                id: 101,
+                code: error_codes::INTERNAL_ERROR,
+                ..
+            }
+        ));
+        drop(client);
+        server_task.await.expect("join").expect("clean exit");
+
+        // 2. Client closes socket before timeout fires -> timed_out flush error breaks cleanly.
+        let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let mut client = tokio_util::codec::Framed::new(
+            client_stream,
+            LengthDelimitedCodec::builder()
+                .max_frame_length(super::super::protocol::MAX_FRAME_SIZE)
+                .new_codec(),
+        );
+        let server_task = tokio::spawn(super::handle_client_with_idle_timeout(
+            server_stream,
+            Arc::clone(&state),
+            Duration::from_mins(1),
+            cancel.clone(),
+        ));
+        let req = encode_frame(&Request::Status { id: 102 }).expect("encode");
+        client.send(req.into()).await.expect("send");
+        backend.started.notified().await;
+        drop(client);
+        tokio::time::advance(super::REQUEST_TIMEOUT).await;
+        server_task
+            .await
+            .expect("join")
+            .expect("timeout flush failure exits cleanly");
+
+        // 3. Client closes socket before successful response -> non-timeout write error propagates.
+        let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let mut client = tokio_util::codec::Framed::new(
+            client_stream,
+            LengthDelimitedCodec::builder()
+                .max_frame_length(super::super::protocol::MAX_FRAME_SIZE)
+                .new_codec(),
+        );
+        let server_task = tokio::spawn(super::handle_client_with_idle_timeout(
+            server_stream,
+            Arc::clone(&state),
+            Duration::from_mins(1),
+            cancel,
+        ));
+        let req = encode_frame(&Request::Status { id: 103 }).expect("encode");
+        client.send(req.into()).await.expect("send");
+        backend.started.notified().await;
+        drop(client);
+        backend.resume.notify_one();
+        assert!(server_task.await.expect("join").is_err());
     }
 }

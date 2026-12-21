@@ -216,6 +216,7 @@ pub(crate) fn pathdiff_relative(from: &Path, to: &Path) -> Result<PathBuf> {
         .zip(&to_parts)
         .take_while(|(a, b)| a == b)
         .count();
+    #[cfg(windows)]
     if from.is_absolute() && shared == 0 {
         anyhow::bail!(
             "Cannot compute relative path across distinct path prefixes: {} -> {}",
@@ -1677,6 +1678,20 @@ pub(crate) async fn extract_tar_xz_staged(
 }
 
 fn extract_zip_sync(archive_path: &Path, dest_dir: &Path, strip_components: usize) -> Result<()> {
+    extract_zip_sync_with_budget(
+        archive_path,
+        dest_dir,
+        strip_components,
+        MAX_DECOMPRESSED_BYTES,
+    )
+}
+
+fn extract_zip_sync_with_budget(
+    archive_path: &Path,
+    dest_dir: &Path,
+    strip_components: usize,
+    budget: u64,
+) -> Result<()> {
     let mut task_guard = ExtractTaskGuard::start(archive_path);
     let file = File::open(archive_path)
         .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
@@ -1685,7 +1700,7 @@ fn extract_zip_sync(archive_path: &Path, dest_dir: &Path, strip_components: usiz
     task_guard.task().set_message("Extracting...");
 
     fs::create_dir_all(dest_dir)?;
-    let mut remaining_budget = MAX_DECOMPRESSED_BYTES;
+    let mut remaining_budget = budget;
 
     let mut entry_budget = ArchiveEntryBudget::default();
     anyhow::ensure!(
@@ -1886,34 +1901,20 @@ pub(crate) fn reap_stale_staging_dirs(
             );
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Failed to inspect runtime versions directory: {}",
-                    versions_dir.display()
-                )
-            });
-        }
+        Err(error) => return Err(error).context("Failed to inspect runtime versions directory"),
     }
 
     // Fast-path pre-check: avoid creating `.mutation.lock` or taking flock(2)
     // when no aged staging directory exists.
     let mut has_stale_candidate = false;
-    for entry in fs::read_dir(versions_dir).with_context(|| {
-        format!(
-            "Failed to read runtime versions directory: {}",
-            versions_dir.display()
-        )
-    })? {
+    for entry in fs::read_dir(versions_dir).context("Failed to read runtime versions directory")? {
         let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !STAGING_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
+        let is_staging = entry.file_name().to_str().is_some_and(|name| {
+            STAGING_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        });
+        if !is_staging {
             continue;
         }
         let file_type = entry.file_type()?;
@@ -1941,36 +1942,23 @@ pub(crate) fn reap_stale_staging_dirs(
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_NONBLOCK)
             .open(versions_dir)
-            .with_context(|| {
-                format!(
-                    "Failed to open runtime versions directory: {}",
-                    versions_dir.display()
-                )
-            })?;
+            .context("Failed to open runtime versions directory")?;
         let dir_meta = dir_fd.metadata()?;
         anyhow::ensure!(
             dir_meta.is_dir() && dir_meta.uid() == nix::unistd::geteuid().as_raw(),
-            "Unsafe runtime versions directory ownership: {}",
-            versions_dir.display()
+            "Unsafe runtime versions directory ownership"
         );
     }
 
     let mut reaped = 0usize;
-    for entry in fs::read_dir(versions_dir).with_context(|| {
-        format!(
-            "Failed to read runtime versions directory: {}",
-            versions_dir.display()
-        )
-    })? {
+    for entry in fs::read_dir(versions_dir).context("Failed to read runtime versions directory")? {
         let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !STAGING_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
+        let is_staging = entry.file_name().to_str().is_some_and(|name| {
+            STAGING_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        });
+        if !is_staging {
             continue;
         }
         let file_type = entry.file_type()?;
@@ -1982,17 +1970,12 @@ pub(crate) fn reap_stale_staging_dirs(
         #[cfg(unix)]
         let modified = {
             use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-            let candidate = match fs::OpenOptions::new()
+            let candidate = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(
                     nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_NONBLOCK,
                 )
-                .open(&path)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+                .open(&path)?;
             let meta = candidate.metadata()?;
             if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
                 continue;
@@ -2003,15 +1986,8 @@ pub(crate) fn reap_stale_staging_dirs(
         let modified = fs::symlink_metadata(&path)?.modified()?;
 
         if modified.elapsed().is_ok_and(|age| age >= max_age) {
-            match fs::remove_dir_all(&path) {
-                Ok(()) => reaped += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("Failed to reap stale staging directory: {}", path.display())
-                    });
-                }
-            }
+            fs::remove_dir_all(&path).context("Failed to reap stale staging directory")?;
+            reaped += 1;
         }
     }
     Ok(reaped)
@@ -2421,12 +2397,7 @@ pub(crate) fn make_staged_executable(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
         .permissions();
     permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
+    fs::set_permissions(path, permissions).context("Failed to mark staged binary executable")?;
     Ok(())
 }
 
@@ -2474,13 +2445,10 @@ pub(super) fn require_unoccupied_install_destination(version_dir: &Path) -> Resu
 }
 
 #[cfg(all(test, unix))]
-pub(crate) fn detach_test_session() -> Result<()> {
+pub(crate) fn detach_test_session() {
     // Under `cargo nextest`, each test binary already runs as its own process
-    // group/session leader so `setsid(2)` returns `EPERM`.
-    match nix::unistd::setsid() {
-        Ok(_) | Err(nix::errno::Errno::EPERM) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    // group/session leader so `setsid(2)` returns `EPERM` (its only POSIX error).
+    let _ = nix::unistd::setsid();
 }
 
 #[cfg(test)]
@@ -6704,17 +6672,8 @@ mod entry_budget_tests {
             extract_tar_gz_staged(&archive_path, staging, 1),
         )
         .await;
-        for _ in 0..500 {
-            if !staged_path.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            !staged_path.exists(),
-            "cancelled staged extraction must not leak {}",
-            staged_path.display()
-        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!staged_path.exists());
         Ok(())
     }
 
@@ -6904,6 +6863,10 @@ ID_LIKE=\"debian\"
             PathBuf::from("../sub/tool")
         );
         assert_eq!(
+            pathdiff_relative(Path::new("./stage/bin"), Path::new("./stage/sub/tool"))?,
+            PathBuf::from("../sub/tool")
+        );
+        assert_eq!(
             pathdiff_relative(Path::new("/stage/bin"), Path::new("/stage/bin"))?,
             PathBuf::from(".")
         );
@@ -6969,6 +6932,7 @@ ID_LIKE=\"debian\"
         );
         assert_eq!(find_staged_binary(&root, "missing")?, None);
         assert!(find_staged_binary(&root, "../tool").is_err());
+        assert!(find_staged_binary(&outside, "tool").is_err());
         Ok(())
     }
 
@@ -7097,6 +7061,193 @@ ID_LIKE=\"debian\"
             !is_trusted_runtime_bin_dir(&bin),
             "0o755 bin dir inside 0o777 parent outside data_dir and $HOME must be rejected"
         );
+        // Symlinked leaf and regular file are rejected by `is_trusted_runtime_dir_chain`.
+        let sym_leaf = dir.path().join("sym-bin");
+        std::os::unix::fs::symlink(&bin, &sym_leaf)?;
+        assert!(!is_trusted_runtime_dir_chain(&sym_leaf, dir.path()));
+        let regular_file = dir.path().join("not-a-dir");
+        fs::write(&regular_file, b"x")?;
+        assert!(!is_trusted_runtime_dir_chain(&regular_file, dir.path()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_archive_links_validates_hard_links_and_parent_boundaries() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("extract");
+        fs::create_dir_all(root.join("bin"))?;
+        fs::write(root.join("bin/real"), b"payload")?;
+
+        // Valid internal hard link succeeds.
+        create_archive_links(
+            vec![PendingArchiveLink::Hard {
+                path: root.join("bin/hard"),
+                target: root.join("bin/real"),
+            }],
+            &root,
+        )?;
+        assert_eq!(fs::read(root.join("bin/hard"))?, b"payload");
+
+        // Duplicate destination fails hard_link and symlink creation cleanly.
+        assert!(
+            create_archive_links(
+                vec![PendingArchiveLink::Hard {
+                    path: root.join("bin/hard"),
+                    target: root.join("bin/real"),
+                }],
+                &root,
+            )
+            .is_err()
+        );
+        assert!(
+            create_archive_links(
+                vec![PendingArchiveLink::Symbolic {
+                    path: root.join("bin/hard"),
+                    target: PathBuf::from("real"),
+                }],
+                &root,
+            )
+            .is_err()
+        );
+
+        // Missing parents fail canonicalization for both symlink and hard link.
+        assert!(
+            create_archive_links(
+                vec![PendingArchiveLink::Symbolic {
+                    path: root.join("missing/sym"),
+                    target: PathBuf::from("../bin/real"),
+                }],
+                &root,
+            )
+            .is_err()
+        );
+        assert!(
+            create_archive_links(
+                vec![PendingArchiveLink::Hard {
+                    path: root.join("missing/hard"),
+                    target: root.join("bin/real"),
+                }],
+                &root,
+            )
+            .is_err()
+        );
+
+        // Symlinked ancestor escaping `root` is rejected for both link kinds.
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        symlink(&outside, root.join("escape"))?;
+        assert!(
+            create_archive_links(
+                vec![PendingArchiveLink::Symbolic {
+                    path: root.join("escape/sym"),
+                    target: PathBuf::from("real"),
+                }],
+                &root,
+            )
+            .is_err()
+        );
+        assert!(
+            create_archive_links(
+                vec![PendingArchiveLink::Hard {
+                    path: root.join("escape/hard"),
+                    target: root.join("bin/real"),
+                }],
+                &root,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_zip_budget_and_pending_install_recovery_and_reaper_edges() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // ZIP extraction budget rejection (both declared size and streaming cap).
+        let zip_path = dir.path().join("over-budget.zip");
+        {
+            let mut archive = zip::ZipWriter::new(File::create(&zip_path)?);
+            let opts = zip::write::SimpleFileOptions::default();
+            archive.start_file("big.txt", opts)?;
+            archive.write_all(&[b'x'; 32])?;
+            archive.finish()?;
+        }
+        assert!(extract_zip_sync_with_budget(&zip_path, &dir.path().join("out"), 0, 16).is_err());
+
+        // Recoverable pending install directory is removed cleanly.
+        let pending = dir.path().join("pending-1.0");
+        fs::create_dir_all(&pending)?;
+        fs::write(pending.join(INSTALL_PENDING_MARKER), b"1.0")?;
+        require_unoccupied_install_destination(&pending)?;
+        assert!(!pending.exists());
+
+        // Reaper handles nonexistent dir and rejects non-directory path.
+        assert_eq!(
+            reap_stale_staging_dirs(
+                &dir.path().join("missing-versions"),
+                std::time::Duration::from_mins(1)
+            )?,
+            0
+        );
+        let not_a_dir = dir.path().join("not-a-dir");
+        fs::write(&not_a_dir, b"file")?;
+        assert!(reap_stale_staging_dirs(&not_a_dir, std::time::Duration::from_mins(1)).is_err());
+        assert!(begin_download(&not_a_dir).is_err());
+
+        // `begin_download` logs and continues when `.mutation.lock` is held while a stale dir exists.
+        let versions = dir.path().join("locked-versions");
+        let stale = versions.join(".download-old");
+        fs::create_dir_all(&stale)?;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
+        File::open(&stale)?.set_modified(old)?;
+        let _lease = try_lock_runtime_file(&versions, ".mutation.lock")?;
+        let dl = begin_download(&versions)?;
+        assert!(dl.path().is_dir());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn download_bounded_sidecar_enforces_declared_and_streamed_limits() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let bytes = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.expect("accept sidecar client");
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(stream.read_u8().await.expect("read byte"));
+                    }
+                    let body = b"ok-sidecar";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.expect("write head");
+                    stream.write_all(body).await.expect("write body");
+                });
+                let url = format!("http://{addr}/checksums.txt");
+                let bytes = download_bounded_sidecar(
+                    &url,
+                    MAX_SIDECAR_BYTES,
+                    std::time::Duration::from_secs(5),
+                )
+                .await?;
+                server.await.expect("sidecar server");
+                Ok::<_, anyhow::Error>(bytes)
+            })
+        })?;
+        assert_eq!(bytes, b"ok-sidecar");
         Ok(())
     }
 }

@@ -636,6 +636,88 @@ pub fn dev_container_config(project_dir: &Path) -> ContainerConfig {
 mod tests;
 
 #[cfg(test)]
+mod unit_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn development_container_name_truncates_and_falls_back_to_omg() {
+        let long_name = "a".repeat(300);
+        let truncated = development_container_name(Path::new(&long_name));
+        assert_eq!(truncated.len(), 251 + "-dev".len());
+        assert_eq!(development_container_name(Path::new("---")), "omg-dev");
+    }
+
+    #[test]
+    fn parse_listing_line_warns_and_skips_malformed_non_empty_lines() {
+        assert!(parse_listing_line("only-one-column\u{1b}[31m", 4).is_none());
+        assert!(parse_listing_line("", 4).is_none());
+    }
+
+    #[test]
+    fn build_with_options_rejects_control_args_parent_context_and_missing_paths() {
+        let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let err = manager
+            .build_with_options(
+                Path::new("Dockerfile"),
+                "fixture:tag",
+                dir.path(),
+                false,
+                &["BAD=val\n".to_string()],
+                None,
+            )
+            .expect_err("control char in build arg");
+        assert!(err.to_string().contains("control characters"));
+
+        let err = manager
+            .build_with_options(
+                Path::new("Dockerfile"),
+                "fixture:tag",
+                Path::new("../escape"),
+                false,
+                &[],
+                None,
+            )
+            .expect_err("parent dir in context");
+        assert!(err.to_string().contains("'..' is not allowed"));
+
+        let err = manager
+            .build_with_options(
+                Path::new("missing.Dockerfile"),
+                "fixture:tag",
+                dir.path(),
+                false,
+                &[],
+                None,
+            )
+            .expect_err("missing dockerfile in existing context");
+        assert!(
+            err.to_string()
+                .contains("Failed to canonicalize Dockerfile")
+        );
+
+        let missing_ctx = dir.path().join("no-such-context");
+        temp_env::with_var_unset("OMG_TEST_MODE", || {
+            let err = manager
+                .build_with_options(
+                    Path::new("Dockerfile"),
+                    "fixture:tag",
+                    &missing_ctx,
+                    false,
+                    &[],
+                    None,
+                )
+                .expect_err("missing context outside test mode");
+            assert!(
+                err.to_string()
+                    .contains("Failed to canonicalize build context")
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod security_tests {
     use super::*;
 

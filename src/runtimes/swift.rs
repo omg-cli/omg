@@ -1233,4 +1233,63 @@ mod tests {
         assert!(manager.use_version("6.2.0").is_err());
         fixture.assert_previous();
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn swift_install_resolves_latest_and_partial_via_single_release_fetch() {
+        let payload = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": "swift-6.3.3-RELEASE",
+            "prerelease": false,
+            "assets": []
+        }]))
+        .expect("serialize swift release");
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![
+                (
+                    "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+                    payload.clone(),
+                ),
+                (
+                    "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+                    payload,
+                ),
+            ],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Occupy the resolved version path so Ubuntu hosts fail locally before any network fetch.
+        fs::create_dir_all(dir.path().join("6.3.3")).expect("occupied dir");
+        let manager = SwiftManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            keyring_path: dir.path().join("keys.asc"),
+            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+        };
+        assert!(manager.install("latest").await.is_err());
+        assert!(manager.install("6").await.is_err());
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_use_version_fails_when_current_is_a_non_empty_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let version_dir = dir.path().join("6.2.0");
+        fs::create_dir_all(version_dir.join("usr/bin")).expect("usr/bin dir");
+        fs::write(version_dir.join(SWIFT_BINARY), b"#!/bin/sh\n").expect("swift binary");
+        super::super::security::fixture_bind_candidate(
+            "swift",
+            "6.2.0",
+            &version_dir,
+            &version_dir,
+        )
+        .expect("seed authority");
+        let current = dir.path().join("current");
+        fs::create_dir_all(&current).expect("blocking current dir");
+        fs::write(current.join("blocker"), b"x").expect("blocker file");
+        let manager = SwiftManager::with_paths(dir.path().to_path_buf(), dir.path().join("k.asc"));
+        assert!(manager.use_version("6.2.0").is_err());
+    }
 }

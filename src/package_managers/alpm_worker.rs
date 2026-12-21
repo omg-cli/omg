@@ -48,6 +48,12 @@ fn refresh_if_catalog_changed(loaded: &mut LoadedAlpm) -> Result<()> {
     Ok(())
 }
 
+fn log_join_result(result: &thread::Result<()>, phase: &str) {
+    if result.is_err() {
+        tracing::error!("ALPM worker panicked during {phase}");
+    }
+}
+
 impl AlpmWorker {
     pub fn new() -> Result<Self> {
         let (tx, mut rx) = request_channel();
@@ -101,9 +107,7 @@ impl AlpmWorker {
             .context("ALPM worker exited during initialization")
             .and_then(|result| result);
         if let Err(error) = ready {
-            if thread.join().is_err() {
-                tracing::error!("ALPM worker panicked during initialization");
-            }
+            log_join_result(&thread.join(), "initialization");
             return Err(error);
         }
         Ok(Self {
@@ -137,12 +141,10 @@ impl AlpmWorker {
     pub async fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.tx.take();
-        if let Some(thread) = self.thread.take() {
-            match tokio::task::spawn_blocking(move || thread.join()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => tracing::error!("ALPM worker panicked during shutdown"),
-                Err(error) => tracing::error!(%error, "Failed to join ALPM worker shutdown task"),
-            }
+        if let Some(thread) = self.thread.take()
+            && let Ok(result) = tokio::task::spawn_blocking(move || thread.join()).await
+        {
+            log_join_result(&result, "shutdown");
         }
     }
 }
@@ -156,10 +158,8 @@ impl Drop for AlpmWorker {
         // blocking_recv and destroy its native libalpm handle. Join before
         // process/runtime teardown so native destruction cannot race exit.
         self.tx.take();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("ALPM worker panicked during shutdown");
+        if let Some(thread) = self.thread.take() {
+            log_join_result(&thread.join(), "shutdown");
         }
     }
 }
@@ -505,5 +505,71 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_closed_reply_paths_behave_cleanly() {
+        let shutting_down = AlpmWorker {
+            tx: None,
+            shutdown: Arc::new(AtomicBool::new(true)),
+            thread: None,
+        };
+        let error = shutting_down
+            .list_updates()
+            .await
+            .expect_err("worker marked shutting down must reject requests");
+        assert!(error.to_string().contains("shutting down"));
+
+        let panicking = AlpmWorker {
+            tx: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            thread: Some(std::thread::spawn(|| panic!("simulated worker panic"))),
+        };
+        panicking.shutdown().await;
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let shutdown_started = Arc::new(tokio::sync::Notify::new());
+        let gated =
+            super::worker_with_shutdown_gate(started_tx, Arc::clone(&shutdown_started), release_rx);
+        gated.shutdown.store(true, Ordering::Release);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        gated
+            .tx
+            .as_ref()
+            .expect("gated sender")
+            .send(reply_tx)
+            .await
+            .expect("send shutdown wakeup");
+        started_rx.recv().expect("worker exited loop on shutdown");
+        release_tx.send(()).expect("release gated shutdown");
+        gated.shutdown().await;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn worker_skips_closed_replies_and_exits_on_shutdown_flag() {
+        let worker = AlpmWorker::new().expect("start ALPM worker");
+        let (closed_tx, closed_rx) = oneshot::channel();
+        drop(closed_rx);
+        worker
+            .tx
+            .as_ref()
+            .expect("worker sender")
+            .blocking_send(closed_tx)
+            .expect("enqueue closed reply");
+        let updates = futures::executor::block_on(worker.list_updates())
+            .expect("worker continues after closed reply");
+        let _ = updates.len();
+
+        worker.shutdown.store(true, Ordering::Release);
+        let (wake_tx, _wake_rx) = oneshot::channel();
+        worker
+            .tx
+            .as_ref()
+            .expect("worker sender")
+            .blocking_send(wake_tx)
+            .expect("enqueue shutdown wakeup");
+        drop(worker);
     }
 }

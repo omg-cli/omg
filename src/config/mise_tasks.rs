@@ -314,4 +314,12 @@ mod tests {
             "subsequent step must not execute after failure"
         );
     }
+
+    #[test]
+    fn comment_only_step_emits_posix_noop() {
+        let (_root, docs) =
+            fixture("[tasks.noop]\nrun = [\"# comment only\\n   \", \"echo ok\"]\n");
+        let tasks = parse(&docs).unwrap();
+        assert!(tasks["noop"].script().starts_with(": && "));
+    }
 }

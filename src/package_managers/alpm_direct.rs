@@ -262,15 +262,7 @@ pub fn search_sync(query: &str) -> Result<Vec<SyncPackage>> {
                 if contains_ignore_case(pkg.name(), query)
                     || pkg.desc().is_some_and(|d| contains_ignore_case(d, query))
                 {
-                    let installed = match local.pkg(pkg.name()) {
-                        Ok(_) => true,
-                        Err(alpm::Error::PkgNotFound) => false,
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("Failed to check installed state for '{}'", pkg.name())
-                            });
-                        }
-                    };
+                    let installed = local.pkg(pkg.name()).is_ok();
 
                     // Skip entries whose version fails strict ALPM parsing.
                     let Some(version) = parse_version(pkg.version()) else {
@@ -1828,6 +1820,65 @@ mod tests {
                     .map(|pkg| (pkg.repo.as_str(), pkg.name.as_str()))
                     .collect();
                 assert_eq!(identities, [("core", "linux"), ("extra", "linux")]);
+            },
+        );
+    }
+
+    #[test]
+    fn dep_demand_and_version_comparisons_cover_all_operators() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("db");
+        let local = db.join("local");
+        std::fs::create_dir_all(local.join("app-1.0-1")).unwrap();
+        std::fs::create_dir_all(local.join("cand-2.0-1")).unwrap();
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+        std::fs::write(
+            local.join("app-1.0-1/desc"),
+            "%NAME%\napp\n\n%VERSION%\n1.0-1\n\n%DEPENDS%\ndep-any\ndep-any\ndep-eq=2.0-1\ndep-ge>=2.0-1\ndep-le<=2.0-1\ndep-gt>1.0-1\ndep-lt<3.0-1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("cand-2.0-1/desc"),
+            "%NAME%\ncand\n\n%VERSION%\n2.0-1\n",
+        )
+        .unwrap();
+        let handle =
+            Alpm::new(dir.path().to_str().unwrap(), db.to_str().unwrap()).expect("ALPM handle");
+        let pkgs = handle.localdb().pkgs();
+        let demands = build_dependency_demands(pkgs);
+        assert!(demands.contains_key("dep-any"));
+
+        let cand_ver = handle.localdb().pkg("cand").unwrap().version();
+        let app = handle.localdb().pkg("app").unwrap();
+        let deps: Vec<_> = app.depends().into_iter().collect();
+        assert!(dep_matches_version(deps[0], None));
+        assert!(!dep_matches_version(deps[2], None));
+        assert!(dep_matches_version(deps[2], Some(cand_ver)));
+        assert!(dep_matches_version(deps[3], Some(cand_ver)));
+        assert!(dep_matches_version(deps[4], Some(cand_ver)));
+        assert!(dep_matches_version(deps[5], Some(cand_ver)));
+        assert!(dep_matches_version(deps[6], Some(cand_ver)));
+    }
+
+    #[test]
+    fn empty_search_explicit_count_and_local_cache_fallback() {
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(empty_search_explicit_count_and_local_cache_fallback)
+            ),
+            || {
+                assert!(search_sync("").expect("empty query").is_empty());
+                assert_eq!(get_explicit_count_fast().expect("explicit count"), 1);
+                let blocker = paths::pacman_db_dir_result()
+                    .unwrap()
+                    .join("not-a-local-dir");
+                std::fs::write(&blocker, b"file").expect("create regular-file blocker");
+                temp_env::with_var("OMG_PACMAN_LOCAL_DIR", Some(blocker.as_os_str()), || {
+                    pacman_db::invalidate_caches().expect("invalidate caches");
+                    let explicit = list_explicit_fast().expect("fallback to native libalpm");
+                    assert_eq!(explicit, vec!["pacman"]);
+                });
             },
         );
     }

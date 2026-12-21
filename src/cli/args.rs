@@ -1568,12 +1568,17 @@ mod tests {
             "-y omg install",
         ])
         .expect("complete --full must accept hyphen-prefixed values");
-        match parsed.command {
-            Commands::Complete { full, .. } => {
-                assert_eq!(full.as_deref(), Some("-y omg install"));
-            }
-            other => panic!("expected Complete, got {other:?}"),
-        }
+        assert!(matches!(
+            parsed.command,
+            Commands::Complete { ref full, .. } if full.as_deref() == Some("-y omg install")
+        ));
+    }
+
+    #[test]
+    fn hook_shell_kind_as_str_covers_all_shells() {
+        assert_eq!(HookShellKind::Bash.as_str(), "bash");
+        assert_eq!(HookShellKind::Zsh.as_str(), "zsh");
+        assert_eq!(HookShellKind::Fish.as_str(), "fish");
     }
 
     #[test]

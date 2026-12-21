@@ -358,25 +358,78 @@ mod version_request_tests {
     use super::*;
 
     #[test]
-    fn exact_pin_preserves_build_metadata() -> Result<()> {
-        let versions = tempfile::tempdir()?;
+    fn exact_pin_preserves_build_metadata() {
+        let versions = tempfile::tempdir().expect("tempdir");
         let other = versions.path().join("1.2.3+other");
-        fs::create_dir(&other)?;
-        fs::write(other.join(".omg-install-complete"), b"1.2.3+other\n")?;
+        fs::create_dir(&other).expect("create other");
+        fs::write(other.join(".omg-install-complete"), b"1.2.3+other\n").expect("mark other");
         assert_eq!(
-            resolve_installed_version_req(versions.path(), "1.2.3+requested")?,
+            resolve_installed_version_req(versions.path(), "1.2.3+requested").expect("resolve"),
             None
         );
         let requested = versions.path().join("v1.2.3+requested");
-        fs::create_dir(&requested)?;
+        fs::create_dir(&requested).expect("create requested");
         fs::write(
             requested.join(".omg-install-complete"),
             b"1.2.3+requested\n",
-        )?;
+        )
+        .expect("mark requested");
         assert_eq!(
-            resolve_installed_version_req(versions.path(), "1.2.3+requested")?,
+            resolve_installed_version_req(versions.path(), "1.2.3+requested").expect("resolve"),
             Some("v1.2.3+requested".to_owned())
         );
-        Ok(())
+    }
+
+    #[test]
+    fn normalize_version_req_handles_blank_and_comma_ranges() {
+        assert!(normalize_version_req("   ").is_none());
+        let req = normalize_version_req(">=3.10, <3.12").expect("comma range");
+        assert!(req.matches(&Version::new(3, 11, 0)));
+        assert!(!req.matches(&Version::new(3, 12, 0)));
+    }
+
+    #[test]
+    fn resolve_installed_version_req_errors_when_versions_dir_is_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let not_a_dir = dir.path().join("versions");
+        fs::write(&not_a_dir, b"not a directory").expect("write file");
+        assert!(resolve_installed_version_req(&not_a_dir, "^20").is_err());
+    }
+
+    #[test]
+    fn selected_runtime_paths_cover_flat_rust_and_registry_tools() {
+        let data = tempfile::tempdir().expect("tempdir");
+
+        // Flat runtime semver range match and miss.
+        let bun_v = data.path().join("versions/bun/1.2.0");
+        fs::create_dir_all(&bun_v).expect("create bun");
+        fs::write(bun_v.join(".omg-install-complete"), b"1.2.0\n").expect("mark bun");
+        assert_eq!(
+            resolve_flat_runtime_bin_path(data.path(), "bun", "1.2").expect("bun range"),
+            Some(bun_v)
+        );
+        assert_eq!(
+            resolve_flat_runtime_bin_path(data.path(), "bun", "9.9").expect("bun miss"),
+            None
+        );
+
+        // Registry tool installed vs missing, plus invalid rust & missing bun.
+        let rg_bin = data.path().join("versions/ripgrep/14.1.0/bin");
+        fs::create_dir_all(&rg_bin).expect("create rg");
+        fs::write(
+            data.path()
+                .join("versions/ripgrep/14.1.0/.omg-install-complete"),
+            b"14.1.0\n",
+        )
+        .expect("mark rg");
+
+        let versions = HashMap::from([
+            ("bun".to_owned(), "9.9.9".to_owned()),
+            ("rust".to_owned(), String::new()),
+            ("ripgrep".to_owned(), "14.1.0".to_owned()),
+            ("fd".to_owned(), "9.9.9".to_owned()),
+        ]);
+        let selected = selected_runtime_paths_in(data.path(), &versions).expect("select paths");
+        assert_eq!(selected, vec![("ripgrep".to_owned(), rg_bin)]);
     }
 }

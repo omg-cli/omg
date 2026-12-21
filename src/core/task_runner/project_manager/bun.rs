@@ -302,4 +302,60 @@ mod tests {
         check_bunfig(&path)?;
         Ok(())
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn bun_plan_configuration_lockfile_and_malformed_bunfig_checks() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let root = sandbox.path().join("project");
+        let home = sandbox.path().join("home");
+        let xdg = sandbox.path().join("xdg");
+        std::fs::create_dir_all(&root).expect("project dir");
+        std::fs::create_dir_all(&home).expect("home dir");
+        std::fs::create_dir_all(&xdg).expect("xdg dir");
+
+        // lockfile_present: absent, regular file, and non-regular directory.
+        assert!(!lockfile_present(&root.join("bun.lock")).expect("absent lock"));
+        std::fs::write(root.join("bun.lockb"), b"binlock").expect("bin lock");
+        assert!(lockfile_present(&root.join("bun.lockb")).expect("present lock"));
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+            ],
+            || {
+                let planned = plan(&["install".to_owned()], &root).expect("bun plan with lockb");
+                assert!(planned.resolve.is_some());
+                assert!(planned.activate.is_some());
+
+                std::fs::write(root.join(".env"), "SECRET=1\n").expect("dotenv");
+                assert!(plan(&["install".to_owned()], &root).is_err());
+                std::fs::remove_file(root.join(".env")).expect("rm dotenv");
+            },
+        );
+
+        // Non-regular lockfile directory fails closed.
+        std::fs::create_dir(root.join("bun.lock")).expect("lock dir");
+        assert!(lockfile_present(&root.join("bun.lock")).is_err());
+
+        // Malformed bunfig sections, install.preload, unknown top-level key, and non-NotFound error.
+        let bunfig = root.join("bunfig.toml");
+        std::fs::write(&bunfig, "install = \"bad\"\n").expect("bad install");
+        assert!(check_bunfig(&bunfig).is_err());
+        std::fs::write(&bunfig, "[install]\npreload = []\n").expect("empty install preload");
+        check_bunfig(&bunfig).expect("empty install preload ok");
+        std::fs::write(&bunfig, "[install]\npreload = [\"./evil.ts\"]\n").expect("install preload");
+        assert!(check_bunfig(&bunfig).is_err());
+        std::fs::write(&bunfig, "unknownTopLevel = true\n").expect("unknown top");
+        assert!(check_bunfig(&bunfig).is_err());
+
+        #[cfg(unix)]
+        {
+            let regular = root.join("plain-file");
+            std::fs::write(&regular, b"x").expect("regular file");
+            assert!(lockfile_present(&regular.join("bun.lock")).is_err());
+            assert!(check_bunfig(&regular.join("bunfig.toml")).is_err());
+        }
+    }
 }

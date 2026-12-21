@@ -957,4 +957,22 @@ mod tests {
         assert_eq!(package.depends, ["openssl", "zlib"]);
         assert_eq!(package.sources, ["https://example.test/archive#fragment"]);
     }
+
+    #[test]
+    fn scalar_append_and_variable_substitution_compose() {
+        let package = PkgBuild::parse_content(
+            r#"
+                pkgname="demo"
+                pkgver="1.0"
+                pkgrel="1"
+                pkgdesc="hello "
+                pkgdesc+="world"
+                url="https://example.test/${pkgname}-$pkgver"
+            "#,
+        )
+        .expect("scalar append and substitution should parse");
+
+        assert_eq!(package.description, "hello world");
+        assert_eq!(package.url, "https://example.test/demo-1.0");
+    }
 }

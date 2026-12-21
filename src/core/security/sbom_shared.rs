@@ -1306,4 +1306,64 @@ mod tests {
         );
         assert!(sbom.vulnerabilities[1].ratings[0].vector.is_some());
     }
+
+    #[test]
+    fn sbom_helpers_cover_origins_cvss_versions_severities_and_unknown_distro() {
+        use crate::package_managers::types::SecurityOrigin;
+
+        let origins = [
+            SecurityOrigin::ArchRepository {
+                repository: "core".into(),
+            },
+            SecurityOrigin::OtherRepository {
+                repository: "extra".into(),
+            },
+            SecurityOrigin::AurArchive,
+            SecurityOrigin::LocalArchive,
+            SecurityOrigin::DistributionPackage,
+            SecurityOrigin::NpmRegistry,
+            SecurityOrigin::CargoRegistry,
+            SecurityOrigin::PyPiRegistry,
+            SecurityOrigin::GoModule,
+            SecurityOrigin::RuntimeVendor {
+                runtime: "node".into(),
+                vendor: "nodejs".into(),
+            },
+            SecurityOrigin::Unknown,
+        ];
+        for (expected_idx, origin) in origins.iter().enumerate() {
+            assert_eq!(usize::from(security_origin_key(origin).0), expected_idx);
+        }
+
+        assert_eq!(rating_method_and_vector(None), ("other", None));
+        assert_eq!(
+            rating_method_and_vector(Some("CVSS:3.0/AV:N/AC:L")),
+            ("CVSSv3", Some("CVSS:3.0/AV:N/AC:L".to_owned()))
+        );
+        assert_eq!(
+            rating_method_and_vector(Some("AV:N/AC:L/Au:N")),
+            ("CVSSv2", Some("AV:N/AC:L/Au:N".to_owned()))
+        );
+
+        assert_eq!(normalize_cyclonedx_severity("low"), Some("low"));
+        assert_eq!(normalize_cyclonedx_severity("info"), Some("info"));
+        assert_eq!(normalize_cyclonedx_severity("informational"), Some("info"));
+        assert_eq!(normalize_cyclonedx_severity("none"), Some("none"));
+        assert_eq!(normalize_cyclonedx_severity("unknown"), Some("unknown"));
+        assert_eq!(normalize_cyclonedx_severity("bogus"), None);
+
+        let record = SbomPackage {
+            package: crate::package_managers::types::SecurityPackage {
+                name: "demo".into(),
+                version: "1.0.0".into(),
+                origin: SecurityOrigin::DistributionPackage,
+                advisory_source: None,
+                architecture: None,
+                description: String::new(),
+                licenses: Vec::new(),
+            },
+            rpm_vendor: None,
+        };
+        assert!(purl(&record, Distro::Unknown).is_err());
+    }
 }

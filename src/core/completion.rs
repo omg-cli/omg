@@ -687,4 +687,28 @@ mod tests {
             .map(|(index, _)| index)
             .collect()
     }
+
+    #[test]
+    fn runtime_version_completion_handles_unknown_and_invalid_rust_pins() {
+        let root = tempfile::tempdir().expect("temp root");
+        let child = root.path().join("sub");
+        std::fs::create_dir(&child).expect("create child dir");
+
+        // Unknown runtime returns empty immediately via `_ => return Ok(true)`.
+        let unknown =
+            CompletionEngine::probe_context_from(root.path(), "unknown-rt").expect("unknown");
+        assert!(unknown.is_empty());
+
+        // Invalid rust-toolchain.toml in start dir returns Err with context.
+        std::fs::write(root.path().join("rust-toolchain.toml"), "[[[invalid toml")
+            .expect("write invalid toolchain");
+        let err = CompletionEngine::probe_context_from(root.path(), "rust")
+            .expect_err("invalid rust-toolchain.toml in start dir must fail");
+        assert!(err.to_string().contains("Failed to parse"));
+
+        // Invalid rust-toolchain.toml in ancestor dir logs warning and continues.
+        let ancestor_ok = CompletionEngine::probe_context_from(&child, "rust")
+            .expect("invalid ancestor metadata is ignored");
+        assert!(ancestor_ok.is_empty());
+    }
 }

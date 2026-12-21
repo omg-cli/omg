@@ -574,11 +574,10 @@ fn read_bounded_regular_file_inner(
         let uid = metadata.uid();
         let mode = metadata.mode();
         if (uid != euid && uid != 0) || (mode & 0o022 != 0) {
+            let display_path = path.display();
+            let mode_bits = mode & 0o7777;
             tracing::warn!(
-                path = %path.display(),
-                uid,
-                mode = format_args!("{:o}", mode & 0o7777),
-                "Ignoring untrusted ancestor configuration file"
+                "Ignoring untrusted ancestor configuration file {display_path} (uid={uid}, mode={mode_bits:o})"
             );
             return Ok(None);
         }
@@ -1426,3 +1425,89 @@ fn parse_nul_env(output: &[u8]) -> HashMap<String, String> {
 #[cfg(test)]
 #[path = "mise_env_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn parser_rejects_unsupported_shapes_and_handles_file_arrays_and_expand() {
+        let mut bad_default = toml::Table::new();
+        bad_default.insert("default".into(), toml::Value::Boolean(true));
+        assert!(parse_entry("A", &toml::Value::Table(bad_default)).is_err());
+        assert!(parse_entry("A", &toml::Value::Array(vec![])).is_err());
+        assert!(directive_paths(&toml::Value::Integer(1), "_.path").is_err());
+        assert!(parse_file_directive(&toml::Value::Integer(1)).is_err());
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join(".env.a"), "BASE=hello\n").expect("write .env.a");
+        std::fs::write(dir.path().join(".env.b"), "DERIVED=$BASE/world\n").expect("write .env.b");
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "[env._]\nfile = [\".env.a\", { path = \".env.b\", expand = true }]\n",
+        )
+        .expect("write mise.toml");
+
+        let resolved = load_mise_env_chain_with_sources(
+            dir.path(),
+            &HashMap::new(),
+            Strictness::Strict,
+            false,
+        )
+        .expect("safe _.file array with expand succeeds");
+        assert!(
+            resolved
+                .set
+                .contains(&("DERIVED".to_owned(), "hello/world".to_owned()))
+        );
+    }
+
+    #[test]
+    fn required_entries_enforce_strict_lenient_and_redaction() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "[env]\nSECRET_TOKEN = { required = true, redact = true }\n",
+        )
+        .expect("write mise.toml");
+
+        assert!(
+            load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), Strictness::Strict, true)
+                .is_err()
+        );
+        let lenient = load_mise_env_chain_with_sources(
+            dir.path(),
+            &HashMap::new(),
+            Strictness::Lenient,
+            true,
+        )
+        .expect("lenient skips missing required");
+        assert!(!lenient.redacted.contains("SECRET_TOKEN"));
+
+        let base = HashMap::from([("SECRET_TOKEN".to_owned(), "s3cr3t".to_owned())]);
+        let present = load_mise_env_chain_with_sources(dir.path(), &base, Strictness::Strict, true)
+            .expect("present required succeeds");
+        assert!(present.redacted.contains("SECRET_TOKEN"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sourced_script_rejects_early_exit_and_oversized_stdout() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let env: HashMap<String, String> = std::env::vars().collect();
+
+        let early = dir.path().join("early.sh");
+        std::fs::write(&early, "exit 0\n").expect("write early exit script");
+        assert!(eval_sourced_file(&early, &env).is_err());
+
+        use std::fmt::Write as _;
+        let huge = dir.path().join("huge.sh");
+        let chunk = "x".repeat(60 * 1024);
+        let mut script = String::new();
+        for idx in 0..20 {
+            writeln!(script, "export OMG_BIG_{idx}='{chunk}'").expect("append export");
+        }
+        std::fs::write(&huge, script).expect("write oversized env script");
+        assert!(eval_sourced_file(&huge, &env).is_err());
+    }
+}

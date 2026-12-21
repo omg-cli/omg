@@ -222,6 +222,23 @@ pub(super) fn review(
     command: &Command,
     root: &Path,
 ) -> Result<Option<ReviewedProject>> {
+    let policy = crate::core::security::SecurityPolicy::load_current()?;
+    review_with_source(
+        manager,
+        command,
+        root,
+        &policy,
+        &VulnerabilityScanner::new(),
+    )
+}
+
+fn review_with_source(
+    manager: &str,
+    command: &Command,
+    root: &Path,
+    policy: &crate::core::security::SecurityPolicy,
+    scanner: &dyn crate::core::security::vulnerability::VulnerabilitySource,
+) -> Result<Option<ReviewedProject>> {
     let Some(manager) = super::normalize_js_manager(OsStr::new(manager)) else {
         return Ok(None);
     };
@@ -233,7 +250,6 @@ pub(super) fn review(
     let Some(locks) = lock_name(manager, action) else {
         return Ok(None);
     };
-    let policy = crate::core::security::SecurityPolicy::load_current()?;
     ensure!(
         policy.advisory_requirement
             != crate::core::security::policy::AdvisoryRequirement::FreshSnapshot,
@@ -307,7 +323,7 @@ pub(super) fn review(
         &gaps,
         hex::encode(args.finalize()),
     ))?;
-    package_review::review(&inventory, &context, &gaps, &VulnerabilityScanner::new())
+    package_review::review(&inventory, &context, &gaps, scanner)
         .context("Project dependency review failed")?;
     ensure!(
         locate(root, locks)? == lock_root && identity(lock_root, locks)?.1 == digest,
@@ -462,5 +478,186 @@ mod tests {
             &s(&["--prefix", "sub", "run", "install"])
         ));
         assert!(!is_manager_operation("yarn", &s(&["--version"])));
+    }
+
+    struct CleanSource;
+
+    impl crate::core::security::vulnerability::VulnerabilitySource for CleanSource {
+        fn assess_packages<'a>(
+            &'a self,
+            inventory: &'a [SecurityPackage],
+            _evidence_use: crate::core::security::vulnerability::AssessmentUse,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            Vec<crate::core::security::vulnerability::PackageAssessment>,
+                            crate::core::security::vulnerability::VulnerabilityError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(inventory
+                    .iter()
+                    .cloned()
+                    .map(
+                        |package| crate::core::security::vulnerability::PackageAssessment {
+                            package,
+                            coverage:
+                                crate::core::security::vulnerability::PackageCoverage::Assessed {
+                                    provenance:
+                                        crate::core::security::scan::AdvisoryProvenance::Osv {
+                                            ecosystem: "npm".into(),
+                                        },
+                                },
+                            findings: Vec::new(),
+                        },
+                    )
+                    .collect())
+            })
+        }
+    }
+
+    #[test]
+    fn extract_operation_covers_scoping_delimiters_and_fallback_branches() {
+        assert!(extract_operation("npm", &[None, Some("install")]).is_some());
+        assert!(extract_operation("npm", &[Some("--"), Some("install")]).is_none());
+        assert!(
+            extract_operation(
+                "yarn",
+                &[Some("workspaces"), Some("foreach"), Some("install")]
+            )
+            .is_some()
+        );
+        assert!(
+            extract_operation("yarn", &[Some("workspace"), Some("app"), Some("add")]).is_some()
+        );
+        assert!(extract_operation("pnpm", &[Some("recursive"), Some("install")]).is_some());
+        assert!(extract_operation("npm", &[Some("test")]).is_none());
+        assert!(
+            extract_operation("npm", &[Some("--unknown"), Some("val"), Some("install")]).is_some()
+        );
+        assert!(extract_operation("yarn", &[Some("--frozen-lockfile")]).is_some());
+        assert!(extract_operation("bun", &[Some("a"), Some("pkg")]).is_some());
+    }
+
+    #[test]
+    fn locate_falls_back_to_root_and_propagates_non_not_found_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let found = locate(dir.path(), &["definitely-missing-lockfile.lock"]).expect("locate");
+        assert_eq!(found, dir.path());
+
+        #[cfg(unix)]
+        {
+            let file_path = dir.path().join("not-a-dir");
+            std::fs::write(&file_path, b"x").expect("write file");
+            assert!(locate(&file_path, &["package-lock.json"]).is_err());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn review_covers_clean_root_workspace_managers_incomplete_and_policy_gates() {
+        let root_dir = tempfile::tempdir().expect("tempdir");
+        let root = root_dir.path();
+
+        let npm_lock = br#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "root"},
+                "node_modules/lodash": {
+                    "version": "4.17.21",
+                    "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+                    "integrity": "sha512-v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZNrsQ+LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvSg=="
+                }
+            }
+        }"#;
+        std::fs::write(root.join("package.json"), br#"{"name":"root"}"#).expect("package.json");
+        std::fs::write(root.join("package-lock.json"), npm_lock).expect("package-lock.json");
+
+        let workspace = root.join("packages/app");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::write(workspace.join("package.json"), br#"{"name":"app"}"#).expect("ws pkg");
+
+        let default_policy = crate::core::security::SecurityPolicy::default();
+        let fresh_policy = crate::core::security::SecurityPolicy {
+            advisory_requirement: crate::core::security::policy::AdvisoryRequirement::FreshSnapshot,
+            ..crate::core::security::SecurityPolicy::default()
+        };
+
+        let mut non_js = Command::new("cargo");
+        non_js.arg("build");
+        assert!(review("cargo", &non_js, root).expect("cargo").is_none());
+
+        let mut npm_ci = Command::new("npm");
+        npm_ci.arg("ci");
+        for (key, _) in std::env::vars_os() {
+            npm_ci.env_remove(&key);
+        }
+        let reviewed = review_with_source("npm", &npm_ci, root, &default_policy, &CleanSource)
+            .expect("clean npm ci review")
+            .expect("reviewed project");
+        // Unchanged lockfile returns immediately.
+        reviewed.report_changes(root);
+
+        // Workspace review exercises root != lock_root manifest binding.
+        let ws_reviewed =
+            review_with_source("npm", &npm_ci, &workspace, &default_policy, &CleanSource)
+                .expect("clean workspace npm ci review")
+                .expect("ws reviewed");
+        assert_eq!(ws_reviewed.manager, "npm");
+
+        // Changed lockfile with empty packages exercises audit_changed_lock + print_project_audit.
+        std::fs::write(
+            root.join("package-lock.json"),
+            br#"{"lockfileVersion": 3, "packages": {}}"#,
+        )
+        .expect("update lockfile");
+        reviewed.report_changes(root);
+
+        // Deleted lockfile exercises report_changes warning path.
+        std::fs::remove_file(root.join("package-lock.json")).expect("remove lockfile");
+        reviewed.report_changes(root);
+
+        // Missing lockfile exercises incomplete/empty inventory warning & gap path.
+        let err = review_with_source("npm", &npm_ci, root, &default_policy, &CleanSource)
+            .err()
+            .expect("missing lockfile requires interactive consent");
+        assert!(err.to_string().contains("Project dependency review failed"));
+
+        // Frozen flag checks for yarn, bun, and pnpm.
+        std::fs::write(root.join("yarn.lock"), b"# yarn lockfile v1\n").expect("yarn.lock");
+        let mut yarn_cmd = Command::new("yarn");
+        yarn_cmd.arg("--immutable");
+        assert!(
+            review_with_source("yarn", &yarn_cmd, root, &default_policy, &CleanSource).is_err()
+        );
+
+        std::fs::write(root.join("bun.lock"), b"{}").expect("bun.lock");
+        let mut bun_ci = Command::new("bun");
+        bun_ci.arg("ci");
+        assert!(review_with_source("bun", &bun_ci, root, &default_policy, &CleanSource).is_err());
+
+        let mut bun_frozen = Command::new("bun");
+        bun_frozen.args(["install", "--frozen-lockfile"]);
+        assert!(
+            review_with_source("bun", &bun_frozen, root, &default_policy, &CleanSource).is_err()
+        );
+
+        std::fs::write(root.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n")
+            .expect("pnpm-lock.yaml");
+        let mut pnpm_cmd = Command::new("pnpm");
+        pnpm_cmd.args(["install", "--frozen-lockfile"]);
+        assert!(
+            review_with_source("pnpm", &pnpm_cmd, root, &default_policy, &CleanSource).is_err()
+        );
+
+        // FreshSnapshot policy fails closed before lockfile inspection.
+        let policy_err = review_with_source("npm", &npm_ci, root, &fresh_policy, &CleanSource)
+            .err()
+            .expect("fresh_snapshot must fail");
+        assert!(policy_err.to_string().contains("fresh snapshot policy"));
     }
 }

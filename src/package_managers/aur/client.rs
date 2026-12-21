@@ -11580,11 +11580,11 @@ finally:
                         .contains("built under the Standard AUR profile"),
                     "{error:#}"
                 );
+                let wave_archive =
+                    AuthorizedArchive::from_snapshot(ArchiveSnapshot::capture(&archive)?)?;
                 let wave = [
                     BuiltPackages {
-                        archives: vec![AuthorizedArchive::from_snapshot(
-                            ArchiveSnapshot::capture(&archive)?,
-                        )?],
+                        archives: vec![wave_archive],
                         profile: AurSecurityProfile::Hardened,
                         requested_outputs: BTreeSet::from(["demo".to_owned()]),
                     },
@@ -11792,10 +11792,10 @@ finally:
             "pkgname = demo\npkgbase = demo\npkgver = 1-1\n",
             None,
         );
+        let standard_archive =
+            AuthorizedArchive::from_snapshot(ArchiveSnapshot::capture(&archive)?)?;
         let standard = BuiltPackages {
-            archives: vec![AuthorizedArchive::from_snapshot(ArchiveSnapshot::capture(
-                &archive,
-            )?)?],
+            archives: vec![standard_archive],
             profile: AurSecurityProfile::Standard,
             requested_outputs: BTreeSet::from(["demo".to_owned()]),
         };
@@ -12026,9 +12026,8 @@ finally:
                 &format!("pkgname = {name}\npkgbase = omg-fixture-split\npkgver = 1-1\n"),
                 None,
             );
-            archives.push(AuthorizedArchive::from_snapshot(ArchiveSnapshot::capture(
-                &archive,
-            )?)?);
+            let snapshot = ArchiveSnapshot::capture(&archive)?;
+            archives.push(AuthorizedArchive::from_snapshot(snapshot)?);
         }
         let mut batch = BuiltPackages {
             archives,
@@ -12419,7 +12418,8 @@ mod update_error_tests {
         std::fs::write(
             real.join(".SRCINFO"),
             "pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\n",
-        )?;
+        )
+        .expect("write .SRCINFO");
         let link = dir.path().join("symlink-root");
         std::os::unix::fs::symlink(&real, &link)?;
 
@@ -12434,23 +12434,25 @@ mod update_error_tests {
 
     #[cfg(feature = "pgp")]
     #[test]
-    fn fetch_missing_pgp_keys_refuses_network_fetch_when_offline() -> Result<()> {
+    #[serial_test::serial]
+    fn fetch_missing_pgp_keys_refuses_network_fetch_when_offline() {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-        const TEST: &str = "package_managers::aur::client::update_error_tests::fetch_missing_pgp_keys_refuses_network_fetch_when_offline";
-        if crate::core::testing::run_isolated_test(TEST) {
-            return Ok(());
-        }
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir()
+            .expect("private fixture dir");
         let gnupg_home = dir.path().join("gnupg");
-        std::fs::DirBuilder::new().mode(0o700).create(&gnupg_home)?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&gnupg_home)
+            .expect("create gnupg_home");
         let pkgbuild = dir.path().join("PKGBUILD");
         std::fs::write(
             &pkgbuild,
             "pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('0123456789ABCDEF0123456789ABCDEF01234567')\n",
-        )?;
+        )
+        .expect("write PKGBUILD");
         let mut settings = Settings::default();
         settings.aur.allow_network = false;
         let client = AurClient {
@@ -12459,25 +12461,21 @@ mod update_error_tests {
             package_base_locks: Arc::new(dashmap::DashMap::new()),
             attended: Some(false),
         };
-        temp_env::with_var(
-            "GNUPGHOME",
-            Some(gnupg_home.as_os_str()),
-            || -> Result<()> {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let error = runtime
-                    .block_on(client.fetch_missing_pgp_keys(&pkgbuild))
-                    .expect_err("offline AUR build must refuse outbound keyserver fetch");
-                assert!(
-                    error.to_string().contains(
-                        "outbound keyserver fetch is disabled when aur.allow_network=false"
-                    ),
-                    "{error:#}"
-                );
-                Ok(())
-            },
-        )
+        temp_env::with_var("GNUPGHOME", Some(gnupg_home.as_os_str()), || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let error = runtime
+                .block_on(client.fetch_missing_pgp_keys(&pkgbuild))
+                .expect_err("offline AUR build must refuse outbound keyserver fetch");
+            assert!(
+                error
+                    .to_string()
+                    .contains("outbound keyserver fetch is disabled when aur.allow_network=false"),
+                "{error:#}"
+            );
+        });
     }
 
     #[test]
@@ -12583,11 +12581,9 @@ mod update_error_tests {
 
             // Blanket `/etc` mount must never be present.
             assert!(
-                !args.windows(3).any(|w| {
-                    (w[0] == "--ro-bind" || w[0] == "--ro-bind-try")
-                        && w[1] == "/etc"
-                        && w[2] == "/etc"
-                }),
+                !args
+                    .windows(3)
+                    .any(|w| [w[1], w[2]] == [std::ffi::OsStr::new("/etc"); 2]),
                 "blanket /etc bind mount must not be used"
             );
 
@@ -12636,5 +12632,423 @@ mod update_error_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn restore_reviewed_files_covers_regular_nested_and_symlink_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private dir");
+        let root = owner.path().join("checkout");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub");
+        std::fs::write(root.join("PKGBUILD"), b"pkgname=demo\npkgver=1\npkgrel=1\n")
+            .expect("write PKGBUILD");
+        std::fs::write(
+            root.join(".SRCINFO"),
+            b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
+        )
+        .expect("write .SRCINFO");
+        let nested = sub.join("nested.txt");
+        std::fs::write(&nested, b"original-nested").expect("write nested");
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod nested");
+        let link = sub.join("link.txt");
+        std::os::unix::fs::symlink("nested.txt", &link).expect("create symlink");
+
+        // Missing directory fails capture.
+        assert!(ReviewedSource::capture(&owner.path().join("missing")).is_err());
+
+        let reviewed = ReviewedSource::capture(&root).expect("capture reviewed source");
+
+        // Missing root and symlinked root fail restore.
+        assert!(
+            reviewed
+                .restore_reviewed_files(&owner.path().join("missing"))
+                .is_err()
+        );
+        let root_link = owner.path().join("root-link");
+        std::os::unix::fs::symlink(&root, &root_link).expect("create root symlink");
+        assert!(reviewed.restore_reviewed_files(&root_link).is_err());
+
+        // Modify nested regular file -> restores content and preserves mode; matching symlink stays intact.
+        std::fs::write(&nested, b"mutated").expect("mutate nested");
+        reviewed
+            .restore_reviewed_files(&root)
+            .expect("restore modified nested");
+        assert_eq!(
+            std::fs::read(&nested).expect("read restored"),
+            b"original-nested"
+        );
+        assert_eq!(
+            std::fs::metadata(&nested)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        // Delete entire subdir -> recreates subdir, regular file, and symlink.
+        std::fs::remove_dir_all(&sub).expect("remove sub");
+        reviewed
+            .restore_reviewed_files(&root)
+            .expect("recreate sub");
+        assert_eq!(
+            std::fs::read(&nested).expect("read recreated"),
+            b"original-nested"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).expect("read link"),
+            Path::new("nested.txt")
+        );
+
+        // Change symlink target -> replaced with reviewed target.
+        std::fs::remove_file(&link).expect("rm link");
+        std::os::unix::fs::symlink("../PKGBUILD", &link).expect("retarget link");
+        reviewed
+            .restore_reviewed_files(&root)
+            .expect("restore retargeted link");
+        assert_eq!(
+            std::fs::read_link(&link).expect("read link"),
+            Path::new("nested.txt")
+        );
+
+        // Replace symlink with regular file -> replaced with reviewed symlink.
+        std::fs::remove_file(&link).expect("rm link");
+        std::fs::write(&link, b"regular-file").expect("write regular at link");
+        reviewed
+            .restore_reviewed_files(&root)
+            .expect("restore file-over-link");
+        assert_eq!(
+            std::fs::read_link(&link).expect("read link"),
+            Path::new("nested.txt")
+        );
+
+        // Replace symlink with directory -> rejected.
+        std::fs::remove_file(&link).expect("rm link");
+        std::fs::create_dir(&link).expect("mkdir at link");
+        assert!(reviewed.restore_reviewed_files(&root).is_err());
+        std::fs::remove_dir(&link).expect("rmdir at link");
+        std::os::unix::fs::symlink("nested.txt", &link).expect("restore link");
+
+        // Replace reviewed regular file with symlink -> rejected.
+        std::fs::remove_file(&nested).expect("rm nested");
+        std::os::unix::fs::symlink("../PKGBUILD", &nested).expect("symlink at nested");
+        assert!(reviewed.restore_reviewed_files(&root).is_err());
+        std::fs::remove_file(&nested).expect("rm nested symlink");
+
+        // Replace parent subdir with a regular file -> rejected.
+        std::fs::remove_dir_all(&sub).expect("rm sub");
+        std::fs::write(&sub, b"not-a-dir").expect("file at sub");
+        assert!(reviewed.restore_reviewed_files(&root).is_err());
+        std::fs::remove_file(&sub).expect("rm file at sub");
+
+        // CurDir component is accepted; ParentDir component is rejected.
+        let cur_source = ReviewedSource {
+            files: BTreeMap::from([(PathBuf::from("./cur.txt"), b"ok".to_vec())]),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        cur_source
+            .restore_reviewed_files(&root)
+            .expect("curdir component");
+        assert_eq!(
+            std::fs::read(root.join("cur.txt")).expect("read cur"),
+            b"ok"
+        );
+
+        let bad_source = ReviewedSource {
+            files: BTreeMap::from([(PathBuf::from("../escape.txt"), b"no".to_vec())]),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        assert!(bad_source.restore_reviewed_files(&root).is_err());
+    }
+
+    #[test]
+    fn verify_built_aur_dependency_checks_version_relations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("demo-2.0-1-any.pkg.tar.gz");
+        let file = File::create(&archive).expect("create archive");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let pkginfo = b"arch = any\npackager = Fixture Maintainer <fixture@example.invalid>\npkgname = demo\npkgbase = demo\npkgver = 2.0-1\n";
+        let buildinfo = b"format = 2\npkgname = demo\npkgbase = demo\npkgver = 2.0-1\npkgarch = any\npackager = Fixture Maintainer <fixture@example.invalid>\n";
+        for (name, bytes) in [
+            (".PKGINFO", pkginfo.as_slice()),
+            (".BUILDINFO", buildinfo.as_slice()),
+            (".MTREE", b"#mtree\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).expect(name);
+        }
+        builder
+            .into_inner()
+            .expect("inner")
+            .finish()
+            .expect("finish");
+
+        let snapshot = ArchiveSnapshot::capture(&archive).expect("capture snapshot");
+        let built = BuiltPackages {
+            archives: vec![AuthorizedArchive::from_snapshot(snapshot).expect("authorize")],
+            profile: AurSecurityProfile::Standard,
+            requested_outputs: BTreeSet::from(["demo".to_owned()]),
+        };
+
+        let ok_target = AurTarget {
+            name: "demo".to_owned(),
+            relations: vec!["demo>=1.0".to_owned()],
+        };
+        verify_built_aur_dependency(&ok_target, &built).expect("satisfied relation");
+
+        let fail_target = AurTarget {
+            name: "demo".to_owned(),
+            relations: vec!["demo>=3.0".to_owned()],
+        };
+        assert!(verify_built_aur_dependency(&fail_target, &built).is_err());
+    }
+
+    #[test]
+    fn decode_aur_rpc_body_rejects_non_object_json() {
+        assert!(decode_aur_rpc_body::<AurResponse>(b"[]").is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unattended_install_and_missing_pkgbuild_and_clone_and_log_dir_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private dir");
+
+        // 1. open_private_build_log rejects file-at-_logs and symlink-at-_logs.
+        let file_logs = dir.path().join("file_logs");
+        std::fs::write(&file_logs, b"not-a-dir").expect("write file_logs");
+        assert!(AurClient::open_private_build_log(&file_logs.join("demo.log")).is_err());
+
+        let real_logs = dir.path().join("real_logs");
+        std::fs::create_dir(&real_logs).expect("mkdir real_logs");
+        let symlink_logs = dir.path().join("symlink_logs");
+        std::os::unix::fs::symlink(&real_logs, &symlink_logs).expect("symlink logs");
+        assert!(AurClient::open_private_build_log(&symlink_logs.join("demo.log")).is_err());
+
+        // 2. git_clone_from reports failure on missing local repository.
+        let client = AurClient {
+            build_dir: dir.path().join("aur"),
+            settings: Settings::default(),
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+        let missing_repo = dir.path().join("no-such-repo");
+        assert!(
+            client
+                .git_clone_from("missing", &missing_repo.to_string_lossy())
+                .await
+                .is_err()
+        );
+
+        // 3. install_authorized_package_outputs returns PkgbuildNotFound if PKGBUILD disappears.
+        let checkout = client.build_dir.join("vanished");
+        std::fs::create_dir_all(&checkout).expect("mkdir checkout");
+        std::fs::write(
+            checkout.join("PKGBUILD"),
+            b"pkgname=vanished\npkgver=1\npkgrel=1\n",
+        )
+        .expect("write PKGBUILD");
+        std::fs::write(
+            checkout.join(".SRCINFO"),
+            b"pkgbase = vanished\n\tpkgver = 1\n\tpkgrel = 1\npkgname = vanished\n",
+        )
+        .expect("write .SRCINFO");
+        let reviewed = ReviewedSource::capture(&checkout).expect("capture");
+        let lifecycle = client
+            .acquire_build_lifecycle()
+            .await
+            .expect("lifecycle lease");
+        std::fs::remove_file(checkout.join("PKGBUILD")).expect("remove PKGBUILD");
+        let authorized = AuthorizedBuild {
+            lifecycle_guard: lifecycle,
+            package: "vanished".to_owned(),
+            requested_outputs: vec!["vanished".to_owned()],
+            reviewed_digest: reviewed,
+        };
+        assert!(
+            client
+                .install_authorized_package_outputs(authorized, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn install_built_packages_unattended_rejects_privileged_hook() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private dir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[aur]\nsecurity_profile = 'standard'\n",
+        )
+        .expect("write config");
+        let archive = dir.path().join("hooked-1-1-any.pkg.tar.gz");
+        let file = File::create(&archive).expect("create archive");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let pkginfo = b"arch = any\npackager = Fixture Maintainer <fixture@example.invalid>\npkgname = hooked\npkgbase = hooked\npkgver = 1-1\n";
+        let buildinfo = b"format = 2\npkgname = hooked\npkgbase = hooked\npkgver = 1-1\npkgarch = any\npackager = Fixture Maintainer <fixture@example.invalid>\n";
+        for (name, bytes) in [
+            (".PKGINFO", pkginfo.as_slice()),
+            (".BUILDINFO", buildinfo.as_slice()),
+            (".MTREE", b"#mtree\n".as_slice()),
+            (".INSTALL", b"post_install() { :; }\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).expect(name);
+        }
+        builder
+            .into_inner()
+            .expect("inner")
+            .finish()
+            .expect("finish");
+
+        let snapshot = ArchiveSnapshot::capture(&archive).expect("capture");
+        let batch = BuiltPackages {
+            archives: vec![AuthorizedArchive::from_snapshot(snapshot).expect("authorize")],
+            profile: AurSecurityProfile::Standard,
+            requested_outputs: BTreeSet::from(["hooked".to_owned()]),
+        };
+
+        temp_env::with_vars(
+            [
+                ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+            ],
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let error = runtime
+                    .block_on(AurClient::install_built_packages_unattended(
+                        std::slice::from_ref(&batch),
+                        None,
+                    ))
+                    .expect_err("unattended privileged hook must be rejected");
+                assert!(
+                    error.to_string().contains("attended approval is required"),
+                    "{error:#}"
+                );
+            },
+        );
+    }
+
+    #[cfg(feature = "pgp")]
+    #[test]
+    #[serial_test::serial]
+    fn create_scoped_pgp_home_with_fetched_imports_cert_and_reuses_present_key() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private dir");
+        let source_home = dir.path().join("gnupg");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&source_home)
+            .expect("create gnupg");
+        let cache_dir = dir.path().join("cache");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&cache_dir)
+            .expect("create cache");
+
+        // Missing present key triggers export error path.
+        let missing = "0123456789ABCDEF0123456789ABCDEF01234567".to_owned();
+        assert!(
+            create_scoped_pgp_home_with_fetched(
+                std::slice::from_ref(&missing),
+                std::slice::from_ref(&missing),
+                &[],
+                &source_home,
+                &cache_dir,
+            )
+            .is_err()
+        );
+
+        // Fresh in-memory cert imported directly into ephemeral keyring without touching source_home.
+        let (cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+            .add_userid("OMG Coverage <coverage@example.invalid>")
+            .generate()
+            .expect("generate cert");
+        let fpr = cert.fingerprint().to_hex();
+        let scoped = create_scoped_pgp_home_with_fetched(
+            std::slice::from_ref(&fpr),
+            &[],
+            &[(fpr.clone(), cert.clone())],
+            &source_home,
+            &cache_dir,
+        )
+        .expect("import fetched cert into ephemeral keyring");
+        assert!(
+            crate::core::security::keyserver::is_key_in_gnupg(&fpr, scoped.path())
+                .expect("check scoped keyring")
+        );
+
+        // Import cert into source_home and verify offline fetch_missing_pgp_keys reuses present key.
+        crate::core::security::keyserver::import_key_into_gnupg(&cert, &source_home)
+            .expect("import into source_home");
+        let pkgbuild = dir.path().join("PKGBUILD");
+        std::fs::write(
+            &pkgbuild,
+            format!("pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('{fpr}')\n"),
+        )
+        .expect("write PKGBUILD");
+        let mut settings = Settings::default();
+        settings.aur.allow_network = false;
+        let client = AurClient {
+            build_dir: dir.path().join("build"),
+            settings,
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+        temp_env::with_vars(
+            [
+                ("GNUPGHOME", Some(source_home.as_os_str())),
+                ("OMG_CACHE_DIR", Some(cache_dir.as_os_str())),
+            ],
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let keyring = runtime
+                    .block_on(client.fetch_missing_pgp_keys(&pkgbuild))
+                    .expect("offline reuse of present PGP key")
+                    .expect("scoped keyring created");
+                assert!(
+                    crate::core::security::keyserver::is_key_in_gnupg(&fpr, keyring.path())
+                        .expect("verify present key in scoped keyring")
+                );
+            },
+        );
     }
 }

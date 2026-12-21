@@ -330,3 +330,29 @@ pub(super) fn sync_audit_directory(path: &Path) -> Result<(), AuditError> {
     let _ = path;
     Ok(())
 }
+
+#[cfg(test)]
+mod storage_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn storage_edge_cases_cover_utf8_truncation_blank_lines_and_errors() {
+        let multi = format!("a{}", "🦀".repeat(1025));
+        let bounded = bounded_audit_field(&multi);
+        assert!(bounded.len() <= MAX_AUDIT_FIELD_BYTES);
+        assert!(bounded.is_char_boundary(bounded.len()));
+
+        assert!(quarantine_corrupt_audit_log(Path::new("/")).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(quarantine_corrupt_audit_log(&dir.path().join("missing.jsonl")).is_err());
+
+        let blank_only = dir.path().join("blank.jsonl");
+        std::fs::write(&blank_only, "\n\r\n").expect("write blank");
+        assert_eq!(get_last_hash(&blank_only).expect("genesis"), "genesis");
+        assert!(read_all_entries(&blank_only).expect("empty").is_empty());
+
+        #[cfg(unix)]
+        assert!(sync_audit_directory(&dir.path().join("no-such-dir")).is_err());
+    }
+}

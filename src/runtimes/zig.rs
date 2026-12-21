@@ -35,7 +35,6 @@ pub(crate) struct ZigManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
     client: &'static reqwest::Client,
-    #[cfg(test)]
     publisher_key: &'static str,
 }
 
@@ -45,7 +44,6 @@ impl ZigManager {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/zig"),
             client: download_client(),
-            #[cfg(test)]
             publisher_key: ZIG_MINISIGN_KEY,
         }
     }
@@ -119,9 +117,6 @@ impl ZigManager {
         download_with_progress(self.client, url.as_str(), &download_path, &checksum).await?;
 
         let archive_path = download_path.clone();
-        #[cfg(not(test))]
-        let publisher_key = ZIG_MINISIGN_KEY;
-        #[cfg(test)]
         let publisher_key = self.publisher_key;
         tokio::task::spawn_blocking(move || {
             let archive =
@@ -705,5 +700,31 @@ mod tests {
             .await
             .expect("flat archive must stage via strip=0 fallback");
         assert!(staged.path().join("bin/zig").is_file());
+    }
+
+    #[tokio::test]
+    async fn zig_install_latest_errors_when_no_stable_versions_exist() {
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "ziglang.org",
+            vec![(
+                "/download/index.json".to_owned(),
+                br#"{"master":{}}"#.to_vec(),
+            )],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = ZigManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            publisher_key: FIXTURE_KEY,
+        };
+        let error = manager
+            .install("latest")
+            .await
+            .expect_err("empty stable index must fail");
+        assert!(format!("{error:#}").contains("No Zig versions found upstream"));
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
     }
 }

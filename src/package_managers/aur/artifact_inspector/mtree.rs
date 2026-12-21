@@ -738,31 +738,39 @@ mod tests {
     }
 
     #[test]
-    fn agree_permits_leaf_symlinks_and_sibling_prefix_paths() -> Result<()> {
+    fn agree_permits_leaf_symlinks_and_sibling_prefix_paths() {
         let digest = "0".repeat(64);
         let mut inventory = ArchiveInventory::default();
-        inventory.add(
-            "a".to_owned(),
-            TarNode::Symlink {
-                mode: 0o777,
-                target: "target".to_owned(),
-            },
-        )?;
-        inventory.add("ab".to_owned(), TarNode::Directory { mode: 0o755 })?;
-        inventory.add(
-            "ab/file".to_owned(),
-            TarNode::File {
-                mode: 0o644,
-                size: 4,
-            },
-        )?;
-        inventory.add(
-            "ab/leaf".to_owned(),
-            TarNode::Symlink {
-                mode: 0o777,
-                target: "file".to_owned(),
-            },
-        )?;
+        inventory
+            .add(
+                "a".to_owned(),
+                TarNode::Symlink {
+                    mode: 0o777,
+                    target: "target".to_owned(),
+                },
+            )
+            .expect("leaf symlink a");
+        inventory
+            .add("ab".to_owned(), TarNode::Directory { mode: 0o755 })
+            .expect("sibling dir ab");
+        inventory
+            .add(
+                "ab/file".to_owned(),
+                TarNode::File {
+                    mode: 0o644,
+                    size: 4,
+                },
+            )
+            .expect("sibling file ab/file");
+        inventory
+            .add(
+                "ab/leaf".to_owned(),
+                TarNode::Symlink {
+                    mode: 0o777,
+                    target: "file".to_owned(),
+                },
+            )
+            .expect("leaf symlink ab/leaf");
         let mtree = format!(
             "#mtree\n\
              ./a uid=0 gid=0 mode=777 type=link time=0.0 link=target\n\
@@ -770,7 +778,8 @@ mod tests {
              ./ab/file uid=0 gid=0 mode=644 type=file time=0.0 size=4 sha256digest={digest}\n\
              ./ab/leaf uid=0 gid=0 mode=777 type=link time=0.0 link=file\n"
         );
-        inventory.agree(mtree.as_bytes())?;
-        Ok(())
+        inventory
+            .agree(mtree.as_bytes())
+            .expect("leaf symlinks and sibling-prefix paths must be accepted");
     }
 }

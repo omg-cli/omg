@@ -44,19 +44,20 @@ impl DotnetManager {
     /// Fetch a release-metadata JSON document.
     async fn fetch_metadata(&self, url: &str) -> Result<serde_json::Value> {
         let source = crate::core::http::redact_url(url);
-        crate::core::http::fetch_public_download_with_timeout(
-            url,
-            "omg-package-manager",
-            Some(std::time::Duration::from_secs(30)),
-        )
-        .await
-        .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!(".NET release-metadata request failed: {source}"))?
-        .bounded_json()
-        .await
-        .with_context(|| format!("Failed to parse .NET release metadata from {source}"))
+        self.client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "omg-package-manager")
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Failed to fetch .NET release metadata from {source}"))?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!(".NET release-metadata request failed: {source}"))?
+            .bounded_json()
+            .await
+            .with_context(|| format!("Failed to parse .NET release metadata from {source}"))
     }
 
     /// Fetch all supported channel documents matching an optional version/prefix filter.
@@ -840,6 +841,73 @@ mod tests {
         let link = dir.path().join("dotnet-link");
         std::os::unix::fs::symlink(&real, &link)?;
         assert!(require_staged_dotnet(&link).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_available_and_install_resolution_walk_supported_channels() -> Result<()> {
+        let index = serde_json::to_vec(&serde_json::json!({
+            "releases-index": [
+                {"channel-version": "6.0", "support-phase": "eol", "releases.json": "https://builds.dotnet.microsoft.com/dotnet/release-metadata/6.0/releases.json"},
+                {"channel-version": "9.0", "support-phase": "active"},
+                {"channel-version": "9.0", "support-phase": "active", "releases.json": "https://builds.dotnet.microsoft.com/dotnet/release-metadata/9.0/releases.json"},
+                {"channel-version": "8.0", "support-phase": "active", "releases.json": "https://builds.dotnet.microsoft.com/dotnet/release-metadata/8.0/releases.json"}
+            ]
+        }))?;
+        let ch9 = serde_json::to_vec(&serde_json::json!({
+            "releases": [{
+                "sdk": {"version": "9.0.100", "files": [{"rid": "win-x64", "name": "dotnet-sdk-9.0.100-win-x64.zip"}]}
+            }]
+        }))?;
+        let ch8 = serde_json::to_vec(&serde_json::json!({
+            "releases": [{
+                "sdk": {"version": "8.0.400", "files": []}
+            }]
+        }))?;
+        let idx_path = "/dotnet/release-metadata/releases-index.json";
+        let ch9_path = "/dotnet/release-metadata/9.0/releases.json";
+        let ch8_path = "/dotnet/release-metadata/8.0/releases.json";
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "builds.dotnet.microsoft.com",
+            vec![
+                // list_available
+                (idx_path.into(), index.clone()),
+                (ch9_path.into(), ch9.clone()),
+                (ch8_path.into(), ch8.clone()),
+                // install("latest")
+                (idx_path.into(), index.clone()),
+                (ch9_path.into(), ch9),
+                (ch8_path.into(), ch8.clone()),
+                // install("8")
+                (idx_path.into(), index),
+                (ch8_path.into(), ch8),
+            ],
+        )
+        .await?;
+        let versions = tempfile::tempdir()?;
+        let manager = DotnetManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+
+        let listed = manager.list_available().await?;
+        let names: Vec<&str> = listed.iter().map(|v| v.version.as_str()).collect();
+        assert_eq!(names, ["9.0.100", "8.0.400"]);
+
+        let latest_err = manager
+            .install("latest")
+            .await
+            .expect_err("missing host RID must fail after cached channel resolution");
+        assert!(format!("{latest_err:#}").contains("9.0.100 not found in supported channels"));
+
+        let partial_err = manager
+            .install("8")
+            .await
+            .expect_err("partial channel with empty files must fail in sdk_artifact");
+        assert!(format!("{partial_err:#}").contains("8.0.400 not found in supported channels"));
+
+        assert_eq!(fixture.finish().await?.len(), 8);
         Ok(())
     }
 }

@@ -29,6 +29,18 @@ pub(crate) use license::{
 
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
 
+fn read_bounded_policy_bytes(reader: impl Read) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_POLICY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Security policy exceeds 1 MiB limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 fn read_policy_file(path: &Path) -> io::Result<String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -48,15 +60,7 @@ fn read_policy_file(path: &Path) -> io::Result<String> {
             "Security policy exceeds 1 MiB limit",
         ));
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_POLICY_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Security policy exceeds 1 MiB limit",
-        ));
-    }
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    read_bounded_policy_bytes(file)
 }
 
 /// Failures from loading a security policy or checking a package against it.
@@ -214,17 +218,22 @@ pub const POLICY_MARKER: &str = "__omg_policy=";
 /// The payload is authenticated by [`validate_inherited_policy`]: argv is
 /// caller-controlled, so the child only accepts handoffs that match the
 /// policy it re-derives from a root-trusted location.
-pub fn inherit_policy(argument: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        crate::core::privilege::is_root(),
-        "Only an elevated child can inherit policy"
-    );
+fn decode_inherited_policy(argument: &str) -> anyhow::Result<SecurityPolicy> {
     let encoded = argument
         .strip_prefix(POLICY_MARKER)
         .ok_or_else(|| anyhow::anyhow!("Missing policy marker"))?;
     anyhow::ensure!(encoded.len() <= 65536, "Inherited policy exceeds limit");
     let policy = serde_json::from_slice(&hex::decode(encoded)?)?;
     validate_inherited_policy(&policy)?;
+    Ok(policy)
+}
+
+pub fn inherit_policy(argument: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        crate::core::privilege::is_root(),
+        "Only an elevated child can inherit policy"
+    );
+    let policy = decode_inherited_policy(argument)?;
     INHERITED_POLICY
         .set(policy)
         .map_err(|_| anyhow::anyhow!("Duplicate inherited policy"))
@@ -536,3 +545,36 @@ pub fn require_native_plan_support(backend: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mod_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn security_grade_locked_display_and_bounded_reader_limit() {
+        assert_eq!(SecurityGrade::Locked.to_string(), "LOCKED (SLSA + PGP)");
+        let oversized = vec![b'a'; (MAX_POLICY_BYTES as usize) + 1];
+        let err = read_bounded_policy_bytes(io::Cursor::new(oversized))
+            .expect_err("oversized stream must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn decode_inherited_policy_validates_marker_size_and_file() {
+        assert!(decode_inherited_policy("wrong-prefix").is_err());
+        let oversized = format!("{POLICY_MARKER}{}", "a".repeat(65537));
+        assert!(decode_inherited_policy(&oversized).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_env::with_var("OMG_CONFIG_DIR", Some(dir.path()), || {
+            let policy = SecurityPolicy::default();
+            let encoded = format!(
+                "{POLICY_MARKER}{}",
+                hex::encode(serde_json::to_vec(&policy).expect("json"))
+            );
+            let decoded = decode_inherited_policy(&encoded).expect("matching default policy");
+            assert_eq!(decoded, policy);
+        });
+    }
+}

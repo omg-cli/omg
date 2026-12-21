@@ -71,9 +71,19 @@ pub(super) async fn check_fedora_infra() -> usize {
     if crate::core::paths::test_mode() {
         return 0;
     }
+    check_fedora_infra_with(
+        crate::core::privilege::system_command,
+        Duration::from_secs(15),
+    )
+    .await
+}
 
+async fn check_fedora_infra_with(
+    resolve: impl Fn(&str) -> Result<std::process::Command>,
+    deadline: Duration,
+) -> usize {
     let mut issues = 0;
-    let dnf = match crate::core::privilege::system_command("dnf") {
+    let dnf = match resolve("dnf") {
         Ok(command) => Some(command),
         Err(error) => {
             println!(
@@ -85,7 +95,7 @@ pub(super) async fn check_fedora_infra() -> usize {
             None
         }
     };
-    let rpm = match crate::core::privilege::system_command("rpm") {
+    let rpm = match resolve("rpm") {
         Ok(command) => Some(command),
         Err(error) => {
             println!(
@@ -98,10 +108,10 @@ pub(super) async fn check_fedora_infra() -> usize {
         }
     };
     if let Some(command) = rpm {
-        issues += check_fedora_installed_db(command, Duration::from_secs(15)).await;
+        issues += check_fedora_installed_db(command, deadline).await;
     }
     if let Some(command) = dnf {
-        issues += check_fedora_package_db(command, Duration::from_secs(15)).await;
+        issues += check_fedora_package_db(command, deadline).await;
     }
     issues
 }
@@ -429,14 +439,29 @@ pub(super) async fn check_arch_infra() -> usize {
     if crate::core::paths::test_mode() {
         return 0;
     }
+    check_arch_infra_at(
+        &crate::core::paths::pacman_conf_path(),
+        crate::core::paths::pacman_local_dir_result(),
+        crate::package_managers::pacman_db::check_native_local_db_health,
+    )
+    .await
+}
 
+#[cfg(feature = "arch")]
+async fn check_arch_infra_at(
+    conf_path: &std::path::Path,
+    local_dir_result: Result<std::path::PathBuf>,
+    check_health: impl AsyncFnOnce(
+        &std::path::Path,
+    )
+        -> Result<crate::package_managers::pacman_db::NativeLocalDbHealth>,
+) -> usize {
     let mut issues = 0;
 
-    let conf_path = crate::core::paths::pacman_conf_path();
     let safe_conf_path = style::sanitize_terminal_text(&conf_path.display().to_string());
     let mut db_path: Option<String> = None;
     if conf_path.exists() {
-        match crate::core::pacman_conf::PacmanConfig::parse(&conf_path) {
+        match crate::core::pacman_conf::PacmanConfig::parse(conf_path) {
             Ok(config) => {
                 println!(
                     "  {} pacman configuration ({safe_conf_path}, {} repos configured)",
@@ -462,7 +487,7 @@ pub(super) async fn check_arch_infra() -> usize {
         issues += 1;
     }
 
-    let local_dir = match crate::core::paths::pacman_local_dir_result() {
+    let local_dir = match local_dir_result {
         Ok(path) => path,
         Err(error) => {
             println!(
@@ -475,8 +500,7 @@ pub(super) async fn check_arch_infra() -> usize {
     };
     let safe_local_dir = style::sanitize_terminal_text(&local_dir.display().to_string());
     if local_dir.is_dir() {
-        let health =
-            crate::package_managers::pacman_db::check_native_local_db_health(&local_dir).await;
+        let health = check_health(&local_dir).await;
         issues += alpm_health_issue_count(&health);
         match health {
             Ok(observed) => {
@@ -640,4 +664,127 @@ pub(super) fn check_pacman_lock_with(
         style::sanitize_terminal_text(&lock.display().to_string())
     );
     usize::from(issue)
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[cfg(not(any(feature = "debian", feature = "debian-pure")))]
+    #[test]
+    #[serial_test::serial]
+    fn debian_infra_reports_unavailable_without_debian_feature() {
+        temp_env::with_var("OMG_TEST_MODE", None::<&str>, || {
+            assert_eq!(check_debian_infra(), 1);
+        });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fedora_infra_test_mode_and_injected_commands() {
+        assert_eq!(
+            temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                futures::executor::block_on(check_fedora_infra())
+            }),
+            0
+        );
+        assert_eq!(
+            check_fedora_infra_with(
+                |cmd| Err(anyhow::anyhow!("missing {cmd}")),
+                Duration::from_secs(2)
+            )
+            .await,
+            2
+        );
+        #[cfg(unix)]
+        {
+            let issues = check_fedora_infra_with(
+                |cmd| {
+                    if cmd == "rpm" {
+                        let mut c = std::process::Command::new("/bin/sh");
+                        c.args(["-c", "printf 'bash\\n'"]);
+                        Ok(c)
+                    } else {
+                        Ok(std::process::Command::new("/bin/true"))
+                    }
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(issues, 0);
+        }
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn arch_infra_covers_all_config_and_db_health_branches() {
+        use crate::package_managers::pacman_db::{NativeLocalDbHealth, UnsatisfiedDependency};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let db_dir = root.path().join("db");
+        let local_dir = db_dir.join("local");
+        std::fs::create_dir_all(&local_dir).expect("create local dir");
+        let conf = root.path().join("pacman.conf");
+        std::fs::write(
+            &conf,
+            format!("[options]\nDBPath = {}\n[core]\n", db_dir.display()),
+        )
+        .expect("write pacman.conf");
+
+        // 1. Valid config + healthy native DB
+        let issues = check_arch_infra_at(&conf, Ok(local_dir.clone()), async |_| {
+            Ok(NativeLocalDbHealth {
+                packages: 3,
+                missing: Vec::new(),
+                native: Ok(()),
+            })
+        })
+        .await;
+        assert_eq!(issues, 0);
+
+        // 2. Valid config + native DB error with missing dependencies
+        let issues = check_arch_infra_at(&conf, Ok(local_dir.clone()), async |_| {
+            Ok(NativeLocalDbHealth {
+                packages: 2,
+                missing: vec![UnsatisfiedDependency {
+                    package: "foo".to_owned(),
+                    dependency: "bar>=1.0".to_owned(),
+                }],
+                native: Err(anyhow::anyhow!("unmet deps")),
+            })
+        })
+        .await;
+        assert_eq!(issues, 1);
+
+        // 3. Valid config + check_health Err
+        let issues = check_arch_infra_at(&conf, Ok(local_dir.clone()), async |_| {
+            Err(anyhow::anyhow!("corrupt local db"))
+        })
+        .await;
+        assert_eq!(issues, 1);
+
+        // 4. Invalid config (directory path fails PacmanConfig::parse) + local_dir Err
+        let issues = check_arch_infra_at(
+            root.path(),
+            Err(anyhow::anyhow!("bad local path")),
+            crate::package_managers::pacman_db::check_native_local_db_health,
+        )
+        .await;
+        assert_eq!(issues, 2);
+
+        // 5. Missing config + missing local_dir
+        let missing_conf = root.path().join("missing.conf");
+        let missing_local = root.path().join("missing-local");
+        let issues = check_arch_infra_at(
+            &missing_conf,
+            Ok(missing_local),
+            crate::package_managers::pacman_db::check_native_local_db_health,
+        )
+        .await;
+        assert_eq!(issues, 2);
+
+        // 6. Exercise check_arch_infra() non-test-mode entry
+        let _ = check_arch_infra().await;
+    }
 }

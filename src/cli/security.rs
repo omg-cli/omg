@@ -125,6 +125,69 @@ impl LocalCommandRunner for AuditCommands {
     }
 }
 
+struct CoordinateDisplay<'a> {
+    ecosystem: &'a str,
+    name: &'a str,
+    version: &'a str,
+    allowed: bool,
+    verdict: crate::core::security::vulnerability::LocalPolicyVerdict,
+    findings: &'a [(&'a str, &'a str, &'a [String])],
+    gaps: &'a [String],
+}
+
+fn render_package_version_check(
+    display: &CoordinateDisplay<'_>,
+    assessment: &impl serde::Serialize,
+    json: bool,
+) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "package": {
+                    "ecosystem": display.ecosystem,
+                    "name": display.name,
+                    "version": display.version,
+                },
+                "source": "OMG Security",
+                "allowed": display.allowed,
+                "assessment": assessment,
+            })
+        );
+    } else {
+        let verdict = serde_json::to_value(display.verdict)?;
+        println!(
+            "OMG Security  {}  {}",
+            style::sanitize_terminal_text(&format!(
+                "{} {} {}",
+                display.ecosystem, display.name, display.version
+            )),
+            verdict.as_str().context("Expected a verdict string")?
+        );
+        for (id, summary, cves) in display.findings {
+            println!(
+                "  {}  {}",
+                style::sanitize_terminal_text(id),
+                style::sanitize_terminal_text(summary)
+            );
+            for cve in *cves {
+                println!(
+                    "    https://security.getomg.dev/cves/{}",
+                    style::sanitize_terminal_text(cve)
+                );
+            }
+        }
+        for gap in display.gaps {
+            println!("  Coverage gap  {}", style::sanitize_terminal_text(gap));
+        }
+    }
+    anyhow::ensure!(
+        display.allowed,
+        "OMG Security did not clear this package version"
+    );
+    Ok(())
+}
+
 async fn check_package_version(
     ecosystem: &str,
     name: &str,
@@ -137,45 +200,24 @@ async fn check_package_version(
         .check_coordinate(ecosystem, name, version)
         .await
         .context("OMG Security could not assess this package")?;
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "package": {"ecosystem": ecosystem, "name": name, "version": version},
-                "source": "OMG Security",
-                "allowed": result.allowed(),
-                "assessment": result,
-            })
-        );
-    } else {
-        let verdict = serde_json::to_value(result.verdict)?;
-        println!(
-            "OMG Security  {}  {}",
-            style::sanitize_terminal_text(&format!("{ecosystem} {name} {version}")),
-            verdict.as_str().context("Expected a verdict string")?
-        );
-        for finding in &result.findings {
-            println!(
-                "  {}  {}",
-                style::sanitize_terminal_text(&finding.id),
-                style::sanitize_terminal_text(&finding.summary)
-            );
-            for cve in &finding.cves {
-                println!(
-                    "    https://security.getomg.dev/cves/{}",
-                    style::sanitize_terminal_text(cve)
-                );
-            }
-        }
-        for gap in &result.gaps {
-            println!("  Coverage gap  {}", style::sanitize_terminal_text(gap));
-        }
-    }
-    anyhow::ensure!(
-        result.allowed(),
-        "OMG Security did not clear this package version"
-    );
-    Ok(())
+    let findings: Vec<(&str, &str, &[String])> = result
+        .findings
+        .iter()
+        .map(|f| (f.id.as_str(), f.summary.as_str(), f.cves.as_slice()))
+        .collect();
+    render_package_version_check(
+        &CoordinateDisplay {
+            ecosystem,
+            name,
+            version,
+            allowed: result.allowed(),
+            verdict: result.verdict,
+            findings: &findings,
+            gaps: &result.gaps,
+        },
+        &result,
+        json,
+    )
 }
 
 /// Prefer the warm daemon, but keep scanning available without it.
@@ -232,6 +274,15 @@ async fn scan_with_options(ctx: &CliContext, fail_on_findings: bool) -> Result<(
     let root = std::env::current_dir().context("Failed to locate the current project")?;
     let scanner = VulnerabilityScanner::new();
     let (system, project) = tokio::join!(security_audit_result(), audit_project(&root, &scanner));
+    render_scan_results(ctx, fail_on_findings, system, project)
+}
+
+fn render_scan_results(
+    ctx: &CliContext,
+    fail_on_findings: bool,
+    system: Result<crate::core::security::scan::SecurityAuditResult>,
+    project: Result<Option<crate::core::security::project_lock::ProjectAudit>>,
+) -> Result<()> {
     let total_findings = system.as_ref().map_or(0, |scan| scan.total_vulnerabilities)
         + project
             .as_ref()
@@ -659,6 +710,10 @@ pub fn verify_audit_log(_ctx: &CliContext) -> Result<()> {
         );
         return Ok(());
     };
+    verify_audit_logger(&logger)
+}
+
+fn verify_audit_logger(logger: &AuditLogger) -> Result<()> {
     logger.ensure_complete_collection()?;
     let report = match logger.verify_integrity() {
         Ok(report) => report,
@@ -743,7 +798,11 @@ pub fn show_policy(_ctx: &CliContext) -> Result<()> {
     println!("{} Security Policy Status\n", style::runtime("OMG"));
 
     let policy = SecurityPolicy::load_default().context("Failed to load security policy")?;
+    render_policy(&policy);
+    Ok(())
+}
 
+fn render_policy(policy: &SecurityPolicy) {
     println!(
         "  {} {}",
         style::dim("Minimum Grade:"),
@@ -827,8 +886,6 @@ pub fn show_policy(_ctx: &CliContext) -> Result<()> {
         "\n  {} Edit ~/.config/omg/policy.toml to customize",
         style::maybe_color("ℹ", |t| t.blue().to_string())
     );
-
-    Ok(())
 }
 
 fn enforce_secret_scan_result(result: &crate::core::security::SecretScanResult) -> Result<()> {
@@ -998,7 +1055,11 @@ pub async fn check_slsa(
     };
 
     require_artifact_signature_verified(result.verified, result.error.as_deref())?;
+    render_slsa_verified_result(&result);
+    Ok(())
+}
 
+fn render_slsa_verified_result(result: &crate::core::security::slsa::SlsaVerificationResult) {
     println!(
         "{} Artifact signature verified against the required signer identity and OIDC issuer",
         style::maybe_color("✓", |t| t.green().to_string())
@@ -1030,8 +1091,6 @@ pub async fn check_slsa(
             style::sanitize_terminal_text(timestamp)
         );
     }
-
-    Ok(())
 }
 
 fn require_artifact_signature_verified(verified: bool, error: Option<&str>) -> Result<()> {
@@ -1275,25 +1334,7 @@ pub fn scan_licenses(
 
     // Check against policy if requested
     if check_policy {
-        println!("  Policy checked all {installed_count} installed packages.");
-        if policy_violations.is_empty() {
-            println!(
-                "  {} No configured license restrictions were violated\n",
-                style::success("✓")
-            );
-        } else {
-            println!("  {} License Policy Violations:\n", style::warning("⚠"));
-            for (name, license, reason) in &policy_violations {
-                println!(
-                    "    {} {} ({}) - {}",
-                    style::error("✗"),
-                    style::sanitize_terminal_text(name),
-                    style::sanitize_terminal_text(license),
-                    reason
-                );
-            }
-            println!();
-        }
+        render_license_policy_violations(installed_count, &policy_violations);
     }
 
     // Export if requested
@@ -1338,6 +1379,31 @@ pub fn scan_licenses(
 }
 
 type LicenseViolation = (String, String, &'static str);
+
+fn render_license_policy_violations(
+    installed_count: usize,
+    policy_violations: &[LicenseViolation],
+) {
+    println!("  Policy checked all {installed_count} installed packages.");
+    if policy_violations.is_empty() {
+        println!(
+            "  {} No configured license restrictions were violated\n",
+            style::success("✓")
+        );
+    } else {
+        println!("  {} License Policy Violations:\n", style::warning("⚠"));
+        for (name, license, reason) in policy_violations {
+            println!(
+                "    {} {} ({}) - {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(name),
+                style::sanitize_terminal_text(license),
+                reason
+            );
+        }
+        println!();
+    }
+}
 
 fn license_policy_violations(
     packages: &[(String, String, String)],
@@ -1567,18 +1633,7 @@ pub async fn fix_vulnerabilities(
             return Ok(());
         }
 
-        println!(
-            "{} Found {} packages to upgrade:\n",
-            style::success("✓"),
-            to_upgrade.len()
-        );
-        for pkg in &to_upgrade {
-            println!(
-                "    {} {}",
-                style::arrow("→"),
-                style::package(&style::sanitize_terminal_text(pkg))
-            );
-        }
+        print_upgrade_candidates(&to_upgrade);
 
         if dry_run {
             println!("\n{} Dry run - no changes made.", style::dim("•"));
@@ -1693,6 +1748,41 @@ pub(crate) fn validate_compliance_export_inputs(
     Ok(())
 }
 
+fn print_upgrade_candidates(to_upgrade: &[String]) {
+    println!(
+        "{} Found {} packages to upgrade:\n",
+        style::success("✓"),
+        to_upgrade.len()
+    );
+    for pkg in to_upgrade {
+        println!(
+            "    {} {}",
+            style::arrow("→"),
+            style::package(&style::sanitize_terminal_text(pkg))
+        );
+    }
+}
+
+fn verify_export_audit_integrity(
+    logger: &AuditLogger,
+) -> Result<crate::core::security::audit::AuditIntegrityReport> {
+    match logger.verify_integrity() {
+        Ok(report) => Ok(report),
+        Err(error) if error.is_not_found() => {
+            Ok(crate::core::security::audit::AuditIntegrityReport {
+                total_entries: 0,
+                valid_entries: 0,
+                chain_valid: true,
+                first_invalid_entry: None,
+                log_path: crate::core::paths::data_dir().join("audit/audit.jsonl"),
+            })
+        }
+        Err(error) => {
+            Err(error).context("Failed to verify audit log integrity for compliance export")
+        }
+    }
+}
+
 /// Export compliance evidence for audit frameworks
 pub async fn export_compliance(
     framework: &str,
@@ -1734,20 +1824,7 @@ pub async fn export_compliance(
     logger
         .ensure_complete_collection()
         .context("Cannot export compliance evidence: audit collection is incomplete")?;
-    let integrity = match logger.verify_integrity() {
-        Ok(report) => report,
-        Err(error) if error.is_not_found() => crate::core::security::audit::AuditIntegrityReport {
-            total_entries: 0,
-            valid_entries: 0,
-            chain_valid: true,
-            first_invalid_entry: None,
-            log_path: crate::core::paths::data_dir().join("audit/audit.jsonl"),
-        },
-        Err(error) => {
-            return Err(error)
-                .context("Failed to verify audit log integrity for compliance export");
-        }
-    };
+    let integrity = verify_export_audit_integrity(&logger)?;
     anyhow::ensure!(
         integrity.is_valid(),
         "Cannot export compliance evidence: audit log integrity check failed (valid {}/{}, chain_valid={}, first_invalid={:?})",
@@ -3081,5 +3158,278 @@ mod tests {
             !std::path::Path::new(&rel).exists(),
             "output directory must not be created for unimplemented frameworks"
         );
+    }
+
+    #[test]
+    fn render_package_version_check_covers_json_and_human_outputs() {
+        use crate::core::security::vulnerability::LocalPolicyVerdict;
+
+        let cves = vec!["CVE-2026-9999".to_string()];
+        let findings = vec![("GHSA-test-1", "test summary", cves.as_slice())];
+        let gaps = vec!["partial-feed".to_string()];
+
+        render_package_version_check(
+            &CoordinateDisplay {
+                ecosystem: "npm",
+                name: "demo",
+                version: "1.0.0",
+                allowed: true,
+                verdict: LocalPolicyVerdict::Allow,
+                findings: &[],
+                gaps: &[],
+            },
+            &serde_json::json!({"policy_verdict": "allow"}),
+            true,
+        )
+        .expect("allowed JSON coordinate must succeed");
+
+        let err = render_package_version_check(
+            &CoordinateDisplay {
+                ecosystem: "npm",
+                name: "demo",
+                version: "1.0.0",
+                allowed: false,
+                verdict: LocalPolicyVerdict::RejectExploited,
+                findings: &findings,
+                gaps: &gaps,
+            },
+            &serde_json::json!({"policy_verdict": "reject_exploited"}),
+            false,
+        )
+        .expect_err("disallowed coordinate must fail");
+        assert!(err.to_string().contains("did not clear"));
+    }
+
+    #[test]
+    fn render_scan_results_and_audit_references_cover_error_and_json_paths() {
+        use crate::core::security::scan::{
+            AdvisoryReference, AuditCoverage, FindingApplicability, InstalledIdentity,
+            NativeAdvisory, SecurityAuditResult, Vulnerability,
+        };
+
+        let json_ctx = CliContext { json: true };
+        let err = render_scan_results(
+            &json_ctx,
+            false,
+            Err(anyhow::anyhow!("sys down")),
+            Err(anyhow::anyhow!("proj down")),
+        )
+        .expect_err("system error must propagate");
+        assert!(err.to_string().contains("System advisory scan failed"));
+
+        let clean = SecurityAuditResult {
+            coverage: AuditCoverage::Reported {
+                assessed: vec![InstalledIdentity {
+                    name: "pkg".into(),
+                    version: "1.0".into(),
+                    architecture: None,
+                }],
+                unassessed: Vec::new(),
+                sources: Vec::new(),
+            },
+            total_vulnerabilities: 0,
+            high_severity: 0,
+            vulnerabilities: Vec::new(),
+        };
+        let human_ctx = CliContext { json: false };
+        let err = render_scan_results(
+            &human_ctx,
+            false,
+            Ok(clean.clone()),
+            Err(anyhow::anyhow!("project unavailable")),
+        )
+        .expect_err("project error must propagate");
+        assert!(err.to_string().contains("Project advisory scan failed"));
+
+        enforce_fail_on_findings_coverage(None, Some((&clean, false)), true)
+            .expect("complete project coverage passes");
+        assert!(enforce_fail_on_findings_coverage(None, Some((&clean, true)), true).is_err());
+
+        let mut with_omg_ref = clean;
+        with_omg_ref.total_vulnerabilities = 1;
+        with_omg_ref.vulnerabilities.push((
+            "pkg".into(),
+            vec![Vulnerability {
+                id: "CVE-2026-4242".into(),
+                summary: "fixture".into(),
+                score: None,
+                advisory_severity: None,
+                applicability: FindingApplicability::Applicable,
+                native_advisory: Some(NativeAdvisory {
+                    source: "dnf5".into(),
+                    advisory_nevra: "pkg-0:1-1.x86_64".into(),
+                    published_severity: "High".into(),
+                    description: "desc".into(),
+                    references: vec![AdvisoryReference {
+                        id: "omg-1".into(),
+                        kind: "OMG Security".into(),
+                        url: "https://security.getomg.dev/advisories/omg-1".into(),
+                    }],
+                }),
+                affected_installed: Vec::new(),
+            }],
+        ));
+        print_security_audit(&with_omg_ref);
+    }
+
+    #[test]
+    fn policy_licenses_secrets_and_upgrades_helpers_cover_all_variants() {
+        use crate::core::security::policy::AdvisoryRequirement;
+        use crate::core::security::secrets::SecretScanResult;
+
+        let mut policy = SecurityPolicy {
+            advisory_requirement: AdvisoryRequirement::FreshSnapshot,
+            ..Default::default()
+        };
+        policy.arch_advisory_repositories.insert("core".into());
+        policy.arch_advisory_repositories.insert("extra".into());
+        render_policy(&policy);
+
+        let err = enforce_secret_scan_result(&SecretScanResult {
+            total_findings: 2,
+            critical_count: 1,
+            high_count: 1,
+            medium_count: 0,
+            low_count: 0,
+            findings: Vec::new(),
+        })
+        .expect_err("critical + high must fail");
+        assert!(err.to_string().contains("1 critical secret and 1 high"));
+
+        for category in [
+            LicenseCategory::Permissive,
+            LicenseCategory::Copyleft,
+            LicenseCategory::StrongCopyleft,
+            LicenseCategory::Proprietary,
+            LicenseCategory::Unknown,
+        ] {
+            assert!(!license_color(category).is_empty());
+        }
+        assert_eq!(
+            installed_license_assessment(""),
+            (LicenseCategory::Unknown, true)
+        );
+        render_license_policy_violations(1, &[]);
+        render_license_policy_violations(
+            1,
+            &[("badpkg".into(), "GPL-3.0".into(), "Not in allowed list")],
+        );
+        print_upgrade_candidates(&["openssl".into()]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn colored_paths_slsa_and_audit_integrity_helpers_execute_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut logger = AuditLogger::new_in(dir.path().join("audit.jsonl"))?;
+        verify_audit_logger(&logger)?;
+        let empty = verify_export_audit_integrity(&logger)?;
+        assert_eq!(empty.total_entries, 0);
+
+        logger.log(
+            crate::core::security::audit::AuditEventType::ConfigChanged,
+            AuditSeverity::Info,
+            "seed",
+            "cfg",
+        )?;
+        let valid = verify_export_audit_integrity(&logger)?;
+        assert_eq!(valid.total_entries, 1);
+
+        let dir_as_log = dir.path().join("dir-audit.jsonl");
+        let broken_logger = AuditLogger::new_in(dir_as_log.clone())?;
+        std::fs::create_dir(&dir_as_log)?;
+        assert!(verify_export_audit_integrity(&broken_logger).is_err());
+
+        render_slsa_verified_result(&crate::core::security::slsa::SlsaVerificationResult {
+            verified: true,
+            slsa_level: crate::core::security::SlsaLevel::Level3,
+            transparency_log_entry: Some("rekor-uuid-1".into()),
+            builder_id: Some("https://github.com/actions/runner".into()),
+            build_timestamp: Some("2026-01-01T00:00:00Z".into()),
+            error: None,
+        });
+
+        let ctx = CliContext { json: false };
+        let identity = SlsaCertificateIdentity {
+            identity: "https://github.com/org/repo/.github/workflows/release.yml@refs/tags/v1"
+                .into(),
+            oidc_issuer: "https://token.actions.githubusercontent.com".into(),
+        };
+        assert!(
+            check_slsa("Cargo.toml", &identity, Some("../bad.sigstore.json"), &ctx)
+                .await
+                .is_err()
+        );
+        assert!(
+            check_slsa(
+                "Cargo.toml",
+                &identity,
+                Some("missing-bundle-fixture.sigstore.json"),
+                &ctx,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            check_slsa("Cargo.toml", &identity, Some("Cargo.toml"), &ctx)
+                .await
+                .is_err()
+        );
+
+        let sbom_out = dir.path().join("sbom.json");
+        let audit_out = dir.path().join("audit-export.json");
+        let empty_scan_dir = dir.path().join("empty-secrets");
+        std::fs::create_dir(&empty_scan_dir)?;
+        let sbom: crate::core::security::Sbom = serde_json::from_value(serde_json::json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "version": 1,
+            "serialNumber": "urn:uuid:00000000-0000-0000-0000-000000000000",
+            "metadata": {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "tools": [],
+                "component": {
+                    "type": "operating-system",
+                    "name": "Arch Linux",
+                    "version": "rolling"
+                }
+            },
+            "components": []
+        }))?;
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", None::<&str>),
+                ("OMG_COLORS", Some("always")),
+                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8"))),
+            ],
+            || {
+                export_sbom_report(
+                    &SbomGenerator::new(),
+                    sbom,
+                    Some(sbom_out.to_string_lossy().into_owned()),
+                    false,
+                )
+                .expect("colored sbom export");
+                view_audit_log(
+                    Some(5),
+                    None,
+                    Some(audit_out.to_string_lossy().into_owned()),
+                    &ctx,
+                )
+                .expect("colored audit export");
+                scan_secrets(Some(empty_scan_dir.to_string_lossy().into_owned()), &ctx)
+                    .expect("colored secret scan");
+                assert!(
+                    futures::executor::block_on(check_slsa(
+                        "missing-slsa-target.bin",
+                        &identity,
+                        None,
+                        &ctx,
+                    ))
+                    .is_err()
+                );
+            },
+        );
+        Ok(())
     }
 }

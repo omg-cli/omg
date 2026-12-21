@@ -532,4 +532,56 @@ mod tests {
         assert!(manager.use_version("3.4.2").is_err());
         fixture.assert_previous();
     }
+
+    #[tokio::test]
+    async fn ruby_list_available_and_partial_install_reuse_release_and_pin_origin() {
+        let arch = host_arch_tag("Ruby", "x64", "arm64").expect("host arch");
+        let platform = ruby_platform().expect("host platform");
+        let asset_name = format!("ruby-3.4.2-{platform}-{arch}.tar.gz");
+        let digest = format!("sha256:{}", "cd".repeat(32));
+        let payload = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": "ruby-3.4.2",
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": "https://example.com/ruby-3.4.2.tar.gz",
+                "digest": digest,
+            }]
+        }]))
+        .expect("serialize ruby release");
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![
+                (
+                    "/repos/ruby/ruby-builder/releases?per_page=100&page=1".to_owned(),
+                    payload.clone(),
+                ),
+                (
+                    "/repos/ruby/ruby-builder/releases?per_page=100&page=1".to_owned(),
+                    payload,
+                ),
+            ],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = RubyManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+        };
+        let available = manager
+            .list_available()
+            .await
+            .expect("list_available must parse fixture releases");
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].version, "3.4.2");
+
+        let error = manager
+            .install("3.4")
+            .await
+            .expect_err("foreign asset origin must be rejected before download");
+        assert!(format!("{error:#}").contains("GitHub release asset URL"));
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
+    }
 }

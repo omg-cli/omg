@@ -1154,6 +1154,7 @@ mod tests {
                 "expected {expected:?} for {line}"
             );
         }
+        assert_eq!(SecretType::AnthropicKey.to_string(), "Anthropic API Key");
     }
 
     #[test]

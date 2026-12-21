@@ -405,9 +405,13 @@ mod tests {
         use crate::cli::tea::View;
 
         let deps = vec![("small".into(), 1), ("large".into(), 2)];
-        let Cmd::Batch(commands) = package_tree("root", 3, deps, 1)? else {
-            anyhow::bail!("missing package report");
-        };
+        let commands: Vec<Cmd<()>> = [package_tree("root", 3, deps, 1)?, Cmd::spacer()]
+            .into_iter()
+            .flat_map(|cmd| match cmd {
+                Cmd::Batch(inner) => inner,
+                _ => Vec::new(),
+            })
+            .collect();
         let dependencies = commands.iter().find_map(|command| match command {
             Cmd::View(View::Card(title, rows)) if title == "Dependencies (2 total)" => Some(rows),
             _ => None,

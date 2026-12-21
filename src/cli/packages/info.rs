@@ -270,6 +270,15 @@ async fn info_text(package: &str, sync_missed: bool) -> Result<()> {
 }
 
 async fn info_json(package: &str) -> Result<()> {
+    info_json_at(
+        package,
+        #[cfg(feature = "arch")]
+        AUR_RPC_URL,
+    )
+    .await
+}
+
+async fn info_json_at(package: &str, #[cfg(feature = "arch")] aur_rpc: &str) -> Result<()> {
     let backend = crate::package_managers::resolve_backend()?;
     if backend == crate::package_managers::Backend::Mock {
         let pm = get_package_manager()?;
@@ -356,7 +365,7 @@ async fn info_json(package: &str) -> Result<()> {
         #[cfg(feature = "arch")]
         {
             let details =
-                tokio::time::timeout(AUR_INFO_TIMEOUT, info_detailed_at(AUR_RPC_URL, package))
+                tokio::time::timeout(AUR_INFO_TIMEOUT, info_detailed_at(aur_rpc, package))
                     .await
                     .with_context(|| format!("Timed out looking up {package} on the AUR"))?
                     .with_context(|| format!("Failed to look up {package} on the AUR"))?;
@@ -563,6 +572,81 @@ mod tests {
     use super::info_with_json;
     #[cfg(unix)]
     use crate::daemon::protocol::{DetailedPackageInfo, WirePackageSource};
+
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial_test::serial]
+    fn info_json_aur_fallback_serializes_metadata_and_propagates_local_db_errors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let catalog = tempfile::tempdir().expect("catalog tempdir");
+        let root = catalog.path().join("root");
+        let db = catalog.path().join("db");
+        let conf = catalog.path().join("pacman.conf");
+        std::fs::create_dir(&root).expect("root dir");
+        std::fs::create_dir_all(db.join("local")).expect("local db dir");
+        std::fs::create_dir(db.join("sync")).expect("sync db dir");
+        std::fs::write(db.join("local/ALPM_DB_VERSION"), "9\n").expect("db version");
+        std::fs::write(
+            &conf,
+            format!(
+                "[options]\nRootDir = {}\nDBPath = {}\n",
+                root.display(),
+                db.display()
+            ),
+        )
+        .expect("pacman.conf");
+
+        let body = r#"{"type":"multiinfo","results":[{"Name":"aur-demo","Version":"2-1","Description":"Fixture","Maintainer":"fixture","NumVotes":1,"Popularity":0.1,"OutOfDate":null,"FirstSubmitted":1,"LastModified":2}]}"#;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_TEST_DISTRO", None),
+                ("OMG_PACMAN_CONF", Some(conf.to_str().expect("conf"))),
+                (
+                    "OMG_PACMAN_LOCAL_DIR",
+                    Some(db.join("local").to_str().expect("local")),
+                ),
+                (
+                    "OMG_CONFIG_DIR",
+                    Some(catalog.path().to_str().expect("cfg")),
+                ),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+            ],
+            || {
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+                rt.block_on(async {
+                    let server = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind mock aur");
+                    let endpoint = format!("http://{}/rpc", server.local_addr().expect("addr"));
+                    let reply = tokio::spawn(async move {
+                        let (mut stream, _) = server.accept().await.expect("accept");
+                        let mut request = String::new();
+                        BufReader::new(&mut stream)
+                            .read_line(&mut request)
+                            .await
+                            .expect("read req");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(resp.as_bytes()).await.expect("write resp");
+                    });
+                    super::info_json_at("aur-demo", &endpoint)
+                        .await
+                        .expect("AUR JSON fallback succeeds");
+                    reply.await.expect("server join");
+                });
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+            },
+        );
+    }
 
     #[cfg(feature = "arch")]
     #[test]

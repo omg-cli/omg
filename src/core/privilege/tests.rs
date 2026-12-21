@@ -1191,3 +1191,111 @@ fn resolve_invoking_user_fails_closed_on_conflicts_and_invalid_names() {
         );
     }
 }
+
+#[test]
+fn root_controlled_program_path_rejects_untrusted_absolute_candidate() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fake = dir.path().join("fake-bin");
+    std::fs::write(&fake, "#!/bin/sh\nexit 0\n").expect("write fake bin");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let err = root_controlled_program_path(fake.to_str().expect("utf8 path"))
+        .expect_err("non-root absolute candidate must be refused");
+    assert!(
+        err.to_string()
+            .contains("Refusing untrusted system executable candidate")
+    );
+}
+
+#[test]
+fn dev_mode_and_dnf_autoremove_validation_cover_ok_branches() {
+    reject_privileged_program_in_dev_mode(false, "apt-get", &["update"])
+        .expect("non-dev mode allows elevation");
+    elevation::validate_native_maintenance(
+        "dnf",
+        &[
+            "autoremove",
+            "--setopt=assumeyes=false",
+            "--setopt=defaultyes=false",
+        ],
+    )
+    .expect("safe dnf autoremove");
+}
+
+#[test]
+fn elevate_if_needed_and_system_checker_fail_closed_in_dev_mode() {
+    let checker = SystemPrivilegeChecker;
+    let denied = checker
+        .elevate("search", &["omg".to_owned(), "search".to_owned()])
+        .expect_err("non-whitelisted op denied");
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let install_args = ["omg".to_owned(), "install".to_owned()];
+    elevate_if_needed_with_root(&install_args, true).expect("already root returns Ok");
+
+    // Outside a tokio runtime, dev-mode CARGO_PRIMARY_PACKAGE refuses elevation.
+    let err =
+        elevate_if_needed_with_root(&install_args, false).expect_err("dev mode refuses elevation");
+    assert!(err.to_string().contains("development mode"));
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn elevate_if_needed_inside_runtime_and_sudo_error_paths() {
+    let _reset = YesFlagReset;
+    // Inside a tokio runtime, elevate_if_needed_with_root spawns a scoped thread.
+    let err = elevate_if_needed_with_root(&["omg".to_owned(), "install".to_owned()], false)
+        .expect_err("dev mode refuses elevation inside runtime");
+    assert!(err.to_string().contains("development mode"));
+
+    // run_privileged_program in dev mode bails immediately.
+    let err = run_privileged_program("apt-get", &["update"])
+        .await
+        .expect_err("dev mode refuses run_privileged_program");
+    assert!(err.to_string().contains("development mode"));
+
+    // Missing sudo binary hits preflight spawn error in both helpers.
+    let missing_sudo = std::path::Path::new("/nonexistent/omg-missing-sudo");
+    let err = run_privileged_program_in(
+        missing_sudo,
+        "apt-get",
+        std::path::Path::new("/bin/true"),
+        &["update"],
+        false,
+    )
+    .await
+    .expect_err("missing sudo must fail");
+    assert!(err.to_string().contains("Failed to run sudo"));
+
+    let err = sudo_payload_status_in(
+        missing_sudo,
+        std::path::PathBuf::from("/usr/bin/omg"),
+        false,
+        &["fullupdate"],
+    )
+    .await
+    .expect_err("missing sudo in payload status must fail");
+    assert!(err.to_string().contains("Failed to run sudo"));
+
+    // Interactive authentication failure hits "sudo authentication failed".
+    let (_dir, failing_sudo, _log) = fake_sudo(1, 1);
+    set_yes_flag(false);
+    let err = run_privileged_program_in(
+        &failing_sudo,
+        "apt-get",
+        std::path::Path::new("/bin/true"),
+        &["update"],
+        true,
+    )
+    .await
+    .expect_err("failed interactive auth must bail");
+    assert!(err.to_string().contains("sudo authentication failed"));
+
+    // check_privileged_child_status covers both success and failure.
+    use std::os::unix::process::ExitStatusExt;
+    elevation::check_privileged_child_status(std::process::ExitStatus::from_raw(0))
+        .expect("zero exit status succeeds");
+    assert!(
+        elevation::check_privileged_child_status(std::process::ExitStatus::from_raw(1 << 8))
+            .is_err()
+    );
+}

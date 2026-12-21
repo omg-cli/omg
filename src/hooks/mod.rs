@@ -217,3 +217,14 @@ fn hook_env_output(shell: &str, cwd: &Path) -> Result<String> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)] // Idiomatic in tests: panics on failure with clear error context
 mod tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::without_hook;
+
+    #[test]
+    fn without_hook_removes_bare_hook_line_without_header() {
+        let input = "export FOO=1\neval \"$(omg hook bash)\"\n";
+        assert_eq!(without_hook(input, "bash"), "export FOO=1\n");
+    }
+}

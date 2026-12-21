@@ -411,6 +411,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_version_install_fetches_manifest_when_not_cached() -> Result<()> {
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "go.dev",
+            vec![("/dl/?mode=json&include=all".into(), b"[]".to_vec())],
+        )
+        .await?;
+        let versions = tempfile::tempdir()?;
+        let manager = GoManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+        let err = manager
+            .install("1.27.0")
+            .await
+            .expect_err("empty manifest must fail checksum lookup");
+        assert!(format!("{err:#}").contains("no checksum"));
+        assert_eq!(fixture.finish().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn install_rejects_parent_directory_versions_before_network_access() -> Result<()> {
         let manager = GoManager::new();
         assert!(manager.install("..").await.is_err());

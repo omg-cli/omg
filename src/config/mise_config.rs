@@ -587,4 +587,46 @@ mod compatibility {
             "group/world-writable ancestor config must be ignored, got {docs:?}"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_helpers_and_grouped_config_error_paths() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let euid = super::current_euid();
+        let missing = root.path().join("missing");
+        assert!(!super::is_trusted_config_dir(&missing, euid));
+        assert!(!super::is_trusted_start_dir(&missing, euid));
+
+        let regular = root.path().join("regular_file");
+        fs::write(&regular, "not a dir").unwrap();
+        assert!(!super::is_trusted_config_dir(&regular, euid));
+        assert!(!super::is_trusted_start_dir(&regular, euid));
+
+        // Untrusted (world-writable) ancestor conf.d directory is skipped.
+        let parent = root.path().join("parent");
+        let conf_d = parent.join(".config/mise/conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(conf_d.join("01.toml"), "[env]\nBAD='1'\n").unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o777)).unwrap();
+        let child = parent.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(super::load(&child, &HashMap::new()).unwrap().is_empty());
+
+        // Malformed grouped config files propagate errors from each loader slot.
+        for rel in [
+            ".config/mise/config.toml",
+            ".config/mise/mise.toml",
+            ".config/mise.toml",
+        ] {
+            let case = tempfile::tempdir().unwrap();
+            let path = case.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "invalid = [").unwrap();
+            assert!(super::load(case.path(), &HashMap::new()).is_err());
+        }
+    }
 }

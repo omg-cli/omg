@@ -812,10 +812,23 @@ mod tests {
             "ubuntu22.04"
         );
         assert_eq!(
+            map_os_release("linuxmint", "23", "ubuntu", "resolute"),
+            "ubuntu26.04"
+        );
+        assert_eq!(
+            map_os_release("linuxmint", "20", "ubuntu", "focal"),
+            "ubuntu24.04"
+        );
+        assert_eq!(
             map_os_release("linuxmint", "22", "ubuntu", ""),
             "ubuntu24.04"
         );
         assert_eq!(map_os_release("raspbian", "12", "debian", ""), "debian12");
+        assert_eq!(map_os_release("raspbian", "13", "debian", ""), "debian13");
+        assert_eq!(
+            map_os_release("raspbian", "10", "debian", ""),
+            "ubuntu24.04"
+        );
         assert_eq!(map_os_release("fedora", "42", "", ""), "ubuntu24.04");
         assert_eq!(map_os_release("", "", "", ""), "ubuntu24.04");
     }
@@ -1062,5 +1075,133 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn php_distro_honors_and_validates_env_override() {
+        use std::os::unix::ffi::OsStrExt as _;
+        temp_env::with_var(DISTRO_OVERRIDE_ENV, Some(" ubuntu24.04 "), || {
+            assert_eq!(php_distro().expect("valid override"), "ubuntu24.04");
+        });
+        temp_env::with_var(DISTRO_OVERRIDE_ENV, Some("bogus-distro"), || {
+            assert!(php_distro().is_err());
+        });
+        let non_utf8 = std::ffi::OsStr::from_bytes(b"\xff");
+        temp_env::with_var(DISTRO_OVERRIDE_ENV, Some(non_utf8), || {
+            assert!(php_distro().is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_staged_php_rejects_existing_target_path() {
+        let staging = tempfile::tempdir().expect("staging dir");
+        let bin_dir = staging.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::write(bin_dir.join("php"), b"occupied").expect("occupied link");
+        let found = staging.path().join("usr/bin/php8.5");
+        let error = link_staged_php(staging.path(), &found)
+            .expect_err("existing staging bin/php must fail");
+        assert!(format!("{error:#}").contains("Refusing to overwrite unexpected staging path"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn php_install_resolves_latest_partial_and_rejects_invalid_dir_and_foreign_origin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let invalid_dir = dir.path().join("8.5");
+        fs::create_dir_all(&invalid_dir).expect("invalid channel dir");
+        let manager = PhpManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: download_client(),
+        };
+        let error = manager
+            .install("8.5")
+            .await
+            .expect_err("invalid channel dir must be refused");
+        assert!(format!("{error:#}").contains("invalid PHP channel directory"));
+
+        let file_as_versions_dir = dir.path().join("not-a-directory");
+        fs::write(&file_as_versions_dir, b"file").expect("regular file");
+        let file_manager = PhpManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: file_as_versions_dir,
+            client: download_client(),
+        };
+        let error = file_manager
+            .install("8.5")
+            .await
+            .expect_err("ENOTDIR on channel inspection must propagate");
+        assert!(format!("{error:#}").contains("Failed to inspect PHP channel directory"));
+
+        let distro = php_distro().expect("host php distro");
+        let arch_suffix = host_arch_suffix().expect("host arch suffix");
+        let asset_name = asset_name("8.5", &distro, arch_suffix);
+        let payload = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": "8.5",
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("https://example.com/{asset_name}"),
+                "digest": format!("sha256:{}", "ab".repeat(32)),
+            }]
+        }]))
+        .expect("serialize php release");
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![
+                (
+                    "/repos/shivammathur/php-builder/releases?per_page=50&page=1".to_owned(),
+                    payload.clone(),
+                ),
+                (
+                    "/repos/shivammathur/php-builder/releases?per_page=50&page=1".to_owned(),
+                    payload,
+                ),
+            ],
+        )
+        .await
+        .expect("https fixture");
+        let fresh_dir = tempfile::tempdir().expect("fresh versions dir");
+        let net_manager = PhpManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: fresh_dir.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+        };
+        let latest_err = net_manager
+            .install("latest")
+            .await
+            .expect_err("foreign origin must fail for latest");
+        assert!(format!("{latest_err:#}").contains("GitHub release asset URL"));
+        let partial_err = net_manager
+            .install("8")
+            .await
+            .expect_err("foreign origin must fail for partial channel");
+        assert!(format!("{partial_err:#}").contains("GitHub release asset URL"));
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_use_version_fails_when_current_is_a_non_empty_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let version_dir = dir.path().join("8.5");
+        fs::create_dir_all(version_dir.join("bin")).expect("bin dir");
+        fs::write(version_dir.join("bin/php"), b"#!/bin/sh\n").expect("php binary");
+        super::super::security::fixture_bind_candidate("php", "8.5", &version_dir, &version_dir)
+            .expect("seed authority");
+        let current = dir.path().join("current");
+        fs::create_dir_all(&current).expect("blocking current dir");
+        fs::write(current.join("blocker"), b"x").expect("blocker file");
+        let manager = PhpManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: download_client(),
+        };
+        assert!(manager.use_version("8.5").is_err());
     }
 }

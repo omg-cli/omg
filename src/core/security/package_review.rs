@@ -461,6 +461,12 @@ mod tests {
         assert_eq!(partial[1].findings[0].id, "CVE-2021-23337");
         assert_eq!(partial[3].findings[0].id, "CVE-2021-23337");
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        let unavailable = FixtureSource::new(UNAVAILABLE);
+        let degraded = assess(&unavailable, &[subject(SecurityOrigin::NpmRegistry)], &[]).await?;
+        assert_eq!(
+            degraded[0].coverage.unknown_reason(),
+            Some(UnknownCoverage::EvidenceUnavailable)
+        );
         Ok(())
     }
 
@@ -636,12 +642,14 @@ print('controlling-PTY case passed:', kind)
                 .await
                 .err()
                 .expect("FreshSnapshot must refuse generic package admission");
-            assert!(
-                matches!(
-                    error.downcast_ref::<crate::core::security::policy::PolicyError>(),
-                    Some(crate::core::security::policy::PolicyError::PreparedAdmissionRequired)
-                ),
-                "unexpected error: {error:#}"
+            let policy_err = error
+                .downcast_ref::<crate::core::security::policy::PolicyError>()
+                .expect("expected PolicyError");
+            assert_eq!(
+                std::mem::discriminant(policy_err),
+                std::mem::discriminant(
+                    &crate::core::security::policy::PolicyError::PreparedAdmissionRequired
+                )
             );
             assert!(!marker.exists());
             assert_eq!(source.calls.load(Ordering::SeqCst), 0);
@@ -670,16 +678,10 @@ print('controlling-PTY case passed:', kind)
                 .await
                 .err()
                 .expect("explicit policy must enforce minimum_grade before interactive review");
-            assert!(
-                matches!(
-                    error.downcast_ref::<crate::core::security::policy::PolicyError>(),
-                    Some(crate::core::security::policy::PolicyError::GradeTooLow {
-                        grade: crate::core::security::policy::SecurityGrade::Risk,
-                        ..
-                    })
-                ),
-                "unexpected error: {error:#}"
-            );
+            let policy_err = error
+                .downcast_ref::<crate::core::security::policy::PolicyError>()
+                .expect("expected PolicyError");
+            assert!(policy_err.to_string().contains("RISK (Vulnerabilities)"));
             assert!(!marker.exists());
             assert_eq!(source.calls.load(Ordering::SeqCst), 1);
             return Ok(());

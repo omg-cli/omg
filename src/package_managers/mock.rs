@@ -780,10 +780,30 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.path().join("mock_state_pacman.json"))?;
         let package_manager = MockPackageManager::new_in("arch", dir.path());
 
-        let Err(error) = futures::executor::block_on(package_manager.search("git")) else {
-            anyhow::bail!("symlinked mock state must be rejected");
-        };
+        let error = futures::executor::block_on(package_manager.search("git"))
+            .expect_err("symlinked mock state must be rejected");
         assert!(error.to_string().contains("failed to read mock state"));
+        Ok(())
+    }
+
+    #[test]
+    fn non_regular_oversized_and_noop_update_paths_are_handled() -> Result<()> {
+        let dir = tempdir()?;
+        let state_path = dir.path().join("mock_state_pacman.json");
+        let package_manager = MockPackageManager::new_in("arch", dir.path());
+
+        futures::executor::block_on(package_manager.update())?;
+
+        fs::create_dir(&state_path)?;
+        let dir_error = futures::executor::block_on(package_manager.search("git"))
+            .expect_err("directory mock state must be rejected");
+        assert!(dir_error.to_string().contains("not a regular file"));
+        fs::remove_dir(&state_path)?;
+
+        fs::write(&state_path, vec![b' '; MAX_MOCK_STATE_BYTES + 1])?;
+        let size_error = futures::executor::block_on(package_manager.search("git"))
+            .expect_err("oversized mock state must be rejected");
+        assert!(size_error.to_string().contains("byte limit"));
         Ok(())
     }
 }

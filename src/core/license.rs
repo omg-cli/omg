@@ -713,7 +713,10 @@ pub fn save_license(license: &StoredLicense) -> Result<()> {
 
 /// Remove stored license
 pub fn remove_license() -> Result<()> {
-    let path = license_path()?;
+    remove_license_at(&license_path()?)
+}
+
+fn remove_license_at(path: &std::path::Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -739,6 +742,21 @@ pub async fn validate_license_with_user(
     user_name: Option<&str>,
     user_email: Option<&str>,
 ) -> Result<LicenseResponse> {
+    validate_license_at(
+        super::service_api::VALIDATE_LICENSE,
+        key,
+        user_name,
+        user_email,
+    )
+    .await
+}
+
+async fn validate_license_at(
+    endpoint: &str,
+    key: &str,
+    user_name: Option<&str>,
+    user_email: Option<&str>,
+) -> Result<LicenseResponse> {
     let machine_id = get_machine_id();
 
     let payload = serde_json::json!({
@@ -759,7 +777,7 @@ pub async fn validate_license_with_user(
     );
 
     let response = crate::core::http::shared_client()
-        .post(super::service_api::VALIDATE_LICENSE)
+        .post(endpoint)
         .json(&payload)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -1471,5 +1489,51 @@ mod tests {
         ] {
             assert!(!field.contains('\u{1b}'), "ESC must be stripped: {field}");
         }
+    }
+
+    #[test]
+    fn remove_license_propagates_non_not_found_errors() {
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let license_dir = dir.path().join("license.json");
+        std::fs::create_dir(&license_dir).expect("create directory at license path");
+        assert!(remove_license_at(&license_dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn validate_license_at_sanitizes_remote_error_and_tier() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await.expect("read req");
+            let body =
+                r#"{"valid":false,"tier":"pro\u001b[31m","error":"bad\u001b]52;c;x\u0007key"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write resp");
+        });
+
+        let resp = validate_license_at(
+            &format!("http://{addr}/validate"),
+            "OMG-12345678-SECRET",
+            Some("Alice"),
+            Some("alice@example.com"),
+        )
+        .await
+        .expect("parse validation response");
+        server.await.expect("server done");
+        assert!(!resp.valid);
+        assert!(!resp.tier.expect("tier").contains('\u{1b}'));
+        assert!(!resp.error.expect("error").contains('\u{1b}'));
     }
 }

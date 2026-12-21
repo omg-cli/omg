@@ -19,7 +19,14 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn refresh() -> bool {
-    let mut command = match crate::core::privilege::sudo_command() {
+    refresh_with(crate::core::privilege::sudo_command(), REFRESH_TIMEOUT).await
+}
+
+async fn refresh_with(
+    command: anyhow::Result<tokio::process::Command>,
+    refresh_timeout: Duration,
+) -> bool {
+    let mut command = match command {
         Ok(command) => command,
         Err(error) => {
             tracing::warn!("Sudoloop: cannot locate sudo: {error}");
@@ -27,7 +34,7 @@ async fn refresh() -> bool {
         }
     };
     command.args(["-v", "-n"]).kill_on_drop(true);
-    match timeout(REFRESH_TIMEOUT, command.output()).await {
+    match timeout(refresh_timeout, command.output()).await {
         Ok(Ok(output)) if output.status.success() => return true,
         Ok(Ok(output)) => {
             let stderr =
@@ -39,7 +46,7 @@ async fn refresh() -> bool {
             );
         }
         Ok(Err(error)) => tracing::warn!("Sudoloop: error running sudo: {error}"),
-        Err(_) => tracing::warn!("Sudoloop: refresh timed out after {REFRESH_TIMEOUT:?}"),
+        Err(_) => tracing::warn!("Sudoloop: refresh timed out after {refresh_timeout:?}"),
     }
     false
 }
@@ -52,9 +59,13 @@ pub struct SudoLoop {
 impl SudoLoop {
     /// Refresh cached credentials noninteractively every 30 seconds.
     pub fn start() -> Self {
-        let handle = tokio::spawn(async {
+        Self::start_with_interval(REFRESH_INTERVAL)
+    }
+
+    fn start_with_interval(interval: Duration) -> Self {
+        let handle = tokio::spawn(async move {
             loop {
-                sleep(REFRESH_INTERVAL).await;
+                sleep(interval).await;
                 refresh().await;
             }
         });
@@ -129,11 +140,34 @@ mod tests {
     async fn dropping_loop_cancels_task() {
         let (mut sender, receiver) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let _ = receiver.await;
+            drop(receiver.await);
         });
+        tokio::task::yield_now().await;
         drop(SudoLoop { handle: Some(task) });
         timeout(Duration::from_secs(1), sender.closed())
             .await
             .expect("dropping the loop must cancel its task");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_with_covers_missing_failure_spawn_error_and_timeout() {
+        assert!(!refresh_with(Err(anyhow::anyhow!("sudo absent")), Duration::from_secs(1)).await);
+
+        let mut failing = tokio::process::Command::new("/bin/sh");
+        failing.args(["-c", "printf 'bad\\033[31merr' >&2; exit 1", "--"]);
+        assert!(!refresh_with(Ok(failing), Duration::from_secs(2)).await);
+
+        let missing_bin = tokio::process::Command::new("/nonexistent/omg-missing-sudo");
+        assert!(!refresh_with(Ok(missing_bin), Duration::from_secs(2)).await);
+
+        let mut slow = tokio::process::Command::new("/bin/sh");
+        slow.args(["-c", "sleep 5", "--"]);
+        assert!(!refresh_with(Ok(slow), Duration::from_millis(50)).await);
+
+        // Exercise the periodic loop tick quickly.
+        let mut fast_loop = SudoLoop::start_with_interval(Duration::from_millis(10));
+        sleep(Duration::from_millis(60)).await;
+        fast_loop.stop();
     }
 }

@@ -1183,13 +1183,14 @@ fn command_requires_root(command: &Commands) -> bool {
             }
             // On Debian/Ubuntu, only `--orphans` is supported; let `--cache`/`--all` fail
             // cleanly in `clean.rs` without triggering a root prompt first.
-            let debian_unsupported = cfg!(any(feature = "debian", feature = "debian-pure"))
-                && matches!(
-                    distro,
-                    omg_lib::core::env::distro::Distro::Debian
-                        | omg_lib::core::env::distro::Distro::Ubuntu
-                )
-                && (*cache || *aur || *all);
+            #[cfg(any(feature = "debian", feature = "debian-pure"))]
+            let debian_unsupported = matches!(
+                distro,
+                omg_lib::core::env::distro::Distro::Debian
+                    | omg_lib::core::env::distro::Distro::Ubuntu
+            ) && (*cache || *aur || *all);
+            #[cfg(not(any(feature = "debian", feature = "debian-pure")))]
+            let debian_unsupported = false;
             // On Arch, `--aur` / `--all` must clean the unprivileged caller's
             // AUR cache before elevating only system-scoped `--orphans`/`--cache`.
             let arch_user_aur_clean = cfg!(feature = "arch")
@@ -2989,14 +2990,17 @@ mod tests {
         };
         assert!(!command_requires_root(&aur_only));
         let distro = omg_lib::core::env::distro::detect_distro();
-        let native_fedora = cfg!(feature = "fedora")
-            && matches!(distro, omg_lib::core::env::distro::Distro::Fedora);
-        let native_debian = cfg!(any(feature = "debian", feature = "debian-pure"))
-            && matches!(
-                distro,
-                omg_lib::core::env::distro::Distro::Debian
-                    | omg_lib::core::env::distro::Distro::Ubuntu
-            );
+        #[cfg(feature = "fedora")]
+        let native_fedora = matches!(distro, omg_lib::core::env::distro::Distro::Fedora);
+        #[cfg(not(feature = "fedora"))]
+        let native_fedora = false;
+        #[cfg(any(feature = "debian", feature = "debian-pure"))]
+        let native_debian = matches!(
+            distro,
+            omg_lib::core::env::distro::Distro::Debian | omg_lib::core::env::distro::Distro::Ubuntu
+        );
+        #[cfg(not(any(feature = "debian", feature = "debian-pure")))]
+        let native_debian = false;
         let macos = matches!(distro, omg_lib::core::env::distro::Distro::MacOS);
         assert_eq!(command_requires_root(&orphans), !native_fedora && !macos);
         assert_eq!(
@@ -3004,5 +3008,56 @@ mod tests {
             !native_fedora && !native_debian && !macos
         );
         assert_eq!(command_requires_root(&Commands::Sync), !native_fedora);
+    }
+
+    #[test]
+    fn fast_search_and_which_fall_through_on_invalid_or_ambiguous_args() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "--limit"]))
+                .expect("missing limit falls through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "--limit", "abc"]))
+                .expect("invalid limit falls through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "--limit=abc"]))
+                .expect("invalid inline limit falls through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "bar"]))
+                .expect("multiple positionals fall through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "--no-aur"]))
+                .expect("missing query falls through")
+        );
+        assert!(
+            !try_fast_which(&to_args(&["omg", "which", "--bad"]))
+                .expect("flag runtime falls through")
+        );
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn clean_command_does_not_require_root_on_macos() {
+        let clean = Commands::Clean {
+            orphans: true,
+            cache: false,
+            aur: false,
+            all: false,
+            dry_run: false,
+            yes: false,
+        };
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some("macos")),
+            ],
+            || {
+                assert!(!command_requires_root(&clean));
+            },
+        );
     }
 }

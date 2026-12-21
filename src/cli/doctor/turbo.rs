@@ -34,25 +34,49 @@ pub(super) fn file_has_capability_xattr(exe: &std::path::Path) -> Result<bool> {
 ///    operation (the same model as yay/paru),
 /// 3. explains that package operations retain their normal sudo authorization.
 #[cfg(target_os = "linux")]
+fn resolve_setcap_path() -> Result<std::path::PathBuf> {
+    crate::core::privilege::root_controlled_program_path("setcap")
+}
+
+#[cfg(target_os = "linux")]
 pub fn enable_turbo_mode() -> Result<()> {
     let exe = std::env::current_exe()?;
+    enable_turbo_mode_with(
+        &exe,
+        console::user_attended(),
+        file_has_capability_xattr,
+        || {
+            Ok(dialoguer::Confirm::new()
+                .with_prompt("Run `sudo setcap -r` on the omg binary?")
+                .default(true)
+                .interact()?)
+        },
+        || crate::core::privilege::system_command("sudo"),
+        resolve_setcap_path,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn enable_turbo_mode_with(
+    exe: &std::path::Path,
+    attended: bool,
+    mut has_capability_xattr: impl FnMut(&std::path::Path) -> Result<bool>,
+    confirm_cleanup: impl FnOnce() -> Result<bool>,
+    mut sudo_command: impl FnMut() -> Result<std::process::Command>,
+    setcap_path: impl FnOnce() -> Result<std::path::PathBuf>,
+) -> Result<()> {
     let safe_exe_path = crate::cli::style::sanitize_terminal_text(&exe.display().to_string());
 
     crate::cli::modern_ui::print_phase_header("⚡", "TURBO MODE", "Fast package operations");
 
     // An empty capability set is still an xattr and must be removed.
-    let had_capabilities = file_has_capability_xattr(&exe)?;
+    let had_capabilities = has_capability_xattr(exe)?;
     if had_capabilities {
         println!(
             "  {} Removing legacy file capabilities from {safe_exe_path}...",
             crate::cli::style::accent("→"),
         );
-        if console::user_attended()
-            && !dialoguer::Confirm::new()
-                .with_prompt("Run `sudo setcap -r` on the omg binary?")
-                .default(true)
-                .interact()?
-        {
+        if attended && !confirm_cleanup()? {
             anyhow::bail!("Legacy file capabilities remain; turbo setup was not completed");
         }
     }
@@ -60,8 +84,7 @@ pub fn enable_turbo_mode() -> Result<()> {
     // `sudo -v` is the documented validation operation. Cleanup alone does
     // not prove that credentials were warmed, and it may legitimately be
     // unnecessary when no legacy capability xattr exists.
-    let attended = console::user_attended();
-    let mut validate = crate::core::privilege::system_command("sudo")?;
+    let mut validate = sudo_command()?;
     if !attended {
         validate.arg("-n").stdin(std::process::Stdio::null());
     }
@@ -75,22 +98,22 @@ pub fn enable_turbo_mode() -> Result<()> {
     );
 
     if had_capabilities {
-        let setcap = crate::core::privilege::root_controlled_program_path("setcap")?;
-        let status = crate::core::privilege::system_command("sudo")?
+        let setcap = setcap_path()?;
+        let status = sudo_command()?
             .arg("-n")
             .arg("--")
             .arg(setcap)
             .arg("-r")
-            .arg(&exe)
+            .arg(exe)
             .status()
             .context("Could not run legacy capability cleanup")?;
         anyhow::ensure!(status.success(), "Legacy capability cleanup failed");
     }
     anyhow::ensure!(
-        !file_has_capability_xattr(&exe)?,
+        !has_capability_xattr(exe)?,
         "Legacy file capabilities remain after cleanup"
     );
-    let cached = crate::core::privilege::system_command("sudo")?
+    let cached = sudo_command()?
         .args(["-N", "-n", "-v"])
         .stdin(std::process::Stdio::null())
         .status()
@@ -141,4 +164,48 @@ pub fn enable_turbo_mode() -> Result<()> {
     println!("  Prompt-light sudo credential caching is only available on Linux.");
     println!();
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod coverage_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    #[test]
+    fn turbo_mode_bails_when_user_declines_legacy_capability_cleanup() {
+        let error = enable_turbo_mode_with(
+            Path::new("/usr/bin/omg"),
+            true,
+            |_| Ok(true),
+            || Ok(false),
+            || Ok(Command::new("/bin/true")),
+            || Ok(PathBuf::from("/usr/bin/setcap")),
+        )
+        .expect_err("declining legacy capability cleanup must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("Legacy file capabilities remain")
+        );
+    }
+
+    #[test]
+    fn turbo_mode_cleans_legacy_capabilities_and_validates_sudo_cache() {
+        let _ = resolve_setcap_path();
+        let mut checks = 0_u8;
+        enable_turbo_mode_with(
+            Path::new("/usr/bin/omg"),
+            true,
+            |_| {
+                checks += 1;
+                Ok(checks == 1)
+            },
+            || Ok(true),
+            || Ok(Command::new("/bin/true")),
+            || Ok(PathBuf::from("/usr/bin/setcap")),
+        )
+        .expect("turbo setup with successful cleanup and cache check must succeed");
+        assert_eq!(checks, 2);
+    }
 }

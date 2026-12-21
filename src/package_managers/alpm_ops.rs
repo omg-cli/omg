@@ -157,6 +157,17 @@ pub(crate) fn validated_search_catalog() -> Result<Vec<super::pacman_db::SyncDbP
     Ok(packages)
 }
 
+fn optional_alpm_pkg<T>(
+    result: alpm::Result<T>,
+    context: impl FnOnce() -> String,
+) -> Result<Option<T>> {
+    match result {
+        Ok(pkg) => Ok(Some(pkg)),
+        Err(alpm::Error::PkgNotFound) => Ok(None),
+        Err(error) => Err(error).with_context(context),
+    }
+}
+
 pub(crate) fn omarchy_install_candidate<'a>(
     alpm: &'a alpm::Alpm,
     name: &str,
@@ -166,17 +177,13 @@ pub(crate) fn omarchy_install_candidate<'a>(
             continue;
         }
         validate_sync_database(alpm, database)?;
-        match database.pkg(name) {
-            Ok(package) => return Ok((database, package)),
-            Err(alpm::Error::PkgNotFound) => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "Failed to look up '{name}' in repository '{}'",
-                        database.name()
-                    )
-                });
-            }
+        if let Some(package) = optional_alpm_pkg(database.pkg(name), || {
+            format!(
+                "Failed to look up '{name}' in repository '{}'",
+                database.name()
+            )
+        })? {
+            return Ok((database, package));
         }
     }
     anyhow::bail!("Omarchy package {name} is unavailable from configured install repositories")
@@ -237,17 +244,15 @@ pub(crate) fn collect_updates(alpm: &alpm::Alpm) -> Result<Vec<UpdateInfo>> {
         let local_ver_str = pkg.version().as_str();
 
         // First repo wins (core > extra > multilib priority)
-        let selected = upgrade_dbs
-            .iter()
-            .find_map(|db| match db.pkg(name) {
-                Ok(sync_pkg) => Some(Ok((sync_pkg, db.name()))),
-                Err(alpm::Error::PkgNotFound) => None,
-                Err(error) => Some(
-                    Err(error)
-                        .with_context(|| format!("Failed to query '{name}' in '{}'", db.name())),
-                ),
-            })
-            .transpose()?;
+        let mut selected = None;
+        for db in &upgrade_dbs {
+            if let Some(sync_pkg) = optional_alpm_pkg(db.pkg(name), || {
+                format!("Failed to query '{name}' in '{}'", db.name())
+            })? {
+                selected = Some((sync_pkg, db.name()));
+                break;
+            }
+        }
         if let Some((sync_pkg, repo)) = selected
             && !sync_pkg.should_ignore()
             && alpm::vercmp(sync_pkg.version().as_str(), local_ver_str)
@@ -549,10 +554,18 @@ fn cache_file_len(path: &std::path::Path) -> Option<u64> {
 /// actually freed. The detached signature is optional: its absence is normal
 /// for unsigned custom packages and is not an error.
 fn remove_cache_file_and_signature(archive: &std::path::Path, removed: &mut usize) -> u64 {
+    remove_cache_file_and_signature_with(archive, removed, |path| std::fs::remove_file(path))
+}
+
+fn remove_cache_file_and_signature_with(
+    archive: &std::path::Path,
+    removed: &mut usize,
+    mut remove_file: impl FnMut(&std::path::Path) -> std::io::Result<()>,
+) -> u64 {
     let Some(mut freed) = cache_file_len(archive) else {
         return 0;
     };
-    match std::fs::remove_file(archive) {
+    match remove_file(archive) {
         Ok(()) => *removed += 1,
         Err(error) => {
             tracing::warn!("Failed to remove cache file {}: {error}", archive.display());
@@ -564,7 +577,7 @@ fn remove_cache_file_and_signature(archive: &std::path::Path, removed: &mut usiz
     let Some(sig_len) = cache_file_len(&signature) else {
         return freed;
     };
-    match std::fs::remove_file(&signature) {
+    match remove_file(&signature) {
         Ok(()) => {
             *removed += 1;
             freed = freed.saturating_add(sig_len);
@@ -866,15 +879,10 @@ fn installation_reasons(
             names.insert(name.clone()),
             "Multiple installation targets resolve to '{name}'"
         );
-        let previous = match alpm.localdb().pkg(name.as_str()) {
-            Ok(package) => Some(package.reason()),
-            Err(alpm::Error::PkgNotFound) => None,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Cannot determine the installed reason for '{name}'")
-                });
-            }
-        };
+        let previous = optional_alpm_pkg(alpm.localdb().pkg(name.as_str()), || {
+            format!("Cannot determine the installed reason for '{name}'")
+        })?
+        .map(|pkg| pkg.reason());
         let reason = match (intent, previous) {
             (InstallIntent::Requested, _) | (_, Some(alpm::PackageReason::Explicit)) => {
                 alpm::PackageReason::Explicit
@@ -1157,6 +1165,37 @@ fn download_lane_message(active: u64, done: u64) -> String {
     format!("{active} in flight · {done} done")
 }
 
+fn format_progress_message(
+    op: alpm::Progress,
+    name: &str,
+    total: usize,
+    current: usize,
+    verbose: bool,
+) -> String {
+    let verb = match op {
+        alpm::Progress::AddStart => "Installing",
+        alpm::Progress::UpgradeStart => "Upgrading",
+        alpm::Progress::DowngradeStart => "Downgrading",
+        alpm::Progress::ReinstallStart => "Reinstalling",
+        alpm::Progress::RemoveStart => "Removing",
+        alpm::Progress::ConflictsStart => "Conflict check",
+        alpm::Progress::DiskspaceStart => "Checking disk space",
+        alpm::Progress::IntegrityStart => "Checking integrity",
+        alpm::Progress::LoadStart => "Loading",
+        alpm::Progress::KeyringStart => "Checking keyring",
+    };
+    let counts = if total > 0 {
+        format!(" ({current}/{total})")
+    } else {
+        String::new()
+    };
+    if verbose {
+        format!("{verb} {name}{counts}")
+    } else {
+        format!("{verb}{counts}")
+    }
+}
+
 fn finish_download_lane(lane: &Mutex<Option<ProgressTask>>) {
     let mut guard = lane
         .lock()
@@ -1400,28 +1439,13 @@ fn setup_alpm_callbacks_in(
             if !progress_event_is_due(state, name, percent) {
                 return;
             }
-            let verb = match op {
-                alpm::Progress::AddStart => "Installing",
-                alpm::Progress::UpgradeStart => "Upgrading",
-                alpm::Progress::DowngradeStart => "Downgrading",
-                alpm::Progress::ReinstallStart => "Reinstalling",
-                alpm::Progress::RemoveStart => "Removing",
-                alpm::Progress::ConflictsStart => "Conflict check",
-                alpm::Progress::DiskspaceStart => "Checking disk space",
-                alpm::Progress::IntegrityStart => "Checking integrity",
-                alpm::Progress::LoadStart => "Loading",
-                alpm::Progress::KeyringStart => "Checking keyring",
-            };
-            let counts = if total > 0 {
-                format!(" ({current}/{total})")
-            } else {
-                String::new()
-            };
-            let message = if crate::cli::modern_ui::is_verbose() {
-                format!("{verb} {name}{counts}")
-            } else {
-                format!("{verb}{counts}")
-            };
+            let message = format_progress_message(
+                op,
+                name,
+                total,
+                current,
+                crate::cli::modern_ui::is_verbose(),
+            );
             main_task_clone.set_message(&message);
             main_task_clone.set_position(transaction_overall_percent(percent, total, current));
         },
@@ -1937,25 +1961,16 @@ fn prepare_alpm_transaction_in<'a>(
                         continue;
                     }
                     validate_sync_database(tx_guard.0, db)?;
-                    match db.pkg(target) {
-                        Ok(pkg) => {
-                            tx_guard.0.trans_add_pkg(pkg).map_err(|error| {
-                                anyhow::anyhow!(
-                                    "Failed to add {pkg_name} to installation list: {error}"
-                                )
-                            })?;
-                            found = true;
-                            break;
-                        }
-                        Err(alpm::Error::PkgNotFound) => {}
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!(
-                                    "Failed to look up '{target}' in repository '{}'",
-                                    db.name()
-                                )
-                            });
-                        }
+                    if let Some(pkg) = optional_alpm_pkg(db.pkg(target), || {
+                        format!("Failed to look up '{target}' in repository '{}'", db.name())
+                    })? {
+                        tx_guard.0.trans_add_pkg(pkg).map_err(|error| {
+                            anyhow::anyhow!(
+                                "Failed to add {pkg_name} to installation list: {error}"
+                            )
+                        })?;
+                        found = true;
+                        break;
                     }
                 }
                 if !found {
@@ -2957,21 +2972,12 @@ fn commit_alpm_transaction(
     let no_package_changes = alpm.trans_add().is_empty() && alpm.trans_remove().is_empty();
     let mut reason_changes = false;
     for (name, reason) in reasons {
-        match alpm.localdb().pkg(name.as_str()) {
-            Ok(package) => {
-                if package.reason() != *reason {
-                    reason_changes = true;
-                    break;
-                }
-            }
-            Err(alpm::Error::PkgNotFound) => {
-                reason_changes = true;
-                break;
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to inspect installed reason for '{name}'"));
-            }
+        let installed = optional_alpm_pkg(alpm.localdb().pkg(name.as_str()), || {
+            format!("Failed to inspect installed reason for '{name}'")
+        })?;
+        if installed.is_none_or(|package| package.reason() != *reason) {
+            reason_changes = true;
+            break;
         }
     }
     if no_package_changes && !reason_changes {
@@ -6629,23 +6635,25 @@ mod tests {
                 );
 
                 // Under DatabaseNever, the same repository passes native validation
-                // and publishes through the Rust catalog.
+                // and publishes through the Rust catalog; upgrade-only repos are skipped.
                 std::fs::write(
                     &config_path,
                     format!(
-                        "[options]\nGPGDir = {}\nSigLevel = Never\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
+                        "[options]\nGPGDir = {}\nSigLevel = Never\n[upgrade-only]\nUsage = Upgrade\nServer = https://example.invalid/$repo/os/$arch\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
                         gpgdir.display()
                     ),
-                )?;
-                crate::package_managers::pacman_db::invalidate_caches()?;
-                let packages = super::validated_search_catalog()?;
+                )
+                .expect("write pacman.conf");
+                crate::package_managers::pacman_db::invalidate_caches().expect("invalidate");
+                let packages =
+                    super::validated_search_catalog().expect("validated search catalog");
                 assert_eq!(packages.len(), 1);
                 assert_eq!(packages[0].name, "omg-sig-fixture");
                 assert_eq!(packages[0].repo, "core");
 
                 // Split-brain OMG_PACMAN_SYNC_DIR pointing elsewhere must fail closed.
                 let alternate_sync = root_dir.join("alternate-sync");
-                std::fs::create_dir_all(&alternate_sync)?;
+                std::fs::create_dir_all(&alternate_sync).expect("create alternate sync dir");
                 temp_env::with_var(
                     "OMG_PACMAN_SYNC_DIR",
                     Some(alternate_sync.as_os_str()),
@@ -6660,7 +6668,196 @@ mod tests {
                 );
                 Ok(())
             },
-        )?;
+        )
+        .expect("daemon rust catalog test");
         Ok(())
+    }
+
+    #[test]
+    fn optional_alpm_pkg_and_progress_message_cover_all_branches() {
+        let ctx = || "lookup context".to_owned();
+        assert_eq!(
+            super::optional_alpm_pkg(Ok(7_u8), ctx).expect("ok"),
+            Some(7)
+        );
+        assert_eq!(
+            super::optional_alpm_pkg::<u8>(Err(alpm::Error::PkgNotFound), ctx).expect("not found"),
+            None
+        );
+        let err = super::optional_alpm_pkg::<u8>(Err(alpm::Error::WrongArgs), ctx)
+            .expect_err("non-PkgNotFound must propagate");
+        assert!(format!("{err:#}").contains("lookup context"));
+
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::DowngradeStart, "pkg", 2, 1, false),
+            "Downgrading (1/2)"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::ReinstallStart, "pkg", 0, 0, true),
+            "Reinstalling pkg"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::AddStart, "pkg", 1, 1, true),
+            "Installing pkg (1/1)"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::UpgradeStart, "pkg", 1, 1, false),
+            "Upgrading (1/1)"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::RemoveStart, "pkg", 1, 1, false),
+            "Removing (1/1)"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::ConflictsStart, "pkg", 0, 0, false),
+            "Conflict check"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::DiskspaceStart, "pkg", 0, 0, false),
+            "Checking disk space"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::IntegrityStart, "pkg", 0, 0, false),
+            "Checking integrity"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::LoadStart, "pkg", 0, 0, false),
+            "Loading"
+        );
+        assert_eq!(
+            super::format_progress_message(alpm::Progress::KeyringStart, "pkg", 0, 0, false),
+            "Checking keyring"
+        );
+    }
+
+    #[test]
+    fn cache_file_helpers_handle_enotdir_and_unlink_errors() {
+        let dir = tempfile::tempdir().expect("temp cache dir");
+        let regular = dir.path().join("pkg-1.0-1-x86_64.pkg.tar.zst");
+        let sig = regular.with_added_extension("sig");
+        std::fs::write(&regular, b"payload").expect("write regular file");
+        std::fs::write(&sig, b"sig").expect("write sig file");
+        // ENOTDIR is != NotFound even when running as root.
+        assert_eq!(super::cache_file_len(&regular.join("child")), None);
+
+        let mut removed = 0;
+        let freed = super::remove_cache_file_and_signature_with(&regular, &mut removed, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected archive unlink error",
+            ))
+        });
+        assert_eq!((removed, freed), (0, 0));
+
+        let mut removed_sig_err = 0;
+        let freed_sig_err =
+            super::remove_cache_file_and_signature_with(&regular, &mut removed_sig_err, |path| {
+                if path == regular {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected sig unlink error",
+                    ))
+                }
+            });
+        assert_eq!((removed_sig_err, freed_sig_err), (1, 7));
+
+        let mut removed_sig_missing = 0;
+        let freed_sig_missing = super::remove_cache_file_and_signature_with(
+            &regular,
+            &mut removed_sig_missing,
+            |path| {
+                if path == regular {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "sig vanished",
+                    ))
+                }
+            },
+        );
+        assert_eq!((removed_sig_missing, freed_sig_missing), (1, 7));
+    }
+
+    #[test]
+    fn prepare_transaction_reports_non_lock_init_and_add_pkg_errors() {
+        let fixture = RepositoryFixture::new().expect("fixture");
+        fixture
+            .write_sync("core", &[("arch-pkg", "1-1", "")])
+            .expect("write sync");
+        let config = crate::core::pacman_conf::PacmanConfig::parse_str(
+            "[options]\nSigLevel = Never\n[core]\nServer = https://example.invalid/$repo/$arch\n",
+        )
+        .expect("parse config");
+        let mut alpm = fixture.open();
+        alpm.set_architectures(std::iter::once("aarch64"))
+            .expect("set mismatched architecture");
+        super::register_configured_syncdbs(&alpm, &config).expect("register syncdbs");
+
+        // Architecture mismatch (x86_64 pkg vs aarch64 handle) triggers trans_add_pkg error.
+        let add_err = super::prepare_alpm_transaction(
+            &mut alpm,
+            vec!["arch-pkg".to_owned()],
+            TransactionKind::Install,
+            &config,
+        )
+        .err()
+        .expect("mismatched architecture must fail trans_add_pkg");
+        assert!(format!("{add_err:#}").contains("Failed to add arch-pkg to installation list"));
+
+        // Pre-initialized transaction triggers non-HandleLock trans_init error (TransNotNull).
+        alpm.trans_init(alpm::TransFlag::NEEDED)
+            .expect("init outer trans");
+        let init_err = super::prepare_alpm_transaction(
+            &mut alpm,
+            vec!["arch-pkg".to_owned()],
+            TransactionKind::Install,
+            &config,
+        )
+        .err()
+        .expect("nested trans_init must fail");
+        alpm.trans_release().expect("release outer trans");
+        assert!(format!("{init_err:#}").contains("Failed to initialize transaction"));
+    }
+
+    #[test]
+    fn question_callback_handles_ignorepkg_and_select_provider_noninteractively() {
+        let fixture = RepositoryFixture::new().expect("fixture");
+        fixture
+            .write_sync(
+                "core",
+                &[
+                    ("ignored-pkg", "1-1", ""),
+                    ("app-needs-virt", "1-1", "%DEPENDS%\nvirt-cap\n\n"),
+                    ("prov-a", "1-1", "%PROVIDES%\nvirt-cap\n\n"),
+                    ("prov-b", "1-1", "%PROVIDES%\nvirt-cap\n\n"),
+                ],
+            )
+            .expect("write sync");
+        let config = crate::core::pacman_conf::PacmanConfig::parse_str(
+            "[options]\nSigLevel = Never\nIgnorePkg = ignored-pkg\n[core]\nServer = https://example.invalid/$repo/$arch\n",
+        )
+        .expect("parse config");
+        let mut alpm = fixture.open();
+        super::configure_package_filters(&mut alpm, &config).expect("configure filters");
+        super::register_configured_syncdbs(&alpm, &config).expect("register syncdbs");
+        let refusals =
+            std::sync::Arc::new(std::sync::Mutex::new(super::AlpmQuestionRefusals::default()));
+        let _task = super::setup_alpm_callbacks(&alpm, &refusals);
+
+        let guard = super::prepare_alpm_transaction(
+            &mut alpm,
+            vec!["ignored-pkg".to_owned(), "app-needs-virt".to_owned()],
+            TransactionKind::Install,
+            &config,
+        )
+        .expect("prepare transaction with ignored and virtual-dep packages");
+        guard
+            .0
+            .trans_prepare()
+            .expect("trans_prepare auto-answers IgnorePkg and SelectProvider");
+        assert!(super::question_refusal_error(&refusals).is_none());
     }
 }

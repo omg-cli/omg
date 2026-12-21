@@ -1562,4 +1562,51 @@ mod tests {
         assert!(loaded[0].success);
         Ok(())
     }
+
+    #[test]
+    fn finish_operation_error_combinations_and_archive_edge_cases() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let log_path = directory.path().join("history.json");
+        let manager = HistoryManager::new_in(&log_path)?;
+
+        // Empty drained slice returns Ok(0) immediately.
+        assert_eq!(manager.archive_drained(&[])?, 0);
+
+        // Directory at archive marker path is ignored as non-regular file.
+        std::fs::create_dir(manager.archive_marker_path())?;
+        assert!(manager.read_archive_marker().is_none());
+
+        // (Ok, Err(audit), Ok(history))
+        let err = manager
+            .finish_operation_with_audit(TransactionType::Install, vec![], Ok(()), |_, _, _| {
+                Err(anyhow::anyhow!("audit down"))
+            })
+            .expect_err("audit failure must surface");
+        assert!(err.to_string().contains("audit persistence failed"));
+
+        // Make history path a directory so history persistence fails too.
+        let bad_dir = directory.path().join("bad-history");
+        std::fs::create_dir(&bad_dir)?;
+        let bad_manager = HistoryManager::new_in(&bad_dir)?;
+
+        // (Ok, Err(audit), Err(history))
+        let err = bad_manager
+            .finish_operation_with_audit(TransactionType::Install, vec![], Ok(()), |_, _, _| {
+                Err(anyhow::anyhow!("audit down"))
+            })
+            .expect_err("both audit and history failure");
+        assert!(err.to_string().contains("history persistence failed"));
+
+        // (Err(op), Err(audit), Err(history))
+        let err = bad_manager
+            .finish_operation_with_audit(
+                TransactionType::Install,
+                vec![],
+                Err(anyhow::anyhow!("op failed")),
+                |_, _, _| Err(anyhow::anyhow!("audit down")),
+            )
+            .expect_err("all three failures");
+        assert!(err.to_string().contains("Package operation failed"));
+        Ok(())
+    }
 }

@@ -309,4 +309,18 @@ mod tests {
         metrics.record_request_failure_at(EPOCH_MS - 1);
         assert_eq!(metrics.request_failures_within_window(EPOCH_MS - 1), 2);
     }
+
+    #[test]
+    fn failure_window_evicts_oldest_when_at_capacity() {
+        let metrics = Metrics::new();
+        for offset in 0..=(MAX_TRACKED_FAILURE_TIMESTAMPS as u64 + 2) {
+            metrics.record_request_failure_at(EPOCH_MS + offset);
+        }
+        assert_eq!(
+            metrics.request_failures_within_window(
+                EPOCH_MS + MAX_TRACKED_FAILURE_TIMESTAMPS as u64 + 2
+            ),
+            MAX_TRACKED_FAILURE_TIMESTAMPS as u64
+        );
+    }
 }

@@ -193,6 +193,87 @@ fn pinned_dockerfile(
     Ok(verified.content)
 }
 
+fn format_running_container_summary(
+    containers: &[crate::core::container::ContainerInfo],
+) -> Vec<String> {
+    containers
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {} ({})",
+                "•",
+                crate::cli::style::sanitize_terminal_text(&c.name),
+                crate::cli::style::sanitize_terminal_text(&c.image)
+            )
+        })
+        .collect()
+}
+
+fn check_container_exit_code(exit_code: i32) -> Result<()> {
+    if exit_code != 0 {
+        // Propagate exit status through ProcessExit so bin/omg.rs::finish
+        // flushes pending audit events and telemetry instead of terminating
+        // immediately via std::process::exit.
+        return Err(crate::cli::ProcessExit(exit_code).into());
+    }
+    Ok(())
+}
+
+fn dockerfile_not_found_error(dockerfile_path: &std::path::Path) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+    let error_msg = format!(
+        "Dockerfile not found: {}",
+        crate::cli::style::sanitize_terminal_text(&dockerfile_path.display().to_string())
+    );
+    execute_cmd(Components::error_with_suggestion(
+        &error_msg,
+        "Use -f/--dockerfile to specify a path",
+    ))
+}
+
+fn format_container_list_rows(containers: &[crate::core::container::ContainerInfo]) -> Vec<String> {
+    containers
+        .iter()
+        .map(|c| {
+            let safe_id: String = crate::cli::style::sanitize_terminal_text(&c.id)
+                .chars()
+                .take(12)
+                .collect();
+            format!(
+                "{:<12} {:<20} {:<25} {}",
+                safe_id,
+                crate::cli::style::sanitize_terminal_text(&c.name),
+                crate::cli::style::sanitize_terminal_text(&c.image),
+                crate::cli::style::sanitize_terminal_text(&c.status)
+            )
+        })
+        .collect()
+}
+
+fn format_image_list_rows(images: &[crate::core::container::ImageInfo]) -> Vec<String> {
+    images
+        .iter()
+        .map(|img| {
+            let safe_id: String = crate::cli::style::sanitize_terminal_text(&img.id)
+                .chars()
+                .take(12)
+                .collect();
+            format!(
+                "{:<30} {:<15} {:<12} {}",
+                crate::cli::style::sanitize_terminal_text(&img.repository),
+                crate::cli::style::sanitize_terminal_text(&img.tag),
+                safe_id,
+                crate::cli::style::sanitize_terminal_text(&img.size)
+            )
+        })
+        .collect()
+}
+
+fn is_interactive_stdio() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Show container runtime status
 pub fn status() -> Result<()> {
     use crate::cli::packages::execute_cmd;
@@ -204,17 +285,7 @@ pub fn status() -> Result<()> {
         // List running containers
         match manager.list_running() {
             Ok(containers) if !containers.is_empty() => {
-                let container_list: Vec<String> = containers
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "{} {} ({})",
-                            "•",
-                            crate::cli::style::sanitize_terminal_text(&c.name),
-                            crate::cli::style::sanitize_terminal_text(&c.image)
-                        )
-                    })
-                    .collect();
+                let container_list = format_running_container_summary(&containers);
 
                 Cmd::batch([
                     Cmd::header("Container Status", format!("Runtime: {runtime_str}")),
@@ -298,14 +369,7 @@ pub fn run(
         manager.run(&config, &cmd_refs)?
     };
 
-    if exit_code != 0 {
-        // Propagate exit status through ProcessExit so bin/omg.rs::finish
-        // flushes pending audit events and telemetry instead of terminating
-        // immediately via std::process::exit.
-        return Err(crate::cli::ProcessExit(exit_code).into());
-    }
-
-    Ok(())
+    check_container_exit_code(exit_code)
 }
 
 /// Start an interactive shell in a container
@@ -366,11 +430,7 @@ pub fn shell(
 
     let exit_code = manager.shell(&config)?;
 
-    if exit_code != 0 {
-        return Err(crate::cli::ProcessExit(exit_code).into());
-    }
-
-    Ok(())
+    check_container_exit_code(exit_code)
 }
 
 /// Build a container image
@@ -413,14 +473,7 @@ pub fn build(
     );
 
     if !dockerfile_path.exists() {
-        let error_msg = format!(
-            "Dockerfile not found: {}",
-            crate::cli::style::sanitize_terminal_text(&dockerfile_path.display().to_string())
-        );
-        return execute_cmd(Components::error_with_suggestion(
-            &error_msg,
-            "Use -f/--dockerfile to specify a path",
-        ));
+        return dockerfile_not_found_error(&dockerfile_path);
     }
 
     let safe_tag = crate::cli::style::sanitize_terminal_text(tag);
@@ -479,22 +532,7 @@ pub fn list() -> Result<()> {
         return Ok(());
     }
 
-    let container_list: Vec<String> = containers
-        .iter()
-        .map(|c| {
-            let safe_id: String = crate::cli::style::sanitize_terminal_text(&c.id)
-                .chars()
-                .take(12)
-                .collect();
-            format!(
-                "{:<12} {:<20} {:<25} {}",
-                safe_id,
-                crate::cli::style::sanitize_terminal_text(&c.name),
-                crate::cli::style::sanitize_terminal_text(&c.image),
-                crate::cli::style::sanitize_terminal_text(&c.status)
-            )
-        })
-        .collect();
+    let container_list = format_container_list_rows(&containers);
 
     execute_cmd(Cmd::batch([
         Cmd::header(
@@ -524,22 +562,7 @@ pub fn images() -> Result<()> {
         return Ok(());
     }
 
-    let image_list: Vec<String> = images
-        .iter()
-        .map(|img| {
-            let safe_id: String = crate::cli::style::sanitize_terminal_text(&img.id)
-                .chars()
-                .take(12)
-                .collect();
-            format!(
-                "{:<30} {:<15} {:<12} {}",
-                crate::cli::style::sanitize_terminal_text(&img.repository),
-                crate::cli::style::sanitize_terminal_text(&img.tag),
-                safe_id,
-                crate::cli::style::sanitize_terminal_text(&img.size)
-            )
-        })
-        .collect();
+    let image_list = format_image_list_rows(&images);
 
     execute_cmd(Cmd::batch([
         Cmd::header(
@@ -600,17 +623,10 @@ pub fn exec(container: &str, command: &[String]) -> Result<()> {
     let manager = ContainerManager::new()?;
 
     let cmd_refs: Vec<&str> = command.iter().map(String::as_str).collect();
-    let interactive = {
-        use std::io::IsTerminal;
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-    };
+    let interactive = is_interactive_stdio();
     let exit_code = manager.exec(container, &cmd_refs, interactive)?;
 
-    if exit_code != 0 {
-        return Err(crate::cli::ProcessExit(exit_code).into());
-    }
-
-    Ok(())
+    check_container_exit_code(exit_code)
 }
 
 /// Generate a Dockerfile for the current project
@@ -720,6 +736,16 @@ fn project_container_runtimes(cwd: &std::path::Path) -> Result<Vec<(String, Stri
     Ok(runtimes.into_iter().collect())
 }
 
+fn cleanup_failed_dockerfile_write(
+    file: std::fs::File,
+    path: &std::path::Path,
+    err: std::io::Error,
+) -> anyhow::Error {
+    drop(file);
+    let _ = std::fs::remove_file(path);
+    err.into()
+}
+
 fn create_new_dockerfile(path: &std::path::Path, contents: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -727,9 +753,7 @@ fn create_new_dockerfile(path: &std::path::Path, contents: &[u8]) -> Result<()> 
         .open(path)
         .with_context(|| format!("Refusing to overwrite existing {}", path.display()))?;
     if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(err.into());
+        return Err(cleanup_failed_dockerfile_write(file, path, err));
     }
     Ok(())
 }
@@ -950,5 +974,57 @@ mod tests {
             .build()
             .expect("script request");
         assert_eq!(request.url().as_str(), "https://sh.rustup.rs/");
+    }
+
+    #[test]
+    fn container_formatting_exit_codes_validation_and_cleanup_helpers_cover_branches() {
+        let containers = vec![crate::core::container::ContainerInfo {
+            id: "0123456789abcdef9999".to_string(),
+            name: "web\x1b[31m".to_string(),
+            image: "nginx:latest".to_string(),
+            status: "Up 2m".to_string(),
+        }];
+        let summary = format_running_container_summary(&containers);
+        assert!(summary[0].contains("web[31m"));
+        let rows = format_container_list_rows(&containers);
+        assert!(rows[0].contains("0123456789ab"));
+
+        let images = vec![crate::core::container::ImageInfo {
+            id: "fedcba9876543210".to_string(),
+            repository: "alpine\x1b[31m".to_string(),
+            tag: "3.20".to_string(),
+            size: "7MB".to_string(),
+        }];
+        let img_rows = format_image_list_rows(&images);
+        assert!(img_rows[0].contains("alpine[31m"));
+
+        check_container_exit_code(0).expect("zero exit is ok");
+        let exit_err = check_container_exit_code(7).expect_err("nonzero exit must fail");
+        assert_eq!(
+            exit_err.downcast_ref::<crate::cli::ProcessExit>(),
+            Some(&crate::cli::ProcessExit(7))
+        );
+
+        let _ = is_interactive_stdio();
+
+        assert!(shell(Some("bad;img".to_string()), None, &[], &[]).is_err());
+        assert!(
+            build(
+                Some("../Dockerfile".to_string()),
+                "app:latest",
+                false,
+                &[],
+                &None,
+            )
+            .is_err()
+        );
+        assert!(dockerfile_not_found_error(std::path::Path::new("missing/Dockerfile")).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Dockerfile");
+        let file = std::fs::File::create(&path).expect("create file");
+        let err = cleanup_failed_dockerfile_write(file, &path, std::io::Error::other("write fail"));
+        assert!(err.to_string().contains("write fail"));
+        assert!(!path.exists());
     }
 }

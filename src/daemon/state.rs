@@ -368,6 +368,12 @@ impl DaemonState {
         );
     }
 
+    fn log_disk_cache_invalidation_join(outcome: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = outcome {
+            tracing::warn!("Disk cache invalidation task failed: {error}");
+        }
+    }
+
     /// Clear in-memory caches and invalidate persisted status snapshots on disk.
     ///
     /// Performs synchronous filesystem removals; async callers should run this
@@ -658,6 +664,27 @@ impl DaemonState {
                 .is_some_and(|entry| Arc::ptr_eq(&entry, status))
     }
 
+    async fn finalize_staged_backends(
+        &self,
+        staged_backend: Option<SystemBackendAccess>,
+        refresh_guard: tokio::sync::OwnedMutexGuard<()>,
+        observation_check: anyhow::Result<()>,
+    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+        if let Err(error) = observation_check {
+            if let Some(staged) = staged_backend {
+                self.retire_staged_backend(staged, refresh_guard).await;
+            }
+            return Err(error);
+        }
+        match staged_backend {
+            Some(replacement) => {
+                self.commit_system_backends(replacement, refresh_guard)
+                    .await
+            }
+            None => Ok(refresh_guard),
+        }
+    }
+
     /// Rebuild the published index and reincarnate libalpm while owning refresh
     /// serialization through native work and index publication.
     pub(super) async fn rebuild_production_index(
@@ -709,19 +736,9 @@ impl DaemonState {
                 Ok(())
             }
             .await;
-        if let Err(error) = observation_check {
-            if let Some(staged) = staged_backend {
-                self.retire_staged_backend(staged, refresh_guard).await;
-            }
-            return Err(error);
-        }
-        let _refresh_guard = match staged_backend {
-            Some(replacement) => {
-                self.commit_system_backends(replacement, refresh_guard)
-                    .await?
-            }
-            None => refresh_guard,
-        };
+        let _refresh_guard = self
+            .finalize_staged_backends(staged_backend, refresh_guard, observation_check)
+            .await?;
         let packages = self.replace_observed_index_memory(
             index,
             installed_observation,
@@ -731,17 +748,16 @@ impl DaemonState {
         let disk_cache_lock = Arc::clone(&self.disk_cache_lock);
         let persistent = self.persistent.clone();
         let fast_status_path = self.fast_status_path.get().cloned();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            Self::clear_disk_caches_locked(
-                &disk_cache_lock,
-                &persistent,
-                fast_status_path.as_deref(),
-            );
-        })
-        .await
-        {
-            tracing::warn!("Disk cache invalidation task failed: {error}");
-        }
+        Self::log_disk_cache_invalidation_join(
+            tokio::task::spawn_blocking(move || {
+                Self::clear_disk_caches_locked(
+                    &disk_cache_lock,
+                    &persistent,
+                    fast_status_path.as_deref(),
+                );
+            })
+            .await,
+        );
         Ok(packages)
     }
 
@@ -1062,3 +1078,173 @@ impl DaemonState {
 
 // NOTE: DaemonState does not implement Default because initialization can fail.
 // Use DaemonState::new() which returns Result<Self, anyhow::Error> to handle errors properly.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn isolated_state(dir: &Path) -> Arc<DaemonState> {
+        let pm = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "arch", dir,
+        ));
+        Arc::new(DaemonState::new_isolated(dir, PackageIndex::empty(), pm).expect("isolated state"))
+    }
+
+    #[tokio::test]
+    async fn state_isolated_backend_staging_retirement_and_error_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // open_persistent_cache error path when target is a regular file.
+        let regular_file = dir.path().join("not-a-dir");
+        std::fs::write(&regular_file, b"x").expect("regular file");
+        let pm = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "arch",
+            dir.path(),
+        ));
+        assert!(DaemonState::new_isolated(&regular_file, PackageIndex::empty(), pm).is_err());
+
+        let state = isolated_state(dir.path());
+
+        // inc_background_worker_failures
+        state.inc_background_worker_failures();
+        assert_eq!(state.background_worker_failures(), 1);
+
+        // Isolated refresh_system_backends -> Ok((None, guard)) -> None branch
+        let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
+        let guard = state
+            .refresh_system_backends(
+                guard,
+                #[cfg(feature = "arch")]
+                None,
+            )
+            .await
+            .expect("isolated refresh succeeds");
+        drop(guard);
+
+        // finalize_staged_backends: Err + Some(staged) retires staged backend
+        let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
+        let err = state
+            .finalize_staged_backends(
+                Some(SystemBackendAccess::Isolated),
+                guard,
+                Err(anyhow::anyhow!("catalog changed")),
+            )
+            .await
+            .expect_err("failed observation must return error");
+        assert!(err.to_string().contains("catalog changed"));
+
+        // finalize_staged_backends: Ok + None returns guard
+        let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
+        let guard = state
+            .finalize_staged_backends(None, guard, Ok(()))
+            .await
+            .expect("ok none");
+        drop(guard);
+
+        // log_disk_cache_invalidation_join on panic
+        DaemonState::log_disk_cache_invalidation_join(Ok(()));
+        let panic_err = tokio::task::spawn_blocking(|| panic!("disk invalidation boom"))
+            .await
+            .expect_err("panic");
+        DaemonState::log_disk_cache_invalidation_join(Err(panic_err));
+
+        // commit_system_backends when native_tasks is closed
+        let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
+        state.native_tasks.close();
+        let closed_err = state
+            .commit_system_backends(SystemBackendAccess::Isolated, guard)
+            .await
+            .expect_err("closed native_tasks must reject commit");
+        assert!(closed_err.to_string().contains("shutting down"));
+    }
+
+    #[tokio::test]
+    async fn drain_native_backends_times_out_when_refresh_lock_is_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = isolated_state(dir.path());
+        *write_lock(&state.system_backends) = SystemBackendAccess::Production {
+            #[cfg(feature = "arch")]
+            alpm_worker: None,
+        };
+        #[cfg(feature = "arch")]
+        assert!(state.clone_alpm_worker().is_none());
+
+        let _held = Arc::clone(&state.refresh_lock).lock_owned().await;
+        let err = state
+            .drain_native_backends(std::time::Duration::from_millis(5))
+            .await
+            .expect_err("held refresh_lock must trigger drain timeout");
+        assert!(err.to_string().contains("exceeded its deadline"));
+    }
+
+    #[cfg(feature = "arch")]
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn arch_stage_epoch_mismatch_and_heal_index_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = isolated_state(dir.path());
+        *write_lock(&state.system_backends) = SystemBackendAccess::Production { alpm_worker: None };
+
+        // stage_system_backends with stale UNIX_EPOCH detects mismatch and retires replacement.
+        let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
+        let mismatch = state
+            .stage_system_backends(
+                guard,
+                Some(crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH),
+            )
+            .await;
+        assert!(mismatch.is_err());
+
+        // heal_index_if_catalog_changed when catalog_needs_heal is false (alpm_worker: None)
+        state
+            .heal_index_if_catalog_changed()
+            .await
+            .expect("no-op without alpm worker");
+
+        // Exercise heal_index_if_catalog_changed with an AlpmWorker and stale UNIX_EPOCH.
+        let (started_tx, _started_rx) = std::sync::mpsc::channel();
+        let shutdown_started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = Arc::new(
+            crate::package_managers::alpm_worker::worker_with_shutdown_gate(
+                started_tx,
+                shutdown_started,
+                release_rx,
+            ),
+        );
+        *write_lock(&state.system_backends) = SystemBackendAccess::Production {
+            alpm_worker: Some(worker),
+        };
+        write_lock(&state.index).epoch =
+            crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH;
+        // Release the mock worker's shutdown gate so retirement during heal completes immediately.
+        let _ = release_tx.send(());
+        state
+            .heal_index_if_catalog_changed()
+            .await
+            .expect("heal rebuilds index and swaps worker");
+
+        // Second check under lock: simulate a concurrent healer updating epoch before we acquire lock.
+        write_lock(&state.index).epoch =
+            crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH;
+        let held = Arc::clone(&state.refresh_lock).lock_owned().await;
+        let live_epoch = crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()
+            .expect("live ALPM epoch");
+        let state_healer = Arc::clone(&state);
+        let waiter =
+            tokio::spawn(async move { state_healer.heal_index_if_catalog_changed().await });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        write_lock(&state.index).epoch = live_epoch;
+        drop(held);
+        waiter
+            .await
+            .expect("join")
+            .expect("second catalog_needs_heal check returns early");
+
+        // Cleanly retire live ALPM worker before dropping state.
+        state
+            .drain_native_backends(std::time::Duration::from_secs(5))
+            .await
+            .expect("drain live ALPM worker");
+    }
+}

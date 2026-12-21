@@ -489,6 +489,32 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn list_available_fetches_and_sorts_adoptium_releases_descending() -> Result<()> {
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.adoptium.net",
+            vec![(
+                "/v3/info/available_releases".into(),
+                br#"{"available_lts_releases":[17,21],"available_releases":[17,24,21]}"#.to_vec(),
+            )],
+        )
+        .await?;
+        let directory = tempfile::tempdir()?;
+        let manager = JavaManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: directory.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+        let versions = manager.list_available().await?;
+        let summary: Vec<(&str, bool)> = versions
+            .iter()
+            .map(|v| (v.version.as_str(), v.lts))
+            .collect();
+        assert_eq!(summary, [("24", false), ("21", true), ("17", true)]);
+        assert_eq!(fixture.finish().await?.len(), 1);
+        Ok(())
+    }
+
     #[cfg(all(target_os = "linux", feature = "pgp"))]
     fn fixture_java_signer() -> Result<(PgpVerifier, sequoia_openpgp::crypto::KeyPair)> {
         use sequoia_openpgp::{

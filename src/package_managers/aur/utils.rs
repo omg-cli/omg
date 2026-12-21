@@ -330,6 +330,18 @@ impl Drop for BuildLifecycleLease {
     }
 }
 
+fn ensure_lock_owner(actual_uid: u32, expected_uid: u32, original_user: bool) -> Result<()> {
+    if actual_uid != expected_uid {
+        let label = if original_user {
+            "original"
+        } else {
+            "effective"
+        };
+        bail!("Existing AUR lifecycle lock is not owned by the {label} user");
+    }
+    Ok(())
+}
+
 pub(in crate::package_managers) fn open_build_lifecycle_lock(
     build_dir: &Path,
 ) -> Result<std::fs::File> {
@@ -379,12 +391,7 @@ pub(in crate::package_managers) fn open_build_lifecycle_lock(
             .context("Failed to set AUR lifecycle lock ownership")?;
         metadata = file.metadata()?;
     }
-    if metadata.uid() != expected_uid {
-        if expected_owner.is_some() {
-            bail!("Existing AUR lifecycle lock is not owned by the original user");
-        }
-        bail!("Existing AUR lifecycle lock is not owned by the effective user");
-    }
+    ensure_lock_owner(metadata.uid(), expected_uid, expected_owner.is_some())?;
     // flock(2) on Linux succeeds on O_RDONLY descriptors; require low 6 mode bits
     // zero (mode & 0o077 == 0) so other local users cannot open O_RDONLY and DoS builders.
     anyhow::ensure!(
@@ -872,5 +879,16 @@ mod tests {
                 "lifecycle lock must reject mode {mode:#o} to block O_RDONLY flock(2) DoS"
             );
         }
+    }
+
+    #[test]
+    fn ensure_lock_owner_reports_original_and_effective_user_mismatches() {
+        ensure_lock_owner(1000, 1000, false).expect("matching uid succeeds");
+        let effective_err =
+            ensure_lock_owner(1001, 1000, false).expect_err("mismatched effective uid must fail");
+        assert!(effective_err.to_string().contains("effective user"));
+        let original_err =
+            ensure_lock_owner(1001, 1000, true).expect_err("mismatched original uid must fail");
+        assert!(original_err.to_string().contains("original user"));
     }
 }

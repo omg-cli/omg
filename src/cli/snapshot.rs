@@ -149,26 +149,8 @@ pub async fn create(message: Option<String>) -> Result<()> {
     let dir = snapshots_dir();
     let snapshot_path_task = snapshot_path.clone();
     let id_task = id.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        use std::io::Write as _;
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)
-            .with_context(|| format!("Failed to stage snapshot in {}", dir.display()))?;
-        temp.write_all(snapshot_content.as_bytes())
-            .with_context(|| {
-                format!("Failed to write snapshot: {}", snapshot_path_task.display())
-            })?;
-        temp.as_file().sync_all().with_context(|| {
-            format!("Failed to sync snapshot: {}", snapshot_path_task.display())
-        })?;
-        match std::fs::hard_link(temp.path(), &snapshot_path_task) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                anyhow::bail!("Snapshot '{id_task}' already exists; refusing to overwrite it")
-            }
-            Err(error) => Err(error).with_context(|| {
-                format!("Failed to write snapshot: {}", snapshot_path_task.display())
-            }),
-        }
+    tokio::task::spawn_blocking(move || {
+        write_snapshot_file_exclusive(&dir, &snapshot_path_task, &id_task, &snapshot_content)
     })
     .await
     .context("Snapshot writer task failed")??;
@@ -197,6 +179,68 @@ pub async fn create(message: Option<String>) -> Result<()> {
     );
 
     Ok(())
+}
+
+fn write_snapshot_file_exclusive(
+    dir: &Path,
+    snapshot_path: &Path,
+    id: &str,
+    snapshot_content: &str,
+) -> Result<()> {
+    use std::io::Write as _;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("Failed to stage snapshot in {}", dir.display()))?;
+    temp.write_all(snapshot_content.as_bytes())
+        .context(format!(
+            "Failed to write snapshot: {}",
+            snapshot_path.display()
+        ))?;
+    temp.as_file().sync_all().context(format!(
+        "Failed to sync snapshot: {}",
+        snapshot_path.display()
+    ))?;
+    match std::fs::hard_link(temp.path(), snapshot_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it")
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to write snapshot: {}", snapshot_path.display())),
+    }
+}
+
+fn print_extra_runtimes(extra_runtimes: &[String], current: &EnvironmentState) {
+    if !extra_runtimes.is_empty() {
+        println!("  Runtimes retained (not in snapshot):");
+        for runtime in extra_runtimes {
+            let ver = current
+                .runtimes
+                .get(runtime)
+                .map_or("unknown", String::as_str);
+            println!(
+                "    {} {} {}",
+                style::dim("~"),
+                style::sanitize_terminal_text(runtime),
+                style::dim(&style::sanitize_terminal_text(ver))
+            );
+        }
+        println!();
+    }
+}
+
+fn print_already_satisfied(extra_runtimes: &[String]) {
+    if extra_runtimes.is_empty() {
+        println!(
+            "  {} Environment already matches snapshot!",
+            style::positive("✓")
+        );
+    } else {
+        println!(
+            "  {} Snapshot targets are already satisfied ({} extra runtime(s) retained; run 'omg env check' for full drift).",
+            style::positive("✓"),
+            extra_runtimes.len()
+        );
+    }
 }
 
 /// List all snapshots
@@ -381,36 +425,10 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         println!();
     }
 
-    if !extra_runtimes.is_empty() {
-        println!("  Runtimes retained (not in snapshot):");
-        for runtime in extra_runtimes {
-            let ver = current
-                .runtimes
-                .get(runtime)
-                .map_or("unknown", String::as_str);
-            println!(
-                "    {} {} {}",
-                style::dim("~"),
-                style::sanitize_terminal_text(runtime),
-                style::dim(&style::sanitize_terminal_text(ver))
-            );
-        }
-        println!();
-    }
+    print_extra_runtimes(extra_runtimes, &current);
 
     if runtime_changes.is_empty() && to_install.is_empty() && to_remove.is_empty() {
-        if extra_runtimes.is_empty() {
-            println!(
-                "  {} Environment already matches snapshot!",
-                style::positive("✓")
-            );
-        } else {
-            println!(
-                "  {} Snapshot targets are already satisfied ({} extra runtime(s) retained; run 'omg env check' for full drift).",
-                style::positive("✓"),
-                extra_runtimes.len()
-            );
-        }
+        print_already_satisfied(extra_runtimes);
         return Ok(());
     }
 
@@ -589,5 +607,35 @@ mod tests {
         let error = parse_snapshot("snap-b", content, Path::new("snap-b.json"))
             .expect_err("wrong snapshot");
         assert!(error.to_string().contains("different snapshot ID"));
+    }
+
+    #[test]
+    fn write_snapshot_file_exclusive_and_extra_runtime_display_cover_branches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("snap-1.json");
+        write_snapshot_file_exclusive(dir.path(), &dest, "snap-1", "{}").expect("first write");
+        let dup_err = write_snapshot_file_exclusive(dir.path(), &dest, "snap-1", "{}")
+            .expect_err("duplicate must fail");
+        assert!(dup_err.to_string().contains("already exists"));
+
+        let missing_dest = dir.path().join("missing-subdir/snap-2.json");
+        let link_err = write_snapshot_file_exclusive(dir.path(), &missing_dest, "snap-2", "{}")
+            .expect_err("missing subdir must fail");
+        assert!(link_err.to_string().contains("Failed to write snapshot"));
+
+        let current = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::from([(
+                "node".to_string(),
+                "22.0.0".to_string(),
+            )]),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: String::new(),
+        };
+        let extras = vec!["node".to_string(), "python".to_string()];
+        print_extra_runtimes(&extras, &current);
+        print_already_satisfied(&extras);
+        print_already_satisfied(&[]);
     }
 }

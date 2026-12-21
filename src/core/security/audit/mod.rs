@@ -324,12 +324,23 @@ impl AuditLogger {
     /// before a legacy `/var/log/omg` migration completes).
     pub fn open_existing() -> Result<Option<Self>, AuditError> {
         let primary = paths::data_dir().join("audit/audit.jsonl");
-        if let Some(logger) = Self::open_existing_in(&primary)? {
+        #[cfg(target_os = "linux")]
+        let legacy =
+            crate::core::privilege::is_root().then_some(Path::new("/var/log/omg/audit.jsonl"));
+        #[cfg(not(target_os = "linux"))]
+        let legacy = None;
+        Self::open_existing_paths(&primary, legacy)
+    }
+
+    fn open_existing_paths(
+        primary: &Path,
+        legacy: Option<&Path>,
+    ) -> Result<Option<Self>, AuditError> {
+        if let Some(logger) = Self::open_existing_in(primary)? {
             return Ok(Some(logger));
         }
-        #[cfg(target_os = "linux")]
-        if crate::core::privilege::is_root() {
-            return Self::open_existing_in(Path::new("/var/log/omg/audit.jsonl"));
+        if let Some(legacy_path) = legacy {
+            return Self::open_existing_in(legacy_path);
         }
         Ok(None)
     }
@@ -847,5 +858,136 @@ mod archive_integrity_tests {
         );
         assert!(!tampered.chain_valid);
         assert!(tampered.first_invalid_entry.is_some());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn audit_error_display_rotation_and_open_existing_edge_cases() {
+        let not_found = io::Error::new(io::ErrorKind::NotFound, "missing");
+        assert!(
+            AuditError::CreateDir {
+                path: "p".into(),
+                source: io::Error::new(io::ErrorKind::NotFound, "missing"),
+            }
+            .is_not_found()
+        );
+        assert!(
+            AuditError::Read {
+                path: "p".into(),
+                source: not_found,
+            }
+            .is_not_found()
+        );
+        assert!(
+            !AuditError::Unlock {
+                path: "p".into(),
+                source: io::Error::other("unlock"),
+            }
+            .is_not_found()
+        );
+
+        for event in [
+            AuditEventType::PackageInstall,
+            AuditEventType::PackageRemove,
+            AuditEventType::PackageUpgrade,
+            AuditEventType::PackageDowngrade,
+            AuditEventType::SecurityAudit,
+            AuditEventType::VulnerabilityDetected,
+            AuditEventType::SignatureVerified,
+            AuditEventType::SignatureFailed,
+            AuditEventType::PolicyViolation,
+            AuditEventType::PolicyChanged,
+            AuditEventType::ConfigChanged,
+            AuditEventType::DaemonStarted,
+            AuditEventType::DaemonStopped,
+            AuditEventType::SbomGenerated,
+            AuditEventType::SbomExported,
+        ] {
+            assert!(!event.to_string().is_empty());
+        }
+
+        let missing_hash = AuditEntry {
+            id: "1".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            event_type: AuditEventType::SecurityAudit,
+            severity: AuditSeverity::Info,
+            user: "u".into(),
+            resource: "r".into(),
+            description: "d".into(),
+            metadata: None,
+            prev_hash: "genesis".into(),
+            hash_version: HASH_VERSION_LENGTH_PREFIXED,
+            hash: None,
+        };
+        assert!(!missing_hash.verify());
+
+        assert!(AuditLogger::new_in(Path::new("")).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_blocker = dir.path().join("blocker");
+        std::fs::write(&file_blocker, b"x").expect("write blocker");
+        assert!(AuditLogger::new_in(file_blocker.join("audit.jsonl")).is_err());
+        assert!(AuditLogger::open_existing_in(&file_blocker.join("audit.jsonl")).is_err());
+        assert!(
+            AuditLogger::open_existing_in(&dir.path().join("missing-dir/audit.jsonl"))
+                .expect("missing dir")
+                .is_none()
+        );
+        assert!(
+            AuditLogger::open_existing_in(&dir.path().join("audit.jsonl"))
+                .expect("missing file")
+                .is_none()
+        );
+
+        assert!(
+            AuditLogger::open_existing_paths(
+                &dir.path().join("missing-a/audit.jsonl"),
+                Some(&dir.path().join("missing-b/audit.jsonl")),
+            )
+            .expect("open_existing_paths with legacy")
+            .is_none()
+        );
+        assert!(
+            AuditLogger::open_existing_paths(&dir.path().join("missing-a/audit.jsonl"), None)
+                .expect("open_existing_paths without legacy")
+                .is_none()
+        );
+        let _ = AuditLogger::open_existing().expect("open_existing");
+
+        // Rotation with max_archives = 0 removes active log instead of archiving.
+        let zero_path = dir.path().join("zero/audit.jsonl");
+        std::fs::create_dir_all(zero_path.parent().expect("parent")).expect("mkdir");
+        let mut zero_logger =
+            AuditLogger::new_in_with_limits(&zero_path, 1, 0).expect("zero logger");
+        zero_logger
+            .log(AuditEventType::SecurityAudit, AuditSeverity::Info, "r", "1")
+            .expect("log 1");
+        zero_logger
+            .log(AuditEventType::SecurityAudit, AuditSeverity::Info, "r", "2")
+            .expect("log 2");
+
+        // Rotation with max_archives = 2 exercises oldest archive removal and shift.
+        let rot_path = dir.path().join("rot/audit.jsonl");
+        std::fs::create_dir_all(rot_path.parent().expect("parent")).expect("mkdir");
+        let mut rot_logger = AuditLogger::new_in_with_limits(&rot_path, 1, 2).expect("rot logger");
+        for i in 0..4 {
+            rot_logger
+                .log(
+                    AuditEventType::SecurityAudit,
+                    AuditSeverity::Info,
+                    "r",
+                    &format!("entry-{i}"),
+                )
+                .expect("log");
+        }
+        assert!(rot_logger.verify_integrity().expect("verify").is_valid());
+
+        #[cfg(unix)]
+        {
+            let archive_1 = rotated_path(&rot_path, 1);
+            std::fs::remove_file(&archive_1).expect("rm archive 1");
+            std::os::unix::fs::symlink(&rot_path, &archive_1).expect("symlink archive 1");
+            assert!(rot_logger.verify_integrity().is_err());
+        }
     }
 }

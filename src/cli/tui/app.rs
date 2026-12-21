@@ -308,15 +308,19 @@ impl App {
                     last_sync: crate::cli::parse_timestamp_opt(&member.last_seen_at).unwrap_or(0),
                     // Fleet presence alone does not verify environment lock parity.
                     in_sync: false,
-                    drift_summary: Some(if member.is_active {
-                        "Active (env unverified)".to_string()
-                    } else {
-                        "Inactive".to_string()
-                    }),
+                    drift_summary: Some(Self::fleet_member_drift_summary(member.is_active)),
                 })
                 .collect(),
             updated_at: jiff::Timestamp::now().as_second(),
         })
+    }
+
+    fn fleet_member_drift_summary(is_active: bool) -> String {
+        if is_active {
+            "Active (env unverified)".to_string()
+        } else {
+            "Inactive".to_string()
+        }
     }
 
     fn update_system_metrics(&mut self) {
@@ -1207,5 +1211,14 @@ short: 1 2 3
             App::parse_netdev_stats(sample),
             (123_456_789_012 + 1000, 55_555_555_555 + 2000)
         );
+    }
+
+    #[test]
+    fn fleet_member_drift_summary_distinguishes_active_and_inactive() {
+        assert_eq!(
+            App::fleet_member_drift_summary(true),
+            "Active (env unverified)"
+        );
+        assert_eq!(App::fleet_member_drift_summary(false), "Inactive");
     }
 }

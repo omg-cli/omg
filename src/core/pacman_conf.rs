@@ -882,4 +882,20 @@ Server = https://example.com/$repo/$arch
             );
         }
     }
+
+    #[test]
+    fn absolute_wildcard_include_expands_matching_files() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mirror = directory.path().join("mirror-1.conf");
+        std::fs::write(&mirror, "Server = https://abs.invalid\n").expect("write mirror");
+        let pattern = directory.path().join("mirror-*.conf");
+        let config_path = directory.path().join("pacman.conf");
+        std::fs::write(
+            &config_path,
+            format!("[core]\nInclude = {}\n", pattern.display()),
+        )
+        .expect("write config");
+        let config = PacmanConfig::parse(&config_path).expect("parse absolute wildcard");
+        assert_eq!(config.repos[0].servers, ["https://abs.invalid"]);
+    }
 }

@@ -925,24 +925,25 @@ mod tests {
     }
 
     #[test]
-    fn normal_yarn_linker_config_preserves_default_registry_inference() -> Result<()> {
-        let root = tempfile::tempdir()?;
+    fn normal_yarn_linker_config_preserves_default_registry_inference() {
+        let root = tempfile::tempdir().unwrap();
         let config = root.path().join(".yarnrc.yml");
         std::fs::write(
             &config,
             "nodeLinker: node-modules\nenableTelemetry: false\n",
-        )?;
+        )
+        .unwrap();
         assert!(yarn_registry_is_default(root.path()));
         std::fs::write(
             &config,
             "nodeLinker: node-modules\nnpmRegistryServer: https://private.invalid\n",
-        )?;
+        )
+        .unwrap();
         assert!(!yarn_registry_is_default(root.path()));
-        Ok(())
     }
 
     #[tokio::test]
-    async fn audit_from_workspace_subdir_sends_only_identified_public_coordinates() -> Result<()> {
+    async fn audit_from_workspace_subdir_sends_only_identified_public_coordinates() {
         struct Source;
         impl VulnerabilitySource for Source {
             fn assess_packages<'a>(
@@ -972,56 +973,53 @@ mod tests {
                 })
             }
         }
-        let project = tempfile::tempdir()?;
+        let project = tempfile::tempdir().unwrap();
         let nested = project.path().join("packages/frontend");
-        std::fs::create_dir_all(&nested)?;
+        std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(
             project.path().join("yarn.lock"),
-            r#"# yarn lockfile v1
-lodash@^4:
-  version "4.17.20"
-  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.20.tgz"
-internal@^1:
-  version "1.0.0"
-  resolved "https://private.invalid/internal/-/internal-1.0.0.tgz"
-"#,
-        )?;
+            "# yarn lockfile v1\nlodash@^4:\n  version \"4.17.20\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.20.tgz\"\ninternal@^1:\n  version \"1.0.0\"\n  resolved \"https://private.invalid/internal/-/internal-1.0.0.tgz\"\n",
+        )
+        .unwrap();
         let report = audit_project(&nested, &Source)
-            .await?
+            .await
+            .unwrap()
             .expect("workspace audit");
         assert_eq!(report.manager, "yarn");
         assert!(report.incomplete);
-        let super::super::scan::AuditCoverage::Reported { unassessed, .. } = report.result.coverage
-        else {
-            panic!("expected reported project coverage");
-        };
-        assert_eq!(unassessed.len(), 1);
-        assert_eq!(unassessed[0].package.name, "lodash");
-        Ok(())
+        assert!(matches!(
+            &report.result.coverage,
+            super::super::scan::AuditCoverage::Reported { unassessed, .. }
+                if unassessed.len() == 1 && unassessed[0].package.name == "lodash"
+        ));
     }
 
     #[test]
-    fn disk_workspace_discovery_closes_local_workspace_gaps_for_all_managers() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn disk_workspace_discovery_closes_local_workspace_gaps_for_all_managers() {
+        let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("packages/app"))?;
-        std::fs::create_dir_all(root.join("packages/shared"))?;
+        std::fs::create_dir_all(root.join("packages/app")).unwrap();
+        std::fs::create_dir_all(root.join("packages/shared")).unwrap();
         std::fs::write(
             root.join("package.json"),
             br#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
-        )?;
+        )
+        .unwrap();
         std::fs::write(
             root.join("pnpm-workspace.yaml"),
             b"packages:\n  - 'packages/*'\n",
-        )?;
+        )
+        .unwrap();
         std::fs::write(
             root.join("packages/app/package.json"),
             br#"{"name":"@repo/app","version":"1.0.0"}"#,
-        )?;
+        )
+        .unwrap();
         std::fs::write(
             root.join("packages/shared/package.json"),
             br#"{"name":"@repo/shared","version":"1.0.0"}"#,
-        )?;
+        )
+        .unwrap();
 
         let discovered = discover_local_workspaces(root);
         assert_eq!(
@@ -1042,12 +1040,11 @@ internal@^1:
                 }
             }
         }"#;
-        let (pkgs, incomplete) = inventory(root, "npm", npm_lock, true)?;
-        assert!(!incomplete, "npm local workspace link should be verified");
+        let (pkgs, incomplete) = inventory(root, "npm", npm_lock, true).unwrap();
+        assert!(!incomplete);
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "lodash");
 
-        // Missing integrity in npm package-lock.json must fail closed (incomplete).
         let no_integrity_lock = br#"{
             "lockfileVersion": 3,
             "packages": {
@@ -1058,25 +1055,17 @@ internal@^1:
                 }
             }
         }"#;
-        let (_, no_integrity_incomplete) = inventory(root, "npm", no_integrity_lock, true)?;
-        assert!(
-            no_integrity_incomplete,
-            "npm entry missing integrity digest must be marked incomplete"
-        );
+        let (_, no_integrity_incomplete) = inventory(root, "npm", no_integrity_lock, true).unwrap();
+        assert!(no_integrity_incomplete);
 
-        // A subdirectory outside declared workspace globs must NOT be trusted.
-        std::fs::create_dir_all(root.join("fixtures/evil"))?;
+        std::fs::create_dir_all(root.join("fixtures/evil")).unwrap();
         std::fs::write(
             root.join("fixtures/evil/package.json"),
             br#"{"name":"lodash","version":"1.0.0"}"#,
-        )?;
-        let discovered_after = discover_local_workspaces(root);
-        assert!(
-            !discovered_after.contains_key("fixtures/evil"),
-            "undeclared subdirectory must not be discovered as a workspace"
-        );
+        )
+        .unwrap();
+        assert!(!discover_local_workspaces(root).contains_key("fixtures/evil"));
 
-        // A workspace entry carrying an external `resolved` tarball must fail closed.
         let spoofed_npm_lock = br#"{
             "lockfileVersion": 3,
             "packages": {
@@ -1089,34 +1078,31 @@ internal@^1:
                 "node_modules/@repo/shared": {"resolved": "packages/shared", "link": true}
             }
         }"#;
-        let (_, spoofed_incomplete) = inventory(root, "npm", spoofed_npm_lock, true)?;
-        assert!(
-            spoofed_incomplete,
-            "workspace entry with external resolved URL must remain incomplete"
-        );
-        Ok(())
+        let (_, spoofed_incomplete) = inventory(root, "npm", spoofed_npm_lock, true).unwrap();
+        assert!(spoofed_incomplete);
     }
 
     #[test]
-    fn workspace_glob_negation_before_quotes_prunes_descent_and_rejects_duplicate_headers()
-    -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn workspace_glob_negation_before_quotes_prunes_descent_and_rejects_duplicate_headers() {
+        let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("packages/kept"))?;
-        std::fs::create_dir_all(root.join("packages/excluded/deep"))?;
+        std::fs::create_dir_all(root.join("packages/kept")).unwrap();
+        std::fs::create_dir_all(root.join("packages/excluded/deep")).unwrap();
         std::fs::write(
             root.join("packages/kept/package.json"),
             br#"{"name":"@repo/kept","version":"1.0.0"}"#,
-        )?;
-        // Broken package.json inside excluded dir should be pruned and not mark incomplete.
+        )
+        .unwrap();
         std::fs::write(
             root.join("packages/excluded/deep/package.json"),
             b"{invalid",
-        )?;
+        )
+        .unwrap();
         std::fs::write(
             root.join("pnpm-workspace.yaml"),
             b"packages:\n  - 'packages/**'\n  - !'packages/excluded'\n",
-        )?;
+        )
+        .unwrap();
         let (members, incomplete) = discover_local_workspaces_checked(root, Some("pnpm"));
         assert!(!incomplete);
         assert_eq!(
@@ -1126,28 +1112,27 @@ internal@^1:
         assert!(!members.contains_key("packages/excluded"));
         assert!(!members.contains_key("packages/excluded/deep"));
 
-        // Duplicate packages: headers must fail closed.
         std::fs::write(
             root.join("pnpm-workspace.yaml"),
             b"packages:\n  - 'packages/*'\npackages:\n  - 'apps/*'\n",
-        )?;
+        )
+        .unwrap();
         assert!(discover_local_workspaces_checked(root, Some("pnpm")).1);
         assert!(!plain_pnpm_workspace(root));
 
-        // Escaping pattern in pnpm-workspace.yaml is rejected by plain_pnpm_workspace.
         std::fs::write(
             root.join("pnpm-workspace.yaml"),
             b"packages:\n  - '../outside'\n",
-        )?;
+        )
+        .unwrap();
         assert!(!plain_pnpm_workspace(root));
 
-        // Duplicate JSON keys in package.json fail closed (RFC 8259 §4).
         std::fs::write(
             root.join("package.json"),
             br#"{"workspaces":["packages/*"],"workspaces":["evil/*"]}"#,
-        )?;
+        )
+        .unwrap();
         assert!(discover_local_workspaces_checked(root, Some("npm")).1);
-        Ok(())
     }
 
     #[test]
@@ -1169,7 +1154,7 @@ internal@^1:
     }
 
     #[tokio::test]
-    async fn assess_inventory_marks_incomplete_and_unknown_on_source_error() -> Result<()> {
+    async fn assess_inventory_marks_incomplete_and_unknown_on_source_error() {
         struct FailingSource;
         impl VulnerabilitySource for FailingSource {
             fn assess_packages<'a>(
@@ -1204,14 +1189,196 @@ internal@^1:
             licenses: vec![],
         }];
         let (result, incomplete) =
-            assess_inventory(packages, false, &FailingSource, AssessmentUse::Review).await?;
+            assess_inventory(packages, false, &FailingSource, AssessmentUse::Review)
+                .await
+                .unwrap();
         assert!(incomplete);
-        let super::super::scan::AuditCoverage::Reported { unassessed, .. } = result.coverage else {
-            panic!("expected reported coverage with unassessed packages");
-        };
-        assert_eq!(unassessed.len(), 1);
-        assert_eq!(unassessed[0].package.name, "lodash");
-        assert_eq!(unassessed[0].reason, UnknownCoverage::EvidenceUnavailable);
-        Ok(())
+        assert!(matches!(
+            &result.coverage,
+            super::super::scan::AuditCoverage::Reported { unassessed, .. }
+                if unassessed.len() == 1
+                    && unassessed[0].package.name == "lodash"
+                    && unassessed[0].reason == UnknownCoverage::EvidenceUnavailable
+        ));
+    }
+
+    #[test]
+    fn covers_helpers_env_globs_workspace_errors_and_inventory_dispatch() {
+        assert!(parse_unique_json_object(b"[]").is_err());
+        assert_eq!(lock_names("cargo"), None);
+        assert!(!valid_integrity("sha512nodash"));
+        assert!(!valid_integrity("md5-AAAA"));
+
+        let mut clean_cmd = std::process::Command::new("npm");
+        clean_cmd.env_remove("NPM_CONFIG_REGISTRY");
+        clean_cmd.env("OMG_BENIGN_TEST_VAR", "1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            clean_cmd.env(std::ffi::OsStr::from_bytes(b"\xff"), "1");
+        }
+        let _ = registry_environment_clean(&clean_cmd);
+
+        let mut home_cmd = std::process::Command::new("npm");
+        home_cmd.env("HOME", "/tmp");
+        assert!(!registry_environment_clean(&home_cmd));
+
+        let env_dir = tempfile::tempdir().unwrap();
+        std::fs::write(env_dir.path().join(".env.yarn"), b"FOO=1\n").unwrap();
+        assert!(!implicit_registry_is_public(env_dir.path(), "yarn"));
+        std::fs::write(env_dir.path().join(".env"), b"FOO=1\n").unwrap();
+        assert!(!implicit_registry_is_public(env_dir.path(), "bun"));
+
+        assert!(!is_plain_pnpm_workspace_pattern("*alias"));
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws_dir.path().join("pnpm-workspace.yaml"),
+            b"# comment\n\npackages:\n  - 'packages/*'\n",
+        )
+        .unwrap();
+        assert!(plain_pnpm_workspace(ws_dir.path()));
+        std::fs::write(
+            ws_dir.path().join("pnpm-workspace.yaml"),
+            b"packages:\r  - 'packages/*'\n",
+        )
+        .unwrap();
+        assert!(!plain_pnpm_workspace(ws_dir.path()));
+        std::fs::remove_file(ws_dir.path().join("pnpm-workspace.yaml")).unwrap();
+        std::fs::create_dir(ws_dir.path().join("pnpm-workspace.yaml")).unwrap();
+        assert!(!plain_pnpm_workspace(ws_dir.path()));
+        std::fs::create_dir(ws_dir.path().join(".yarnrc.yml")).unwrap();
+        assert!(!yarn_registry_is_default(ws_dir.path()));
+
+        assert!(parse_workspace_glob("''").is_none());
+        assert!(
+            parse_workspace_glob("'!packages/excluded'")
+                .unwrap()
+                .negated
+        );
+        assert!(parse_workspace_glob("/abs").is_none());
+        assert_eq!(
+            parse_workspace_glob("packages/./a//b").unwrap().segments,
+            vec!["packages", "a", "b"]
+        );
+        assert!(segment_matches("app*", "app"));
+        assert!(!path_matches_segments(
+            &["**".into(), "**".into(), "z".into()],
+            &["a", "b", "c"]
+        ));
+
+        let pkg_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pkg_dir.path().join("package.json"),
+            br#"{"workspaces":{"packages":["packages/*"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_package_json_workspace_globs(pkg_dir.path())
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::write(
+            pkg_dir.path().join("package.json"),
+            br#"{"workspaces":{"nohoist":["*"]}}"#,
+        )
+        .unwrap();
+        assert!(
+            parse_package_json_workspace_globs(pkg_dir.path())
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(
+            pkg_dir.path().join("package.json"),
+            br#"{"workspaces":123}"#,
+        )
+        .unwrap();
+        assert!(
+            parse_package_json_workspace_globs(pkg_dir.path())
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(
+            pkg_dir.path().join("package.json"),
+            br#"{"workspaces":[123]}"#,
+        )
+        .unwrap();
+        assert!(parse_package_json_workspace_globs(pkg_dir.path()).is_err());
+
+        let yaml_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            yaml_dir.path().join("pnpm-workspace.yaml"),
+            b"# comment\n\npackages:\n  - 'packages/*'\ncatalog:\n  foo: 1.0.0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_pnpm_workspace_globs(yaml_dir.path())
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::write(
+            yaml_dir.path().join("pnpm-workspace.yaml"),
+            b"packages:\n  - '../bad'\n",
+        )
+        .unwrap();
+        assert!(parse_pnpm_workspace_globs(yaml_dir.path()).is_err());
+        std::fs::write(
+            yaml_dir.path().join("pnpm-workspace.yaml"),
+            b"packages:\n  foo: bar\n",
+        )
+        .unwrap();
+        assert!(parse_pnpm_workspace_globs(yaml_dir.path()).is_err());
+
+        let disc_dir = tempfile::tempdir().unwrap();
+        assert!(discover_local_workspaces_checked(&disc_dir.path().join("missing"), Some("npm")).1);
+        std::fs::write(
+            disc_dir.path().join("package.json"),
+            br#"{"name":"root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(disc_dir.path().join("node_modules/ignored")).unwrap();
+        std::fs::create_dir_all(disc_dir.path().join("packages/broken")).unwrap();
+        std::fs::write(
+            disc_dir.path().join("packages/broken/package.json"),
+            b"{bad",
+        )
+        .unwrap();
+        std::fs::create_dir_all(disc_dir.path().join("packages/dirpkg/package.json")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::fs::create_dir(
+                disc_dir
+                    .path()
+                    .join(std::ffi::OsStr::from_bytes(b"bad\xff")),
+            )
+            .unwrap();
+        }
+        assert!(discover_local_workspaces_checked(disc_dir.path(), Some("npm")).1);
+
+        let inv_dir = tempfile::tempdir().unwrap();
+        std::fs::write(inv_dir.path().join("package.json"), br#"{"name":"root"}"#).unwrap();
+        let (_, yarn_inc) =
+            inventory(inv_dir.path(), "yarn", b"__metadata:\n  version: 8\n", true).unwrap();
+        assert!(!yarn_inc);
+        std::fs::write(inv_dir.path().join("package.json"), b"{bad").unwrap();
+        let (_, yarn_bad_inc) =
+            inventory(inv_dir.path(), "yarn", b"__metadata:\n  version: 8\n", true).unwrap();
+        assert!(yarn_bad_inc);
+        let lockb = [
+            b"#!/usr/bin/env bun\nbun-lockfile-format-v0\n".as_slice(),
+            &[0],
+        ]
+        .concat();
+        let (_, bun_inc) = inventory(inv_dir.path(), "bun", &lockb, true).unwrap();
+        assert!(bun_inc);
+        let (unknown_pkgs, unknown_inc) = inventory(inv_dir.path(), "unknown", b"", true).unwrap();
+        assert!(unknown_pkgs.is_empty());
+        assert!(unknown_inc);
     }
 }

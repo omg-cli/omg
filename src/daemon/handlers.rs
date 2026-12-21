@@ -158,14 +158,35 @@ pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Respon
     }
 }
 
+fn finish_cache_clear(id: RequestId, outcome: Result<(), tokio::task::JoinError>) -> Response {
+    match outcome {
+        Ok(()) => Response::Success {
+            id,
+            result: ResponseResult::Message(CACHE_CLEARED_MSG.to_string()),
+        },
+        Err(error) => internal_error(id, format!("Cache clear task failed: {error}")),
+    }
+}
+
 /// Clear both in-memory caches and persisted status snapshots on disk.
 async fn handle_cache_clear(state: Arc<DaemonState>, id: RequestId) -> Response {
-    if let Err(error) = tokio::task::spawn_blocking(move || state.clear_all_caches()).await {
-        return internal_error(id, format!("Cache clear task failed: {error}"));
-    }
-    Response::Success {
+    finish_cache_clear(
         id,
-        result: ResponseResult::Message(CACHE_CLEARED_MSG.to_string()),
+        tokio::task::spawn_blocking(move || state.clear_all_caches()).await,
+    )
+}
+
+#[cfg(feature = "arch")]
+fn resolve_refresh_disk_changed(observation: anyhow::Result<bool>) -> bool {
+    match observation {
+        Ok(changed) => changed,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "ALPM catalog observation failed during explicit refresh; forcing refresh"
+            );
+            true
+        }
     }
 }
 
@@ -200,16 +221,7 @@ async fn handle_refresh_index(state: Arc<DaemonState>, id: RequestId) -> Respons
     let disk_newer_than_loaded = {
         #[cfg(feature = "arch")]
         {
-            match state.catalog_needs_heal().await {
-                Ok(changed) => changed,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "ALPM catalog observation failed during explicit refresh; forcing refresh"
-                    );
-                    true
-                }
-            }
+            resolve_refresh_disk_changed(state.catalog_needs_heal().await)
         }
         #[cfg(not(feature = "arch"))]
         {
@@ -375,6 +387,16 @@ fn handle_metrics(id: RequestId) -> Response {
     }
 }
 
+fn finish_suggest(id: RequestId, outcome: Result<Vec<String>, tokio::task::JoinError>) -> Response {
+    match outcome {
+        Ok(results) => Response::Success {
+            id,
+            result: ResponseResult::Suggest(results),
+        },
+        Err(error) => internal_error(id, format!("Suggest task failed: {error}")),
+    }
+}
+
 /// Handle suggest request
 async fn handle_suggest(
     state: Arc<DaemonState>,
@@ -388,15 +410,10 @@ async fn handle_suggest(
     let index = state.index_snapshot();
 
     // Run fuzzy search in blocking thread
-    let suggestions = tokio::task::spawn_blocking(move || index.suggest(&query, limit)).await;
-
-    match suggestions {
-        Ok(results) => Response::Success {
-            id,
-            result: ResponseResult::Suggest(results),
-        },
-        Err(error) => internal_error(id, format!("Suggest task failed: {error}")),
-    }
+    finish_suggest(
+        id,
+        tokio::task::spawn_blocking(move || index.suggest(&query, limit)).await,
+    )
 }
 
 /// Handle search request
@@ -459,6 +476,17 @@ fn validate_info_package_name(manager_name: &str, package: &str) -> anyhow::Resu
     crate::core::security::validate_package_name(package).map_err(anyhow::Error::from)
 }
 
+fn cache_detailed_info(
+    state: &DaemonState,
+    index: &Arc<PackageIndex>,
+    cache_gen: u64,
+    detailed: &Arc<DetailedPackageInfo>,
+) {
+    state.with_current_index_at(index, cache_gen, || {
+        state.cache.insert_info_arc(Arc::clone(detailed));
+    });
+}
+
 /// Handle info request
 #[tracing::instrument(skip(state, package))]
 async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) -> Response {
@@ -491,12 +519,8 @@ async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) ->
     let index = state.index_snapshot();
     let cache_gen = state.cache_generation();
     if cache_info && let Some(pkg) = index.get(&package) {
-        // Clone once, then use Arc for cheap sharing. Cache only while this
-        // snapshot is still current; a refresh clears all older entries.
         let info = Arc::new(pkg);
-        state.with_current_index_at(&index, cache_gen, || {
-            state.cache.insert_info_arc(Arc::clone(&info));
-        });
+        cache_detailed_info(&state, &index, cache_gen, &info);
         return Response::Success {
             id,
             result: ResponseResult::Info(Arc::unwrap_or_clone(info)),
@@ -530,9 +554,7 @@ async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) ->
                 source: WirePackageSource::Official,
             });
             if cache_info {
-                state.with_current_index_at(&index, cache_gen, || {
-                    state.cache.insert_info_arc(Arc::clone(&detailed));
-                });
+                cache_detailed_info(&state, &index, cache_gen, &detailed);
             }
             return Response::Success {
                 id,
@@ -584,9 +606,7 @@ async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) ->
                     source: WirePackageSource::Aur,
                 });
 
-                state.with_current_index_at(&index, cache_gen, || {
-                    state.cache.insert_info_arc(Arc::clone(&detailed));
-                });
+                cache_detailed_info(&state, &index, cache_gen, &detailed);
                 return Response::Success {
                     id,
                     result: ResponseResult::Info(Arc::unwrap_or_clone(detailed)),
@@ -938,3 +958,109 @@ pub(super) mod tests;
 #[cfg(all(test, unix))]
 #[path = "audit_transport_tests.rs"]
 mod audit_transport_tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn blocking_task_join_errors_map_to_internal_error() {
+        let clear_panic = tokio::task::spawn_blocking(|| -> () { panic!("clear boom") })
+            .await
+            .expect_err("panicking task must return JoinError");
+        assert!(matches!(
+            finish_cache_clear(7, Err(clear_panic)),
+            Response::Error {
+                id: 7,
+                code: error_codes::INTERNAL_ERROR,
+                ..
+            }
+        ));
+
+        let suggest_panic =
+            tokio::task::spawn_blocking(|| -> Vec<String> { panic!("suggest boom") })
+                .await
+                .expect_err("panicking task must return JoinError");
+        assert!(matches!(
+            finish_suggest(8, Err(suggest_panic)),
+            Response::Error {
+                id: 8,
+                code: error_codes::INTERNAL_ERROR,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    async fn arch_refresh_debounce_and_alpm_worker_list_updates_paths() {
+        assert!(!resolve_refresh_disk_changed(Ok(false)));
+        assert!(resolve_refresh_disk_changed(Ok(true)));
+        assert!(resolve_refresh_disk_changed(Err(anyhow::anyhow!(
+            "simulated observation failure"
+        ))));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pm = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "arch",
+            dir.path(),
+        ));
+        let state = Arc::new(
+            DaemonState::new_isolated(dir.path(), PackageIndex::empty(), pm).expect("state"),
+        );
+
+        let (started_tx, _started_rx) = std::sync::mpsc::channel();
+        let shutdown_started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = Arc::new(
+            crate::package_managers::alpm_worker::worker_with_shutdown_gate(
+                started_tx,
+                shutdown_started,
+                release_rx,
+            ),
+        );
+        {
+            let mut backends = super::super::state::write_lock(&state.system_backends);
+            *backends = SystemBackendAccess::Production {
+                alpm_worker: Some(Arc::clone(&worker)),
+            };
+        }
+
+        // Exercise `handle_list_updates` taking the `Some(worker)` branch.
+        let list_task = tokio::spawn(handle_list_updates(Arc::clone(&state), 91));
+        // Exercise debounced `handle_refresh_index` error when `native_tasks` is closed.
+        let live_epoch = crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()
+            .expect("live ALPM epoch on Arch");
+        super::super::state::write_lock(&state.index).epoch = live_epoch;
+        state
+            .refresh_debounce
+            .record_completion(std::time::Instant::now());
+        state.native_tasks.close();
+        let refresh_resp = handle_refresh_index(Arc::clone(&state), 92).await;
+        assert!(matches!(
+            refresh_resp,
+            Response::Error {
+                id: 92,
+                code: error_codes::INTERNAL_ERROR,
+                ..
+            }
+        ));
+
+        // Release the worker's shutdown gate and retire it cleanly.
+        let _ = release_tx.send(());
+        drop(worker);
+        {
+            let mut backends = super::super::state::write_lock(&state.system_backends);
+            *backends = SystemBackendAccess::Isolated;
+        }
+        let list_resp = list_task.await.expect("list_updates task");
+        assert!(matches!(
+            list_resp,
+            Response::Error {
+                id: 91,
+                code: error_codes::INTERNAL_ERROR,
+                ..
+            }
+        ));
+    }
+}

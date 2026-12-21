@@ -1951,4 +1951,56 @@ mod tests {
         assert!(index.suggest("tree", 0).is_empty());
         assert!(index.suggest("", 5).is_empty());
     }
+
+    #[test]
+    fn trigram_intersection_short_circuits_and_handles_uppercase_and_false_positives() {
+        let mut acc = vec![0, 5, 9];
+        intersect_sorted_in_place(&mut acc, &[3, 5, 10]);
+        assert_eq!(acc, vec![5]);
+
+        let disjoint =
+            PackageIndex::from_records(&[("abc", "1", ""), ("bcd", "1", ""), ("cde", "1", "")]);
+        let candidates = disjoint
+            .trigrams
+            .as_ref()
+            .expect("trigrams")
+            .candidates("abcde")
+            .expect("5-byte query");
+        assert!(candidates.is_empty());
+
+        let literal = fixture_index();
+        assert_eq!(literal.search("FIREFOX", 1)[0].name, "firefox");
+
+        let rpm = PackageIndex::from_rpm_records(&[
+            ("tree.x86_64", "1", "viewer"),
+            ("abczzzbcd.x86_64", "1", "no match"),
+        ]);
+        assert_eq!(rpm.search("TREE", 1)[0].name, "tree.x86_64");
+        assert!(rpm.search("abcd", 5).is_empty());
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn native_index_entry_points_validate_manager_and_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let apt_mock = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "debian",
+            dir.path(),
+        ));
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_DISTRO", None::<&str>),
+            ],
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let native_for_apt = rt.block_on(PackageIndex::for_package_manager(apt_mock));
+                let _native_default = PackageIndex::new();
+                assert!(native_for_apt.is_err());
+            },
+        );
+    }
 }

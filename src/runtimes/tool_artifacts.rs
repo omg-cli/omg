@@ -699,7 +699,7 @@ esac
         if crate::core::testing::run_isolated_test(name) {
             return Ok(());
         }
-        crate::runtimes::common::detach_test_session()?;
+        crate::runtimes::common::detach_test_session();
         let (owner, data, stage) = fixture("rust", "cargo", CARGO)?;
         let dep = crate_archive(
             &data,
@@ -815,7 +815,7 @@ esac
         if crate::core::testing::run_isolated_test(name) {
             return Ok(());
         }
-        crate::runtimes::common::detach_test_session()?;
+        crate::runtimes::common::detach_test_session();
         let (owner, data, stage) = fixture("go", "go", GO)?;
         go_source(&data, "root", "example.com/tool", "v1.2.3")?;
         go_source(&data, "dependency", "example.com/dependency", "v2.3.4")?;
@@ -891,7 +891,7 @@ esac
         if crate::core::testing::run_isolated_test(name) {
             return Ok(());
         }
-        crate::runtimes::common::detach_test_session()?;
+        crate::runtimes::common::detach_test_session();
         let (owner, data, stage) = fixture("python", "python3", PYTHON)?;
         let item = |name: &str, requested: bool| serde_json::json!({"metadata":{"name":name,"version":"1.2.3"},"is_direct":false,"requested":requested,"download_info":{"url":format!("https://files.pythonhosted.org/packages/{name}-1.2.3-py3-none-any.whl"),"archive_info":{"hashes":{"sha256":"a".repeat(64)}}}});
         fs::write(
@@ -918,7 +918,8 @@ esac
             "venv\nresolve\n",
             &SecurityOrigin::PyPiRegistry,
             [("fixture-dependency", "1.2.3"), ("fixture-tool", "1.2.3")],
-        )?;
+        )
+        .expect("require transitive PyPI CVE refusal before install");
         assert!(!data.join("MATERIALIZED").exists());
         Ok(())
     }
@@ -929,7 +930,7 @@ esac
         if crate::core::testing::run_isolated_test(name) {
             return Ok(());
         }
-        crate::runtimes::common::detach_test_session()?;
+        crate::runtimes::common::detach_test_session();
         let (owner, data, stage) = fixture("python", "python3", PYTHON)?;
         fs::write(
             data.join("bootstrap-metadata"),

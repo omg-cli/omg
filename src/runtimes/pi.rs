@@ -685,7 +685,7 @@ esac
         ) {
             return Ok(());
         }
-        crate::runtimes::common::detach_test_session()?;
+        crate::runtimes::common::detach_test_session();
         use crate::core::security::vulnerability::{
             AssessmentUse, PackageAssessment, PackageCoverage, VulnerabilityError,
         };

@@ -832,4 +832,23 @@ mod tests {
             Err(ValidationError::VersionInvalidChar { character: '-' })
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_local_package_file_rejects_missing_and_non_regular_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.pkg.tar.zst");
+        let err = validate_local_package_file(missing.to_str().expect("utf8"))
+            .expect_err("missing archive must fail");
+        assert!(
+            err.to_string()
+                .contains("Cannot inspect local package archive")
+        );
+
+        let fake_dir = dir.path().join("dir.pkg.tar.zst");
+        std::fs::create_dir(&fake_dir).expect("create dir");
+        let err = validate_local_package_file(fake_dir.to_str().expect("utf8"))
+            .expect_err("directory archive must fail");
+        assert!(err.to_string().contains("is not a regular file"));
+    }
 }

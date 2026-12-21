@@ -474,4 +474,29 @@ mod tests {
         assert!(error.to_string().contains("fixture scaffold"));
         assert!(error.to_string().contains("23"));
     }
+
+    #[test]
+    fn create_project_directory_handles_curdir_parent_escape_and_missing_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        create_project_directory(dir.path(), Path::new("./nested/app"))
+            .expect("curdir prefix must be skipped cleanly");
+        assert!(dir.path().join("nested/app").is_dir());
+
+        let escape_err = create_project_directory(dir.path(), Path::new("../escape/app"))
+            .expect_err("parent escape must be rejected");
+        assert!(
+            escape_err
+                .to_string()
+                .contains("must stay under the current directory")
+        );
+
+        let missing_root = dir.path().join("does-not-exist");
+        let create_err = create_project_directory(&missing_root, Path::new("nested/app"))
+            .expect_err("missing root must fail parent directory creation");
+        assert!(
+            create_err
+                .to_string()
+                .contains("Failed to create project parent directories")
+        );
+    }
 }

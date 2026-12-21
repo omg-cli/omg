@@ -444,3 +444,19 @@ pub fn combined_license_expression<'a>(
     }
     (!expression.is_empty()).then_some(expression)
 }
+
+#[cfg(test)]
+mod license_edge_tests {
+    use super::*;
+
+    #[test]
+    fn spdx_tokenizer_and_parser_reject_token_limit_parens_and_trailing_tokens() {
+        let open_at_limit = format!("{} (", vec!["MIT"; MAX_LICENSE_TOKENS].join(" "));
+        assert!(spdx_tokenize(&open_at_limit).is_none());
+
+        let close_at_limit = format!("({} )", vec!["MIT"; MAX_LICENSE_TOKENS - 1].join(" "));
+        assert!(spdx_tokenize(&close_at_limit).is_none());
+
+        assert!(SpdxParser::parse_expression("(MIT) WITH Classpath-exception-2.0").is_none());
+    }
+}

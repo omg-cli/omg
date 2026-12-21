@@ -232,15 +232,17 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
         println!();
     }
 
-    if skip_daemon {
-        state.daemon_startup = DaemonStartup::Manual;
+    state.daemon_startup = if skip_daemon {
+        initial_daemon_startup(true, DaemonStartup::Manual, false)
     } else {
-        state.daemon_startup = effective_daemon_startup(
-            select_daemon_startup(&mut stdout)?,
-            crate::core::client::DaemonClient::daemon_disabled(),
-        );
+        let chosen = select_daemon_startup(&mut stdout)?;
         println!();
-    }
+        initial_daemon_startup(
+            false,
+            chosen,
+            crate::core::client::DaemonClient::daemon_disabled(),
+        )
+    };
 
     state.telemetry_enabled = select_telemetry_consent(&mut stdout)?;
     println!();
@@ -270,9 +272,7 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
     }
 
     // Configure daemon startup
-    if !skip_daemon {
-        configure_daemon_startup(&mut stdout, state.daemon_startup).await?;
-    }
+    maybe_configure_daemon_startup(&mut stdout, skip_daemon, state.daemon_startup).await?;
 
     // Configure telemetry
     apply_telemetry_config(&mut stdout, state.telemetry_enabled)?;
@@ -646,19 +646,7 @@ fn select_build_recommendation(
     applies.then_some(recommendation)
 }
 
-fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> Result<()> {
-    execute!(
-        stdout,
-        Print("  "),
-        SetForegroundColor(Color::Blue),
-        Print("→"),
-        ResetColor,
-        Print(" Applying build settings...")
-    )?;
-
-    let _write_lock = Settings::write_lock()?;
-    let mut settings = Settings::load().context("Failed to load OMG settings")?;
-
+fn apply_build_config_to_settings(settings: &mut Settings, config: &BuildRecommendation) {
     if !config.makeflags.is_empty() {
         settings.aur.makeflags = Some(config.makeflags.clone());
     }
@@ -670,8 +658,13 @@ fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> 
         settings.aur.security_profile != crate::config::AurSecurityProfile::Hardened;
     settings.aur.secure_makepkg = !(config.disable_secure_makepkg && allow_disable_secure_makepkg);
     settings.aur.build_concurrency = config.build_concurrency;
+}
 
-    if let Err(e) = settings.save() {
+fn report_build_settings_save_result(
+    stdout: &mut impl io::Write,
+    result: Result<()>,
+) -> Result<()> {
+    if let Err(e) = result {
         execute!(
             stdout,
             SetForegroundColor(Color::Yellow),
@@ -686,8 +679,23 @@ fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> 
         Print(" ✓\n"),
         ResetColor
     )?;
-
     Ok(())
+}
+
+fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> Result<()> {
+    execute!(
+        stdout,
+        Print("  "),
+        SetForegroundColor(Color::Blue),
+        Print("→"),
+        ResetColor,
+        Print(" Applying build settings...")
+    )?;
+
+    let _write_lock = Settings::write_lock()?;
+    let mut settings = Settings::load().context("Failed to load OMG settings")?;
+    apply_build_config_to_settings(&mut settings, config);
+    report_build_settings_save_result(stdout, settings.save())
 }
 
 fn confirm_env_capture(stdout: &mut io::Stdout) -> Result<bool> {
@@ -1016,10 +1024,22 @@ async fn capture_environment(stdout: &mut io::Stdout) -> Result<()> {
         return Ok(());
     }
 
-    match crate::core::env::fingerprint::EnvironmentState::capture().await {
+    report_env_capture_result(
+        stdout,
+        std::path::Path::new("omg.lock"),
+        crate::core::env::fingerprint::EnvironmentState::capture().await,
+    )
+}
+
+fn report_env_capture_result(
+    stdout: &mut io::Stdout,
+    lock_path: &std::path::Path,
+    result: Result<crate::core::env::fingerprint::EnvironmentState>,
+) -> Result<()> {
+    match result {
         Ok(state) => {
             state
-                .save("omg.lock")
+                .save(lock_path)
                 .context("Failed to write environment baseline omg.lock")?;
             write!(stdout, " ")?;
             write_styled(stdout, Color::Green, "✓")?;
@@ -1031,7 +1051,29 @@ async fn capture_environment(stdout: &mut io::Stdout) -> Result<()> {
             writeln!(stdout, " (skipped: {e})")?;
         }
     }
+    Ok(())
+}
 
+fn initial_daemon_startup(
+    skip_daemon: bool,
+    chosen: DaemonStartup,
+    daemon_disabled: bool,
+) -> DaemonStartup {
+    if skip_daemon {
+        DaemonStartup::Manual
+    } else {
+        effective_daemon_startup(chosen, daemon_disabled)
+    }
+}
+
+async fn maybe_configure_daemon_startup(
+    stdout: &mut io::Stdout,
+    skip_daemon: bool,
+    startup: DaemonStartup,
+) -> Result<()> {
+    if !skip_daemon {
+        configure_daemon_startup(stdout, startup).await?;
+    }
     Ok(())
 }
 
@@ -1398,5 +1440,63 @@ mod tests {
                 .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied)),
             "production must retain the permission denial: {error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn init_helpers_cover_daemon_skip_build_profile_save_and_env_capture() {
+        assert_eq!(
+            initial_daemon_startup(true, DaemonStartup::OnShellInit, false),
+            DaemonStartup::Manual
+        );
+        assert_eq!(
+            initial_daemon_startup(false, DaemonStartup::Manual, false),
+            DaemonStartup::Manual
+        );
+
+        let mut stdout = io::stdout();
+        maybe_configure_daemon_startup(&mut stdout, true, DaemonStartup::Manual)
+            .await
+            .expect("skip daemon");
+        maybe_configure_daemon_startup(&mut stdout, false, DaemonStartup::Manual)
+            .await
+            .expect("manual daemon");
+
+        let mut hardened = Settings::default();
+        hardened.aur.security_profile = crate::config::AurSecurityProfile::Hardened;
+        let cfg = BuildRecommendation {
+            makeflags: "-j4".to_string(),
+            enable_ccache: true,
+            enable_sccache: false,
+            disable_secure_makepkg: true,
+            build_concurrency: 2,
+            explanation: Vec::new(),
+        };
+        apply_build_config_to_settings(&mut hardened, &cfg);
+        assert!(hardened.aur.secure_makepkg);
+
+        let mut standard = Settings::default();
+        standard.aur.security_profile = crate::config::AurSecurityProfile::Standard;
+        apply_build_config_to_settings(&mut standard, &cfg);
+        assert!(!standard.aur.secure_makepkg);
+
+        let mut buf = Vec::new();
+        report_build_settings_save_result(&mut buf, Ok(())).expect("ok save");
+        let err = report_build_settings_save_result(&mut buf, Err(anyhow::anyhow!("disk full")))
+            .expect_err("failed save");
+        assert!(err.to_string().contains("Failed to save build settings"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = dir.path().join("omg.lock");
+        let state = crate::core::env::fingerprint::EnvironmentState {
+            schema_version: crate::core::env::fingerprint::EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: String::new(),
+        };
+        report_env_capture_result(&mut stdout, &lock, Ok(state)).expect("ok capture");
+        assert!(lock.is_file());
+        report_env_capture_result(&mut stdout, &lock, Err(anyhow::anyhow!("unavailable")))
+            .expect("skipped capture");
     }
 }

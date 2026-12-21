@@ -1625,14 +1625,87 @@ mod tests {
             events,
         };
         let bytes = serde_json::to_vec(&persisted).expect("serialize 5000-event queue");
-        assert!(
-            bytes.len() as u64 > 1024 * 1024,
-            "fixture must exceed mise_env's 1 MiB cap, got {} bytes",
-            bytes.len()
-        );
+        assert!(bytes.len() as u64 > 1024 * 1024);
         std::fs::write(&queue_path, bytes).expect("write 5000-event queue");
 
         let loaded = EventQueue::load_from(&queue_path).expect("5000-event queue must load");
         assert_eq!(loaded.events.len(), MAX_QUEUE_SIZE);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn queue_session_save_flush_and_load_errors_are_covered() {
+        let dir = tempfile::tempdir().expect("temp data dir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+
+        // ENOTDIR error during stat hits load_versioned_json non-NotFound error branch.
+        let nested_err = load_versioned_json::<PersistedEventQueue>(
+            &blocker.join("child.json"),
+            "telemetry queue",
+            QUEUE_FORMAT_VERSION,
+            1024,
+            |q| q.format_version,
+        );
+        assert!(nested_err.is_err());
+
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_TELEMETRY", Some(std::ffi::OsStr::new("on"))),
+                ("OMG_DISABLE_TELEMETRY", None),
+                ("OMG_TEST_MODE", None),
+            ],
+            || {
+                let mut queue = EventQueue::default();
+                queue.push(TelemetryEvent::Command(CommandEvent {
+                    command: "info".to_string(),
+                    duration_ms: 5,
+                    success: true,
+                    backend: None,
+                }));
+                queue.save().expect("save telemetry queue");
+                let session = TelemetrySession::default();
+                session.save().expect("save telemetry session");
+            },
+        );
+
+        let make_queue = || {
+            let mut q = EventQueue::default();
+            q.push(TelemetryEvent::Command(CommandEvent {
+                command: "status".to_string(),
+                duration_ms: 1,
+                success: true,
+                backend: None,
+            }));
+            Mutex::new(q)
+        };
+
+        // Opt-out during Ok flush clears queue.
+        let q_ok = make_queue();
+        flush_queue(&q_ok, |_| async { Ok(()) }, || false).await;
+        assert!(q_ok.lock().expect("lock").events.is_empty());
+
+        // Opt-out during Err flush clears queue.
+        let q_err = make_queue();
+        flush_queue(
+            &q_err,
+            |_| async { Err(anyhow::anyhow!("offline")) },
+            || false,
+        )
+        .await;
+        assert!(q_err.lock().expect("lock").events.is_empty());
+
+        // Enabled Err flush preserves queue via save().
+        let q_keep = make_queue();
+        let data_str = dir.path().to_string_lossy().into_owned();
+        temp_env::with_var("OMG_DATA_DIR", Some(data_str.as_str()), || {});
+        flush_queue(
+            &q_keep,
+            |_| async { Err(anyhow::anyhow!("offline")) },
+            || true,
+        )
+        .await;
+        assert_eq!(q_keep.lock().expect("lock").events.len(), 1);
     }
 }

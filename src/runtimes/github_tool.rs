@@ -508,6 +508,39 @@ impl GenericToolManager {
         checksum_document(&text, &asset.name, asset_specific)
     }
 
+    /// Resolve the release metadata and whether the tool is hosted on GitHub.
+    async fn resolve_install_release(
+        &self,
+        version: &str,
+        matched_release: Option<GithubRelease>,
+    ) -> Result<(GithubRelease, bool)> {
+        if let Some(assets) = publisher_assets(
+            self.spec.name,
+            version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )? {
+            return Ok((
+                GithubRelease {
+                    tag_name: format!("v{version}"),
+                    prerelease: false,
+                    assets,
+                },
+                false,
+            ));
+        }
+        if let Some(release) = matched_release {
+            return Ok((release, true));
+        }
+        println!(
+            "{} Fetching {} {} release metadata...",
+            style::informative("→"),
+            self.display(),
+            version
+        );
+        Ok((self.release_for_version(version).await?, true))
+    }
+
     /// Install a version: resolve, download, verify, extract, activate.
     pub async fn install(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
@@ -571,31 +604,9 @@ impl GenericToolManager {
 
         // Tools hosted outside GitHub releases (`helm`, `terraform`) need zero
         // GitHub API calls once the exact version is known.
-        let (release, is_github_hosted) = if let Some(assets) = publisher_assets(
-            self.spec.name,
-            &version,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        )? {
-            (
-                GithubRelease {
-                    tag_name: format!("v{version}"),
-                    prerelease: false,
-                    assets,
-                },
-                false,
-            )
-        } else if let Some(release) = matched_release {
-            (release, true)
-        } else {
-            println!(
-                "{} Fetching {} {} release metadata...",
-                style::informative("→"),
-                self.display(),
-                version
-            );
-            (self.release_for_version(&version).await?, true)
-        };
+        let (release, is_github_hosted) = self
+            .resolve_install_release(&version, matched_release)
+            .await?;
         let (asset, kind) = select_asset(
             &release.assets,
             self.spec.asset_must_contain,
@@ -727,11 +738,7 @@ impl GenericToolManager {
                 return Ok(staging);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to inspect staging binary link: {}", link.display())
-                });
-            }
+            Err(error) => return Err(error).context("Failed to inspect staging binary link"),
         }
         let target = pathdiff_relative(&bin_dir, &found)?;
         #[cfg(unix)]
@@ -1714,5 +1721,171 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn checksum_for_asset_sidecar_validates_github_url_and_downloads_bounded_utf8() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let dir = tempfile::tempdir()?;
+        let mut manager = GenericToolManager::for_name("ripgrep").expect("ripgrep spec");
+        manager.versions_dir = dir.path().join("versions");
+
+        // GitHub-hosted sidecar URL from another repository must be rejected.
+        let bad_release = GithubRelease {
+            tag_name: "14.1.0".to_owned(),
+            prerelease: false,
+            assets: vec![
+                GithubAsset {
+                    name: "rg.tar.gz".to_owned(),
+                    browser_download_url: Some(
+                        "https://github.com/BurntSushi/ripgrep/releases/download/14.1.0/rg.tar.gz"
+                            .to_owned(),
+                    ),
+                    digest: None,
+                },
+                GithubAsset {
+                    name: "rg.tar.gz.sha256".to_owned(),
+                    browser_download_url: Some(
+                        "https://github.com/evil/ripgrep/releases/download/14.1.0/rg.tar.gz.sha256"
+                            .to_owned(),
+                    ),
+                    digest: None,
+                },
+            ],
+        };
+        let err = rt
+            .block_on(manager.checksum_for_asset(&bad_release, &bad_release.assets[0], true))
+            .expect_err("wrong-repo sidecar URL must fail");
+        assert!(err.to_string().contains("does not match expected"));
+
+        // Non-GitHub-hosted sidecar fetches over loopback in test mode (valid, invalid UTF-8, 404).
+        let digest = "a".repeat(64);
+        let valid_body = format!("{digest}  rg.tar.gz\n");
+        let (ok_res, utf8_err, status_err) =
+            temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                let server = tokio::spawn(async move {
+                    for (status, body) in [
+                        ("200 OK", valid_body.into_bytes()),
+                        ("200 OK", vec![0xff, 0xfe]),
+                        ("404 Not Found", b"missing".to_vec()),
+                    ] {
+                        let (mut stream, _) =
+                            listener.accept().await.expect("accept sidecar client");
+                        let mut req = Vec::new();
+                        while !req.ends_with(b"\r\n\r\n") {
+                            req.push(stream.read_u8().await.expect("read request byte"));
+                        }
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(head.as_bytes()).await.expect("write head");
+                        stream.write_all(&body).await.expect("write body");
+                    }
+                });
+
+                let sidecar_url = format!("http://{addr}/rg.tar.gz.sha256");
+                let loopback_release = GithubRelease {
+                    tag_name: "14.1.0".to_owned(),
+                    prerelease: false,
+                    assets: vec![
+                        GithubAsset {
+                            name: "rg.tar.gz".to_owned(),
+                            browser_download_url: Some(format!("http://{addr}/rg.tar.gz")),
+                            digest: None,
+                        },
+                        GithubAsset {
+                            name: "rg.tar.gz.sha256".to_owned(),
+                            browser_download_url: Some(sidecar_url),
+                            digest: None,
+                        },
+                    ],
+                };
+                let ok_res = manager
+                    .checksum_for_asset(&loopback_release, &loopback_release.assets[0], false)
+                    .await;
+                let utf8_err = manager
+                    .checksum_for_asset(&loopback_release, &loopback_release.assets[0], false)
+                    .await;
+                let status_err = manager
+                    .checksum_for_asset(&loopback_release, &loopback_release.assets[0], false)
+                    .await;
+                server.await.expect("sidecar fixture server");
+                Ok::<_, anyhow::Error>((ok_res, utf8_err, status_err))
+            })
+            })?;
+        assert_eq!(ok_res.expect("valid sidecar checksum"), digest);
+        assert!(
+            utf8_err
+                .expect_err("invalid UTF-8 sidecar must fail")
+                .to_string()
+                .contains("valid UTF-8")
+        );
+        assert!(
+            status_err
+                .expect_err("HTTP 404 sidecar must fail")
+                .to_string()
+                .contains("Failed to fetch checksum sidecar")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_resolves_latest_partial_publisher_assets_and_bare_extract() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let versions = dir.path().join("versions/node");
+        let (manager, _fixture) = registry_publication_fixture(&versions, false, false).await?;
+
+        // Pre-install 1.2.3 so `install("latest")` and `install("1.2")` resolve
+        // via GitHub releases API and activate cleanly without downloading.
+        let v_dir = versions.join("1.2.3");
+        fs::create_dir_all(v_dir.join("bin"))?;
+        fs::write(v_dir.join("bin/fixture-tool"), b"#!/bin/sh\n")?;
+        make_staged_executable(&v_dir.join("bin/fixture-tool"))?;
+        super::super::security::fixture_prepare("node", "1.2.3", &v_dir, &v_dir)?;
+
+        manager.install("latest").await.expect("install latest");
+        let (manager2, _fixture2) = registry_publication_fixture(&versions, false, false).await?;
+        manager2.install("1.2").await.expect("install partial 1.2");
+
+        // Exercise `resolve_install_release` for non-GitHub publisher assets (`helm`)
+        // and matched-release passthrough.
+        let helm = GenericToolManager::for_name("helm").expect("helm spec");
+        let (helm_rel, helm_gh) = helm
+            .resolve_install_release("3.14.0", None)
+            .await
+            .expect("helm publisher assets");
+        assert!(!helm_gh);
+        assert_eq!(helm_rel.tag_name, "v3.14.0");
+        let (matched_rel, matched_gh) = manager
+            .resolve_install_release("1.2.3", Some(helm_rel))
+            .await
+            .expect("matched release passthrough");
+        assert!(matched_gh);
+        assert_eq!(matched_rel.tag_name, "v3.14.0");
+
+        // Exercise `extract_and_link` with `ArchiveKind::BareBinary` directly.
+        let bare_stage = tempfile::tempdir_in(dir.path())?;
+        fs::create_dir_all(bare_stage.path().join("sub"))?;
+        fs::write(bare_stage.path().join("sub/fixture-tool"), b"#!/bin/sh\n")?;
+        let linked = manager
+            .extract_and_link(
+                &bare_stage.path().join("sub/fixture-tool"),
+                ArchiveKind::BareBinary,
+                bare_stage,
+            )
+            .await
+            .expect("bare binary extract_and_link");
+        assert!(linked.path().join("bin/fixture-tool").is_symlink());
+        Ok(())
     }
 }

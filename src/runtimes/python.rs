@@ -1174,4 +1174,57 @@ mod tests {
         assert!(manager.use_version("3.12.0").is_err());
         fixture.assert_previous();
     }
+
+    #[test]
+    fn asset_matches_version_rejects_missing_build_separator() {
+        assert!(!PythonManager::asset_matches_version(
+            "cpython-3.12.0+20240101",
+            "3.12.0",
+            "x86_64-unknown-linux-gnu",
+        ));
+    }
+
+    #[tokio::test]
+    async fn historical_download_selects_and_validates_pinned_pbs_asset() {
+        let target = "x86_64-unknown-linux-gnu";
+        let tag = "20240415";
+        let asset_name = format!("cpython-3.11.9+{tag}-{target}-install_only.tar.gz");
+        let url = format!(
+            "https://github.com/astral-sh/python-build-standalone/releases/download/{tag}/{asset_name}"
+        );
+        let digest = "ab".repeat(32);
+        let payload = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": tag,
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": url,
+                "digest": format!("sha256:{digest}"),
+            }]
+        }]))
+        .expect("serialize fixture release");
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/indygreg/python-build-standalone/releases?per_page=5&page=1".to_owned(),
+                payload,
+            )],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = PythonManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+        };
+        let download = manager
+            .historical_download("3.11.9", target)
+            .await
+            .expect("historical download must resolve pinned asset");
+        assert_eq!(download.version, "3.11.9");
+        assert_eq!(download.filename, asset_name);
+        assert_eq!(download.checksum, digest);
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
+    }
 }

@@ -210,10 +210,10 @@ impl AurIndex {
                 continue;
             };
             // Recheck malformed versions via RPC instead of comparing against zero (ARCH-R14).
-            let Some(remote_version) = parse_version(entry.version.as_str()) else {
+            let raw_version = entry.version.as_str();
+            let Some(remote_version) = parse_version(raw_version) else {
                 tracing::warn!(
-                    "AUR index entry '{name}' has unparseable version '{}'; rechecking via RPC",
-                    entry.version.as_str()
+                    "AUR index entry '{name}' has unparseable version '{raw_version}'; rechecking via RPC"
                 );
                 missing.push(name.clone());
                 continue;

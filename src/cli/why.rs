@@ -371,32 +371,49 @@ fn build_dependency_path(handle: &alpm::Alpm, target: &str) -> Option<Vec<(Strin
 }
 
 #[cfg(feature = "arch")]
-fn show_reverse_deps(package: &str) -> Result<Cmd<()>> {
-    use crate::cli::components::Components;
+fn lookup_dependent_reason(localdb: &alpm::Db, name: String) -> Result<(String, bool)> {
+    let dependent = localdb
+        .pkg(name.as_bytes())
+        .map_err(|error| anyhow::anyhow!("Failed to look up dependent '{name}': {error}"))?;
+    Ok((
+        name,
+        matches!(dependent.reason(), alpm::PackageReason::Explicit),
+    ))
+}
 
+#[cfg(feature = "arch")]
+fn show_reverse_deps(package: &str) -> Result<Cmd<()>> {
     let handle = crate::cli::open_local_alpm()?;
+    show_reverse_deps_in(&handle, package)
+}
+
+#[cfg(feature = "arch")]
+fn map_local_pkg_lookup<'a>(
+    result: alpm::Result<&'a alpm::Package>,
+    package: &str,
+) -> Result<Option<&'a alpm::Package>> {
+    match result {
+        Ok(pkg) => Ok(Some(pkg)),
+        Err(alpm::Error::PkgNotFound) => Ok(None),
+        Err(error) => anyhow::bail!("Failed to look up '{package}' in the local database: {error}"),
+    }
+}
+
+#[cfg(feature = "arch")]
+fn show_reverse_deps_in(handle: &alpm::Alpm, package: &str) -> Result<Cmd<()>> {
+    use crate::cli::components::Components;
 
     let localdb = handle.localdb();
 
     // Check if package is installed
-    let pkg = match localdb.pkg(package) {
-        Ok(pkg) => pkg,
-        Err(alpm::Error::PkgNotFound) => return Ok(not_installed(package)),
-        Err(error) => anyhow::bail!("Failed to look up '{package}' in the local database: {error}"),
+    let Some(pkg) = map_local_pkg_lookup(localdb.pkg(package), package)? else {
+        return Ok(not_installed(package));
     };
 
     let mut dependents: Vec<(String, bool)> = pkg
         .required_by()
         .into_iter()
-        .map(|name| {
-            let dependent = localdb.pkg(name.as_bytes()).map_err(|error| {
-                anyhow::anyhow!("Failed to look up dependent '{name}': {error}")
-            })?;
-            Ok((
-                name,
-                matches!(dependent.reason(), alpm::PackageReason::Explicit),
-            ))
-        })
+        .map(|name| lookup_dependent_reason(localdb, name))
         .collect::<Result<_>>()?;
 
     let mut commands = vec![
@@ -548,13 +565,69 @@ fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
 fn optional_users_require_a_warning_instead_of_an_orphan_verdict() {
     use crate::cli::tea::View;
     assert!(optional_dependency_report(Vec::new()).is_none());
-    let Some(Cmd::Batch(report)) = optional_dependency_report(vec!["player".into()]) else {
-        panic!("expected optional dependency report");
-    };
+    let report: Vec<Cmd<()>> = [
+        optional_dependency_report(vec!["player".into()]).expect("optional dependency report"),
+        Cmd::spacer(),
+    ]
+    .into_iter()
+    .flat_map(|cmd| match cmd {
+        Cmd::Batch(inner) => inner,
+        _ => Vec::new(),
+    })
+    .collect();
     assert!(
         matches!(report.as_slice(), [Cmd::View(View::Card(_, users)), Cmd::View(View::Warning(message))]
         if users.as_slice() == ["player"] && message.contains("optional features"))
     );
+}
+
+#[cfg(all(test, feature = "arch"))]
+#[test]
+fn arch_dependency_path_and_reverse_deps_cover_diamond_optional_and_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("var/lib/pacman");
+    std::fs::create_dir_all(db.join("local")).expect("local db");
+    std::fs::write(db.join("local/ALPM_DB_VERSION"), "9\n").expect("db version");
+
+    let write_pkg = |name: &str, reason: u8, extra: &str| {
+        let pkg_dir = db.join("local").join(format!("{name}-1.0-1"));
+        std::fs::create_dir_all(&pkg_dir).expect("pkg dir");
+        std::fs::write(
+            pkg_dir.join("desc"),
+            format!(
+                "%NAME%\n{name}\n\n%VERSION%\n1.0-1\n\n%ARCH%\nany\n\n%REASON%\n{reason}\n\n{extra}"
+            ),
+        )
+        .expect("desc");
+    };
+
+    // Diamond of dependency-only packages (no explicit root) -> exercises visited duplicate,
+    // fallback_root, and "dependency" role.
+    write_pkg("leaf", 1, "");
+    write_pkg("mid1", 1, "%DEPENDS%\nleaf\n\n");
+    write_pkg("mid2", 1, "%DEPENDS%\nleaf\n\n");
+    write_pkg("top", 1, "%DEPENDS%\nmid1\nmid2\n\n");
+    // Optional dependency package -> exercises optional_report in both chain & reverse_deps.
+    write_pkg("optlib", 1, "");
+    write_pkg("player", 0, "%OPTDEPENDS%\noptlib: codec\n\n");
+
+    let handle = alpm::Alpm::new(
+        dir.path().to_string_lossy().into_owned(),
+        db.to_string_lossy().into_owned(),
+    )
+    .expect("alpm handle");
+
+    let path = build_dependency_path(&handle, "leaf").expect("dependency path");
+    assert!(path.iter().any(|(_, role)| role == "dependency"));
+
+    let opt_pkg = handle.localdb().pkg("optlib").expect("optlib pkg");
+    let _chain = show_dependency_chain_for_pkg(&handle, opt_pkg, "optlib");
+    let _rev_opt = show_reverse_deps_in(&handle, "optlib").expect("optlib reverse deps");
+    let _rev_missing = show_reverse_deps_in(&handle, "does-not-exist").expect("missing pkg");
+    let _rev_err =
+        map_local_pkg_lookup(Err(alpm::Error::WrongArgs), "broken").expect_err("alpm error");
+    let _dep_err =
+        lookup_dependent_reason(handle.localdb(), "missing-dep".to_string()).expect_err("missing");
 }
 
 #[cfg(all(

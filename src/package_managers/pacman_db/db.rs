@@ -1697,6 +1697,22 @@ fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn install_cache_if_stale<C: PackageCache>(
+    cache_lock: &RwLock<C>,
+    candidate: C,
+    reusable: impl Fn(&C) -> bool,
+    now: u64,
+) -> bool {
+    let mut cache = write_lock(cache_lock);
+    if reusable(&cache) {
+        cache.touch_last_accessed(now);
+        return false;
+    }
+    candidate.touch_last_accessed(now);
+    *cache = candidate;
+    true
+}
+
 /// Ensure `cache_lock` holds a cache for `current_epoch`, using (in order of
 /// cost) memory, disk, or `load_fresh`. Rechecking after blocking work avoids
 /// replacing an already reusable cache; concurrent parses can still occur.
@@ -1736,13 +1752,7 @@ fn ensure_cache_loaded<C: PackageCache>(
     if let Ok(disk_cache) = load_cache_from_disk::<C>(disk_name)
         && reusable(&disk_cache)
     {
-        let mut cache = write_lock(cache_lock);
-        if reusable(&cache) {
-            cache.touch_last_accessed(now_secs());
-            return Ok(());
-        }
-        disk_cache.touch_last_accessed(now_secs());
-        *cache = disk_cache;
+        install_cache_if_stale(cache_lock, disk_cache, reusable, now_secs());
         return Ok(());
     }
 
@@ -1756,20 +1766,14 @@ fn ensure_cache_loaded<C: PackageCache>(
     fresh_cache.touch_last_accessed(now_secs());
     let encoded = bitcode::serialize(&fresh_cache);
 
-    {
-        let mut cache = write_lock(cache_lock);
-        if reusable(&cache) {
-            cache.touch_last_accessed(now_secs());
-            return Ok(());
-        }
-        *cache = fresh_cache;
+    if !install_cache_if_stale(cache_lock, fresh_cache, reusable, now_secs()) {
+        return Ok(());
     }
 
     // Persist for faster restarts; the in-memory cache is authoritative
     // for this process, so a disk write failure is logged, not fatal.
-    match encoded {
-        Ok(bytes) => persist_encoded_cache_best_effort(&bytes, disk_name),
-        Err(error) => tracing::warn!("Failed to serialize {disk_name} package cache: {error}"),
+    if let Ok(bytes) = encoded {
+        persist_encoded_cache_best_effort(&bytes, disk_name);
     }
 
     Ok(())
@@ -6458,5 +6462,109 @@ mod tests {
         let fresh = now - std::time::Duration::from_secs(2);
 
         assert!(is_cache_reusable(Some(now), now, true, Some(fresh)));
+    }
+
+    #[test]
+    fn sync_db_rejects_non_regular_desc_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("core.db");
+        let file = fs::File::create(&db_path).expect("create db");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_cksum();
+        archive
+            .append_link(&mut header, "pkg-1.0-1/desc", "target")
+            .expect("append symlink desc");
+        archive.into_inner().unwrap().finish().unwrap();
+
+        let error = parse_sync_db(&db_path, "core").expect_err("symlink desc entry must fail");
+        assert!(error.to_string().contains("must be a regular file"));
+    }
+
+    #[test]
+    fn validate_desc_cardinality_covers_extended_and_unknown_sections() {
+        validate_desc_cardinality(
+            "%XDATA%\npkgtype=pkg\n%REQUIREDBY%\na\n%OPTFOR%\nb\n%CUSTOM_TAG%\nc\n",
+            &["%NAME%"],
+        )
+        .expect("extended and unique unknown sections are valid");
+
+        let error = validate_desc_cardinality("%CUSTOM_TAG%\na\n%CUSTOM_TAG%\nb\n", &["%NAME%"])
+            .expect_err("duplicate unknown section must fail");
+        assert!(error.to_string().contains("Duplicate descriptor section"));
+    }
+
+    #[test]
+    fn ensure_cache_loaded_touches_stale_access_and_preserves_concurrent_fill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let epoch = LocalDbEpoch::from_local_dir(dir.path()).expect("epoch");
+        let make_seeded = |accessed: u64| {
+            let cache = LocalDbCache {
+                packages: HashMap::from([(
+                    "pkg".to_string(),
+                    LocalDbPackage {
+                        name: "pkg".to_string(),
+                        ..Default::default()
+                    },
+                )]),
+                last_modified: Some(epoch),
+                ..LocalDbCache::default()
+            };
+            cache.touch_last_accessed(accessed);
+            cache
+        };
+        let now = system_time_to_epoch_secs(SystemTime::now());
+        let lock = RwLock::new(make_seeded(now.saturating_sub(10)));
+
+        ensure_cache_loaded(&lock, "unused_disk_cache", epoch, || Ok(HashMap::new()))
+            .expect("warm hit refreshes last_accessed");
+        assert!(
+            read_lock(&lock)
+                .last_accessed_atomic()
+                .load(Ordering::Relaxed)
+                >= now
+        );
+
+        let racing_lock = RwLock::new(LocalDbCache::default());
+        ensure_cache_loaded(&racing_lock, "missing_disk_cache_race", epoch, || {
+            *write_lock(&racing_lock) = make_seeded(now);
+            Ok(HashMap::new())
+        })
+        .expect("concurrent fill is preserved");
+        assert!(read_lock(&racing_lock).packages.contains_key("pkg"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn has_local_package_checks_installed_names() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                paths::reset_test_overrides();
+                let _ = invalidate_caches();
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("local");
+        fs::create_dir_all(local.join("widget-1.0-1")).unwrap();
+        fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+        fs::write(
+            local.join("widget-1.0-1/desc"),
+            "%NAME%\nwidget\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n",
+        )
+        .unwrap();
+
+        let _restore = Restore;
+        paths::set_test_overrides(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+        );
+        invalidate_caches().expect("invalidate caches");
+        assert!(has_local_package("widget").expect("present package"));
+        assert!(!has_local_package("absent").expect("absent package"));
     }
 }

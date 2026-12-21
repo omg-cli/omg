@@ -34,6 +34,40 @@ struct HistoryLimits {
     git: GitLimits,
 }
 
+async fn read_cat_file_header_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    header: &mut String,
+    deadline: Instant,
+    sha: &str,
+    base: &str,
+) -> Result<usize> {
+    tokio::time::timeout_at(deadline, reader.read_line(header))
+        .await
+        .map_err(|_| anyhow::anyhow!("AUR history metadata read exceeded the duration limit"))?
+        .with_context(|| format!("Failed to read .SRCINFO header at commit {sha} of '{base}'"))
+}
+
+fn parse_cat_file_header<'a>(
+    header: &'a str,
+    sha: &str,
+    base: &str,
+) -> Result<Option<(&'a str, u64)>> {
+    let trimmed = header.trim_end_matches(['\r', '\n']);
+    if trimmed.ends_with(" missing") {
+        return Ok(None);
+    }
+    let mut parts = trimmed.split_ascii_whitespace();
+    let _oid = parts.next();
+    let obj_type = parts
+        .next()
+        .with_context(|| format!("Unexpected git cat-file header at commit {sha} of '{base}'"))?;
+    let size: u64 = parts
+        .next()
+        .and_then(|raw| raw.parse().ok())
+        .with_context(|| format!("Invalid git cat-file object size at commit {sha} of '{base}'"))?;
+    Ok(Some((obj_type, size)))
+}
+
 fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
@@ -184,31 +218,15 @@ async fn checkout_version_with_limits(
         .with_context(|| format!("Failed to query .SRCINFO at commit {sha} of '{base}'"))?;
 
         header.clear();
-        let read_len = tokio::time::timeout_at(deadline, cat_stdout.read_line(&mut header))
-            .await
-            .map_err(|_| anyhow::anyhow!("AUR history metadata read exceeded the duration limit"))?
-            .with_context(|| {
-                format!("Failed to read .SRCINFO header at commit {sha} of '{base}'")
-            })?;
+        let read_len =
+            read_cat_file_header_line(&mut cat_stdout, &mut header, deadline, sha, base).await?;
         anyhow::ensure!(
             read_len > 0,
             "Failed to read .SRCINFO at commit {sha} of '{base}': git cat-file exited unexpectedly"
         );
-        let trimmed = header.trim_end_matches(['\r', '\n']);
-        if trimmed.ends_with(" missing") {
+        let Some((obj_type, size)) = parse_cat_file_header(&header, sha, base)? else {
             continue;
-        }
-        let mut parts = trimmed.split_ascii_whitespace();
-        let _oid = parts.next();
-        let obj_type = parts.next().with_context(|| {
-            format!("Unexpected git cat-file header at commit {sha} of '{base}'")
-        })?;
-        let size: u64 = parts
-            .next()
-            .and_then(|raw| raw.parse().ok())
-            .with_context(|| {
-                format!("Invalid git cat-file object size at commit {sha} of '{base}'")
-            })?;
+        };
         if size > limits.show_bytes || size > remaining {
             anyhow::bail!(
                 "Failed to read .SRCINFO from history within the {}-byte per-file and {}-byte cumulative metadata budgets: stdout exceeded its captured-output limit; restore a cached archive or inspect the repository manually",
@@ -807,5 +825,49 @@ mod tests {
             None
         );
         assert_eq!(srcinfo_version("pkgname = example"), None);
+    }
+
+    #[tokio::test]
+    async fn cat_file_header_helpers_report_io_and_format_errors() {
+        assert_eq!(
+            parse_cat_file_header("abc missing\n", "abc", "demo").expect("missing header"),
+            None
+        );
+        assert_eq!(
+            parse_cat_file_header("abc blob 42\n", "abc", "demo").expect("valid blob header"),
+            Some(("blob", 42))
+        );
+        let missing_type =
+            parse_cat_file_header("abc\n", "abc", "demo").expect_err("truncated header must fail");
+        assert!(
+            missing_type
+                .to_string()
+                .contains("Unexpected git cat-file header")
+        );
+        let bad_size = parse_cat_file_header("abc blob nope\n", "abc", "demo")
+            .expect_err("non-numeric size must fail");
+        assert!(
+            bad_size
+                .to_string()
+                .contains("Invalid git cat-file object size")
+        );
+
+        let invalid_utf8: &[u8] = &[0xff, b'\n'];
+        let mut reader = BufReader::new(invalid_utf8);
+        let mut line = String::new();
+        let io_err = read_cat_file_header_line(
+            &mut reader,
+            &mut line,
+            Instant::now() + Duration::from_secs(1),
+            "abc",
+            "demo",
+        )
+        .await
+        .expect_err("invalid UTF-8 header must fail");
+        assert!(
+            io_err
+                .to_string()
+                .contains("Failed to read .SRCINFO header")
+        );
     }
 }

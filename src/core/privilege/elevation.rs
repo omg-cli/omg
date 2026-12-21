@@ -872,6 +872,15 @@ pub async fn run_self_sudo(args: &[&str]) -> anyhow::Result<()> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
+pub(super) fn check_privileged_child_status(
+    status: std::process::ExitStatus,
+) -> anyhow::Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    Err(describe_program_failure("Elevated command", status))
+}
+
 /// Run the current command under sudo as one step inside a larger operation,
 /// returning once the elevated child finishes.
 ///
@@ -881,10 +890,7 @@ pub async fn run_self_sudo(args: &[&str]) -> anyhow::Result<()> {
 /// building AUR packages, recording history, printing summaries).
 pub async fn run_privileged_child(args: &[&str]) -> anyhow::Result<()> {
     let status = sudo_payload_status(args).await?;
-    if status.success() {
-        return Ok(());
-    }
-    Err(describe_program_failure("Elevated command", status))
+    check_privileged_child_status(status)
 }
 
 /// Re-enter OMG so its root owner resolves, reviews and replays the DNF plan.

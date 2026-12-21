@@ -101,6 +101,16 @@ pub(super) fn ensure_ruby_runtime(version: &str) -> Result<String> {
     ensure_runtime_impl!("Ruby", version.trim_start_matches('v').to_string(), manager)
 }
 
+fn java_version_installed(installed: &[String], feature: &str) -> bool {
+    installed.iter().any(|installed_version| {
+        installed_version == feature
+            || crate::runtimes::java::java_feature_number(installed_version)
+                .ok()
+                .as_deref()
+                == Some(feature)
+    })
+}
+
 pub(super) fn ensure_java_runtime(version: &str) -> Result<String> {
     let manager = crate::runtimes::JavaManager::new();
     let feature = crate::runtimes::java::java_feature_number(version.trim())?;
@@ -108,13 +118,7 @@ pub(super) fn ensure_java_runtime(version: &str) -> Result<String> {
         .list_installed()
         .context("Failed to list installed Java versions")?;
 
-    if installed.iter().any(|installed_version| {
-        installed_version == &feature
-            || crate::runtimes::java::java_feature_number(installed_version)
-                .ok()
-                .as_deref()
-                == Some(feature.as_str())
-    }) {
+    if java_version_installed(&installed, &feature) {
         return Ok(feature);
     }
 
@@ -532,4 +536,120 @@ pub(super) fn ensure_js_package_manager(command: &mut Command) -> Result<()> {
         .with_context(|| format!("Missing {name}. Install it with omg tool install {name}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn run_async_works_outside_tokio_runtime() {
+        let value = run_async(async { Ok::<_, anyhow::Error>(42usize) }).expect("run_async sync");
+        assert_eq!(value, 42);
+    }
+
+    #[tokio::test]
+    async fn run_async_works_inside_tokio_runtime() {
+        let value = run_async(async { Ok::<_, anyhow::Error>(99usize) }).expect("run_async tokio");
+        assert_eq!(value, 99);
+    }
+
+    #[test]
+    fn ensure_runtimes_prompt_in_non_tty_when_version_missing() {
+        assert!(java_version_installed(&["21".to_string()], "21"));
+        assert!(java_version_installed(&["21.0".to_string()], "21"));
+        assert!(!java_version_installed(&["17".to_string()], "21"));
+
+        let go_err = ensure_go_runtime("99.99.99").expect_err("missing go must prompt");
+        assert!(
+            go_err
+                .to_string()
+                .contains("Interactive confirmation required")
+        );
+
+        let ruby_err = ensure_ruby_runtime("99.99.99").expect_err("missing ruby must prompt");
+        assert!(
+            ruby_err
+                .to_string()
+                .contains("Interactive confirmation required")
+        );
+
+        let java_err = ensure_java_runtime("99").expect_err("missing java must prompt");
+        assert!(
+            java_err
+                .to_string()
+                .contains("Interactive confirmation required")
+        );
+
+        let bun_err = ensure_bun_runtime("99.99.99").expect_err("missing bun must prompt");
+        assert!(
+            bun_err
+                .to_string()
+                .contains("Interactive confirmation required")
+        );
+    }
+
+    #[test]
+    fn same_executable_file_handles_missing_paths_and_runtime_version_handles_invalid() {
+        let dir = TempDir::new().expect("tempdir");
+        let existing = dir.path().join("bin");
+        let missing = dir.path().join("missing");
+        fs::write(&existing, b"x").expect("write existing");
+
+        assert!(!same_executable_file(&missing, &existing));
+        assert!(!same_executable_file(&existing, &missing));
+        assert!(!runtime_version_satisfies("not-a-semver", "1.0.0"));
+    }
+
+    #[test]
+    fn find_rust_toolchain_file_detects_toml_and_plain() {
+        let toml_dir = TempDir::new().expect("toml tempdir");
+        let toml_path = toml_dir.path().join("rust-toolchain.toml");
+        fs::write(&toml_path, "[toolchain]\nchannel = \"stable\"\n").expect("write toml");
+        assert_eq!(find_rust_toolchain_file(toml_dir.path()), Some(toml_path));
+
+        let plain_dir = TempDir::new().expect("plain tempdir");
+        let plain_path = plain_dir.path().join("rust-toolchain");
+        fs::write(&plain_path, "stable\n").expect("write plain");
+        assert_eq!(find_rust_toolchain_file(plain_dir.path()), Some(plain_path));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rustup_controls_system_rust_checks_hardlinked_proxies() {
+        temp_env::with_var("PATH", Some(""), || {
+            assert!(!rustup_controls_system_rust());
+        });
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = TempDir::new().expect("rustup tempdir");
+            let rustup = dir.path().join("rustup");
+            fs::write(&rustup, b"#!/bin/sh\n").expect("write rustup");
+            fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::hard_link(&rustup, dir.path().join("rustc")).expect("link rustc");
+            fs::hard_link(&rustup, dir.path().join("cargo")).expect("link cargo");
+            temp_env::with_var("PATH", Some(dir.path().as_os_str()), || {
+                assert!(rustup_controls_system_rust());
+            });
+        }
+    }
+
+    #[test]
+    fn resolve_program_from_path_handles_absolute_existing_and_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let existing = dir.path().join("tool");
+        fs::write(&existing, b"#!/bin/sh\n").expect("write tool");
+        let resolved =
+            resolve_program_from_path(existing.as_os_str(), None).expect("existing absolute");
+        assert_eq!(resolved, existing);
+
+        let missing = dir.path().join("missing-tool");
+        let err = resolve_program_from_path(missing.as_os_str(), None)
+            .expect_err("missing absolute must fail");
+        assert!(err.to_string().contains("is missing"));
+    }
 }

@@ -180,3 +180,13 @@ mod tests {
         assert!(local_reverse_deps(&handle, "not-installed").is_empty());
     }
 }
+
+#[cfg(test)]
+mod process_exit_tests {
+    use super::ProcessExit;
+
+    #[test]
+    fn process_exit_display_formats_status_code() {
+        assert_eq!(ProcessExit(42).to_string(), "process exited with status 42");
+    }
+}

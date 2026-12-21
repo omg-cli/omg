@@ -393,3 +393,28 @@ fn write_audit_marker(path: &Path) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
+
+#[cfg(test)]
+mod queue_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn queue_edge_cases_cover_parentless_paths_symlinks_and_marker_errors() {
+        assert!(recover_audit_logger(Path::new("")).is_err());
+        assert!(mark_audit_incomplete_at(Path::new("")).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        assert!(ensure_complete_collection(&blocker.join("incomplete")).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.jsonl");
+            let link = dir.path().join("link.jsonl");
+            std::fs::write(&target, b"").expect("write target");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(recover_audit_logger(&link).is_err());
+        }
+    }
+}

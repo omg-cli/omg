@@ -169,6 +169,23 @@ fn sanitize_remote_error_body(body: &str) -> String {
 }
 
 pub async fn share(description: String, public: bool) -> Result<()> {
+    share_with_api_base(
+        description,
+        public,
+        "https://api.github.com",
+        Path::new("omg.lock"),
+        None,
+    )
+    .await
+}
+
+async fn share_with_api_base(
+    description: String,
+    public: bool,
+    api_base: &str,
+    lock_path: &Path,
+    token_override: Option<&str>,
+) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
     // SECURITY: Validate description
@@ -176,16 +193,20 @@ pub async fn share(description: String, public: bool) -> Result<()> {
         return execute_cmd(Cmd::error("Description too long (max 1000 characters)"));
     }
 
-    if !std::path::Path::new("omg.lock").exists() {
+    if !lock_path.exists() {
         return execute_cmd(Components::error_with_suggestion(
             "No omg.lock file found",
             "Run 'omg env capture' to create an environment lockfile",
         ));
     }
 
-    let token =
-        std::env::var("GITHUB_TOKEN").context("GITHUB_TOKEN environment variable not set")?;
-    let content = crate::core::env::fingerprint::read_lockfile(Path::new("omg.lock"))
+    let token = match token_override {
+        Some(t) => t.to_string(),
+        None => {
+            std::env::var("GITHUB_TOKEN").context("GITHUB_TOKEN environment variable not set")?
+        }
+    };
+    let content = crate::core::env::fingerprint::read_lockfile(lock_path)
         .context("Failed to read omg.lock for sharing")?;
 
     let mut files = HashMap::new();
@@ -202,7 +223,7 @@ pub async fn share(description: String, public: bool) -> Result<()> {
     let client = shared_client();
 
     let response = client
-        .post("https://api.github.com/gists")
+        .post(format!("{api_base}/gists"))
         .header("Authorization", format!("token {token}"))
         .json(&gist)
         .send()
@@ -310,15 +331,7 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
         content
     } else {
         validate_gist_raw_url(&file.raw_url, api_base)?;
-        let raw_response = if api_base == "https://api.github.com" {
-            crate::core::http::fetch_public_download(
-                &file.raw_url,
-                concat!("omg/", env!("CARGO_PKG_VERSION")),
-            )
-            .await?
-        } else {
-            client.get(&file.raw_url).send().await?
-        };
+        let raw_response = fetch_gist_raw_response(client, &file.raw_url, api_base).await?;
         validate_gist_raw_url(raw_response.url().as_str(), api_base)?;
         raw_response.error_for_status()?.bounded_text().await?
     };
@@ -329,6 +342,22 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
     crate::core::safe_ops::atomic_write_file_sync(root.join("omg.lock"), content)
         .context("Failed to write omg.lock from Gist")?;
     Ok(())
+}
+
+async fn fetch_gist_raw_response(
+    client: &reqwest::Client,
+    raw_url: &str,
+    api_base: &str,
+) -> Result<reqwest::Response> {
+    if api_base == "https://api.github.com" {
+        crate::core::http::fetch_public_download(
+            raw_url,
+            concat!("omg/", env!("CARGO_PKG_VERSION")),
+        )
+        .await
+    } else {
+        Ok(client.get(raw_url).send().await?)
+    }
 }
 
 /// Ensure Gist raw lockfile downloads stay on `https://gist.githubusercontent.com`
@@ -875,7 +904,6 @@ mod tests {
             "http://{}/evil.lock",
             other_listener.local_addr().expect("other address")
         );
-        let raw_content = lockfile_with_package("evil-package");
         let metadata = serde_json::json!({
             "html_url": "https://gist.github.com/0123abcdef",
             "files": {"omg.lock": {
@@ -887,18 +915,12 @@ mod tests {
         .to_string();
 
         let other_server = tokio::spawn(async move {
-            if let Ok(Ok((mut stream, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), other_listener.accept())
-                    .await
-            {
-                let mut req = [0_u8; 4096];
-                let _ = stream.read(&mut req).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_content}",
-                    raw_content.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
+            let timed_out = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                other_listener.accept(),
+            )
+            .await;
+            assert!(timed_out.is_err(), "redirect target must not be contacted");
         });
 
         let api_server = tokio::spawn(async move {
@@ -941,5 +963,61 @@ mod tests {
         assert!(!workspace.path().join("omg.lock").exists());
         let _ = api_server.await;
         let _ = other_server.await;
+    }
+
+    #[tokio::test]
+    async fn share_rejects_oversized_description_and_sanitizes_gist_url() {
+        let too_long = "a".repeat(1001);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let lock = dir.path().join("omg.lock");
+        let err = super::share_with_api_base(too_long, false, "http://127.0.0.1:1", &lock, None)
+            .await
+            .expect_err("oversized description must fail");
+        assert!(err.to_string().contains("Description too long"));
+
+        std::fs::write(&lock, lockfile_with_package("git")).expect("write lock");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind gist share fixture");
+        let api_base = format!("http://{}", listener.local_addr().expect("addr"));
+        let body = serde_json::json!({
+            "html_url": "https://gist.github.com/alice/0123abcdef\x1b[31m",
+            "files": {}
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept share");
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await.expect("read share");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(resp.as_bytes())
+                .await
+                .expect("write share");
+        });
+        super::share_with_api_base(
+            "demo".to_string(),
+            false,
+            &api_base,
+            &lock,
+            Some("fixture-token"),
+        )
+        .await
+        .expect("share against loopback fixture must succeed");
+        server.await.expect("share server");
+
+        let client = crate::core::http::shared_client();
+        assert!(
+            super::fetch_gist_raw_response(
+                client,
+                "http://127.0.0.1:1/raw",
+                "https://api.github.com",
+            )
+            .await
+            .is_err()
+        );
     }
 }

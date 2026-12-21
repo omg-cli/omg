@@ -631,7 +631,7 @@ mod tests {
         if crate::core::testing::run_isolated_test(NAME) {
             return Ok(());
         }
-        crate::runtimes::common::detach_test_session()?;
+        crate::runtimes::common::detach_test_session();
         for fault in [
             "not-found",
             "version-mismatch",
@@ -820,6 +820,35 @@ mod tests {
         assert!(!is_go_proxy_not_found(&anyhow::anyhow!(
             "commit dead404beef failed with 500 Internal Server Error"
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_owner_verifies_listed_main_and_dependency_directories() -> Result<()> {
+        use crate::runtimes::tool_artifacts::tests as fixtures;
+        let script = fixtures::GO.replace(
+            r#"'list -mod=readonly') printf '{"Path":"example.com/tool","Main":true}\n{"Path":"example.com/dependency","Version":"v2.3.4"}' ;;"#,
+            r#"'list -mod=readonly') printf '{"Path":"example.com/tool","Main":true,"Dir":"%s"}\n{"Path":"example.com/dependency","Version":"v2.3.4","Dir":"%s/dependency"}' "$PWD" "$GOMODCACHE" ;;"#,
+        );
+        let (owner, data, stage) = fixtures::fixture("go", "go", &script)?;
+        fixtures::go_source(&data, "root", "example.com/tool", "v1.2.3")?;
+        fixtures::go_source(&data, "dependency", "example.com/dependency", "v2.3.4")?;
+        let destination = fixtures::previous(owner.path(), "go")?;
+        let source = Arc::new(fixtures::TransitiveFinding {
+            no_findings: true,
+            ..Default::default()
+        });
+        let capability = install_reviewed(
+            "example.com/tool@v1.2.3",
+            &stage,
+            &destination,
+            &owner.path().join("tools"),
+            source,
+            &crate::runtimes::security::RuntimeSecurity::fixture(),
+        )?;
+        capability.verify(&stage)?;
+        assert!(data.join("MATERIALIZED").is_dir());
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -539,3 +539,75 @@ mod tests;
 
 #[cfg(test)]
 mod wave3_tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[cfg(unix)]
+    struct CwdGuard(std::path::PathBuf);
+    #[cfg(unix)]
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn run_task_advanced_covers_manager_passthrough_and_native_mise_task() {
+        let original = std::env::current_dir().expect("cwd");
+        let _guard = CwdGuard(original);
+
+        let empty = TempDir::new().expect("empty tempdir");
+        std::env::set_current_dir(empty.path()).expect("chdir empty");
+        temp_env::with_var("PATH", Some(""), || {
+            let err = run_task_advanced("yarn", &["install".to_string()], None, false)
+                .expect_err("missing yarn must fail");
+            assert!(err.to_string().contains("yarn"));
+        });
+
+        let mise_dir = TempDir::new().expect("mise tempdir");
+        fs::write(
+            mise_dir.path().join("mise.toml"),
+            "[tasks.child]\nrun = \"true\"\n[tasks.parent]\ndepends = [\"child\"]\n",
+        )
+        .expect("write mise.toml");
+        std::env::set_current_dir(mise_dir.path()).expect("chdir mise");
+        run_task_advanced("parent", &[], None, false).expect("native mise task succeeds");
+    }
+
+    #[test]
+    fn execute_process_in_rejects_missing_working_dir_and_checks_rust_toolchain() {
+        let root = TempDir::new().expect("tempdir");
+        let missing = root.path().join("does-not-exist");
+        let err = execute_process_in("true", &[], &[], None, root.path(), &missing, root.path())
+            .expect_err("missing working dir must fail");
+        assert!(err.to_string().contains("Task directory does not exist"));
+
+        fs::write(
+            root.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.99.99\"\n",
+        )
+        .expect("write rust-toolchain.toml");
+        temp_env::with_var("PATH", Some(""), || {
+            let err = execute_process_in(
+                "true",
+                &[],
+                &[],
+                None,
+                root.path(),
+                root.path(),
+                root.path(),
+            )
+            .expect_err("missing rust toolchain must prompt in non-TTY");
+            assert!(
+                err.to_string()
+                    .contains("Interactive confirmation required")
+            );
+        });
+    }
+}

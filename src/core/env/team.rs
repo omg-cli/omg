@@ -1359,4 +1359,48 @@ mod tests {
 
         assert!(error.to_string().contains("Unsupported team remote URL"));
     }
+
+    #[test]
+    fn sync_keep_preserves_other_members_when_lock_hash_is_unchanged() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut workspace = TeamWorkspace::new(directory.path()).expect("create workspace");
+        workspace
+            .init("fixture-team", "Fixture")
+            .expect("init workspace");
+        let mut state = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: String::new(),
+        };
+        state.hash = state.calculate_hash();
+        state
+            .save(directory.path().join("omg.lock"))
+            .expect("save lock");
+        let mut status = workspace
+            .persist_status(&state, LockUpdate::Keep)
+            .expect("initial persist");
+        status.members.push(TeamMember {
+            id: "remote-member".to_owned(),
+            name: "remote".to_owned(),
+            env_hash: "other-hash".to_owned(),
+            last_sync: 1,
+            in_sync: true,
+            drift_summary: Some("preserved".to_owned()),
+        });
+        let status_json = serde_json::to_vec_pretty(&status).expect("serialize status");
+        crate::core::safe_ops::atomic_write_file_sync(workspace.status_path(), status_json)
+            .expect("write status with remote member");
+
+        let updated = workspace
+            .persist_status(&state, LockUpdate::Keep)
+            .expect("persist keep");
+        let remote = updated
+            .members
+            .iter()
+            .find(|m| m.id == "remote-member")
+            .expect("remote member kept");
+        assert_eq!(remote.drift_summary.as_deref(), Some("preserved"));
+    }
 }

@@ -555,6 +555,18 @@ mod tests {
             ("utf8", "200 OK", vec![255], 1),
             ("body", "200 OK", b"partial".to_vec(), 100),
             (
+                "oversized",
+                "200 OK",
+                vec![b'a'; MAX_CHECKSUM_SIDECAR_BYTES + 1],
+                MAX_CHECKSUM_SIDECAR_BYTES + 1,
+            ),
+            (
+                "missing",
+                "200 OK",
+                format!("{valid_digest}  other.zip\n").into_bytes(),
+                76,
+            ),
+            (
                 "valid",
                 "200 OK",
                 format!("{valid_digest}  deno.zip\n").into_bytes(),
@@ -725,6 +737,32 @@ mod tests {
             crate::runtimes::common::resolve_partial_version(&names, "3"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_requested_version_fetches_github_releases_for_partial_requests() -> Result<()>
+    {
+        let body = serde_json::to_vec(&serde_json::json!([
+            {"tag_name": "v2.2.0-rc.1", "prerelease": true, "assets": []},
+            {"tag_name": "v2.1.7", "prerelease": false, "assets": []},
+            {"tag_name": "v2.1.4", "prerelease": false, "assets": []}
+        ]))?;
+        let path = "/repos/denoland/deno/releases?per_page=30&page=1";
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(path.into(), body.clone()), (path.into(), body)],
+        )
+        .await?;
+        let versions = tempfile::tempdir()?;
+        let manager = DenoManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+        assert_eq!(manager.resolve_requested_version("2.1").await?, "2.1.7");
+        assert!(manager.resolve_requested_version("9.9").await.is_err());
+        assert_eq!(fixture.finish().await?.len(), 2);
+        Ok(())
     }
 
     #[test]

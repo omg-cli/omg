@@ -272,4 +272,21 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn decode_handles_bzip2_streams() {
+        use std::io::Write as _;
+
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(b"bzip2 payload").expect("write bzip2");
+        let compressed = encoder.finish().expect("finish bzip2");
+
+        let file = tempfile::NamedTempFile::new().expect("temp bzip2 file");
+        std::fs::write(file.path(), compressed).expect("write compressed bzip2");
+
+        let mut reader = decode(file.reopen().expect("reopen"), 1024).expect("decode bzip2");
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).expect("read bzip2");
+        assert_eq!(output, b"bzip2 payload");
+    }
 }

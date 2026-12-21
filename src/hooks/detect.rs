@@ -454,4 +454,22 @@ mod ancestor_trust_tests {
             "must not inherit mise.toml from 0o1777 parent"
         );
     }
+
+    #[test]
+    fn empty_rust_toolchain_channel_fails_and_hook_warns_on_bad_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(
+            dir.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"   \"\n",
+        )
+        .expect("write empty rust channel");
+        assert!(detect_versions(dir.path()).is_err());
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        let pins =
+            tracing::subscriber::with_default(subscriber, || detect_versions_for_hook(dir.path()));
+        assert!(pins.is_empty());
+    }
 }

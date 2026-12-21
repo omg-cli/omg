@@ -33,7 +33,7 @@ pub(super) const ALLOW_UNVERIFIED_PROVENANCE_ENV: &str =
 /// PATH could ship an impostor `gh` whose only job is to approve a tampered
 /// archive. Only well-known absolute install locations are consulted.
 #[cfg(unix)]
-const GH_CANDIDATES: &[&str] = &[
+pub(super) const GH_CANDIDATES: &[&str] = &[
     "/usr/bin/gh",
     "/usr/local/bin/gh",
     "/opt/homebrew/bin/gh",
@@ -41,7 +41,7 @@ const GH_CANDIDATES: &[&str] = &[
 ];
 
 #[cfg(not(unix))]
-const GH_CANDIDATES: &[&str] = &[];
+pub(super) const GH_CANDIDATES: &[&str] = &[];
 
 pub(super) fn attestation_repository(tag: &str) -> Result<&'static str> {
     let version = Version::parse(tag.strip_prefix('v').context("Invalid release tag")?)?;
@@ -141,6 +141,7 @@ pub(super) fn trusted_attestation_helper(path: &Path) -> Option<PathBuf> {
 /// Returns `Ok(true)` when the attestation verified, `Ok(false)` when no
 /// attestation-capable tool (`gh`) is installed locally, and an error when an
 /// attestation tool IS present but rejects the archive (fail closed).
+#[cfg(test)]
 pub(super) async fn verify_attestation(archive_path: &Path, tag: &str) -> Result<bool> {
     verify_attestation_with_candidates(archive_path, tag, GH_CANDIDATES, ATTESTATION_TIMEOUT).await
 }
@@ -378,5 +379,56 @@ mod tests {
         assert!(is_trusted_helper_owner(false, 0, 1000));
         assert!(is_trusted_helper_owner(false, 1000, 1000));
         assert!(!is_trusted_helper_owner(false, 65534, 1000));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn refuse_unverified_provenance_honors_env_opt_in() {
+        temp_env::with_var(ALLOW_UNVERIFIED_PROVENANCE_ENV, None::<&str>, || {
+            assert!(refuse_unverified_provenance().is_err());
+        });
+        temp_env::with_var(ALLOW_UNVERIFIED_PROVENANCE_ENV, Some("1"), || {
+            refuse_unverified_provenance().expect("explicit opt-in allows unverified provenance");
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn verify_attestation_succeeds_in_quiet_and_normal_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("archive.tar.gz");
+        std::fs::write(&archive, b"archive").expect("write archive");
+        let fake_gh = dir.path().join("gh");
+        std::fs::write(&fake_gh, b"#!/bin/sh\nexit 0\n").expect("write fake gh");
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake gh");
+        let gh_path = fake_gh.to_str().expect("utf8 path");
+
+        crate::cli::modern_ui::configure_output(0, true);
+        assert!(
+            verify_attestation_with_candidates(
+                &archive,
+                "v0.2.0",
+                &[gh_path],
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("quiet attestation verify")
+        );
+
+        crate::cli::modern_ui::configure_output(0, false);
+        assert!(
+            verify_attestation_with_candidates(
+                &archive,
+                "v0.2.0",
+                &[gh_path],
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("normal attestation verify")
+        );
     }
 }

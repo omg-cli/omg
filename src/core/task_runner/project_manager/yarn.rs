@@ -323,4 +323,82 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn yarn_format_configuration_and_plan_cover_classic_modern_and_rc_guards() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let root = sandbox.path().join("project");
+        let home = sandbox.path().join("home");
+        std::fs::create_dir_all(&root).expect("project dir");
+        std::fs::create_dir_all(&home).expect("home dir");
+
+        // No manifest and no yarn.lock fails closed.
+        assert!(format(&root).is_err());
+
+        // Classic and Modern detected from yarn.lock.
+        std::fs::write(root.join("yarn.lock"), "# yarn lockfile v1\r\n").expect("classic lock");
+        assert!(format(&root).expect("classic") == Format::Classic);
+        std::fs::write(root.join("yarn.lock"), "__metadata:\n  version: 8\n").expect("modern lock");
+        assert!(format(&root).expect("modern") == Format::Modern);
+
+        // Classic and Modern detected from packageManager pin (with optional +sha suffix).
+        std::fs::write(
+            root.join("package.json"),
+            br#"{"name":"demo","packageManager":"yarn@1.22.22"}"#,
+        )
+        .expect("classic pin");
+        assert!(format(&root).expect("classic pin") == Format::Classic);
+        std::fs::write(
+            root.join("package.json"),
+            br#"{"name":"demo","packageManager":"yarn@4.5.0+sha256.deadbeef"}"#,
+        )
+        .expect("modern pin");
+        assert!(format(&root).expect("modern pin") == Format::Modern);
+
+        // Classic upgrade, unsupported verb, and add-only flag on install.
+        let classic_up = build_plan(
+            &[
+                "upgrade".to_owned(),
+                "--latest".to_owned(),
+                "lodash".to_owned(),
+            ],
+            Format::Classic,
+        )
+        .expect("classic upgrade");
+        assert!(classic_up.resolve.is_some());
+        assert!(build_plan(&["dlx".to_owned()], Format::Modern).is_err());
+        assert!(build_plan(&["install".to_owned(), "--dev".to_owned()], Format::Modern).is_err());
+
+        // Configuration checks + full plan() entry point.
+        std::fs::write(
+            root.join(".yarnrc.yml"),
+            "# comment\n\nnodeLinker: node-modules\nenableGlobalCache: true\nenableTelemetry: false\n",
+        )
+        .expect("valid yarnrc");
+        temp_env::with_vars([("HOME", Some(home.as_os_str()))], || {
+            let planned = plan(&["install".to_owned()], &root).expect("clean yarn plan");
+            assert!(planned.resolve.is_some());
+            assert!(planned.activate.is_some());
+
+            std::fs::write(
+                root.join(".yarnrc.yml"),
+                "nodeLinker: pnp\nenableGlobalCache: false\nenableTelemetry: true\n",
+            )
+            .expect("pnp yarnrc");
+            check_configuration(&root).expect("pnp yarnrc valid");
+
+            std::fs::write(root.join(".yarnrc.yml"), "nodeLinker: pnpm\n").expect("pnpm linker");
+            check_configuration(&root).expect("pnpm linker valid");
+
+            std::fs::write(root.join(".yarnrc.yml"), "unsafeHttpWhitelist: []\n")
+                .expect("bad yarnrc");
+            assert!(check_configuration(&root).is_err());
+            std::fs::remove_file(root.join(".yarnrc.yml")).expect("rm yarnrc");
+
+            std::fs::write(root.join(".env.yarn"), "FOO=1\n").expect("env yarn");
+            assert!(check_configuration(&root).is_err());
+            std::fs::remove_file(root.join(".env.yarn")).expect("rm env yarn");
+        });
+    }
 }

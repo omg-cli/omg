@@ -273,15 +273,22 @@ pub async fn prefetch_vcs_sources(sources: &[VcsSource], srcdest: &Path) -> VcsP
 /// Symlinks are deliberately not followed: an SRCDEST entry planted as a
 /// symlink must never be treated as a valid cache.
 async fn is_populated_directory(path: &Path) -> bool {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_dir() => match tokio::fs::read_dir(path).await {
-            Ok(mut entries) => entries
-                .next_entry()
-                .await
-                .is_ok_and(|entry| entry.is_some()),
-            Err(_) => false,
-        },
-        _ => false,
+    let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    has_directory_entries(path).await
+}
+
+async fn has_directory_entries(path: &Path) -> bool {
+    match tokio::fs::read_dir(path).await {
+        Ok(mut entries) => entries
+            .next_entry()
+            .await
+            .is_ok_and(|entry| entry.is_some()),
+        Err(_) => false,
     }
 }
 
@@ -1674,5 +1681,37 @@ mod public_source_tests {
         let summary = prefetch_vcs_sources(&sources, &srcdest).await;
         assert_eq!(summary.needs_network.len(), 3, "{summary:?}");
         assert!(summary.prefetched.is_empty(), "{summary:?}");
+    }
+
+    #[tokio::test]
+    async fn is_populated_directory_and_has_directory_entries_handle_non_directories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("missing");
+        assert!(!is_populated_directory(&missing).await);
+
+        let regular = temp.path().join("file");
+        std::fs::write(&regular, b"x").expect("write regular file");
+        assert!(!is_populated_directory(&regular).await);
+        // read_dir on a regular file returns ENOTDIR under both root and non-root.
+        assert!(!has_directory_entries(&regular).await);
+
+        let empty = temp.path().join("empty");
+        std::fs::create_dir(&empty).expect("create empty dir");
+        assert!(!is_populated_directory(&empty).await);
+
+        let populated = temp.path().join("populated");
+        std::fs::create_dir(&populated).expect("create populated dir");
+        std::fs::write(populated.join("entry"), b"x").expect("write entry");
+        assert!(is_populated_directory(&populated).await);
+    }
+
+    #[tokio::test]
+    async fn mirror_git_repository_rejects_non_https_urls() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let destination = temp.path().join("repo.git");
+        let error = mirror_git_repository("http://example.com/repo.git", &destination)
+            .await
+            .expect_err("non-HTTPS URL must be refused");
+        assert!(error.to_string().contains("public HTTPS URL"), "{error:#}");
     }
 }

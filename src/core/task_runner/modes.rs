@@ -55,15 +55,23 @@ pub(super) fn should_rerun(project_root: &Path, event: &notify::Event) -> bool {
 ///
 /// Synchronous and blocking by design: the process lives in the watch loop.
 pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
-    use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
-    use std::sync::mpsc::sync_channel;
-
     // Fail fast on invalid task names instead of watching forever for a task
     // that can never pass validation.
     validate_task_name(task_name)?;
-
     let current_dir = std::env::current_dir()?;
-    let watch_root = current_dir.clone();
+    run_task_watch_in(task_name, extra_args, &current_dir, true)
+}
+
+fn run_task_watch_in(
+    task_name: &str,
+    extra_args: &[String],
+    current_dir: &Path,
+    keep_watching: bool,
+) -> Result<()> {
+    use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+    use std::sync::mpsc::sync_channel;
+
+    let watch_root = current_dir.to_path_buf();
 
     println!(
         "{} Watch mode: {} (Ctrl+C to stop)\n",
@@ -108,7 +116,7 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
     }
     if !watched_any {
         watcher
-            .watch(&current_dir, RecursiveMode::Recursive)
+            .watch(current_dir, RecursiveMode::Recursive)
             .map_err(|error| {
                 anyhow::anyhow!("Failed to watch {}: {error}", current_dir.display())
             })?;
@@ -119,6 +127,10 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
         eprintln!("{} Task failed: {error}", style::caution("!"));
     }
     println!("  {} Watching for changes...\n", style::dim("→"));
+
+    if !keep_watching {
+        drop(watcher);
+    }
 
     process_watch_events(&rx, Duration::from_millis(300), || {
         rerun_task_in_watch(task_name, extra_args);
@@ -234,5 +246,38 @@ pub async fn run_tasks_parallel(tasks_str: &str, extra_args: &[String]) -> Resul
         Ok(())
     } else {
         anyhow::bail!("Some tasks failed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn watch_setup_covers_source_subdir_root_fallback_and_rerun() {
+        let root_only = TempDir::new().expect("root tempdir");
+        run_task_watch_in("omg-missing-watch-task", &[], root_only.path(), false)
+            .expect("watch setup with root fallback");
+
+        let with_src = TempDir::new().expect("src tempdir");
+        std::fs::create_dir(with_src.path().join("src")).expect("create src");
+        run_task_watch_in("omg-missing-watch-task", &[], with_src.path(), false)
+            .expect("watch setup with src dir");
+
+        rerun_task_in_watch("omg-missing-watch-task", &[]);
+    }
+
+    #[tokio::test]
+    async fn run_tasks_parallel_covers_single_task_and_multi_task_failure() {
+        let single_err = run_tasks_parallel("omg-missing-single-task", &[])
+            .await
+            .expect_err("single missing task must fail");
+        assert!(!single_err.to_string().is_empty());
+
+        let multi_err = run_tasks_parallel("omg-missing-task-a,omg-missing-task-b", &[])
+            .await
+            .expect_err("multiple missing tasks must fail");
+        assert!(multi_err.to_string().contains("Some tasks failed"));
     }
 }

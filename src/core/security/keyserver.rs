@@ -833,4 +833,26 @@ mod tests {
             .expect_err("insecure url");
         assert!(!err.to_string().contains('\x1b'));
     }
+
+    #[tokio::test]
+    async fn validate_fetched_cert_rejects_key_mismatch_and_fetch_rejects_bad_inputs() {
+        use sequoia_openpgp::cert::prelude::CertBuilder;
+
+        let (cert, _) = CertBuilder::general_purpose(Some("mismatch@example.invalid"))
+            .generate()
+            .expect("generate cert");
+        let public_cert = cert.strip_secret_key_material();
+        let other_handle = test_key_handle();
+        let fp = public_cert.fingerprint().to_hex();
+        let err = validate_fetched_cert(&public_cert, &other_handle, &fp)
+            .expect_err("mismatched handle must fail");
+        assert!(!err.to_string().is_empty());
+
+        assert!(
+            fetch_key_from("not-a-key-id", "hkps://keys.openpgp.org")
+                .await
+                .is_err()
+        );
+        assert!(fetch_key_from(&fp, "http://127.0.0.1:1").await.is_err());
+    }
 }

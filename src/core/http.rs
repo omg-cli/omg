@@ -159,6 +159,16 @@ impl std::fmt::Display for DownloadTimeoutError {
 
 impl std::error::Error for DownloadTimeoutError {}
 
+fn is_retryable_download_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        source
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(is_retryable_error)
+            || source.is::<DownloadTimeoutError>()
+            || source.is::<tokio::time::error::Elapsed>()
+    })
+}
+
 /// Revalidate public metadata through the same pinned-DNS download boundary.
 pub(crate) async fn fetch_public_download_fresh(
     raw: &str,
@@ -169,13 +179,7 @@ pub(crate) async fn fetch_public_download_fresh(
         || fetch_public_download_with_options(raw, user_agent, total_timeout, None, false, true);
     let result = request().await;
     let retry = match &result {
-        Err(error) => error.chain().any(|source| {
-            source
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(is_retryable_error)
-                || source.is::<DownloadTimeoutError>()
-                || source.is::<tokio::time::error::Elapsed>()
-        }),
+        Err(error) => is_retryable_download_error(error),
         Ok(response) => is_retryable_status(response.status()),
     };
     if !retry {
@@ -740,6 +744,20 @@ mod tests {
             inner: None,
         };
         assert!(!error_chain_has_refused_http2_stream(&reset));
+    }
+
+    #[tokio::test]
+    async fn retryable_download_errors_cover_timeout_and_elapsed() {
+        let download_timeout = anyhow::Error::new(DownloadTimeoutError);
+        assert!(is_retryable_download_error(&download_timeout));
+
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("zero timeout elapses");
+        assert!(is_retryable_download_error(&anyhow::Error::new(elapsed)));
+        assert!(!is_retryable_download_error(&anyhow::anyhow!(
+            "non-retryable"
+        )));
     }
 
     #[test]

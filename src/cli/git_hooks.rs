@@ -553,4 +553,12 @@ mod tests {
             assert!(!hook.contains("omg env sync"));
         }
     }
+
+    #[test]
+    fn run_hook_rejects_unknown_hook_and_lists_managed_hooks() {
+        let err = run_hook("not-a-managed-hook").expect_err("unknown hook must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown hook 'not-a-managed-hook'"));
+        assert!(msg.contains("pre-commit"));
+    }
 }

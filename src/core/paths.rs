@@ -1247,6 +1247,15 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn pacman_db_dir_honors_test_override() {
+        set_test_overrides(None, Some(PathBuf::from("/srv/override-db")));
+        let resolved = pacman_db_dir();
+        reset_test_overrides();
+        assert_eq!(resolved, PathBuf::from("/srv/override-db"));
+    }
+
+    #[test]
     fn pacman_db_dir_defaults_under_the_root() {
         if crate::core::testing::run_isolated_test(
             "core::paths::tests::pacman_db_dir_defaults_under_the_root",

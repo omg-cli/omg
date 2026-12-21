@@ -769,11 +769,54 @@ packages:
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      pkg:\n        specifier: ^1.0.0\n        version: git:github.com/org/repo\n"
                 .as_slice(),
         ] {
-            assert!(
-                parse(bad, true).incomplete,
-                "expected incomplete for: {}",
-                String::from_utf8_lossy(bad)
-            );
+            assert!(parse(bad, true).incomplete);
+        }
+    }
+
+    #[test]
+    fn pnpm_covers_resolution_coordinate_importer_and_malformed_branches() {
+        // Non-UTF-8 input fails closed.
+        assert!(parse(&[0xff], true).incomplete);
+
+        // Double-quoted scalar, comments, blank lines, v6 slash key, root '.' workspace specifier.
+        let workspaces =
+            BTreeMap::from([("packages/shared".to_owned(), "@repo/shared".to_owned())]);
+        let v6_slash = b"# comment\n\nlockfileVersion: \"6.0\"\nimporters:\n  .:\n    dependencies:\n      '@repo/shared':\n        specifier: workspace:^1.0.0\n        version: link:packages/shared\n      other:\n        specifier: ^1.0.0\n        version: 1.0.0\n  empty-imp: {}\n  empty-deps:\n    dependencies: {}\npackages:\n  /pkg/1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    dev: true\n";
+        let v6_parsed = parse_with_workspaces(v6_slash, true, &workspaces);
+        assert!(!v6_parsed.incomplete);
+        assert!(
+            v6_parsed
+                .coordinates
+                .contains(&("pkg".into(), "1.0.0".into()))
+        );
+
+        // Malformed package resolutions, coordinates, tabs, duplicates, and importer edge cases.
+        for bad in [
+            b"lockfileVersion: '99.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  badkey:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {directory: packages/a}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: not-flow\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {badfield}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n\tresolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n".as_slice(),
+            b"lockfileVersion: '9.0'\ngarbage-top-level\n".as_slice(),
+            b"lockfileVersion: '9.0'\noverrides: {}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0: {}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    patched: true\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    engines: {node: '>=18'}\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution:\n      badline\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution:\n        too-deep: 1\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    dependencies:\n      foo: link:../bar\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    custom: {a: b}\n      nested: link:../x\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a: {specifier: ^1}\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: link:packages/shared\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        specifier: ^2.0.0\n        version: 1.0.0\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0\n        version: 2.0.0\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        badline\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0\n          deep: link:../x\n".as_slice(),
+            b"lockfileVersion: '9.0'\nsnapshots:\n  a@1.0.0: {a: b}\n".as_slice(),
+        ] {
+            assert!(parse_with_workspaces(bad, true, &workspaces).incomplete);
         }
     }
 }

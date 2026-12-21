@@ -468,11 +468,12 @@ impl ErlangManager {
             super::security::record_download("erlang", version, &version_dir, download_path, url)?;
         // Preserve the user's directory name while querying the publisher's exact OTP release.
         if published != version {
+            let release = format!("OTP-{published}");
             super::security::record_exact_release(
                 &version_dir,
                 published,
-                &format!("OTP-{published}"),
-                std::collections::BTreeMap::new(),
+                &release,
+                BTreeMap::new(),
             )?;
         }
         let staging = begin_staged_install(&self.versions_dir)?;
@@ -526,16 +527,14 @@ impl ErlangManager {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
         let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
-        super::common::require_internal_runtime_binary(
-            &self.versions_dir.join(&version),
-            Path::new("bin/erl"),
-        )?;
+        let version_dir = self.versions_dir.join(&version);
+        super::common::require_internal_runtime_binary(&version_dir, Path::new("bin/erl"))?;
         let admission = self.security.installed(
             "erlang",
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
+        admission.verify(&version_dir)?;
         activate_version_with_linked_binary_with_lease(
             &self.versions_dir,
             &version,
@@ -777,11 +776,8 @@ mod tests {
         fixture.assert_previous();
         manager.use_version(version)?;
         assert_eq!(manager.current_version().as_deref(), Some(version));
-        let admission = manager.security.installed(
-            "erlang",
-            &path,
-            super::super::security::ReviewMode::FreshAttended,
-        )?;
+        let mode = super::super::security::ReviewMode::FreshAttended;
+        let admission = manager.security.installed("erlang", &path, mode)?;
         let context: serde_json::Value = serde_json::from_str(&admission.identity_context()?)?;
         assert_eq!(context[0]["version"], "27.0");
         assert_eq!(
@@ -1178,5 +1174,81 @@ mod tests {
         fixture.corrupt_identity("27.0.0");
         assert!(manager.use_version("27.0.0").is_err());
         fixture.assert_previous();
+    }
+
+    #[test]
+    fn parse_builds_txt_handles_duplicate_and_conflicting_checksums() -> Result<()> {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let commit = "1".repeat(40);
+        let dup_same = format!(
+            "OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_a}\n\
+             OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_a}\n"
+        );
+        let parsed = parse_builds_txt(&dup_same)?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].version, "27.0");
+
+        let dup_conflict = format!(
+            "OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_a}\n\
+             OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_b}\n"
+        );
+        assert!(parse_builds_txt(&dup_conflict).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn list_available_and_install_resolution_via_builds_index() -> Result<()> {
+        let sha = "a".repeat(64);
+        let commit = "1".repeat(40);
+        let body = format!(
+            "OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha}\n\
+             OTP-26.2 {commit} 2025-05-01T00:00:00Z {sha}\n"
+        )
+        .into_bytes();
+        let index = reqwest::Url::parse(&index_url()?)?;
+        let path = index.path().to_owned();
+        let fixture = super::super::test_https::HttpsFixture::new(
+            index.host_str().expect("index host"),
+            vec![
+                (path.clone(), body.clone()),
+                (path.clone(), body.clone()),
+                (path.clone(), body.clone()),
+                (path, body),
+            ],
+        )
+        .await?;
+        let versions = tempfile::tempdir()?;
+        for ver in ["27.0", "26.2"] {
+            let dir = versions.path().join(ver);
+            fs::create_dir_all(dir.join("bin"))?;
+            fs::write(dir.join("bin/erl"), b"#!/bin/sh\nexit 0\n")?;
+            super::super::security::fixture_bind_candidate("erlang", ver, &dir, &dir)?;
+        }
+        let manager = ErlangManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+
+        let listed = manager.list_available().await?;
+        assert_eq!(listed[0].version, "27.0");
+        assert_eq!(listed[1].version, "26.2");
+
+        manager.install("latest").await?;
+        assert_eq!(manager.current_version().as_deref(), Some("27.0"));
+
+        manager.install("26").await?;
+        assert_eq!(manager.current_version().as_deref(), Some("26.2"));
+
+        let missing = manager
+            .install("25")
+            .await
+            .expect_err("unmatched partial version must fail after cached lookup");
+        assert!(format!("{missing:#}").contains("not found for Erlang/OTP"));
+
+        assert_eq!(fixture.finish().await?.len(), 4);
+        Ok(())
     }
 }

@@ -642,3 +642,137 @@ pub fn detect_tasks() -> Result<Vec<Task>> {
     let detector = TaskDetector::new(std::env::current_dir()?)?;
     detector.detect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn ecosystem_display_priority_and_aliases_cover_all_variants() {
+        assert_eq!(Ecosystem::Bun.to_string(), "Bun");
+        assert_eq!(Ecosystem::Ruby.to_string(), "Ruby");
+        assert_eq!(Ecosystem::Go.priority(), 75);
+        assert_eq!(Ecosystem::Ruby.priority(), 70);
+        assert_eq!(Ecosystem::Java.priority(), 60);
+        assert_eq!(Ecosystem::Php.priority(), 50);
+        assert_eq!(Ecosystem::Mise.priority(), 45);
+        assert!(Ecosystem::Ruby.matches("rb"));
+        assert!(Ecosystem::Ruby.matches("rake"));
+    }
+
+    #[test]
+    fn read_optional_file_rejects_oversized_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("huge.json");
+        fs::write(&path, vec![b'a'; 1024 * 1024 + 1]).expect("write oversized file");
+        let err = read_optional_file(&path).expect_err("oversized file must be rejected");
+        assert!(err.to_string().contains("exceeds"));
+    }
+
+    #[test]
+    fn js_detection_covers_yarn_bun_and_existing_install_script() {
+        let yarn_dir = TempDir::new().expect("yarn tempdir");
+        fs::write(
+            yarn_dir.path().join("package.json"),
+            r#"{"scripts":{"install":"echo custom"}}"#,
+        )
+        .expect("write yarn package.json");
+        fs::write(yarn_dir.path().join("yarn.lock"), "").expect("write yarn.lock");
+        assert_eq!(
+            detect_js_package_manager(yarn_dir.path()).expect("detect yarn"),
+            Some("yarn".to_string())
+        );
+        let yarn_tasks = TaskDetector::new(yarn_dir.path().to_path_buf())
+            .expect("yarn detector")
+            .detect()
+            .expect("detect yarn tasks");
+        assert_eq!(yarn_tasks.len(), 1);
+        assert_eq!(yarn_tasks[0].name, "install");
+        assert_eq!(yarn_tasks[0].args, vec!["run", "install"]);
+
+        let bun_dir = TempDir::new().expect("bun tempdir");
+        fs::write(bun_dir.path().join("package.json"), "{}").expect("write bun package.json");
+        fs::write(bun_dir.path().join("bun.lock"), "").expect("write bun.lock");
+        assert_eq!(
+            detect_js_runtime(bun_dir.path()).expect("detect bun runtime"),
+            Some(("bun".to_string(), "latest".to_string()))
+        );
+    }
+
+    #[test]
+    fn polyglot_detectors_cover_deno_php_python_java_and_ruby() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::write(
+            dir.path().join("deno.json"),
+            r#"{"tasks":{"dev":"deno run main.ts"}}"#,
+        )
+        .expect("write deno.json");
+        fs::write(dir.path().join("composer.json"), "{}").expect("write empty composer.json");
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[tool.poetry.scripts]\nstart = \"app:main\"\n",
+        )
+        .expect("write pyproject.toml");
+        fs::write(dir.path().join("Pipfile"), "[packages]\n")
+            .expect("write Pipfile without scripts");
+        fs::write(dir.path().join("pom.xml"), "<project/>").expect("write pom.xml");
+        fs::write(dir.path().join("Rakefile"), "task :default\n").expect("write Rakefile");
+
+        let detector = TaskDetector::new(dir.path().to_path_buf()).expect("detector");
+        let tasks = detector.detect().expect("detect tasks");
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.ecosystem == Ecosystem::Deno && t.name == "dev")
+        );
+        assert!(tasks.iter().any(|t| t.ecosystem == Ecosystem::Python
+            && t.command == "poetry"
+            && t.name == "start"));
+        assert!(
+            tasks.iter().any(|t| t.ecosystem == Ecosystem::Java
+                && t.command == "mvn"
+                && t.name == "compile")
+        );
+        assert!(
+            tasks.iter().any(|t| t.ecosystem == Ecosystem::Ruby
+                && t.command == "rake"
+                && t.name == "tasks")
+        );
+
+        let empty_deno = TempDir::new().expect("empty deno tempdir");
+        fs::write(empty_deno.path().join("deno.json"), "{}").expect("write empty deno.json");
+        let empty_tasks = TaskDetector::new(empty_deno.path().to_path_buf())
+            .expect("empty deno detector")
+            .detect()
+            .expect("detect empty deno");
+        assert!(empty_tasks.is_empty());
+    }
+
+    #[test]
+    fn resolve_reports_missing_ecosystem_task_and_equal_priority_ambiguity() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"dev":"node index.js"}}"#,
+        )
+        .expect("write package.json");
+        fs::write(
+            dir.path().join("deno.json"),
+            r#"{"tasks":{"dev":"deno run index.ts"}}"#,
+        )
+        .expect("write deno.json");
+
+        let detector = TaskDetector::new(dir.path().to_path_buf()).expect("detector");
+        let missing = detector
+            .resolve("missing", Some("rust"), false)
+            .expect_err("missing task for ecosystem must fail");
+        assert!(missing.to_string().contains("No task 'missing' found"));
+
+        let ambiguous = detector
+            .resolve("dev", None, false)
+            .expect_err("equal-priority ambiguity must fail in non-TTY");
+        assert!(ambiguous.to_string().contains("multiple ecosystems"));
+    }
+}

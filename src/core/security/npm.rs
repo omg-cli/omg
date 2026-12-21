@@ -954,10 +954,11 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn literal_backslashes_cannot_substitute_for_nested_packages() -> Result<()> {
-        let reviewed = NpmLock::parse(&serde_json::to_vec(&lock())?, &spec())?;
-        let staging = tempfile::tempdir()?;
-        materialize_fixture(staging.path(), &reviewed)?;
+    fn literal_backslashes_cannot_substitute_for_nested_packages() {
+        let reviewed = NpmLock::parse(&serde_json::to_vec(&lock()).expect("json"), &spec())
+            .expect("parse lock");
+        let staging = tempfile::tempdir().expect("tempdir");
+        materialize_fixture(staging.path(), &reviewed).expect("materialize");
         std::fs::rename(
             staging
                 .path()
@@ -965,9 +966,17 @@ mod tests {
             staging
                 .path()
                 .join(r"node_modules/app\node_modules\@scope\dep"),
-        )?;
+        )
+        .expect("rename");
         assert!(reviewed.verify_installed(staging.path(), &spec()).is_err());
-        Ok(())
+    }
+
+    #[test]
+    fn unsupported_lockfile_version_reports_incomplete() {
+        let (coords, incomplete) =
+            project_coordinates(br#"{"lockfileVersion":1,"packages":{}}"#).expect("v1 lock");
+        assert!(coords.is_empty());
+        assert!(incomplete);
     }
 
     #[test]

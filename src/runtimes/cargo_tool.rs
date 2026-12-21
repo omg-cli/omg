@@ -517,12 +517,12 @@ pub(crate) fn install_reviewed(
             manifest.starts_with(&owned),
             "Cargo local dependency escapes the isolated frozen source tree"
         );
-        if let Some(expected) = manifests.get(&(name, version)) {
-            ensure!(
-                expected == &manifest,
-                "Cargo resolved {name} {version} outside its verified crate"
-            );
-        }
+        ensure!(
+            manifests
+                .get(&(name, version))
+                .is_none_or(|expected| expected == &manifest),
+            "Cargo resolved {name} {version} outside its verified crate"
+        );
         resolved_root |= (name, version) == root;
         reject_config(manifest.parent().context("Cargo manifest has no parent")?)?;
     }
@@ -906,7 +906,7 @@ printf '{}'
         if crate::core::testing::run_isolated_test(NAME) {
             return Ok(());
         }
-        crate::runtimes::common::detach_test_session()?;
+        crate::runtimes::common::detach_test_session();
         for (generated, redirected) in [(false, false), (true, false), (false, true)] {
             let script = fixtures::CARGO
                 .replace("fetch) ;;", "fetch) mkdir -p \"$CARGO_HOME/git\"; printf 'controlled cache data' > \"$CARGO_HOME/git/fixture\" ;;")

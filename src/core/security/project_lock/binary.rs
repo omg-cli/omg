@@ -114,4 +114,30 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn parse_rejects_invalid_or_oversized_input_and_configure_isolates_env() {
+        assert!(parse(b"not-a-bun-lockb").is_err());
+
+        let mut oversized = BUN_LOCKB_HEADER.to_vec();
+        oversized.resize(MAX_METADATA_BYTES + 1, 0);
+        assert!(parse(&oversized).is_err());
+
+        // Valid header without an active OMG-managed Bun version fails cleanly.
+        let minimal = [BUN_LOCKB_HEADER, &[0]].concat();
+        assert!(parse(&minimal).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("bunfig.toml");
+        let mut command = Command::new("bun");
+        configure(&mut command, dir.path(), &config);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1], "./bun.lockb");
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == "BUN_CONFIG_NO_DOTENV" && v == Some(std::ffi::OsStr::new("1")))
+        );
+    }
 }

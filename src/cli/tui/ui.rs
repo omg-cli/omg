@@ -2250,4 +2250,47 @@ mod tests {
         assert!(!frame.contains('\u{202e}'));
         assert!(frame.contains("22.1.0[31mevil"), "{frame}");
     }
+
+    #[test]
+    fn team_tab_renders_empty_members_and_all_in_sync_status() {
+        let mut empty_app = app_on(Tab::Team);
+        empty_app.team_status = Some(crate::core::env::team::TeamStatus {
+            format_version: crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
+            config: crate::core::env::team::TeamConfig {
+                team_id: "eng/core".to_string(),
+                name: "Core".to_string(),
+                ..Default::default()
+            },
+            lock_hash: String::new(),
+            members: Vec::new(),
+            updated_at: 0,
+        });
+        let empty_frame = render_app(&empty_app, 120, 24);
+        assert!(empty_frame.contains("No Members Reported"), "{empty_frame}");
+
+        let mut synced_app = app_on(Tab::Team);
+        synced_app.team_status = Some(crate::core::env::team::TeamStatus {
+            format_version: crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
+            config: crate::core::env::team::TeamConfig {
+                team_id: "eng/core".to_string(),
+                name: "Core".to_string(),
+                ..Default::default()
+            },
+            lock_hash: "0123456789abcdef".to_string(),
+            members: vec![crate::core::env::team::TeamMember {
+                id: "alice".to_string(),
+                name: "Alice".to_string(),
+                env_hash: "0123456789abcdef".to_string(),
+                last_sync: 0,
+                in_sync: true,
+                drift_summary: None,
+            }],
+            updated_at: 0,
+        });
+        let synced_frame = render_app(&synced_app, 120, 24);
+        assert!(
+            synced_frame.contains("All Systems Operational"),
+            "{synced_frame}"
+        );
+    }
 }

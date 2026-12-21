@@ -9,15 +9,20 @@ use crate::cli::style;
 
 /// Initialize CI configuration
 pub fn init(provider: &str, advanced: bool) -> Result<()> {
-    let generate = match provider.to_ascii_lowercase().as_str() {
-        "github" => generate_github_actions,
-        "gitlab" => generate_gitlab_ci,
-        "circleci" => generate_circleci,
-        _ => anyhow::bail!(
-            "Unknown CI provider '{}'. Supported: github, gitlab, circleci",
-            style::sanitize_terminal_text(provider)
-        ),
-    };
+    init_in(std::path::Path::new(""), provider, advanced)
+}
+
+fn init_in(base: &std::path::Path, provider: &str, advanced: bool) -> Result<()> {
+    let generate: fn(&std::path::Path, bool) -> Result<()> =
+        match provider.to_ascii_lowercase().as_str() {
+            "github" => generate_github_actions_in,
+            "gitlab" => generate_gitlab_ci_in,
+            "circleci" => generate_circleci_in,
+            _ => anyhow::bail!(
+                "Unknown CI provider '{}'. Supported: github, gitlab, circleci",
+                style::sanitize_terminal_text(provider)
+            ),
+        };
 
     let mode_str = if advanced {
         style::maybe_color("advanced", |t| t.magenta().to_string())
@@ -32,7 +37,7 @@ pub fn init(provider: &str, advanced: bool) -> Result<()> {
         mode_str
     );
 
-    generate(advanced)
+    generate(base, advanced)
 }
 
 /// Validate environment matches CI expectations
@@ -265,8 +270,12 @@ jobs:
     [build, security].concat()
 }
 
-fn generate_github_actions(advanced: bool) -> Result<()> {
-    write_config_file(".github/workflows/ci.yml", &github_actions_config(advanced))?;
+fn generate_github_actions_in(base: &std::path::Path, advanced: bool) -> Result<()> {
+    let path = base.join(".github/workflows/ci.yml");
+    write_config_file(
+        path.to_str().unwrap_or(".github/workflows/ci.yml"),
+        &github_actions_config(advanced),
+    )?;
     println!();
     println!(
         "  {}",
@@ -347,8 +356,12 @@ security:
     [header, stages, jobs, security].concat()
 }
 
-fn generate_gitlab_ci(advanced: bool) -> Result<()> {
-    write_config_file(".gitlab-ci.yml", &gitlab_ci_config(advanced))
+fn generate_gitlab_ci_in(base: &std::path::Path, advanced: bool) -> Result<()> {
+    let path = base.join(".gitlab-ci.yml");
+    write_config_file(
+        path.to_str().unwrap_or(".gitlab-ci.yml"),
+        &gitlab_ci_config(advanced),
+    )
 }
 
 fn circleci_config(advanced: bool) -> String {
@@ -427,8 +440,12 @@ workflows:
     [build, security, workflow, audit_job].concat()
 }
 
-fn generate_circleci(advanced: bool) -> Result<()> {
-    write_config_file(".circleci/config.yml", &circleci_config(advanced))
+fn generate_circleci_in(base: &std::path::Path, advanced: bool) -> Result<()> {
+    let path = base.join(".circleci/config.yml");
+    write_config_file(
+        path.to_str().unwrap_or(".circleci/config.yml"),
+        &circleci_config(advanced),
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -578,5 +595,19 @@ mod tests {
             require_ci_lockfile(&missing).expect_err("CI validation without a lockfile must fail");
 
         assert!(error.to_string().contains("No omg.lock found"), "{error}");
+    }
+
+    #[test]
+    fn init_in_dispatches_gitlab_circleci_and_rejects_unknown_provider() {
+        let directory = tempfile::tempdir_in(".").expect("fixture directory");
+        let base = std::path::Path::new(directory.path().file_name().expect("fixture name"));
+        init_in(base, "gitlab", false).expect("gitlab config");
+        assert!(directory.path().join(".gitlab-ci.yml").is_file());
+        init_in(base, "circleci", true).expect("circleci config");
+        assert!(directory.path().join(".circleci/config.yml").is_file());
+
+        let err = init("unknown\x1b[31m", false).expect_err("unknown provider must fail");
+        assert!(err.to_string().contains("Unknown CI provider"));
+        assert!(!err.to_string().contains('\x1b'));
     }
 }

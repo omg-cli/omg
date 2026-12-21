@@ -42,3 +42,16 @@ impl LocalCommandRunner for RunCommand {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn execute_run_watch_dispatches_to_task_runner_validation() {
+        let err = execute_run("--invalid-watch-task", &[], true, false, None, false)
+            .await
+            .expect_err("invalid watch task name must fail");
+        assert!(err.to_string().contains("Invalid task name"));
+    }
+}

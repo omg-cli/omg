@@ -549,12 +549,8 @@ mod tests {
     #[test]
     fn all_eol_table_dates_parse_as_valid_iso_dates() {
         for entry in EOL_TABLE {
-            parse_eol_timestamp(entry.eol_date).unwrap_or_else(|err| {
-                panic!(
-                    "EOL_TABLE entry {} {:?} has invalid date {}: {err}",
-                    entry.runtime, entry.version_prefix, entry.eol_date
-                )
-            });
+            parse_eol_timestamp(entry.eol_date)
+                .expect("EOL_TABLE entry must carry a valid ISO date");
         }
     }
 

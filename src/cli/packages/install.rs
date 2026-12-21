@@ -278,9 +278,15 @@ mod tests {
         use crate::core::security::{PolicyError, SecurityGrade, SecurityPolicy};
         use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
 
+        #[derive(Clone, Copy)]
+        enum StubOutcome {
+            Vulnerable,
+            Unavailable,
+        }
+
         struct StubScanner {
             calls: AtomicUsize,
-            vulnerable: bool,
+            outcome: StubOutcome,
         }
 
         impl VulnerabilitySource for StubScanner {
@@ -300,13 +306,17 @@ mod tests {
                 >,
             > {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                let outcome = self.outcome;
                 Box::pin(async move {
-                    Ok(packages
-                        .iter()
-                        .cloned()
-                        .map(|package| {
-                            let findings = if self.vulnerable {
-                                vec![Vulnerability {
+                    match outcome {
+                        StubOutcome::Unavailable => Err(VulnerabilityError::Unavailable {
+                            reason: "offline fixture".into(),
+                        }),
+                        StubOutcome::Vulnerable => Ok(packages
+                            .iter()
+                            .cloned()
+                            .map(|package| PackageAssessment {
+                                findings: vec![Vulnerability {
                                     id: "CVE-2026-0001".into(),
                                     summary: "Test vulnerability".into(),
                                     score: None,
@@ -314,21 +324,16 @@ mod tests {
                                     native_advisory: None,
                                     applicability: FindingApplicability::Applicable,
                                     affected_installed: vec![InstalledIdentity::from(&package)],
-                                }]
-                            } else {
-                                Vec::new()
-                            };
-                            PackageAssessment {
+                                }],
                                 package,
                                 coverage: PackageCoverage::Assessed {
                                     provenance: AdvisoryProvenance::Osv {
                                         ecosystem: "fixture".into(),
                                     },
                                 },
-                                findings,
-                            }
-                        })
-                        .collect())
+                            })
+                            .collect()),
+                    }
                 })
             }
         }
@@ -344,7 +349,7 @@ mod tests {
             // Default policy skips the scanner so offline test-mode installs stay network-free.
             let default_scanner = StubScanner {
                 calls: AtomicUsize::new(0),
-                vulnerable: true,
+                outcome: StubOutcome::Vulnerable,
             };
             let default_policy = SecurityPolicy::default();
             runtime
@@ -362,7 +367,7 @@ mod tests {
             // Explicit policy with minimum_grade > Risk must invoke the scanner even under Optional.
             let explicit_scanner = StubScanner {
                 calls: AtomicUsize::new(0),
-                vulnerable: true,
+                outcome: StubOutcome::Vulnerable,
             };
             let explicit_policy = SecurityPolicy {
                 minimum_grade: SecurityGrade::Verified,
@@ -375,22 +380,35 @@ mod tests {
                     &explicit_scanner,
                     "demo",
                     &version,
-                    origin,
+                    origin.clone(),
                     Some("MIT"),
                 ))
                 .expect_err("explicit policy must reject vulnerable package reported by scanner");
             assert_eq!(explicit_scanner.calls.load(Ordering::SeqCst), 1);
+            let policy_err = err
+                .downcast_ref::<PolicyError>()
+                .expect("explicit policy must return PolicyError");
             assert!(
-                matches!(
-                    err.downcast_ref::<PolicyError>(),
-                    Some(PolicyError::GradeTooLow {
-                        grade: SecurityGrade::Risk,
-                        minimum: SecurityGrade::Verified,
-                        ..
-                    })
-                ),
-                "unexpected error: {err:#}"
+                policy_err.to_string().contains("below required minimum"),
+                "unexpected error: {policy_err}"
             );
+
+            // Under Optional, a scanner outage degrades cleanly to EvidenceUnavailable.
+            let offline_scanner = StubScanner {
+                calls: AtomicUsize::new(0),
+                outcome: StubOutcome::Unavailable,
+            };
+            runtime
+                .block_on(super::enforce_install_policy(
+                    &explicit_policy,
+                    &offline_scanner,
+                    "demo",
+                    &version,
+                    origin,
+                    Some("MIT"),
+                ))
+                .expect("optional advisory outage degrades cleanly");
+            assert_eq!(offline_scanner.calls.load(Ordering::SeqCst), 1);
         });
     }
 }

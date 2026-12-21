@@ -2520,6 +2520,7 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         let mut record = RuntimeSecurity::fixture()
             .installed("node", &root, ReviewMode::FreshAttended)?
             .record;
+        assert!(Confirmed.read(&record.query).is_ok());
         let id = "CVE-2026-7000";
         record.report.findings.push(Finding {
             id: id.into(),
@@ -3332,6 +3333,30 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         assert!(
             format!("{err:#}").contains("known malware"),
             "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_version_state_propagates_non_not_found_removal_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let versions = dir.path().join("versions/node");
+        let version_dir = versions.join("22.0.0");
+        fs::create_dir_all(&versions)?;
+        let destination = canonical_destination(&version_dir)?;
+        let identity_path = state_path(&destination, "identity")?;
+        crate::core::paths::create_private_data_directory(
+            identity_path.parent().expect("security state dir"),
+        )?;
+        // Creating a directory at the identity file path forces `remove_file`
+        // to fail with EISDIR (non-NotFound), exercising the error branch.
+        fs::create_dir(&identity_path)?;
+        let err = cleanup_version_state(&version_dir)
+            .expect_err("directory at identity path must fail remove_file");
+        assert!(
+            err.to_string()
+                .contains("Failed to remove runtime advisory state")
         );
         Ok(())
     }

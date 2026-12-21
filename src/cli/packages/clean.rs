@@ -307,9 +307,18 @@ pub async fn clean(
 
 #[cfg(feature = "arch")]
 fn warn_rollback_referenced_cache_deletions(keep_versions: usize) {
-    let rollback_versions = match crate::core::history::HistoryManager::new()
-        .and_then(|history| history.rollback_referenced_versions(30))
-    {
+    let rollback_versions = crate::core::history::HistoryManager::new()
+        .and_then(|history| history.rollback_referenced_versions(30));
+    let deletion_candidates = cache_deletion_candidate_versions(keep_versions);
+    warn_rollback_referenced_cache_deletions_with(rollback_versions, deletion_candidates);
+}
+
+#[cfg(feature = "arch")]
+fn warn_rollback_referenced_cache_deletions_with(
+    rollback_versions: Result<Vec<(String, String)>>,
+    deletion_candidates: Result<std::collections::HashSet<(String, String)>>,
+) {
+    let rollback_versions = match rollback_versions {
         Ok(referenced) if !referenced.is_empty() => referenced,
         Ok(_) => return,
         Err(history_error) => {
@@ -319,7 +328,7 @@ fn warn_rollback_referenced_cache_deletions(keep_versions: usize) {
             return;
         }
     };
-    let deletion_candidates = match cache_deletion_candidate_versions(keep_versions) {
+    let deletion_candidates = match deletion_candidates {
         Ok(candidates) => candidates,
         Err(error) => {
             tracing::debug!("Could not inspect cache deletion candidates: {error}");
@@ -533,6 +542,7 @@ mod tests {
         let error = clean_mock(Distro::Fedora, false, false, true, true, true).unwrap_err();
         assert_eq!(error.to_string(), "AUR cleanup is not available on Fedora");
         clean_mock(Distro::Arch, false, false, true, false, true).unwrap();
+        clean_mock(Distro::Arch, false, false, false, false, true).unwrap();
         let error = clean_mock(Distro::Arch, false, false, false, true, false).unwrap_err();
         assert!(error.to_string().contains("use --dry-run"));
     }
@@ -553,6 +563,86 @@ mod tests {
     #[test]
     fn cache_clean_success_returns_ok() {
         assert!(report_cache_clean(Ok((3, 4096)), false).is_ok());
+        assert!(report_cache_clean(Ok((2, 8192)), true).is_ok());
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial_test::serial]
+    fn arch_clean_dry_run_aur_and_rollback_warning_paths() {
+        use std::collections::HashSet;
+
+        struct RestoreAlpm;
+        impl Drop for RestoreAlpm {
+            fn drop(&mut self) {
+                crate::core::paths::reset_test_overrides();
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+            }
+        }
+
+        // Cover every branch of rollback-referenced cache warnings deterministically
+        // without relying on env vars that are ignored under UID 0.
+        warn_rollback_referenced_cache_deletions_with(Ok(Vec::new()), Ok(HashSet::new()));
+        warn_rollback_referenced_cache_deletions_with(
+            Err(anyhow::anyhow!("corrupt history")),
+            Ok(HashSet::new()),
+        );
+        warn_rollback_referenced_cache_deletions_with(
+            Ok(vec![("foo".into(), "1.0-1".into())]),
+            Err(anyhow::anyhow!("unreadable cache")),
+        );
+        warn_rollback_referenced_cache_deletions_with(
+            Ok(vec![("foo".into(), "1.0-1".into())]),
+            Ok(HashSet::from([("bar".into(), "2.0-1".into())])),
+        );
+        warn_rollback_referenced_cache_deletions_with(
+            Ok(vec![("foo".into(), "1.0-1".into())]),
+            Ok(HashSet::from([("foo".into(), "1.0-1".into())])),
+        );
+
+        let dir = tempfile::tempdir().expect("arch clean fixture");
+        let root = dir.path().join("root");
+        let db = dir.path().join("db");
+        let local = db.join("local");
+        let sync = db.join("sync");
+        std::fs::create_dir_all(&root).expect("root dir");
+        std::fs::create_dir_all(&local).expect("local dir");
+        std::fs::create_dir_all(&sync).expect("sync dir");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
+        for idx in 0..11 {
+            let pkg_dir = local.join(format!("orphan-{idx:02}-1.0-1"));
+            std::fs::create_dir_all(&pkg_dir).expect("orphan dir");
+            std::fs::write(
+                pkg_dir.join("desc"),
+                format!(
+                    "%NAME%\norphan-{idx:02}\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%SIZE%\n1024\n\n%REASON%\n1\n\n"
+                ),
+            )
+            .expect("orphan desc");
+        }
+
+        let _restore = RestoreAlpm;
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root), Some(db));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("clean test runtime");
+
+        temp_env::with_vars(
+            [("OMG_TEST_MODE", None::<&str>), ("OMG_TEST_DISTRO", None)],
+            || {
+                rt.block_on(async {
+                    clean(false, false, false, false, false, true)
+                        .await
+                        .expect("no-flags clean overview");
+                    clean(true, true, true, false, true, true)
+                        .await
+                        .expect("dry-run clean all");
+                });
+            },
+        );
     }
 
     #[test]

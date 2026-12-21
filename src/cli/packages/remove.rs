@@ -291,12 +291,8 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    #[serial_test::serial]
     fn repeated_removal_target_records_one_change() -> anyhow::Result<()> {
-        const NAME: &str =
-            "cli::packages::remove::tests::repeated_removal_target_records_one_change";
-        if crate::core::testing::run_isolated_test(NAME) {
-            return Ok(());
-        }
         let fixture = tempfile::tempdir()?;
         temp_env::with_vars(
             [
@@ -330,11 +326,8 @@ mod tests {
 
     #[cfg(all(feature = "arch", debug_assertions))]
     #[test]
+    #[serial_test::serial]
     fn only_arch_allows_recursive_mock_removal() {
-        const NAME: &str = "cli::packages::remove::tests::only_arch_allows_recursive_mock_removal";
-        if crate::core::testing::run_isolated_test(NAME) {
-            return;
-        }
         for distro in ["arch", "debian", "ubuntu", "fedora", "macos"] {
             temp_env::with_vars(
                 [

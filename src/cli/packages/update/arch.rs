@@ -761,6 +761,120 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn refresh_aur_history_versions_reads_installed_and_handles_missing_db() {
+        struct RestoreAlpm;
+        impl Drop for RestoreAlpm {
+            fn drop(&mut self) {
+                crate::core::paths::reset_test_overrides();
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("alpm fixture");
+        let root = dir.path().join("root");
+        let db = dir.path().join("db");
+        let local = db.join("local");
+        let sync = db.join("sync");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(local.join("demo-2.0-1")).expect("local pkg");
+        std::fs::create_dir_all(&sync).expect("sync");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db ver");
+        std::fs::write(
+            local.join("demo-2.0-1/desc"),
+            "%NAME%\ndemo\n\n%VERSION%\n2.0-1\n\n%ARCH%\nx86_64\n\n%SIZE%\n1024\n\n",
+        )
+        .expect("desc");
+        for repo in crate::core::pacman_conf::get_configured_repos().expect("configured repos") {
+            let file =
+                std::fs::File::create(sync.join(format!("{repo}.db"))).expect("create sync db");
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(encoder);
+            tar.finish().expect("finish empty sync db");
+        }
+
+        let _restore = RestoreAlpm;
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root.clone()), Some(db));
+
+        let mut changes = vec![PackageChange {
+            architecture: None,
+            name: "demo".into(),
+            old_version: Some("1.0-1".into()),
+            new_version: None,
+            source: "AUR".into(),
+        }];
+        temp_env::with_vars(
+            [("OMG_TEST_MODE", None::<&str>), ("OMG_TEST_DISTRO", None)],
+            || {
+                refresh_aur_history_versions(&mut changes);
+                assert_eq!(changes[0].new_version.as_deref(), Some("2.0-1"));
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some("arch")),
+            ],
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("turbo runtime");
+                rt.block_on(update_turbo()).expect("up-to-date turbo");
+            },
+        );
+
+        let blocking_file = dir.path().join("not-a-db-dir");
+        std::fs::write(&blocking_file, b"x").expect("blocking file");
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root), Some(blocking_file));
+        temp_env::with_vars(
+            [("OMG_TEST_MODE", None::<&str>), ("OMG_TEST_DISTRO", None)],
+            || {
+                refresh_aur_history_versions(&mut changes);
+                assert_eq!(changes[0].new_version, None);
+            },
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mock_arch_update_dry_run_and_check_only_cover_summary_paths() {
+        let dir = tempfile::tempdir().expect("mock update fixture");
+        let manager = crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path());
+        manager
+            .set_installed_version("git", "1.0.0")
+            .expect("set installed");
+        manager
+            .set_available_version("git", "2.0.0")
+            .expect("set available");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mock update runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some("arch")),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("data"))),
+            ],
+            || {
+                rt.block_on(async {
+                    update(false, true, true, true, false)
+                        .await
+                        .expect("dry-run update");
+                    update(true, true, false, true, false)
+                        .await
+                        .expect("check-only update");
+                });
+            },
+        );
+    }
+
+    #[test]
     fn update_phase_context_keeps_check_wording() {
         assert_eq!(
             update_phase_context(false, false, false, false),

@@ -147,7 +147,11 @@ pub fn is_root() -> bool {
 /// For an elevated step inside a larger workflow that must continue afterwards,
 /// use [`run_privileged_child`] instead.
 pub fn elevate_if_needed(args: &[String]) -> anyhow::Result<()> {
-    if is_root() {
+    elevate_if_needed_with_root(args, is_root())
+}
+
+fn elevate_if_needed_with_root(args: &[String], running_as_root: bool) -> anyhow::Result<()> {
+    if running_as_root {
         return Ok(());
     }
 

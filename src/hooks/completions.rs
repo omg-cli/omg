@@ -155,15 +155,14 @@ fn install_completions(shell: &str) -> Result<()> {
             let mut cmd = Cli::command();
             generate(Shell::PowerShell, &mut cmd, "omg", &mut content);
 
-            let profile_dir = if cfg!(windows) {
-                if shell.eq_ignore_ascii_case("pwsh") {
-                    home.join("Documents/PowerShell")
-                } else {
-                    home.join("Documents/WindowsPowerShell")
-                }
+            #[cfg(windows)]
+            let profile_dir = if shell.eq_ignore_ascii_case("pwsh") {
+                home.join("Documents/PowerShell")
             } else {
-                home.join(".config/powershell")
+                home.join("Documents/WindowsPowerShell")
             };
+            #[cfg(not(windows))]
+            let profile_dir = home.join(".config/powershell");
             fs::create_dir_all(&profile_dir)?;
             let path = profile_dir.join("omg.ps1");
             write_completion_safely(&path, &content)?;
@@ -288,6 +287,56 @@ mod tests {
                     .join("_omg")
                     .is_file()
             );
+        });
+    }
+
+    #[test]
+    fn write_completion_safely_validates_target_file_type_and_parent() {
+        let dir = tempdir().unwrap();
+
+        // Overwriting an existing regular file succeeds.
+        let regular = dir.path().join("omg");
+        fs::write(&regular, b"old").unwrap();
+        write_completion_safely(&regular, b"new").unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"new");
+
+        // Directory target is rejected.
+        let as_dir = dir.path().join("dir_target");
+        fs::create_dir(&as_dir).unwrap();
+        assert!(write_completion_safely(&as_dir, b"new").is_err());
+
+        // Symlink target is rejected on Unix.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link_target");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert!(write_completion_safely(&link, b"new").is_err());
+        }
+
+        // Non-directory parent triggers a non-NotFound inspection error.
+        let bad_child = regular.join("child");
+        assert!(write_completion_safely(&bad_child, b"new").is_err());
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn install_completions_writes_fish_powershell_and_elvish_scripts() {
+        let home = tempdir().unwrap();
+        let home_str = home.path().to_string_lossy().into_owned();
+        temp_env::with_var("HOME", Some(home_str.as_str()), || {
+            install_completions("fish").unwrap();
+            assert!(
+                home.path()
+                    .join(".config/fish/completions/omg.fish")
+                    .is_file()
+            );
+
+            install_completions("powershell").unwrap();
+            #[cfg(not(windows))]
+            assert!(home.path().join(".config/powershell/omg.ps1").is_file());
+
+            install_completions("elvish").unwrap();
+            assert!(home.path().join(".config/elvish/lib/omg.elv").is_file());
         });
     }
 }

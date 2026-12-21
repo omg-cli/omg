@@ -689,7 +689,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refusal_after_resolution_keeps_activation_from_running() -> Result<()> {
+    fn refusal_after_resolution_keeps_activation_from_running() {
         let phase = |name: &str| Phase {
             args: vec![name.to_owned()],
             env: vec![],
@@ -725,22 +725,22 @@ mod tests {
                 Ok(())
             },
             || Ok("approved".into()),
-        )?;
+        )
+        .expect("approved plan");
         assert_eq!(invoked, ["resolve", "activate"]);
-        Ok(())
     }
 
     #[test]
-    fn metadata_backup_rolls_back_on_resolve_review_or_pre_activate_failure() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn metadata_backup_rolls_back_on_resolve_review_or_pre_activate_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("packages/app"))?;
+        std::fs::create_dir_all(root.join("packages/app")).expect("mkdir");
         let orig_root_pkg = br#"{"name":"root","private":true,"workspaces":["packages/*"]}"#;
         let orig_ws_pkg = br#"{"name":"@repo/app","version":"1.0.0"}"#;
         let orig_lock = b"original-lock";
-        std::fs::write(root.join("package.json"), orig_root_pkg)?;
-        std::fs::write(root.join("packages/app/package.json"), orig_ws_pkg)?;
-        std::fs::write(root.join("bun.lockb"), orig_lock)?;
+        std::fs::write(root.join("package.json"), orig_root_pkg).expect("root pkg");
+        std::fs::write(root.join("packages/app/package.json"), orig_ws_pkg).expect("ws pkg");
+        std::fs::write(root.join("bun.lockb"), orig_lock).expect("lock");
 
         let phase = |name: &str| Phase {
             args: vec![name.to_owned()],
@@ -754,31 +754,34 @@ mod tests {
         let locks = &["bun.lock", "bun.lockb"];
 
         // 1. Failure in review() restores root + workspace manifests and removes newly created lockfile.
-        let backup = MetadataBackup::capture(root, locks)?;
+        let backup = MetadataBackup::capture(root, locks).expect("capture");
         let res = run_plan(
             &plan,
             Some(backup),
             |_, _| Ok(()),
             |_| {
-                std::fs::write(root.join("package.json"), b"poisoned-root")?;
-                std::fs::write(root.join("packages/app/package.json"), b"poisoned-ws")?;
-                std::fs::write(root.join("bun.lock"), b"poisoned-new-lock")?;
-                std::fs::write(root.join("bun.lockb"), b"poisoned-old-lock")?;
+                std::fs::write(root.join("package.json"), b"poisoned-root").expect("w");
+                std::fs::write(root.join("packages/app/package.json"), b"poisoned-ws").expect("w");
+                std::fs::write(root.join("bun.lock"), b"poisoned-new-lock").expect("w");
+                std::fs::write(root.join("bun.lockb"), b"poisoned-old-lock").expect("w");
                 Ok(())
             },
             || anyhow::bail!("CVE rejected"),
         );
         assert!(res.is_err());
-        assert_eq!(std::fs::read(root.join("package.json"))?, orig_root_pkg);
         assert_eq!(
-            std::fs::read(root.join("packages/app/package.json"))?,
+            std::fs::read(root.join("package.json")).expect("r"),
+            orig_root_pkg
+        );
+        assert_eq!(
+            std::fs::read(root.join("packages/app/package.json")).expect("r"),
             orig_ws_pkg
         );
-        assert_eq!(std::fs::read(root.join("bun.lockb"))?, orig_lock);
+        assert_eq!(std::fs::read(root.join("bun.lockb")).expect("r"), orig_lock);
         assert!(!root.join("bun.lock").exists());
 
         // 2. Failure in pre-activate guard restores mutated metadata.
-        let backup = MetadataBackup::capture(root, locks)?;
+        let backup = MetadataBackup::capture(root, locks).expect("capture");
         let res = run_plan(
             &plan,
             Some(backup),
@@ -789,32 +792,62 @@ mod tests {
                 Ok(())
             },
             |_| {
-                std::fs::write(root.join("package.json"), b"poisoned-root")?;
-                std::fs::write(root.join("bun.lock"), b"poisoned-new-lock")?;
+                std::fs::write(root.join("package.json"), b"poisoned-root").expect("w");
+                std::fs::write(root.join("bun.lock"), b"poisoned-new-lock").expect("w");
                 Ok(())
             },
             || Ok("approved".into()),
         );
         assert!(res.is_err());
-        assert_eq!(std::fs::read(root.join("package.json"))?, orig_root_pkg);
+        assert_eq!(
+            std::fs::read(root.join("package.json")).expect("r"),
+            orig_root_pkg
+        );
         assert!(!root.join("bun.lock").exists());
 
-        // 3. Successful pre-activate disarms backup and preserves approved metadata.
-        let backup = MetadataBackup::capture(root, locks)?;
+        // 3. Successful lockfile-only plan (activate = None) disarms backup.
+        let lock_only = Plan {
+            resolve: Some(phase("resolve")),
+            activate: None,
+            staging: None,
+        };
+        let backup = MetadataBackup::capture(root, locks).expect("capture");
+        run_plan(
+            &lock_only,
+            Some(backup),
+            |_, _| Ok(()),
+            |_| {
+                std::fs::write(root.join("bun.lock"), b"lock-only").expect("w");
+                Ok(())
+            },
+            || Ok("approved".into()),
+        )
+        .expect("lock-only plan");
+        assert_eq!(
+            std::fs::read(root.join("bun.lock")).expect("r"),
+            b"lock-only"
+        );
+        std::fs::remove_file(root.join("bun.lock")).expect("cleanup");
+
+        // 4. Successful pre-activate disarms backup and preserves approved metadata.
+        let backup = MetadataBackup::capture(root, locks).expect("capture");
         run_plan(
             &plan,
             Some(backup),
             |_, _| Ok(()),
             |p| {
                 if p.args[0] == "resolve" {
-                    std::fs::write(root.join("bun.lock"), b"approved-lock")?;
+                    std::fs::write(root.join("bun.lock"), b"approved-lock").expect("w");
                 }
                 Ok(())
             },
             || Ok("approved".into()),
-        )?;
-        assert_eq!(std::fs::read(root.join("bun.lock"))?, b"approved-lock");
-        Ok(())
+        )
+        .expect("approved plan");
+        assert_eq!(
+            std::fs::read(root.join("bun.lock")).expect("r"),
+            b"approved-lock"
+        );
     }
 
     #[test]
@@ -840,62 +873,77 @@ mod tests {
             "npm",
             &s(&["--prefix", "sub", "run", "build"])
         ));
+        assert!(!is_scoped_operation("yarn", &s(&["--version"])));
+        assert!(is_scoped_operation("yarn", &s(&["--immutable"])));
     }
 
     #[test]
-    fn manifest_validation_admits_verified_local_workspace_deps_only() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn manifest_validation_admits_verified_local_workspace_deps_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("packages/app"))?;
-        std::fs::create_dir_all(root.join("packages/shared"))?;
+        validate_manifests(root, "pnpm").expect("missing root package.json is skipped");
+        std::fs::create_dir_all(root.join("packages/app")).expect("mkdir");
+        std::fs::create_dir_all(root.join("packages/shared")).expect("mkdir");
         std::fs::write(
             root.join("package.json"),
             br#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
-        )?;
+        )
+        .expect("root pkg");
         std::fs::write(
             root.join("packages/shared/package.json"),
-            br#"{"name":"@repo/shared","version":"1.0.0","dependencies":{"lodash":"^4.17.21"}}"#,
-        )?;
+            br#"{"name":"@repo/shared","version":"1.0.0","dependencies":{"lodash":"^4.17.21","aliased":"npm:ms@^2.1.3"}}"#,
+        )
+        .expect("shared pkg");
         std::fs::write(
             root.join("packages/app/package.json"),
             br#"{"name":"@repo/app","version":"1.0.0","dependencies":{"@repo/shared":"workspace:*"}}"#,
-        )?;
-        validate_manifests(root, "yarn")?;
+        )
+        .expect("app pkg");
+        validate_manifests(root, "yarn").expect("valid workspace");
 
         // Unknown workspace package name must still fail closed.
         std::fs::write(
             root.join("packages/app/package.json"),
             br#"{"name":"@repo/app","version":"1.0.0","dependencies":{"ghost":"workspace:*"}}"#,
-        )?;
+        )
+        .expect("ghost pkg");
         assert!(validate_manifests(root, "yarn").is_err());
 
-        // Path-like workspace specifiers must still fail closed.
+        // Path-like workspace specifiers and non-string/object values must fail closed.
         std::fs::write(
             root.join("packages/app/package.json"),
             br#"{"name":"@repo/app","version":"1.0.0","dependencies":{"@repo/shared":"workspace:../shared"}}"#,
-        )?;
+        )
+        .expect("path ws");
         assert!(validate_manifests(root, "yarn").is_err());
-        Ok(())
+        std::fs::write(
+            root.join("packages/app/package.json"),
+            br#"{"name":"@repo/app","version":"1.0.0","dependencies":{"bad":123}}"#,
+        )
+        .expect("non-string dep");
+        assert!(validate_manifests(root, "yarn").is_err());
     }
 
     #[test]
-    fn manifest_validation_checks_pnpm_fields_patched_deps_and_archive_extensions() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn manifest_validation_checks_pnpm_fields_patched_deps_and_archive_extensions() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
 
         // Valid pnpm.overrides and pnpm.packageExtensions are accepted.
         std::fs::write(
             root.join("package.json"),
             br#"{"name":"root","pnpm":{"overrides":{"lodash":"^4.17.21"},"packageExtensions":{"foo":{"dependencies":{"bar":"^1.0.0"},"peerDependenciesMeta":{"baz":{"optional":true}}}}}}"#,
-        )?;
-        validate_manifests(root, "pnpm")?;
+        )
+        .expect("valid pnpm");
+        validate_manifests(root, "pnpm").expect("valid pnpm manifest");
 
         // Empty patchedDependencies and pnpm.hooks are accepted.
         std::fs::write(
             root.join("package.json"),
             br#"{"name":"root","patchedDependencies":{},"pnpm":{"patchedDependencies":{},"hooks":{}}}"#,
-        )?;
-        validate_manifests(root, "pnpm")?;
+        )
+        .expect("empty patched");
+        validate_manifests(root, "pnpm").expect("empty patched valid");
 
         // Non-empty top-level patchedDependencies, pnpm.patchedDependencies, pnpm.hooks,
         // malformed pnpm/packageExtensions, non-registry overrides, and .tar/.tar.gz/.tgz
@@ -915,7 +963,7 @@ mod tests {
             r#"{"name":"root","dependencies":{"a":"evil.tar"}}"#,
             r#"{"name":"root","dependencies":{"a":"evil.tar.gz"}}"#,
         ] {
-            std::fs::write(root.join("package.json"), bad.as_bytes())?;
+            std::fs::write(root.join("package.json"), bad.as_bytes()).expect("write bad");
             assert!(
                 validate_manifests(root, "pnpm").is_err(),
                 "expected manifest rejection for: {bad}"
@@ -924,40 +972,220 @@ mod tests {
         assert!(!is_registry_selector("evil.tgz"));
         assert!(!is_registry_selector("evil.tar"));
         assert!(!is_registry_selector("evil.tar.gz"));
-        Ok(())
     }
 
     #[test]
-    fn phase_command_scrubs_all_yarn_env_vars_before_applying_safe_env() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    #[serial_test::serial]
+    fn phase_command_scrubs_all_yarn_env_vars_before_applying_safe_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let mut template = Command::new("yarn");
         template
             .env("YARN_ENABLE_STRICT_SSL", "0")
             .env("yarn_ca_file_path", "/tmp/evil.pem")
             .env("YARN_UNSAFE_HTTP_WHITELIST", "evil.test")
-            .env("KEEP_ME", "1");
+            .env("KEEP_ME", "1")
+            .env_remove("EXPLICITLY_REMOVED");
         let phase = Phase {
             args: vec!["install".into()],
             env: vec![("YARN_CHECKSUM_BEHAVIOR", "throw")],
         };
-        let cmd = build_phase_command(&template, Path::new("/usr/bin/yarn"), &phase, dir.path());
-        let envs: std::collections::HashMap<_, _> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| {
-                Some((
-                    k.to_str()?.to_owned(),
-                    v.and_then(|val| val.to_str()).map(str::to_owned),
-                ))
-            })
-            .collect();
-        assert_eq!(envs.get("YARN_ENABLE_STRICT_SSL"), Some(&None));
-        assert_eq!(envs.get("yarn_ca_file_path"), Some(&None));
-        assert_eq!(envs.get("YARN_UNSAFE_HTTP_WHITELIST"), Some(&None));
-        assert_eq!(
-            envs.get("YARN_CHECKSUM_BEHAVIOR"),
-            Some(&Some("throw".to_owned()))
+        temp_env::with_vars(
+            [
+                ("YARN_INHERITED_SECRET", Some("1")),
+                ("GIT_CONFIG_COUNT", Some("1")),
+            ],
+            || {
+                let cmd =
+                    build_phase_command(&template, Path::new("/usr/bin/yarn"), &phase, dir.path());
+                let envs: std::collections::HashMap<_, _> = cmd
+                    .get_envs()
+                    .filter_map(|(k, v)| {
+                        Some((
+                            k.to_str()?.to_owned(),
+                            v.and_then(|val| val.to_str()).map(str::to_owned),
+                        ))
+                    })
+                    .collect();
+                assert_eq!(envs.get("YARN_ENABLE_STRICT_SSL"), Some(&None));
+                assert_eq!(envs.get("yarn_ca_file_path"), Some(&None));
+                assert_eq!(envs.get("YARN_UNSAFE_HTTP_WHITELIST"), Some(&None));
+                assert_eq!(envs.get("YARN_INHERITED_SECRET"), Some(&None));
+                assert_eq!(envs.get("GIT_CONFIG_COUNT"), Some(&None));
+                assert_eq!(envs.get("EXPLICITLY_REMOVED"), Some(&None));
+                assert_eq!(
+                    envs.get("YARN_CHECKSUM_BEHAVIOR"),
+                    Some(&Some("throw".to_owned()))
+                );
+                assert_eq!(envs.get("KEEP_ME"), Some(&Some("1".to_owned())));
+            },
         );
-        assert_eq!(envs.get("KEEP_ME"), Some(&Some("1".to_owned())));
-        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn execute_runs_full_two_phase_workflow_and_covers_snapshot_and_backup_edge_cases() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let bin_dir = sandbox.path().join("bin");
+        let home = sandbox.path().join("home");
+        let cache = sandbox.path().join("cache");
+        let config = sandbox.path().join("config");
+        for dir in [&bin_dir, &home, &cache, &config] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        // Write fake pnpm/yarn/bun executables outside any project root.
+        for name in ["pnpm", "yarn", "bun"] {
+            let bin = bin_dir.join(name);
+            std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write bin");
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let fail_bin = bin_dir.join("fail-pm");
+        std::fs::write(&fail_bin, "#!/bin/sh\nexit 1\n").expect("write fail bin");
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // Exercise path_exists_no_follow (true + non-NotFound error) and program_identity.
+        assert!(path_exists_no_follow(&fail_bin).expect("exists"));
+        assert!(path_exists_no_follow(&fail_bin.join("child")).is_err());
+        assert!(program_identity(&fail_bin).is_ok());
+
+        // Exercise run_phase success and failure.
+        let phase = Phase {
+            args: vec!["install".into()],
+            env: vec![],
+        };
+        run_phase(
+            &Command::new("pnpm"),
+            &bin_dir.join("pnpm"),
+            &phase,
+            sandbox.path(),
+        )
+        .expect("run_phase ok");
+        assert!(run_phase(&Command::new("pnpm"), &fail_bin, &phase, sandbox.path()).is_err());
+
+        // Exercise MetadataBackup edge cases: symlink replacement, NotFound removal, and EISDIR warning.
+        let bdir = sandbox.path().join("backup-edge");
+        std::fs::create_dir_all(&bdir).expect("bdir");
+        std::fs::write(bdir.join("package.json"), b"{\"name\":\"orig\"}").expect("orig");
+        let backup = MetadataBackup::capture(&bdir, &["bun.lock", "bun.lockb"]).expect("capture");
+        std::fs::remove_file(bdir.join("package.json")).expect("rm");
+        std::os::unix::fs::symlink(bdir.join("target"), bdir.join("package.json"))
+            .expect("symlink");
+        std::fs::create_dir_all(bdir.join("bun.lock/nested")).expect("dir at lock");
+        drop(backup);
+        assert_eq!(
+            std::fs::read(bdir.join("package.json")).expect("restored"),
+            b"{\"name\":\"orig\"}"
+        );
+
+        // Exercise workspace_manifests symlink rejection and snapshot() with workspaces.
+        let ws_root = sandbox.path().join("ws-snap");
+        std::fs::create_dir_all(ws_root.join("packages/a")).expect("ws a");
+        std::fs::write(
+            ws_root.join("package.json"),
+            br#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .expect("ws pkg");
+        std::fs::write(ws_root.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n")
+            .expect("ws lock");
+        std::fs::write(
+            ws_root.join("packages/a/package.json"),
+            br#"{"name":"a","version":"1.0.0"}"#,
+        )
+        .expect("a pkg");
+        let (_, snap_digest) = snapshot(&ws_root, &["pnpm-lock.yaml"]).expect("snapshot");
+        assert_eq!(snap_digest.len(), 64);
+
+        std::fs::remove_file(ws_root.join("packages/a/package.json")).expect("rm a");
+        std::os::unix::fs::symlink(
+            ws_root.join("package.json"),
+            ws_root.join("packages/a/package.json"),
+        )
+        .expect("symlink a");
+        assert!(workspace_manifests(&ws_root).is_err());
+
+        // Full end-to-end execute() across pnpm, yarn, bun with clean isolated env.
+        let pnpm_proj = sandbox.path().join("pnpm-proj");
+        let yarn_proj = sandbox.path().join("yarn-proj");
+        let bun_proj = sandbox.path().join("bun-proj");
+        for dir in [&pnpm_proj, &yarn_proj, &bun_proj] {
+            std::fs::create_dir_all(dir).expect("proj dir");
+        }
+        std::fs::write(
+            pnpm_proj.join("package.json"),
+            br#"{"name":"p","version":"1.0.0"}"#,
+        )
+        .expect("pnpm pkg");
+        std::fs::write(
+            pnpm_proj.join("pnpm-lock.yaml"),
+            b"lockfileVersion: '9.0'\n",
+        )
+        .expect("pnpm lock");
+
+        std::fs::write(
+            yarn_proj.join("package.json"),
+            br#"{"name":"y","packageManager":"yarn@4.5.0"}"#,
+        )
+        .expect("yarn pkg");
+        std::fs::write(yarn_proj.join("yarn.lock"), b"__metadata:\n  version: 8\n")
+            .expect("yarn lock");
+
+        std::fs::write(
+            bun_proj.join("package.json"),
+            br#"{"name":"b","version":"1.0.0"}"#,
+        )
+        .expect("bun pkg");
+        std::fs::write(
+            bun_proj.join("bun.lock"),
+            br#"{"lockfileVersion":0,"workspaces":{"":{"name":"b"}},"packages":{}}"#,
+        )
+        .expect("bun lock");
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("OMG_CACHE_DIR", Some(cache.as_os_str())),
+                ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("PATH", Some(bin_dir.as_os_str())),
+                ("XDG_CONFIG_HOME", None),
+                ("PNPM_HOME", None),
+                ("LOCALAPPDATA", None),
+                ("APPDATA", None),
+            ],
+            || {
+                // Non-supported manager and non-operation return Ok(false).
+                let mut npm_cmd = Command::new("npm");
+                npm_cmd.arg("install");
+                assert!(!execute("npm", &npm_cmd, &pnpm_proj, || Ok(())).expect("npm skipped"));
+
+                let mut run_cmd = Command::new("pnpm");
+                run_cmd.args(["run", "build"]);
+                assert!(!execute("pnpm", &run_cmd, &pnpm_proj, || Ok(())).expect("run skipped"));
+
+                // Full two-phase execute for pnpm, yarn, and bun.
+                for (mgr, proj) in [
+                    ("pnpm", &pnpm_proj),
+                    ("yarn", &yarn_proj),
+                    ("bun", &bun_proj),
+                ] {
+                    let mut cmd = Command::new(mgr);
+                    cmd.arg("install").current_dir(proj);
+                    assert!(execute(mgr, &cmd, proj, || Ok(())).expect("execute ok"));
+                }
+
+                // Non-empty inventory enters package_review::review (fails closed offline).
+                std::fs::write(
+                    pnpm_proj.join("pnpm-lock.yaml"),
+                    b"lockfileVersion: '9.0'\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZNrsQ+LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvSg==}\n",
+                )
+                .expect("non-empty pnpm lock");
+                let mut review_cmd = Command::new("pnpm");
+                review_cmd.arg("install").current_dir(&pnpm_proj);
+                assert!(execute("pnpm", &review_cmd, &pnpm_proj, || Ok(())).is_err());
+            },
+        );
     }
 }

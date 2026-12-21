@@ -1104,4 +1104,75 @@ mod tests {
         assert!(disabled_err.is_err());
         assert!(probe_ok.is_ok());
     }
+
+    #[test]
+    fn wait_for_daemon_ready_handles_zero_attempts_and_zero_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sock = dir.path().join("absent.sock");
+        assert!(!super::wait_for_daemon_ready(
+            &sock,
+            0,
+            std::time::Duration::from_millis(1)
+        ));
+        assert!(!super::wait_for_daemon_ready(
+            &sock,
+            2,
+            std::time::Duration::ZERO
+        ));
+    }
+
+    #[tokio::test]
+    async fn daemon_client_search_suggest_and_metrics_roundtrip() {
+        use super::{SinkExt, StreamExt};
+
+        let (mut client, mut server) = stream_pair();
+        let responder = async move {
+            let expected = [
+                super::ResponseResult::Search(super::SearchResult {
+                    packages: vec![],
+                    total: 0,
+                }),
+                super::ResponseResult::Suggest(vec!["ripgrep".to_string()]),
+                super::ResponseResult::Metrics(crate::daemon::protocol::MetricsSnapshot {
+                    requests_total: 3,
+                    requests_failed: 0,
+                    rate_limit_hits: 0,
+                    validation_failures: 0,
+                    active_connections: 1,
+                    security_audit_requests: 0,
+                    bytes_received: 10,
+                    bytes_sent: 10,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                    search_requests: 1,
+                    info_requests: 0,
+                    status_requests: 0,
+                }),
+                super::ResponseResult::Ping("wrong".to_string()),
+            ];
+            for (index, result) in expected.into_iter().enumerate() {
+                let frame = server.next().await.expect("frame").expect("bytes");
+                let (_, payload) = crate::daemon::protocol::split_frame(&frame).expect("split");
+                let _request: super::Request = bitcode::deserialize(payload).expect("deserialize");
+                let response = crate::daemon::protocol::encode_frame(&super::Response::Success {
+                    id: (index as u64) + 1,
+                    result,
+                })
+                .expect("encode");
+                server.send(response.into()).await.expect("send");
+            }
+        };
+
+        let requester = async move {
+            let search = client.search("ripgrep", Some(5)).await.expect("search");
+            assert_eq!(search.total, 0);
+            let suggestions = client.suggest("rg", Some(5)).await.expect("suggest");
+            assert_eq!(suggestions, vec!["ripgrep"]);
+            let metrics = client.metrics().await.expect("metrics");
+            assert_eq!(metrics.requests_total, 3);
+            assert!(client.metrics().await.is_err());
+        };
+
+        tokio::join!(requester, responder);
+    }
 }

@@ -7216,6 +7216,37 @@ omarchy-state set reboot-required
                 .expect("fallback metadata")
                 .ino()
         );
+
+        let blocking_file = dir.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"x").expect("create blocking file");
+        assert!(open_log_file_at(&contested, &blocking_file.join("log")).is_err());
+    }
+
+    #[tokio::test]
+    async fn authorize_failure_and_release_authorization_warnings_are_handled() {
+        let owner = private_directory();
+        let runtime = OmarchyRuntime {
+            root: owner.path().to_path_buf(),
+            migration_state: owner.path().join("markers"),
+        };
+        let sudo_fail = owner.path().join("sudo-fail");
+        write_test_executable(&sudo_fail, "#!/bin/sh\nexit 1\n");
+
+        let mut commands = Commands::new(false, runtime.clone());
+        commands.migration_overrides = Some(MigrationTestOverrides {
+            sudo_program: Some(sudo_fail),
+            ..Default::default()
+        });
+        assert!(commands.execute(Stage::Authorize).await.is_err());
+        commands.release_authorization().await;
+
+        let mut missing_sudo = Commands::new(false, runtime);
+        missing_sudo.migration_overrides = Some(MigrationTestOverrides {
+            sudo_program: Some(owner.path().join("no-such-sudo")),
+            ..Default::default()
+        });
+        missing_sudo.authorization_attempted = true;
+        missing_sudo.release_authorization().await;
     }
 
     #[test]

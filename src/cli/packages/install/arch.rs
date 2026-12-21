@@ -577,6 +577,14 @@ mod tests {
     use std::pin::Pin;
 
     #[test]
+    fn installed_package_version_returns_none_for_absent_package() {
+        assert_eq!(
+            installed_package_version("nonexistent-omg-coverage-fixture-pkg"),
+            None
+        );
+    }
+
+    #[test]
     fn selected_mock_cannot_enter_live_lookup() {
         use crate::package_managers::Backend;
         assert!(!permits_live_lookup(Backend::Mock));

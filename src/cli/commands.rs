@@ -706,6 +706,15 @@ fn detach_daemon_process(command: &mut Command) {
     command.stdin(Stdio::null()).process_group(0);
 }
 
+#[cfg(unix)]
+fn format_daemon_already_running(socket_path: &std::path::Path) -> String {
+    format!(
+        "{} Daemon is already running at {}",
+        style::success("✓"),
+        style::sanitize_terminal_text(&socket_path.display().to_string())
+    )
+}
+
 /// Start the daemon
 #[cfg(unix)]
 pub fn daemon(foreground: bool) -> Result<()> {
@@ -715,11 +724,7 @@ pub fn daemon(foreground: bool) -> Result<()> {
     if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire()
         && client.ping().is_ok()
     {
-        println!(
-            "{} Daemon is already running at {}",
-            style::success("✓"),
-            style::sanitize_terminal_text(&socket_path.display().to_string())
-        );
+        println!("{}", format_daemon_already_running(&socket_path));
         return Ok(());
     }
 
@@ -1321,6 +1326,16 @@ fn history_entry_by_prefix<'a>(
     Ok(first)
 }
 
+fn format_rollback_option(e: &crate::core::history::Transaction) -> String {
+    format!(
+        "{} [{}] - {:?} ({} changes)",
+        e.timestamp.strftime("%Y-%m-%d %H:%M"),
+        style::sanitize_terminal_text(short_id(&e.id)),
+        e.transaction_type,
+        e.changes.len()
+    )
+}
+
 pub async fn rollback(id: Option<String>, yes: bool) -> Result<()> {
     rollback_with_aur_rebuild(
         id,
@@ -1387,15 +1402,7 @@ async fn rollback_with_aur_rebuild(
             .iter()
             .rev()
             .take(10)
-            .map(|e| {
-                format!(
-                    "{} [{}] - {:?} ({} changes)",
-                    e.timestamp.strftime("%Y-%m-%d %H:%M"),
-                    style::sanitize_terminal_text(short_id(&e.id)),
-                    e.transaction_type,
-                    e.changes.len()
-                )
-            })
+            .map(format_rollback_option)
             .collect();
 
         let selection = Select::with_theme(&ui::prompt_theme())
@@ -1856,11 +1863,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let case = std::env::var("OMG_PRESENTATION_FIXTURE").expect("presentation fixture case");
-        let directory = if crate::core::is_root() {
-            tempfile::tempdir_in("/var/tmp").unwrap()
-        } else {
-            tempfile::tempdir().unwrap()
-        };
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = directory.path().join("data");
         std::fs::create_dir(&data).unwrap();
@@ -2539,5 +2542,25 @@ mod tests {
 
         assert!(is_safe_completion(&"a".repeat(512)));
         assert!(!is_safe_completion(&"a".repeat(513)));
+    }
+
+    #[test]
+    fn daemon_already_running_and_rollback_option_sanitize_control_sequences() {
+        #[cfg(unix)]
+        {
+            let msg = format_daemon_already_running(std::path::Path::new("/tmp/omg\x1b[31m.sock"));
+            assert!(msg.contains("Daemon is already running at"));
+            assert!(!msg.contains('\x1b'));
+        }
+        let tx = crate::core::history::Transaction {
+            id: "abcd1234\x1b[31m".to_string(),
+            timestamp: jiff::Timestamp::UNIX_EPOCH,
+            transaction_type: crate::core::history::TransactionType::Install,
+            changes: Vec::new(),
+            success: true,
+        };
+        let option = format_rollback_option(&tx);
+        assert!(option.contains("abcd1234"));
+        assert!(!option.contains('\x1b'));
     }
 }

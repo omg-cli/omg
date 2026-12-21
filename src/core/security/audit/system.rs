@@ -390,3 +390,51 @@ pub fn record_operation(operation: &str, targets: &[String], outcome: &str) -> a
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod system_coverage_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn record_operation_truncates_large_targets_with_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_env::with_var("OMG_DATA_DIR", Some(dir.path()), || {
+            let huge = "p".repeat(5000);
+            record_operation("install", &[huge], "ok").expect("record truncated");
+            record_operation("remove", &["pkg".to_string()], "ok").expect("record remove");
+            record_operation("upgrade", &["pkg".to_string()], "ok").expect("record upgrade");
+            record_operation("downgrade", &["pkg".to_string()], "ok").expect("record downgrade");
+            record_operation("other", &["pkg".to_string()], "ok").expect("record other");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_migration_helpers_reject_special_files_and_stale_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(create_audit_directory(Path::new("")).is_err());
+
+        let fifo_dir = dir.path().join("fifo-src");
+        std::fs::create_dir(&fifo_dir).expect("mkdir");
+        let fifo = fifo_dir.join("pipe");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).expect("mkfifo");
+        assert!(snapshot_audit_tree(&fifo_dir).is_err());
+        assert!(copy_audit_file_hardened(&fifo, &dir.path().join("dst")).is_err());
+
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir(&legacy).expect("mkdir legacy");
+        std::fs::write(legacy.join("audit.jsonl"), b"line\n").expect("write");
+
+        let dest_parent = dir.path().join("dest-parent");
+        std::fs::create_dir(&dest_parent).expect("mkdir dest_parent");
+        let staging = dest_parent.join(".audit-migrating");
+        std::fs::write(&staging, b"not-a-dir").expect("write blocker");
+        assert!(copy_audit_history(&legacy, &dest_parent.join("audit")).is_err());
+
+        std::fs::remove_file(&staging).expect("rm blocker");
+        std::fs::create_dir(&staging).expect("stale staging dir");
+        copy_audit_history(&legacy, &dest_parent.join("audit")).expect("replace stale staging");
+        assert!(dest_parent.join("audit/audit.jsonl").is_file());
+    }
+}

@@ -447,10 +447,14 @@ impl UsageStats {
         if !sync_allowed() {
             return Ok(());
         }
+        self.sync_to(super::service_api::REPORT_USAGE).await
+    }
+
+    async fn sync_to(&mut self, endpoint: &str) -> Result<()> {
         let payload = self.sync_payload();
         let client = crate::core::http::shared_client();
         let response = client
-            .post(super::service_api::REPORT_USAGE)
+            .post(endpoint)
             .json(&payload)
             .timeout(std::time::Duration::from_secs(5))
             .send()
@@ -1114,12 +1118,78 @@ mod tests {
     fn usage_sync_refuses_to_post_when_telemetry_is_disabled() {
         // W8-B-02 regression: a valid account must not bypass the telemetry
         // opt-out; dashboard usage sync posts only when BOTH conditions hold.
-        let mut checked = false;
-        assert!(!sync_decision(false, || {
-            checked = true;
+        let checks = std::cell::Cell::new(0_u32);
+        let check = || {
+            checks.set(checks.get() + 1);
             true
-        }));
-        assert!(!checked);
+        };
+        assert!(!sync_decision(false, check));
+        assert_eq!(checks.get(), 0);
+        assert!(sync_decision(true, check));
+        assert_eq!(checks.get(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn usage_sync_to_and_tracking_cover_success_and_error_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().expect("temp data dir");
+        let cfg = tempfile::tempdir().expect("temp config dir");
+
+        // licensed_for_sync executes cleanly (either false or bool depending on host).
+        temp_env::with_var("OMG_CONFIG_DIR", Some(cfg.path().as_os_str()), || {
+            let _ = licensed_for_sync();
+        });
+
+        // Tracking increments sbom_generated and vulnerabilities_found cleanly
+        // under both root and non-root (where OMG_DATA_DIR is ignored by root).
+        temp_env::with_var("OMG_DATA_DIR", Some(dir.path().as_os_str()), || {
+            let before = UsageStats::load().expect("load before");
+            track_sbom_generated();
+            track_vulnerabilities_found(0);
+            track_vulnerabilities_found(3);
+            let after = UsageStats::load().expect("load after");
+            assert_eq!(after.sbom_generated, before.sbom_generated + 1);
+            assert_eq!(
+                after.vulnerabilities_found,
+                before.vulnerabilities_found + 3
+            );
+        });
+
+        // sync_to against local loopback server covers both 200 OK and 500 error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for status in ["200 OK", "500 Internal Server Error"] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.expect("read req");
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("write resp");
+            }
+        });
+
+        let mut stats = UsageStats {
+            total_commands: 10,
+            ..Default::default()
+        };
+        let url = format!("http://{addr}/usage");
+        let guard = USAGE_SYNC_LOCK.lock().await;
+        // Held lock causes maybe_sync_background try_lock to bail cleanly.
+        maybe_sync_background();
+        drop(guard);
+
+        let result_ok = stats.sync_to(&url).await;
+        assert!(result_ok.is_ok());
+        assert_eq!(stats.last_synced_commands, 10);
+        assert!(stats.sync_to(&url).await.is_err());
+        server.await.expect("server done");
     }
 
     #[test]

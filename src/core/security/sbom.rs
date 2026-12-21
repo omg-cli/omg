@@ -279,8 +279,15 @@ impl SbomGenerator {
 
     /// Export SBOM to default location
     pub fn export_default(&self, sbom: &Sbom) -> Result<std::path::PathBuf, SbomError> {
-        let sbom_dir = paths::data_dir().join("sbom");
-        paths::create_private_data_directory(&sbom_dir).map_err(|source| SbomError::CreateDir {
+        self.export_default_in(sbom, &paths::data_dir().join("sbom"))
+    }
+
+    fn export_default_in(
+        &self,
+        sbom: &Sbom,
+        sbom_dir: &Path,
+    ) -> Result<std::path::PathBuf, SbomError> {
+        paths::create_private_data_directory(sbom_dir).map_err(|source| SbomError::CreateDir {
             path: sbom_dir.display().to_string(),
             source,
         })?;
@@ -306,6 +313,17 @@ mod tests {
     fn simultaneous_exports_have_distinct_filenames() {
         let now = jiff::Zoned::now();
         assert_ne!(default_filename(&now), default_filename(&now));
+    }
+
+    #[test]
+    fn export_default_writes_sbom_into_data_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sbom_dir = dir.path().join("sbom");
+        let path = SbomGenerator::new()
+            .export_default_in(&sample_sbom(), &sbom_dir)
+            .expect("export default");
+        assert!(path.is_file());
+        assert!(path.starts_with(&sbom_dir));
     }
 
     #[test]

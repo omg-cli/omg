@@ -144,22 +144,26 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     }
 }
 
-/// Restore terminal state, attempting every cleanup step and returning the first error.
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn first_cleanup_error(steps: [io::Result<()>; 3]) -> Result<()> {
     let mut first_err: Option<anyhow::Error> = None;
-    if let Err(err) = disable_raw_mode() {
-        first_err.get_or_insert_with(|| err.into());
-    }
-    if let Err(err) = execute!(terminal.backend_mut(), LeaveAlternateScreen) {
-        first_err.get_or_insert_with(|| err.into());
-    }
-    if let Err(err) = terminal.show_cursor() {
-        first_err.get_or_insert_with(|| err.into());
+    for step in steps {
+        if let Err(err) = step {
+            first_err.get_or_insert_with(|| err.into());
+        }
     }
     match first_err {
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+/// Restore terminal state, attempting every cleanup step and returning the first error.
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    first_cleanup_error([
+        disable_raw_mode(),
+        execute!(terminal.backend_mut(), LeaveAlternateScreen),
+        terminal.show_cursor(),
+    ])
 }
 
 fn resume_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
@@ -398,15 +402,29 @@ async fn run_app(
         ) {
             team_refresh_in_flight = true;
             last_team_refresh = Instant::now();
-            let sender = team_tx.clone();
-            tokio::spawn(async move {
-                let status = app::App::fetch_remote_team_status().await;
-                let _ = sender.send(status).await;
-            });
+            dispatch_team_refresh(&team_tx, app::App::fetch_remote_team_status());
         }
 
         tokio::task::yield_now().await;
     }
+}
+
+fn dispatch_team_refresh(
+    team_tx: &tokio::sync::mpsc::Sender<Option<crate::core::env::team::TeamStatus>>,
+    fut: impl Future<Output = Option<crate::core::env::team::TeamStatus>> + Send + 'static,
+) {
+    let sender = team_tx.clone();
+    tokio::spawn(async move {
+        let status = fut.await;
+        let _ = sender.send(status).await;
+    });
+}
+
+fn format_security_audit_summary(vulns: usize) -> String {
+    if vulns > 0 {
+        tracing::warn!("Found {vulns} vulnerabilities");
+    }
+    format!("{vulns} reported vulnerabilities")
 }
 
 fn dispatch_search(
@@ -516,10 +534,7 @@ fn handle_special_key_actions(
         KeyCode::Char('a') if app.current_tab == app::Tab::Security => {
             spawn_action(app, "security audit", action_tx, async {
                 let vulns = app::App::run_security_audit().await?;
-                if vulns > 0 {
-                    tracing::warn!("Found {vulns} vulnerabilities");
-                }
-                Ok(format!("{vulns} reported vulnerabilities"))
+                Ok(format_security_audit_summary(vulns))
             });
         }
         _ => app.handle_key(key_code),
@@ -774,5 +789,42 @@ mod tests {
         assert!(should_quit(interrupt, false));
         assert!(should_quit(interrupt, true));
         assert!(!should_dispatch_key(update));
+    }
+
+    #[test]
+    fn first_cleanup_error_and_security_audit_summary_cover_branches() {
+        first_cleanup_error([Ok(()), Ok(()), Ok(())]).expect("all ok");
+        let err = first_cleanup_error([
+            Err(io::Error::other("first")),
+            Err(io::Error::other("second")),
+            Ok(()),
+        ])
+        .expect_err("first error must win");
+        assert!(err.to_string().contains("first"));
+
+        assert_eq!(
+            format_security_audit_summary(0),
+            "0 reported vulnerabilities"
+        );
+        assert_eq!(
+            format_security_audit_summary(2),
+            "2 reported vulnerabilities"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_action_and_team_refresh_deliver_results() {
+        let mut app = app::App::new_detached();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        spawn_action(&mut app, "audit", &tx, async { Ok("clean".to_string()) });
+        assert!(app.action_in_flight);
+        assert_eq!(app.action_summary.as_deref(), Some("audit in progress"));
+        let (label, outcome) = rx.recv().await.expect("action result");
+        assert_eq!(label, "audit");
+        assert_eq!(outcome.expect("ok outcome"), "clean");
+
+        let (team_tx, mut team_rx) = tokio::sync::mpsc::channel(1);
+        dispatch_team_refresh(&team_tx, async { None });
+        assert!(team_rx.recv().await.expect("team refresh").is_none());
     }
 }

@@ -212,8 +212,10 @@ pub fn remove(project: &str) -> Result<()> {
 
 /// List all projects in the workspace
 pub fn list() -> Result<()> {
-    let workspace = Workspace::load()?;
+    list_workspace(&Workspace::load()?)
+}
 
+fn list_workspace(workspace: &Workspace) -> Result<()> {
     println!(
         "{} Workspace: {}\n",
         style::header("OMG"),
@@ -591,8 +593,10 @@ fn env_check_command(project_path: &Path) -> Result<std::process::Command> {
 
 /// Show environment diff across workspace
 pub fn diff(branch: &str) -> Result<()> {
-    let workspace = Workspace::load()?;
+    diff_workspace(&Workspace::load()?, branch)
+}
 
+fn diff_workspace(workspace: &Workspace, branch: &str) -> Result<()> {
     println!(
         "{} Comparing workspace environments vs {}\n",
         style::header("OMG"),
@@ -716,8 +720,16 @@ fn is_untracked_lockfile(project_path: &Path) -> Result<bool> {
 
 /// Check all project environments without mutating them.
 pub fn check() -> Result<()> {
-    let workspace = Workspace::load()?;
+    check_workspace_with(&Workspace::load()?, |path| {
+        env_check_command(path)
+            .and_then(|mut command| command.status().map_err(anyhow::Error::from))
+    })
+}
 
+fn check_workspace_with(
+    workspace: &Workspace,
+    run_check: impl Fn(&Path) -> Result<std::process::ExitStatus>,
+) -> Result<()> {
     println!(
         "{} Checking workspace environments...\n",
         style::header("OMG")
@@ -741,8 +753,7 @@ pub fn check() -> Result<()> {
             style::package(&style::sanitize_terminal_text(name))
         );
 
-        let result = env_check_command(Path::new(&project.path))
-            .and_then(|mut command| command.status().map_err(anyhow::Error::from));
+        let result = run_check(Path::new(&project.path));
 
         match result {
             Ok(status) if status.success() => {
@@ -927,11 +938,14 @@ mod tests {
         append_run_args(&mut cmd, "build", &forwarded);
         let argv = std::iter::once(cmd.get_program()).chain(cmd.get_args());
         let cli = crate::cli::Cli::try_parse_from(argv)?;
-        let crate::cli::Commands::Run { watch, args, .. } = cli.command else {
-            anyhow::bail!("expected run command");
-        };
-        assert!(!watch);
-        assert_eq!(args, forwarded);
+        assert!(matches!(
+            cli.command,
+            crate::cli::Commands::Run {
+                watch: false,
+                ref args,
+                ..
+            } if args == &forwarded
+        ));
         Ok(())
     }
 
@@ -1190,5 +1204,130 @@ mod tests {
             "a PATH impostor must never run"
         );
         let _ = fs::remove_file(&impostor);
+    }
+
+    #[test]
+    fn list_workspace_renders_dependencies_and_commands() {
+        let mut workspace = Workspace::default();
+        workspace.projects.insert("db".into(), project("db", &[]));
+        let mut api = project("api", &["db"]);
+        api.commands.insert("build".into(), "cargo build".into());
+        workspace.projects.insert("api".into(), api);
+        list_workspace(&workspace).expect("list workspace with dependencies");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn repo_defined_command_forwards_positional_args_safely() {
+        let _guard = YesFlagGuard(crate::core::privilege::get_yes_flag());
+        crate::core::privilege::set_yes_flag(true);
+        assert!(should_append_positional_args("touch"));
+        assert!(!should_append_positional_args(""));
+        assert!(!should_append_positional_args("touch a; ls"));
+
+        let directory = tempfile::tempdir().expect("temp directory");
+        let mut commands = HashMap::new();
+        commands.insert("mk".to_string(), "touch".to_string());
+        let entry = WorkspaceProject {
+            path: directory.path().to_string_lossy().into_owned(),
+            depends_on: Vec::new(),
+            commands,
+        };
+        run_project_command(&entry, "mk", &["forwarded-arg".to_string()])
+            .expect("positional args must be forwarded to plain commands");
+        assert!(directory.path().join("forwarded-arg").exists());
+    }
+
+    #[test]
+    fn diff_and_untracked_lockfile_cover_untracked_clean_and_error_paths() {
+        let non_git = tempfile::tempdir().expect("non-git tempdir");
+        assert!(!is_untracked_lockfile(non_git.path()).expect("non-git returns false"));
+        assert!(is_untracked_lockfile(&non_git.path().join("missing")).is_err());
+
+        let repo_untracked = tempfile::tempdir().expect("untracked repo");
+        let repo_clean = tempfile::tempdir().expect("clean repo");
+        for repo in [repo_untracked.path(), repo_clean.path()] {
+            let status = crate::core::privilege::system_command("git")
+                .expect("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .expect("git init");
+            assert!(status.success());
+            fs::write(repo.join("README.md"), "init\n").expect("seed readme");
+            let status = crate::core::privilege::system_command("git")
+                .expect("git")
+                .args(["add", "README.md"])
+                .current_dir(repo)
+                .status()
+                .expect("git add");
+            assert!(status.success());
+            let status = crate::core::privilege::system_command("git")
+                .expect("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "init",
+                ])
+                .current_dir(repo)
+                .status()
+                .expect("git commit");
+            assert!(status.success());
+        }
+
+        fs::write(repo_untracked.path().join("omg.lock"), "a = 1\nb = 2\n")
+            .expect("untracked lock");
+        assert!(is_untracked_lockfile(repo_untracked.path()).expect("untracked lock detected"));
+
+        fs::write(repo_clean.path().join("omg.lock"), "a = 1\n").expect("tracked lock");
+        let status = crate::core::privilege::system_command("git")
+            .expect("git")
+            .args(["add", "omg.lock"])
+            .current_dir(repo_clean.path())
+            .status()
+            .expect("git add lock");
+        assert!(status.success());
+        let status = crate::core::privilege::system_command("git")
+            .expect("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "lock",
+            ])
+            .current_dir(repo_clean.path())
+            .status()
+            .expect("git commit lock");
+        assert!(status.success());
+        assert!(!is_untracked_lockfile(repo_clean.path()).expect("tracked lock is not untracked"));
+
+        let mut workspace = Workspace::default();
+        workspace.projects.insert(
+            "untracked".into(),
+            project(&repo_untracked.path().to_string_lossy(), &[]),
+        );
+        workspace.projects.insert(
+            "clean".into(),
+            project(&repo_clean.path().to_string_lossy(), &[]),
+        );
+        diff_workspace(&workspace, "HEAD").expect("diff workspace across untracked and clean");
+    }
+
+    #[test]
+    fn check_workspace_surfaces_command_errors() {
+        let mut workspace = Workspace::default();
+        workspace
+            .projects
+            .insert("broken".into(), project("broken", &[]));
+        let err = check_workspace_with(&workspace, |_| Err(anyhow::anyhow!("boom\u{1b}]0;x\u{7}")))
+            .expect_err("command error must fail workspace check");
+        assert!(err.to_string().contains("1 failed to check"));
     }
 }

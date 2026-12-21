@@ -1288,3 +1288,16 @@ pub(crate) fn qualified_package_name<'a>(
         None => Cow::Borrowed(name),
     }
 }
+
+#[cfg(test)]
+mod deb_version_tests {
+    use super::compare_deb_versions;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn compare_deb_versions_handles_equal_strings_and_tilde_ordering() {
+        assert_eq!(compare_deb_versions("1.0-1", "1.0-1"), Ordering::Equal);
+        assert_eq!(compare_deb_versions("1.0~rc1", "1.0a"), Ordering::Less);
+        assert_eq!(compare_deb_versions("1.0a", "1.0~rc1"), Ordering::Greater);
+    }
+}

@@ -1157,4 +1157,46 @@ pub(crate) mod tests {
             drop(guard);
         });
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn nested_quiesce_defers_success_and_covers_verbose_quiet_and_colored_summary() {
+        temp_env::with_vars([("CLICOLOR_FORCE", Some("1")), ("NO_COLOR", None)], || {
+            configure_output(0, false);
+            let outer = quiesce_terminal();
+            let inner = quiesce_terminal();
+            print_success("deferred ok");
+            drop(inner);
+            {
+                let state = lock_quiesce_state();
+                assert_eq!(state.count, 1);
+                assert_eq!(state.deferred.len(), 1);
+            }
+            drop(outer);
+
+            configure_output(1, false);
+            let _aur = aur_build_progress("demo-pkg", std::path::Path::new("/tmp/demo-pkg.log"));
+            let updates = vec![
+                crate::package_managers::types::UpdateInfo {
+                    name: "yay-bin".to_string(),
+                    architecture: None,
+                    old_version: "1.0-1".to_string(),
+                    new_version: "2.0-1".to_string(),
+                    repo: "aur".to_string(),
+                },
+                crate::package_managers::types::UpdateInfo {
+                    name: "ripgrep".to_string(),
+                    architecture: None,
+                    old_version: "14.0-1".to_string(),
+                    new_version: "14.1-1".to_string(),
+                    repo: "extra".to_string(),
+                },
+            ];
+            print_update_summary(&updates);
+
+            configure_output(0, true);
+            print_up_to_date();
+            configure_output(0, false);
+        });
+    }
 }

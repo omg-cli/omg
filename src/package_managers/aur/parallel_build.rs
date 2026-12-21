@@ -635,4 +635,17 @@ mod tests {
                 .contains("Circular dependency")
         );
     }
+
+    #[tokio::test]
+    async fn build_packages_rejects_unattended_interactive_review() {
+        let client = AurClient::new()
+            .expect("default AUR client")
+            .with_attended(false);
+        let builder = ParallelBuilder::new(Arc::new(client), 2);
+        let error = builder
+            .build_packages(vec![BuildJob::new("demo".to_string(), vec![])])
+            .await
+            .expect_err("unattended review must fail fast");
+        assert!(error.to_string().contains("no interactive terminal"));
+    }
 }

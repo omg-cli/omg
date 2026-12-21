@@ -210,8 +210,15 @@ pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
     if !crate::core::telemetry::is_enhanced_telemetry_enabled() || events.is_empty() {
         return Ok(());
     }
+    send_batch_to(super::service_api::CLI_BATCH, &CIRCUIT, events).await
+}
 
-    let permit = RequestPermit::acquire(&CIRCUIT, Instant::now())?;
+async fn send_batch_to(
+    endpoint: &str,
+    circuit: &Mutex<CircuitState>,
+    events: Vec<TelemetryEvent>,
+) -> Result<()> {
+    let permit = RequestPermit::acquire(circuit, Instant::now())?;
     let fingerprint = license_fingerprint();
     let payloads = events
         .into_iter()
@@ -227,7 +234,7 @@ pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
     let client = crate::core::http::shared_client();
 
     let response = client
-        .post(super::service_api::CLI_BATCH)
+        .post(endpoint)
         .json(&batch)
         .timeout(REQUEST_TIMEOUT)
         .send()
@@ -349,5 +356,41 @@ mod tests {
             .expect("second cooldown elapsed")
             .finish(true, recovery);
         assert!(RequestPermit::acquire(&circuit, recovery).is_ok());
+    }
+
+    #[tokio::test]
+    async fn send_batch_to_delivers_payload_and_records_circuit_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for status in ["200 OK", "500 Internal Server Error"] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.expect("read req");
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("write resp");
+            }
+        });
+
+        let circuit = Mutex::new(CircuitState::Closed(0));
+        let event = TelemetryEvent::Command(CommandEvent {
+            command: "search".to_string(),
+            duration_ms: 12,
+            success: true,
+            backend: Some("alpm".to_string()),
+        });
+        let url = format!("http://{addr}/batch");
+        send_batch_to(&url, &circuit, vec![event.clone()])
+            .await
+            .expect("200 OK batch");
+        assert!(send_batch_to(&url, &circuit, vec![event]).await.is_err());
+        server.await.expect("server done");
     }
 }

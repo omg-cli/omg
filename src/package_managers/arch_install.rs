@@ -382,15 +382,11 @@ mod tests {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || tx.send(read_handoff(&handoff)).unwrap());
-        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
-        if result.is_err() {
-            // Release a blocked open on regression so the worker can exit.
-            let _writer = File::options().write(true).open(&path).unwrap();
-            worker.join().unwrap();
-            panic!("descriptor validation did not finish without a writer");
-        }
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("descriptor validation did not finish without a writer");
         worker.join().unwrap();
-        let error = result.unwrap().unwrap_err();
+        let error = result.unwrap_err();
         assert!(error.to_string().contains("bounded regular file"));
     }
 

@@ -1726,4 +1726,293 @@ mod tests {
             repository_database_urls(&config).expect_err("missing repo policy must fail closed");
         assert!(error.to_string().contains("extra"), "{error:#}");
     }
+
+    async fn spawn_http_script(responses: Vec<&'static str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept test connection");
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write test response");
+            }
+        });
+        format!("http://{addr}/core.db")
+    }
+
+    #[tokio::test]
+    async fn staging_and_live_metadata_error_paths_are_covered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"file")?;
+
+        let mkdir_err = begin_same_dir_temp(&blocker.join("nested/core.db"))
+            .await
+            .expect_err("cannot create directory beneath regular file");
+        assert!(
+            mkdir_err
+                .to_string()
+                .contains("Failed to create download directory")
+        );
+
+        let temp_err = begin_same_dir_temp(Path::new("/proc/core.db"))
+            .await
+            .expect_err("cannot create temp file in procfs root");
+        assert!(
+            temp_err
+                .to_string()
+                .contains("Failed to create temporary download")
+        );
+
+        let live = dir.path().join("core.db");
+        std::fs::write(&live, b"db")?;
+        let wrong_mtime = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let stale_err = stage_unchanged_database(&live, &dir.path().join("staged.db"), wrong_mtime)
+            .await
+            .expect_err("mtime mismatch must fail");
+        assert!(
+            stale_err
+                .to_string()
+                .contains("Live database changed before staging")
+        );
+
+        assert!(
+            live_entry_metadata_async(&dir.path().join("missing"))
+                .await?
+                .is_none()
+        );
+        assert!(live_entry_metadata_async(&live).await?.is_some());
+        let meta_err = live_entry_metadata_async(&blocker.join("child"))
+            .await
+            .expect_err("non-directory parent must fail");
+        assert!(meta_err.to_string().contains("Failed to inspect"));
+
+        let mut staging = tempfile::tempdir_in(dir.path())?;
+        let staged = staging.path().join("core.staged");
+        std::fs::write(&staged, b"new")?;
+        let files = [StagedFile {
+            staged,
+            destination: live,
+            publish: true,
+        }];
+        let concurrent_err =
+            commit_staged_files_checked(&files, 0, dir.path(), &mut staging, Some(&[None]))
+                .expect_err("changed live stamp must abort publication");
+        assert!(concurrent_err.to_string().contains("changed concurrently"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signature_download_outcomes_and_retries_are_covered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = Client::new();
+        let live_sig = dir.path().join("core.db.sig");
+        let staged_dir_sig = dir.path().join("staged-dir.sig");
+        std::fs::create_dir(&staged_dir_sig)?;
+
+        let clear_err = download_database_signature(
+            &client,
+            "http://127.0.0.1:1/core.db",
+            &staged_dir_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("directory at staged signature cannot be cleared");
+        assert!(
+            clear_err
+                .to_string()
+                .contains("Failed to clear a staged database signature")
+        );
+
+        let staged_sig = dir.path().join("core.db.sig.staged");
+        let invalid_url_err = download_database_signature(
+            &client,
+            "not-a-url",
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("invalid URL fails immediately without retrying");
+        assert!(
+            invalid_url_err
+                .to_string()
+                .contains("Failed to download database signature")
+        );
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let closed_addr = closed.local_addr()?;
+        drop(closed);
+        let closed_err = download_database_signature(
+            &client,
+            &format!("http://{closed_addr}/core.db"),
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("refused connection exhausts retries");
+        assert!(
+            closed_err
+                .to_string()
+                .contains("Failed to download database signature")
+        );
+
+        let r404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r503 =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r200_empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let optional = alpm::SigLevel::DATABASE | alpm::SigLevel::DATABASE_OPTIONAL;
+
+        let url_opt_ok = spawn_http_script(vec![r404]).await;
+        download_database_signature(&client, &url_opt_ok, &staged_sig, &live_sig, optional).await?;
+
+        std::fs::write(&live_sig, b"existing-sig")?;
+        let url_downgrade = spawn_http_script(vec![r404]).await;
+        let downgrade_err =
+            download_database_signature(&client, &url_downgrade, &staged_sig, &live_sig, optional)
+                .await
+                .expect_err("existing live signature blocks unsigned downgrade");
+        assert!(downgrade_err.to_string().contains("refusing to downgrade"));
+
+        let blocker = dir.path().join("blocker-sig");
+        std::fs::write(&blocker, b"file")?;
+        let url_bad_meta = spawn_http_script(vec![r404]).await;
+        let meta_err = download_database_signature(
+            &client,
+            &url_bad_meta,
+            &staged_sig,
+            &blocker.join("core.db.sig"),
+            optional,
+        )
+        .await
+        .expect_err("invalid live signature parent fails");
+        assert!(meta_err.to_string().contains("Failed to inspect"));
+
+        let url_503 = spawn_http_script(vec![r503, r503, r503]).await;
+        let retry_status_err = download_database_signature(
+            &client,
+            &url_503,
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("503 exhausts retries");
+        assert!(retry_status_err.to_string().contains("503"));
+
+        let url_403 = spawn_http_script(vec![r403]).await;
+        let forbidden_err = download_database_signature(
+            &client,
+            &url_403,
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("403 advances to next mirror");
+        assert!(forbidden_err.to_string().contains("403"));
+
+        let url_empty = spawn_http_script(vec![r200_empty, r200_empty, r200_empty]).await;
+        let empty_err = download_database_signature(
+            &client,
+            &url_empty,
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("empty signature body exhausts retries");
+        assert!(empty_err.to_string().contains("was empty"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_db_covers_mirror_race_connect_err_304_and_sig_failures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = Client::new();
+        let staged = dir.path().join("staged.db");
+        let staged_sig = dir.path().join("staged.db.sig");
+        let live = dir.path().join("live.db");
+        let task = ProgressTask::start(&TaskSpec {
+            label: "core".to_string(),
+            kind: TaskKind::Bytes { total: None },
+            accent: Accent::Database,
+        });
+
+        let r200_head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r200_db = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\ndb";
+        let r304 = "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n";
+        let r403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        let mirror_a = spawn_http_script(vec![r200_head, r200_db, r403]).await;
+        let mirror_b = spawn_http_script(vec![r403, r403]).await;
+        let race_err = download_db(
+            &client,
+            vec![mirror_a, mirror_b],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::DATABASE,
+            &task,
+        )
+        .await
+        .expect_err("mirror A sig failure and mirror B 403 both fail");
+        assert!(race_err.to_string().contains("403"));
+
+        let url_unexpected_304 = spawn_http_script(vec![r304]).await;
+        let unexpected_304_err = download_db(
+            &client,
+            vec![url_unexpected_304],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::DATABASE,
+            &task,
+        )
+        .await
+        .expect_err("304 without existing live database must fail");
+        assert!(
+            unexpected_304_err
+                .to_string()
+                .contains("Unexpected HTTP 304")
+        );
+
+        let connect_err = download_db(
+            &client,
+            vec!["not-a-url".to_string()],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::NONE,
+            &task,
+        )
+        .await
+        .expect_err("invalid URL fails to connect");
+        assert!(connect_err.to_string().contains("Failed to connect"));
+
+        std::fs::write(&live, b"db")?;
+        let url_304_sig_fail = spawn_http_script(vec![r304, r403]).await;
+        let sig_304_err = download_db(
+            &client,
+            vec![url_304_sig_fail],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::DATABASE,
+            &task,
+        )
+        .await
+        .expect_err("304 with failing signature fails");
+        assert!(sig_304_err.to_string().contains("403"));
+        Ok(())
+    }
 }

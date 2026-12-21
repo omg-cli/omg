@@ -22,6 +22,11 @@ const MAX_UPDATE_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 const MINIMAL_PROBE_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
+#[cfg(all(unix, target_os = "macos"))]
+const PS_PATH: &str = "/bin/ps";
+#[cfg(all(unix, not(target_os = "macos")))]
+const PS_PATH: &str = "/usr/bin/ps";
+
 fn stage_update_binary(new_binary: &Path, destination: &Path) -> Result<tempfile::NamedTempFile> {
     let parent = destination
         .parent()
@@ -224,11 +229,11 @@ async fn wait_for_probe_exit_without_reaping(group: u32) -> Result<()> {
 
 #[cfg(unix)]
 async fn ensure_probe_group_empty(group: u32, name: &str) -> Result<()> {
-    let ps = if cfg!(target_os = "macos") {
-        "/bin/ps"
-    } else {
-        "/usr/bin/ps"
-    };
+    ensure_probe_group_empty_with(PS_PATH, group, name).await
+}
+
+#[cfg(unix)]
+async fn ensure_probe_group_empty_with(ps: &str, group: u32, name: &str) -> Result<()> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::process::Command::new(ps)
@@ -270,14 +275,10 @@ async fn ensure_probe_group_empty(group: u32, name: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(super) fn kill_probe_group(group: u32) -> Result<()> {
+fn map_killpg_result(result: std::result::Result<(), nix::errno::Errno>) -> Result<()> {
     use nix::errno::Errno;
-    use nix::sys::signal::{Signal, killpg};
-    use nix::unistd::Pid;
 
-    let group = i32::try_from(group).context("Version probe process ID exceeded i32")?;
-    let group_pid = Pid::from_raw(group);
-    match killpg(group_pid, Signal::SIGKILL) {
+    match result {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
         // On macOS, killpg(2) returns EPERM when the process group contains
         // only an exited/zombie leader awaiting wait(2) (Linux returns ESRCH).
@@ -285,6 +286,16 @@ pub(super) fn kill_probe_group(group: u32) -> Result<()> {
         Err(Errno::EPERM) => Ok(()),
         Err(error) => Err(error).context("Failed to kill version probe group"),
     }
+}
+
+#[cfg(unix)]
+pub(super) fn kill_probe_group(group: u32) -> Result<()> {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+
+    let group = i32::try_from(group).context("Version probe process ID exceeded i32")?;
+    let group_pid = Pid::from_raw(group);
+    map_killpg_result(killpg(group_pid, Signal::SIGKILL))
 }
 
 pub(super) fn extract_update_pair(
@@ -461,10 +472,11 @@ pub(super) fn extract_update_binaries(
             relative.display()
         );
         let dest_path = extract_dir.join(&relative);
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create {}", parent.display()))?;
-        }
+        let parent = dest_path
+            .parent()
+            .context("Extracted update binary has no parent directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
         let expected_size = entry.size();
         anyhow::ensure!(
             expected_size <= MAX_UPDATE_BINARY_BYTES,
@@ -503,4 +515,146 @@ pub(super) fn extract_update_binaries(
         );
     }
     Ok((found, found_daemon))
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_group_inspection_handles_missing_unexecutable_and_short_lines() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let missing = ensure_probe_group_empty_with("/nonexistent-omg-ps", 999_999, "omg")
+            .await
+            .expect_err("missing ps must fail");
+        assert!(missing.to_string().contains("Missing prerequisite"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nonexec = dir.path().join("ps-nonexec");
+        fs::write(&nonexec, b"#!/bin/sh\n").expect("write nonexec");
+        fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        let perm_err =
+            ensure_probe_group_empty_with(nonexec.to_str().expect("utf8"), 999_999, "omg")
+                .await
+                .expect_err("unexecutable ps must fail");
+        assert!(
+            perm_err
+                .to_string()
+                .contains("Failed to inspect version probe process group")
+        );
+
+        let fake_ps = dir.path().join("ps-short");
+        fs::write(&fake_ps, b"#!/bin/sh\nprintf '12345\\n999999 999999\\n'\n")
+            .expect("write fake ps");
+        fs::set_permissions(&fake_ps, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        ensure_probe_group_empty_with(fake_ps.to_str().expect("utf8"), 999_999, "omg")
+            .await
+            .expect("short ps line is skipped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killpg_maps_unexpected_errno_to_error() {
+        let err = map_killpg_result(Err(nix::errno::Errno::EINVAL)).expect_err("EINVAL must error");
+        assert!(
+            err.to_string()
+                .contains("Failed to kill version probe group")
+        );
+    }
+
+    #[test]
+    fn install_pair_reports_backup_and_rollback_failures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cli = dir.path().join("cand-omg");
+        let daemon = dir.path().join("cand-omgd");
+        fs::write(&cli, b"new-cli").expect("write cli");
+        fs::write(&daemon, b"new-daemon").expect("write daemon");
+
+        // Missing primary destination fails during backup.
+        let missing_dir = dir.path().join("missing");
+        fs::create_dir(&missing_dir).expect("mkdir missing");
+        let backup_err = install_update_pair_with(
+            &cli,
+            &daemon,
+            &missing_dir.join("omg"),
+            persist_update_binary,
+        )
+        .expect_err("missing omg destination must fail backup");
+        assert!(backup_err.to_string().contains("Cannot back up"));
+
+        // Missing daemon (`backup == None`) + failure before daemon is created hits NotFound rollback.
+        let absent_dir = dir.path().join("absent-daemon");
+        fs::create_dir(&absent_dir).expect("mkdir absent");
+        fs::write(absent_dir.join("omg"), b"old-cli").expect("write old cli");
+        let clean_rollback =
+            install_update_pair_with(&cli, &daemon, &absent_dir.join("omg"), |_staged, _dest| {
+                anyhow::bail!("simulated replace error")
+            })
+            .expect_err("replace failure must surface");
+        assert!(
+            clean_rollback
+                .to_string()
+                .contains("previous OMG binaries restored")
+        );
+
+        // Missing daemon (`backup == None`) + directory planted at daemon path causes remove_file error.
+        let dir_err =
+            install_update_pair_with(&cli, &daemon, &absent_dir.join("omg"), |_staged, dest| {
+                fs::create_dir(dest).expect("plant blocking dir");
+                anyhow::bail!("simulated replace error")
+            })
+            .expect_err("failed remove_file rollback must report attention");
+        assert!(dir_err.to_string().contains("rollback needs attention"));
+
+        // Existing daemon (`backup == Some`) + non-empty dir planted at daemon path fails persist rollback.
+        let existing_dir = dir.path().join("existing-daemon");
+        fs::create_dir(&existing_dir).expect("mkdir existing");
+        fs::write(existing_dir.join("omg"), b"old-cli").expect("write old cli");
+        fs::write(existing_dir.join("omgd"), b"old-daemon").expect("write old daemon");
+        let persist_err =
+            install_update_pair_with(&cli, &daemon, &existing_dir.join("omg"), |_staged, dest| {
+                fs::remove_file(dest).expect("remove old daemon");
+                fs::create_dir(dest).expect("create blocking dir");
+                fs::write(dest.join("blocker"), b"x").expect("populate blocking dir");
+                anyhow::bail!("simulated replace error")
+            })
+            .expect_err("failed persist rollback must report attention");
+        assert!(persist_err.to_string().contains("rollback needs attention"));
+    }
+
+    #[test]
+    fn extract_update_binaries_skips_curdir_entry() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut curdir = tar::Header::new_gnu();
+        curdir.set_entry_type(tar::EntryType::Directory);
+        curdir.set_size(0);
+        curdir.set_mode(0o755);
+        curdir.set_cksum();
+        builder
+            .append_data(&mut curdir, ".", std::io::empty())
+            .expect("append curdir");
+        for (name, body) in [("omg", b"cli" as &[u8]), ("omgd", b"daemon" as &[u8])] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, body)
+                .expect("append binary");
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&builder.into_inner().expect("tar bytes"))
+            .expect("gzip write");
+        let gz = encoder.finish().expect("gzip finish");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cli, daemon) =
+            extract_update_binaries(&gz, dir.path(), "omg-v1.0.0.tar.gz").expect("extract");
+        assert!(cli.is_some());
+        assert!(daemon.is_some());
+    }
 }

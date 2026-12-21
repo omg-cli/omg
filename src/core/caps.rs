@@ -104,4 +104,17 @@ mod tests {
         });
         crate::cli::modern_ui::configure_output(0, false);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn turbo_hint_returns_false_when_data_dir_cannot_be_created() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").expect("create blocking file");
+        crate::cli::modern_ui::configure_output(0, false);
+        temp_env::with_var("OMG_DATA_DIR", Some(blocker.as_os_str()), || {
+            assert!(!maybe_show_turbo_hint());
+        });
+    }
 }

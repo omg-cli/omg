@@ -286,26 +286,10 @@ pub async fn pull(_ctx: &CliContext) -> Result<()> {
     }
 }
 
-/// List team members
-pub async fn members(_ctx: &CliContext) -> Result<()> {
-    let members = license::fetch_team_members().await?;
-
-    if members.is_empty() {
-        execute_cmd(Cmd::batch([
-            Cmd::header("Team Members", "No members found"),
-            Cmd::spacer(),
-            Cmd::info(
-                "Team members appear here after machines link with `omg account link --token-stdin`",
-            ),
-        ]))?;
-        return Ok(());
-    }
-
-    let now = jiff::Timestamp::now().as_second();
-
-    let mut member_list = vec![];
+fn format_member_rows(members: &[license::TeamMember], now: i64) -> (Vec<String>, usize) {
+    let mut member_list = Vec::with_capacity(members.len() * 3);
     let mut active_count = 0usize;
-    for member in &members {
+    for member in members {
         let last_seen_ts = crate::cli::parse_timestamp_opt(&member.last_seen_at);
         let is_active = recently_active(last_seen_ts, now);
         active_count += usize::from(is_active);
@@ -329,6 +313,26 @@ pub async fn members(_ctx: &CliContext) -> Result<()> {
         member_list.push(format!("  Last active: {last_sync}"));
         member_list.push(format!("  Platform: {platform}"));
     }
+    (member_list, active_count)
+}
+
+/// List team members
+pub async fn members(_ctx: &CliContext) -> Result<()> {
+    let members = license::fetch_team_members().await?;
+
+    if members.is_empty() {
+        execute_cmd(Cmd::batch([
+            Cmd::header("Team Members", "No members found"),
+            Cmd::spacer(),
+            Cmd::info(
+                "Team members appear here after machines link with `omg account link --token-stdin`",
+            ),
+        ]))?;
+        return Ok(());
+    }
+
+    let (member_list, active_count) =
+        format_member_rows(&members, jiff::Timestamp::now().as_second());
 
     execute_cmd(Cmd::batch([
         Cmd::header(
@@ -632,33 +636,38 @@ fn activity_rows(logs: &[license::AuditLogEntry], days: u32, now: i64) -> Vec<St
         .collect()
 }
 
-/// Show team activity stream
-pub async fn activity(days: u32, _ctx: &CliContext) -> Result<()> {
-    let logs = license::fetch_audit_logs().await?;
-    let activity_list = activity_rows(&logs, days, jiff::Timestamp::now().as_second());
+fn render_activity_cmd(logs: &[license::AuditLogEntry], days: u32, now: i64) -> Cmd<()> {
+    let activity_list = activity_rows(logs, days, now);
     if activity_list.is_empty() {
-        execute_cmd(Cmd::batch([
+        return Cmd::batch([
             Cmd::header(
                 format!("Team Activity (last {days} days)"),
                 "No recent activity",
             ),
             Cmd::spacer(),
-        ]))?;
-        return Ok(());
+        ]);
     }
 
     let event_count = activity_list.len();
 
-    execute_cmd(Cmd::batch([
+    Cmd::batch([
         Cmd::header(
             format!("Team Activity (last {days} days)"),
             format!("{event_count} event(s)"),
         ),
         Cmd::spacer(),
         Cmd::card("Recent Activity", activity_list),
-    ]))?;
+    ])
+}
 
-    Ok(())
+/// Show team activity stream
+pub async fn activity(days: u32, _ctx: &CliContext) -> Result<()> {
+    let logs = license::fetch_audit_logs().await?;
+    execute_cmd(render_activity_cmd(
+        &logs,
+        days,
+        jiff::Timestamp::now().as_second(),
+    ))
 }
 
 #[cfg(test)]
@@ -711,5 +720,52 @@ mod tests {
         assert!(golden_path::create("", None, None, None, &ctx).is_err());
         assert!(golden_path::create("-flag", None, None, None, &ctx).is_err());
         assert!(golden_path::create("bad name!", None, None, None, &ctx).is_err());
+        assert!(
+            golden_path::create("valid-tpl", None, Some("../bad"), None, &ctx)
+                .expect_err("invalid python version must fail")
+                .to_string()
+                .contains("Invalid Python version")
+        );
+    }
+
+    #[test]
+    fn format_member_rows_and_render_activity_cover_active_empty_and_non_empty() {
+        let members = vec![
+            license::TeamMember {
+                machine_id: "abcdef1234567890".into(),
+                hostname: Some("workstation\x1b[31m".into()),
+                os: Some("linux".into()),
+                arch: Some("x86_64".into()),
+                omg_version: Some("1.0.0".into()),
+                last_seen_at: "1970-01-01T00:50:00Z".into(),
+                is_active: true,
+            },
+            license::TeamMember {
+                machine_id: "9876543210".into(),
+                hostname: None,
+                os: None,
+                arch: None,
+                omg_version: None,
+                last_seen_at: "invalid".into(),
+                is_active: false,
+            },
+        ];
+        let (rows, active) = format_member_rows(&members, 3600);
+        assert_eq!(active, 1);
+        assert_eq!(rows.len(), 6);
+        assert!(rows[0].contains("workstation[31m"));
+        assert!(rows[5].contains("unknown"));
+
+        let empty_cmd = render_activity_cmd(&[], 7, 86_400);
+        assert!(matches!(empty_cmd, Cmd::Batch(_)));
+        let log = license::AuditLogEntry {
+            created_at: "1970-01-01T12:00:00Z".into(),
+            action: "push".into(),
+            resource_type: Some("lock".into()),
+            resource_id: None,
+            ip_address: None,
+        };
+        let populated_cmd = render_activity_cmd(&[log], 7, 86_400);
+        assert!(matches!(populated_cmd, Cmd::Batch(_)));
     }
 }

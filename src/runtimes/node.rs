@@ -983,6 +983,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_requested_version_falls_back_to_installed_when_upstream_fails() -> Result<()> {
+        let fixture = super::super::test_https::HttpsFixture::new_with_statuses(
+            "nodejs.org",
+            vec![
+                ("/dist/index.json".into(), 503, b"unavailable".to_vec()),
+                ("/dist/index.json".into(), 503, b"unavailable".to_vec()),
+            ],
+        )
+        .await?;
+        let temp = tempfile::tempdir()?;
+        let versions = temp.path().join("node");
+        let installed = versions.join("20.11.1");
+        fs::create_dir_all(installed.join("bin"))?;
+        fs::write(installed.join("bin/node"), b"node")?;
+        super::super::common::mark_test_runtime_complete(&installed)?;
+        let manager = NodeManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: versions,
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+        assert_eq!(manager.resolve_requested_version("20").await?, "20.11.1");
+        assert!(manager.resolve_requested_version("22").await.is_err());
+        assert_eq!(fixture.finish().await?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     #[cfg(feature = "pgp")]
     async fn node_install_authenticates_the_signed_manifest_before_selecting_a_checksum()
     -> Result<()> {

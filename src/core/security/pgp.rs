@@ -1563,4 +1563,28 @@ pub(crate) mod tests {
             Err(PgpError::SignatureOpen { .. })
         ));
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn system_keyring_path_and_open_regular_nofollow_cover_distros_and_directories() {
+        for (distro, expected) in [
+            ("arch", Some("/usr/share/pacman/keyrings/archlinux.gpg")),
+            ("macos", None),
+            ("unknown", None),
+        ] {
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", Some("1")),
+                    ("OMG_TEST_DISTRO", Some(distro)),
+                ],
+                || {
+                    assert_eq!(system_keyring_path(), expected);
+                },
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = open_regular_nofollow(dir.path()).expect_err("directory must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }

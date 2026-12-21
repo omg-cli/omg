@@ -77,19 +77,13 @@ fn looks_like_date_parts(year: &str, month: &str, day: &str) -> bool {
 }
 
 fn is_date_parts(year: &str, month: &str, day: &str) -> bool {
-    if !looks_like_date_parts(year, month, day) {
-        return false;
-    }
-    let Ok(year) = year.parse::<i16>() else {
-        return false;
-    };
-    let Ok(month) = month.parse::<i8>() else {
-        return false;
-    };
-    let Ok(day) = day.parse::<i8>() else {
-        return false;
-    };
-    jiff::civil::Date::new(year, month, day).is_ok()
+    looks_like_date_parts(year, month, day)
+        && year
+            .parse::<i16>()
+            .ok()
+            .zip(month.parse::<i8>().ok())
+            .zip(day.parse::<i8>().ok())
+            .is_some_and(|((y, m), d)| jiff::civil::Date::new(y, m, d).is_ok())
 }
 
 fn is_rust_prerelease_segment(segment: &str) -> bool {
@@ -156,7 +150,7 @@ pub(crate) struct RustManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
     client: &'static reqwest::Client,
-    #[cfg(all(test, feature = "pgp"))]
+    #[cfg(feature = "pgp")]
     verify_manifest_signatures: bool,
 }
 
@@ -166,7 +160,7 @@ impl RustManager {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/rust"),
             client: download_client(),
-            #[cfg(all(test, feature = "pgp"))]
+            #[cfg(feature = "pgp")]
             verify_manifest_signatures: true,
         }
     }
@@ -855,13 +849,8 @@ impl RustManager {
             .await
             .with_context(|| format!("Failed to fetch Rust manifest from {url}"))?;
 
-        #[cfg(all(feature = "pgp", test))]
-        let verify_signatures = self.verify_manifest_signatures;
-        #[cfg(all(feature = "pgp", not(test)))]
-        let verify_signatures = true;
-
         #[cfg(feature = "pgp")]
-        if verify_signatures {
+        if self.verify_manifest_signatures {
             let verifier = rust_release_verifier()?;
             let sig_url = format!("{url}.asc");
             let signature = super::common::download_bounded_sidecar(
@@ -2644,7 +2633,8 @@ xz_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             crate::core::security::pgp::PgpVerifier::from_public_key_bytes(
                 &public_key,
                 &[&fingerprint],
-            )?,
+            )
+            .expect("fixture verifier"),
             signer,
         ))
     }
@@ -2868,5 +2858,172 @@ version = "1.79.0 (2024-06-13)"
         assert!(!channel_release_changed(&exact, Some("1.78.0"), &manifest)?);
         assert!(!channel_release_changed(&dated, Some("1.78.0"), &manifest)?);
         Ok(())
+    }
+
+    #[test]
+    fn date_parts_and_toolchain_channel_and_component_checksum_fallbacks() {
+        assert!(!is_date_parts("2025", "1", "01"));
+        assert!(is_date_parts("2025", "01", "15"));
+        assert!(!is_date_parts("2025", "02", "30"));
+
+        assert_eq!(
+            RustManager::completion_channel(
+                Path::new("rust-toolchain.toml"),
+                "[toolchain]\ntargets = [\"wasm32-unknown-unknown\"]\n",
+            )
+            .expect("targets-only toolchain file"),
+            None
+        );
+        assert_eq!(
+            RustManager::completion_channel(
+                Path::new("rust-toolchain.toml"),
+                "[toolchain]\nprofile = \"minimal\"\n",
+            )
+            .expect("profile-only toolchain file"),
+            None
+        );
+
+        let xz_hash = "a".repeat(64);
+        let gz_hash = "b".repeat(64);
+        let manifest: toml::Value = toml::from_str(&format!(
+            r#"
+[pkg.rustc.target.x86_64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/rustc.tar.gz"
+hash = "{gz_hash}"
+xz_url = "https://static.rust-lang.org/dist/rustc.tar.xz"
+xz_hash = "{xz_hash}"
+"#
+        ))
+        .expect("parse manifest");
+        assert_eq!(
+            manifest_component_checksum(
+                &manifest,
+                "rustc",
+                "x86_64-unknown-linux-gnu",
+                "https://static.rust-lang.org/dist/other.tar.xz",
+            )
+            .expect("xz fallback"),
+            xz_hash
+        );
+        assert_eq!(
+            manifest_component_checksum(
+                &manifest,
+                "rustc",
+                "x86_64-unknown-linux-gnu",
+                "https://static.rust-lang.org/dist/other.tar.gz",
+            )
+            .expect("gz fallback"),
+            gz_hash
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_rolling_channel_and_additional_target_and_dated_verifier_paths() {
+        let fixture = super::super::test_https::HttpsFixture::new_with_statuses(
+            "static.rust-lang.org",
+            vec![
+                (
+                    "/dist/channel-rust-stable.toml".to_owned(),
+                    404,
+                    b"not found".to_vec(),
+                ),
+                #[cfg(feature = "pgp")]
+                (
+                    "/dist/2025-01-15/channel-rust-nightly.toml".to_owned(),
+                    404,
+                    b"not found".to_vec(),
+                ),
+            ],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = {
+            #[cfg(feature = "pgp")]
+            let mut manager = RustManager::test_fixture(
+                dir.path().to_path_buf(),
+                Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            );
+            #[cfg(feature = "pgp")]
+            {
+                manager.verify_manifest_signatures = false;
+            }
+            #[cfg(not(feature = "pgp"))]
+            let manager = RustManager::test_fixture(
+                dir.path().to_path_buf(),
+                Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            );
+            manager
+        };
+        assert!(manager.restore("stable").await.is_err());
+
+        #[cfg(feature = "pgp")]
+        {
+            let (verifier, _) = fixture_rust_signer().expect("fixture signer");
+            assert!(
+                manager
+                    .fetch_manifest_with_verifier("nightly", Some("2025-01-15"), &verifier)
+                    .await
+                    .is_err()
+            );
+        }
+
+        let toolchain = RustToolchainSpec::parse("1.80.0").expect("toolchain spec");
+        let lease = manager.lock_mutations().expect("mutation lease");
+        let empty_manifest: toml::Value = toml::from_str(
+            r#"
+[pkg.rustc]
+version = "1.80.0 (2024-07-25)"
+"#,
+        )
+        .expect("manifest");
+        let extra_target = vec!["wasm32-unknown-unknown".to_owned()];
+        assert!(
+            manager
+                .install_from_manifest(
+                    &toolchain,
+                    &[],
+                    &extra_target,
+                    &empty_manifest,
+                    ToolchainPublication::Create,
+                    &lease,
+                )
+                .await
+                .is_err()
+        );
+
+        let version_dir = manager.toolchain_dir(&toolchain);
+        fs::create_dir_all(version_dir.join("bin")).expect("bin dir");
+        fs::write(version_dir.join("bin/rustc"), b"#!/bin/sh\n").expect("rustc");
+        RustManager::write_metadata(
+            &version_dir,
+            &RustToolchainMetadata {
+                release: Some("1.80.0 (2024-07-25)".to_owned()),
+                components: BTreeSet::new(),
+                targets: BTreeSet::new(),
+            },
+        )
+        .expect("write metadata");
+        super::super::security::fixture_bind_candidate(
+            "rust",
+            &toolchain.name(),
+            &version_dir,
+            &version_dir,
+        )
+        .expect("bind base");
+        assert!(
+            manager
+                .apply_incremental_from_manifest(
+                    &toolchain,
+                    &[],
+                    &extra_target,
+                    &empty_manifest,
+                    &lease,
+                )
+                .await
+                .is_err()
+        );
+        assert!(!fixture.finish().await.expect("requests settled").is_empty());
     }
 }

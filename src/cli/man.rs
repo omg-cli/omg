@@ -11,17 +11,21 @@ use std::path::{Path, PathBuf};
 use super::args::Cli;
 use super::style;
 
-/// Generate man pages for all OMG commands
-pub fn generate(output_dir: Option<String>) -> Result<()> {
-    let output_path = if let Some(dir) = output_dir {
+fn resolve_output_path(output_dir: Option<String>, data_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = output_dir {
         PathBuf::from(shellexpand(&dir))
     } else {
         // Default to the user's XDG/platform data dir (typically ~/.local/share/man/man1)
-        dirs::data_dir()
+        data_dir
             .unwrap_or_else(|| PathBuf::from(shellexpand("~/.local/share")))
             .join("man")
             .join("man1")
-    };
+    }
+}
+
+/// Generate man pages for all OMG commands
+pub fn generate(output_dir: Option<String>) -> Result<()> {
+    let output_path = resolve_output_path(output_dir, dirs::data_dir());
 
     // Create output directory if it doesn't exist
     fs::create_dir_all(&output_path)
@@ -88,4 +92,23 @@ fn shellexpand(path: &str) -> String {
         return path.replacen('~', &home, 1);
     }
     path.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_output_path_falls_back_when_data_dir_is_missing() {
+        let path = resolve_output_path(None, None);
+        assert!(path.ends_with("man/man1"));
+        assert_eq!(
+            resolve_output_path(Some("/tmp/custom".to_string()), None),
+            PathBuf::from("/tmp/custom")
+        );
+        assert_eq!(
+            resolve_output_path(None, Some(PathBuf::from("/var/share"))),
+            PathBuf::from("/var/share/man/man1")
+        );
+    }
 }

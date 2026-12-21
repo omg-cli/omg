@@ -108,19 +108,12 @@ fn canonicalize_deepest_ancestor(path: &Path, field_name: &str) -> Result<PathBu
     let mut current = path;
     loop {
         match std::fs::symlink_metadata(current) {
-            Ok(meta) => {
+            Ok(_) => {
                 let resolved = current.canonicalize().with_context(|| {
-                    if meta.file_type().is_symlink() {
-                        format!(
-                            "Config error: {field_name} contains a dangling or unresolvable symlink: {}",
-                            current.display()
-                        )
-                    } else {
-                        format!(
-                            "Config error: failed to canonicalize {field_name} ancestor {}",
-                            current.display()
-                        )
-                    }
+                    format!(
+                        "Config error: {field_name} cannot resolve ancestor {} (dangling symlink or unreadable path)",
+                        current.display()
+                    )
                 })?;
                 let mut rebuilt = resolved;
                 for component in tail.into_iter().rev() {
@@ -129,13 +122,11 @@ fn canonicalize_deepest_ancestor(path: &Path, field_name: &str) -> Result<PathBu
                 return Ok(rebuilt);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(file_name) = current.file_name() else {
+                let (Some(file_name), Some(parent)) = (current.file_name(), current.parent())
+                else {
                     return Ok(path.to_path_buf());
                 };
                 tail.push(file_name.to_os_string());
-                let Some(parent) = current.parent() else {
-                    return Ok(path.to_path_buf());
-                };
                 current = parent;
             }
             Err(error) => {
@@ -626,22 +617,18 @@ impl Settings {
         if !metadata.file_type().is_file() {
             anyhow::bail!("Config must be a regular file: {}", config_path.display());
         }
-        // Security: Check file size before reading to prevent DoS
-        if metadata.len() > MAX_CONFIG_SIZE {
-            anyhow::bail!(
-                "Config file too large: {} bytes (max {} bytes)",
-                metadata.len(),
-                MAX_CONFIG_SIZE
-            );
-        }
 
+        // Security: bound read to MAX_CONFIG_SIZE + 1 so both statically
+        // oversized files and files that grow during read fail closed.
         let mut bytes = Vec::new();
         file.take(MAX_CONFIG_SIZE + 1)
             .read_to_end(&mut bytes)
             .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
         if (bytes.len() as u64) > MAX_CONFIG_SIZE {
             anyhow::bail!(
-                "Config file too large: >{MAX_CONFIG_SIZE} bytes (max {MAX_CONFIG_SIZE} bytes)"
+                "Config file too large: {} bytes (max {} bytes)",
+                metadata.len().max(bytes.len() as u64),
+                MAX_CONFIG_SIZE
             );
         }
 
@@ -737,11 +724,15 @@ impl Settings {
     /// Hold this lease across the complete read-modify-save operation.
     pub(crate) fn write_lock() -> Result<std::fs::File> {
         let path = Self::config_path()?.with_extension("lock");
+        Self::write_lock_at(&path)
+    }
+
+    fn write_lock_at(path: &Path) -> Result<std::fs::File> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("Failed to create config directory")?;
         }
         #[cfg(not(unix))]
-        match std::fs::symlink_metadata(&path) {
+        match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 anyhow::bail!(
                     "Configuration lock must not be a symlink: {}",
@@ -764,7 +755,7 @@ impl Settings {
             options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
         }
         let lock = options
-            .open(&path)
+            .open(path)
             .context("Failed to open configuration lock")?;
         anyhow::ensure!(
             lock.metadata()
@@ -787,8 +778,12 @@ impl Settings {
 
     /// Save a complete settings value, replacing all managed values rather than patching a field.
     pub fn save(&self) -> Result<()> {
-        self.validate()?;
         let config_path = Self::config_path()?;
+        self.save_to(&config_path)
+    }
+
+    fn save_to(&self, config_path: &Path) -> Result<()> {
+        self.validate()?;
 
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)
@@ -798,7 +793,7 @@ impl Settings {
         // Merge into the existing document instead of reserializing: a full
         // rewrite destroys user comments and unknown keys. Only managed
         // tables are touched; everything else keeps its text verbatim.
-        let content = match Self::read_config_file(&config_path)? {
+        let content = match Self::read_config_file(config_path)? {
             Some(existing) => {
                 let mut document =
                     existing
@@ -818,7 +813,7 @@ impl Settings {
                 MAX_CONFIG_SIZE
             );
         }
-        crate::core::safe_ops::atomic_write_file_sync(&config_path, content)
+        crate::core::safe_ops::atomic_write_file_sync(config_path, content)
             .with_context(|| format!("Failed to write config: {}", config_path.display()))
     }
 
@@ -928,3 +923,47 @@ impl Settings {
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn canonicalize_deepest_ancestor_and_read_config_error_paths() {
+        let missing_rel = Path::new("nonexistent_omg_relative_dir");
+        assert_eq!(
+            canonicalize_deepest_ancestor(missing_rel, "pkgdest").expect("relative fallback"),
+            missing_rel
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular_file = dir.path().join("not_a_dir");
+        std::fs::write(&regular_file, b"file").expect("write file");
+        assert!(validate_config_path(&regular_file.join("child"), "pkgdest").is_err());
+
+        // Directory is rejected as a non-regular config file.
+        assert!(Settings::read_config_file(dir.path()).is_err());
+
+        // Oversized config file (> MAX_CONFIG_SIZE) is rejected.
+        let huge = dir.path().join("huge.toml");
+        std::fs::write(&huge, vec![b' '; (MAX_CONFIG_SIZE + 1) as usize]).expect("write huge");
+        assert!(Settings::read_config_file(&huge).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_lock_rejects_fifo_and_save_rejects_oversized_serialized_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("config.lock");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+            .expect("create fifo");
+        assert!(Settings::write_lock_at(&fifo).is_err());
+
+        // Existing valid config at MAX_CONFIG_SIZE bytes grows past limit on merge.
+        let config = dir.path().join("config.toml");
+        let mut comment = vec![b'#'; MAX_CONFIG_SIZE as usize];
+        comment[MAX_CONFIG_SIZE as usize - 1] = b'\n';
+        std::fs::write(&config, comment).expect("write near-limit config");
+        assert!(Settings::default().save_to(&config).is_err());
+    }
+}

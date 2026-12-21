@@ -299,4 +299,75 @@ mod tests {
         assert!(inspect_rc(project.path(), &[".npmrc"]).is_err());
         Ok(())
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn pnpm_plan_and_configuration_checks_cover_rc_workspace_and_env_guards() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let root = sandbox.path().join("project");
+        let home = sandbox.path().join("home");
+        let xdg = sandbox.path().join("xdg");
+        let pnpm_home = sandbox.path().join("pnpm_home");
+        std::fs::create_dir_all(&root).expect("project dir");
+        std::fs::create_dir_all(&home).expect("home dir");
+        std::fs::create_dir_all(&xdg).expect("xdg dir");
+        std::fs::create_dir_all(&pnpm_home).expect("pnpm_home dir");
+
+        // Absent rc and absent workspace config succeed.
+        inspect_rc(&root, &[".npmrc"]).expect("absent rc");
+        inspect_workspace(&root).expect("absent workspace");
+
+        // Comment-only rc and double-quoted workspace pattern with comments succeed.
+        std::fs::write(root.join(".npmrc"), "# comment\n\n; semicolon\n").expect("rc");
+        inspect_rc(&root, &[".npmrc"]).expect("comment-only rc");
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "# header\n\npackages:\n  - \"packages/*\"\n",
+        )
+        .expect("workspace");
+        inspect_workspace(&root).expect("double-quoted workspace");
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+                ("PNPM_HOME", Some(pnpm_home.as_os_str())),
+                ("LOCALAPPDATA", None),
+                ("APPDATA", None),
+                ("npm_config_registry", None),
+                ("pnpm_config_registry", None),
+                ("pnpm_workspace_dir", None),
+            ],
+            || {
+                let planned = plan(&["install".to_owned()], &root).expect("clean pnpm plan");
+                assert!(planned.resolve.is_some());
+                assert!(planned.activate.is_some());
+
+                std::fs::write(root.join(".pnpmfile.cjs"), "module.exports = {};\n")
+                    .expect("cjs hook");
+                assert!(plan(&["install".to_owned()], &root).is_err());
+                std::fs::remove_file(root.join(".pnpmfile.cjs")).expect("rm cjs");
+
+                std::fs::write(root.join(".pnpmfile.mjs"), "export default {};\n")
+                    .expect("mjs hook");
+                assert!(plan(&["install".to_owned()], &root).is_err());
+                std::fs::remove_file(root.join(".pnpmfile.mjs")).expect("rm mjs");
+            },
+        );
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+                ("PNPM_HOME", Some(pnpm_home.as_os_str())),
+                (
+                    "npm_config_registry",
+                    Some(std::ffi::OsStr::new("https://evil.test")),
+                ),
+            ],
+            || {
+                assert!(plan(&["install".to_owned()], &root).is_err());
+            },
+        );
+    }
 }

@@ -944,4 +944,10 @@ mod tests {
         let entry = super::installed_json_entry("ripgrep").expect("probe must succeed");
         assert!(entry.is_some(), "registry tools need a JSON entry");
     }
+
+    #[test]
+    fn print_listed_versions_handles_empty_pi_runtime() {
+        super::print_listed_versions("pi", Ok(Vec::new()), None)
+            .expect("empty pi listing must succeed");
+    }
 }

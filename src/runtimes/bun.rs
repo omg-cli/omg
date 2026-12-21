@@ -447,6 +447,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn resolve_requested_version_fetches_github_releases_for_partial_requests() -> Result<()>
+    {
+        let body = serde_json::to_vec(&serde_json::json!([
+            {"tag_name": "bun-v1.2.0", "prerelease": true, "assets": []},
+            {"tag_name": "bun-v1.0.18", "prerelease": false, "assets": []},
+            {"tag_name": "bun-v1.0.4", "prerelease": false, "assets": []}
+        ]))?;
+        let path = "/repos/oven-sh/bun/releases?per_page=100&page=1";
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(path.into(), body.clone()), (path.into(), body)],
+        )
+        .await?;
+        let versions = tempfile::tempdir()?;
+        let manager = BunManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+        assert_eq!(manager.resolve_requested_version("1.0").await?, "1.0.18");
+        assert!(manager.resolve_requested_version("9.9").await.is_err());
+        assert_eq!(fixture.finish().await?.len(), 2);
+        Ok(())
+    }
+
     #[test]
     fn bun_platform_is_host_specific() {
         const EXPECTED: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {

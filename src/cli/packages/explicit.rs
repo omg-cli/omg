@@ -100,12 +100,8 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
             return print_count(explicit, json);
         }
     }
-    let packages = crate::package_managers::list_explicit_fast().context(match backend {
-        crate::package_managers::Backend::MacOS => {
-            "Failed to list explicitly installed Homebrew packages"
-        }
-        _ => "Failed to list explicitly installed packages",
-    })?;
+    let packages = crate::package_managers::list_explicit_fast()
+        .context("Failed to list explicitly installed packages")?;
     if count {
         print_count(packages.len(), json)
     } else {
@@ -171,6 +167,49 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ExplicitJson::new(Vec::new())).unwrap(),
             serde_json::json!({"packages": [], "count": 0})
+        );
+    }
+
+    #[cfg(all(unix, feature = "arch"))]
+    #[test]
+    #[serial_test::serial]
+    fn explicit_arch_falls_back_on_daemon_eof_and_reads_local_db() {
+        struct RestoreAlpm;
+        impl Drop for RestoreAlpm {
+            fn drop(&mut self) {
+                crate::core::paths::reset_test_overrides();
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("alpm fixture");
+        let root = dir.path().join("root");
+        let db = dir.path().join("db");
+        let local = db.join("local");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(local.join("demo-1.0-1")).expect("create local db");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
+        std::fs::write(
+            local.join("demo-1.0-1/desc"),
+            "%NAME%\ndemo\n\n%VERSION%\n1.0-1\n\n%REASON%\n0\n\n",
+        )
+        .expect("write local desc");
+
+        let _restore = RestoreAlpm;
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root), Some(db));
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_TEST_DISTRO", None),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+            ],
+            || {
+                explicit_sync_with_json(true, true).expect("direct arch count fallback");
+                explicit_sync_with_json(false, true).expect("direct arch list fallback");
+                explicit_sync_with_json(true, false).expect("direct arch plain count");
+            },
         );
     }
 

@@ -1120,7 +1120,7 @@ case "$phase" in
    mkdir "$prefix/.omg-npm-advisory-review.json"
   fi
   ;;
- rebuild) ;;
+ rebuild) [ ! -f "$fixture/rebuild-reject" ] || exit 18 ;;
  *) exit 19 ;;
 esac
 "#).expect("owned npm phase fixture");
@@ -1643,5 +1643,19 @@ esac
         .err()
         .expect("new Node must have its own current evidence");
         assert!(format!("{error:#}").contains("evidence is missing"));
+    }
+
+    #[test]
+    fn rebuild_failure_refuses_activation_when_scripts_allowed() {
+        let fixture = Fixture::new();
+        fs::write(fixture.owner.path().join("rebuild-reject"), b"reject")
+            .expect("write rebuild failure marker");
+        let error = temp_env::with_var(ALLOW_NPM_SCRIPTS_ENV, Some(PACKAGE), || {
+            fixture
+                .install()
+                .err()
+                .expect("failed npm rebuild must refuse activation")
+        });
+        assert!(format!("{error:#}").contains("NPM lifecycle-script rebuild failed"));
     }
 }

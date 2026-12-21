@@ -45,6 +45,11 @@ impl LocalCommandRunner for EnterpriseCommands {
     }
 }
 
+fn write_report_file(path: &Path, report: &Report) -> Result<()> {
+    let content = serde_json::to_string_pretty(report)?;
+    crate::core::safe_ops::atomic_write_file_sync_private(path, &content)
+}
+
 /// Generate executive reports
 pub async fn reports(report_type: &str, _ctx: &CliContext) -> Result<()> {
     use crate::cli::packages::execute_cmd;
@@ -56,8 +61,7 @@ pub async fn reports(report_type: &str, _ctx: &CliContext) -> Result<()> {
     let report = generate_report(report_type).await?;
     let filename = format!("omg-report-{report_type}-{}.json", artifact_stamp());
 
-    let content = serde_json::to_string_pretty(&report)?;
-    crate::core::safe_ops::atomic_write_file_sync_private(&filename, &content)?;
+    write_report_file(Path::new(&filename), &report)?;
 
     let report_sections = vec![
         "Observed fleet machine count".to_string(),
@@ -149,23 +153,15 @@ pub fn audit_export(
     Ok(())
 }
 
-/// Scan for license compliance issues
-pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
-    use crate::cli::packages::execute_cmd;
-
-    if let Some(fmt) = export {
-        // Only formats with real serializers are offered; 'spdx' previously
-        // emitted JSON under an .spdx name, misrepresenting the artifact.
-        if !matches!(fmt.to_lowercase().as_str(), "json" | "csv") {
-            anyhow::bail!("Unsupported license export format '{fmt}'. Valid formats: json, csv");
-        }
+fn serialize_license_export(scan: &LicenseScan, format: &str) -> Result<String> {
+    if format.eq_ignore_ascii_case("csv") {
+        generate_license_csv(scan)
+    } else {
+        Ok(serde_json::to_string_pretty(scan)?)
     }
+}
 
-    let scan = perform_license_scan()?;
-
-    // Display results. Percentages are license assignments over all observed
-    // assignments, not packages: a package may legitimately declare more than
-    // one license, so package-count denominators can exceed 100%.
+fn render_license_scan_cmd(scan: LicenseScan, export_result: Cmd<()>) -> Cmd<()> {
     let license_inventory = license_inventory_rows(&scan);
 
     let mut violations = vec![];
@@ -173,23 +169,7 @@ pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
         violations.push(format!("{} - {}", violation.package, violation.reason));
     }
 
-    let export_result = if let Some(format) = export {
-        let filename = format!("license-scan-{}.{}", artifact_stamp(), format);
-        let content = if format.eq_ignore_ascii_case("csv") {
-            generate_license_csv(&scan)?
-        } else {
-            serde_json::to_string_pretty(&scan)?
-        };
-        crate::core::safe_ops::atomic_write_file_sync_private(&filename, content)?;
-        Cmd::batch([
-            Cmd::spacer(),
-            Cmd::success(format!("Exported to {filename}")),
-        ])
-    } else {
-        Cmd::none()
-    };
-
-    execute_cmd(Cmd::batch([
+    Cmd::batch([
         Cmd::header(
             "License Compliance Scan",
             format!("{} total packages", scan.total),
@@ -221,7 +201,36 @@ pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
             ])
         },
         export_result,
-    ]))
+    ])
+}
+
+/// Scan for license compliance issues
+pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+
+    if let Some(fmt) = export {
+        // Only formats with real serializers are offered; 'spdx' previously
+        // emitted JSON under an .spdx name, misrepresenting the artifact.
+        if !matches!(fmt.to_lowercase().as_str(), "json" | "csv") {
+            anyhow::bail!("Unsupported license export format '{fmt}'. Valid formats: json, csv");
+        }
+    }
+
+    let scan = perform_license_scan()?;
+
+    let export_result = if let Some(format) = export {
+        let filename = format!("license-scan-{}.{}", artifact_stamp(), format);
+        let content = serialize_license_export(&scan, format)?;
+        crate::core::safe_ops::atomic_write_file_sync_private(&filename, content)?;
+        Cmd::batch([
+            Cmd::spacer(),
+            Cmd::success(format!("Exported to {filename}")),
+        ])
+    } else {
+        Cmd::none()
+    };
+
+    execute_cmd(render_license_scan_cmd(scan, export_result))
 }
 
 /// Enterprise policy management
@@ -311,6 +320,24 @@ fn observed_report_summary(
     }
 }
 
+#[cfg(unix)]
+async fn collect_report_metrics(
+    socket_override: Option<std::path::PathBuf>,
+) -> crate::core::metrics::MetricsSnapshot {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut client = match socket_override {
+            Some(path) => crate::core::client::DaemonClient::probe_socket(path).await?,
+            None => crate::core::client::DaemonClient::connect().await?,
+        };
+        client.metrics().await
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => snapshot,
+        _ => crate::core::metrics::GLOBAL_METRICS.snapshot(),
+    }
+}
+
 async fn generate_report(report_type: &str) -> Result<Report> {
     // A failed team lookup must not become a fabricated zero-machine report.
     let members = license::fetch_team_members()
@@ -321,15 +348,7 @@ async fn generate_report(report_type: &str) -> Result<Report> {
     // Prefer live daemon metrics (which track requests across CLI invocations)
     // over process-local counters that start at zero in a fresh CLI process.
     #[cfg(unix)]
-    let metrics = match tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let mut client = crate::core::client::DaemonClient::connect().await?;
-        client.metrics().await
-    })
-    .await
-    {
-        Ok(Ok(snapshot)) => snapshot,
-        _ => crate::core::metrics::GLOBAL_METRICS.snapshot(),
-    };
+    let metrics = collect_report_metrics(None).await;
     #[cfg(not(unix))]
     let metrics = crate::core::metrics::GLOBAL_METRICS.snapshot();
 
@@ -749,5 +768,68 @@ mod tests {
         );
         let scope_err = policy::show(Some("bad scope!"), &ctx).await.unwrap_err();
         assert!(scope_err.to_string().contains("Invalid policy scope"));
+    }
+
+    #[tokio::test]
+    async fn report_write_license_export_unknown_card_and_metrics_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report_path = dir.path().join("report.json");
+        let report = Report {
+            generated_at: 1_700_000_000,
+            kind: "executive".to_string(),
+            summary: observed_report_summary(2, 1, 0, 3),
+        };
+        write_report_file(&report_path, &report).expect("write report");
+        assert!(report_path.is_file());
+
+        let scan = LicenseScan {
+            total: 2,
+            by_license: HashMap::from([("MIT".to_string(), 1)]),
+            violations: Vec::new(),
+            unknown: vec!["mystery-pkg".to_string()],
+            unresolved_review: Vec::new(),
+        };
+        let csv = serialize_license_export(&scan, "csv").expect("csv export");
+        assert!(csv.contains("MIT,1,false"));
+        let json = serialize_license_export(&scan, "json").expect("json export");
+        assert!(json.contains("mystery-pkg"));
+        let cmd = render_license_scan_cmd(scan, Cmd::none());
+        assert!(matches!(cmd, Cmd::Batch(_)));
+
+        #[cfg(unix)]
+        {
+            use futures::{SinkExt as _, StreamExt as _};
+            use std::os::unix::fs::PermissionsExt as _;
+            use tokio::net::UnixListener;
+            use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+            // Fallback when default daemon is unavailable
+            let _fallback = collect_report_metrics(None).await;
+
+            // Live daemon metrics snapshot path
+            let sock_dir = tempfile::tempdir().expect("sock dir");
+            std::fs::set_permissions(sock_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod sock dir");
+            let sock_path = sock_dir.path().join("omg.sock");
+            let listener = UnixListener::bind(&sock_path).expect("bind mock daemon");
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+                let req_bytes = framed.next().await.expect("frame").expect("bytes");
+                let (_, payload) = crate::daemon::protocol::split_frame(&req_bytes).expect("split");
+                let req: crate::daemon::protocol::Request =
+                    bitcode::deserialize(payload).expect("decode");
+                let resp = crate::daemon::protocol::Response::Success {
+                    id: req.id(),
+                    result: crate::daemon::protocol::ResponseResult::Metrics(
+                        crate::core::metrics::GLOBAL_METRICS.snapshot(),
+                    ),
+                };
+                let wire = crate::daemon::protocol::encode_frame(&resp).expect("encode");
+                framed.send(wire.into()).await.expect("send");
+            });
+            let _live = collect_report_metrics(Some(sock_path)).await;
+            server.await.expect("mock daemon");
+        }
     }
 }

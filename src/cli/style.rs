@@ -647,4 +647,13 @@ mod tests {
         assert_eq!(size(1024 * 1024 * 1024), "1.0 GB");
         assert_eq!(size(1024_u64.pow(4)), "1.0 TB");
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn spinner_is_hidden_in_quiet_mode() {
+        crate::cli::modern_ui::configure_output(0, true);
+        let pb = spinner("quiet work");
+        assert!(pb.is_hidden());
+        crate::cli::modern_ui::configure_output(0, false);
+    }
 }

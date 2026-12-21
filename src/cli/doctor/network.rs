@@ -166,27 +166,71 @@ pub(super) async fn check_mirror(
     }
 }
 
+fn mirror_client_and_deadline(
+    distro: Distro,
+    name: &str,
+) -> (bool, &'static reqwest::Client, Duration) {
+    let is_homebrew_index = matches!(distro, Distro::MacOS)
+        && matches!(name, "Homebrew formula API" | "Homebrew cask API");
+    // The shared client has a 15-second request timeout. Full indexes
+    // need the same read-stall-aware download client as the live backend.
+    let client = if is_homebrew_index {
+        crate::core::http::download_client()
+    } else {
+        shared_client()
+    };
+    // Full Homebrew indexes are tens of MiB. This longer bound applies
+    // only to the opt-in API validation, including its response body.
+    let deadline = if is_homebrew_index {
+        Duration::from_mins(3)
+    } else {
+        Duration::from_secs(5)
+    };
+    (is_homebrew_index, client, deadline)
+}
+
+fn report_dns_probe(
+    host: &str,
+    resolved: std::result::Result<
+        std::result::Result<std::io::Result<usize>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+) -> usize {
+    match resolved {
+        Ok(Ok(Ok(count))) => {
+            println!("    {} {} ({} addresses)", style::success("✓"), host, count);
+            0
+        }
+        Ok(Ok(Err(e))) => {
+            println!(
+                "    {} {} ({})",
+                style::error("✗"),
+                host,
+                style::sanitize_terminal_text(&e.to_string())
+            );
+            1
+        }
+        Ok(Err(e)) => {
+            println!(
+                "    {} {} (resolver task failed: {e})",
+                style::error("✗"),
+                host
+            );
+            1
+        }
+        Err(_) => {
+            println!("    {} {} (DNS timeout)", style::error("✗"), host);
+            1
+        }
+    }
+}
+
 pub(super) async fn check_network(distro: Distro) -> usize {
     let mut issues = 0;
     let (endpoints, dns_hosts) = network_targets(distro);
 
     for (name, url) in endpoints {
-        let is_homebrew_index = matches!(distro, Distro::MacOS)
-            && matches!(*name, "Homebrew formula API" | "Homebrew cask API");
-        // The shared client has a 15-second request timeout. Full indexes
-        // need the same read-stall-aware download client as the live backend.
-        let client = if is_homebrew_index {
-            crate::core::http::download_client()
-        } else {
-            shared_client()
-        };
-        // Full Homebrew indexes are tens of MiB. This longer bound applies
-        // only to the opt-in API validation, including its response body.
-        let deadline = if is_homebrew_index {
-            Duration::from_mins(3)
-        } else {
-            Duration::from_secs(5)
-        };
+        let (is_homebrew_index, client, deadline) = mirror_client_and_deadline(distro, name);
         issues += check_mirror(client, name, url, is_homebrew_index, deadline).await;
     }
 
@@ -205,32 +249,7 @@ pub(super) async fn check_network(distro: Distro) -> usize {
             }),
         )
         .await;
-        match resolved {
-            Ok(Ok(Ok(count))) => {
-                println!("    {} {} ({} addresses)", style::success("✓"), host, count);
-            }
-            Ok(Ok(Err(e))) => {
-                println!(
-                    "    {} {} ({})",
-                    style::error("✗"),
-                    host,
-                    style::sanitize_terminal_text(&e.to_string())
-                );
-                issues += 1;
-            }
-            Ok(Err(e)) => {
-                println!(
-                    "    {} {} (resolver task failed: {e})",
-                    style::error("✗"),
-                    host
-                );
-                issues += 1;
-            }
-            Err(_) => {
-                println!("    {} {} (DNS timeout)", style::error("✗"), host);
-                issues += 1;
-            }
-        }
+        issues += report_dns_probe(host, resolved);
     }
 
     issues
@@ -382,4 +401,113 @@ pub(super) async fn probe_connectivity_once(
     } else {
         [(first_name, remaining), (second_name, result)]
     })
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn bounded_error_and_healthy_diagnostic_and_mirror_deadlines() {
+        let sanitized = bounded_anyhow_error(anyhow::anyhow!("plain\x1b[31m error"));
+        assert_eq!(sanitized, "plain[31m error");
+        assert_eq!(EndpointProbe::Healthy.diagnostic(), "healthy");
+
+        let (is_hb, _, deadline) =
+            mirror_client_and_deadline(Distro::MacOS, "Homebrew formula API");
+        assert!(is_hb);
+        assert_eq!(deadline, Duration::from_mins(3));
+
+        let (is_hb_cask, _, deadline_cask) =
+            mirror_client_and_deadline(Distro::MacOS, "Homebrew cask API");
+        assert!(is_hb_cask);
+        assert_eq!(deadline_cask, Duration::from_mins(3));
+
+        let (is_hb_other, _, deadline_other) = mirror_client_and_deadline(Distro::Arch, "GitHub");
+        assert!(!is_hb_other);
+        assert_eq!(deadline_other, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn report_dns_probe_covers_all_outcomes() {
+        assert_eq!(report_dns_probe("example.com", Ok(Ok(Ok(2)))), 0);
+        assert_eq!(
+            report_dns_probe(
+                "example.com",
+                Ok(Ok(Err(std::io::Error::other("nxdomain"))))
+            ),
+            1
+        );
+        let join_err = tokio::spawn(async { panic!("resolver panic") })
+            .await
+            .expect_err("panicking task must return JoinError");
+        assert_eq!(report_dns_probe("example.com", Ok(Err(join_err))), 1);
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("zero timeout must elapse");
+        assert_eq!(report_dns_probe("example.com", Err(elapsed)), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_connectivity_once_returns_second_name_when_first_fails_fast() {
+        let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind first");
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind second");
+        let first_url = format!(
+            "http://{}",
+            first_listener.local_addr().expect("first addr")
+        );
+        let second_url = format!(
+            "http://{}",
+            second_listener.local_addr().expect("second addr")
+        );
+
+        let first_task = tokio::spawn(async move {
+            let (mut stream, _) = first_listener.accept().await.expect("accept first");
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write 500");
+        });
+        let second_task = tokio::spawn(async move {
+            let (mut stream, _) = second_listener.accept().await.expect("accept second");
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write 200");
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let result = probe_connectivity_once(
+            &client,
+            [
+                ("first", first_url.as_str()),
+                ("second", second_url.as_str()),
+            ],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("second endpoint should succeed");
+        assert_eq!(result, "second");
+        first_task.await.expect("first server");
+        second_task.await.expect("second server");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_internet_runs_non_test_mode_branch() {
+        let _ = check_internet(Distro::Arch).await;
+    }
 }

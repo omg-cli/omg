@@ -687,6 +687,56 @@ pub(super) fn generate_dockerfile(
 }
 
 #[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn dockerignore_appends_newline_when_existing_file_lacks_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join(".dockerignore"), "target").expect("write without newline");
+        ensure_dockerignore(dir.path()).expect("append protection");
+        let content = std::fs::read_to_string(dir.path().join(".dockerignore")).expect("read");
+        assert!(content.starts_with("target\n"));
+        assert!(content.contains(DOCKERIGNORE_MARKER));
+    }
+
+    #[test]
+    fn system_packages_cover_arch_alpine_and_unknown_families() {
+        assert_eq!(
+            runtime_system_package("archlinux:latest", "go", "system").as_deref(),
+            Some("go")
+        );
+        assert_eq!(
+            runtime_system_package("alpine:3.21", "java", "17.0.1").as_deref(),
+            Some("openjdk17")
+        );
+        assert_eq!(
+            runtime_system_package("custom/image:1", "java", "system").as_deref(),
+            Some("java")
+        );
+    }
+
+    #[test]
+    fn push_package_install_rejects_unsafe_package_names() {
+        let mut dockerfile = String::new();
+        push_package_install(&mut dockerfile, "ubuntu:24.04", "bad;pkg\u{1b}[31m");
+        assert!(dockerfile.contains("OMG refused unsafe package name"));
+    }
+
+    #[test]
+    fn bun_with_empty_version_invokes_unversioned_installer() {
+        let generated =
+            generate_dockerfile("ubuntu:24.04", &[("bun", "")], &InstallerDigests::new());
+        assert!(generated.runtime_errors.is_empty());
+        assert!(
+            generated
+                .content
+                .contains("    && bash /tmp/omg-bun-install.sh \\\n")
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

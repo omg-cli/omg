@@ -452,4 +452,42 @@ lodash@^4:
             [("lodash".to_owned(), "4.17.21".to_owned())]
         );
     }
+
+    #[test]
+    fn covers_malformed_headers_fields_checksums_and_non_utf8() {
+        assert!(parse(&[0xff], true).incomplete);
+        assert!(parse(b"not a yarn lock\n", true).incomplete);
+
+        // Modern lockfile with only __metadata flushes cleanly at EOF.
+        assert!(!parse(b"__metadata:\n  version: 8\n", true).incomplete);
+
+        // Modern bare 128-hex checksum (no cacheKey/) is accepted; bad cacheKey is rejected.
+        let bare_hex = "0123456789abcdef".repeat(8);
+        let bare_modern = format!(
+            "__metadata:\n  version: 8\n\n'lodash@npm:^4':\n  version: '4.17.21'\n  resolution: 'lodash@npm:4.17.21'\n  checksum: {bare_hex}\n"
+        );
+        let parsed = parse(bare_modern.as_bytes(), true);
+        assert!(!parsed.incomplete);
+        assert!(
+            parsed
+                .coordinates
+                .contains(&("lodash".into(), "4.17.21".into()))
+        );
+
+        let bad_cache_key = format!(
+            "__metadata:\n  version: 8\n\n\"lodash@npm:^4\":\n  version: 4.17.21\n  resolution: \"lodash@npm:4.17.21\"\n  checksum: bad-key/{bare_hex}\n"
+        );
+        assert!(parse(bad_cache_key.as_bytes(), true).incomplete);
+
+        // Classic edge cases: bad indent, duplicate field, missing field, duplicate selector in header, mismatched names.
+        for bad in [
+            b"# yarn lockfile v1\n\nlodash@^4:\n version \"4.17.21\"\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz#679591c564c3bffaae8454cf0b3df370c3d6911c\"\n".as_slice(),
+            b"# yarn lockfile v1\n\nlodash@^4:\n  version \"4.17.21\"\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz#679591c564c3bffaae8454cf0b3df370c3d6911c\"\n".as_slice(),
+            b"# yarn lockfile v1\n\nlodash@^4:\n  version \"4.17.21\"\n".as_slice(),
+            b"# yarn lockfile v1\n\nlodash@^4, lodash@^4:\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz#679591c564c3bffaae8454cf0b3df370c3d6911c\"\n".as_slice(),
+            b"# yarn lockfile v1\n\nfoo@^1, bar@^1:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/foo/-/foo-1.0.0.tgz#679591c564c3bffaae8454cf0b3df370c3d6911c\"\n".as_slice(),
+        ] {
+            assert!(parse(bad, true).incomplete);
+        }
+    }
 }
