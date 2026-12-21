@@ -404,13 +404,13 @@ impl ParallelBuilder {
                 archive_count,
                 if archive_count == 1 { "" } else { "s" }
             ));
-            let result = AurClient::install_built_packages_with_attended(
+            AurClient::install_built_packages_with_attended(
                 &wave_archives,
                 sudoloop.map(Arc::as_ref),
                 self.client.is_attended(),
             )
-            .await;
-            summary.record_install(&built_jobs, result);
+            .await?;
+            summary.record_install(&built_jobs, Ok(()));
         }
 
         Ok(summary)

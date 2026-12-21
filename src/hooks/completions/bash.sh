@@ -13,7 +13,7 @@ _omg_completions() {
     fi
 
     if [[ $COMP_CWORD -gt 1 ]]; then
-        suggestions=$(\command omg complete --shell bash --current "$cur" --last "$last" --full "$full" 2>/dev/null) || return 0
+        suggestions=$(omg complete --shell bash --current "$cur" --last "$last" --full "$full" 2>/dev/null) || return 0
         while IFS= read -r suggestion; do
             if [[ -n "$suggestion" ]]; then
                 # `omg complete` already rejects shell metacharacters; quote

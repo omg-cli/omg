@@ -11,7 +11,7 @@ _omg() {
     # Ask once after the subcommand and use only a successful response.
     local response
     if [[ $CURRENT -gt 2 ]] &&
-        response=$(\command omg complete --shell zsh --current "$current_word" \
+        response=$(omg complete --shell zsh --current "$current_word" \
             --last "$last_word" --full "$full_line" 2>/dev/null) &&
         [[ -n "$response" ]]; then
         suggestions=("${(@f)response}")
