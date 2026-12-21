@@ -172,9 +172,10 @@ fn evaluate_socket_health(
         Ok(Ok(Some(current))) => current == expected,
         Ok(Ok(None)) => false,
         Ok(Err(error)) => {
+            let display_path = socket_path.display();
             tracing::warn!(
                 %error,
-                path = %socket_path.display(),
+                path = %display_path,
                 "Failed to inspect daemon socket during health check"
             );
             false
@@ -633,30 +634,14 @@ async fn run_with_status_path(
                         }
                     }
                 };
-                let expected_uid = nix::unistd::getuid().as_raw();
-                if !accept_peer_authorized(stream.peer_cred().map(|cred| cred.uid()), expected_uid) {
-                    continue;
-                }
-                let state = Arc::clone(&state);
-                let client_token = shutdown_token.child_token();
-
-                // Acquire before spawning so the number of live connection
-                // tasks stays bounded; on saturation, refuse the connection
-                // (dropping the stream closes the socket).
-                let Ok(permit) = Arc::clone(&connection_permits).try_acquire_owned() else {
-                    tracing::warn!(
-                        "Connection limit of {MAX_CONCURRENT_CONNECTIONS} reached; refusing new client"
-                    );
-                    continue;
-                };
-
-                connections.spawn(async move {
-                    // Held until the task completes; Drop releases the permit.
-                    let _permit = permit;
-                    if let Err(error) = handle_client(stream, state, client_token).await {
-                        tracing::error!("Client error: {error}");
-                    }
-                });
+                let _ = accept_and_spawn_client(
+                    stream,
+                    nix::unistd::getuid().as_raw(),
+                    &state,
+                    &shutdown_token,
+                    &connection_permits,
+                    &mut connections,
+                );
             }
         }
     }
@@ -696,6 +681,40 @@ async fn run_with_status_path(
         internal_failure = internal_failure_rx.try_recv().ok();
     }
     daemon_shutdown_result(internal_failure)
+}
+
+fn accept_and_spawn_client(
+    stream: tokio::net::UnixStream,
+    expected_uid: u32,
+    state: &Arc<DaemonState>,
+    shutdown_token: &CancellationToken,
+    connection_permits: &Arc<tokio::sync::Semaphore>,
+    connections: &mut tokio::task::JoinSet<()>,
+) -> bool {
+    if !accept_peer_authorized(stream.peer_cred().map(|cred| cred.uid()), expected_uid) {
+        return false;
+    }
+    let state = Arc::clone(state);
+    let client_token = shutdown_token.child_token();
+
+    // Acquire before spawning so the number of live connection
+    // tasks stays bounded; on saturation, refuse the connection
+    // (dropping the stream closes the socket).
+    let Ok(permit) = Arc::clone(connection_permits).try_acquire_owned() else {
+        tracing::warn!(
+            "Connection limit of {MAX_CONCURRENT_CONNECTIONS} reached; refusing new client"
+        );
+        return false;
+    };
+
+    connections.spawn(async move {
+        // Held until the task completes; Drop releases the permit.
+        let _permit = permit;
+        if let Err(error) = handle_client(stream, state, client_token).await {
+            tracing::error!("Client error: {error}");
+        }
+    });
+    true
 }
 
 async fn drain_daemon_tasks(
@@ -2735,5 +2754,56 @@ mod tests {
         drop(client);
         backend.resume.notify_one();
         assert!(server_task.await.expect("join").is_err());
+    }
+
+    #[tokio::test]
+    async fn drain_daemon_tasks_reports_panicked_connection_task() {
+        let cancel = CancellationToken::new();
+        let mut workers = tokio::task::JoinSet::new();
+        let mut connections = tokio::task::JoinSet::new();
+        connections.spawn(async {
+            panic!("simulated connection task panic");
+        });
+        let err = super::drain_daemon_tasks(
+            &cancel,
+            &mut workers,
+            &mut connections,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("panicked connection task must surface as shutdown error");
+        assert!(
+            err.to_string()
+                .contains("Daemon task failed during shutdown")
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_and_spawn_client_rejects_mismatched_peer_uid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager: Arc<dyn crate::package_managers::PackageManager> =
+            Arc::new(crate::core::testing::TestPackageManager::new());
+        let state = Arc::new(
+            DaemonState::new_isolated(
+                dir.path(),
+                crate::daemon::index::PackageIndex::empty(),
+                manager,
+            )
+            .expect("isolated state"),
+        );
+        let cancel = CancellationToken::new();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut connections = tokio::task::JoinSet::new();
+        let (_client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let wrong_uid = nix::unistd::getuid().as_raw().wrapping_add(1);
+        assert!(!super::accept_and_spawn_client(
+            server_stream,
+            wrong_uid,
+            &state,
+            &cancel,
+            &permits,
+            &mut connections,
+        ));
+        assert!(connections.is_empty());
     }
 }

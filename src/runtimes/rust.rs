@@ -839,10 +839,19 @@ impl RustManager {
     }
 
     async fn fetch_manifest(&self, channel: &str, date: Option<&str>) -> Result<toml::Value> {
+        self.fetch_manifest_from(RUST_DIST_URL, channel, date).await
+    }
+
+    async fn fetch_manifest_from(
+        &self,
+        dist_url: &str,
+        channel: &str,
+        date: Option<&str>,
+    ) -> Result<toml::Value> {
         let filename = format!("{RUST_MANIFEST_PREFIX}-{channel}.toml");
         let url = match date {
-            Some(d) => format!("{RUST_DIST_URL}/{d}/{filename}"),
-            None => format!("{RUST_DIST_URL}/{filename}"),
+            Some(d) => format!("{dist_url}/{d}/{filename}"),
+            None => format!("{dist_url}/{filename}"),
         };
 
         let manifest = crate::core::http::fetch_metadata_text(self.client, &url)
@@ -3025,5 +3034,70 @@ version = "1.80.0 (2024-07-25)"
                 .is_err()
         );
         assert!(!fixture.finish().await.expect("requests settled").is_empty());
+    }
+
+    #[cfg(feature = "pgp")]
+    #[test]
+    #[serial_test::serial]
+    fn fetch_manifest_from_verifies_detached_signature_sidecar() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let dir = TempDir::new()?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let mut manager =
+            RustManager::test_fixture(dir.path().to_path_buf(), Box::leak(Box::new(client)));
+        manager.verify_manifest_signatures = true;
+
+        let (missing_sig, invalid_sig) = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                let server = tokio::spawn(async move {
+                    let manifest = b"manifest-version = '2'\n";
+                    for (status, body) in [
+                        // Attempt 1: manifest OK, .asc 404
+                        ("200 OK", manifest.as_slice()),
+                        ("404 Not Found", b"missing".as_slice()),
+                        // Attempt 2: manifest OK, .asc malformed PGP signature
+                        ("200 OK", manifest.as_slice()),
+                        ("200 OK", b"not-a-pgp-sig".as_slice()),
+                    ] {
+                        let (mut stream, _) = listener.accept().await.expect("accept rust client");
+                        let mut req = Vec::new();
+                        while !req.ends_with(b"\r\n\r\n") {
+                            req.push(stream.read_u8().await.expect("read byte"));
+                        }
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(head.as_bytes()).await.expect("write head");
+                        stream.write_all(body).await.expect("write body");
+                    }
+                });
+                let base = format!("http://{addr}/dist");
+                let missing_sig = manager.fetch_manifest_from(&base, "1.93.1", None).await;
+                let invalid_sig = manager.fetch_manifest_from(&base, "1.93.1", None).await;
+                server.await.expect("manifest server");
+                Ok::<_, anyhow::Error>((missing_sig, invalid_sig))
+            })
+        })?;
+        assert!(
+            missing_sig
+                .expect_err("missing .asc sidecar must fail")
+                .to_string()
+                .contains("Failed to fetch detached Rust manifest signature")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                invalid_sig.expect_err("malformed .asc signature must fail")
+            )
+            .contains("Rust channel manifest is not authenticated")
+        );
+        Ok(())
     }
 }

@@ -901,6 +901,37 @@ impl Commands {
         .await
     }
 
+    async fn invalidate_sudo_credentials(command: Result<Command>) {
+        // Invalidate the cached sudo timestamp (sudo(8) `-k`) so the
+        // elevated session does not outlive the Omarchy update.
+        match command {
+            Ok(mut command) => {
+                command
+                    .arg("-k")
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                match command.status().await {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        tracing::warn!(
+                            "Omarchy sudo credential invalidation (sudo -k) exited with {status}"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Failed to invalidate Omarchy sudo credentials (sudo -k): {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!("Could not resolve sudo to invalidate Omarchy credentials: {error}");
+            }
+        }
+    }
+
     async fn release_authorization(&mut self) {
         let should_invalidate = self.authorization.is_some() || self.authorization_attempted;
         self.authorization_attempted = false;
@@ -913,36 +944,7 @@ impl Commands {
             }
         }
         if should_invalidate {
-            // Invalidate the cached sudo timestamp (sudo(8) `-k`) so the
-            // elevated session does not outlive the Omarchy update.
-            match self.sudo_command() {
-                Ok(mut command) => {
-                    command
-                        .arg("-k")
-                        .kill_on_drop(true)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    match command.status().await {
-                        Ok(status) if status.success() => {}
-                        Ok(status) => {
-                            tracing::warn!(
-                                "Omarchy sudo credential invalidation (sudo -k) exited with {status}"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                "Failed to invalidate Omarchy sudo credentials (sudo -k): {error}"
-                            );
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "Could not resolve sudo to invalidate Omarchy credentials: {error}"
-                    );
-                }
-            }
+            Self::invalidate_sudo_credentials(self.sudo_command()).await;
         }
     }
 
@@ -1777,10 +1779,7 @@ fn open_log_file_at(primary: &Path, fallback: &Path) -> Result<File> {
         Ok(file) => Ok(file),
         Err(error) => {
             tracing::warn!(
-                primary = %primary.display(),
-                fallback = %fallback.display(),
-                %error,
-                "Cannot open shared Omarchy update log; falling back to UID-private log"
+                "Cannot open shared Omarchy update log; falling back to UID-private log: {error}"
             );
             crate::core::paths::prepare_socket_parent(fallback).with_context(|| {
                 format!(
@@ -1791,6 +1790,42 @@ fn open_log_file_at(primary: &Path, fallback: &Path) -> Result<File> {
             open_owned_file(fallback)
         }
     }
+}
+
+fn prepare_lock_parent(lock_file_path: &Path) -> Result<()> {
+    crate::core::paths::prepare_socket_parent(lock_file_path).with_context(|| {
+        format!(
+            "Cannot prepare Omarchy update lock directory for {}",
+            lock_file_path.display()
+        )
+    })
+}
+
+fn handle_pty_resize_result(result: std::result::Result<(), rustix::io::Errno>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOTTY | rustix::io::Errno::IO) => {
+            tracing::debug!(
+                "Ignoring transient PTY resize error on detached terminal during Omarchy update"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn coordinator_arguments(yes: bool, review_pkgbuild: bool, quiet: bool) -> Vec<&'static str> {
+    let mut arguments = vec!["update"];
+    if yes {
+        arguments.push("--yes");
+    }
+    if review_pkgbuild {
+        arguments.push("--review");
+    }
+    if quiet {
+        arguments.push("--quiet");
+    }
+    arguments
 }
 
 fn open_owned_file(path: &Path) -> Result<File> {
@@ -2328,15 +2363,10 @@ async fn execute_logged(
                     interrupt_coordinator(&child)?;
                 }
                 Some(terminal) = async { resized.recv().await.and(resize_terminal.as_ref()) }, if resize_terminal.is_some() => {
-                    match rustix::termios::tcgetwinsize(terminal)
-                        .and_then(|winsize| rustix::termios::tcsetwinsize(master.get_ref(), winsize))
-                    {
-                        Ok(()) => {}
-                        Err(rustix::io::Errno::NOTTY | rustix::io::Errno::IO) => {
-                            tracing::debug!("Ignoring transient PTY resize error on detached terminal during Omarchy update");
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
+                    handle_pty_resize_result(
+                        rustix::termios::tcgetwinsize(terminal)
+                            .and_then(|winsize| rustix::termios::tcsetwinsize(master.get_ref(), winsize)),
+                    )?;
                 }
             }
         }
@@ -2396,12 +2426,7 @@ pub(super) async fn maybe_coordinate(intent: UpdateIntent) -> Result<bool> {
         None => {
             runtime.notice_normalization();
             let lock_file_path = lock_path();
-            crate::core::paths::prepare_socket_parent(&lock_file_path).with_context(|| {
-                format!(
-                    "Cannot prepare Omarchy update lock directory for {}",
-                    lock_file_path.display()
-                )
-            })?;
+            prepare_lock_parent(&lock_file_path)?;
             let lock = open_owned_file(&lock_file_path)?;
             lock.try_lock()
                 .context("An Omarchy update is already running")?;
@@ -2413,16 +2438,11 @@ pub(super) async fn maybe_coordinate(intent: UpdateIntent) -> Result<bool> {
                 .context("Cannot start a fresh Omarchy update log")?;
             let executable = std::env::current_exe()?;
             let settings = crate::config::Settings::load()?;
-            let mut arguments = vec!["update"];
-            if yes {
-                arguments.push("--yes");
-            }
-            if settings.aur.review_pkgbuild {
-                arguments.push("--review");
-            }
-            if crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet {
-                arguments.push("--quiet");
-            }
+            let arguments = coordinator_arguments(
+                yes,
+                settings.aur.review_pkgbuild,
+                crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet,
+            );
             execute_logged(&executable, &arguments, &lock, &log, &runtime).await?;
         }
         Some(transport) => {
@@ -7187,7 +7207,12 @@ omarchy-state set reboot-required
         use std::ffi::OsStr;
 
         let expected_fallback = crate::core::paths::data_dir().join("run/omarchy-update.lock");
-        for invalid in [None, Some(OsStr::new("")), Some(OsStr::new("relative/dir"))] {
+        for invalid in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("relative/dir")),
+            Some(OsStr::new("/tmp")),
+        ] {
             let resolved = lock_path_from(invalid);
             assert_eq!(resolved, expected_fallback, "input={invalid:?}");
             assert_ne!(resolved, Path::new("/tmp/omarchy-update.lock"));
@@ -7247,6 +7272,25 @@ omarchy-state set reboot-required
         });
         missing_sudo.authorization_attempted = true;
         missing_sudo.release_authorization().await;
+
+        Commands::invalidate_sudo_credentials(Err(anyhow::anyhow!("sudo missing"))).await;
+        handle_pty_resize_result(Ok(())).expect("ok resize");
+        handle_pty_resize_result(Err(rustix::io::Errno::NOTTY)).expect("notty ignored");
+        handle_pty_resize_result(Err(rustix::io::Errno::IO)).expect("io ignored");
+        assert!(handle_pty_resize_result(Err(rustix::io::Errno::INVAL)).is_err());
+
+        let lock_dir = private_directory();
+        prepare_lock_parent(&lock_dir.path().join("run/omarchy-update.lock"))
+            .expect("valid lock parent");
+        let blocker = lock_dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("blocker");
+        assert!(prepare_lock_parent(&blocker.join("omarchy-update.lock")).is_err());
+
+        assert_eq!(coordinator_arguments(false, false, false), ["update"]);
+        assert_eq!(
+            coordinator_arguments(true, true, true),
+            ["update", "--yes", "--review", "--quiet"]
+        );
     }
 
     #[test]

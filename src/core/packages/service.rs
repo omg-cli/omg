@@ -395,9 +395,10 @@ impl PackageService {
             #[cfg(feature = "arch")]
             if let Some(aur) = &self.aur_client {
                 // Never introduce new targets by refreshing after admission.
-                for update in &changes[native_count..] {
-                    aur.install(&update.name).await?;
-                }
+                install_aur_updates_with(&changes[native_count..], |name| async move {
+                    aur.install(&name).await
+                })
+                .await?;
             }
             Ok(())
         }
@@ -479,6 +480,18 @@ impl PackageService {
     pub async fn get_status(&self, fast: bool) -> Result<(usize, usize, usize, usize)> {
         self.backend.get_status(fast).await
     }
+}
+
+#[cfg(feature = "arch")]
+async fn install_aur_updates_with<F, Fut>(updates: &[PackageChange], mut install: F) -> Result<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    for update in updates {
+        install(update.name.clone()).await?;
+    }
+    Ok(())
 }
 
 /// Builder for `PackageService` with dependency injection support
@@ -1324,5 +1337,41 @@ mod tests {
                 Ok(())
             },
         )
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    async fn install_aur_updates_with_installs_each_admitted_target_and_stops_on_error() {
+        let updates = vec![
+            PackageChange {
+                architecture: None,
+                name: "pkg-a".to_owned(),
+                old_version: Some("1.0-1".to_owned()),
+                new_version: Some("2.0-1".to_owned()),
+                source: "aur".to_owned(),
+            },
+            PackageChange {
+                architecture: None,
+                name: "pkg-b".to_owned(),
+                old_version: Some("1.0-1".to_owned()),
+                new_version: Some("2.0-1".to_owned()),
+                source: "aur".to_owned(),
+            },
+        ];
+        let mut installed = Vec::new();
+        install_aur_updates_with(&updates, |name| {
+            installed.push(name);
+            async { Ok(()) }
+        })
+        .await
+        .expect("all AUR updates succeed");
+        assert_eq!(installed, vec!["pkg-a", "pkg-b"]);
+
+        let err = install_aur_updates_with(&updates, |_| async {
+            Err(anyhow::anyhow!("aur install failed"))
+        })
+        .await
+        .expect_err("AUR install failure must propagate");
+        assert!(err.to_string().contains("aur install failed"));
     }
 }

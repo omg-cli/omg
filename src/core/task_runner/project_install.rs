@@ -247,9 +247,7 @@ fn review_with_source(
         return Ok(None);
     };
     let action = operation.action;
-    let Some(locks) = lock_name(manager, action) else {
-        return Ok(None);
-    };
+    let locks = project_lock::lock_names(manager).context("Missing lockfile mapping")?;
     ensure!(
         policy.advisory_requirement
             != crate::core::security::policy::AdvisoryRequirement::FreshSnapshot,
@@ -280,8 +278,7 @@ fn review_with_source(
                 .get_args()
                 .any(|arg| matches!(arg.to_str(), Some("--immutable" | "--frozen-lockfile"))),
             "bun" if action == "ci" => true,
-            "pnpm" | "bun" => command.get_args().any(|arg| arg == "--frozen-lockfile"),
-            _ => false,
+            _ => command.get_args().any(|arg| arg == "--frozen-lockfile"),
         };
         (public, unknown || !frozen || !clean_env)
     } else {
@@ -478,6 +475,7 @@ mod tests {
             &s(&["--prefix", "sub", "run", "install"])
         ));
         assert!(!is_manager_operation("yarn", &s(&["--version"])));
+        assert!(!is_manager_operation("yarn", &s(&["workspaces", "list"])));
     }
 
     struct CleanSource;

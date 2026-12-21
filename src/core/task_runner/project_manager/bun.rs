@@ -334,6 +334,9 @@ mod tests {
                 std::fs::remove_file(root.join(".env")).expect("rm dotenv");
             },
         );
+        temp_env::with_vars([("HOME", None::<&str>), ("XDG_CONFIG_HOME", None)], || {
+            check_configuration(&root).expect("no home or xdg");
+        });
 
         // Non-regular lockfile directory fails closed.
         std::fs::create_dir(root.join("bun.lock")).expect("lock dir");

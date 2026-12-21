@@ -469,12 +469,8 @@ impl ErlangManager {
         // Preserve the user's directory name while querying the publisher's exact OTP release.
         if published != version {
             let release = format!("OTP-{published}");
-            super::security::record_exact_release(
-                &version_dir,
-                published,
-                &release,
-                BTreeMap::new(),
-            )?;
+            let empty = BTreeMap::new();
+            super::security::record_exact_release(&version_dir, published, &release, empty)?;
         }
         let staging = begin_staged_install(&self.versions_dir)?;
         let staging = super::common::extract_tar_gz_staged(download_path, staging, 1).await?;
@@ -535,12 +531,8 @@ impl ErlangManager {
             super::security::ReviewMode::FreshAttended,
         )?;
         admission.verify(&version_dir)?;
-        activate_version_with_linked_binary_with_lease(
-            &self.versions_dir,
-            &version,
-            Path::new("bin/erl"),
-            &lease,
-        )?;
+        let erl = Path::new("bin/erl");
+        activate_version_with_linked_binary_with_lease(&self.versions_dir, &version, erl, &lease)?;
         print_using(
             "Erlang/OTP",
             &version,

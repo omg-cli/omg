@@ -1592,11 +1592,8 @@ fn tree_digest(root: &Path) -> Result<String> {
                         semantic.len() as u64,
                     )
                 } else {
-                    file_digest_checked(
-                        &path,
-                        MAX_TREE_BYTES.saturating_sub(bytes),
-                        Some(&metadata),
-                    )?
+                    let limit = MAX_TREE_BYTES.saturating_sub(bytes);
+                    file_digest_checked(&path, limit, Some(&metadata))?
                 };
                 bytes += size;
                 rows.insert(relative, ("file", mode, hash, size));
@@ -3348,7 +3345,8 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
         let identity_path = state_path(&destination, "identity")?;
         crate::core::paths::create_private_data_directory(
             identity_path.parent().expect("security state dir"),
-        )?;
+        )
+        .expect("create security state dir");
         // Creating a directory at the identity file path forces `remove_file`
         // to fail with EISDIR (non-NotFound), exercising the error branch.
         fs::create_dir(&identity_path)?;

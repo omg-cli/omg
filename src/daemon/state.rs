@@ -464,13 +464,11 @@ impl DaemonState {
         let lifecycle = self.native_tasks.clone();
         self.native_tasks
             .spawn_blocking(move || {
-                // Preserve the backend selected at daemon startup.
                 #[cfg(feature = "arch")]
-                let use_alpm = read_lock(&backends).has_alpm_worker();
-                let replacement = SystemBackendAccess::production(
-                    #[cfg(feature = "arch")]
-                    use_alpm,
-                )?;
+                let replacement =
+                    SystemBackendAccess::production(read_lock(&backends).has_alpm_worker())?;
+                #[cfg(not(feature = "arch"))]
+                let replacement = SystemBackendAccess::production()?;
                 if lifecycle.is_closed() {
                     replacement.retire();
                     anyhow::bail!("Native backends are shutting down");
@@ -715,27 +713,28 @@ impl DaemonState {
                 arch_backend.then_some(epoch),
             )
             .await?;
-        let observation_check: anyhow::Result<()> =
-            async {
-                #[cfg(feature = "arch")]
-                if arch_backend {
-                    epoch.ensure_unchanged(self.observe_alpm_catalog().await.context(
-                        "Failed to observe ALPM catalog after index and backend rebuild",
-                    )?)?;
-                }
-                if let Some(observation) = &installed_observation {
-                    anyhow::ensure!(
-                        installed_catalog_is_current(
-                            Arc::clone(observation),
-                            Arc::clone(&self.catalog_observation_budget)
-                        )
-                        .await?,
-                        "Package catalog inputs changed before index publication"
-                    );
-                }
-                Ok(())
+        let observation_check: anyhow::Result<()> = async {
+            #[cfg(feature = "arch")]
+            if arch_backend {
+                let after = self
+                    .observe_alpm_catalog()
+                    .await
+                    .context("Failed to observe ALPM catalog after index and backend rebuild")?;
+                epoch.ensure_unchanged(after)?;
             }
-            .await;
+            if let Some(observation) = &installed_observation {
+                anyhow::ensure!(
+                    installed_catalog_is_current(
+                        Arc::clone(observation),
+                        Arc::clone(&self.catalog_observation_budget)
+                    )
+                    .await?,
+                    "Package catalog inputs changed before index publication"
+                );
+            }
+            Ok(())
+        }
+        .await;
         let _refresh_guard = self
             .finalize_staged_backends(staged_backend, refresh_guard, observation_check)
             .await?;
@@ -864,43 +863,22 @@ impl DaemonState {
         let package_manager = manager_for(backend)?;
         let load_catalog = || -> anyhow::Result<_> {
             let (index, observation) = if package_manager.name() == "dnf" {
-                let manager = Arc::clone(&package_manager);
-                std::thread::Builder::new()
-                    .name("omg-catalog-init".into())
-                    .spawn(move || {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()?;
-                        runtime.block_on(load_observed_index(
-                            manager,
-                            Arc::new(tokio::sync::Semaphore::new(1)),
-                        ))
-                    })?
-                    .join()
-                    .map_err(|_| {
-                        anyhow::anyhow!("Package catalog initialization worker panicked")
-                    })??
+                load_dnf_catalog_blocking(Arc::clone(&package_manager))?
             } else {
-                (
-                    PackageIndex::for_package_manager_blocking(Arc::clone(&package_manager))
-                        .context(
-                            "Failed to build package index. Ensure package databases are synced (run 'omg sync').",
-                        )?,
-                    None,
-                )
+                let index = PackageIndex::for_package_manager_blocking(Arc::clone(&package_manager))
+                    .context("Failed to build package index. Ensure package databases are synced (run 'omg sync').")?;
+                (index, None)
             };
-            let backends = SystemBackendAccess::production(
-                #[cfg(feature = "arch")]
-                use_alpm,
-            )?;
+            #[cfg(feature = "arch")]
+            let backends = SystemBackendAccess::production(use_alpm)?;
+            #[cfg(not(feature = "arch"))]
+            let backends = SystemBackendAccess::production()?;
             Ok((index, backends, observation))
         };
         #[cfg(feature = "arch")]
         let ((index, system_backends, installed_observation), index_epoch) = if use_alpm {
-            crate::package_managers::pacman_db::AlpmCatalogEpoch::load_stable(
-                crate::package_managers::pacman_db::AlpmCatalogEpoch::observe,
-                load_catalog,
-            )?
+            use crate::package_managers::pacman_db::AlpmCatalogEpoch;
+            AlpmCatalogEpoch::load_stable(AlpmCatalogEpoch::observe, load_catalog)?
         } else {
             (
                 load_catalog()?,
@@ -1079,6 +1057,31 @@ impl DaemonState {
 // NOTE: DaemonState does not implement Default because initialization can fail.
 // Use DaemonState::new() which returns Result<Self, anyhow::Error> to handle errors properly.
 
+fn join_catalog_init_worker<T>(
+    handle: std::thread::JoinHandle<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Package catalog initialization worker panicked"))?
+}
+
+fn load_dnf_catalog_blocking(
+    manager: Arc<dyn PackageManager>,
+) -> anyhow::Result<(PackageIndex, Option<Arc<dyn InstalledCatalogObservation>>)> {
+    let handle = std::thread::Builder::new()
+        .name("omg-catalog-init".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(load_observed_index(
+                manager,
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            ))
+        })?;
+    join_catalog_init_worker(handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,5 +1249,29 @@ mod tests {
             .drain_native_backends(std::time::Duration::from_secs(5))
             .await
             .expect("drain live ALPM worker");
+    }
+
+    #[tokio::test]
+    async fn dnf_catalog_helpers_and_rpm_heal_no_op_are_covered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager: Arc<dyn PackageManager> = Arc::new(
+            crate::package_managers::mock::MockPackageManager::new_in("fedora", dir.path()),
+        );
+        let (index, observation) =
+            load_dnf_catalog_blocking(Arc::clone(&manager)).expect("load mock dnf catalog");
+        assert!(observation.is_none());
+
+        let panicked = std::thread::spawn(|| -> anyhow::Result<()> {
+            panic!("simulated catalog worker panic");
+        });
+        let err = join_catalog_init_worker(panicked).expect_err("panic must map to error");
+        assert!(err.to_string().contains("worker panicked"));
+
+        let state =
+            DaemonState::new_isolated(dir.path(), index, manager).expect("isolated fedora state");
+        state
+            .heal_rpm_index_if_changed()
+            .await
+            .expect("unchanged rpm catalog is a no-op");
     }
 }

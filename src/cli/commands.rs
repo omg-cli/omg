@@ -715,16 +715,25 @@ fn format_daemon_already_running(socket_path: &std::path::Path) -> String {
     )
 }
 
+#[cfg(unix)]
+fn check_daemon_already_running(socket_path: &std::path::Path, ping_ok: bool) -> bool {
+    if ping_ok {
+        println!("{}", format_daemon_already_running(socket_path));
+        return true;
+    }
+    false
+}
+
 /// Start the daemon
 #[cfg(unix)]
 pub fn daemon(foreground: bool) -> Result<()> {
     // Check if daemon is already running
     let socket_path = crate::core::client::default_socket_path();
 
-    if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire()
-        && client.ping().is_ok()
-    {
-        println!("{}", format_daemon_already_running(&socket_path));
+    let ping_ok = crate::core::client::SyncDaemonClient::acquire()
+        .ok()
+        .is_some_and(|mut client| client.ping().is_ok());
+    if check_daemon_already_running(&socket_path, ping_ok) {
         return Ok(());
     }
 
@@ -1326,6 +1335,15 @@ fn history_entry_by_prefix<'a>(
     Ok(first)
 }
 
+fn rollback_options(entries: &[crate::core::history::Transaction]) -> Vec<String> {
+    entries
+        .iter()
+        .rev()
+        .take(10)
+        .map(format_rollback_option)
+        .collect()
+}
+
 fn format_rollback_option(e: &crate::core::history::Transaction) -> String {
     format!(
         "{} [{}] - {:?} ({} changes)",
@@ -1336,17 +1354,30 @@ fn format_rollback_option(e: &crate::core::history::Transaction) -> String {
     )
 }
 
+#[cfg(feature = "arch")]
+async fn default_aur_rebuild(
+    client: &crate::package_managers::AurClient,
+    name: &str,
+    version: &str,
+) -> Result<String> {
+    ensure_arch_rollback_backend(crate::package_managers::resolve_backend()?)?;
+    client.downgrade_from_history(name, version).await
+}
+
 pub async fn rollback(id: Option<String>, yes: bool) -> Result<()> {
     rollback_with_aur_rebuild(
         id,
         yes,
         #[cfg(feature = "arch")]
-        async |client, name, version| {
-            ensure_arch_rollback_backend(crate::package_managers::resolve_backend()?)?;
-            client.downgrade_from_history(name, version).await
-        },
+        default_aur_rebuild,
     )
     .await
+}
+
+#[cfg(feature = "arch")]
+async fn install_arch_rollback_packages(cached_packages: &[String]) -> Result<()> {
+    let pacman = crate::package_managers::ArchPackageManager::new();
+    pacman.install(cached_packages).await
 }
 
 #[cfg(feature = "arch")]
@@ -1398,12 +1429,7 @@ async fn rollback_with_aur_rebuild(
         ui::print_header("OMG", "Rollback Transaction");
         ui::print_spacer();
 
-        let options: Vec<String> = entries
-            .iter()
-            .rev()
-            .take(10)
-            .map(format_rollback_option)
-            .collect();
+        let options = rollback_options(&entries);
 
         let selection = Select::with_theme(&ui::prompt_theme())
             .items(&options)
@@ -1524,8 +1550,7 @@ async fn rollback_with_aur_rebuild(
                     cached_packages.len()
                 );
                 let result = if backend == crate::package_managers::Backend::Arch {
-                    let pacman = crate::package_managers::ArchPackageManager::new();
-                    pacman.install(&cached_packages).await
+                    install_arch_rollback_packages(&cached_packages).await
                 } else {
                     // Preserve archive diagnostics and failure history in mock mode.
                     cached_packages
@@ -2548,9 +2573,12 @@ mod tests {
     fn daemon_already_running_and_rollback_option_sanitize_control_sequences() {
         #[cfg(unix)]
         {
-            let msg = format_daemon_already_running(std::path::Path::new("/tmp/omg\x1b[31m.sock"));
+            let sock = std::path::Path::new("/tmp/omg\x1b[31m.sock");
+            let msg = format_daemon_already_running(sock);
             assert!(msg.contains("Daemon is already running at"));
             assert!(!msg.contains('\x1b'));
+            assert!(check_daemon_already_running(sock, true));
+            assert!(!check_daemon_already_running(sock, false));
         }
         let tx = crate::core::history::Transaction {
             id: "abcd1234\x1b[31m".to_string(),
@@ -2559,8 +2587,17 @@ mod tests {
             changes: Vec::new(),
             success: true,
         };
-        let option = format_rollback_option(&tx);
-        assert!(option.contains("abcd1234"));
-        assert!(!option.contains('\x1b'));
+        let options = rollback_options(&[tx]);
+        assert_eq!(options.len(), 1);
+        assert!(options[0].contains("abcd1234"));
+        assert!(!options[0].contains('\x1b'));
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    async fn install_arch_rollback_packages_accepts_empty_slice() {
+        install_arch_rollback_packages(&[])
+            .await
+            .expect("empty rollback package list succeeds");
     }
 }

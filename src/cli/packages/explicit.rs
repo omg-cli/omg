@@ -30,6 +30,47 @@ fn print_count(count: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn render_explicit_packages(packages: Vec<String>, count: bool, json: bool) -> Result<()> {
+    if count {
+        print_count(packages.len(), json)
+    } else {
+        display_explicit_list(packages, json)
+    }
+}
+
+#[cfg(unix)]
+fn handle_daemon_explicit_reply(
+    reply: Result<ResponseResult>,
+    count: bool,
+    json: bool,
+) -> Option<Result<()>> {
+    match reply {
+        Ok(ResponseResult::ExplicitCount(c)) if count => Some(print_count(c, json)),
+        Ok(ResponseResult::Explicit(res)) if !count => {
+            Some(display_explicit_list(res.packages, json))
+        }
+        Ok(_) => {
+            tracing::debug!("Unexpected daemon reply to explicit package query");
+            None
+        }
+        Err(error) => {
+            tracing::debug!("Daemon explicit-list call failed: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(feature = "arch")]
+fn resolve_arch_explicit_count(
+    cached: Option<usize>,
+    fallback: impl FnOnce() -> Result<usize>,
+) -> Result<usize> {
+    match cached {
+        Some(count) => Ok(count),
+        None => fallback(),
+    }
+}
+
 pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
     let backend = crate::package_managers::resolve_backend()?;
     if backend == crate::package_managers::Backend::Mock {
@@ -37,12 +78,7 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
         // real daemon, fast-status file, or host package database.
         let packages = crate::package_managers::list_explicit_fast()
             .context("Failed to list explicitly installed test packages")?;
-        if count {
-            print_count(packages.len(), json)?;
-        } else {
-            display_explicit_list(packages, json)?;
-        }
-        return Ok(());
+        return render_explicit_packages(packages, count, json);
     }
 
     #[cfg(feature = "fedora")]
@@ -71,13 +107,8 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
             Request::Explicit { id: 0 }
         };
 
-        match client.call(&request) {
-            Ok(ResponseResult::ExplicitCount(c)) if count => return print_count(c, json),
-            Ok(ResponseResult::Explicit(res)) if !count => {
-                return display_explicit_list(res.packages, json);
-            }
-            Ok(_) => tracing::debug!("Unexpected daemon reply to explicit package query"),
-            Err(error) => tracing::debug!("Daemon explicit-list call failed: {error}"),
+        if let Some(result) = handle_daemon_explicit_reply(client.call(&request), count, json) {
+            return result;
         }
     } else {
         tracing::debug!("Daemon unavailable for explicit listing; using direct backend");
@@ -93,20 +124,16 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
         }
         #[cfg(feature = "arch")]
         if backend == crate::package_managers::Backend::Arch {
-            let explicit = match crate::core::fast_status::FastStatus::read_explicit_count() {
-                Some(cached) => cached,
-                None => crate::package_managers::pacman_db::get_explicit_count()?,
-            };
+            let explicit = resolve_arch_explicit_count(
+                crate::core::fast_status::FastStatus::read_explicit_count(),
+                crate::package_managers::pacman_db::get_explicit_count,
+            )?;
             return print_count(explicit, json);
         }
     }
     let packages = crate::package_managers::list_explicit_fast()
         .context("Failed to list explicitly installed packages")?;
-    if count {
-        print_count(packages.len(), json)
-    } else {
-        display_explicit_list(packages, json)
-    }
+    render_explicit_packages(packages, count, json)
 }
 
 impl ExplicitJson {
@@ -211,6 +238,40 @@ mod tests {
                 explicit_sync_with_json(true, false).expect("direct arch plain count");
             },
         );
+
+        assert_eq!(
+            resolve_arch_explicit_count(Some(7), || Ok(0)).expect("cached count"),
+            7
+        );
+        assert_eq!(
+            resolve_arch_explicit_count(None, || Ok(4)).expect("fallback count"),
+            4
+        );
+        assert!(
+            handle_daemon_explicit_reply(Ok(ResponseResult::ExplicitCount(3)), true, true)
+                .expect("count reply")
+                .is_ok()
+        );
+        assert!(
+            handle_daemon_explicit_reply(
+                Ok(ResponseResult::Explicit(
+                    crate::daemon::protocol::ExplicitResult {
+                        packages: vec!["bash".into()],
+                    }
+                )),
+                false,
+                true,
+            )
+            .expect("list reply")
+            .is_ok()
+        );
+        assert!(
+            handle_daemon_explicit_reply(Ok(ResponseResult::Ping("pong".into())), false, false,)
+                .is_none()
+        );
+        assert!(handle_daemon_explicit_reply(Err(anyhow::anyhow!("eof")), false, false).is_none());
+        render_explicit_packages(vec!["bash".into()], true, true).expect("render count");
+        render_explicit_packages(vec!["bash".into()], false, true).expect("render list");
     }
 
     #[cfg(all(

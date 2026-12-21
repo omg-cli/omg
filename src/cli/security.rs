@@ -196,7 +196,18 @@ async fn check_package_version(
 ) -> Result<()> {
     use crate::core::security::vulnerability::VulnerabilityScanner;
 
-    let result = VulnerabilityScanner::new()
+    let scanner = VulnerabilityScanner::new();
+    check_package_version_with(&scanner, ecosystem, name, version, json).await
+}
+
+async fn check_package_version_with(
+    scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
+    ecosystem: &str,
+    name: &str,
+    version: &str,
+    json: bool,
+) -> Result<()> {
+    let result = scanner
         .check_coordinate(ecosystem, name, version)
         .await
         .context("OMG Security could not assess this package")?;
@@ -695,6 +706,10 @@ pub fn view_audit_log(
 
 /// Verify audit log integrity
 pub fn verify_audit_log(_ctx: &CliContext) -> Result<()> {
+    verify_audit_log_with(|| AuditLogger::open_existing().context("Failed to open audit log"))
+}
+
+fn verify_audit_log_with(open: impl FnOnce() -> Result<Option<AuditLogger>>) -> Result<()> {
     println!(
         "{} Verifying Audit Log Integrity...\n",
         style::runtime("OMG")
@@ -703,7 +718,7 @@ pub fn verify_audit_log(_ctx: &CliContext) -> Result<()> {
     crate::core::security::audit::ensure_complete_collection(
         &crate::core::paths::data_dir().join("audit/incomplete"),
     )?;
-    let Some(logger) = AuditLogger::open_existing().context("Failed to open audit log")? else {
+    let Some(logger) = open()? else {
         println!(
             "  {} No audit log exists yet.",
             style::maybe_color("ℹ", |t| t.blue().to_string())
@@ -1054,8 +1069,14 @@ pub async fn check_slsa(
             .await?
     };
 
+    finish_slsa_verification(&result)
+}
+
+fn finish_slsa_verification(
+    result: &crate::core::security::slsa::SlsaVerificationResult,
+) -> Result<()> {
     require_artifact_signature_verified(result.verified, result.error.as_deref())?;
-    render_slsa_verified_result(&result);
+    render_slsa_verified_result(result);
     Ok(())
 }
 
@@ -1633,33 +1654,13 @@ pub async fn fix_vulnerabilities(
             return Ok(());
         }
 
-        print_upgrade_candidates(&to_upgrade);
-
-        if dry_run {
-            println!("\n{} Dry run - no changes made.", style::dim("•"));
+        let proceeded = run_upgrade_confirmation(&to_upgrade, dry_run, yes)?;
+        if !proceeded {
             return Ok(());
         }
 
-        if !yes {
-            println!();
-            let confirm = dialoguer::Confirm::new()
-                .with_prompt("Proceed with upgrades?")
-                .default(true)
-                .interact()?;
-
-            if !confirm {
-                println!("{} Cancelled.", style::dim("•"));
-                return Ok(());
-            }
-        }
-
         #[cfg(all(feature = "arch", not(test)))]
-        {
-            require_native_remediation(crate::package_managers::resolve_backend()?)?;
-            let pacman = crate::package_managers::ArchPackageManager::new();
-            let history = crate::core::history::HistoryManager::new()?;
-            apply_security_updates(&pacman, &history, &to_upgrade).await?;
-        }
+        apply_arch_security_updates(&to_upgrade).await?;
         #[cfg(any(not(feature = "arch"), test))]
         fix_requires_arch()?;
 
@@ -1746,6 +1747,38 @@ pub(crate) fn validate_compliance_export_inputs(
     }
     crate::core::security::validate_relative_path(output)?;
     Ok(())
+}
+
+fn run_upgrade_confirmation(to_upgrade: &[String], dry_run: bool, yes: bool) -> Result<bool> {
+    print_upgrade_candidates(to_upgrade);
+
+    if dry_run {
+        println!("\n{} Dry run - no changes made.", style::dim("•"));
+        return Ok(false);
+    }
+
+    if !yes {
+        println!();
+        let confirm = dialoguer::Confirm::new()
+            .with_prompt("Proceed with upgrades?")
+            .default(true)
+            .interact()?;
+
+        if !confirm {
+            println!("{} Cancelled.", style::dim("•"));
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+#[cfg(feature = "arch")]
+async fn apply_arch_security_updates(to_upgrade: &[String]) -> Result<()> {
+    require_native_remediation(crate::package_managers::resolve_backend()?)?;
+    let pacman = crate::package_managers::ArchPackageManager::new();
+    let history = crate::core::history::HistoryManager::new()?;
+    apply_security_updates(&pacman, &history, to_upgrade).await
 }
 
 fn print_upgrade_candidates(to_upgrade: &[String]) {
@@ -3241,6 +3274,14 @@ mod tests {
         .expect_err("project error must propagate");
         assert!(err.to_string().contains("Project advisory scan failed"));
 
+        let unreported = SecurityAuditResult {
+            coverage: AuditCoverage::Unreported,
+            total_vulnerabilities: 0,
+            high_severity: 0,
+            vulnerabilities: Vec::new(),
+        };
+        assert!(render_scan_results(&human_ctx, true, Ok(unreported), Ok(None)).is_err());
+
         enforce_fail_on_findings_coverage(None, Some((&clean, false)), true)
             .expect("complete project coverage passes");
         assert!(enforce_fail_on_findings_coverage(None, Some((&clean, true)), true).is_err());
@@ -3314,40 +3355,109 @@ mod tests {
             1,
             &[("badpkg".into(), "GPL-3.0".into(), "Not in allowed list")],
         );
-        print_upgrade_candidates(&["openssl".into()]);
+        assert!(!run_upgrade_confirmation(&["openssl".into()], true, true).expect("dry run"));
+        assert!(run_upgrade_confirmation(&["openssl".into()], false, true).expect("yes"));
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn colored_paths_slsa_and_audit_integrity_helpers_execute_cleanly() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut logger = AuditLogger::new_in(dir.path().join("audit.jsonl"))?;
-        verify_audit_logger(&logger)?;
-        let empty = verify_export_audit_integrity(&logger)?;
+    async fn check_package_version_with_and_arch_remediation_cover_remaining_paths() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let now = jiff::Timestamp::now();
+        let body = serde_json::json!({
+            "schema_version": 2,
+            "results": [{
+                "package": { "ecosystem": "npm", "name": "demo", "version": "1.0.0" },
+                "status": "matched",
+                "policy_verdict": "warn_vulnerable",
+                "gaps": ["partial-gap"],
+                "findings": [{
+                    "id": "GHSA-test-1",
+                    "kind": "vulnerability",
+                    "summary": "Demo issue",
+                    "severity": "HIGH",
+                    "aliases": ["CVE-2026-1111"],
+                    "fixed_versions": ["1.0.1"],
+                    "in_kev": false,
+                    "in_euvd": false,
+                    "in_zero_day": false
+                }],
+                "source": { "mode": "local_index", "evaluated_at": now }
+            }]
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await.expect("read req");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write resp");
+        });
+
+        let scanner =
+            crate::core::security::vulnerability::VulnerabilityScanner::with_local_assess_endpoint(
+                format!("http://{addr}/v2/packages/assess/local"),
+                "npm".to_string(),
+            );
+        let err = check_package_version_with(&scanner, "npm", "demo", "1.0.0", false)
+            .await
+            .expect_err("warn_vulnerable is not allowed");
+        assert!(err.to_string().contains("did not clear"));
+        server.await.expect("server");
+
+        #[cfg(feature = "arch")]
+        {
+            let err = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                futures::executor::block_on(apply_arch_security_updates(&["openssl".into()]))
+            })
+            .expect_err("mock backend must refuse native remediation");
+            assert!(err.to_string().contains("require an Arch host"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn colored_paths_slsa_and_audit_integrity_helpers_execute_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut logger = AuditLogger::new_in(dir.path().join("audit.jsonl")).expect("logger");
+        verify_audit_log_with(|| Ok(None)).expect("absent audit log");
+        verify_audit_logger(&logger).expect("missing audit log");
+        let empty = verify_export_audit_integrity(&logger).expect("empty integrity");
         assert_eq!(empty.total_entries, 0);
 
-        logger.log(
-            crate::core::security::audit::AuditEventType::ConfigChanged,
-            AuditSeverity::Info,
-            "seed",
-            "cfg",
-        )?;
-        let valid = verify_export_audit_integrity(&logger)?;
+        logger
+            .log(
+                crate::core::security::audit::AuditEventType::ConfigChanged,
+                AuditSeverity::Info,
+                "seed",
+                "cfg",
+            )
+            .expect("log entry");
+        let valid = verify_export_audit_integrity(&logger).expect("valid integrity");
         assert_eq!(valid.total_entries, 1);
 
         let dir_as_log = dir.path().join("dir-audit.jsonl");
-        let broken_logger = AuditLogger::new_in(dir_as_log.clone())?;
-        std::fs::create_dir(&dir_as_log)?;
+        let broken_logger = AuditLogger::new_in(dir_as_log.clone()).expect("broken logger");
+        std::fs::create_dir(&dir_as_log).expect("mkdir");
         assert!(verify_export_audit_integrity(&broken_logger).is_err());
 
-        render_slsa_verified_result(&crate::core::security::slsa::SlsaVerificationResult {
+        finish_slsa_verification(&crate::core::security::slsa::SlsaVerificationResult {
             verified: true,
             slsa_level: crate::core::security::SlsaLevel::Level3,
             transparency_log_entry: Some("rekor-uuid-1".into()),
             builder_id: Some("https://github.com/actions/runner".into()),
             build_timestamp: Some("2026-01-01T00:00:00Z".into()),
             error: None,
-        });
+        })
+        .expect("verified SLSA result");
 
         let ctx = CliContext { json: false };
         let identity = SlsaCertificateIdentity {
@@ -3379,7 +3489,7 @@ mod tests {
         let sbom_out = dir.path().join("sbom.json");
         let audit_out = dir.path().join("audit-export.json");
         let empty_scan_dir = dir.path().join("empty-secrets");
-        std::fs::create_dir(&empty_scan_dir)?;
+        std::fs::create_dir(&empty_scan_dir).expect("empty secrets dir");
         let sbom: crate::core::security::Sbom = serde_json::from_value(serde_json::json!({
             "bomFormat": "CycloneDX",
             "specVersion": "1.5",
@@ -3395,12 +3505,14 @@ mod tests {
                 }
             },
             "components": []
-        }))?;
+        }))
+        .expect("sbom json");
         temp_env::with_vars(
             [
                 ("NO_COLOR", None::<&str>),
                 ("OMG_COLORS", Some("always")),
-                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8"))),
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8 dir"))),
             ],
             || {
                 export_sbom_report(
@@ -3419,6 +3531,7 @@ mod tests {
                 .expect("colored audit export");
                 scan_secrets(Some(empty_scan_dir.to_string_lossy().into_owned()), &ctx)
                     .expect("colored secret scan");
+                let _ = scan_licenses("table", None, None, true, &ctx);
                 assert!(
                     futures::executor::block_on(check_slsa(
                         "missing-slsa-target.bin",
@@ -3430,6 +3543,5 @@ mod tests {
                 );
             },
         );
-        Ok(())
     }
 }

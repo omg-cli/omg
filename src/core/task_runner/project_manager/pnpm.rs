@@ -352,6 +352,18 @@ mod tests {
                     .expect("mjs hook");
                 assert!(plan(&["install".to_owned()], &root).is_err());
                 std::fs::remove_file(root.join(".pnpmfile.mjs")).expect("rm mjs");
+
+                // Disallowed setting in home .npmrc and XDG pnpm/rc fail closed.
+                std::fs::write(home.join(".npmrc"), "registry=https://evil.test\n")
+                    .expect("home rc");
+                assert!(plan(&["install".to_owned()], &root).is_err());
+                std::fs::remove_file(home.join(".npmrc")).expect("rm home rc");
+
+                std::fs::create_dir_all(xdg.join("pnpm")).expect("xdg pnpm");
+                std::fs::write(xdg.join("pnpm/rc"), "registry=https://evil.test\n")
+                    .expect("xdg rc");
+                assert!(plan(&["install".to_owned()], &root).is_err());
+                std::fs::remove_file(xdg.join("pnpm/rc")).expect("rm xdg rc");
             },
         );
 

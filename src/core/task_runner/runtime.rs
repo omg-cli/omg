@@ -111,91 +111,121 @@ fn java_version_installed(installed: &[String], feature: &str) -> bool {
     })
 }
 
-pub(super) fn ensure_java_runtime(version: &str) -> Result<String> {
-    let manager = crate::runtimes::JavaManager::new();
-    let feature = crate::runtimes::java::java_feature_number(version.trim())?;
-    let installed = manager
-        .list_installed()
-        .context("Failed to list installed Java versions")?;
-
-    if java_version_installed(&installed, &feature) {
+fn ensure_java_runtime_with(
+    feature: String,
+    installed: &[String],
+    confirm: impl FnOnce(&str) -> Result<bool>,
+    install: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    if java_version_installed(installed, &feature) {
         return Ok(feature);
     }
 
     let prompt = format!("Java '{feature}' is missing. Install now?");
-    if confirm_interactively(&prompt)? {
-        run_async(manager.install(&feature))?;
+    if confirm(&prompt)? {
+        install(&feature)?;
         Ok(feature)
     } else {
         anyhow::bail!("Java setup cancelled")
     }
 }
 
-pub(super) fn ensure_node_runtime(version: &str) -> Result<String> {
-    let normalized = version.trim_start_matches('v');
+pub(super) fn ensure_java_runtime(version: &str) -> Result<String> {
+    let manager = crate::runtimes::JavaManager::new();
+    let feature = crate::runtimes::java::java_feature_number(version.trim())?;
+    let installed = manager
+        .list_installed()
+        .context("Failed to list installed Java versions")?;
+    ensure_java_runtime_with(feature, &installed, confirm_interactively, |ver| {
+        run_async(manager.install(ver))
+    })
+}
 
-    // A system executable is usable only when its reported version satisfies
-    // the project pin. Merely finding `node` used to bypass the pin entirely.
-    if system_runtime_satisfies("node", normalized) {
+fn ensure_js_runtime_with(
+    display_name: &str,
+    normalized: &str,
+    system_ok: bool,
+    installed: &[String],
+    fallback_version: Option<String>,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+    install: impl FnOnce(&str) -> Result<String>,
+) -> Result<String> {
+    if system_ok {
         return Ok(normalized.to_string());
     }
+    if installed
+        .iter()
+        .any(|installed_version| runtime_version_satisfies(installed_version, normalized))
+    {
+        return Ok(normalized.to_string());
+    }
+    if let Some(version) = fallback_version {
+        return Ok(version);
+    }
+    let prompt = format!("{display_name} '{normalized}' is missing. Install now?");
+    if confirm(&prompt)? {
+        install(normalized)
+    } else {
+        anyhow::bail!("{display_name} setup cancelled");
+    }
+}
 
-    // Check OMG-managed Node
+pub(super) fn ensure_node_runtime(version: &str) -> Result<String> {
+    let normalized = version.trim_start_matches('v');
+    let system_ok = system_runtime_satisfies("node", normalized);
+    if system_ok {
+        return Ok(normalized.to_string());
+    }
     let node_manager = NodeManager::new();
     let installed = node_manager
         .list_installed()
         .context("Failed to list installed Node.js versions")?;
-    if installed
+    let nvm_version = if installed
         .iter()
         .any(|installed_version| runtime_version_satisfies(installed_version, normalized))
     {
-        return Ok(normalized.to_string());
-    }
-
-    // Check nvm-managed Node
-    if let Some(nvm_version) = nvm_resolve_version(normalized)? {
-        return Ok(nvm_version);
-    }
-
-    let prompt = format!("Node.js '{normalized}' is missing. Install now?");
-    if confirm_interactively(&prompt)? {
-        let resolved = run_async(node_manager.resolve_alias(normalized))?;
-        run_async(node_manager.install(&resolved))?;
-        Ok(resolved)
+        None
     } else {
-        anyhow::bail!("Node.js setup cancelled");
-    }
+        nvm_resolve_version(normalized)?
+    };
+    ensure_js_runtime_with(
+        "Node.js",
+        normalized,
+        false,
+        &installed,
+        nvm_version,
+        confirm_interactively,
+        |ver| {
+            let resolved = run_async(node_manager.resolve_alias(ver))?;
+            run_async(node_manager.install(&resolved))?;
+            Ok(resolved)
+        },
+    )
 }
 
 pub(super) fn ensure_bun_runtime(version: &str) -> Result<String> {
     let normalized = version.trim_start_matches('v');
-
-    // Check the executable's version instead of treating any Bun on PATH as
-    // a match for the project's pin.
-    if system_runtime_satisfies("bun", normalized) {
+    let system_ok = system_runtime_satisfies("bun", normalized);
+    if system_ok {
         return Ok(normalized.to_string());
     }
-
-    // Check OMG-managed Bun
     let bun_manager = BunManager::new();
     let installed = bun_manager
         .list_installed()
         .context("Failed to list installed Bun versions")?;
-    if installed
-        .iter()
-        .any(|installed_version| runtime_version_satisfies(installed_version, normalized))
-    {
-        return Ok(normalized.to_string());
-    }
-
-    let prompt = format!("Bun '{normalized}' is missing. Install now?");
-    if confirm_interactively(&prompt)? {
-        let resolved = run_async(bun_manager.resolve_alias(normalized))?;
-        run_async(bun_manager.install(&resolved))?;
-        Ok(resolved)
-    } else {
-        anyhow::bail!("Bun setup cancelled");
-    }
+    ensure_js_runtime_with(
+        "Bun",
+        normalized,
+        false,
+        &installed,
+        None,
+        confirm_interactively,
+        |ver| {
+            let resolved = run_async(bun_manager.resolve_alias(ver))?;
+            run_async(bun_manager.install(&resolved))?;
+            Ok(resolved)
+        },
+    )
 }
 
 pub(super) fn admitted_runtime_for_command(
@@ -494,6 +524,7 @@ pub(super) fn resolve_program_from_path(
         if candidate.is_file() {
             return Ok(candidate.to_path_buf());
         }
+        #[cfg(windows)]
         if let (Some(parent), Some(file_name)) = (candidate.parent(), candidate.file_name())
             && let Ok(mut matches) = which::which_in_global(file_name, Some(parent.as_os_str()))
             && let Some(found) = matches.find(|path| path.is_file())
@@ -651,5 +682,103 @@ mod tests {
         let err = resolve_program_from_path(missing.as_os_str(), None)
             .expect_err("missing absolute must fail");
         assert!(err.to_string().contains("is missing"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ensure_runtime_helpers_cover_installed_install_cancel_and_missing_nvm_home() {
+        // Java: installed, confirmed install, and cancelled.
+        assert_eq!(
+            ensure_java_runtime_with("21".into(), &["21".into()], |_| Ok(false), |_| Ok(()))
+                .expect("installed java"),
+            "21"
+        );
+        assert_eq!(
+            ensure_java_runtime_with("21".into(), &[], |_| Ok(true), |_| Ok(()))
+                .expect("confirmed java"),
+            "21"
+        );
+        assert!(
+            ensure_java_runtime_with("21".into(), &[], |_| Ok(false), |_| Ok(()))
+                .expect_err("cancelled java")
+                .to_string()
+                .contains("Java setup cancelled")
+        );
+
+        // Node/Bun shared helper: system_ok, installed, fallback, confirm install, cancel.
+        assert_eq!(
+            ensure_js_runtime_with(
+                "Bun",
+                "1.2.0",
+                true,
+                &[],
+                None,
+                |_| Ok(false),
+                |_| Ok("1.2.0".into())
+            )
+            .expect("system bun"),
+            "1.2.0"
+        );
+        assert_eq!(
+            ensure_js_runtime_with(
+                "Bun",
+                "1.2.0",
+                false,
+                &["1.2.0".into()],
+                None,
+                |_| Ok(false),
+                |_| Ok("1.2.0".into())
+            )
+            .expect("installed bun"),
+            "1.2.0"
+        );
+        assert_eq!(
+            ensure_js_runtime_with(
+                "Node.js",
+                "20.0.0",
+                false,
+                &[],
+                Some("20.0.0".into()),
+                |_| Ok(false),
+                |_| Ok("20.0.0".into())
+            )
+            .expect("nvm fallback"),
+            "20.0.0"
+        );
+        assert_eq!(
+            ensure_js_runtime_with(
+                "Node.js",
+                "20.0.0",
+                false,
+                &[],
+                None,
+                |_| Ok(true),
+                |_| { Ok("20.0.0".into()) }
+            )
+            .expect("confirmed node"),
+            "20.0.0"
+        );
+        assert!(
+            ensure_js_runtime_with(
+                "Bun",
+                "1.2.0",
+                false,
+                &[],
+                None,
+                |_| Ok(false),
+                |_| Ok("1.2.0".into())
+            )
+            .expect_err("cancelled bun")
+            .to_string()
+            .contains("Bun setup cancelled")
+        );
+
+        // ensure_python_runtime exercises the Python macro instantiation.
+        assert!(ensure_python_runtime("3.99.99").is_err());
+
+        // nvm_resolve_version returns Ok(None) when NVM_DIR and HOME are unset.
+        temp_env::with_vars([("NVM_DIR", None::<&str>), ("HOME", None)], || {
+            assert!(nvm_resolve_version("20").expect("no nvm dir").is_none());
+        });
     }
 }

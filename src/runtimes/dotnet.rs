@@ -941,4 +941,39 @@ mod tests {
         assert_eq!(fixture.finish().await?.len(), 8);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn fetch_metadata_reports_transport_errors_for_both_clients() -> Result<()> {
+        let versions = tempfile::tempdir()?;
+        let dead_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_millis(50))
+            .timeout(std::time::Duration::from_millis(100))
+            .build()?;
+        let with_test_client = DotnetManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: download_client(),
+            test_metadata_client: Some(dead_client),
+        };
+        assert!(
+            with_test_client
+                .fetch_metadata("http://127.0.0.1:1/releases.json")
+                .await
+                .is_err()
+        );
+        let without_test_client = DotnetManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: download_client(),
+            test_metadata_client: None,
+        };
+        assert!(
+            without_test_client
+                .fetch_metadata("http://127.0.0.1:1/releases.json")
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 }

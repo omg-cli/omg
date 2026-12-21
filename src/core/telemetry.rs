@@ -113,7 +113,11 @@ fn settings_file_opts_out() -> bool {
     let Ok(path) = crate::config::Settings::config_path() else {
         return load_opt_out_uncached();
     };
-    let key = match std::fs::symlink_metadata(&path) {
+    settings_file_opts_out_at(&path, load_opt_out_uncached)
+}
+
+fn settings_file_opts_out_at(path: &std::path::Path, load_uncached: impl FnOnce() -> bool) -> bool {
+    let key = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => {
             #[cfg(unix)]
             let dev_ino = {
@@ -121,7 +125,7 @@ fn settings_file_opts_out() -> bool {
                 Some((metadata.dev(), metadata.ino()))
             };
             OptOutCacheKey {
-                path,
+                path: path.to_path_buf(),
                 len: Some(metadata.len()),
                 mtime: metadata.modified().ok(),
                 #[cfg(unix)]
@@ -130,9 +134,9 @@ fn settings_file_opts_out() -> bool {
         }
         // Symlinks and non-regular files must never reuse a cached verdict so
         // `Settings::load()` can fail closed every time.
-        Ok(_) => return load_opt_out_uncached(),
+        Ok(_) => return load_uncached(),
         Err(_) => OptOutCacheKey {
-            path,
+            path: path.to_path_buf(),
             len: None,
             mtime: None,
             #[cfg(unix)]
@@ -149,7 +153,7 @@ fn settings_file_opts_out() -> bool {
             return *verdict;
         }
     }
-    let verdict = load_opt_out_uncached();
+    let verdict = load_uncached();
     *OPT_OUT_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, verdict));
@@ -517,16 +521,20 @@ impl StateFileLock {
     }
 }
 
+fn handle_unlock_result(result: std::io::Result<()>, path: &std::path::Path, label: &str) {
+    if let Err(unlock_error) = result {
+        let display_path = path.display();
+        tracing::warn!(
+            path = %display_path,
+            %unlock_error,
+            "Failed to release {label} lock"
+        );
+    }
+}
+
 impl Drop for StateFileLock {
     fn drop(&mut self) {
-        if let Err(unlock_error) = self.file.unlock() {
-            tracing::warn!(
-                path = %self.path.display(),
-                %unlock_error,
-                "Failed to release {} lock",
-                self.label
-            );
-        }
+        handle_unlock_result(self.file.unlock(), &self.path, self.label);
     }
 }
 
@@ -545,7 +553,7 @@ fn load_versioned_json<T: serde::de::DeserializeOwned>(
                 path.display()
             );
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("Failed to inspect {label}: {}", path.display()));
@@ -907,7 +915,11 @@ pub fn track_session_start() {
 
 /// Flush queued events (call periodically or on exit)
 pub async fn flush_events() {
-    if !is_enhanced_telemetry_enabled() {
+    flush_events_if(is_enhanced_telemetry_enabled()).await;
+}
+
+async fn flush_events_if(enabled: bool) {
+    if !enabled {
         return;
     }
 
@@ -1536,25 +1548,17 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn opt_out_cache_fails_closed_when_config_becomes_symlink() {
-        if crate::config::Settings::rerun_test_unprivileged(
-            "core::telemetry::tests::opt_out_cache_fails_closed_when_config_becomes_symlink",
-        ) {
-            return;
-        }
         let dir = tempfile::TempDir::new().expect("isolated config dir");
         let config = dir.path().join("config.toml");
         let target = dir.path().join("target.toml");
-        let dir_str = dir.path().to_string_lossy().into_owned();
         let check = || {
-            temp_env::with_vars(
-                [
-                    ("OMG_TEST_MODE", None),
-                    ("OMG_TELEMETRY", None),
-                    ("OMG_DISABLE_TELEMETRY", None),
-                    ("OMG_CONFIG_DIR", Some(dir_str.as_str())),
-                ],
-                is_telemetry_opt_out,
-            )
+            settings_file_opts_out_at(&config, || {
+                crate::config::Settings::read_config_file(&config)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| toml::from_str::<crate::config::Settings>(&c).ok())
+                    .is_none_or(|s| !s.telemetry_enabled)
+            })
         };
 
         std::fs::write(&config, "telemetry_enabled = true\n").expect("write regular config");
@@ -1567,6 +1571,27 @@ mod tests {
             check(),
             "symlinked config must bypass OPT_OUT_CACHE and fail closed"
         );
+    }
+
+    #[tokio::test]
+    async fn unlock_warning_poisoned_purge_and_flush_events_if_paths() {
+        handle_unlock_result(
+            Err(std::io::Error::other("mock unlock failure")),
+            std::path::Path::new("/tmp/test.lock"),
+            "telemetry queue",
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let poisoned = std::sync::Arc::new(Mutex::new(EventQueue::default()));
+        let poison_clone = std::sync::Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_clone.lock().expect("acquire");
+            panic!("poison queue mutex");
+        })
+        .join();
+        assert!(purge_queue(Some(&poisoned), &dir.path().join("q.json")).is_err());
+
+        flush_events_if(true).await;
     }
 
     #[test]

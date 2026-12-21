@@ -609,5 +609,9 @@ mod tests {
         let err = init("unknown\x1b[31m", false).expect_err("unknown provider must fail");
         assert!(err.to_string().contains("Unknown CI provider"));
         assert!(!err.to_string().contains('\x1b'));
+
+        let blocked = directory.path().join("blocked");
+        std::fs::write(&blocked, b"file").expect("seed blocking file");
+        assert!(generate_github_actions_in(&blocked, false).is_err());
     }
 }

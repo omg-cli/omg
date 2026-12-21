@@ -534,25 +534,39 @@ fn try_print_counter(counter: FastCounter, json: bool) -> Result<bool> {
 
 /// Ultra-fast path for explicit --count (bypasses tokio entirely)
 fn try_fast_explicit_count(args: &[String]) -> Result<bool> {
+    try_fast_explicit_count_with(
+        args,
+        omg_lib::package_managers::resolve_backend,
+        omg_lib::core::fast_status::FastStatus::read_explicit_count,
+        packages::explicit_sync,
+    )
+}
+
+fn try_fast_explicit_count_with(
+    args: &[String],
+    resolve_backend: impl FnOnce() -> Result<omg_lib::package_managers::Backend>,
+    read_explicit_count: impl FnOnce() -> Option<usize>,
+    explicit_sync: impl FnOnce(bool) -> Result<()>,
+) -> Result<bool> {
     if has_help_flag(args) || has_json_flag(args) {
         return Ok(false);
     }
 
     if args.len() == 3 && args[1] == "explicit" && matches!(args[2].as_str(), "--count" | "-c") {
-        let backend = omg_lib::package_managers::resolve_backend()?;
+        let backend = resolve_backend()?;
         #[cfg(feature = "fedora")]
         if backend == omg_lib::package_managers::Backend::Fedora {
             return Ok(false);
         }
         if backend == omg_lib::package_managers::Backend::Mock {
-            packages::explicit_sync(true)?;
+            explicit_sync(true)?;
             return Ok(true);
         }
-        if let Some(count) = omg_lib::core::fast_status::FastStatus::read_explicit_count() {
+        if let Some(count) = read_explicit_count() {
             println!("{count}");
             return Ok(true);
         }
-        packages::explicit_sync(true)?;
+        explicit_sync(true)?;
         return Ok(true);
     }
     Ok(false)
@@ -919,28 +933,35 @@ fn restore_sigpipe_default() -> Result<()> {
     Ok(())
 }
 
-fn main() {
-    #[cfg(unix)]
-    if let Err(error) = restore_sigpipe_default() {
-        finish(
-            Err(error.context("Failed to configure Unix pipe handling")),
-            &[],
-        );
-    }
+fn prepare_startup(args: &mut Vec<String>) -> Result<Option<(bool, bool)>> {
+    prepare_startup_with(
+        args,
+        #[cfg(unix)]
+        restore_sigpipe_default,
+        omg_lib::core::privilege::is_root(),
+        omg_lib::core::security::policy::inherit_policy,
+    )
+}
 
-    let mut args: Vec<String> = std::env::args().collect();
+fn prepare_startup_with(
+    args: &mut Vec<String>,
+    #[cfg(unix)] restore_sigpipe: impl FnOnce() -> Result<()>,
+    is_root: bool,
+    inherit_policy: impl FnOnce(&str) -> Result<()>,
+) -> Result<Option<(bool, bool)>> {
+    #[cfg(unix)]
+    restore_sigpipe().context("Failed to configure Unix pipe handling")?;
 
     #[cfg(feature = "arch")]
-    if let Err(error) = omg_lib::cli::packages::contain_inherited_transport(&args) {
-        finish(Err(error), &args);
-    }
+    omg_lib::cli::packages::contain_inherited_transport(args)?;
 
-    if omg_lib::cli::update_notice::try_handle(&args) {
+    if omg_lib::cli::update_notice::try_handle(args) {
         std::process::exit(0);
     }
 
-    if let Some(show_all) = root_help_selection(&args) {
-        finish(omg_lib::cli::help::print_root_help(show_all), &args);
+    if let Some(show_all) = root_help_selection(args) {
+        omg_lib::cli::help::print_root_help(show_all)?;
+        return Ok(None);
     }
 
     // Strip the sudo re-exec marker. Elevation travels via argv because
@@ -948,16 +969,25 @@ fn main() {
     // ELEVATED_MARKER in core::privilege). The marker is honored ONLY for a
     // root process: anyone else invoking the reserved token keeps their
     // arguments untouched and gets clap's unknown-command error.
-    let (reexec_elevated, parent_records) =
-        strip_internal_invocation_markers(&mut args, omg_lib::core::privilege::is_root());
+    let (reexec_elevated, parent_records) = strip_internal_invocation_markers(args, is_root);
     if reexec_elevated
         && args
             .get(1)
             .is_some_and(|arg| arg.starts_with(omg_lib::core::security::policy::POLICY_MARKER))
-        && let Err(error) = omg_lib::core::security::policy::inherit_policy(&args.remove(1))
     {
-        finish(Err(error), &args);
+        inherit_policy(&args.remove(1))?;
     }
+    Ok(Some((reexec_elevated, parent_records)))
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().collect();
+
+    let (reexec_elevated, parent_records) = match prepare_startup(&mut args) {
+        Ok(Some(markers)) => markers,
+        Ok(None) => finish(Ok(()), &args),
+        Err(error) => finish(Err(error), &args),
+    };
     if console::user_attended()
         && direct_root_warning_required(&args, omg_lib::core::privilege::is_root(), reexec_elevated)
     {
@@ -1017,7 +1047,7 @@ fn main() {
 /// process exit code. Returning `!` replaces the old `Result`-returning main,
 /// whose anyhow `Termination` impl printed errors but could never show
 /// suggestions or differentiate exit codes.
-fn finish(result: Result<()>, args: &[String]) -> ! {
+fn finish_with_exit(result: Result<()>, args: &[String]) -> i32 {
     let audit = omg_lib::core::security::audit::flush_pending_audit_events();
     if audit.is_ok()
         && let Err(ref error) = result
@@ -1026,13 +1056,13 @@ fn finish(result: Result<()>, args: &[String]) -> ! {
         if exit.0 == 0 {
             omg_lib::cli::update_notice::after_command(args);
         }
-        std::process::exit(exit.0);
+        return exit.0;
     }
     let result = complete_audit(result, audit);
     match result {
         Ok(()) => {
             omg_lib::cli::update_notice::after_command(args);
-            std::process::exit(0);
+            0
         }
         Err(error) => {
             use std::io::Write;
@@ -1041,9 +1071,13 @@ fn finish(result: Result<()>, args: &[String]) -> ! {
             if let Some(suggestion) = omg_lib::core::error::suggest_for_anyhow(&error) {
                 let _ = writeln!(stderr, "\nSuggestion: {suggestion}");
             }
-            std::process::exit(1);
+            1
         }
     }
+}
+
+fn finish(result: Result<()>, args: &[String]) -> ! {
+    std::process::exit(finish_with_exit(result, args));
 }
 
 fn complete_audit(operation: Result<()>, audit: Result<()>) -> Result<()> {
@@ -3059,5 +3093,110 @@ mod tests {
                 assert!(!command_requires_root(&clean));
             },
         );
+    }
+
+    #[test]
+    fn fast_explicit_count_prepare_startup_and_finish_cover_branches() {
+        let noop_sync = |_: bool| Ok(());
+        #[cfg(unix)]
+        let ok_sigpipe = || Ok(());
+        let ok_policy = |_: &str| Ok(());
+
+        let count_args = vec![
+            "omg".to_string(),
+            "explicit".to_string(),
+            "--count".to_string(),
+        ];
+        assert!(
+            try_fast_explicit_count_with(
+                &count_args,
+                || Ok(omg_lib::package_managers::Backend::Arch),
+                || Some(7),
+                noop_sync,
+            )
+            .expect("fast status count succeeds")
+        );
+        assert!(
+            try_fast_explicit_count_with(
+                &count_args,
+                || Ok(omg_lib::package_managers::Backend::Arch),
+                || None,
+                noop_sync,
+            )
+            .expect("fallback explicit_sync succeeds")
+        );
+
+        let mut policy_ok_args = vec![
+            "omg".to_string(),
+            omg_lib::core::privilege::ELEVATED_MARKER.to_string(),
+            format!("{}ok", omg_lib::core::security::policy::POLICY_MARKER),
+        ];
+        assert_eq!(
+            prepare_startup_with(
+                &mut policy_ok_args,
+                #[cfg(unix)]
+                ok_sigpipe,
+                true,
+                ok_policy,
+            )
+            .expect("valid policy marker succeeds"),
+            Some((true, false))
+        );
+
+        let mut policy_args = vec![
+            "omg".to_string(),
+            omg_lib::core::privilege::ELEVATED_MARKER.to_string(),
+            format!("{}bad", omg_lib::core::security::policy::POLICY_MARKER),
+        ];
+        let policy_err = prepare_startup_with(
+            &mut policy_args,
+            #[cfg(unix)]
+            ok_sigpipe,
+            true,
+            |_| anyhow::bail!("bad policy marker"),
+        )
+        .expect_err("invalid policy marker fails startup");
+        assert!(policy_err.to_string().contains("bad policy marker"));
+
+        #[cfg(unix)]
+        {
+            let mut sigpipe_args = vec!["omg".to_string()];
+            let sigpipe_err = prepare_startup_with(
+                &mut sigpipe_args,
+                || anyhow::bail!("sigpipe fail"),
+                false,
+                ok_policy,
+            )
+            .expect_err("sigpipe error fails startup");
+            assert!(
+                sigpipe_err
+                    .to_string()
+                    .contains("Failed to configure Unix pipe handling")
+            );
+        }
+
+        let mut help_args = vec!["omg".to_string(), "--help".to_string()];
+        assert!(
+            prepare_startup_with(
+                &mut help_args,
+                #[cfg(unix)]
+                ok_sigpipe,
+                false,
+                ok_policy,
+            )
+            .expect("help startup returns None")
+            .is_none()
+        );
+
+        assert_eq!(
+            finish_with_exit(Err(omg_lib::cli::ProcessExit(0).into()), &[]),
+            0
+        );
+        assert_eq!(
+            finish_with_exit(Err(omg_lib::cli::ProcessExit(9).into()), &[]),
+            9
+        );
+        assert_eq!(finish_with_exit(Ok(()), &[]), 0);
+        assert_eq!(finish_with_exit(Err(anyhow::anyhow!("boom")), &[]), 1);
     }
 }

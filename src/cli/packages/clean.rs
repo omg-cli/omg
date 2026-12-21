@@ -13,6 +13,132 @@ use crate::package_managers::{
     AurClient, clean_cache, clean_cache_preview, list_orphans_direct, remove_orphans,
 };
 
+fn clean_phase_detail(backend: crate::package_managers::Backend) -> &'static str {
+    if backend == crate::package_managers::Backend::Debian {
+        "removing orphan packages"
+    } else {
+        "removing orphans and cache"
+    }
+}
+
+#[cfg(feature = "arch")]
+struct ArchCleanOptions {
+    do_orphans: bool,
+    do_cache: bool,
+    do_aur: bool,
+    dry_run: bool,
+    yes: bool,
+    test_mode: bool,
+    is_root: bool,
+}
+
+#[cfg(feature = "arch")]
+impl ArchCleanOptions {
+    const fn should_elevate(&self) -> bool {
+        !self.dry_run && (self.do_orphans || self.do_cache) && !self.test_mode && !self.is_root
+    }
+}
+
+#[cfg(feature = "arch")]
+fn arch_elevated_clean_args(do_orphans: bool, do_cache: bool) -> Vec<&'static str> {
+    let mut elevated_args = vec!["clean", "--yes"];
+    if do_orphans {
+        elevated_args.push("--orphans");
+    }
+    if do_cache {
+        elevated_args.push("--cache");
+    }
+    elevated_args
+}
+
+#[cfg(feature = "arch")]
+async fn run_arch_clean_mutations<FAur, FElev, FOrph, FCache>(
+    opts: ArchCleanOptions,
+    warn_rollback: impl FnOnce() -> Result<()>,
+    clean_aur: FAur,
+    elevate: FElev,
+    remove_orphans_op: FOrph,
+    clean_cache_op: FCache,
+) -> Result<()>
+where
+    FAur: FnOnce() -> Result<()>,
+    FElev: std::future::Future<Output = Result<()>>,
+    FOrph: std::future::Future<Output = Result<()>>,
+    FCache: FnOnce(bool) -> Result<(usize, u64)>,
+{
+    if !opts.dry_run && opts.do_cache && !(opts.yes && opts.is_root) {
+        warn_rollback()?;
+    }
+
+    if !opts.dry_run && !super::common::confirm_cleanup(opts.yes).await? {
+        crate::cli::modern_ui::print_warning("Cleanup cancelled");
+        return Ok(());
+    }
+
+    // Perform caller-owned AUR cache cleanup in the unprivileged process
+    // before elevating system-scoped orphan/cache operations.
+    if opts.do_aur {
+        if opts.dry_run {
+            println!(
+                "  {} Would clean all AUR build directories",
+                style::accent("→")
+            );
+        } else {
+            clean_aur()?;
+        }
+    }
+
+    if opts.should_elevate() {
+        return elevate.await;
+    }
+
+    if opts.do_orphans {
+        if opts.dry_run {
+            let orphan_list = tokio::task::spawn_blocking(list_orphans_direct)
+                .await
+                .context("Orphan listing task failed")?
+                .context("Failed to list orphan packages")?;
+            println!(
+                "  {} Would remove {} orphan packages:",
+                style::accent("→"),
+                orphan_list.len()
+            );
+            for pkg in orphan_list.iter().take(10) {
+                println!(
+                    "    {} {}",
+                    style::dim("·"),
+                    style::sanitize_terminal_text(pkg)
+                );
+            }
+            if orphan_list.len() > 10 {
+                println!(
+                    "    {} and {} more...",
+                    style::dim("·"),
+                    orphan_list.len() - 10
+                );
+            }
+        } else {
+            remove_orphans_op.await?;
+        }
+    }
+
+    if opts.do_cache {
+        if !opts.dry_run {
+            crate::cli::modern_ui::print_info("Clearing package cache...");
+        }
+        report_cache_clean(clean_cache_op(opts.dry_run), opts.dry_run)?;
+    }
+
+    if opts.dry_run {
+        println!();
+        println!("  {} No changes made (dry run)", style::info("ℹ"));
+        println!();
+    } else {
+        crate::cli::modern_ui::print_success("Cleanup complete!");
+    }
+    Ok(())
+}
+
 fn apt_cleanup_requests_unsupported_work(cache: bool, aur: bool, all: bool) -> bool {
     cache || aur || all
 }
@@ -57,12 +183,7 @@ pub async fn clean(
     if dry_run {
         crate::cli::modern_ui::print_phase_header("🧹", "Clean Preview", "dry run");
     } else {
-        let detail = if backend == Backend::Debian {
-            "removing orphan packages"
-        } else {
-            "removing orphans and cache"
-        };
-        crate::cli::modern_ui::print_phase_header("🧹", "Clean", detail);
+        crate::cli::modern_ui::print_phase_header("🧹", "Clean", clean_phase_detail(backend));
     }
     println!();
 
@@ -207,101 +328,33 @@ pub async fn clean(
             return Ok(());
         }
 
-        // Check caller-owned history before confirmation and elevation so the
-        // user sees rollback-referenced versions from their own history store,
-        // without duplicating the check inside an elevated `--yes` child.
-        if !dry_run && do_cache && !(yes && crate::core::privilege::is_root()) {
-            tokio::task::spawn_blocking(|| warn_rollback_referenced_cache_deletions(1))
-                .await
-                .context("Rollback history inspection task failed")?;
-        }
-
-        if !dry_run && !super::common::confirm_cleanup(yes).await? {
-            crate::cli::modern_ui::print_warning("Cleanup cancelled");
-            return Ok(());
-        }
-
-        // Perform caller-owned AUR cache cleanup in the unprivileged process
-        // before elevating system-scoped orphan/cache operations.
-        if do_aur {
-            if dry_run {
-                println!(
-                    "  {} Would clean all AUR build directories",
-                    style::accent("→")
-                );
-            } else {
-                let aur_client = AurClient::new()?;
-                aur_client.clean_all()?;
-            }
-        }
-
-        if !dry_run
-            && (do_orphans || do_cache)
-            && !crate::core::paths::test_mode()
-            && !crate::core::privilege::is_root()
-        {
-            let mut elevated_args = vec!["clean", "--yes"];
-            if do_orphans {
-                elevated_args.push("--orphans");
-            }
-            if do_cache {
-                elevated_args.push("--cache");
-            }
-            return crate::core::privilege::run_privileged_child(&elevated_args).await;
-        }
-
-        if do_orphans {
-            if dry_run {
-                let orphan_list = tokio::task::spawn_blocking(list_orphans_direct)
-                    .await
-                    .context("Orphan listing task failed")?
-                    .context("Failed to list orphan packages")?;
-                println!(
-                    "  {} Would remove {} orphan packages:",
-                    style::accent("→"),
-                    orphan_list.len()
-                );
-                for pkg in orphan_list.iter().take(10) {
-                    println!(
-                        "    {} {}",
-                        style::dim("·"),
-                        style::sanitize_terminal_text(pkg)
-                    );
+        let elevated_args = arch_elevated_clean_args(do_orphans, do_cache);
+        Box::pin(run_arch_clean_mutations(
+            ArchCleanOptions {
+                do_orphans,
+                do_cache,
+                do_aur,
+                dry_run,
+                yes,
+                test_mode: crate::core::paths::test_mode(),
+                is_root: crate::core::privilege::is_root(),
+            },
+            || {
+                warn_rollback_referenced_cache_deletions(1);
+                Ok(())
+            },
+            || AurClient::new()?.clean_all(),
+            crate::core::privilege::run_privileged_child(&elevated_args),
+            remove_orphans(),
+            |preview| {
+                if preview {
+                    clean_cache_preview(1)
+                } else {
+                    clean_cache(1)
                 }
-                if orphan_list.len() > 10 {
-                    println!(
-                        "    {} and {} more...",
-                        style::dim("·"),
-                        orphan_list.len() - 10
-                    );
-                }
-            } else {
-                remove_orphans().await?;
-            }
-        }
-
-        if do_cache {
-            let result = if dry_run {
-                tokio::task::spawn_blocking(|| clean_cache_preview(1))
-                    .await
-                    .context("Package cache preview task failed")?
-            } else {
-                crate::cli::modern_ui::print_info("Clearing package cache...");
-                tokio::task::spawn_blocking(|| clean_cache(1))
-                    .await
-                    .context("Package cache cleanup task failed")?
-            };
-            report_cache_clean(result, dry_run)?;
-        }
-
-        if dry_run {
-            println!();
-            println!("  {} No changes made (dry run)", style::info("ℹ"));
-            println!();
-        } else {
-            crate::cli::modern_ui::print_success("Cleanup complete!");
-        }
-        Ok(())
+            },
+        ))
+        .await
     }
 }
 
@@ -582,6 +635,20 @@ mod tests {
 
         // Cover every branch of rollback-referenced cache warnings deterministically
         // without relying on env vars that are ignored under UID 0.
+        assert_eq!(
+            clean_phase_detail(crate::package_managers::Backend::Debian),
+            "removing orphan packages"
+        );
+        assert_eq!(
+            clean_phase_detail(crate::package_managers::Backend::Arch),
+            "removing orphans and cache"
+        );
+        assert_eq!(
+            arch_elevated_clean_args(true, true),
+            ["clean", "--yes", "--orphans", "--cache"]
+        );
+        assert_eq!(arch_elevated_clean_args(false, false), ["clean", "--yes"]);
+        warn_rollback_referenced_cache_deletions(1);
         warn_rollback_referenced_cache_deletions_with(Ok(Vec::new()), Ok(HashSet::new()));
         warn_rollback_referenced_cache_deletions_with(
             Err(anyhow::anyhow!("corrupt history")),
@@ -640,6 +707,42 @@ mod tests {
                     clean(true, true, true, false, true, true)
                         .await
                         .expect("dry-run clean all");
+                    run_arch_clean_mutations(
+                        ArchCleanOptions {
+                            do_orphans: true,
+                            do_cache: true,
+                            do_aur: true,
+                            dry_run: false,
+                            yes: true,
+                            test_mode: false,
+                            is_root: false,
+                        },
+                        || Ok(()),
+                        || Ok(()),
+                        std::future::ready(Ok(())),
+                        std::future::ready(Ok(())),
+                        |_| Ok((1, 1024)),
+                    )
+                    .await
+                    .expect("elevated non-root path");
+                    run_arch_clean_mutations(
+                        ArchCleanOptions {
+                            do_orphans: true,
+                            do_cache: true,
+                            do_aur: true,
+                            dry_run: false,
+                            yes: true,
+                            test_mode: false,
+                            is_root: true,
+                        },
+                        || Ok(()),
+                        || Ok(()),
+                        std::future::ready(Ok(())),
+                        std::future::ready(Ok(())),
+                        |_| Ok((1, 1024)),
+                    )
+                    .await
+                    .expect("root in-process clean path");
                 });
             },
         );

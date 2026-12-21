@@ -472,10 +472,9 @@ mod tests {
         use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
         const CASE: &str = "cli::packages::common::tests::daemon_update_probe_preserves_multilib_identity_over_a_private_socket";
-        if crate::config::Settings::rerun_test_unprivileged(CASE) {
-            return Ok(());
-        }
-        if crate::core::testing::run_isolated_test(CASE) {
+        if crate::core::testing::run_isolated_test(CASE)
+            || crate::config::Settings::rerun_test_unprivileged(CASE)
+        {
             return Ok(());
         }
         let directory = tempfile::Builder::new()

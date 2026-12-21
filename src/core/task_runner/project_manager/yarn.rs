@@ -336,7 +336,8 @@ mod tests {
         // No manifest and no yarn.lock fails closed.
         assert!(format(&root).is_err());
 
-        // Classic and Modern detected from yarn.lock.
+        // Classic and Modern detected from yarn.lock (including package.json without packageManager).
+        std::fs::write(root.join("package.json"), br#"{"name":"demo"}"#).expect("plain pkg");
         std::fs::write(root.join("yarn.lock"), "# yarn lockfile v1\r\n").expect("classic lock");
         assert!(format(&root).expect("classic") == Format::Classic);
         std::fs::write(root.join("yarn.lock"), "__metadata:\n  version: 8\n").expect("modern lock");
@@ -356,7 +357,7 @@ mod tests {
         .expect("modern pin");
         assert!(format(&root).expect("modern pin") == Format::Modern);
 
-        // Classic upgrade, unsupported verb, and add-only flag on install.
+        // Classic upgrade, Modern up -R, add --dev, unsupported verb, and add-only flag on install.
         let classic_up = build_plan(
             &[
                 "upgrade".to_owned(),
@@ -367,6 +368,18 @@ mod tests {
         )
         .expect("classic upgrade");
         assert!(classic_up.resolve.is_some());
+        let modern_up = build_plan(
+            &["up".to_owned(), "-R".to_owned(), "lodash".to_owned()],
+            Format::Modern,
+        )
+        .expect("modern up -R");
+        assert!(modern_up.resolve.is_some());
+        let modern_add = build_plan(
+            &["add".to_owned(), "--dev".to_owned(), "lodash".to_owned()],
+            Format::Modern,
+        )
+        .expect("modern add --dev");
+        assert!(modern_add.resolve.is_some());
         assert!(build_plan(&["dlx".to_owned()], Format::Modern).is_err());
         assert!(build_plan(&["install".to_owned(), "--dev".to_owned()], Format::Modern).is_err());
 

@@ -269,6 +269,16 @@ async fn info_text(package: &str, sync_missed: bool) -> Result<()> {
     .await
 }
 
+#[cfg(feature = "arch")]
+fn aur_package_installed_with(name: &str, lookup: Result<bool>) -> Result<bool> {
+    lookup.with_context(|| format!("Failed to query local installation state for {name}"))
+}
+
+#[cfg(feature = "arch")]
+fn aur_package_installed(name: &str) -> Result<bool> {
+    aur_package_installed_with(name, crate::package_managers::is_installed_fast(name))
+}
+
 async fn info_json(package: &str) -> Result<()> {
     info_json_at(
         package,
@@ -370,10 +380,7 @@ async fn info_json_at(package: &str, #[cfg(feature = "arch")] aur_rpc: &str) -> 
                     .with_context(|| format!("Timed out looking up {package} on the AUR"))?
                     .with_context(|| format!("Failed to look up {package} on the AUR"))?;
             if let Some(pkg) = details {
-                let installed = crate::package_managers::is_installed_fast(&pkg.name)
-                    .with_context(|| {
-                        format!("Failed to query local installation state for {}", pkg.name)
-                    })?;
+                let installed = aur_package_installed(&pkg.name)?;
                 let json_obj = serde_json::json!({
                     "name": pkg.name,
                     "version": pkg.version,
@@ -478,10 +485,7 @@ async fn info_fallback(
         let description = pkg.description.as_deref().unwrap_or_default();
         let maintainer = pkg.maintainer.as_deref().unwrap_or("orphan");
         let source = style::warning("AUR (Arch User Repository)");
-        let installed =
-            crate::package_managers::is_installed_fast(&pkg.name).with_context(|| {
-                format!("Failed to query local installation state for {}", pkg.name)
-            })?;
+        let installed = aur_package_installed(&pkg.name)?;
         ui::print_package_info(
             &ui::InfoCore {
                 name: &pkg.name,
@@ -597,11 +601,18 @@ mod tests {
         )
         .expect("pacman.conf");
 
-        let body = r#"{"type":"multiinfo","results":[{"Name":"aur-demo","Version":"2-1","Description":"Fixture","Maintainer":"fixture","NumVotes":1,"Popularity":0.1,"OutOfDate":null,"FirstSubmitted":1,"LastModified":2}]}"#;
+        let hit_body = r#"{"type":"multiinfo","results":[{"Name":"aur-demo","Version":"2-1","Description":"Fixture","Maintainer":"fixture","NumVotes":1,"Popularity":0.1,"OutOfDate":null,"FirstSubmitted":1,"LastModified":2}]}"#;
+        let miss_body = r#"{"type":"multiinfo","results":[]}"#;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("test runtime");
+
+        assert!(super::aur_package_installed_with("aur-demo", Ok(true)).expect("ok state"));
+        assert!(
+            super::aur_package_installed_with("aur-demo", Err(anyhow::anyhow!("db error")))
+                .is_err()
+        );
 
         temp_env::with_vars(
             [
@@ -626,21 +637,28 @@ mod tests {
                         .expect("bind mock aur");
                     let endpoint = format!("http://{}/rpc", server.local_addr().expect("addr"));
                     let reply = tokio::spawn(async move {
-                        let (mut stream, _) = server.accept().await.expect("accept");
-                        let mut request = String::new();
-                        BufReader::new(&mut stream)
-                            .read_line(&mut request)
-                            .await
-                            .expect("read req");
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        stream.write_all(resp.as_bytes()).await.expect("write resp");
+                        for body in [hit_body, miss_body] {
+                            let (mut stream, _) = server.accept().await.expect("accept");
+                            let mut request = String::new();
+                            BufReader::new(&mut stream)
+                                .read_line(&mut request)
+                                .await
+                                .expect("read req");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            stream.write_all(resp.as_bytes()).await.expect("write resp");
+                        }
                     });
                     super::info_json_at("aur-demo", &endpoint)
                         .await
                         .expect("AUR JSON fallback succeeds");
+                    assert!(
+                        super::info_json_at("missing-aur-demo", &endpoint)
+                            .await
+                            .is_err()
+                    );
                     reply.await.expect("server join");
                 });
                 crate::package_managers::alpm_direct::clear_alpm_cache();

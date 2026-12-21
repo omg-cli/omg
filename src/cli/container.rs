@@ -747,12 +747,21 @@ fn cleanup_failed_dockerfile_write(
 }
 
 fn create_new_dockerfile(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+    create_new_dockerfile_with(path, |file| {
+        file.write_all(contents).and_then(|()| file.sync_all())
+    })
+}
+
+fn create_new_dockerfile_with(
+    path: &std::path::Path,
+    write_and_sync: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .with_context(|| format!("Refusing to overwrite existing {}", path.display()))?;
-    if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
+    if let Err(err) = write_and_sync(&mut file) {
         return Err(cleanup_failed_dockerfile_write(file, path, err));
     }
     Ok(())
@@ -1026,5 +1035,59 @@ mod tests {
         let err = cleanup_failed_dockerfile_write(file, &path, std::io::Error::other("write fail"));
         assert!(err.to_string().contains("write fail"));
         assert!(!path.exists());
+
+        let write_fail_path = dir.path().join("Dockerfile.fail");
+        let write_err =
+            create_new_dockerfile_with(&write_fail_path, |_| Err(std::io::Error::other("disk")))
+                .expect_err("failed write must clean up file");
+        assert!(write_err.to_string().contains("disk"));
+        assert!(!write_fail_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn container_commands_dispatch_with_fake_runtime() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_podman = dir.path().join("podman");
+        std::fs::write(
+            &fake_podman,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               --version) echo 'podman 5.0.0'; exit 0 ;;\n\
+               ps) printf '0123456789abcdef\\tweb\\tnginx:latest\\tUp 2m\\n'; exit 0 ;;\n\
+               images) printf 'alpine\\t3.20\\tfedcba9876543210\\t7MB\\n'; exit 0 ;;\n\
+               *) exit 0 ;;\n\
+             esac\n",
+        )
+        .expect("write fake podman");
+        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake podman");
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("PATH", Some(dir.path().to_str().expect("utf8 path"))),
+            ],
+            || {
+                status().expect("status");
+                list().expect("list");
+                images().expect("images");
+                exec("web", &["echo".to_string()]).expect("exec");
+                shell(Some("alpine:3.20".to_string()), None, &[], &[]).expect("shell");
+                assert!(
+                    build(
+                        Some("definitely-missing-dockerfile.omg".to_string()),
+                        "app:latest",
+                        false,
+                        &[],
+                        &None,
+                    )
+                    .is_err()
+                );
+            },
+        );
     }
 }

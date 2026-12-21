@@ -2432,12 +2432,8 @@ pub(super) fn require_unoccupied_install_destination(version_dir: &Path) -> Resu
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| blocked_install_destination(version_dir)),
         Ok(_) if is_recoverable_pending_install_dir(version_dir) => {
-            fs::remove_dir_all(version_dir).with_context(|| {
-                format!(
-                    "Failed to clean up interrupted runtime installation: {}",
-                    version_dir.display()
-                )
-            })?;
+            fs::remove_dir_all(version_dir)
+                .context("Failed to clean up interrupted runtime installation")?;
             Ok(())
         }
         Ok(_) => anyhow::bail!("{}", blocked_install_destination(version_dir)),
@@ -7068,6 +7064,18 @@ ID_LIKE=\"debian\"
         let regular_file = dir.path().join("not-a-dir");
         fs::write(&regular_file, b"x")?;
         assert!(!is_trusted_runtime_dir_chain(&regular_file, dir.path()));
+        // Exercise root-owned strict-ancestor symlink traversal (`/lib -> usr/lib` on Linux).
+        #[cfg(target_os = "linux")]
+        {
+            assert!(is_trusted_runtime_dir_chain(
+                Path::new("/lib/systemd"),
+                Path::new("/lib")
+            ));
+            assert!(is_trusted_runtime_dir_chain(
+                Path::new("/lib/systemd"),
+                Path::new("/")
+            ));
+        }
         Ok(())
     }
 
@@ -7088,7 +7096,8 @@ ID_LIKE=\"debian\"
                 target: root.join("bin/real"),
             }],
             &root,
-        )?;
+        )
+        .expect("internal hard link");
         assert_eq!(fs::read(root.join("bin/hard"))?, b"payload");
 
         // Duplicate destination fails hard_link and symlink creation cleanly.
@@ -7185,27 +7194,34 @@ ID_LIKE=\"debian\"
         require_unoccupied_install_destination(&pending)?;
         assert!(!pending.exists());
 
-        // Reaper handles nonexistent dir and rejects non-directory path.
+        // Reaper handles nonexistent dir, ENOTDIR inspection error, and non-directory path.
+        let missing = dir.path().join("missing-versions");
         assert_eq!(
-            reap_stale_staging_dirs(
-                &dir.path().join("missing-versions"),
-                std::time::Duration::from_mins(1)
-            )?,
+            reap_stale_staging_dirs(&missing, std::time::Duration::from_mins(1))
+                .expect("missing versions dir"),
             0
         );
         let not_a_dir = dir.path().join("not-a-dir");
         fs::write(&not_a_dir, b"file")?;
         assert!(reap_stale_staging_dirs(&not_a_dir, std::time::Duration::from_mins(1)).is_err());
+        assert!(
+            reap_stale_staging_dirs(&not_a_dir.join("child"), std::time::Duration::from_mins(1))
+                .is_err()
+        );
         assert!(begin_download(&not_a_dir).is_err());
 
-        // `begin_download` logs and continues when `.mutation.lock` is held while a stale dir exists.
+        // `begin_download` logs at DEBUG and continues when `.mutation.lock` is held.
         let versions = dir.path().join("locked-versions");
         let stale = versions.join(".download-old");
         fs::create_dir_all(&stale)?;
         let old = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
         File::open(&stale)?.set_modified(old)?;
         let _lease = try_lock_runtime_file(&versions, ".mutation.lock")?;
-        let dl = begin_download(&versions)?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        let dl = tracing::subscriber::with_default(subscriber, || begin_download(&versions))?;
         assert!(dl.path().is_dir());
         Ok(())
     }
@@ -7218,11 +7234,12 @@ ID_LIKE=\"debian\"
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let bytes = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+        let (bytes, chunked_bytes) = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
                 let addr = listener.local_addr()?;
                 let server = tokio::spawn(async move {
+                    // Request 1: explicit Content-Length.
                     let (mut stream, _) = listener.accept().await.expect("accept sidecar client");
                     let mut req = Vec::new();
                     while !req.ends_with(b"\r\n\r\n") {
@@ -7235,6 +7252,19 @@ ID_LIKE=\"debian\"
                     );
                     stream.write_all(head.as_bytes()).await.expect("write head");
                     stream.write_all(body).await.expect("write body");
+
+                    // Request 2: chunked encoding (no Content-Length header).
+                    let (mut stream, _) = listener.accept().await.expect("accept chunked client");
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(stream.read_u8().await.expect("read byte"));
+                    }
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nchunk\r\n0\r\n\r\n",
+                        )
+                        .await
+                        .expect("write chunked");
                 });
                 let url = format!("http://{addr}/checksums.txt");
                 let bytes = download_bounded_sidecar(
@@ -7243,11 +7273,18 @@ ID_LIKE=\"debian\"
                     std::time::Duration::from_secs(5),
                 )
                 .await?;
+                let chunked_bytes = download_bounded_sidecar(
+                    &url,
+                    MAX_SIDECAR_BYTES,
+                    std::time::Duration::from_secs(5),
+                )
+                .await?;
                 server.await.expect("sidecar server");
-                Ok::<_, anyhow::Error>(bytes)
+                Ok::<_, anyhow::Error>((bytes, chunked_bytes))
             })
         })?;
         assert_eq!(bytes, b"ok-sidecar");
+        assert_eq!(chunked_bytes, b"chunk");
         Ok(())
     }
 }

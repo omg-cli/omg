@@ -442,12 +442,27 @@ impl UsageStats {
     }
 
     pub async fn sync(&mut self) -> Result<()> {
+        self.sync_with_consent(sync_allowed()).await
+    }
+
+    async fn sync_with_consent(&mut self, allowed: bool) -> Result<()> {
         // Consent can change after the background task is scheduled. Direct
         // callers must respect the same policy as the CLI.
-        if !sync_allowed() {
+        if !allowed {
             return Ok(());
         }
-        self.sync_to(super::service_api::REPORT_USAGE).await
+        #[cfg(test)]
+        let endpoint = REPORT_USAGE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        #[cfg(test)]
+        let endpoint = endpoint
+            .as_deref()
+            .unwrap_or(super::service_api::REPORT_USAGE);
+        #[cfg(not(test))]
+        let endpoint = super::service_api::REPORT_USAGE;
+        self.sync_to(endpoint).await
     }
 
     async fn sync_to(&mut self, endpoint: &str) -> Result<()> {
@@ -679,17 +694,31 @@ pub fn track_install(packages: &[String]) {
     });
 }
 
+fn update_tracked_stats(
+    load: impl FnOnce() -> Option<UsageStats>,
+    update: impl FnOnce(&mut UsageStats),
+    save: impl FnOnce(&UsageStats) -> Result<()>,
+    label: &str,
+) {
+    let Some(mut stats) = load() else {
+        return;
+    };
+    update(&mut stats);
+    stats.check_achievements();
+    if let Err(error) = save(&stats) {
+        tracing::debug!("Failed to save usage stats after {label}: {error}");
+    }
+}
+
 /// Track a generated SBOM for local usage statistics and achievements.
 pub fn track_sbom_generated() {
     with_usage_lock(|| {
-        let Some(mut stats) = load_for_tracking() else {
-            return;
-        };
-        stats.sbom_generated = stats.sbom_generated.saturating_add(1);
-        stats.check_achievements();
-        if let Err(error) = stats.save() {
-            tracing::debug!("Failed to save usage stats after SBOM generation: {error}");
-        }
+        update_tracked_stats(
+            load_for_tracking,
+            |stats| stats.sbom_generated = stats.sbom_generated.saturating_add(1),
+            UsageStats::save,
+            "SBOM generation",
+        );
     });
 }
 
@@ -699,14 +728,12 @@ pub fn track_vulnerabilities_found(count: u64) {
         return;
     }
     with_usage_lock(|| {
-        let Some(mut stats) = load_for_tracking() else {
-            return;
-        };
-        stats.vulnerabilities_found = stats.vulnerabilities_found.saturating_add(count);
-        stats.check_achievements();
-        if let Err(error) = stats.save() {
-            tracing::debug!("Failed to save usage stats after vulnerability scan: {error}");
-        }
+        update_tracked_stats(
+            load_for_tracking,
+            |stats| stats.vulnerabilities_found = stats.vulnerabilities_found.saturating_add(count),
+            UsageStats::save,
+            "vulnerability scan",
+        );
     });
 }
 
@@ -799,11 +826,19 @@ fn sync_candidate() -> Option<UsageStats> {
     load_for_tracking()
 }
 
+#[cfg(test)]
+static REPORT_USAGE_ENDPOINT_OVERRIDE: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
 static USAGE_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Sync usage in background if needed
 pub fn maybe_sync_background() {
-    let Some(mut stats) = sync_candidate() else {
+    maybe_sync_background_for(sync_candidate());
+}
+
+fn maybe_sync_background_for(candidate: Option<UsageStats>) {
+    let Some(mut stats) = candidate else {
         return;
     };
     if stats.needs_sync() || stats.needs_immediate_sync() {
@@ -825,13 +860,17 @@ pub fn maybe_sync_background() {
 
 /// Sync usage now (awaitable, for end of CLI commands)
 pub async fn sync_usage_now() {
+    sync_usage_now_for(sync_candidate()).await;
+}
+
+async fn sync_usage_now_for(candidate: Option<UsageStats>) {
     let Ok(_guard) = USAGE_SYNC_LOCK.try_lock() else {
         // Keep the runtime alive until the background request finishes or
         // the caller's shutdown timeout expires.
         drop(USAGE_SYNC_LOCK.lock().await);
         return;
     };
-    let Some(mut stats) = sync_candidate() else {
+    let Some(mut stats) = candidate else {
         return;
     };
     if !stats.needs_sync() && !stats.needs_immediate_sync() {
@@ -1562,5 +1601,63 @@ mod tests {
         assert!(error.to_string().contains(&lock_path.display().to_string()));
         assert!(format!("{error:#}").contains("Usage lock must have exactly one link"));
         assert_eq!(std::fs::read(&lock_path).unwrap(), b"unchanged");
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn tracking_and_sync_helpers_cover_empty_locked_and_endpoint_paths() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        update_tracked_stats(|| None, |_| {}, |_| Ok(()), "none-test");
+        update_tracked_stats(
+            || Some(UsageStats::default()),
+            |s| s.sbom_generated += 1,
+            |_| Err(anyhow::anyhow!("save failed")),
+            "err-test",
+        );
+
+        let mut due = UsageStats {
+            last_sync: 0,
+            total_commands: 1,
+            ..UsageStats::default()
+        };
+        {
+            let _held = USAGE_SYNC_LOCK.lock().await;
+            maybe_sync_background_for(Some(due.clone()));
+        }
+        temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            maybe_sync_background_for(Some(due.clone()));
+        });
+        tokio::task::yield_now().await;
+
+        let fresh = UsageStats {
+            last_sync: jiff::Timestamp::now().as_second(),
+            ..UsageStats::default()
+        };
+        sync_usage_now_for(Some(fresh)).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.expect("read req");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write resp");
+        });
+        *REPORT_USAGE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(format!("http://{addr}/usage"));
+        let sync_res = due.sync_with_consent(true).await;
+        *REPORT_USAGE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        server.await.expect("server done");
+        sync_res.expect("loopback usage sync succeeds");
     }
 }

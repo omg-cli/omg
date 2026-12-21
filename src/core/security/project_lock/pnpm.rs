@@ -384,8 +384,8 @@ pub(super) fn parse_with_workspaces(
             }
         } else if in_packages {
             doc_has_content = true;
-            match indentation {
-                2 => {
+            match (indentation, package.as_mut()) {
+                (2, _) => {
                     if let Some((key, "")) = mapping(line) {
                         package = Some(Package {
                             key,
@@ -395,39 +395,35 @@ pub(super) fn parse_with_workspaces(
                         output.incomplete = true;
                     }
                 }
-                4 => {
-                    if let Some(entry) = package.as_mut() {
-                        block_resolution = false;
-                        match mapping(line) {
-                            Some(("resolution", value)) => {
-                                block_resolution = entry.start_resolution(value);
-                            }
-                            Some((
-                                "<<" | "patched" | "bundledDependencies" | "dependenciesMeta",
-                                _,
-                            ))
-                            | None => {
-                                entry.unsupported = true;
-                            }
-                            Some((_, value)) if has_nonempty_flow_or_exotic(value) => {
-                                entry.unsupported = true;
-                            }
-                            _ => {}
+                (4, Some(entry)) => {
+                    block_resolution = false;
+                    match mapping(line) {
+                        Some(("resolution", value)) => {
+                            block_resolution = entry.start_resolution(value);
                         }
-                    }
-                }
-                6 if block_resolution => {
-                    if let Some(entry) = package.as_mut() {
-                        if let Some((key, value)) = mapping(line) {
-                            entry.field(key, value);
-                        } else {
+                        Some((
+                            "<<" | "patched" | "bundledDependencies" | "dependenciesMeta",
+                            _,
+                        ))
+                        | None => {
                             entry.unsupported = true;
                         }
+                        Some((_, value)) if has_nonempty_flow_or_exotic(value) => {
+                            entry.unsupported = true;
+                        }
+                        _ => {}
                     }
                 }
-                _ if indentation < 4 || block_resolution => {
+                (6, Some(entry)) if block_resolution => {
+                    if let Some((key, value)) = mapping(line) {
+                        entry.field(key, value);
+                    } else {
+                        entry.unsupported = true;
+                    }
+                }
+                (_, entry) if indentation < 4 || block_resolution => {
                     output.incomplete = true;
-                    if let Some(entry) = package.as_mut() {
+                    if let Some(entry) = entry {
                         entry.unsupported = true;
                     }
                 }
@@ -442,8 +438,8 @@ pub(super) fn parse_with_workspaces(
         } else {
             doc_has_content = true;
             if in_importers {
-                match indentation {
-                    2 => {
+                match (indentation, pending_importer_dep.as_mut()) {
+                    (2, _) => {
                         flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
                         current_importer_section_valid = false;
                         match mapping(line) {
@@ -459,7 +455,7 @@ pub(super) fn parse_with_workspaces(
                             }
                         }
                     }
-                    4 => {
+                    (4, _) => {
                         flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
                         if line == "{}" {
                             current_importer_section_valid = false;
@@ -504,7 +500,7 @@ pub(super) fn parse_with_workspaces(
                             }
                         }
                     }
-                    6 => {
+                    (6, _) => {
                         flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
                         if current_importer_section_valid
                             && let Some(importer) = current_importer
@@ -525,30 +521,28 @@ pub(super) fn parse_with_workspaces(
                             output.incomplete = true;
                         }
                     }
-                    8 if pending_importer_dep.is_some() => {
-                        if let Some(pending) = pending_importer_dep.as_mut() {
-                            if let Some((key, raw_value)) = mapping(line)
-                                && !raw_value.contains(['{', '}'])
-                                && let Some(val) = scalar(raw_value)
-                            {
-                                match key {
-                                    "specifier" => {
-                                        if pending.specifier.replace(val).is_some() {
-                                            pending.unsupported = true;
-                                        }
-                                    }
-                                    "version" => {
-                                        if pending.version.replace(val).is_some() {
-                                            pending.unsupported = true;
-                                        }
-                                    }
-                                    _ => {
+                    (8, Some(pending)) => {
+                        if let Some((key, raw_value)) = mapping(line)
+                            && !raw_value.contains(['{', '}'])
+                            && let Some(val) = scalar(raw_value)
+                        {
+                            match key {
+                                "specifier" => {
+                                    if pending.specifier.replace(val).is_some() {
                                         pending.unsupported = true;
                                     }
                                 }
-                            } else {
-                                pending.unsupported = true;
+                                "version" => {
+                                    if pending.version.replace(val).is_some() {
+                                        pending.unsupported = true;
+                                    }
+                                }
+                                _ => {
+                                    pending.unsupported = true;
+                                }
                             }
+                        } else {
+                            pending.unsupported = true;
                         }
                     }
                     _ => {
@@ -781,7 +775,7 @@ packages:
         // Double-quoted scalar, comments, blank lines, v6 slash key, root '.' workspace specifier.
         let workspaces =
             BTreeMap::from([("packages/shared".to_owned(), "@repo/shared".to_owned())]);
-        let v6_slash = b"# comment\n\nlockfileVersion: \"6.0\"\nimporters:\n  .:\n    dependencies:\n      '@repo/shared':\n        specifier: workspace:^1.0.0\n        version: link:packages/shared\n      other:\n        specifier: ^1.0.0\n        version: 1.0.0\n  empty-imp: {}\n  empty-deps:\n    dependencies: {}\npackages:\n  /pkg/1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    dev: true\n";
+        let v6_slash = b"# comment\n\nlockfileVersion: \"6.0\"\nimporters:\n  .:\n    dependencies:\n      '@repo/shared':\n        specifier: workspace:^1.0.0\n        version: link:packages/shared\n      other:\n        specifier: ^1.0.0\n        version: 1.0.0\n  empty-imp: {}\n  empty-deps:\n    dependencies: {}\n    devDependencies: {}\n    optionalDependencies: {}\n    peerDependencies: {}\npackages:\n  /pkg/1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    dev: true\n";
         let v6_parsed = parse_with_workspaces(v6_slash, true, &workspaces);
         assert!(!v6_parsed.incomplete);
         assert!(

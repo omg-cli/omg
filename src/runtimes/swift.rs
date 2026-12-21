@@ -330,6 +330,10 @@ impl SwiftManager {
     /// warning; with neither cached keys nor a fresh download the install
     /// fails closed.
     async fn ensure_keyring(&self) -> Result<PathBuf> {
+        self.ensure_keyring_from(SWIFT_KEYS_URL).await
+    }
+
+    async fn ensure_keyring_from(&self, keys_url: &str) -> Result<PathBuf> {
         if let Some(parent) = self.keyring_path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!(
@@ -348,7 +352,7 @@ impl SwiftManager {
         let candidate = candidate_dir.path().join("keyring.asc");
         let refreshed = async {
             let response = crate::core::http::fetch_public_download_fresh(
-                SWIFT_KEYS_URL,
+                keys_url,
                 super::common::GITHUB_USER_AGENT,
                 Some(std::time::Duration::from_secs(30)),
             )
@@ -406,8 +410,6 @@ impl SwiftManager {
                 (version, false)
             };
         crate::core::security::validate_runtime_version(&version)?;
-        let ubuntu = ubuntu_release()?;
-        let arch_suffix = host_arch_suffix()?;
         let _install_lease = super::common::try_lock_runtime_install(&self.versions_dir, &version)?;
         let version_dir = self.versions_dir.join(&version);
 
@@ -418,6 +420,8 @@ impl SwiftManager {
             print_already_installed("Swift", &version);
             return self.use_version(&version);
         }
+        let ubuntu = ubuntu_release()?;
+        let arch_suffix = host_arch_suffix()?;
         super::common::require_unoccupied_install_destination(&version_dir)?;
 
         println!(
@@ -461,12 +465,8 @@ impl SwiftManager {
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(filename);
         let sig_path = downloads.path().join(&sig_filename);
-        fs::write(&sig_path, &signature_bytes).with_context(|| {
-            format!(
-                "Failed to stage Swift detached signature: {}",
-                sig_path.display()
-            )
-        })?;
+        fs::write(&sig_path, &signature_bytes)
+            .context("Failed to stage Swift detached signature")?;
         download_file(self.client, &url, &download_path).await?;
 
         let staging =
@@ -1291,5 +1291,38 @@ mod tests {
         fs::write(current.join("blocker"), b"x").expect("blocker file");
         let manager = SwiftManager::with_paths(dir.path().to_path_buf(), dir.path().join("k.asc"));
         assert!(manager.use_version("6.2.0").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swift_install_activates_already_installed_and_ensure_keyring_checks_cached_fallback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let version_dir = dir.path().join("6.2.0");
+        fs::create_dir_all(version_dir.join("usr/bin")).expect("usr/bin dir");
+        fs::write(version_dir.join(SWIFT_BINARY), b"#!/bin/sh\n").expect("swift binary");
+        crate::runtimes::common::make_staged_executable(&version_dir.join(SWIFT_BINARY))
+            .expect("chmod swift");
+        super::super::security::fixture_prepare("swift", "6.2.0", &version_dir, &version_dir)
+            .expect("prepare swift fixture");
+        let keyring_path = dir.path().join("cached-keys.asc");
+        fs::write(&keyring_path, b"not-a-valid-keyring").expect("write cached keyring");
+        let manager = SwiftManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            keyring_path,
+            client: download_client(),
+        };
+        // Already-installed fast path activates cleanly with zero network.
+        manager
+            .install("6.2.0")
+            .await
+            .expect("already-installed swift should activate");
+        // Failed refresh with an existing keyring file enters the cached-keyring fallback.
+        assert!(
+            manager
+                .ensure_keyring_from("http://127.0.0.1:1/all-keys.asc")
+                .await
+                .is_err()
+        );
     }
 }

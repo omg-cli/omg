@@ -221,8 +221,9 @@ fn runtime_system_package(base_image: &str, runtime: &str, version: &str) -> Opt
 /// `package` does not pass strict package-name validation.
 fn push_package_install(dockerfile: &mut String, base_image: &str, package: &str) {
     if let Err(error) = crate::core::security::validate_package_name(package) {
+        let safe_package = crate::cli::style::sanitize_terminal_text(package);
         tracing::warn!(
-            package = %crate::cli::style::sanitize_terminal_text(package),
+            package = %safe_package,
             %error,
             "Refusing unsafe system package name in generated Dockerfile"
         );

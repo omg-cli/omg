@@ -232,17 +232,7 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
         println!();
     }
 
-    state.daemon_startup = if skip_daemon {
-        initial_daemon_startup(true, DaemonStartup::Manual, false)
-    } else {
-        let chosen = select_daemon_startup(&mut stdout)?;
-        println!();
-        initial_daemon_startup(
-            false,
-            chosen,
-            crate::core::client::DaemonClient::daemon_disabled(),
-        )
-    };
+    state.daemon_startup = choose_daemon_startup(&mut stdout, skip_daemon, select_daemon_startup)?;
 
     state.telemetry_enabled = select_telemetry_consent(&mut stdout)?;
     println!();
@@ -265,30 +255,41 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
     )?;
     println!();
 
+    apply_wizard_selections_with(&mut stdout, skip_daemon, &state, apply_telemetry_config).await?;
+
+    // Show completion message
+    print_completion(&mut stdout, &state)?;
+
+    Ok(())
+}
+
+async fn apply_wizard_selections_with(
+    stdout: &mut io::Stdout,
+    skip_daemon: bool,
+    state: &WizardState,
+    apply_telemetry: impl FnOnce(&mut io::Stdout, bool) -> Result<()>,
+) -> Result<()> {
     // Install shell hook (with daemon startup if user selected OnShellInit)
     if let Some(shell) = state.shell {
         let start_daemon_on_shell = state.daemon_startup == DaemonStartup::OnShellInit;
-        install_shell_hook(&mut stdout, shell, start_daemon_on_shell)?;
+        install_shell_hook(stdout, shell, start_daemon_on_shell)?;
     }
 
     // Configure daemon startup
-    maybe_configure_daemon_startup(&mut stdout, skip_daemon, state.daemon_startup).await?;
+    maybe_configure_daemon_startup(stdout, skip_daemon, state.daemon_startup).await?;
 
     // Configure telemetry
-    apply_telemetry_config(&mut stdout, state.telemetry_enabled)?;
+    apply_telemetry(stdout, state.telemetry_enabled)?;
 
     // Apply build configuration
     if let Some(ref config) = state.build_config {
-        apply_build_config(&mut stdout, config)?;
+        apply_build_config(stdout, config)?;
     }
 
     // Capture environment
     if state.capture_env {
-        capture_environment(&mut stdout).await?;
+        capture_environment(stdout).await?;
     }
-
-    // Show completion message
-    print_completion(&mut stdout, &state)?;
 
     Ok(())
 }
@@ -682,7 +683,42 @@ fn report_build_settings_save_result(
     Ok(())
 }
 
+fn choose_daemon_startup(
+    stdout: &mut io::Stdout,
+    skip_daemon: bool,
+    select: impl FnOnce(&mut io::Stdout) -> Result<DaemonStartup>,
+) -> Result<DaemonStartup> {
+    if skip_daemon {
+        Ok(initial_daemon_startup(true, DaemonStartup::Manual, false))
+    } else {
+        let chosen = select(stdout)?;
+        println!();
+        Ok(initial_daemon_startup(
+            false,
+            chosen,
+            crate::core::client::DaemonClient::daemon_disabled(),
+        ))
+    }
+}
+
 fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> Result<()> {
+    apply_build_config_with(
+        stdout,
+        config,
+        || {
+            let _write_lock = Settings::write_lock()?;
+            Settings::load().context("Failed to load OMG settings")
+        },
+        Settings::save,
+    )
+}
+
+fn apply_build_config_with(
+    stdout: &mut impl io::Write,
+    config: &BuildRecommendation,
+    load: impl FnOnce() -> Result<Settings>,
+    save: impl FnOnce(&Settings) -> Result<()>,
+) -> Result<()> {
     execute!(
         stdout,
         Print("  "),
@@ -692,10 +728,9 @@ fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> 
         Print(" Applying build settings...")
     )?;
 
-    let _write_lock = Settings::write_lock()?;
-    let mut settings = Settings::load().context("Failed to load OMG settings")?;
+    let mut settings = load()?;
     apply_build_config_to_settings(&mut settings, config);
-    report_build_settings_save_result(stdout, settings.save())
+    report_build_settings_save_result(stdout, save(&settings))
 }
 
 fn confirm_env_capture(stdout: &mut io::Stdout) -> Result<bool> {
@@ -1498,5 +1533,41 @@ mod tests {
         assert!(lock.is_file());
         report_env_capture_result(&mut stdout, &lock, Err(anyhow::anyhow!("unavailable")))
             .expect("skipped capture");
+
+        let mut stdout2 = io::stdout();
+        let select_manual = |_: &mut io::Stdout| Ok(DaemonStartup::Manual);
+        let skipped =
+            choose_daemon_startup(&mut stdout2, true, select_manual).expect("skip daemon");
+        assert_eq!(skipped, DaemonStartup::Manual);
+        let chosen =
+            choose_daemon_startup(&mut stdout2, false, select_manual).expect("manual daemon");
+        assert_eq!(chosen, DaemonStartup::Manual);
+
+        let mut out_buf = Vec::new();
+        apply_build_config_with(&mut out_buf, &cfg, || Ok(Settings::default()), |_| Ok(()))
+            .expect("apply build config");
+        assert!(report_build_settings_save_result(&mut FailWriter, Ok(())).is_err());
+        io::Write::flush(&mut FailWriter).expect("flush");
+
+        let minimal_state = WizardState {
+            shell: None,
+            daemon_startup: DaemonStartup::Manual,
+            telemetry_enabled: false,
+            build_config: None,
+            capture_env: false,
+        };
+        apply_wizard_selections_with(&mut stdout2, true, &minimal_state, |_, _| Ok(()))
+            .await
+            .expect("apply minimal wizard selections");
+    }
+
+    struct FailWriter;
+    impl io::Write for FailWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write failed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }

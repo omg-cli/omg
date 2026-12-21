@@ -318,7 +318,13 @@ fn format_member_rows(members: &[license::TeamMember], now: i64) -> (Vec<String>
 
 /// List team members
 pub async fn members(_ctx: &CliContext) -> Result<()> {
-    let members = license::fetch_team_members().await?;
+    members_with(license::fetch_team_members()).await
+}
+
+async fn members_with(
+    fetch: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+) -> Result<()> {
+    let members = fetch.await?;
 
     if members.is_empty() {
         execute_cmd(Cmd::batch([
@@ -662,7 +668,14 @@ fn render_activity_cmd(logs: &[license::AuditLogEntry], days: u32, now: i64) -> 
 
 /// Show team activity stream
 pub async fn activity(days: u32, _ctx: &CliContext) -> Result<()> {
-    let logs = license::fetch_audit_logs().await?;
+    activity_with(days, license::fetch_audit_logs()).await
+}
+
+async fn activity_with(
+    days: u32,
+    fetch: impl std::future::Future<Output = Result<Vec<license::AuditLogEntry>>>,
+) -> Result<()> {
+    let logs = fetch.await?;
     execute_cmd(render_activity_cmd(
         &logs,
         days,
@@ -767,5 +780,27 @@ mod tests {
         };
         let populated_cmd = render_activity_cmd(&[log], 7, 86_400);
         assert!(matches!(populated_cmd, Cmd::Batch(_)));
+    }
+
+    #[tokio::test]
+    async fn members_and_activity_with_cover_empty_and_populated_paths() {
+        members_with(async { Ok(Vec::new()) })
+            .await
+            .expect("empty members");
+        let member = license::TeamMember {
+            machine_id: "abcdef1234567890".into(),
+            hostname: Some("devbox".into()),
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            omg_version: Some("1.0.0".into()),
+            last_seen_at: "2026-01-01T00:00:00Z".into(),
+            is_active: true,
+        };
+        members_with(async { Ok(vec![member]) })
+            .await
+            .expect("populated members");
+        activity_with(7, async { Ok(Vec::new()) })
+            .await
+            .expect("empty activity");
     }
 }

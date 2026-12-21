@@ -56,6 +56,14 @@ fn safe_read_file(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|error| invalid_pkgbuild_data(error.to_string()))
 }
 
+#[inline]
+fn record_substitution_scan(bytes: usize) {
+    #[cfg(test)]
+    tests::SUBSTITUTION_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
 #[derive(Debug, Clone)]
 pub struct PkgBuild {
     pub name: String,
@@ -467,9 +475,7 @@ impl PkgBuild {
                 };
                 let (key, value) = substitutions[index];
                 for pattern in [format!("${key}"), format!("${{{key}}}")] {
-                    #[cfg(test)]
-                    tests::SUBSTITUTION_SCAN_BYTES
-                        .with(|count| count.set(count.get() + result.len()));
+                    record_substitution_scan(result.len());
                     let matches = result.matches(&pattern).count();
                     let retained = result.len() - matches * pattern.len();
                     anyhow::ensure!(
@@ -478,9 +484,7 @@ impl PkgBuild {
                         "PKGBUILD variable '{key}' expands beyond {MAX_SUBSTITUTED_VALUE_BYTES} bytes"
                     );
                     if matches > 0 {
-                        #[cfg(test)]
-                        tests::SUBSTITUTION_SCAN_BYTES
-                            .with(|count| count.set(count.get() + result.len()));
+                        record_substitution_scan(result.len());
                         result = result.replace(&pattern, value);
                     }
                 }

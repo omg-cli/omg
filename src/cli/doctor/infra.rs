@@ -786,7 +786,8 @@ mod coverage_tests {
         .await;
         assert_eq!(issues, 2);
 
-        // 6. Exercise check_arch_infra() non-test-mode entry
+        // 6. Exercise check_arch_infra() and check_fedora_infra() non-test-mode entries
         let _ = check_arch_infra().await;
+        let _ = check_fedora_infra().await;
     }
 }

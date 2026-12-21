@@ -39,11 +39,8 @@ async fn refresh_with(
         Ok(Ok(output)) => {
             let stderr =
                 crate::cli::style::sanitize_terminal_text(&String::from_utf8_lossy(&output.stderr));
-            tracing::warn!(
-                "Sudoloop: refresh failed ({}): {}",
-                output.status,
-                stderr.trim()
-            );
+            let trimmed = stderr.trim();
+            tracing::warn!("Sudoloop: refresh failed ({}): {trimmed}", output.status);
         }
         Ok(Err(error)) => tracing::warn!("Sudoloop: error running sudo: {error}"),
         Err(_) => tracing::warn!("Sudoloop: refresh timed out after {refresh_timeout:?}"),
@@ -140,7 +137,8 @@ mod tests {
     async fn dropping_loop_cancels_task() {
         let (mut sender, receiver) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            drop(receiver.await);
+            let _rx = receiver;
+            std::future::pending::<()>().await;
         });
         tokio::task::yield_now().await;
         drop(SudoLoop { handle: Some(task) });

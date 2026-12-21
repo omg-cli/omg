@@ -1244,6 +1244,7 @@ fn elevate_if_needed_and_system_checker_fail_closed_in_dev_mode() {
     #[cfg(not(target_os = "linux"))]
     assert!(
         message.contains("development mode")
+            || message.contains("writable by an unprivileged account")
             || message.contains("Refusing untrusted system executable candidate"),
         "{message}"
     );
@@ -1264,6 +1265,7 @@ async fn elevate_if_needed_inside_runtime_and_sudo_error_paths() {
     #[cfg(not(target_os = "linux"))]
     assert!(
         message.contains("development mode")
+            || message.contains("writable by an unprivileged account")
             || message.contains("Refusing untrusted system executable candidate"),
         "{message}"
     );

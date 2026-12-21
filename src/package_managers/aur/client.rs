@@ -247,10 +247,10 @@ fn create_scoped_pgp_home_with_fetched(
             .context("Failed to initialize package-scoped AUR PGP keyring")?;
         let import_stderr =
             crate::cli::style::sanitize_terminal_text(&String::from_utf8_lossy(&imported.stderr));
+        let import_detail = import_stderr.trim();
         anyhow::ensure!(
             imported.status.success(),
-            "Failed to initialize package-scoped AUR PGP keyring: {}",
-            import_stderr.trim()
+            "Failed to initialize package-scoped AUR PGP keyring: {import_detail}"
         );
     }
     // Import freshly fetched keys directly into the ephemeral build keyring so
@@ -258,9 +258,9 @@ fn create_scoped_pgp_home_with_fetched(
     for (key_id, certificate) in fetched_keys {
         let info = keyserver::get_key_info(certificate);
         tracing::debug!("Importing fetched PGP key into ephemeral build keyring: {info}");
-        keyserver::import_key_into_gnupg(certificate, build_keyring.path()).with_context(|| {
-            format!("Failed to import key {key_id} into ephemeral build keyring")
-        })?;
+        let import_context = format!("Failed to import key {key_id} into ephemeral build keyring");
+        keyserver::import_key_into_gnupg(certificate, build_keyring.path())
+            .context(import_context)?;
     }
     for key_id in valid_keys {
         anyhow::ensure!(
@@ -560,6 +560,16 @@ impl ReviewedSource {
         })
     }
 
+    fn io_context<T, E: Into<anyhow::Error>>(
+        result: std::result::Result<T, E>,
+        action: &str,
+        path: &Path,
+    ) -> Result<T> {
+        result
+            .map_err(Into::into)
+            .with_context(|| format!("Failed to {action} {}", review_path(path)))
+    }
+
     /// Restore reviewed file bytes (for example after `makepkg` `pkgver()` updates
     /// `PKGBUILD` during the primary build) while keeping file permissions intact
     /// and refusing to follow any symlink introduced by the build.
@@ -567,12 +577,11 @@ impl ReviewedSource {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        let root_meta = std::fs::symlink_metadata(directory).with_context(|| {
-            format!(
-                "Failed to inspect AUR build directory {}",
-                review_path(directory)
-            )
-        })?;
+        let root_meta = Self::io_context(
+            std::fs::symlink_metadata(directory),
+            "inspect AUR build directory",
+            directory,
+        )?;
         anyhow::ensure!(
             root_meta.file_type().is_dir(),
             "AUR build directory {} is not a real directory",
@@ -595,20 +604,18 @@ impl ReviewedSource {
                                     );
                                 }
                                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                    std::fs::create_dir(&cursor).with_context(|| {
-                                        format!(
-                                            "Failed to recreate reviewed AUR directory {}",
-                                            review_path(&cursor)
-                                        )
-                                    })?;
+                                    Self::io_context(
+                                        std::fs::create_dir(&cursor),
+                                        "recreate reviewed AUR directory",
+                                        &cursor,
+                                    )?;
                                 }
                                 Err(error) => {
-                                    return Err(error).with_context(|| {
-                                        format!(
-                                            "Failed to inspect reviewed AUR directory {}",
-                                            review_path(&cursor)
-                                        )
-                                    });
+                                    return Self::io_context(
+                                        Err(error),
+                                        "inspect reviewed AUR directory",
+                                        &cursor,
+                                    );
                                 }
                             }
                         }
@@ -639,12 +646,11 @@ impl ReviewedSource {
                         "AUR build replaced reviewed file {} with a symlink or non-regular entry",
                         review_path(rel_path)
                     );
-                    let current = Self::read_source_file(&target).with_context(|| {
-                        format!(
-                            "Failed to read reviewed AUR input {}",
-                            review_path(rel_path)
-                        )
-                    })?;
+                    let current = Self::io_context(
+                        Self::read_source_file(&target),
+                        "read reviewed AUR input",
+                        rel_path,
+                    )?;
                     if current == *expected_bytes {
                         continue;
                     }
@@ -652,47 +658,34 @@ impl ReviewedSource {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Failed to inspect reviewed AUR input {}",
-                            review_path(rel_path)
-                        )
-                    });
+                    return Self::io_context(Err(error), "inspect reviewed AUR input", rel_path);
                 }
             };
 
-            crate::core::safe_ops::atomic_write_file_sync(&target, expected_bytes).with_context(
-                || {
-                    format!(
-                        "Failed to restore reviewed AUR input {}",
-                        review_path(rel_path)
-                    )
-                },
+            Self::io_context(
+                crate::core::safe_ops::atomic_write_file_sync(&target, expected_bytes),
+                "restore reviewed AUR input",
+                rel_path,
             )?;
             if let Some(mode) = existing_mode {
-                let restored = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                    .open(&target)
-                    .with_context(|| {
-                        format!(
-                            "Failed to open restored AUR input {}",
-                            review_path(rel_path)
-                        )
-                    })?;
+                let restored = Self::io_context(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                        .open(&target),
+                    "open restored AUR input",
+                    rel_path,
+                )?;
+                let restored_display = review_path(rel_path);
                 anyhow::ensure!(
                     restored.metadata()?.is_file(),
-                    "Restored AUR input {} is not a regular file",
-                    review_path(rel_path)
+                    "Restored AUR input {restored_display} is not a regular file"
                 );
-                restored
-                    .set_permissions(std::fs::Permissions::from_mode(mode))
-                    .with_context(|| {
-                        format!(
-                            "Failed to restore permissions on reviewed AUR input {}",
-                            review_path(rel_path)
-                        )
-                    })?;
+                Self::io_context(
+                    restored.set_permissions(std::fs::Permissions::from_mode(mode)),
+                    "restore permissions on reviewed AUR input",
+                    rel_path,
+                )?;
             }
         }
 
@@ -713,30 +706,27 @@ impl ReviewedSource {
             contained_aur_symlink_lexical(directory, &target, expected_target)?;
             match std::fs::symlink_metadata(&target) {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    let current_target = std::fs::read_link(&target).with_context(|| {
-                        format!(
-                            "Failed to read reviewed AUR symlink {}",
-                            review_path(rel_path)
-                        )
-                    })?;
+                    let current_target = Self::io_context(
+                        std::fs::read_link(&target),
+                        "read reviewed AUR symlink",
+                        rel_path,
+                    )?;
                     if current_target == expected_target {
                         contained_aur_symlink_target(directory, &target, expected_target)?;
                         continue;
                     }
-                    std::fs::remove_file(&target).with_context(|| {
-                        format!(
-                            "Failed to replace modified AUR symlink {}",
-                            review_path(rel_path)
-                        )
-                    })?;
+                    Self::io_context(
+                        std::fs::remove_file(&target),
+                        "replace modified AUR symlink",
+                        rel_path,
+                    )?;
                 }
                 Ok(meta) if meta.file_type().is_file() => {
-                    std::fs::remove_file(&target).with_context(|| {
-                        format!(
-                            "Failed to replace non-symlink entry at reviewed AUR symlink {}",
-                            review_path(rel_path)
-                        )
-                    })?;
+                    Self::io_context(
+                        std::fs::remove_file(&target),
+                        "replace non-symlink entry at reviewed AUR symlink",
+                        rel_path,
+                    )?;
                 }
                 Ok(_) => {
                     anyhow::bail!(
@@ -746,20 +736,14 @@ impl ReviewedSource {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Failed to inspect reviewed AUR symlink {}",
-                            review_path(rel_path)
-                        )
-                    });
+                    return Self::io_context(Err(error), "inspect reviewed AUR symlink", rel_path);
                 }
             }
-            std::os::unix::fs::symlink(expected_target, &target).with_context(|| {
-                format!(
-                    "Failed to restore reviewed AUR symlink {}",
-                    review_path(rel_path)
-                )
-            })?;
+            Self::io_context(
+                std::os::unix::fs::symlink(expected_target, &target),
+                "restore reviewed AUR symlink",
+                rel_path,
+            )?;
             if let Err(error) = contained_aur_symlink_target(directory, &target, expected_target) {
                 let _ = std::fs::remove_file(&target);
                 return Err(error);
@@ -1115,6 +1099,17 @@ fn configure_sandbox_etc_mounts(command: &mut Command, allow_network: bool) {
             command.args(["--ro-bind-try", path, path]);
         }
     }
+}
+
+fn configure_sandbox_network(command: &mut Command, allow_network: bool) -> Result<()> {
+    if allow_network {
+        crate::cli::modern_ui::print_warning(
+            "AUR build networking is enabled: untrusted build code can reach host-local and private services.",
+        );
+        command.arg("--share-net");
+        configure_sandbox_resolver(command)?;
+    }
+    Ok(())
 }
 
 /// Make `/etc/resolv.conf` usable when it points outside `/etc`,
@@ -2050,17 +2045,17 @@ impl AurClient {
             })
             .collect();
 
-        let query_lower = query.to_ascii_lowercase();
-        packages.sort_by_cached_key(|package| {
-            let name = package.name.to_ascii_lowercase();
-            (search_rank(&name, &query_lower), name.len(), name)
-        });
+        sort_search_packages(&mut packages, query);
 
         Ok(packages)
     }
 
     /// Get info for a specific AUR package
     pub async fn info(&self, package: &str) -> Result<Option<Package>> {
+        self.info_at(AUR_RPC_URL, package).await
+    }
+
+    async fn info_at(&self, endpoint: &str, package: &str) -> Result<Option<Package>> {
         // SECURITY: Validate package name
         crate::core::security::validate_package_name(package)?;
 
@@ -2104,7 +2099,7 @@ impl AurClient {
             }
         }
 
-        let response = Self::rpc_info_chunk(&[package.to_owned()]).await?;
+        let response = Self::rpc_info_chunk_at(endpoint, &[package.to_owned()]).await?;
 
         let Some(p) = response.results.into_iter().next() else {
             return Ok(None);
@@ -2322,12 +2317,11 @@ impl AurClient {
                     }
 
                     if let Some(local_version) = installed.get(&package.name) {
-                        let remote_version = crate::package_managers::parse_version(
-                            &package.version,
-                        )
-                        .with_context(|| {
-                            format!("AUR returned an invalid version for '{}'", package.name)
-                        })?;
+                        let invalid_ver_ctx =
+                            format!("AUR returned an invalid version for '{}'", package.name);
+                        let remote_version =
+                            crate::package_managers::parse_version(&package.version)
+                                .context(invalid_ver_ctx)?;
                         if crate::package_managers::types::compare_versions(
                             &remote_version,
                             local_version,
@@ -2770,16 +2764,7 @@ impl AurClient {
         if pkg_dir.exists() {
             let pull_pb =
                 crate::cli::modern_ui::modern_spinner("Updating", &format!("{package} source"));
-            if let Err(error) = self.git_pull(&pkg_dir).await {
-                crate::cli::modern_ui::finish_clear(&pull_pb);
-                tracing::warn!("Git checkout refresh failed for {package}: {error}");
-                return Err(AurError::GitPullFailed(package.to_string()).into());
-            }
-            crate::cli::modern_ui::finish_success(
-                &pull_pb,
-                "Updated",
-                &format!("{package} source"),
-            );
+            Self::finish_checkout_refresh(package, &pull_pb, self.git_pull(&pkg_dir).await)?;
         } else {
             let clone_pb =
                 crate::cli::modern_ui::modern_spinner("Cloning", &format!("{package} from AUR"));
@@ -2819,6 +2804,20 @@ impl AurClient {
         })
     }
 
+    fn finish_checkout_refresh(
+        package: &str,
+        pull_pb: &indicatif::ProgressBar,
+        pull_result: Result<()>,
+    ) -> Result<()> {
+        if let Err(error) = pull_result {
+            crate::cli::modern_ui::finish_clear(pull_pb);
+            tracing::warn!("Git checkout refresh failed for {package}: {error}");
+            return Err(AurError::GitPullFailed(package.to_string()).into());
+        }
+        crate::cli::modern_ui::finish_success(pull_pb, "Updated", &format!("{package} source"));
+        Ok(())
+    }
+
     pub(crate) async fn install_package_outputs(
         &self,
         package: &str,
@@ -2827,26 +2826,81 @@ impl AurClient {
         let authorized = self
             .authorize_package_outputs(package, requested_outputs)
             .await?;
+        let attended = self.is_attended();
+        self.install_authorized_outputs_with(
+            authorized,
+            |auth, sl| async move {
+                self.install_authorized_package_outputs(auth, sl.as_deref())
+                    .await
+            },
+            |archives, sl| async move {
+                Self::install_built_packages_with_attended(
+                    std::slice::from_ref(&archives),
+                    sl.as_deref(),
+                    attended,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    async fn install_authorized_outputs_with<B, BFut, I, IFut>(
+        &self,
+        authorized: AuthorizedBuild,
+        build: B,
+        install: I,
+    ) -> Result<()>
+    where
+        B: FnOnce(AuthorizedBuild, Option<Arc<crate::core::sudoloop::SudoLoop>>) -> BFut,
+        BFut: std::future::Future<Output = Result<BuiltPackages>> + Send,
+        I: FnOnce(BuiltPackages, Option<Arc<crate::core::sudoloop::SudoLoop>>) -> IFut,
+        IFut: std::future::Future<Output = Result<()>> + Send,
+    {
         self.preacquire_install_privileges(&authorized.package, "AUR build")
             .await?;
         let sudoloop = if crate::core::sudoloop::can_use_sudoloop() {
             tracing::debug!("Starting sudoloop for AUR build");
-            Some(crate::core::sudoloop::SudoLoop::start())
+            Some(Arc::new(crate::core::sudoloop::SudoLoop::start()))
         } else {
             None
         };
         let output_names = authorized.requested_outputs.join(", ");
-        let archives = self
-            .install_authorized_package_outputs(authorized, sudoloop.as_ref())
-            .await?;
+        let archives = build(authorized, sudoloop.clone()).await?;
         crate::cli::modern_ui::print_info(&format!("Installing {output_names}"));
-        Self::install_built_packages_with_attended(
-            std::slice::from_ref(&archives),
-            sudoloop.as_ref(),
-            self.is_attended(),
-        )
-        .await?;
+        install(archives, sudoloop).await?;
         crate::cli::modern_ui::print_success(&format!("Installed {output_names}"));
+        Ok(())
+    }
+
+    async fn install_aur_dependencies_with<C, B, I>(
+        ctx: &C,
+        display_name: &str,
+        aur_dependencies: Vec<AurTarget>,
+        in_flight: &mut AHashSet<String>,
+        mut build: B,
+        mut install: I,
+    ) -> Result<()>
+    where
+        C: Sync,
+        B: for<'a> FnMut(
+                &'a C,
+                &'a str,
+                &'a mut AHashSet<String>,
+            ) -> BoxFuture<'a, Result<BuiltPackages>>
+            + Send,
+        I: for<'a> FnMut(&'a C, &'a [BuiltPackages]) -> BoxFuture<'a, Result<()>> + Send,
+    {
+        for dep in aur_dependencies {
+            crate::cli::modern_ui::print_info(&format!(
+                "Installing AUR dependency for {display_name}: {}",
+                dep.name
+            ));
+            let dep_packages = build(ctx, &dep.name, in_flight).await?;
+            verify_built_aur_dependency(&dep, &dep_packages)?;
+            install(ctx, std::slice::from_ref(&dep_packages)).await?;
+            crate::cli::modern_ui::print_success(&format!("Installed dependency: {}", dep.name));
+        }
         Ok(())
     }
 
@@ -2877,21 +2931,20 @@ impl AurClient {
         drop(package_checkout_guard);
 
         Self::install_official_dependencies(&dependency_plan.official_dependencies).await?;
-        for dep in dependency_plan.aur_dependencies {
-            crate::cli::modern_ui::print_info(&format!(
-                "Installing AUR dependency for {display_name}: {}",
-                dep.name
-            ));
-            let dep_packages = self.build_only(&dep.name, in_flight, sudoloop).await?;
-            verify_built_aur_dependency(&dep, &dep_packages)?;
-            Self::install_built_packages_with_attended(
-                std::slice::from_ref(&dep_packages),
-                sudoloop,
-                self.is_attended(),
-            )
-            .await?;
-            crate::cli::modern_ui::print_success(&format!("Installed dependency: {}", dep.name));
-        }
+        let ctx = (self, sudoloop, self.is_attended());
+        Self::install_aur_dependencies_with(
+            &ctx,
+            display_name,
+            dependency_plan.aur_dependencies,
+            in_flight,
+            |(client, sudoloop, _), dep_name, in_flight| {
+                client.build_only(dep_name, in_flight, *sudoloop)
+            },
+            |(_, sudoloop, attended), batches| {
+                Self::install_built_packages_with_attended(batches, *sudoloop, *attended).boxed()
+            },
+        )
+        .await?;
         self.ensure_dependencies_satisfied(reviewed_digest, &package_outputs)
             .await?;
 
@@ -2904,52 +2957,13 @@ impl AurClient {
         set_reproducible_source_epoch(&mut env, reviewed_digest)?;
         env.pgp_home = pgp_home;
 
-        // Best-effort pre-download only when build networking is enabled;
-        // offline builds (`!allow_network`) run strict source prefetch once
-        // inside `run_build` so sources are not fetched twice.
-        if self.settings.aur.allow_network {
-            match reviewed_digest
-                .optional_srcinfo()
-                .map(|metadata| metadata.map_or_else(Vec::new, |info| http_sources(&info)))
-            {
-                Ok(sources) if sources.is_empty() => {}
-                Ok(sources) => {
-                    let summary = download_sources(sources, &env.srcdest).await;
-                    if summary.failed > 0 {
-                        tracing::warn!(
-                            "Pre-downloaded {}/{} AUR sources for {display_name}; makepkg will retry the rest",
-                            summary.succeeded,
-                            summary.succeeded + summary.failed
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "Failed to parse AUR sources for {display_name}: {error}; makepkg will fetch them"
-                    );
-                }
-            }
-        }
-
-        // Best-effort VCS mirroring warms SRCDEST for a later offline rebuild.
-        match reviewed_digest
-            .optional_srcinfo()
-            .map(|metadata| metadata.map_or_else(Vec::new, |info| vcs_sources(&info)))
-        {
-            Ok(vcs_sources) if !vcs_sources.is_empty() => {
-                let summary = prefetch_vcs_sources(&vcs_sources, &env.srcdest).await;
-                if !summary.needs_network.is_empty() {
-                    tracing::debug!(
-                        "VCS sources for {display_name} still need network at build time: {}",
-                        summary.needs_network.join(", ")
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!("Failed to parse AUR VCS sources for {display_name}: {error}");
-            }
-        }
+        Self::prefetch_reviewed_sources(
+            reviewed_digest,
+            &env.srcdest,
+            display_name,
+            self.settings.aur.allow_network,
+        )
+        .await;
 
         reviewed_digest.verify(&pkg_dir)?;
         let log_path = self.build_log_path(display_name);
@@ -2980,6 +2994,60 @@ impl AurClient {
             &env,
         )
         .await
+    }
+
+    async fn prefetch_reviewed_sources(
+        reviewed_digest: &ReviewedSource,
+        srcdest: &Path,
+        display_name: &str,
+        allow_network: bool,
+    ) {
+        // Best-effort pre-download only when build networking is enabled;
+        // offline builds (`!allow_network`) run strict source prefetch once
+        // inside `run_build` so sources are not fetched twice.
+        if allow_network {
+            match reviewed_digest
+                .optional_srcinfo()
+                .map(|metadata| metadata.map_or_else(Vec::new, |info| http_sources(&info)))
+            {
+                Ok(sources) if sources.is_empty() => {}
+                Ok(sources) => {
+                    let summary = download_sources(sources, srcdest).await;
+                    if summary.failed > 0 {
+                        tracing::warn!(
+                            "Pre-downloaded {}/{} AUR sources for {display_name}; makepkg will retry the rest",
+                            summary.succeeded,
+                            summary.succeeded + summary.failed
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "Failed to parse AUR sources for {display_name}: {error}; makepkg will fetch them"
+                    );
+                }
+            }
+        }
+
+        // Best-effort VCS mirroring warms SRCDEST for a later offline rebuild.
+        match reviewed_digest
+            .optional_srcinfo()
+            .map(|metadata| metadata.map_or_else(Vec::new, |info| vcs_sources(&info)))
+        {
+            Ok(vcs_sources) if !vcs_sources.is_empty() => {
+                let summary = prefetch_vcs_sources(&vcs_sources, srcdest).await;
+                if !summary.needs_network.is_empty() {
+                    tracing::debug!(
+                        "VCS sources for {display_name} still need network at build time: {}",
+                        summary.needs_network.join(", ")
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!("Failed to parse AUR VCS sources for {display_name}: {error}");
+            }
+        }
     }
 
     pub(crate) async fn install_authorized_package_outputs(
@@ -3952,26 +4020,8 @@ impl AurClient {
         let mut unresolved = Vec::new();
         for dependency in other_dependencies {
             let name = dependency_name(&dependency);
-            if let Some(pkg_info) = self.info(name).await? {
-                let pkg_ver = pkg_info.version.to_string();
-                if !crate::package_managers::types::dependency_version_satisfies(
-                    &dependency,
-                    &pkg_ver,
-                ) {
-                    unresolved.push(dependency);
-                    continue;
-                }
-                aur_targets
-                    .entry(name.to_string())
-                    .or_insert_with(|| AurTarget {
-                        name: name.to_string(),
-                        relations: Vec::new(),
-                    })
-                    .relations
-                    .push(dependency);
-            } else {
-                unresolved.push(dependency);
-            }
+            let pkg_info = self.info(name).await?;
+            Self::classify_aur_dependency(dependency, pkg_info, &mut aur_targets, &mut unresolved);
         }
 
         anyhow::ensure!(
@@ -3985,6 +4035,33 @@ impl AurClient {
             official_dependencies,
             package_outputs,
         })
+    }
+
+    fn classify_aur_dependency(
+        dependency: String,
+        pkg_info: Option<Package>,
+        aur_targets: &mut std::collections::BTreeMap<String, AurTarget>,
+        unresolved: &mut Vec<String>,
+    ) {
+        let name = dependency_name(&dependency).to_owned();
+        if let Some(pkg_info) = pkg_info {
+            let pkg_ver = pkg_info.version.to_string();
+            if !crate::package_managers::types::dependency_version_satisfies(&dependency, &pkg_ver)
+            {
+                unresolved.push(dependency);
+                return;
+            }
+            aur_targets
+                .entry(name.clone())
+                .or_insert_with(|| AurTarget {
+                    name,
+                    relations: Vec::new(),
+                })
+                .relations
+                .push(dependency);
+        } else {
+            unresolved.push(dependency);
+        }
     }
 
     async fn install_official_dependencies(packages: &[OfficialTarget]) -> Result<()> {
@@ -4293,12 +4370,7 @@ impl AurClient {
             // too; --die-with-parent alone only kills the direct command.
             // --new-session blocks reuse of tty-scoped sudo credentials.
             let mut cmd = sandbox_command(&home, &build_user_name)?;
-            if self.settings.aur.allow_network {
-                crate::cli::modern_ui::print_warning(
-                    "AUR build networking is enabled: untrusted build code can reach host-local and private services.",
-                );
-                cmd.arg("--share-net");
-            }
+            configure_sandbox_network(&mut cmd, self.settings.aur.allow_network)?;
             cmd.args([
                 "--ro-bind",
                 "/usr",
@@ -4319,9 +4391,6 @@ impl AurClient {
             ]);
             cmd.arg(&*home_str);
             configure_sandbox_etc_mounts(&mut cmd, self.settings.aur.allow_network);
-            if self.settings.aur.allow_network {
-                configure_sandbox_resolver(&mut cmd)?;
-            }
 
             cmd.args(["--bind"]);
             cmd.arg(&*pkg_dir_str);
@@ -4554,10 +4623,10 @@ impl AurClient {
             })?;
         let dir_meta = dir_fd.metadata()?;
         let euid = nix::unistd::geteuid().as_raw();
+        let log_dir_display = log_dir.display();
         anyhow::ensure!(
             dir_meta.is_dir() && dir_meta.uid() == euid,
-            "AUR build log directory must be a real directory owned by the effective user: {}",
-            log_dir.display()
+            "AUR build log directory must be a real directory owned by the effective user: {log_dir_display}"
         );
 
         // open(2): never pass O_TRUNC before fstat(2) confirms the opened inode
@@ -5194,6 +5263,27 @@ fn search_rank(name_lower: &str, query_lower: &str) -> SearchRank {
     }
 }
 
+fn sort_search_packages(packages: &mut [Package], query: &str) {
+    let query_lower = query.to_ascii_lowercase();
+    packages.sort_by_cached_key(|package| {
+        let name = package.name.to_ascii_lowercase();
+        (search_rank(&name, &query_lower), name.len(), name)
+    });
+}
+
+fn sort_detailed_packages(results: &mut [AurPackageDetail], query: &str) {
+    let query_lower = query.to_ascii_lowercase();
+    results.sort_by(|a, b| {
+        b.popularity
+            .partial_cmp(&a.popularity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Stable sorting preserves popularity within each match class.
+    results.sort_by_cached_key(|package| {
+        search_rank(&package.name.to_ascii_lowercase(), &query_lower)
+    });
+}
+
 /// Search AUR with detailed info
 pub async fn search_detailed(query: &str) -> Result<Vec<AurPackageDetail>> {
     validate_aur_search_query(query)?;
@@ -5228,16 +5318,7 @@ pub async fn search_detailed(query: &str) -> Result<Vec<AurPackageDetail>> {
         })
         .collect::<Vec<_>>();
 
-    let query_lower = query.to_ascii_lowercase();
-    results.sort_by(|a, b| {
-        b.popularity
-            .partial_cmp(&a.popularity)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    // Stable sorting preserves popularity within each match class.
-    results.sort_by_cached_key(|package| {
-        search_rank(&package.name.to_ascii_lowercase(), &query_lower)
-    });
+    sort_detailed_packages(&mut results, query);
 
     Ok(results)
 }
@@ -12576,6 +12657,8 @@ mod update_error_tests {
                 Ok(PathBuf::from("/usr/bin/bwrap"))
             })
             .expect("sandbox command");
+            configure_sandbox_network(&mut command, allow_network)
+                .expect("configure sandbox network");
             configure_sandbox_etc_mounts(&mut command, allow_network);
             let args: Vec<_> = command.as_std().get_args().collect();
 
@@ -12769,6 +12852,19 @@ mod update_error_tests {
             parsed_srcinfo: OnceLock::new(),
         };
         assert!(bad_source.restore_reviewed_files(&root).is_err());
+
+        // Dangling reviewed symlink fails canonical containment after creation and is cleaned up.
+        let dangling_source = ReviewedSource {
+            files: BTreeMap::from([(
+                PathBuf::from("dangling.link"),
+                encode_symlink_manifest(Path::new("does-not-exist.txt")),
+            )]),
+            symlinks: BTreeSet::from([PathBuf::from("dangling.link")]),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        assert!(dangling_source.restore_reviewed_files(&root).is_err());
+        assert!(!root.join("dangling.link").exists());
     }
 
     #[test]
@@ -13050,5 +13146,317 @@ mod update_error_tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn sort_search_and_detailed_packages_order_by_rank_and_popularity() {
+        let mut pkgs = vec![
+            Package {
+                name: "other-tool".to_owned(),
+                version: crate::package_managers::parse_version("1.0-1").expect("ver"),
+                description: String::new(),
+                source: PackageSource::Aur,
+                installed: false,
+            },
+            Package {
+                name: "demo-extra".to_owned(),
+                version: crate::package_managers::parse_version("1.0-1").expect("ver"),
+                description: String::new(),
+                source: PackageSource::Aur,
+                installed: false,
+            },
+            Package {
+                name: "demo".to_owned(),
+                version: crate::package_managers::parse_version("1.0-1").expect("ver"),
+                description: String::new(),
+                source: PackageSource::Aur,
+                installed: false,
+            },
+        ];
+        sort_search_packages(&mut pkgs, "DEMO");
+        let names: Vec<_> = pkgs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["demo", "demo-extra", "other-tool"]);
+
+        let mut detailed = vec![
+            AurPackageDetail {
+                name: "demo-low".to_owned(),
+                version: "1.0-1".to_owned(),
+                description: None,
+                maintainer: None,
+                num_votes: 1,
+                popularity: 1.0,
+                out_of_date: None,
+                first_submitted: 0,
+                last_modified: 0,
+                url: None,
+                depends: None,
+                license: None,
+            },
+            AurPackageDetail {
+                name: "demo-high".to_owned(),
+                version: "1.0-1".to_owned(),
+                description: None,
+                maintainer: None,
+                num_votes: 10,
+                popularity: 50.0,
+                out_of_date: None,
+                first_submitted: 0,
+                last_modified: 0,
+                url: None,
+                depends: None,
+                license: None,
+            },
+            AurPackageDetail {
+                name: "demo".to_owned(),
+                version: "1.0-1".to_owned(),
+                description: None,
+                maintainer: None,
+                num_votes: 2,
+                popularity: 2.0,
+                out_of_date: None,
+                first_submitted: 0,
+                last_modified: 0,
+                url: None,
+                depends: None,
+                license: None,
+            },
+        ];
+        sort_detailed_packages(&mut detailed, "demo");
+        let detailed_names: Vec<_> = detailed.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(detailed_names, ["demo", "demo-high", "demo-low"]);
+    }
+
+    #[tokio::test]
+    async fn prefetch_reviewed_sources_handles_empty_failed_http_and_invalid_srcinfo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srcdest = dir.path().join("sources");
+        std::fs::create_dir(&srcdest).expect("mkdir srcdest");
+
+        // 1. Valid .SRCINFO with no HTTP/VCS sources.
+        let empty_srcinfo = ReviewedSource {
+            files: BTreeMap::from([(
+                PathBuf::from(".SRCINFO"),
+                b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n".to_vec(),
+            )]),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        AurClient::prefetch_reviewed_sources(&empty_srcinfo, &srcdest, "demo", true).await;
+
+        // 2. Valid .SRCINFO with an unreachable HTTP source (triggers summary.failed > 0 warning).
+        let failed_http = ReviewedSource {
+            files: BTreeMap::from([(
+                PathBuf::from(".SRCINFO"),
+                b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\n\tsource = http://127.0.0.1:1/missing.tar.gz\npkgname = demo\n".to_vec(),
+            )]),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        AurClient::prefetch_reviewed_sources(&failed_http, &srcdest, "demo", true).await;
+
+        // 3. Invalid .SRCINFO (triggers both HTTP and VCS parse warning arms).
+        let corrupt = ReviewedSource {
+            files: BTreeMap::from([(PathBuf::from(".SRCINFO"), b"not valid srcinfo\n".to_vec())]),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        AurClient::prefetch_reviewed_sources(&corrupt, &srcdest, "demo", true).await;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn git_clone_from_covers_sudo_user_branch_when_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = AurClient {
+            build_dir: dir.path().join("aur"),
+            settings: Settings::default(),
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+        let missing = dir.path().join("missing-repo");
+        temp_env::with_vars([("SUDO_USER", Some("nobody")), ("DOAS_USER", None)], || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            assert!(
+                runtime
+                    .block_on(client.git_clone_from("missing", &missing.to_string_lossy()))
+                    .is_err()
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn micro_sweep_covers_info_at_refresh_install_and_dep_classification() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private dir");
+
+        // 1. info_at against a local loopback RPC server (covers rpc_info_chunk_at path).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let endpoint = format!("http://{}/rpc", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await.expect("read");
+            let body = br#"{"type":"info","resultcount":1,"results":[{"Name":"demo","Version":"1.2-1","Description":"Demo"}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                String::from_utf8_lossy(body)
+            );
+            stream.write_all(reply.as_bytes()).await.expect("write");
+            stream.shutdown().await.expect("shutdown");
+        });
+        let mut settings = Settings::default();
+        settings.aur.use_metadata_archive = false;
+        let client = AurClient {
+            build_dir: dir.path().join("aur"),
+            settings,
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+        let pkg = client
+            .info_at(&endpoint, "demo")
+            .await
+            .expect("info_at")
+            .expect("demo package");
+        assert_eq!(pkg.name, "demo");
+        server.await.expect("server join");
+
+        // 2. finish_checkout_refresh covers both Ok and Err branches.
+        let pb = crate::cli::modern_ui::modern_spinner("Updating", "demo source");
+        AurClient::finish_checkout_refresh("demo", &pb, Ok(())).expect("ok refresh");
+        let pb_err = crate::cli::modern_ui::modern_spinner("Updating", "demo source");
+        assert!(
+            AurClient::finish_checkout_refresh("demo", &pb_err, Err(anyhow::anyhow!("err")))
+                .is_err()
+        );
+
+        // 3. classify_aur_dependency covers compatible, incompatible, and missing package info.
+        let mut aur_targets = std::collections::BTreeMap::new();
+        let mut unresolved = Vec::new();
+        AurClient::classify_aur_dependency(
+            "demo>=1.0".to_owned(),
+            Some(pkg.clone()),
+            &mut aur_targets,
+            &mut unresolved,
+        );
+        AurClient::classify_aur_dependency(
+            "demo>=9.0".to_owned(),
+            Some(pkg),
+            &mut aur_targets,
+            &mut unresolved,
+        );
+        AurClient::classify_aur_dependency(
+            "absent-pkg".to_owned(),
+            None,
+            &mut aur_targets,
+            &mut unresolved,
+        );
+        assert!(aur_targets.contains_key("demo"));
+        assert_eq!(unresolved, ["demo>=9.0", "absent-pkg"]);
+
+        // 4. install_authorized_outputs_with & install_aur_dependencies_with with mocked closures.
+        let archive = dir.path().join("demo-1.2-1-any.pkg.tar.gz");
+        let file = File::create(&archive).expect("create archive");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let pkginfo = b"arch = any\npackager = Fixture Maintainer <fixture@example.invalid>\npkgname = demo\npkgbase = demo\npkgver = 1.2-1\n";
+        let buildinfo = b"format = 2\npkgname = demo\npkgbase = demo\npkgver = 1.2-1\npkgarch = any\npackager = Fixture Maintainer <fixture@example.invalid>\n";
+        for (name, bytes) in [
+            (".PKGINFO", pkginfo.as_slice()),
+            (".BUILDINFO", buildinfo.as_slice()),
+            (".MTREE", b"#mtree\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).expect(name);
+        }
+        builder
+            .into_inner()
+            .expect("inner")
+            .finish()
+            .expect("finish");
+
+        let checkout = client.build_dir.join("demo");
+        std::fs::create_dir_all(&checkout).expect("mkdir checkout");
+        std::fs::write(
+            checkout.join("PKGBUILD"),
+            b"pkgname=demo\npkgver=1.2\npkgrel=1\n",
+        )
+        .expect("write PKGBUILD");
+        std::fs::write(
+            checkout.join(".SRCINFO"),
+            b"pkgbase = demo\n\tpkgver = 1.2\n\tpkgrel = 1\npkgname = demo\n",
+        )
+        .expect("write .SRCINFO");
+        let lifecycle = client.acquire_build_lifecycle().await.expect("lifecycle");
+        let authorized = AuthorizedBuild {
+            lifecycle_guard: lifecycle,
+            package: "demo".to_owned(),
+            requested_outputs: vec!["demo".to_owned()],
+            reviewed_digest: ReviewedSource::capture(&checkout).expect("capture"),
+        };
+        let built_for_top = BuiltPackages {
+            archives: vec![
+                AuthorizedArchive::from_snapshot(
+                    ArchiveSnapshot::capture(&archive).expect("snapshot"),
+                )
+                .expect("authorize"),
+            ],
+            profile: AurSecurityProfile::Standard,
+            requested_outputs: BTreeSet::from(["demo".to_owned()]),
+        };
+        let _ = client
+            .install_authorized_outputs_with(
+                authorized,
+                |_, _| async move { Ok(built_for_top) },
+                |_, _| async { Ok(()) },
+            )
+            .await;
+
+        let dep_target = AurTarget {
+            name: "demo".to_owned(),
+            relations: vec!["demo>=1.0".to_owned()],
+        };
+        let mut in_flight = AHashSet::new();
+        AurClient::install_aur_dependencies_with(
+            &archive,
+            "parent",
+            vec![dep_target],
+            &mut in_flight,
+            |archive_path, _, _| {
+                let archive_path = archive_path.clone();
+                async move {
+                    Ok(BuiltPackages {
+                        archives: vec![
+                            AuthorizedArchive::from_snapshot(
+                                ArchiveSnapshot::capture(&archive_path).expect("snapshot"),
+                            )
+                            .expect("authorize"),
+                        ],
+                        profile: AurSecurityProfile::Standard,
+                        requested_outputs: BTreeSet::from(["demo".to_owned()]),
+                    })
+                }
+                .boxed()
+            },
+            |_, _| async { Ok(()) }.boxed(),
+        )
+        .await
+        .expect("install_aur_dependencies_with");
     }
 }

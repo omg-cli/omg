@@ -186,7 +186,23 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
             source: SequoiaSource(source),
         })?;
     let (lookup_url, safe_keyserver) = keyserver_lookup_url(keyserver_url, &key_handle)?;
+    fetch_key_from_url(
+        &key_handle,
+        safe_key_id,
+        lookup_url,
+        safe_keyserver,
+        KEYSERVER_TIMEOUT,
+    )
+    .await
+}
 
+async fn fetch_key_from_url(
+    key_handle: &KeyHandle,
+    safe_key_id: String,
+    lookup_url: Url,
+    safe_keyserver: String,
+    fetch_timeout: Duration,
+) -> Result<Cert, KeyserverError> {
     let fetch = async {
         let response = shared_client()
             .get(lookup_url)
@@ -243,11 +259,11 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
             source: SequoiaSource(source),
         })?;
 
-        validate_fetched_cert(&cert, &key_handle, &safe_key_id)?;
+        validate_fetched_cert(&cert, key_handle, &safe_key_id)?;
         Ok(cert)
     };
 
-    match tokio::time::timeout(KEYSERVER_TIMEOUT, fetch).await {
+    match tokio::time::timeout(fetch_timeout, fetch).await {
         Ok(result) => result,
         Err(_) => Err(KeyserverError::Timeout {
             key_id: safe_key_id,
@@ -464,6 +480,13 @@ fn ensure_gnupg_home(gnupg_home: &Path) -> Result<(), KeyserverError> {
     }
 }
 
+fn finish_staged_certificate_flush(result: io::Result<()>) -> Result<(), KeyserverError> {
+    result.map_err(|source| KeyserverError::GnuPgLaunch {
+        operation: "staging a certificate",
+        source,
+    })
+}
+
 /// Import a verified certificate through GnuPG so it updates `pubring.kbx`
 /// using the keybox format GnuPG owns.
 pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), KeyserverError> {
@@ -499,13 +522,11 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
         .map_err(|source| KeyserverError::Serialize {
             source: SequoiaSource(source),
         })?;
-    certificate
-        .flush()
-        .and_then(|()| certificate.as_file().sync_all())
-        .map_err(|source| KeyserverError::GnuPgLaunch {
-            operation: "staging a certificate",
-            source,
-        })?;
+    finish_staged_certificate_flush(
+        certificate
+            .flush()
+            .and_then(|()| certificate.as_file().sync_all()),
+    )?;
 
     let status = gnupg_command(gnupg_home)?
         .arg("--import")
@@ -854,5 +875,254 @@ mod tests {
                 .is_err()
         );
         assert!(fetch_key_from(&fp, "http://127.0.0.1:1").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_key_from_url_policy_gnupg_lookup_and_flush_cover_all_error_paths() {
+        use sequoia_openpgp::Packet;
+        use sequoia_openpgp::cert::prelude::CertBuilder;
+        use sequoia_openpgp::packet::Literal;
+        use sequoia_openpgp::serialize::Serialize as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (cert, _) = CertBuilder::general_purpose(Some("loopback@example.invalid"))
+            .set_creation_time(std::time::SystemTime::now() - Duration::from_hours(1))
+            .set_validity_period(Duration::from_hours(2))
+            .generate()
+            .expect("generate cert");
+        let public_cert = cert.strip_secret_key_material();
+        let handle = public_cert.key_handle();
+        let fp = public_cert.fingerprint().to_hex();
+
+        // 1. Bare cert without self-signature -> CertificatePolicy error
+        let bare = Cert::from_packets(std::iter::once(Packet::PublicKey(
+            public_cert.primary_key().key().clone(),
+        )))
+        .expect("bare cert");
+        assert!(matches!(
+            validate_fetched_cert(&bare, &handle, &fp),
+            Err(KeyserverError::CertificatePolicy { .. })
+        ));
+
+        // 2. is_key_in_gnupg invalid key ID + flush_staged_certificate error
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(
+            is_key_in_gnupg("not-a-valid-key-id", dir.path()),
+            Err(KeyserverError::InvalidLookupKeyId { .. })
+        ));
+        assert!(matches!(
+            finish_staged_certificate_flush(Err(io::Error::other("flush failed"))),
+            Err(KeyserverError::GnuPgLaunch { .. })
+        ));
+
+        // 3. Closed loopback port -> Fetch error
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed port");
+        let closed_addr = closed_listener.local_addr().expect("closed addr");
+        drop(closed_listener);
+        let closed_url = Url::parse(&format!("http://{closed_addr}/key")).expect("url");
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                closed_url,
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::Fetch { .. })
+        ));
+
+        // 4. Loopback server serving every HTTP/body/parse/timeout/success case
+        let mut valid_bytes = Vec::new();
+        public_cert
+            .serialize(&mut valid_bytes)
+            .expect("serialize cert");
+
+        let mut literal_packet_bytes = Vec::new();
+        let mut lit = Literal::new(sequoia_openpgp::types::DataFormat::Binary);
+        lit.set_body(b"not a cert".to_vec());
+        Packet::from(lit)
+            .serialize(&mut literal_packet_bytes)
+            .expect("serialize literal");
+
+        let oversized_chunk = vec![b'A'; MAX_KEY_RESPONSE_BYTES + 16];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let addr = listener.local_addr().expect("stub addr");
+        let server = tokio::spawn(async move {
+            // (a) 404 Not Found
+            let (mut s, _) = listener.accept().await.expect("accept 404");
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+
+            // (b) Oversized Content-Length header
+            let (mut s, _) = listener.accept().await.expect("accept cl");
+            let _ = s.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_KEY_RESPONSE_BYTES + 1
+            );
+            let _ = s.write_all(header.as_bytes()).await;
+
+            // (c) Truncated chunked body -> ReadBody error
+            let (mut s, _) = listener.accept().await.expect("accept readbody");
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc")
+                .await;
+            drop(s);
+
+            // (d) Streaming body > MAX_KEY_RESPONSE_BYTES without Content-Length
+            let (mut s, _) = listener.accept().await.expect("accept stream too large");
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = s.write_all(&oversized_chunk).await;
+            drop(s);
+
+            // (e) Invalid OpenPGP bytes -> ParseResponse error
+            let (mut s, _) = listener.accept().await.expect("accept bad pgp");
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nnot-openpgp!")
+                .await;
+
+            // (f) Empty 200 OK -> NoCertificates error
+            let (mut s, _) = listener.accept().await.expect("accept empty");
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+
+            // (g) Literal packet (not a certificate) -> ParseCertificate error
+            let (mut s, _) = listener.accept().await.expect("accept literal");
+            let _ = s.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                literal_packet_bytes.len()
+            );
+            let _ = s.write_all(hdr.as_bytes()).await;
+            let _ = s.write_all(&literal_packet_bytes).await;
+
+            // (h) Valid public cert -> Ok(cert)
+            let (mut s, _) = listener.accept().await.expect("accept valid");
+            let _ = s.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                valid_bytes.len()
+            );
+            let _ = s.write_all(hdr.as_bytes()).await;
+            let _ = s.write_all(&valid_bytes).await;
+
+            // (i) Slow response -> Timeout error
+            let (mut s, _) = listener.accept().await.expect("accept slow");
+            let _ = s.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(s);
+        });
+
+        let url = Url::parse(&format!("http://{addr}/pks/lookup")).expect("stub url");
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url.clone(),
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::HttpStatus { .. })
+        ));
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url.clone(),
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::ResponseTooLarge { .. })
+        ));
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url.clone(),
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::ReadBody { .. })
+        ));
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url.clone(),
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::ResponseTooLarge { .. })
+        ));
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url.clone(),
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::ParseResponse { .. })
+        ));
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url.clone(),
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::NoCertificates { .. })
+        ));
+        assert!(matches!(
+            fetch_key_from_url(
+                &handle,
+                fp.clone(),
+                url.clone(),
+                "stub".into(),
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(KeyserverError::ParseCertificate { .. })
+        ));
+        let fetched = fetch_key_from_url(
+            &handle,
+            fp.clone(),
+            url.clone(),
+            "stub".into(),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("valid cert fetch");
+        assert_eq!(fetched.fingerprint(), public_cert.fingerprint());
+        assert!(matches!(
+            fetch_key_from_url(&handle, fp, url, "stub".into(), Duration::from_millis(50)).await,
+            Err(KeyserverError::Timeout { .. })
+        ));
+        server.await.expect("stub server finished");
     }
 }

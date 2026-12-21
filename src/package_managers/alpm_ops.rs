@@ -159,12 +159,17 @@ pub(crate) fn validated_search_catalog() -> Result<Vec<super::pacman_db::SyncDbP
 
 fn optional_alpm_pkg<T>(
     result: alpm::Result<T>,
-    context: impl FnOnce() -> String,
+    action: &str,
+    name: &str,
+    scope: Option<&str>,
 ) -> Result<Option<T>> {
     match result {
         Ok(pkg) => Ok(Some(pkg)),
         Err(alpm::Error::PkgNotFound) => Ok(None),
-        Err(error) => Err(error).with_context(context),
+        Err(error) => Err(error).with_context(|| match scope {
+            Some(repo) => format!("{action} '{name}' in '{repo}'"),
+            None => format!("{action} '{name}'"),
+        }),
     }
 }
 
@@ -177,12 +182,12 @@ pub(crate) fn omarchy_install_candidate<'a>(
             continue;
         }
         validate_sync_database(alpm, database)?;
-        if let Some(package) = optional_alpm_pkg(database.pkg(name), || {
-            format!(
-                "Failed to look up '{name}' in repository '{}'",
-                database.name()
-            )
-        })? {
+        if let Some(package) = optional_alpm_pkg(
+            database.pkg(name),
+            "Failed to look up",
+            name,
+            Some(database.name()),
+        )? {
             return Ok((database, package));
         }
     }
@@ -246,9 +251,9 @@ pub(crate) fn collect_updates(alpm: &alpm::Alpm) -> Result<Vec<UpdateInfo>> {
         // First repo wins (core > extra > multilib priority)
         let mut selected = None;
         for db in &upgrade_dbs {
-            if let Some(sync_pkg) = optional_alpm_pkg(db.pkg(name), || {
-                format!("Failed to query '{name}' in '{}'", db.name())
-            })? {
+            if let Some(sync_pkg) =
+                optional_alpm_pkg(db.pkg(name), "Failed to query", name, Some(db.name()))?
+            {
                 selected = Some((sync_pkg, db.name()));
                 break;
             }
@@ -519,18 +524,21 @@ fn visit_cache_deletions(
     Ok(())
 }
 
+fn dry_run_cache_file(old: &std::path::Path, removed: &mut usize) -> u64 {
+    let Some(archive_len) = cache_file_len(old) else {
+        return 0;
+    };
+    *removed += 1;
+    let signature = old.with_added_extension("sig");
+    archive_len.saturating_add(cache_file_len(&signature).unwrap_or(0))
+}
+
 fn clean_cache_internal(keep_versions: usize, dry_run: bool) -> Result<(usize, u64)> {
     let mut removed = 0;
     let mut freed = 0u64;
     visit_cache_deletions(keep_versions, |_, _, old| {
         if dry_run {
-            let Some(archive_len) = cache_file_len(old) else {
-                return;
-            };
-            removed += 1;
-            freed = freed.saturating_add(archive_len);
-            let signature = old.with_added_extension("sig");
-            freed = freed.saturating_add(cache_file_len(&signature).unwrap_or(0));
+            freed = freed.saturating_add(dry_run_cache_file(old, &mut removed));
         } else {
             freed = freed.saturating_add(remove_cache_file_and_signature(old, &mut removed));
         }
@@ -879,9 +887,12 @@ fn installation_reasons(
             names.insert(name.clone()),
             "Multiple installation targets resolve to '{name}'"
         );
-        let previous = optional_alpm_pkg(alpm.localdb().pkg(name.as_str()), || {
-            format!("Cannot determine the installed reason for '{name}'")
-        })?
+        let previous = optional_alpm_pkg(
+            alpm.localdb().pkg(name.as_str()),
+            "Cannot determine the installed reason for",
+            &name,
+            None,
+        )?
         .map(|pkg| pkg.reason());
         let reason = match (intent, previous) {
             (InstallIntent::Requested, _) | (_, Some(alpm::PackageReason::Explicit)) => {
@@ -1196,6 +1207,73 @@ fn format_progress_message(
     }
 }
 
+fn format_due_progress_message(
+    state: &mut (String, i32),
+    op: alpm::Progress,
+    name: &str,
+    percent: i32,
+    total: usize,
+    current: usize,
+    verbose: bool,
+) -> Option<String> {
+    if !progress_event_is_due(state, name, percent) {
+        return None;
+    }
+    Some(format_progress_message(op, name, total, current, verbose))
+}
+
+fn resolve_confirm_result(result: dialoguer::Result<bool>, interrupted_msg: &str) -> bool {
+    match result {
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::warn!(%error, "{interrupted_msg}");
+            false
+        }
+    }
+}
+
+fn prompt_confirm_on(
+    term: &console::Term,
+    prompt: &str,
+    default: bool,
+    interrupted_msg: &str,
+) -> bool {
+    let _quiesce = crate::cli::modern_ui::quiesce_terminal();
+    resolve_confirm_result(
+        dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
+            .with_prompt(prompt)
+            .default(default)
+            .interact_on(term),
+        interrupted_msg,
+    )
+}
+
+fn resolve_provider_selection(result: dialoguer::Result<usize>, depend: &str) -> Option<i32> {
+    match result {
+        Ok(selection) => i32::try_from(selection).ok(),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                depend = %depend,
+                "Provider selection prompt interrupted; falling back to default provider"
+            );
+            None
+        }
+    }
+}
+
+fn prompt_provider_on(term: &console::Term, depend: &str, providers: &[String]) -> Option<i32> {
+    let _quiesce = crate::cli::modern_ui::quiesce_terminal();
+    resolve_provider_selection(
+        dialoguer::Select::with_theme(&crate::cli::ui::prompt_theme())
+            .with_prompt(format!("Select a provider for {depend}"))
+            .items(providers)
+            .default(0)
+            .interact_on(term),
+        depend,
+    )
+}
+
 fn finish_download_lane(lane: &Mutex<Option<ProgressTask>>) {
     let mut guard = lane
         .lock()
@@ -1237,10 +1315,8 @@ fn setup_alpm_callbacks_in(
             alpm::Question::InstallIgnorepkg(mut q) => {
                 // Pacman installs explicitly requested packages despite
                 // IgnorePkg without prompting; keep that answer, logged.
-                tracing::warn!(
-                    "Installing {} despite IgnorePkg (auto-answered: yes)",
-                    sanitize(q.pkg().name())
-                );
+                let safe_pkg = sanitize(q.pkg().name());
+                tracing::warn!("Installing {safe_pkg} despite IgnorePkg (auto-answered: yes)");
                 q.set_install(true);
             }
             alpm::Question::Replace(q) => {
@@ -1255,18 +1331,13 @@ fn setup_alpm_callbacks_in(
                 let confirmed = if auto_accept {
                     true
                 } else if console::user_attended() {
-                    let _quiesce = crate::cli::modern_ui::quiesce_terminal();
-                    match dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
-                        .with_prompt(format!("Replace {safe_desc} with {safe_newdb}/{safe_newpkg}?"))
-                        .default(true)
-                        .interact()
-                    {
-                        Ok(answer) => answer,
-                        Err(error) => {
-                            tracing::warn!(%error, "Replacement confirmation prompt interrupted; refusing replacement");
-                            false
-                        }
-                    }
+                    let prompt = format!("Replace {safe_desc} with {safe_newdb}/{safe_newpkg}?");
+                    prompt_confirm_on(
+                        &console::Term::stderr(),
+                        &prompt,
+                        true,
+                        "Replacement confirmation prompt interrupted; refusing replacement",
+                    )
                 } else {
                     false
                 };
@@ -1297,20 +1368,15 @@ fn setup_alpm_callbacks_in(
                 let confirmed = if auto_accept {
                     true
                 } else if console::user_attended() {
-                    let _quiesce = crate::cli::modern_ui::quiesce_terminal();
-                    match dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
-                        .with_prompt(format!(
-                            "{safe_pkg1} conflicts with {safe_pkg2} ({safe_reason}). Remove {safe_pkg2}?"
-                        ))
-                        .default(false)
-                        .interact()
-                    {
-                        Ok(answer) => answer,
-                        Err(error) => {
-                            tracing::warn!(%error, "Conflict removal prompt interrupted; refusing removal");
-                            false
-                        }
-                    }
+                    let prompt = format!(
+                        "{safe_pkg1} conflicts with {safe_pkg2} ({safe_reason}). Remove {safe_pkg2}?"
+                    );
+                    prompt_confirm_on(
+                        &console::Term::stderr(),
+                        &prompt,
+                        false,
+                        "Conflict removal prompt interrupted; refusing removal",
+                    )
                 } else {
                     false
                 };
@@ -1339,11 +1405,11 @@ fn setup_alpm_callbacks_in(
                     .map(|package| package.name().to_string())
                     .collect();
                 let safe_packages: Vec<String> = packages.iter().map(|p| sanitize(p)).collect();
+                let joined = safe_packages.join(", ");
                 q.set_skip(false);
                 tracing::error!(
-                    "Refusing to drop unresolvable package(s) {} from the transaction \
-                 (auto-answered: no); the transaction will fail with unsatisfied dependencies",
-                    safe_packages.join(", ")
+                    "Refusing to drop unresolvable package(s) {joined} from the transaction \
+                 (auto-answered: no); the transaction will fail with unsatisfied dependencies"
                 );
                 record_refusal(&|r| r.record_refused_removals(&packages));
             }
@@ -1357,24 +1423,11 @@ fn setup_alpm_callbacks_in(
                 if console::user_attended()
                     && !crate::core::privilege::get_yes_flag()
                     && providers.len() > 1
+                    && let Some(idx) =
+                        prompt_provider_on(&console::Term::stderr(), &depend, &providers)
                 {
-                    let _quiesce = crate::cli::modern_ui::quiesce_terminal();
-                    match dialoguer::Select::with_theme(&crate::cli::ui::prompt_theme())
-                        .with_prompt(format!("Select a provider for {depend}"))
-                        .items(&providers)
-                        .default(0)
-                        .interact()
-                    {
-                        Ok(selection) => {
-                            if let Ok(idx) = i32::try_from(selection) {
-                                q.set_index(idx);
-                                return;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, depend = %depend, "Provider selection prompt interrupted; falling back to default provider");
-                        }
-                    }
+                    q.set_index(idx);
+                    return;
                 }
                 tracing::info!("{}", provider_selection_message(&providers, &depend));
                 q.set_index(0);
@@ -1386,18 +1439,13 @@ fn setup_alpm_callbacks_in(
                     && !crate::core::privilege::get_yes_flag()
                 {
                     let fingerprint = sanitize(q.fingerprint());
-                    let _quiesce = crate::cli::modern_ui::quiesce_terminal();
-                    let confirmed = match dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
-                        .with_prompt(format!("Import PGP key {fingerprint}?"))
-                        .default(false)
-                        .interact()
-                    {
-                        Ok(answer) => answer,
-                        Err(error) => {
-                            tracing::warn!(%error, "PGP key import prompt interrupted; refusing import");
-                            false
-                        }
-                    };
+                    let prompt = format!("Import PGP key {fingerprint}?");
+                    let confirmed = prompt_confirm_on(
+                        &console::Term::stderr(),
+                        &prompt,
+                        false,
+                        "PGP key import prompt interrupted; refusing import",
+                    );
                     q.set_import(confirmed);
                     if !confirmed {
                         record_refusal(&AlpmQuestionRefusals::record_refused_key_import);
@@ -1412,9 +1460,11 @@ fn setup_alpm_callbacks_in(
                 }
             }
             alpm::Question::Corrupted(mut q) => {
+                let safe_path = sanitize(q.filepath());
+                let reason = q.reason();
                 tracing::error!(
-                    filepath = %sanitize(q.filepath()),
-                    reason = ?q.reason(),
+                    filepath = %safe_path,
+                    ?reason,
                     "Corrupted package detected! This may indicate tampering."
                 );
                 q.set_remove(false);
@@ -1436,18 +1486,18 @@ fn setup_alpm_callbacks_in(
         progress_state,
         move |op, name, percent, total, current, state| {
             finish_download_lane(&progress_download_lane);
-            if !progress_event_is_due(state, name, percent) {
-                return;
-            }
-            let message = format_progress_message(
+            if let Some(message) = format_due_progress_message(
+                state,
                 op,
                 name,
+                percent,
                 total,
                 current,
                 crate::cli::modern_ui::is_verbose(),
-            );
-            main_task_clone.set_message(&message);
-            main_task_clone.set_position(transaction_overall_percent(percent, total, current));
+            ) {
+                main_task_clone.set_message(&message);
+                main_task_clone.set_position(transaction_overall_percent(percent, total, current));
+            }
         },
     );
 
@@ -1961,9 +2011,12 @@ fn prepare_alpm_transaction_in<'a>(
                         continue;
                     }
                     validate_sync_database(tx_guard.0, db)?;
-                    if let Some(pkg) = optional_alpm_pkg(db.pkg(target), || {
-                        format!("Failed to look up '{target}' in repository '{}'", db.name())
-                    })? {
+                    if let Some(pkg) = optional_alpm_pkg(
+                        db.pkg(target),
+                        "Failed to look up",
+                        target,
+                        Some(db.name()),
+                    )? {
                         tx_guard.0.trans_add_pkg(pkg).map_err(|error| {
                             anyhow::anyhow!(
                                 "Failed to add {pkg_name} to installation list: {error}"
@@ -2972,9 +3025,12 @@ fn commit_alpm_transaction(
     let no_package_changes = alpm.trans_add().is_empty() && alpm.trans_remove().is_empty();
     let mut reason_changes = false;
     for (name, reason) in reasons {
-        let installed = optional_alpm_pkg(alpm.localdb().pkg(name.as_str()), || {
-            format!("Failed to inspect installed reason for '{name}'")
-        })?;
+        let installed = optional_alpm_pkg(
+            alpm.localdb().pkg(name.as_str()),
+            "Failed to inspect installed reason for",
+            name,
+            None,
+        )?;
         if installed.is_none_or(|package| package.reason() != *reason) {
             reason_changes = true;
             break;
@@ -6585,10 +6641,9 @@ mod tests {
     #[serial_test::serial]
     fn daemon_rust_catalog_enforces_native_database_signature_policy() -> anyhow::Result<()> {
         const NAME: &str = "package_managers::alpm_ops::tests::daemon_rust_catalog_enforces_native_database_signature_policy";
-        if crate::config::Settings::rerun_test_unprivileged(NAME) {
-            return Ok(());
-        }
-        if crate::core::testing::run_isolated_test(NAME) {
+        if crate::config::Settings::rerun_test_unprivileged(NAME)
+            || crate::core::testing::run_isolated_test(NAME)
+        {
             return Ok(());
         }
         let fixture = RepositoryFixture::new()?;
@@ -6625,7 +6680,8 @@ mod tests {
                         "[options]\nGPGDir = {}\nSigLevel = Required DatabaseRequired\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
                         gpgdir.display()
                     ),
-                )?;
+                )
+                .expect("write required pacman.conf");
                 crate::package_managers::pacman_db::invalidate_caches()?;
                 let error = super::validated_search_catalog()
                     .expect_err("unsigned sync DB must be rejected under DatabaseRequired");
@@ -6675,18 +6731,79 @@ mod tests {
 
     #[test]
     fn optional_alpm_pkg_and_progress_message_cover_all_branches() {
-        let ctx = || "lookup context".to_owned();
         assert_eq!(
-            super::optional_alpm_pkg(Ok(7_u8), ctx).expect("ok"),
+            super::optional_alpm_pkg(Ok(7_u8), "lookup", "pkg", None).expect("ok"),
             Some(7)
         );
         assert_eq!(
-            super::optional_alpm_pkg::<u8>(Err(alpm::Error::PkgNotFound), ctx).expect("not found"),
+            super::optional_alpm_pkg::<u8>(Err(alpm::Error::PkgNotFound), "lookup", "pkg", None)
+                .expect("not found"),
             None
         );
-        let err = super::optional_alpm_pkg::<u8>(Err(alpm::Error::WrongArgs), ctx)
-            .expect_err("non-PkgNotFound must propagate");
-        assert!(format!("{err:#}").contains("lookup context"));
+        let err_scoped = super::optional_alpm_pkg::<u8>(
+            Err(alpm::Error::WrongArgs),
+            "Failed to look up",
+            "pkg",
+            Some("core"),
+        )
+        .expect_err("scoped non-PkgNotFound must propagate");
+        assert!(format!("{err_scoped:#}").contains("Failed to look up 'pkg' in 'core'"));
+        let err_local = super::optional_alpm_pkg::<u8>(
+            Err(alpm::Error::WrongArgs),
+            "Failed to inspect",
+            "pkg",
+            None,
+        )
+        .expect_err("unscoped non-PkgNotFound must propagate");
+        assert!(format!("{err_local:#}").contains("Failed to inspect 'pkg'"));
+
+        let mut progress_state = (String::new(), 0_i32);
+        assert_eq!(
+            super::format_due_progress_message(
+                &mut progress_state,
+                alpm::Progress::DowngradeStart,
+                "pkg",
+                0,
+                2,
+                1,
+                false,
+            ),
+            Some("Downgrading (1/2)".to_owned())
+        );
+        assert_eq!(
+            super::format_due_progress_message(
+                &mut progress_state,
+                alpm::Progress::DowngradeStart,
+                "pkg",
+                1,
+                2,
+                1,
+                false,
+            ),
+            None
+        );
+
+        assert!(super::resolve_confirm_result(Ok(true), "unused"));
+        assert!(!super::resolve_confirm_result(Ok(false), "unused"));
+        assert!(!super::prompt_confirm_on(
+            &console::Term::buffered_stderr(),
+            "Replace a with core/b?",
+            true,
+            "prompt interrupted",
+        ));
+        assert_eq!(super::resolve_provider_selection(Ok(1), "virt"), Some(1));
+        assert_eq!(
+            super::resolve_provider_selection(Ok(usize::MAX), "virt"),
+            None
+        );
+        assert_eq!(
+            super::prompt_provider_on(
+                &console::Term::buffered_stderr(),
+                "virt",
+                &["a".to_owned(), "b".to_owned()],
+            ),
+            None
+        );
 
         assert_eq!(
             super::format_progress_message(alpm::Progress::DowngradeStart, "pkg", 2, 1, false),
@@ -6739,6 +6856,15 @@ mod tests {
         std::fs::write(&sig, b"sig").expect("write sig file");
         // ENOTDIR is != NotFound even when running as root.
         assert_eq!(super::cache_file_len(&regular.join("child")), None);
+
+        let mut dry_removed = 0;
+        assert_eq!(
+            super::dry_run_cache_file(&dir.path().join("missing.pkg.tar.zst"), &mut dry_removed),
+            0
+        );
+        assert_eq!(dry_removed, 0);
+        assert_eq!(super::dry_run_cache_file(&regular, &mut dry_removed), 10);
+        assert_eq!(dry_removed, 1);
 
         let mut removed = 0;
         let freed = super::remove_cache_file_and_signature_with(&regular, &mut removed, |_| {

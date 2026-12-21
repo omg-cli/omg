@@ -294,6 +294,18 @@ fn find_php_binary(staging: &Path, channel: &str) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
+fn ensure_staging_link_absent(link: &Path) -> Result<()> {
+    match fs::symlink_metadata(link) {
+        Ok(_) => anyhow::bail!(
+            "Refusing to overwrite unexpected staging path: {}",
+            link.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to inspect staging path: {}", link.display())),
+    }
+}
+
 /// Link the discovered interpreter to `staging/bin/php` so activation and
 /// the smoke test share one stable path.
 fn link_staged_php(staging: &Path, found: &Path) -> Result<PathBuf> {
@@ -308,19 +320,7 @@ fn link_staged_php(staging: &Path, found: &Path) -> Result<PathBuf> {
             bin_dir.display()
         )
     })?;
-    match fs::symlink_metadata(&link) {
-        Ok(_) => {
-            anyhow::bail!(
-                "Refusing to overwrite unexpected staging path: {}",
-                link.display()
-            );
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to inspect staging path: {}", link.display()));
-        }
-    }
+    ensure_staging_link_absent(&link)?;
     let target = pathdiff_relative(&bin_dir, found)?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).with_context(|| {
@@ -1075,6 +1075,10 @@ mod tests {
             )
             .is_err()
         );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, b"x").expect("write file");
+        assert!(ensure_staging_link_absent(&file.join("php")).is_err());
     }
 
     #[cfg(unix)]

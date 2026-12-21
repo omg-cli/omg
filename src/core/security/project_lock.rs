@@ -220,10 +220,14 @@ pub(crate) fn registry_environment_clean(command: &std::process::Command) -> boo
 }
 
 fn implicit_registry_is_public(root: &Path, manager: &str) -> bool {
+    implicit_registry_is_public_with_home(root, manager, std::env::home_dir().as_deref())
+}
+
+fn implicit_registry_is_public_with_home(root: &Path, manager: &str, home: Option<&Path>) -> bool {
     if std::env::vars_os().any(|(key, _)| key.to_str().is_some_and(registry_option)) {
         return false;
     }
-    let Some(home) = std::env::home_dir() else {
+    let Some(home) = home else {
         return false;
     };
     let overrides = [
@@ -261,7 +265,7 @@ fn implicit_registry_is_public(root: &Path, manager: &str) -> bool {
         return false;
     }
     !root.ancestors().any(configured)
-        && !configured(&home)
+        && !configured(home)
         && absent(&home.join(".bunfig.toml"))
         && [
             ".config/pnpm/rc",
@@ -556,6 +560,23 @@ fn parse_pnpm_workspace_globs(root: &Path) -> Result<Option<Vec<WorkspaceGlob>>>
     Ok(Some(globs))
 }
 
+type WorkspaceDirEntry = std::io::Result<(
+    std::ffi::OsString,
+    std::path::PathBuf,
+    std::io::Result<bool>,
+)>;
+
+fn read_workspace_dir_entries(dir: &Path) -> std::io::Result<Vec<WorkspaceDirEntry>> {
+    Ok(std::fs::read_dir(dir)?
+        .map(|entry| {
+            entry.map(|entry| {
+                let is_dir = entry.file_type().map(|ft| ft.is_dir());
+                (entry.file_name(), entry.path(), is_dir)
+            })
+        })
+        .collect())
+}
+
 /// Discover verified local workspace members rooted under `root`, mapping
 /// normalized relative paths (e.g. `packages/shared`) to their declared
 /// `package.json` name. Only members matching declared workspace globs are
@@ -565,8 +586,20 @@ pub(crate) fn discover_local_workspaces_checked(
     root: &Path,
     manager: Option<&str>,
 ) -> (BTreeMap<String, String>, bool) {
+    discover_local_workspaces_with(root, manager, 100_000, read_workspace_dir_entries, |path| {
+        std::fs::canonicalize(path)
+    })
+}
+
+fn discover_local_workspaces_with(
+    root: &Path,
+    manager: Option<&str>,
+    max_entries: usize,
+    read_dir: impl Fn(&Path) -> std::io::Result<Vec<WorkspaceDirEntry>>,
+    canonicalize: impl Fn(&Path) -> std::io::Result<std::path::PathBuf>,
+) -> (BTreeMap<String, String>, bool) {
     let mut members = BTreeMap::new();
-    let canonical_root = match root.canonicalize() {
+    let canonical_root = match canonicalize(root) {
         Ok(path) => path,
         Err(error) => {
             tracing::warn!(%error, root = %root.display(), "Failed to canonicalize workspace root");
@@ -601,10 +634,10 @@ pub(crate) fn discover_local_workspaces_checked(
     }
 
     let mut incomplete = false;
-    let mut pending = vec![canonical_root.clone()];
+    let mut pending = vec![(canonical_root.clone(), String::new())];
     let mut scanned = 0usize;
-    while let Some(dir) = pending.pop() {
-        let entries = match std::fs::read_dir(&dir) {
+    while let Some((dir, parent_rel)) = pending.pop() {
+        let entries = match read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(%error, dir = %dir.display(), "Could not read workspace directory");
@@ -613,7 +646,7 @@ pub(crate) fn discover_local_workspaces_checked(
             }
         };
         for entry in entries {
-            let entry = match entry {
+            let (file_name, child, is_dir) = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::warn!(%error, dir = %dir.display(), "Could not read workspace directory entry");
@@ -622,56 +655,40 @@ pub(crate) fn discover_local_workspaces_checked(
                 }
             };
             scanned += 1;
-            if scanned > 100_000 {
-                tracing::warn!(root = %root.display(), "Workspace discovery exceeded 100,000 entries");
+            if scanned > max_entries {
+                tracing::warn!(root = %root.display(), "Workspace discovery exceeded entry limit");
                 return (BTreeMap::new(), true);
             }
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
+            let is_dir = match is_dir {
+                Ok(is_dir) => is_dir,
                 Err(error) => {
-                    tracing::warn!(%error, path = %entry.path().display(), "Could not read workspace entry type");
+                    tracing::warn!(%error, path = %child.display(), "Could not read workspace entry type");
                     incomplete = true;
                     continue;
                 }
             };
-            if !file_type.is_dir() {
+            if !is_dir {
                 continue;
             }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            let Some(name) = file_name.to_str() else {
                 incomplete = true;
                 continue;
             };
-            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target") {
+            if name.starts_with('.') || matches!(name, "node_modules" | "target") {
                 continue;
             }
-            let child = entry.path();
-            let Ok(canonical_child) = child.canonicalize() else {
+            let Ok(canonical_child) = canonicalize(&child) else {
                 incomplete = true;
                 continue;
             };
-            let Ok(relative) = canonical_child.strip_prefix(&canonical_root) else {
+            if !canonical_child.starts_with(&canonical_root) {
                 continue;
+            }
+            let rel_posix = if parent_rel.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{parent_rel}/{name}")
             };
-            let mut parts = Vec::new();
-            let mut valid_utf8 = true;
-            for component in relative.components() {
-                if let std::path::Component::Normal(part) = component
-                    && let Some(s) = part.to_str()
-                {
-                    parts.push(s);
-                } else {
-                    valid_utf8 = false;
-                    break;
-                }
-            }
-            if !valid_utf8 {
-                incomplete = true;
-                continue;
-            }
-            if parts.is_empty() {
-                continue;
-            }
-            let rel_posix = parts.join("/");
             if is_pruned_by_negation(&rel_posix, &globs) {
                 continue;
             }
@@ -683,7 +700,7 @@ pub(crate) fn discover_local_workspaces_checked(
                                 manifest.get("name").and_then(serde_json::Value::as_str)
                                 && npm::registry_name(pkg_name)
                             {
-                                members.insert(rel_posix, pkg_name.to_owned());
+                                members.insert(rel_posix.clone(), pkg_name.to_owned());
                             }
                         }
                         Err(error) => {
@@ -698,7 +715,7 @@ pub(crate) fn discover_local_workspaces_checked(
                     }
                 }
             }
-            pending.push(canonical_child);
+            pending.push((canonical_child, rel_posix));
         }
     }
     (members, incomplete)
@@ -800,13 +817,18 @@ pub(crate) struct ProjectAudit {
 }
 
 fn select(root: &Path) -> Result<Option<(&'static str, Vec<u8>)>> {
-    if !MANAGERS.iter().any(|name| {
-        lock_names(name).is_some_and(|locks| locks.iter().any(|lock| {
-            !matches!(root.join(lock).symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        }))
-    }) {
-        return Ok(None);
+    let mut fallback = None;
+    for name in MANAGERS {
+        let locks = lock_names(name)
+            .with_context(|| format!("No lockfile mapping configured for manager '{name}'"))?;
+        if let Some(bytes) = metadata(root, locks)? {
+            fallback = Some((name, bytes));
+            break;
+        }
     }
+    let Some((fallback_name, fallback_bytes)) = fallback else {
+        return Ok(None);
+    };
     let declared = metadata(root, &["package.json"])?
         .map(|bytes| parse_unique_json_object(&bytes))
         .transpose()?;
@@ -833,14 +855,7 @@ fn select(root: &Path) -> Result<Option<(&'static str, Vec<u8>)>> {
         // A conflicting lock should disclose missing coverage for the declared manager.
         return Ok(Some((name, bytes.unwrap_or_default())));
     }
-    for name in MANAGERS {
-        let locks = lock_names(name)
-            .with_context(|| format!("No lockfile mapping configured for manager '{name}'"))?;
-        if let Some(bytes) = metadata(root, locks)? {
-            return Ok(Some((name, bytes)));
-        }
-    }
-    Ok(None)
+    Ok(Some((fallback_name, fallback_bytes)))
 }
 
 pub(crate) async fn audit_project(
@@ -887,11 +902,8 @@ pub(crate) async fn assess_inventory(
                 assessments
             }
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    package_count = packages.len(),
-                    "Project advisory query unavailable; marking audit incomplete"
-                );
+                let package_count = packages.len();
+                tracing::warn!(%error, package_count, "Project advisory query unavailable; marking audit incomplete");
                 incomplete = true;
                 packages
                     .into_iter()
@@ -1380,5 +1392,100 @@ mod tests {
         let (unknown_pkgs, unknown_inc) = inventory(inv_dir.path(), "unknown", b"", true).unwrap();
         assert!(unknown_pkgs.is_empty());
         assert!(unknown_inc);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn covers_home_none_appdata_and_workspace_discovery_fault_seams() {
+        let clean_root = tempfile::tempdir().unwrap();
+        let clean_home = tempfile::tempdir().unwrap();
+        let appdata = tempfile::tempdir().unwrap();
+        assert!(!implicit_registry_is_public_with_home(
+            clean_root.path(),
+            "npm",
+            None
+        ));
+        temp_env::with_vars(
+            [
+                ("APPDATA", Some(appdata.path().as_os_str())),
+                ("LOCALAPPDATA", Some(appdata.path().as_os_str())),
+            ],
+            || {
+                let _ = implicit_registry_is_public_with_home(
+                    clean_root.path(),
+                    "npm",
+                    Some(clean_home.path()),
+                );
+            },
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            br#"{"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+
+        let (_, inc) = discover_local_workspaces_with(
+            root.path(),
+            Some("npm"),
+            100,
+            |_| Err(std::io::Error::other("read_dir fail")),
+            |path| std::fs::canonicalize(path),
+        );
+        assert!(inc);
+
+        let root_path = root.path().to_path_buf();
+        let canon_root = root.path().canonicalize().unwrap();
+        let (_, inc) = discover_local_workspaces_with(
+            root.path(),
+            Some("npm"),
+            100,
+            |_| {
+                Ok(vec![
+                    Err(std::io::Error::other("entry fail")),
+                    Ok((
+                        std::ffi::OsString::from("bad_ft"),
+                        root_path.join("bad_ft"),
+                        Err(std::io::Error::other("ft fail")),
+                    )),
+                    Ok((
+                        std::ffi::OsString::from("bad_canon"),
+                        root_path.join("bad_canon"),
+                        Ok(true),
+                    )),
+                    Ok((
+                        std::ffi::OsString::from("escaped"),
+                        root_path.join("escaped"),
+                        Ok(true),
+                    )),
+                ])
+            },
+            |path| {
+                if path == root_path {
+                    Ok(canon_root.clone())
+                } else if path.ends_with("escaped") {
+                    Ok(std::path::PathBuf::from("/outside"))
+                } else {
+                    Err(std::io::Error::other("canon fail"))
+                }
+            },
+        );
+        assert!(inc);
+
+        let (_, inc) = discover_local_workspaces_with(
+            root.path(),
+            Some("npm"),
+            0,
+            |_| {
+                Ok(vec![Ok((
+                    std::ffi::OsString::from("a"),
+                    root_path.join("a"),
+                    Ok(false),
+                ))])
+            },
+            |path| std::fs::canonicalize(path),
+        );
+        assert!(inc);
     }
 }

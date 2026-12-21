@@ -82,22 +82,20 @@ enum DepDemand<'a> {
 
 impl<'a> DepDemand<'a> {
     fn record(&mut self, owner: &'a str, dep: &'a alpm::Dep) {
-        if matches!(self, Self::AnyMultiple) {
+        let Self::Entries {
+            unconditional_owner,
+            constrained,
+        } = self
+        else {
             return;
-        }
+        };
         if matches!(dep.depmodver(), alpm::DepModVer::Any) {
-            if let Self::Entries {
-                unconditional_owner,
-                ..
-            } = self
-            {
-                match *unconditional_owner {
-                    None => *unconditional_owner = Some(owner),
-                    Some(prev) if prev != owner => *self = Self::AnyMultiple,
-                    Some(_) => {}
-                }
+            match *unconditional_owner {
+                None => *unconditional_owner = Some(owner),
+                Some(prev) if prev != owner => *self = Self::AnyMultiple,
+                Some(_) => {}
             }
-        } else if let Self::Entries { constrained, .. } = self {
+        } else {
             constrained.push((owner, dep));
         }
     }

@@ -396,6 +396,48 @@ mod tests {
         run_at(err_sock, true).await?;
         err_task.await?;
 
+        // 6. Ping ok, Status with orphans > 0 and updates == 0
+        let ok_sock = dir.path().join("ok.sock");
+        let ok_listener = UnixListener::bind(&ok_sock)?;
+        let ok_task = tokio::spawn(async move {
+            let (stream, _) = ok_listener.accept().await.expect("accept");
+            let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+            for reply in [
+                Response::Success {
+                    id: 1,
+                    result: ResponseResult::Ping("pong".into()),
+                },
+                Response::Error {
+                    id: 0,
+                    code: -1,
+                    message: "skip metrics".into(),
+                },
+                Response::Success {
+                    id: 0,
+                    result: ResponseResult::Status(crate::daemon::protocol::StatusResult {
+                        total_packages: 10,
+                        explicit_packages: 5,
+                        orphan_packages: 2,
+                        updates_available: 0,
+                        security_vulnerabilities: 0,
+                        vulnerabilities_scanned: true,
+                        security_unknown_packages: Some(0),
+                        runtime_versions: Vec::new(),
+                    }),
+                },
+            ] {
+                let req_bytes = framed.next().await.expect("frame").expect("bytes");
+                let (_, payload) = split_frame(&req_bytes).expect("split");
+                let _req: Request = bitcode::deserialize(payload).expect("decode");
+                framed
+                    .send(encode_frame(&reply).expect("encode").into())
+                    .await
+                    .expect("send");
+            }
+        });
+        run_at(ok_sock, true).await?;
+        ok_task.await?;
+
         Ok(())
     }
 }

@@ -219,6 +219,40 @@ fn should_search_aur(query: &str, backend: Backend, no_aur: bool) -> Result<bool
     Ok(include)
 }
 
+fn warn_aur_search_unavailable(json: bool) {
+    if !json && crate::cli::modern_ui::output_mode() != crate::cli::modern_ui::OutputMode::Quiet {
+        eprintln!("AUR search unavailable. Showing official repository matches.");
+    }
+}
+
+async fn run_async_picker(
+    entries: Vec<(String, String)>,
+    pick: impl FnOnce(&[(String, String)]) -> Result<Option<String>> + Send + 'static,
+) -> Result<Option<String>> {
+    tokio::task::spawn_blocking(move || pick(&entries))
+        .await
+        .context("Package selection prompt task failed")?
+}
+
+#[cfg(unix)]
+fn show_picked_package_details(
+    name: &str,
+    sync_lookup: impl FnOnce(&str) -> Result<bool>,
+    async_fallback: impl FnOnce(String) -> Result<()>,
+) {
+    let details = match sync_lookup(name) {
+        Ok(true) => Ok(()),
+        Ok(false) => async_fallback(name.to_owned()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = details {
+        eprintln!(
+            "Failed to show package details: {}",
+            style::sanitize_terminal_diagnostic(&format!("{error:#}"))
+        );
+    }
+}
+
 async fn search_internal(
     query: &str,
     detailed: bool,
@@ -251,11 +285,7 @@ async fn search_internal(
     let aur_packages = match aur_result {
         Ok(packages) => packages,
         Err(error) if !display_packages.is_empty() => {
-            if !json
-                && crate::cli::modern_ui::output_mode() != crate::cli::modern_ui::OutputMode::Quiet
-            {
-                eprintln!("AUR search unavailable. Showing official repository matches.");
-            }
+            warn_aur_search_unavailable(json);
             tracing::debug!(%error, "AUR search failed");
             Vec::new()
         }
@@ -300,10 +330,7 @@ async fn search_internal(
     if should_offer_picker(json) {
         // The picker performs blocking TTY reads; keep it off the async
         // executor the same way the install suggestion picker does.
-        let entries = picker_entries(&display_packages);
-        let picked = tokio::task::spawn_blocking(move || pick_package(&entries))
-            .await
-            .context("Package selection prompt task failed")??;
+        let picked = run_async_picker(picker_entries(&display_packages), pick_package).await?;
         if let Some(name) = picked {
             super::info_with_json(&name, false).await?;
         }
@@ -523,20 +550,12 @@ fn search_sync_official_only(query: &str, limit: usize, backend: Backend) -> Res
         if should_offer_picker(false) {
             let entries = picker_entries(&packages);
             if let Some(name) = pick_package(&entries)? {
-                let details = match super::info_sync(&name) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => crate::cli::tea::run_blocking_future(async move {
-                        super::info_after_fast_miss(&name).await
+                show_picked_package_details(&name, super::info_sync, |target| {
+                    crate::cli::tea::run_blocking_future(async move {
+                        super::info_after_fast_miss(&target).await
                     })
-                    .and_then(std::convert::identity),
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = details {
-                    eprintln!(
-                        "Failed to show package details: {}",
-                        style::sanitize_terminal_diagnostic(&format!("{error:#}"))
-                    );
-                }
+                    .and_then(std::convert::identity)
+                });
             }
         }
         Ok(true)
@@ -842,6 +861,50 @@ mod tests {
         write_search_results(&mut output, "app", &rows, 5)?;
         assert!(String::from_utf8(output)?.contains("(+3 more packages...)"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_helpers_cover_aur_warning_picker_details_and_write_errors() {
+        struct FailAfter(usize);
+        impl std::io::Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::other("broken pipe"));
+                }
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        warn_aur_search_unavailable(false);
+        warn_aur_search_unavailable(true);
+
+        let picked = run_async_picker(vec![("git".into(), "git 1".into())], |_| {
+            Ok(Some("git".into()))
+        })
+        .await
+        .expect("picker task ok");
+        assert_eq!(picked.as_deref(), Some("git"));
+        assert!(
+            run_async_picker(Vec::new(), |_| Err(anyhow::anyhow!("tty err")))
+                .await
+                .is_err()
+        );
+
+        assert!(write_search_results(FailAfter(0), "app", &[display("app")], 5).is_err());
+        assert!(write_search_results(FailAfter(2), "app", &[display("app")], 5).is_err());
+        write_search_results(FailAfter(100), "app", &[display("app")], 5).expect("writer flush");
+
+        #[cfg(unix)]
+        {
+            show_picked_package_details("git", |_| Ok(true), |_| Ok(()));
+            show_picked_package_details("git", |_| Ok(false), |_| Ok(()));
+            show_picked_package_details("git", |_| Ok(false), |_| Err(anyhow::anyhow!("miss")));
+            show_picked_package_details("git", |_| Err(anyhow::anyhow!("sync err")), |_| Ok(()));
+        }
     }
 
     #[test]

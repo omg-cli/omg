@@ -317,6 +317,7 @@ pub(super) fn root_controlled_elevation_path(
     }
     let mut prefix = PathBuf::new();
     let mut components = candidate.components().peekable();
+    let mut valid = false;
     while let Some(component) = components.next() {
         if !matches!(component, Component::RootDir | Component::Normal(_)) {
             return false;
@@ -329,15 +330,16 @@ pub(super) fn root_controlled_elevation_path(
             return false;
         }
         if components.peek().is_none() {
-            return entry.is_file
+            valid = entry.is_file
                 && entry.mode & 0o111 != 0
                 && (entry.device, entry.inode) == running_identity;
+            break;
         }
         if !entry.is_directory {
             return false;
         }
     }
-    false
+    valid
 }
 
 /// Root-controlled Linux installations can re-exec directly in containers that
@@ -454,24 +456,30 @@ pub(super) fn validate_native_maintenance(program: &str, args: &[&str]) -> anyho
 /// Dev/test mode bails without touching sudo. A password requirement in a
 /// non-interactive session, or a nonzero child status, is returned as an error.
 pub async fn run_privileged_program(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    // Detect dev/test mode — identical contract to run_self_sudo.
-    reject_privileged_program_in_dev_mode(
+    run_privileged_program_with(
         crate::core::paths::test_mode() || std::env::var("CARGO_PRIMARY_PACKAGE").is_ok(),
         program,
         args,
-    )?;
-
-    validate_native_maintenance(program, args)?;
-    let program_path = root_controlled_program_path(program)?;
-    let sudo_program = root_controlled_program_path("sudo")?;
-    run_privileged_program_in(
-        &sudo_program,
-        program,
-        &program_path,
-        args,
+        root_controlled_program_path,
         console::user_attended(),
     )
     .await
+}
+
+async fn run_privileged_program_with(
+    dev_mode: bool,
+    program: &str,
+    args: &[&str],
+    resolve: impl Fn(&str) -> anyhow::Result<PathBuf>,
+    attended: bool,
+) -> anyhow::Result<()> {
+    // Detect dev/test mode — identical contract to run_self_sudo.
+    reject_privileged_program_in_dev_mode(dev_mode, program, args)?;
+
+    validate_native_maintenance(program, args)?;
+    let program_path = resolve(program)?;
+    let sudo_program = resolve("sudo")?;
+    run_privileged_program_in(&sudo_program, program, &program_path, args, attended).await
 }
 
 pub(super) async fn run_privileged_program_in(
@@ -559,6 +567,14 @@ pub(super) async fn run_privileged_program_in(
             "failed"
         },
     );
+    combine_privileged_program_result(program, status, audit_result)
+}
+
+fn combine_privileged_program_result(
+    program: &str,
+    status: std::io::Result<std::process::ExitStatus>,
+    audit_result: anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let command_result = match status {
         Ok(exit) if exit.success() => Ok(()),
         Ok(exit) => Err(describe_program_failure(program, exit)),
@@ -889,8 +905,7 @@ pub(super) fn check_privileged_child_status(
 /// and the caller continues with the rest of the flow (listing updates,
 /// building AUR packages, recording history, printing summaries).
 pub async fn run_privileged_child(args: &[&str]) -> anyhow::Result<()> {
-    let status = sudo_payload_status(args).await?;
-    check_privileged_child_status(status)
+    check_privileged_child_status(sudo_payload_status(args).await?)
 }
 
 /// Re-enter OMG so its root owner resolves, reviews and replays the DNF plan.
@@ -902,4 +917,80 @@ pub(crate) async fn run_privileged_dnf(args: &[String]) -> anyhow::Result<()> {
     payload.extend(args.iter().map(String::as_str));
     payload.push(FLOW_PARENT_RECORDS);
     run_privileged_child(&payload).await
+}
+
+#[cfg(all(test, unix))]
+mod elevation_coverage_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_privileged_program_with_and_combine_result_cover_error_branches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_sudo = dir.path().join("fake-sudo");
+        std::fs::write(&fake_sudo, "#!/bin/sh\nexit 1\n").expect("write fake sudo");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake sudo");
+        }
+        let fake_prog = dir.path().join("fake-apt");
+        let err = run_privileged_program_with(
+            false,
+            "apt-get",
+            &["update"],
+            |name| {
+                if name == "sudo" {
+                    Ok(fake_sudo.clone())
+                } else {
+                    Ok(fake_prog.clone())
+                }
+            },
+            false,
+        )
+        .await
+        .expect_err("unattended failing preflight must error");
+        assert!(err.to_string().contains("no interactive terminal"));
+
+        let ok_status = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .status()
+            .expect("ok status");
+        let err_status = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 2"])
+            .status()
+            .expect("err status");
+
+        combine_privileged_program_result("apt-get", Ok(ok_status), Ok(())).expect("ok");
+        assert!(
+            combine_privileged_program_result(
+                "apt-get",
+                Ok(ok_status),
+                Err(anyhow::anyhow!("audit fail")),
+            )
+            .expect_err("audit failure on ok cmd")
+            .to_string()
+            .contains("audit persistence failed")
+        );
+        assert!(
+            combine_privileged_program_result(
+                "apt-get",
+                Ok(err_status),
+                Err(anyhow::anyhow!("audit fail")),
+            )
+            .expect_err("both cmd and audit failure")
+            .to_string()
+            .contains("audit persistence also failed")
+        );
+        assert!(
+            combine_privileged_program_result(
+                "apt-get",
+                Err(std::io::Error::other("spawn boom")),
+                Ok(()),
+            )
+            .expect_err("spawn error")
+            .to_string()
+            .contains("Failed to run apt-get under sudo")
+        );
+    }
 }

@@ -581,10 +581,10 @@ fn path_status(
         } else {
             cwd.join(entry)
         };
-        let Ok(mut matches) = which::which_in_global("omg", Some(directory.as_os_str())) else {
-            continue;
-        };
-        let Some(found) = matches.next() else {
+        let Some(found) = which::which_in_global("omg", Some(directory.as_os_str()))
+            .ok()
+            .and_then(|mut matches| matches.next())
+        else {
             continue;
         };
         // `which` decides executability from mode bits alone, so a directory
@@ -851,5 +851,17 @@ mod coverage_tests {
         );
 
         let _ = check_daemon().await;
+    }
+
+    #[test]
+    fn path_status_skips_directory_named_omg_in_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("omg")).expect("create omg dir");
+        let running = dir.path().join("running-omg");
+        std::fs::write(&running, b"bin").expect("write running bin");
+        assert_eq!(
+            path_status(dir.path().as_os_str(), dir.path(), &running),
+            PathStatus::Missing
+        );
     }
 }

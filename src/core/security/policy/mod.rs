@@ -228,15 +228,21 @@ fn decode_inherited_policy(argument: &str) -> anyhow::Result<SecurityPolicy> {
     Ok(policy)
 }
 
+fn inherit_policy_into(
+    slot: &std::sync::OnceLock<SecurityPolicy>,
+    argument: &str,
+) -> anyhow::Result<()> {
+    let policy = decode_inherited_policy(argument)?;
+    slot.set(policy)
+        .map_err(|_| anyhow::anyhow!("Duplicate inherited policy"))
+}
+
 pub fn inherit_policy(argument: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::core::privilege::is_root(),
         "Only an elevated child can inherit policy"
     );
-    let policy = decode_inherited_policy(argument)?;
-    INHERITED_POLICY
-        .set(policy)
-        .map_err(|_| anyhow::anyhow!("Duplicate inherited policy"))
+    inherit_policy_into(&INHERITED_POLICY, argument)
 }
 
 /// Authenticate the elevation handoff. The argv payload is forgeable: anyone
@@ -259,8 +265,8 @@ fn validate_inherited_policy(policy: &SecurityPolicy) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn explicit_policy_exists() -> bool {
-    if INHERITED_POLICY.get().is_some() {
+fn explicit_policy_exists_with(slot: &std::sync::OnceLock<SecurityPolicy>) -> bool {
+    if slot.get().is_some() {
         return true;
     }
     // Use symlink_metadata so dangling symlinks or inaccessible entries fail
@@ -269,6 +275,10 @@ pub fn explicit_policy_exists() -> bool {
         fs::symlink_metadata(paths::config_dir().join("policy.toml")),
         Err(error) if error.kind() == io::ErrorKind::NotFound
     )
+}
+
+pub fn explicit_policy_exists() -> bool {
+    explicit_policy_exists_with(&INHERITED_POLICY)
 }
 
 pub fn policy_handoff() -> anyhow::Result<Option<String>> {
@@ -332,7 +342,11 @@ impl SecurityPolicy {
     /// Load from default location (~/.config/omg/policy.toml).
     /// A missing file uses the built-in default; a corrupt or unreadable file fails closed.
     pub fn load_default() -> Result<Self, PolicyError> {
-        if let Some(policy) = INHERITED_POLICY.get() {
+        Self::load_default_with(&INHERITED_POLICY)
+    }
+
+    fn load_default_with(slot: &std::sync::OnceLock<Self>) -> Result<Self, PolicyError> {
+        if let Some(policy) = slot.get() {
             return Ok(policy.clone());
         }
         Self::load_optional(paths::config_dir().join("policy.toml"))
@@ -565,16 +579,24 @@ mod mod_coverage_tests {
         assert!(decode_inherited_policy("wrong-prefix").is_err());
         let oversized = format!("{POLICY_MARKER}{}", "a".repeat(65537));
         assert!(decode_inherited_policy(&oversized).is_err());
+        assert!(inherit_policy("wrong-prefix").is_err());
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        temp_env::with_var("OMG_CONFIG_DIR", Some(dir.path()), || {
-            let policy = SecurityPolicy::default();
-            let encoded = format!(
-                "{POLICY_MARKER}{}",
-                hex::encode(serde_json::to_vec(&policy).expect("json"))
-            );
-            let decoded = decode_inherited_policy(&encoded).expect("matching default policy");
-            assert_eq!(decoded, policy);
-        });
+        let trusted = SecurityPolicy::load_optional(paths::config_dir().join("policy.toml"))
+            .expect("trusted policy");
+        let encoded = format!(
+            "{POLICY_MARKER}{}",
+            hex::encode(serde_json::to_vec(&trusted).expect("json"))
+        );
+        let decoded = decode_inherited_policy(&encoded).expect("matching trusted policy");
+        assert_eq!(decoded, trusted);
+
+        let slot = std::sync::OnceLock::new();
+        inherit_policy_into(&slot, &encoded).expect("first inherit succeeds");
+        assert!(inherit_policy_into(&slot, &encoded).is_err());
+        assert!(explicit_policy_exists_with(&slot));
+        assert_eq!(
+            SecurityPolicy::load_default_with(&slot).expect("load inherited"),
+            trusted
+        );
     }
 }

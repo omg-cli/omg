@@ -845,7 +845,8 @@ mod tests {
             &owner.path().join("tools"),
             source,
             &crate::runtimes::security::RuntimeSecurity::fixture(),
-        )?;
+        )
+        .expect("reviewed Go tool install");
         capability.verify(&stage)?;
         assert!(data.join("MATERIALIZED").is_dir());
         Ok(())

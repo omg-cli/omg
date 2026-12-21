@@ -5294,5 +5294,36 @@ mod required_signer_tests {
             .expect("local unsigned provenance should classify without error");
         assert!(!result.verified);
         let _ = server.await;
+
+        // Exercise try_exists Err(ENOTDIR) when provenance path parent is a regular file.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local rekor stub 2");
+        let addr2 = listener2.local_addr().expect("stub addr 2");
+        let server2 = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = listener2.accept().await.expect("accept stub 2");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                .await;
+        });
+        let verifier2 = super::SlsaVerifier {
+            client: reqwest::Client::new(),
+            rekor_url: format!("http://{addr2}"),
+        };
+        let bad_prov = small.join("child.intoto.jsonl");
+        let prov_err = verifier2
+            .verify_provenance(
+                &small,
+                Some(&bad_prov),
+                "signer@example.invalid",
+                "https://issuer.example.invalid",
+            )
+            .await
+            .expect_err("ENOTDIR on provenance path must return Read error");
+        assert!(matches!(prov_err, super::SlsaError::Read { .. }));
+        let _ = server2.await;
     }
 }

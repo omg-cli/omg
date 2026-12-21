@@ -108,15 +108,34 @@ pub(super) fn is_registry_selector(selector: &str) -> bool {
         })
 }
 
-fn supported_manager(manager: &str) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupportedManager {
+    Pnpm,
+    Yarn,
+    Bun,
+}
+
+impl SupportedManager {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
+        }
+    }
+}
+
+fn supported_manager(manager: &str) -> Option<SupportedManager> {
     match super::normalize_js_manager(OsStr::new(manager))? {
-        manager @ ("pnpm" | "yarn" | "bun") => Some(manager),
+        "pnpm" => Some(SupportedManager::Pnpm),
+        "yarn" => Some(SupportedManager::Yarn),
+        "bun" => Some(SupportedManager::Bun),
         _ => None,
     }
 }
 
 pub(super) fn is_scoped_operation(manager: &str, args: &[String]) -> bool {
-    let Some(manager) = supported_manager(manager) else {
+    let Some(manager) = supported_manager(manager).map(SupportedManager::as_str) else {
         return false;
     };
     let Some(first) = args.first() else {
@@ -325,9 +344,26 @@ pub(super) fn execute(
     working_dir: &Path,
     verify_runtime: impl Fn() -> Result<()>,
 ) -> Result<bool> {
-    let Some(manager) = supported_manager(manager) else {
+    execute_with_scanner(
+        manager,
+        command,
+        working_dir,
+        verify_runtime,
+        &VulnerabilityScanner::new(),
+    )
+}
+
+fn execute_with_scanner(
+    manager: &str,
+    command: &Command,
+    working_dir: &Path,
+    verify_runtime: impl Fn() -> Result<()>,
+    scanner: &dyn crate::core::security::vulnerability::VulnerabilitySource,
+) -> Result<bool> {
+    let Some(supported) = supported_manager(manager) else {
         return Ok(false);
     };
+    let manager = supported.as_str();
     let args = command
         .get_args()
         .map(|arg| {
@@ -383,11 +419,10 @@ pub(super) fn execute(
         !executable.0.starts_with(&canonical_root),
         "Refusing to execute a package manager binary located inside the project directory"
     );
-    let plan_for = || match manager {
-        "pnpm" => pnpm::plan(&args, root),
-        "yarn" => yarn::plan(&args, root),
-        "bun" => bun::plan(&args, root),
-        _ => unreachable!(),
+    let plan_for = || match supported {
+        SupportedManager::Pnpm => pnpm::plan(&args, root),
+        SupportedManager::Yarn => yarn::plan(&args, root),
+        SupportedManager::Bun => bun::plan(&args, root),
     };
     let plan = plan_for()?;
     let clean_env = project_lock::registry_environment_clean(command);
@@ -437,12 +472,7 @@ pub(super) fn execute(
                     manager,
                     &digest,
                 ))?;
-                let review = package_review::review(
-                    &inventory,
-                    &context,
-                    &[],
-                    &VulnerabilityScanner::new(),
-                )?;
+                let review = package_review::review(&inventory, &context, &[], scanner)?;
                 ensure!(
                     review
                         .assessments()
@@ -637,6 +667,22 @@ fn snapshot(root: &Path, locks: &[&str]) -> Result<(Vec<u8>, String)> {
     Ok((lock, hex::encode(hash.finalize())))
 }
 
+fn has_regular_manifest(directory: &Path) -> Result<bool> {
+    let manifest = directory.join("package.json");
+    match std::fs::symlink_metadata(&manifest) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "Workspace manifest {} must be a regular file",
+                manifest.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn workspace_manifests(root: &Path) -> Result<Vec<PathBuf>> {
     let has_workspaces = project_lock::metadata(root, &["package.json"])?
         .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes))
@@ -649,20 +695,8 @@ fn workspace_manifests(root: &Path) -> Result<Vec<PathBuf>> {
     let mut parents = Vec::new();
     let mut scanned = 0;
     while let Some(path) = pending.pop() {
-        if path != root {
-            let manifest = path.join("package.json");
-            match std::fs::symlink_metadata(&manifest) {
-                Ok(meta) => {
-                    ensure!(
-                        meta.is_file(),
-                        "Workspace manifest {} must be a regular file",
-                        manifest.display()
-                    );
-                    parents.push(path.clone());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+        if path != root && has_regular_manifest(&path)? {
+            parents.push(path.clone());
         }
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
@@ -687,6 +721,48 @@ fn workspace_manifests(root: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    struct CleanScanner;
+
+    #[cfg(unix)]
+    impl crate::core::security::vulnerability::VulnerabilitySource for CleanScanner {
+        fn assess_packages<'a>(
+            &'a self,
+            packages: &'a [crate::package_managers::types::SecurityPackage],
+            _: crate::core::security::vulnerability::AssessmentUse,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            Vec<crate::core::security::vulnerability::PackageAssessment>,
+                            crate::core::security::vulnerability::VulnerabilityError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(packages
+                    .iter()
+                    .cloned()
+                    .map(
+                        |package| crate::core::security::vulnerability::PackageAssessment {
+                            package,
+                            coverage:
+                                crate::core::security::vulnerability::PackageCoverage::Assessed {
+                                    provenance:
+                                        crate::core::security::scan::AdvisoryProvenance::Osv {
+                                            ecosystem: "npm".into(),
+                                        },
+                                },
+                            findings: Vec::new(),
+                        },
+                    )
+                    .collect())
+            })
+        }
+    }
 
     #[test]
     fn refusal_after_resolution_keeps_activation_from_running() {
@@ -728,6 +804,26 @@ mod tests {
         )
         .expect("approved plan");
         assert_eq!(invoked, ["resolve", "activate"]);
+
+        // Frozen plan (resolve = None) runs only activate.
+        invoked.clear();
+        let frozen_plan = Plan {
+            resolve: None,
+            activate: Some(phase("activate")),
+            staging: None,
+        };
+        run_plan(
+            &frozen_plan,
+            None,
+            |_, _| Ok(()),
+            |phase| {
+                invoked.push(phase.args[0].clone());
+                Ok(())
+            },
+            || Ok("approved".into()),
+        )
+        .expect("frozen plan");
+        assert_eq!(invoked, ["activate"]);
     }
 
     #[test]
@@ -1074,11 +1170,18 @@ mod tests {
         std::os::unix::fs::symlink(bdir.join("target"), bdir.join("package.json"))
             .expect("symlink");
         std::fs::create_dir_all(bdir.join("bun.lock/nested")).expect("dir at lock");
-        drop(backup);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || drop(backup));
         assert_eq!(
             std::fs::read(bdir.join("package.json")).expect("restored"),
             b"{\"name\":\"orig\"}"
         );
+
+        // Exercise has_regular_manifest ENOTDIR error branch even under UID 0.
+        assert!(has_regular_manifest(&fail_bin).is_err());
 
         // Exercise workspace_manifests symlink rejection and snapshot() with workspaces.
         let ws_root = sandbox.path().join("ws-snap");
@@ -1176,7 +1279,7 @@ mod tests {
                     assert!(execute(mgr, &cmd, proj, || Ok(())).expect("execute ok"));
                 }
 
-                // Non-empty inventory enters package_review::review (fails closed offline).
+                // Non-empty inventory enters package_review::review and provenance check.
                 std::fs::write(
                     pnpm_proj.join("pnpm-lock.yaml"),
                     b"lockfileVersion: '9.0'\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZNrsQ+LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvSg==}\n",
@@ -1184,7 +1287,10 @@ mod tests {
                 .expect("non-empty pnpm lock");
                 let mut review_cmd = Command::new("pnpm");
                 review_cmd.arg("install").current_dir(&pnpm_proj);
-                assert!(execute("pnpm", &review_cmd, &pnpm_proj, || Ok(())).is_err());
+                assert!(
+                    execute_with_scanner("pnpm", &review_cmd, &pnpm_proj, || Ok(()), &CleanScanner)
+                        .expect("reviewed pnpm execute ok")
+                );
             },
         );
     }

@@ -3274,4 +3274,25 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn resolve_version_returns_upstream_error_when_no_local_match_exists() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let dead_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_millis(50))
+            .timeout(std::time::Duration::from_millis(100))
+            .resolve(
+                "nodejs.org",
+                std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            )
+            .build()?;
+        let manager = NodeManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: Box::leak(Box::new(dead_client)),
+        };
+        assert!(manager.resolve_requested_version("22").await.is_err());
+        Ok(())
+    }
 }

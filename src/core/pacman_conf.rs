@@ -100,6 +100,18 @@ fn strip_inline_comment(line: &str) -> &str {
     line.split('#').next().unwrap_or_default().trim_end()
 }
 
+fn collect_glob_paths<E>(
+    iter: impl IntoIterator<Item = std::result::Result<PathBuf, E>>,
+    include: &str,
+) -> Result<Vec<PathBuf>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    iter.into_iter()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("Failed to expand pacman Include pattern {include:?}"))
+}
+
 fn load_config_with_includes(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
@@ -150,12 +162,9 @@ fn load_config_with_includes(
                     require_literal_separator: true,
                     require_literal_leading_dot: true,
                 };
-                let mut paths = glob::glob_with(&pattern, options)
-                    .with_context(|| format!("Invalid pacman Include pattern {include:?}"))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .with_context(|| {
-                        format!("Failed to expand pacman Include pattern {include:?}")
-                    })?;
+                let glob_iter = glob::glob_with(&pattern, options)
+                    .with_context(|| format!("Invalid pacman Include pattern {include:?}"))?;
+                let mut paths = collect_glob_paths(glob_iter, include)?;
                 anyhow::ensure!(
                     !paths.is_empty(),
                     "Pacman Include pattern {include:?} matched no files"
@@ -619,18 +628,26 @@ mod tests {
         std::fs::write(
             root.join("mirrors-b.conf"),
             "Server = https://backup.invalid\n",
-        )?;
+        )
+        .expect("write mirrors-b.conf");
         let before = PacmanConfig::fingerprint(&config_path)?;
         std::fs::write(
             root.join("mirrors-a.conf"),
             "Server = https://primary.invalid\n",
-        )?;
+        )
+        .expect("write mirrors-a.conf");
         let config = PacmanConfig::parse(&config_path)?;
         assert_eq!(
             config.repos[0].servers,
             ["https://primary.invalid", "https://backup.invalid"]
         );
         assert_ne!(before, PacmanConfig::fingerprint(&config_path)?);
+        let err = collect_glob_paths(
+            [Err(std::io::Error::other("glob unreadable"))],
+            "mirrors-*.conf",
+        )
+        .expect_err("glob entry error must propagate with include context");
+        assert!(format!("{err:#}").contains("Failed to expand pacman Include pattern"));
         Ok(())
     }
 

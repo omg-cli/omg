@@ -503,12 +503,7 @@ impl HistoryManager {
         if scan_offset < metadata.len() {
             archive
                 .seek(std::io::SeekFrom::Start(scan_offset))
-                .with_context(|| {
-                    format!(
-                        "Failed to seek history archive at {}",
-                        archive_path.display()
-                    )
-                })?;
+                .context("Failed to seek history archive")?;
             for transaction in
                 serde_json::Deserializer::from_reader(std::io::BufReader::new(&archive))
                     .into_iter::<Transaction>()
@@ -680,6 +675,9 @@ mod tests {
             fs::write(history.archive_marker_path(), invalid)?;
             assert_eq!(history.read_archive_marker(), None);
         }
+        fs::remove_file(history.archive_marker_path())?;
+        fs::create_dir(history.archive_marker_path())?;
+        assert!(history.write_archive_marker(7).is_err());
         Ok(())
     }
 
@@ -1309,7 +1307,8 @@ mod tests {
                     fs::write(
                         &audit_path,
                         format!("{op}:{}:{outcome}\n", targets.join(",")),
-                    )?;
+                    )
+                    .expect("write audit fixture");
                     Ok(())
                 },
             )

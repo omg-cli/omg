@@ -27,8 +27,8 @@ pub use system::record_operation;
 
 use storage::{
     DEFAULT_AUDIT_ARCHIVES, DEFAULT_MAX_AUDIT_BYTES, bounded_audit_field, ensure_trailing_newline,
-    get_last_hash, open_append_file, open_lock_file, open_read_file, read_all_entries,
-    rotated_path, tracing_safe_audit_text, with_audit_read_lock,
+    get_last_hash, open_append_file, open_err, open_lock_file, open_read_file, read_all_entries,
+    rotated_path, tracing_safe_audit_text, unlock_err, with_audit_read_lock, write_err,
 };
 
 #[cfg(test)]
@@ -356,10 +356,7 @@ impl AuditLogger {
             )
             .map(Some),
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(AuditError::Open {
-                path: log_path.display().to_string(),
-                source,
-            }),
+            Err(source) => Err(open_err(log_path, source)),
         }) {
             Err(AuditError::Open { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 Ok(None)
@@ -428,22 +425,27 @@ impl AuditLogger {
     ) -> Result<(), AuditError> {
         let lock_path = self.log_path.with_extension("lock");
         let lock = open_lock_file(&lock_path)?;
-        lock.lock().map_err(|source| AuditError::Open {
-            path: lock_path.display().to_string(),
-            source,
-        })?;
+        lock.lock().map_err(|source| open_err(&lock_path, source))?;
 
         let result = self.log_locked(event, severity, resource, description);
         if let Err(source) = lock.unlock() {
             return match result {
-                Ok(()) => Err(AuditError::Unlock {
-                    path: self.log_path.display().to_string(),
-                    source,
-                }),
+                Ok(()) => Err(unlock_err(&self.log_path, source)),
                 Err(operation_error) => Err(operation_error),
             };
         }
         result
+    }
+
+    #[cfg(unix)]
+    fn format_audit_user(invoking: Option<u32>, euid: u32) -> String {
+        match invoking {
+            Some(uid) => nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                .ok()
+                .flatten()
+                .map_or_else(|| format!("uid:{uid}"), |account| account.name),
+            None => format!("uid:{euid}"),
+        }
     }
 
     fn log_locked(
@@ -465,13 +467,10 @@ impl AuditLogger {
         let user = {
             #[cfg(unix)]
             {
-                match crate::core::privilege::invoking_uid() {
-                    Ok(uid) => nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
-                        .ok()
-                        .flatten()
-                        .map_or_else(|| format!("uid:{uid}"), |account| account.name),
-                    Err(_) => format!("uid:{}", nix::unistd::geteuid().as_raw()),
-                }
+                Self::format_audit_user(
+                    crate::core::privilege::invoking_uid().ok(),
+                    nix::unistd::geteuid().as_raw(),
+                )
             }
             #[cfg(not(unix))]
             {
@@ -479,7 +478,6 @@ impl AuditLogger {
             }
         };
         let user = bounded_audit_field(&user);
-        let path_str = self.log_path.display().to_string();
 
         let mut entry = AuditEntry {
             id,
@@ -499,25 +497,15 @@ impl AuditLogger {
         entry.hash = Some(hash);
 
         let mut file = open_append_file(&self.log_path)?;
-        ensure_trailing_newline(&mut file).map_err(|source| AuditError::Write {
-            path: path_str.clone(),
-            source,
-        })?;
+        ensure_trailing_newline(&mut file).map_err(|source| write_err(&self.log_path, source))?;
 
         let json =
             serde_json::to_string(&entry).map_err(|source| AuditError::Serialize { source })?;
-        writeln!(file, "{json}").map_err(|source| AuditError::Write {
-            path: path_str.clone(),
-            source,
-        })?;
-        file.flush().map_err(|source| AuditError::Write {
-            path: path_str.clone(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| AuditError::Write {
-            path: path_str,
-            source,
-        })?;
+        writeln!(file, "{json}").map_err(|source| write_err(&self.log_path, source))?;
+        file.flush()
+            .map_err(|source| write_err(&self.log_path, source))?;
+        file.sync_all()
+            .map_err(|source| write_err(&self.log_path, source))?;
         if create_active_file && let Some(directory) = self.log_path.parent() {
             storage::sync_audit_directory(directory)?;
         }
@@ -591,12 +579,7 @@ impl AuditLogger {
         let metadata = match std::fs::symlink_metadata(&self.log_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(source) => {
-                return Err(AuditError::Open {
-                    path: self.log_path.display().to_string(),
-                    source,
-                });
-            }
+            Err(source) => return Err(open_err(&self.log_path, source)),
         };
         if !metadata.file_type().is_file() {
             return Err(AuditError::Open {
@@ -612,21 +595,14 @@ impl AuditLogger {
         }
 
         if self.max_archives == 0 {
-            std::fs::remove_file(&self.log_path).map_err(|source| AuditError::Write {
-                path: self.log_path.display().to_string(),
-                source,
-            })?;
+            std::fs::remove_file(&self.log_path)
+                .map_err(|source| write_err(&self.log_path, source))?;
         } else {
             let oldest = rotated_path(&self.log_path, self.max_archives);
             match std::fs::remove_file(&oldest) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(AuditError::Write {
-                        path: oldest.display().to_string(),
-                        source,
-                    });
-                }
+                Err(source) => return Err(write_err(&oldest, source)),
             }
             for index in (1..self.max_archives).rev() {
                 let from = rotated_path(&self.log_path, index);
@@ -634,19 +610,12 @@ impl AuditLogger {
                 match std::fs::rename(&from, &to) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => {
-                        return Err(AuditError::Write {
-                            path: from.display().to_string(),
-                            source,
-                        });
-                    }
+                    Err(source) => return Err(write_err(&from, source)),
                 }
             }
             let first = rotated_path(&self.log_path, 1);
-            std::fs::rename(&self.log_path, &first).map_err(|source| AuditError::Write {
-                path: self.log_path.display().to_string(),
-                source,
-            })?;
+            std::fs::rename(&self.log_path, &first)
+                .map_err(|source| write_err(&self.log_path, source))?;
         }
         self.last_hash = "genesis".to_string();
         Ok(true)
@@ -984,6 +953,7 @@ mod archive_integrity_tests {
 
         #[cfg(unix)]
         {
+            assert_eq!(AuditLogger::format_audit_user(None, 42), "uid:42");
             let archive_1 = rotated_path(&rot_path, 1);
             std::fs::remove_file(&archive_1).expect("rm archive 1");
             std::os::unix::fs::symlink(&rot_path, &archive_1).expect("symlink archive 1");

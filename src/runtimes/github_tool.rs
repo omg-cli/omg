@@ -514,12 +514,8 @@ impl GenericToolManager {
         version: &str,
         matched_release: Option<GithubRelease>,
     ) -> Result<(GithubRelease, bool)> {
-        if let Some(assets) = publisher_assets(
-            self.spec.name,
-            version,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        )? {
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        if let Some(assets) = publisher_assets(self.spec.name, version, os, arch)? {
             return Ok((
                 GithubRelease {
                     tag_name: format!("v{version}"),
@@ -732,13 +728,9 @@ impl GenericToolManager {
         }
         fs::create_dir_all(&bin_dir)?;
         let link = bin_dir.join(self.spec.binary);
-        match fs::symlink_metadata(&link) {
-            Ok(_) => {
-                require_regular_file(&link)?;
-                return Ok(staging);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Failed to inspect staging binary link"),
+        if staging_link_exists(&link)? {
+            require_regular_file(&link)?;
+            return Ok(staging);
         }
         let target = pathdiff_relative(&bin_dir, &found)?;
         #[cfg(unix)]
@@ -772,12 +764,8 @@ impl GenericToolManager {
             super::security::ReviewMode::FreshAttended,
         )?;
         admission.verify(&self.versions_dir.join(&version))?;
-        activate_version_with_linked_binary_with_lease(
-            &self.versions_dir,
-            &version,
-            &expected,
-            &lease,
-        )?;
+        let vdir = &self.versions_dir;
+        activate_version_with_linked_binary_with_lease(vdir, &version, &expected, &lease)?;
         print_using(
             &self.display(),
             &version,
@@ -796,6 +784,14 @@ impl GenericToolManager {
 impl GenericToolManager {
     pub fn list_installed(&self) -> Result<Vec<String>> {
         super::common::list_installed_versions(&self.versions_dir)
+    }
+}
+
+fn staging_link_exists(link: &Path) -> Result<bool> {
+    match fs::symlink_metadata(link) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("Failed to inspect staging binary link"),
     }
 }
 
@@ -1886,6 +1882,48 @@ mod tests {
             .await
             .expect("bare binary extract_and_link");
         assert!(linked.path().join("bin/fixture-tool").is_symlink());
+
+        // Exercise `staging_link_exists` unexpected-error (`ENOTDIR`) branch.
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, b"x")?;
+        assert!(staging_link_exists(&file.join("fixture-tool")).is_err());
+
+        // Exercise `install` reaching `validate_github_tool_asset_url` with valid URL
+        // and failing immediately on invalid digest (zero download).
+        let fresh_versions = dir.path().join("fresh-versions/node");
+        #[cfg(target_arch = "aarch64")]
+        let arch = "aarch64";
+        #[cfg(not(target_arch = "aarch64"))]
+        let arch = "x86_64";
+        #[cfg(target_os = "macos")]
+        let os = "darwin";
+        #[cfg(not(target_os = "macos"))]
+        let os = "linux";
+        let asset_name = format!("fixture-tool-{os}-{arch}.tar.gz");
+        let release_json = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": "v1.2.3",
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("https://github.com/omg-fixtures/registry/releases/download/v1.2.3/{asset_name}"),
+                "digest": "not-a-valid-sha256"
+            }]
+        }]))?;
+        let bad_digest_fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/omg-fixtures/registry/releases?per_page=30&page=1".into(),
+                release_json,
+            )],
+        )
+        .await?;
+        let fresh_mgr = GenericToolManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            spec: &INSTALL_FIXTURE,
+            versions_dir: fresh_versions,
+            client: Box::leak(Box::new(bad_digest_fixture.client(true)?)),
+        };
+        assert!(fresh_mgr.install("1.2.3").await.is_err());
         Ok(())
     }
 }

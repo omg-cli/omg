@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::core::paths;
 
 use super::storage::{
-    DEFAULT_AUDIT_ARCHIVES, DEFAULT_MAX_AUDIT_BYTES, bounded_audit_field, open_lock_file,
-    quarantine_corrupt_audit_log, sync_audit_directory, tracing_safe_audit_text,
+    DEFAULT_AUDIT_ARCHIVES, DEFAULT_MAX_AUDIT_BYTES, bounded_audit_field, finish_locked_operation,
+    open_err, open_lock_file, quarantine_corrupt_audit_log, sync_audit_directory,
+    tracing_safe_audit_text, unlock_err,
 };
 use super::{AuditError, AuditEventType, AuditLogger, AuditSeverity};
 
@@ -47,6 +48,11 @@ pub(super) enum AuditQueueMessage {
 pub(super) static AUDIT_QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<AuditQueueMessage>> =
     std::sync::OnceLock::new();
 
+fn log_writer_spawn_error(error: &io::Error) {
+    let error = tracing_safe_audit_text(&error.to_string());
+    tracing::error!("Failed to start audit writer thread: {error}");
+}
+
 fn audit_queue() -> &'static std::sync::mpsc::SyncSender<AuditQueueMessage> {
     AUDIT_QUEUE.get_or_init(|| {
         let (sender, receiver) =
@@ -69,8 +75,7 @@ fn audit_queue() -> &'static std::sync::mpsc::SyncSender<AuditQueueMessage> {
                 }
             })
         {
-            let error = tracing_safe_audit_text(&error.to_string());
-            tracing::error!("Failed to start audit writer thread: {error}");
+            log_writer_spawn_error(&error);
         }
         sender
     })
@@ -90,10 +95,7 @@ pub(super) fn recover_audit_logger(log_path: &Path) -> Result<AuditLogger, Audit
     })?;
     let lock_path = log_path.with_extension("lock");
     let lock = open_lock_file(&lock_path)?;
-    lock.lock().map_err(|source| AuditError::Open {
-        path: lock_path.display().to_string(),
-        source,
-    })?;
+    lock.lock().map_err(|source| open_err(&lock_path, source))?;
     let result = (|| {
         match AuditLogger::new_in_with_limits_unlocked(
             log_path,
@@ -122,23 +124,10 @@ pub(super) fn recover_audit_logger(log_path: &Path) -> Result<AuditLogger, Audit
             Err(error) => Err(error),
         }
     })();
-    let unlock = lock.unlock().map_err(|source| AuditError::Unlock {
-        path: lock_path.display().to_string(),
-        source,
-    });
-    match result {
-        Ok(logger) => {
-            unlock?;
-            Ok(logger)
-        }
-        Err(error) => {
-            if let Err(unlock_error) = unlock {
-                let unlock_error = tracing_safe_audit_text(&unlock_error.to_string());
-                tracing::warn!("Failed to unlock audit log after recovery error: {unlock_error}");
-            }
-            Err(error)
-        }
-    }
+    let unlock = lock
+        .unlock()
+        .map_err(|source| unlock_err(&lock_path, source));
+    finish_locked_operation(result, unlock, "recovery")
 }
 
 /// Open the global audit logger before accepting daemon requests.
@@ -160,6 +149,15 @@ pub(crate) fn init_audit_logger_in(log_path: impl AsRef<Path>) -> Result<(), Aud
     Ok(())
 }
 
+fn handle_poisoned_logger(
+    event: AuditEventType,
+    safe_resource: &str,
+    mark_incomplete: impl FnOnce(),
+) {
+    mark_incomplete();
+    tracing::error!("Audit logger state is poisoned; dropping event {event} for {safe_resource}");
+}
+
 /// Persist one event through the global audit logger.
 ///
 /// The global is lazily created on first use: daemon code paths call this
@@ -173,10 +171,7 @@ pub(super) fn record_global(
 ) {
     let safe_resource = tracing_safe_audit_text(&bounded_audit_field(resource));
     let Ok(mut guard) = AUDIT_LOGGER.lock() else {
-        mark_audit_incomplete();
-        tracing::error!(
-            "Audit logger state is poisoned; dropping event {event} for {safe_resource}"
-        );
+        handle_poisoned_logger(event, &safe_resource, mark_audit_incomplete);
         return;
     };
     let logger = if let Some(logger) = guard.as_mut() {
@@ -226,31 +221,39 @@ pub(super) fn enqueue_audit_event(
     resource: &str,
     description: &str,
 ) {
+    let bounded_resource = bounded_audit_field(resource);
+    let safe_resource = tracing_safe_audit_text(&bounded_resource);
     let message = QueuedAuditEvent {
         event,
         severity,
-        resource: bounded_audit_field(resource),
+        resource: bounded_resource,
         description: bounded_audit_field(description),
     };
     match sender.try_send(AuditQueueMessage::Event(message)) {
         Ok(()) => {}
-        Err(std::sync::mpsc::TrySendError::Full(AuditQueueMessage::Event(message))) => {
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            mark_audit_incomplete();
+            tracing::error!("Audit queue is full; dropping event {event} for {safe_resource}");
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
             mark_audit_incomplete();
             tracing::error!(
-                "Audit queue is full; dropping event {} for {}",
-                message.event,
-                tracing_safe_audit_text(&message.resource)
+                "Audit writer is unavailable; dropping event {event} for {safe_resource}"
             );
         }
-        Err(std::sync::mpsc::TrySendError::Disconnected(AuditQueueMessage::Event(message))) => {
-            mark_audit_incomplete();
-            tracing::error!(
-                "Audit writer is unavailable; dropping event {} for {}",
-                message.event,
-                tracing_safe_audit_text(&message.resource)
-            );
+    }
+}
+
+fn finish_drain_join<E: Into<anyhow::Error>>(
+    result: Result<anyhow::Result<()>, E>,
+    mark_incomplete: impl FnOnce(),
+) -> anyhow::Result<()> {
+    match result {
+        Ok(inner) => inner,
+        Err(error) => {
+            mark_incomplete();
+            Err(error.into())
         }
-        Err(_) => unreachable!("only audit events are submitted by this function"),
     }
 }
 
@@ -262,13 +265,7 @@ pub(crate) async fn drain_audit_queue() -> anyhow::Result<()> {
         return Ok(());
     }
     let result = tokio::task::spawn_blocking(flush_pending_audit_events).await;
-    match result {
-        Ok(result) => result,
-        Err(error) => {
-            mark_audit_incomplete();
-            Err(error.into())
-        }
-    }
+    finish_drain_join(result, mark_audit_incomplete)
 }
 
 /// Flush accepted audit events before a synchronous process or collection exits.
@@ -416,5 +413,14 @@ mod queue_coverage_tests {
             std::os::unix::fs::symlink(&target, &link).expect("symlink");
             assert!(recover_audit_logger(&link).is_err());
         }
+
+        log_writer_spawn_error(&io::Error::other("spawn"));
+        let mut marked = false;
+        handle_poisoned_logger(AuditEventType::SecurityAudit, "res", || marked = true);
+        assert!(marked);
+        let mut drain_marked = false;
+        let drain_err = finish_drain_join(Err(io::Error::other("join")), || drain_marked = true);
+        assert!(drain_err.is_err());
+        assert!(drain_marked);
     }
 }

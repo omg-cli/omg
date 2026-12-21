@@ -237,12 +237,7 @@ pub(super) fn resolve_installed_version_req(
         }
     };
     for entry in entries {
-        let entry = entry.with_context(|| {
-            format!(
-                "Failed to read runtime versions directory {}",
-                versions_dir.display()
-            )
-        })?;
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if name == "current" || !crate::runtimes::common::is_valid_version_dir(&entry.path()) {
             continue;
@@ -305,10 +300,14 @@ pub(crate) fn normalize_version_req(value: &str) -> Option<VersionReq> {
 }
 
 pub(super) fn nvm_node_bin(version: &str) -> Result<Option<PathBuf>> {
-    let Some(nvm_dir) = std::env::var_os("NVM_DIR")
+    let nvm_dir = std::env::var_os("NVM_DIR")
         .map(PathBuf::from)
-        .or_else(|| home::home_dir().map(|dir| dir.join(".nvm")))
-    else {
+        .or_else(|| home::home_dir().map(|dir| dir.join(".nvm")));
+    nvm_node_bin_in(nvm_dir, version)
+}
+
+fn nvm_node_bin_in(nvm_dir: Option<PathBuf>, version: &str) -> Result<Option<PathBuf>> {
+    let Some(nvm_dir) = nvm_dir else {
         return Ok(None);
     };
 
@@ -431,5 +430,9 @@ mod version_request_tests {
         ]);
         let selected = selected_runtime_paths_in(data.path(), &versions).expect("select paths");
         assert_eq!(selected, vec![("ripgrep".to_owned(), rg_bin)]);
+        assert_eq!(
+            nvm_node_bin_in(None, "20.0.0").expect("missing nvm dir"),
+            None
+        );
     }
 }

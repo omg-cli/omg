@@ -10,6 +10,12 @@ use crate::package_managers::types::SbomPackage;
 use anyhow::Context;
 use std::borrow::Cow;
 
+fn audit_error(source: anyhow::Error) -> SbomError {
+    SbomError::Audit {
+        source: super::vulnerability::PackageSource(source),
+    }
+}
+
 pub(super) async fn generate(include_vulns: bool) -> Result<Sbom, SbomError> {
     if include_vulns {
         return generate_with_audit().await.map(|(sbom, _)| sbom);
@@ -28,9 +34,7 @@ pub(super) async fn generate(include_vulns: bool) -> Result<Sbom, SbomError> {
         compose(&installed, None, crate::core::env::distro::detect_distro())
     }
     .await;
-    result.map_err(|source| SbomError::Audit {
-        source: super::vulnerability::PackageSource(source),
-    })
+    result.map_err(audit_error)
 }
 
 pub(super) async fn generate_with_audit() -> Result<(Sbom, SecurityAuditResult), SbomError> {
@@ -50,17 +54,15 @@ pub(super) async fn generate_with_audit() -> Result<(Sbom, SecurityAuditResult),
             .await
             .context("Failed to list packages")?;
         verify_inventory(&mut installed, &mut after)?;
-        let sbom = compose(
+        compose(
             &installed,
             Some(&audit),
             crate::core::env::distro::detect_distro(),
-        )?;
-        Ok((sbom, audit))
+        )
+        .map(|sbom| (sbom, audit))
     }
     .await;
-    result.map_err(|source| SbomError::Audit {
-        source: super::vulnerability::PackageSource(source),
-    })
+    result.map_err(audit_error)
 }
 
 fn security_origin_key(
@@ -1365,5 +1367,9 @@ mod tests {
             rpm_vendor: None,
         };
         assert!(purl(&record, Distro::Unknown).is_err());
+        assert!(matches!(
+            audit_error(anyhow::anyhow!("boom")),
+            SbomError::Audit { .. }
+        ));
     }
 }

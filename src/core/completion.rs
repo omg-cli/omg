@@ -233,9 +233,9 @@ impl CompletionEngine {
                     if path == start {
                         return Err(error);
                     }
+                    let display_path = path.display();
                     tracing::warn!(
-                        "Ignoring invalid ancestor runtime completion metadata in {}: {error:#}",
-                        path.display()
+                        "Ignoring invalid ancestor runtime completion metadata in {display_path}: {error:#}"
                     );
                 }
             }

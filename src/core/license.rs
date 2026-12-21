@@ -736,19 +736,28 @@ fn redact_key(key: &str) -> String {
     }
 }
 
+#[cfg(test)]
+static VALIDATE_LICENSE_ENDPOINT_OVERRIDE: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
 /// Validate a license key with optional user info for team identification
 pub async fn validate_license_with_user(
     key: &str,
     user_name: Option<&str>,
     user_email: Option<&str>,
 ) -> Result<LicenseResponse> {
-    validate_license_at(
-        super::service_api::VALIDATE_LICENSE,
-        key,
-        user_name,
-        user_email,
-    )
-    .await
+    #[cfg(test)]
+    let endpoint = VALIDATE_LICENSE_ENDPOINT_OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    #[cfg(test)]
+    let endpoint = endpoint
+        .as_deref()
+        .unwrap_or(super::service_api::VALIDATE_LICENSE);
+    #[cfg(not(test))]
+    let endpoint = super::service_api::VALIDATE_LICENSE;
+    validate_license_at(endpoint, key, user_name, user_email).await
 }
 
 async fn validate_license_at(
@@ -797,11 +806,11 @@ async fn validate_license_at(
     ))?;
 
     // Log only safe fields
+    let has_token = resp.token.is_some();
+    let has_error = resp.error.is_some();
     tracing::debug!(
-        "License API response: valid={}, has_token={}, has_error={}",
+        "License API response: valid={}, has_token={has_token}, has_error={has_error}",
         resp.valid,
-        resp.token.is_some(),
-        resp.error.is_some()
     );
 
     // Remote error text is echoed to the terminal by the caller via
@@ -1535,5 +1544,43 @@ mod tests {
         assert!(!resp.valid);
         assert!(!resp.tier.expect("tier").contains('\u{1b}'));
         assert!(!resp.error.expect("error").contains('\u{1b}'));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn validate_license_with_user_delegates_to_endpoint() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.expect("read req");
+            let body = r#"{"valid":true,"tier":"pro","token":"tok"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write resp");
+        });
+
+        *VALIDATE_LICENSE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(format!("http://{addr}/validate"));
+        let resp = validate_license_with_user("OMG-12345678-SECRET", None, None)
+            .await
+            .expect("validate_license_with_user");
+        *VALIDATE_LICENSE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        server.await.expect("server done");
+        assert!(resp.valid);
     }
 }

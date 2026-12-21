@@ -1587,4 +1587,38 @@ pub(crate) mod tests {
         let err = open_regular_nofollow(dir.path()).expect_err("directory must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
+
+    #[test]
+    fn verify_signature_hash_skips_cert_rejected_by_policy() {
+        use openpgp::cert::prelude::CertBuilder;
+        use openpgp::packet::signature::SignatureBuilder;
+        use openpgp::types::{HashAlgorithm, SignatureType};
+
+        let (cert, _) = CertBuilder::general_purpose(Some("bare@example.invalid"))
+            .generate()
+            .expect("generate cert");
+        let public = cert.clone().strip_secret_key_material();
+        let bare = openpgp::Cert::from_packets(std::iter::once(openpgp::Packet::PublicKey(
+            public.primary_key().key().clone(),
+        )))
+        .expect("bare cert without self-signature");
+        let mut signer = cert
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .expect("secret key")
+            .into_keypair()
+            .expect("keypair");
+        let sig = SignatureBuilder::new(SignatureType::Binary)
+            .set_hash_algo(HashAlgorithm::SHA256)
+            .sign_message(&mut signer, b"payload")
+            .expect("sign message");
+        let hasher = PgpVerifier::signature_hasher(&sig).expect("hasher");
+        let verifier = PgpVerifier {
+            certs: vec![bare],
+            policy: StandardPolicy::new(),
+        };
+        assert!(!verifier.verify_signature_hash(&sig, &hasher, &[0]));
+    }
 }

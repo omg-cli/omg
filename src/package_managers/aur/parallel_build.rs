@@ -171,22 +171,17 @@ impl ParallelBuilder {
             authorized_jobs.insert(package.clone(), authorized);
         }
 
-        if !crate::core::caps::can_write_pacman_db() {
-            let package = jobs_by_package
+        self.preacquire_if_needed(
+            crate::core::caps::can_write_pacman_db(),
+            &jobs_by_package
                 .values()
                 .next()
-                .expect("invariant: jobs checked non-empty above");
-            self.client
-                .preacquire_install_privileges(&package.package, "parallel AUR build")
-                .await?;
-        }
+                .expect("invariant: jobs checked non-empty above")
+                .package,
+        )
+        .await?;
 
-        let sudoloop = if crate::core::sudoloop::can_use_sudoloop() {
-            tracing::debug!("Starting shared sudoloop for parallel AUR builds");
-            Some(Arc::new(crate::core::sudoloop::SudoLoop::start()))
-        } else {
-            None
-        };
+        let sudoloop = Self::maybe_start_sudoloop(crate::core::sudoloop::can_use_sudoloop());
 
         tracing::info!(
             "Building {} package base(s) in {} parallel wave(s)",
@@ -194,6 +189,22 @@ impl ParallelBuilder {
             build_levels.len()
         );
 
+        self.execute_build_waves(
+            &build_levels,
+            &jobs_by_package,
+            &mut authorized_jobs,
+            sudoloop,
+        )
+        .await
+    }
+
+    async fn execute_build_waves(
+        &self,
+        build_levels: &[Vec<String>],
+        jobs_by_package: &HashMap<String, BuildJob>,
+        authorized_jobs: &mut HashMap<String, AuthorizedBuild>,
+        sudoloop: Option<Arc<crate::core::sudoloop::SudoLoop>>,
+    ) -> Result<ParallelBuildSummary> {
         let mut summary = ParallelBuildSummary::default();
         for (level_idx, level) in build_levels.iter().enumerate() {
             let level_summary = self
@@ -201,8 +212,8 @@ impl ParallelBuilder {
                     level_idx + 1,
                     build_levels.len(),
                     level,
-                    &jobs_by_package,
-                    &mut authorized_jobs,
+                    jobs_by_package,
+                    authorized_jobs,
                     sudoloop.as_ref(),
                 )
                 .await?;
@@ -224,6 +235,28 @@ impl ParallelBuilder {
         }
 
         Ok(summary)
+    }
+
+    async fn preacquire_if_needed(&self, can_write_db: bool, package: &str) -> Result<()> {
+        if !can_write_db {
+            self.client
+                .preacquire_install_privileges(package, "parallel AUR build")
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn maybe_start_sudoloop(can_use: bool) -> Option<Arc<crate::core::sudoloop::SudoLoop>> {
+        if can_use {
+            tracing::debug!("Starting shared sudoloop for parallel AUR builds");
+            Some(Arc::new(crate::core::sudoloop::SudoLoop::start()))
+        } else {
+            None
+        }
+    }
+
+    fn record_wave_install_success(summary: &mut ParallelBuildSummary, built_jobs: &[&BuildJob]) {
+        summary.record_install(built_jobs, Ok(()));
     }
 
     fn validate_unique_jobs(jobs: &[BuildJob]) -> Result<()> {
@@ -410,7 +443,7 @@ impl ParallelBuilder {
                 self.client.is_attended(),
             )
             .await?;
-            summary.record_install(&built_jobs, Ok(()));
+            Self::record_wave_install_success(&mut summary, &built_jobs);
         }
 
         Ok(summary)
@@ -647,5 +680,32 @@ mod tests {
             .await
             .expect_err("unattended review must fail fast");
         assert!(error.to_string().contains("no interactive terminal"));
+    }
+
+    #[tokio::test]
+    async fn parallel_builder_helpers_cover_sudoloop_preacquire_and_wave_success() {
+        assert!(ParallelBuilder::maybe_start_sudoloop(false).is_none());
+        let running = ParallelBuilder::maybe_start_sudoloop(true).expect("sudoloop started");
+        assert!(running.is_running());
+        drop(running);
+
+        let client = Arc::new(AurClient::new().expect("client").with_attended(false));
+        let builder = ParallelBuilder::new(client, 2);
+        builder
+            .preacquire_if_needed(true, "demo")
+            .await
+            .expect("skip preacquire when db writable");
+        let _ = builder.preacquire_if_needed(false, "demo").await;
+
+        let job = BuildJob::new("demo".to_owned(), Vec::new());
+        let mut summary = ParallelBuildSummary::default();
+        ParallelBuilder::record_wave_install_success(&mut summary, &[&job]);
+        assert_eq!(summary.succeeded_outputs(), &["demo"]);
+
+        let empty_wave = builder
+            .execute_build_waves(&[Vec::new()], &HashMap::new(), &mut HashMap::new(), None)
+            .await
+            .expect("empty wave executes cleanly");
+        assert_eq!(empty_wave.succeeded_output_count(), 0);
     }
 }

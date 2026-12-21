@@ -52,16 +52,24 @@ fn write_report_file(path: &Path, report: &Report) -> Result<()> {
 
 /// Generate executive reports
 pub async fn reports(report_type: &str, _ctx: &CliContext) -> Result<()> {
+    reports_with(report_type, Path::new("."), license::fetch_team_members()).await
+}
+
+async fn reports_with(
+    report_type: &str,
+    output_dir: &Path,
+    members: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
     execute_cmd(Components::loading(format!(
         "Generating {report_type} report..."
     )))?;
 
-    let report = generate_report(report_type).await?;
+    let report = generate_report_with(report_type, members).await?;
     let filename = format!("omg-report-{report_type}-{}.json", artifact_stamp());
 
-    write_report_file(Path::new(&filename), &report)?;
+    write_report_file(&output_dir.join(&filename), &report)?;
 
     let report_sections = vec![
         "Observed fleet machine count".to_string(),
@@ -338,9 +346,12 @@ async fn collect_report_metrics(
     }
 }
 
-async fn generate_report(report_type: &str) -> Result<Report> {
+async fn generate_report_with(
+    report_type: &str,
+    members: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+) -> Result<Report> {
     // A failed team lookup must not become a fabricated zero-machine report.
-    let members = license::fetch_team_members()
+    let members = members
         .await
         .context("Failed to fetch team members for enterprise report")?;
     let machine_count = members.len();
@@ -831,5 +842,17 @@ mod tests {
             let _live = collect_report_metrics(Some(sock_path)).await;
             server.await.expect("mock daemon");
         }
+
+        let dir = tempfile::tempdir().expect("report dir");
+        reports_with("executive", dir.path(), async { Ok(Vec::new()) })
+            .await
+            .expect("reports_with writes private report");
+        let ctx = CliContext { json: false };
+        let err = license_scan(Some("spdx"), &ctx)
+            .expect_err("unsupported license export format must fail");
+        assert!(
+            err.to_string()
+                .contains("Unsupported license export format")
+        );
     }
 }

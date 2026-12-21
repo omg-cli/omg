@@ -41,14 +41,36 @@ pub(super) fn create_audit_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => File::open(path.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "audit directory has no parent")
-        })?)?
-        .sync_all()?,
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     check_audit_directory(path)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_regular_audit_file(file: &File, path: &Path) -> io::Result<()> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing to migrate special file at {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn relative_audit_path<'a>(entry_path: &'a Path, root: &Path) -> io::Result<&'a Path> {
+    entry_path.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Path escapes audit tree: {}", entry_path.display()),
+        )
+    })
 }
 
 /// Snapshot an audit history tree as sorted `(relative path, content digest)`
@@ -72,12 +94,7 @@ pub(super) fn snapshot_audit_tree(root: &Path) -> io::Result<Vec<(PathBuf, [u8; 
                     format!("Refusing to migrate symlink at {}", entry_path.display()),
                 ));
             }
-            let relative = entry_path.strip_prefix(root).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Path escapes audit tree: {}", entry_path.display()),
-                )
-            })?;
+            let relative = relative_audit_path(&entry_path, root)?;
             if metadata.is_dir() {
                 stack.push(entry_path.clone());
                 entries.push((relative.to_path_buf(), [0_u8; 32]));
@@ -88,15 +105,7 @@ pub(super) fn snapshot_audit_tree(root: &Path) -> io::Result<Vec<(PathBuf, [u8; 
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(&entry_path)?;
-                if !file.metadata()?.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "Refusing to migrate special file at {}",
-                            entry_path.display()
-                        ),
-                    ));
-                }
+                ensure_regular_audit_file(&file, &entry_path)?;
                 let mut hasher = Sha256::new();
                 io::copy(&mut file, &mut hasher)?;
                 entries.push((relative.to_path_buf(), hasher.finalize().into()));
@@ -137,6 +146,42 @@ fn create_and_harden_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> anyhow::
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn ensure_migratable_entry(metadata: &std::fs::Metadata, entry_path: &Path) -> anyhow::Result<()> {
+    if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
+        anyhow::bail!(
+            "Refusing cross-filesystem audit migration at {}; move the history while OMG is stopped",
+            entry_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_staging_snapshot(
+    staging: &Path,
+    expected: &[(PathBuf, [u8; 32])],
+    legacy: &Path,
+) -> anyhow::Result<()> {
+    if snapshot_audit_tree(staging)? != expected {
+        let _ = std::fs::remove_dir_all(staging);
+        anyhow::bail!(
+            "Cross-filesystem audit copy of {} does not match the source; move the history while OMG is stopped",
+            legacy.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn map_migration_rename_error(error: io::Error, legacy: &Path, directory: &Path) -> anyhow::Error {
+    anyhow::Error::new(error).context(format!(
+        "Cannot atomically migrate {} to {}; move the history while OMG is stopped",
+        legacy.display(),
+        directory.display()
+    ))
+}
+
 /// Copy one regular file across filesystems using descriptor-bound operations:
 /// open source and destination with `O_NOFOLLOW | O_NONBLOCK`, `create_new` +
 /// `0o600`, verify `is_file()`, copy bytes, then `fchown`, `fchmod` masked to
@@ -163,11 +208,7 @@ fn copy_audit_file_hardened(source: &Path, target: &Path) -> anyhow::Result<()> 
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(target)?;
-    anyhow::ensure!(
-        dst_file.metadata()?.is_file(),
-        "Refusing cross-filesystem audit migration to non-regular destination at {}",
-        target.display()
-    );
+    ensure_regular_audit_file(&dst_file, target)?;
     io::copy(&mut src_file, &mut dst_file)?;
     nix::unistd::fchown(
         &dst_file,
@@ -223,12 +264,7 @@ pub(super) fn copy_audit_history(legacy: &Path, directory: &Path) -> anyhow::Res
             let entry = entry?;
             let entry_path = entry.path();
             let metadata = std::fs::symlink_metadata(&entry_path)?;
-            if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
-                anyhow::bail!(
-                    "Refusing cross-filesystem audit migration at {}; move the history while OMG is stopped",
-                    entry_path.display()
-                );
-            }
+            ensure_migratable_entry(&metadata, &entry_path)?;
             let target = dest.join(entry.file_name());
             if metadata.is_dir() {
                 create_and_harden_dir(&target, metadata.uid(), metadata.gid(), metadata.mode())?;
@@ -243,13 +279,7 @@ pub(super) fn copy_audit_history(legacy: &Path, directory: &Path) -> anyhow::Res
             .open(&dest)?
             .sync_all()?;
     }
-    if snapshot_audit_tree(&staging)? != expected {
-        let _ = std::fs::remove_dir_all(&staging);
-        anyhow::bail!(
-            "Cross-filesystem audit copy of {} does not match the source; move the history while OMG is stopped",
-            legacy.display()
-        );
-    }
+    verify_staging_snapshot(&staging, &expected, legacy)?;
     std::fs::rename(&staging, directory)?;
     File::open(parent)?.sync_all()?;
     Ok(())
@@ -300,15 +330,7 @@ pub(super) fn prepare_system_audit_directory(
                     })?;
                     std::fs::remove_dir_all(&legacy)?;
                 }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Cannot atomically migrate {} to {}; move the history while OMG is stopped",
-                            legacy.display(),
-                            directory.display()
-                        )
-                    });
-                }
+                Err(error) => return Err(map_migration_rename_error(error, &legacy, &directory)),
             }
             File::open(parent)?.sync_all()?;
             File::open(legacy_parent)?.sync_all()?;
@@ -436,5 +458,32 @@ mod system_coverage_tests {
         std::fs::create_dir(&staging).expect("stale staging dir");
         copy_audit_history(&legacy, &dest_parent.join("audit")).expect("replace stale staging");
         assert!(dest_parent.join("audit/audit.jsonl").is_file());
+
+        let file_as_parent = dir.path().join("file-parent");
+        std::fs::write(&file_as_parent, b"x").expect("write file parent");
+        assert!(copy_audit_history(&legacy, &file_as_parent.join("audit")).is_err());
+        assert!(prepare_system_audit_directory(&dest_parent, &file_as_parent).is_err());
+
+        let dir_handle = File::open(&dest_parent).expect("open dir");
+        assert!(ensure_regular_audit_file(&dir_handle, &dest_parent).is_err());
+        assert!(relative_audit_path(Path::new("/other/file"), &dest_parent).is_err());
+
+        let fifo_meta = std::fs::symlink_metadata(&fifo).expect("fifo meta");
+        assert!(ensure_migratable_entry(&fifo_meta, &fifo).is_err());
+
+        let mismatch_staging = dir.path().join("mismatch-staging");
+        std::fs::create_dir(&mismatch_staging).expect("mkdir mismatch");
+        assert!(
+            verify_staging_snapshot(&mismatch_staging, &[(PathBuf::from("a"), [1; 32])], &legacy)
+                .is_err()
+        );
+        assert!(!mismatch_staging.exists());
+
+        let rename_err = map_migration_rename_error(
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            &legacy,
+            &dest_parent.join("audit"),
+        );
+        assert!(rename_err.to_string().contains("Cannot atomically migrate"));
     }
 }

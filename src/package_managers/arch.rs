@@ -611,22 +611,9 @@ impl PackageManager for ArchPackageManager {
     }
 
     fn sync(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
-        Box::pin(async move {
-            let sync_start = std::time::Instant::now();
-            let synced_repos = std::sync::atomic::AtomicUsize::new(0);
-            run_privileged_operation("sync", &[], &[], || {
-                record_sync_step(
-                    &synced_repos,
-                    super::parallel_sync::sync_databases_parallel_with_count,
-                )
-            })
-            .await?;
-            finish_sync_step(
-                sync_start,
-                synced_repos.load(std::sync::atomic::Ordering::Relaxed),
-            );
-            Ok(())
-        })
+        Box::pin(sync_with(
+            super::parallel_sync::sync_databases_parallel_with_count,
+        ))
     }
 
     #[inline]
@@ -744,6 +731,24 @@ fn cmp_security_package_identity(
 async fn run_system_upgrade_transaction() -> AnyhowResult<()> {
     tracing::info!("Starting full system upgrade");
     run_alpm_transaction(Vec::new(), TransactionKind::SystemUpgrade).await
+}
+
+async fn sync_with<F, Fut>(sync_fn: F) -> AnyhowResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AnyhowResult<usize>>,
+{
+    let sync_start = std::time::Instant::now();
+    let synced_repos = std::sync::atomic::AtomicUsize::new(0);
+    run_privileged_operation("sync", &[], &[], || {
+        record_sync_step(&synced_repos, sync_fn)
+    })
+    .await?;
+    finish_sync_step(
+        sync_start,
+        synced_repos.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    Ok(())
 }
 
 async fn record_sync_step<F, Fut>(
@@ -933,7 +938,7 @@ pub(super) mod tests {
             .build()
             .expect("tokio runtime");
 
-        crate::core::paths::set_test_overrides(Some(root), Some(db));
+        crate::core::paths::set_test_overrides(Some(root.clone()), Some(db.clone()));
         super::super::clear_alpm_cache();
         temp_env::with_vars(
             [
@@ -963,6 +968,34 @@ pub(super) mod tests {
                 assert_eq!(changes[0].old_version.as_deref(), Some("1.0-1"));
                 assert_eq!(changes[1].old_version, None);
                 assert!(runtime.block_on(run_system_upgrade_transaction()).is_err());
+
+                if crate::core::can_write_pacman_db() {
+                    runtime
+                        .block_on(sync_with(|| async { Ok(2) }))
+                        .expect("sync_with succeeds against private db");
+
+                    // Add an orphan + stale db.lck so remove_orphans executes
+                    // collect_orphan_removal_changes and stops at lock check.
+                    let unused = local.join("unused-1.0-1");
+                    std::fs::create_dir_all(&unused).expect("unused orphan dir");
+                    std::fs::write(
+                        unused.join("desc"),
+                        "%NAME%\nunused\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n1\n\n",
+                    )
+                    .expect("unused desc");
+                    std::fs::write(db.join("db.lck"), b"").expect("stale lock");
+                    super::super::clear_alpm_cache();
+                    assert!(runtime.block_on(remove_orphans()).is_err());
+
+                    // Regular file as db path forces ENOTDIR before any network/host I/O.
+                    let not_a_dir = dir.path().join("db-is-file");
+                    std::fs::write(&not_a_dir, b"x").expect("write marker file");
+                    crate::core::paths::set_test_overrides(Some(root.clone()), Some(not_a_dir));
+                    super::super::clear_alpm_cache();
+                    let manager = ArchPackageManager::new();
+                    assert!(runtime.block_on(manager.update()).is_err());
+                    assert!(runtime.block_on(manager.sync()).is_err());
+                }
             },
         );
         crate::core::paths::reset_test_overrides();

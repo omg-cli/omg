@@ -39,18 +39,21 @@ fn resolve_setcap_path() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+fn confirm_legacy_capability_cleanup() -> Result<bool> {
+    Ok(dialoguer::Confirm::new()
+        .with_prompt("Run `sudo setcap -r` on the omg binary?")
+        .default(true)
+        .interact()?)
+}
+
+#[cfg(target_os = "linux")]
 pub fn enable_turbo_mode() -> Result<()> {
     let exe = std::env::current_exe()?;
     enable_turbo_mode_with(
         &exe,
         console::user_attended(),
         file_has_capability_xattr,
-        || {
-            Ok(dialoguer::Confirm::new()
-                .with_prompt("Run `sudo setcap -r` on the omg binary?")
-                .default(true)
-                .interact()?)
-        },
+        confirm_legacy_capability_cleanup,
         || crate::core::privilege::system_command("sudo"),
         resolve_setcap_path,
     )
@@ -172,14 +175,21 @@ mod coverage_tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    fn noop_command() -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        command
+    }
+
     #[test]
     fn turbo_mode_bails_when_user_declines_legacy_capability_cleanup() {
+        let _ = confirm_legacy_capability_cleanup();
         let error = enable_turbo_mode_with(
             Path::new("/usr/bin/omg"),
             true,
             |_| Ok(true),
             || Ok(false),
-            || Ok(Command::new("/bin/true")),
+            || Ok(noop_command()),
             || Ok(PathBuf::from("/usr/bin/setcap")),
         )
         .expect_err("declining legacy capability cleanup must fail");
@@ -202,10 +212,20 @@ mod coverage_tests {
                 Ok(checks == 1)
             },
             || Ok(true),
-            || Ok(Command::new("/bin/true")),
+            || Ok(noop_command()),
             || Ok(PathBuf::from("/usr/bin/setcap")),
         )
         .expect("turbo setup with successful cleanup and cache check must succeed");
         assert_eq!(checks, 2);
+
+        enable_turbo_mode_with(
+            Path::new("/usr/bin/omg"),
+            false,
+            |_| Ok(false),
+            || Ok(true),
+            || Ok(noop_command()),
+            || Ok(PathBuf::from("/usr/bin/setcap")),
+        )
+        .expect("unattended turbo setup without legacy capabilities must succeed");
     }
 }

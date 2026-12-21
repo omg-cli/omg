@@ -294,6 +294,25 @@ fn execute_process(
     )
 }
 
+fn ensure_rust_toolchain_with(
+    status: &crate::runtimes::rust::RustToolchainStatus,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+    install: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if status.needs_install
+        || !status.missing_components.is_empty()
+        || !status.missing_targets.is_empty()
+    {
+        let prompt = format!("Rust toolchain '{}' is missing. Install now?", status.name);
+        if confirm(&prompt)? {
+            install()?;
+        } else {
+            anyhow::bail!("Rust toolchain setup cancelled");
+        }
+    }
+    Ok(())
+}
+
 fn execute_process_in(
     cmd: &str,
     args: &[String],
@@ -327,18 +346,9 @@ fn execute_process_in(
             let rust_manager = RustManager::new();
             let request = RustManager::parse_toolchain_file(&toolchain_file)?;
             let status = rust_manager.toolchain_status(&request)?;
-
-            if status.needs_install
-                || !status.missing_components.is_empty()
-                || !status.missing_targets.is_empty()
-            {
-                let prompt = format!("Rust toolchain '{}' is missing. Install now?", status.name);
-                if confirm_interactively(&prompt)? {
-                    run_async(rust_manager.ensure_toolchain(&request))?;
-                } else {
-                    anyhow::bail!("Rust toolchain setup cancelled");
-                }
-            }
+            ensure_rust_toolchain_with(&status, confirm_interactively, || {
+                run_async(rust_manager.ensure_toolchain(&request))
+            })?;
         }
         // Runtime selection below still requires reviewed managed bytes when
         // rustup owns PATH; do not silently install a competing toolchain here.
@@ -501,22 +511,44 @@ fn execute_process_in(
         command = pinned;
         runtime_admissions.push(admission);
     }
-    for admission in &runtime_admissions {
+    verify_runtime_admissions(&runtime_admissions)?;
+    drop(setup_guard);
+    run_reviewed_or_direct(
+        cmd,
+        &mut command,
+        working_dir,
+        &runtime_admissions,
+        |cmd, command, working_dir, verify| {
+            project_manager::execute(cmd, command, working_dir, verify)
+        },
+    )
+}
+
+fn verify_runtime_admissions(
+    runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
+) -> Result<()> {
+    for admission in runtime_admissions {
         admission.verify_before_execution()?;
     }
-    drop(setup_guard);
-    if project_manager::execute(cmd, &command, working_dir, || {
-        for admission in &runtime_admissions {
-            admission.verify_before_execution()?;
-        }
-        Ok(())
-    })? {
+    Ok(())
+}
+
+fn run_reviewed_or_direct<F>(
+    cmd: &str,
+    command: &mut Command,
+    working_dir: &Path,
+    runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
+    execute_manager: F,
+) -> Result<()>
+where
+    F: FnOnce(&str, &Command, &Path, &dyn Fn() -> Result<()>) -> Result<bool>,
+{
+    let verify = || verify_runtime_admissions(runtime_admissions);
+    if execute_manager(cmd, command, working_dir, &verify)? {
         return Ok(());
     }
-    let project = project_install::review(cmd, &command, working_dir)?;
-    for admission in &runtime_admissions {
-        admission.verify_before_execution()?;
-    }
+    let project = project_install::review(cmd, command, working_dir)?;
+    verify_runtime_admissions(runtime_admissions)?;
     let status = command
         .status()
         .with_context(|| format!("Failed to execute '{cmd}'"))?;
@@ -581,12 +613,116 @@ mod coverage_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn execute_process_in_rejects_missing_working_dir_and_checks_rust_toolchain() {
         let root = TempDir::new().expect("tempdir");
         let missing = root.path().join("does-not-exist");
         let err = execute_process_in("true", &[], &[], None, root.path(), &missing, root.path())
             .expect_err("missing working dir must fail");
         assert!(err.to_string().contains("Task directory does not exist"));
+
+        // Cover ensure_rust_toolchain_with: up-to-date, confirmed install, and cancelled.
+        let satisfied = crate::runtimes::rust::RustToolchainStatus {
+            name: "1.80.0".into(),
+            needs_install: false,
+            missing_components: vec![],
+            missing_targets: vec![],
+        };
+        ensure_rust_toolchain_with(&satisfied, |_| Ok(false), || Ok(()))
+            .expect("satisfied toolchain");
+        let missing_comp = crate::runtimes::rust::RustToolchainStatus {
+            name: "1.80.0".into(),
+            needs_install: false,
+            missing_components: vec!["clippy".into()],
+            missing_targets: vec![],
+        };
+        ensure_rust_toolchain_with(&missing_comp, |_| Ok(true), || Ok(()))
+            .expect("confirmed rust install");
+        let missing_target = crate::runtimes::rust::RustToolchainStatus {
+            name: "1.80.0".into(),
+            needs_install: false,
+            missing_components: vec![],
+            missing_targets: vec!["wasm32-unknown-unknown".into()],
+        };
+        assert!(
+            ensure_rust_toolchain_with(&missing_target, |_| Ok(false), || Ok(()))
+                .expect_err("cancelled rust install")
+                .to_string()
+                .contains("Rust toolchain setup cancelled")
+        );
+
+        // Cover .venv without bin/ subdir and strict mise.toml load error.
+        let mise_err_dir = TempDir::new().expect("mise err dir");
+        fs::create_dir(mise_err_dir.path().join(".venv")).expect("empty venv");
+        fs::write(
+            mise_err_dir.path().join("mise.toml"),
+            "[env]\nREQ = { required = true }\n",
+        )
+        .expect("strict mise");
+        assert!(
+            execute_process_in(
+                "true",
+                &[],
+                &[],
+                None,
+                mise_err_dir.path(),
+                mise_err_dir.path(),
+                mise_err_dir.path(),
+            )
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // Cover non-UTF-8 env key skip in command_environment.
+            let non_utf8_key = OsStr::from_bytes(b"OMG_NON_UTF8_\xff");
+            temp_env::with_var(non_utf8_key, Some("val"), || {
+                let env = command_environment(&Command::new("sh")).expect("env skips non-utf8 key");
+                assert!(!env.contains_key("OMG_NON_UTF8_\u{fffd}"));
+            });
+
+            // Cover project_manager::execute return Ok(true) and corepack-present check.
+            let sandbox = TempDir::new().expect("sandbox");
+            let bin_dir = sandbox.path().join("bin");
+            let proj = sandbox.path().join("proj");
+            let home = sandbox.path().join("home");
+            for d in [&bin_dir, &proj, &home] {
+                fs::create_dir_all(d).expect("mkdir");
+            }
+            for bin in ["pnpm", "corepack"] {
+                let path = bin_dir.join(bin);
+                fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write bin");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+            temp_env::with_vars(
+                [
+                    ("PATH", Some(bin_dir.as_os_str())),
+                    ("HOME", Some(home.as_os_str())),
+                ],
+                || {
+                    execute_process_in(
+                        "pnpm",
+                        &["--version".into()],
+                        &[],
+                        None,
+                        &proj,
+                        &proj,
+                        &proj,
+                    )
+                    .expect("pnpm --version exercises corepack check");
+                },
+            );
+            let mut reviewed_cmd = Command::new("/bin/sh");
+            reviewed_cmd.args(["-c", "exit 0"]);
+            run_reviewed_or_direct("pnpm", &mut reviewed_cmd, &proj, &[], |_, _, _, verify| {
+                verify()?;
+                Ok(true)
+            })
+            .expect("reviewed project manager short-circuit returns Ok");
+        }
 
         fs::write(
             root.path().join("rust-toolchain.toml"),

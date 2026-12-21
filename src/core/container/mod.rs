@@ -43,22 +43,25 @@ impl ContainerRuntime {
     /// Check if this runtime is available
     #[must_use]
     pub fn is_available(&self) -> bool {
-        let program = if crate::core::paths::test_mode() {
-            std::path::PathBuf::from(self.command())
-        } else {
-            let Ok(program) = crate::core::privilege::root_controlled_program_path(self.command())
-            else {
-                return false;
-            };
-            program
-        };
-        Command::new(program)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        is_program_available(self.command(), crate::core::paths::test_mode())
     }
+}
+
+fn is_program_available(command: &str, test_mode: bool) -> bool {
+    let program = if test_mode {
+        std::path::PathBuf::from(command)
+    } else {
+        let Ok(program) = crate::core::privilege::root_controlled_program_path(command) else {
+            return false;
+        };
+        program
+    };
+    Command::new(program)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 impl std::fmt::Display for ContainerRuntime {
@@ -136,7 +139,11 @@ impl ContainerManager {
     }
 
     fn resolve_runtime_program(&self) -> Result<std::path::PathBuf> {
-        if crate::core::paths::test_mode() {
+        self.resolve_runtime_program_with(crate::core::paths::test_mode())
+    }
+
+    fn resolve_runtime_program_with(&self, test_mode: bool) -> Result<std::path::PathBuf> {
+        if test_mode {
             return Ok(std::path::PathBuf::from(self.runtime.command()));
         }
         crate::core::privilege::root_controlled_program_path(self.runtime.command())
@@ -780,5 +787,13 @@ mod security_tests {
                 "expected env rejection for {bad_env:?}"
             );
         }
+    }
+
+    #[test]
+    fn runtime_program_resolution_checks_trusted_paths_when_not_in_test_mode() {
+        assert!(!is_program_available("omg_nonexistent_runtime_xyz", false));
+        let _ = is_program_available("sh", false);
+        let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
+        let _ = manager.resolve_runtime_program_with(false);
     }
 }

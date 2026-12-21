@@ -1144,13 +1144,12 @@ pub(crate) fn load_mise_env_chain_with_sources(
                 Some(pairs) => {
                     if !allow_sources {
                         for (key, _) in &pairs {
-                            if is_dangerous_reviewed_env_key(key) {
-                                anyhow::bail!(
-                                    "Untrusted repo environment override {:?} in {} is blocked during reviewed dependency operations",
-                                    key,
-                                    directive.path.display()
-                                );
-                            }
+                            anyhow::ensure!(
+                                !is_dangerous_reviewed_env_key(key),
+                                "Untrusted repo environment override {:?} in {} is blocked during reviewed dependency operations",
+                                key,
+                                directive.path.display()
+                            );
                         }
                     }
                     file_pairs.push((directive.clone(), pairs));
@@ -1200,9 +1199,7 @@ pub(crate) fn load_mise_env_chain_with_sources(
             let message = format!(
                 "Required environment variable {name} is not set; define it in the shell or mise.local.toml"
             );
-            if strict == Strictness::Strict {
-                anyhow::bail!("{message}");
-            }
+            anyhow::ensure!(strict != Strictness::Strict, "{message}");
             if !warned_missing_required {
                 warned_missing_required = true;
                 tracing::warn!("{message}");
@@ -1246,7 +1243,7 @@ fn eval_sourced_file_with_timeout(
 ) -> Result<ResolvedEnv> {
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let meta = std::fs::symlink_metadata(script)
         .with_context(|| format!("Failed to inspect sourced env script {}", script.display()))?;
@@ -1268,7 +1265,6 @@ fn eval_sourced_file_with_timeout(
         timeout: Duration,
     ) -> Result<HashMap<String, String>> {
         const ENV_COMPLETE_MARKER: &[u8] = b"__OMG_ENV_SNAPSHOT_COMPLETE__\0";
-        const MAX_POLL_DELAY: Duration = Duration::from_millis(10);
 
         let which = script.map_or_else(
             || "baseline snapshot".to_string(),
@@ -1315,35 +1311,15 @@ fn eval_sourced_file_with_timeout(
             (buffer, result)
         });
 
-        let started = Instant::now();
-        let mut poll_delay = Duration::from_millis(1);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {}
-                Err(error) => {
-                    kill_process_group(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return Err(error).with_context(|| {
-                        format!("Failed to wait on {} while {which}", shell.display())
-                    });
-                }
-            }
-            if started.elapsed() >= timeout {
+        let status = match poll_child_exit(|| child.try_wait(), shell, &which, timeout) {
+            Ok(status) => status,
+            Err(error) => {
                 kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                anyhow::bail!(
-                    "{} timed out after {}ms while {which}",
-                    shell.display(),
-                    timeout.as_millis()
-                );
+                return Err(error);
             }
-            std::thread::sleep(poll_delay);
-            poll_delay = (poll_delay * 2).min(MAX_POLL_DELAY);
         };
 
         let (stdout_bytes, read_result) = reader
@@ -1390,6 +1366,40 @@ fn eval_sourced_file_with_timeout(
         unset,
         ..ResolvedEnv::default()
     })
+}
+
+#[cfg(unix)]
+fn poll_child_exit(
+    mut try_wait: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+    shell: &Path,
+    which: &str,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus> {
+    use std::time::{Duration, Instant};
+
+    const MAX_POLL_DELAY: Duration = Duration::from_millis(10);
+    let started = Instant::now();
+    let mut poll_delay = Duration::from_millis(1);
+    loop {
+        match try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to wait on {} while {which}", shell.display())
+                });
+            }
+        }
+        if started.elapsed() >= timeout {
+            anyhow::bail!(
+                "{} timed out after {}ms while {which}",
+                shell.display(),
+                timeout.as_millis()
+            );
+        }
+        std::thread::sleep(poll_delay);
+        poll_delay = (poll_delay * 2).min(MAX_POLL_DELAY);
+    }
 }
 
 #[cfg(unix)]
@@ -1509,5 +1519,14 @@ mod coverage_tests {
         }
         std::fs::write(&huge, script).expect("write oversized env script");
         assert!(eval_sourced_file(&huge, &env).is_err());
+
+        let err = poll_child_exit(
+            || Err(std::io::Error::other("waitpid fault")),
+            Path::new("/bin/sh"),
+            "test wait",
+            std::time::Duration::from_millis(50),
+        )
+        .expect_err("wait error must propagate");
+        assert!(err.to_string().contains("Failed to wait"));
     }
 }

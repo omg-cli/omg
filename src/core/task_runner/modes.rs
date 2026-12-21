@@ -62,6 +62,45 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
     run_task_watch_in(task_name, extra_args, &current_dir, true)
 }
 
+fn handle_watch_event(
+    watch_root: &Path,
+    tx: &std::sync::mpsc::SyncSender<()>,
+    res: std::result::Result<notify::Event, notify::Error>,
+) {
+    match res {
+        Ok(event) if should_rerun(watch_root, &event) => {
+            let _ = tx.try_send(());
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("{} Watch error: {error}", style::caution("!")),
+    }
+}
+
+fn watch_directory(watcher: &mut impl notify::Watcher, path: &Path) -> bool {
+    match watcher.watch(path, notify::RecursiveMode::Recursive) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "{} Failed to watch {}: {error}",
+                style::caution("!"),
+                path.display()
+            );
+            false
+        }
+    }
+}
+
+fn drain_watch_events(
+    receiver: &std::sync::mpsc::Receiver<()>,
+    debounce: Duration,
+    task_name: &str,
+    extra_args: &[String],
+) {
+    process_watch_events(receiver, debounce, || {
+        rerun_task_in_watch(task_name, extra_args);
+    });
+}
+
 fn run_task_watch_in(
     task_name: &str,
     extra_args: &[String],
@@ -84,13 +123,7 @@ fn run_task_watch_in(
     // pending trigger so slow jobs cannot accumulate unbounded event queues.
     let (tx, rx) = sync_channel::<()>(1);
     let mut watcher = RecommendedWatcher::new(
-        move |res: std::result::Result<notify::Event, notify::Error>| match res {
-            Ok(event) if should_rerun(&watch_root, &event) => {
-                let _ = tx.try_send(());
-            }
-            Ok(_) => {}
-            Err(error) => eprintln!("{} Watch error: {error}", style::caution("!")),
-        },
+        move |res| handle_watch_event(&watch_root, &tx, res),
         Config::default().with_poll_interval(Duration::from_millis(500)),
     )?;
 
@@ -103,15 +136,8 @@ fn run_task_watch_in(
         if !path.exists() {
             continue;
         }
-        match watcher.watch(&path, RecursiveMode::Recursive) {
-            Ok(()) => watched_any = true,
-            Err(error) => {
-                eprintln!(
-                    "{} Failed to watch {}: {error}",
-                    style::caution("!"),
-                    path.display()
-                );
-            }
+        if watch_directory(&mut watcher, &path) {
+            watched_any = true;
         }
     }
     if !watched_any {
@@ -132,9 +158,7 @@ fn run_task_watch_in(
         drop(watcher);
     }
 
-    process_watch_events(&rx, Duration::from_millis(300), || {
-        rerun_task_in_watch(task_name, extra_args);
-    });
+    drain_watch_events(&rx, Duration::from_millis(300), task_name, extra_args);
     Ok(())
 }
 
@@ -224,6 +248,12 @@ pub async fn run_tasks_parallel(tasks_str: &str, extra_args: &[String]) -> Resul
         })
         .collect();
 
+    collect_parallel_results(handles).await
+}
+
+async fn collect_parallel_results(
+    handles: Vec<tokio::task::JoinHandle<(String, Result<()>)>>,
+) -> Result<()> {
     let mut all_success = true;
     for handle in handles {
         match handle.await {
@@ -252,6 +282,7 @@ pub async fn run_tasks_parallel(tasks_str: &str, extra_args: &[String]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::Watcher as _;
     use tempfile::TempDir;
 
     #[test]
@@ -266,6 +297,32 @@ mod tests {
             .expect("watch setup with src dir");
 
         rerun_task_in_watch("omg-missing-watch-task", &[]);
+
+        // Missing root directory fails watcher.watch on the root fallback.
+        let missing = root_only.path().join("no-such-dir");
+        assert!(run_task_watch_in("omg-missing-watch-task", &[], &missing, false).is_err());
+
+        // Exercise watch_directory error path, handle_watch_event arms, and drain_watch_events.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(2);
+        let mut watcher =
+            notify::RecommendedWatcher::new(|_| {}, notify::Config::default()).expect("watcher");
+        assert!(!watch_directory(&mut watcher, &missing));
+
+        let valid_event =
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(root_only.path().join("src/main.rs"));
+        let ignored_event =
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(root_only.path().join("target/debug/out"));
+        handle_watch_event(root_only.path(), &tx, Ok(valid_event));
+        handle_watch_event(root_only.path(), &tx, Ok(ignored_event));
+        handle_watch_event(
+            root_only.path(),
+            &tx,
+            Err(notify::Error::generic("simulated watch error")),
+        );
+        drop(tx);
+        drain_watch_events(&rx, Duration::from_millis(1), "omg-missing-watch-task", &[]);
     }
 
     #[tokio::test]
@@ -279,5 +336,13 @@ mod tests {
             .await
             .expect_err("multiple missing tasks must fail");
         assert!(multi_err.to_string().contains("Some tasks failed"));
+
+        let panicked = tokio::task::spawn_blocking(|| -> (String, Result<()>) {
+            panic!("simulated parallel task panic");
+        });
+        let panic_err = collect_parallel_results(vec![panicked])
+            .await
+            .expect_err("panicked task must fail");
+        assert!(panic_err.to_string().contains("Some tasks failed"));
     }
 }

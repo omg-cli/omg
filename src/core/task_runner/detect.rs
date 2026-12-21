@@ -134,8 +134,23 @@ struct Pipfile {
     scripts: Option<HashMap<String, String>>,
 }
 
-pub(super) fn read_optional_file(path: &Path) -> Result<Option<String>> {
+fn read_bounded_reader(reader: impl std::io::Read, path: &Path, max_bytes: u64) -> Result<String> {
     use std::io::Read;
+    let mut content = String::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_string(&mut content)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    anyhow::ensure!(
+        content.len() as u64 <= max_bytes,
+        "Task file {} exceeds {} bytes; refusing to load",
+        path.display(),
+        max_bytes
+    );
+    Ok(content)
+}
+
+pub(super) fn read_optional_file(path: &Path) -> Result<Option<String>> {
     const MAX_TASK_FILE_BYTES: u64 = 1024 * 1024;
 
     let mut options = std::fs::OpenOptions::new();
@@ -167,17 +182,7 @@ pub(super) fn read_optional_file(path: &Path) -> Result<Option<String>> {
         path.display(),
         MAX_TASK_FILE_BYTES
     );
-    let mut content = String::new();
-    file.take(MAX_TASK_FILE_BYTES + 1)
-        .read_to_string(&mut content)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
-    anyhow::ensure!(
-        content.len() as u64 <= MAX_TASK_FILE_BYTES,
-        "Task file {} exceeds {} bytes; refusing to load",
-        path.display(),
-        MAX_TASK_FILE_BYTES
-    );
-    Ok(Some(content))
+    read_bounded_reader(file, path, MAX_TASK_FILE_BYTES).map(Some)
 }
 
 fn read_package_json(current_dir: &Path) -> Result<Option<PackageJson>> {
@@ -578,6 +583,28 @@ impl TaskDetector {
     }
 
     pub fn resolve(&self, task_name: &str, using: Option<&str>, all: bool) -> Result<Vec<Task>> {
+        self.resolve_with_selector(task_name, using, all, |items| {
+            if !console::user_attended() {
+                anyhow::bail!(
+                    "Task '{task_name}' exists in multiple ecosystems; rerun with --using <ecosystem>"
+                );
+            }
+            Select::with_theme(&ColorfulTheme::default())
+                .with_prompt("Which one did you mean?")
+                .items(items)
+                .default(0)
+                .interact()
+                .map_err(anyhow::Error::from)
+        })
+    }
+
+    fn resolve_with_selector(
+        &self,
+        task_name: &str,
+        using: Option<&str>,
+        all: bool,
+        select: impl FnOnce(&[String]) -> Result<usize>,
+    ) -> Result<Vec<Task>> {
         let all_tasks = self.detect_for(using)?;
         let mut matches: Vec<Task> = all_tasks
             .into_iter()
@@ -615,21 +642,12 @@ impl TaskDetector {
                 .map(|t| format!("{} (via {})", t.ecosystem, t.source))
                 .collect();
 
-            if !console::user_attended() {
-                anyhow::bail!(
-                    "Task '{task_name}' exists in multiple ecosystems; rerun with --using <ecosystem>"
-                );
-            }
             println!(
                 "{} Found '{}' in multiple ecosystems:",
                 style::runtime("OMG"),
                 task_name
             );
-            let selection = Select::with_theme(&ColorfulTheme::default())
-                .with_prompt("Which one did you mean?")
-                .items(&items)
-                .default(0)
-                .interact()?;
+            let selection = select(&items)?;
 
             return Ok(vec![matches.swap_remove(selection)]);
         }
@@ -774,5 +792,28 @@ mod tests {
             .resolve("dev", None, false)
             .expect_err("equal-priority ambiguity must fail in non-TTY");
         assert!(ambiguous.to_string().contains("multiple ecosystems"));
+
+        let chosen = detector
+            .resolve_with_selector("dev", None, false, |_| Ok(1))
+            .expect("injected selector picks second match");
+        assert_eq!(chosen.len(), 1);
+
+        // Cover manifests without scripts sections and bounded reader limit.
+        let bare = TempDir::new().expect("bare tempdir");
+        fs::write(bare.path().join("package.json"), r#"{"name":"noscripts"}"#).expect("pkg");
+        fs::write(
+            bare.path().join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n",
+        )
+        .expect("pyproject");
+        let bare_tasks = TaskDetector::new(bare.path().to_path_buf())
+            .expect("bare detector")
+            .detect()
+            .expect("bare detect");
+        assert!(bare_tasks.iter().any(|t| t.name == "install"));
+
+        let oversized = read_bounded_reader(&b"abcdef"[..], Path::new("fake.json"), 3)
+            .expect_err("oversized stream must fail");
+        assert!(oversized.to_string().contains("exceeds 3 bytes"));
     }
 }

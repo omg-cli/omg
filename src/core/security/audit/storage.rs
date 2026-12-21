@@ -86,6 +86,54 @@ pub(super) fn open_append_file(path: &Path) -> Result<File, AuditError> {
     open_regular_audit_file(&options, path)
 }
 
+pub(super) fn open_err(path: &Path, source: io::Error) -> AuditError {
+    AuditError::Open {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+pub(super) fn read_err(path: &Path, source: io::Error) -> AuditError {
+    AuditError::Read {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+pub(super) fn write_err(path: &Path, source: io::Error) -> AuditError {
+    AuditError::Write {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+pub(super) fn unlock_err(path: &Path, source: io::Error) -> AuditError {
+    AuditError::Unlock {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+pub(super) fn finish_locked_operation<T>(
+    result: Result<T, AuditError>,
+    unlock_result: Result<(), AuditError>,
+    context: &str,
+) -> Result<T, AuditError> {
+    match result {
+        Ok(value) => {
+            unlock_result?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(unlock_error) = unlock_result {
+                let error = tracing_safe_audit_text(&unlock_error.to_string());
+                tracing::warn!("Failed to unlock audit log after {context} error: {error}");
+            }
+            Err(error)
+        }
+    }
+}
+
 fn open_regular_audit_file(options: &OpenOptions, path: &Path) -> Result<File, AuditError> {
     let open = || -> io::Result<File> {
         let file = options.open(path)?;
@@ -97,10 +145,7 @@ fn open_regular_audit_file(options: &OpenOptions, path: &Path) -> Result<File, A
         }
         Ok(file)
     };
-    open().map_err(|source| AuditError::Open {
-        path: path.display().to_string(),
-        source,
-    })
+    open().map_err(|source| open_err(path, source))
 }
 
 pub(super) fn ensure_trailing_newline(file: &mut File) -> io::Result<()> {
@@ -118,15 +163,22 @@ pub(super) fn ensure_trailing_newline(file: &mut File) -> io::Result<()> {
 }
 
 pub(super) fn quarantine_corrupt_audit_log(path: &Path) -> Result<PathBuf, AuditError> {
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%S%.6fZ")
+        .to_string();
+    quarantine_corrupt_audit_log_with_stamp(path, &stamp)
+}
+
+fn quarantine_corrupt_audit_log_with_stamp(
+    path: &Path,
+    stamp: &str,
+) -> Result<PathBuf, AuditError> {
     if path.file_name().is_none() {
         return Err(AuditError::CreateDir {
             path: path.display().to_string(),
             source: io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"),
         });
     }
-    let stamp = jiff::Timestamp::now()
-        .strftime("%Y%m%dT%H%M%S%.6fZ")
-        .to_string();
 
     let mut quarantined = path.with_added_extension(format!("corrupt-{stamp}"));
     let mut counter = 1u32;
@@ -136,10 +188,7 @@ pub(super) fn quarantine_corrupt_audit_log(path: &Path) -> Result<PathBuf, Audit
         counter += 1;
     }
 
-    std::fs::rename(path, &quarantined).map_err(|source| AuditError::Write {
-        path: quarantined.display().to_string(),
-        source,
-    })?;
+    std::fs::rename(path, &quarantined).map_err(|source| write_err(&quarantined, source))?;
     Ok(quarantined)
 }
 
@@ -149,28 +198,13 @@ pub(super) fn with_audit_read_lock<T>(
 ) -> Result<T, AuditError> {
     let lock_path = path.with_extension("lock");
     let lock = open_lock_file(&lock_path)?;
-    lock.lock_shared().map_err(|source| AuditError::Open {
-        path: lock_path.display().to_string(),
-        source,
-    })?;
+    lock.lock_shared()
+        .map_err(|source| open_err(&lock_path, source))?;
     let result = operation();
-    let unlock_result = lock.unlock().map_err(|source| AuditError::Unlock {
-        path: lock_path.display().to_string(),
-        source,
-    });
-    match result {
-        Ok(value) => {
-            unlock_result?;
-            Ok(value)
-        }
-        Err(error) => {
-            if let Err(unlock_error) = unlock_result {
-                let error = tracing_safe_audit_text(&unlock_error.to_string());
-                tracing::warn!("Failed to unlock audit log after read error: {error}");
-            }
-            Err(error)
-        }
-    }
+    let unlock_result = lock
+        .unlock()
+        .map_err(|source| unlock_err(&lock_path, source));
+    finish_locked_operation(result, unlock_result, "read")
 }
 
 /// Bound allocation before parsing, even for an unterminated interior record.
@@ -246,10 +280,7 @@ pub(super) fn get_last_hash(path: &Path) -> Result<String, AuditError> {
     };
     let length = file
         .metadata()
-        .map_err(|source| AuditError::Read {
-            path: path.display().to_string(),
-            source,
-        })?
+        .map_err(|source| read_err(path, source))?
         .len();
     if length == 0 {
         return Ok("genesis".to_string());
@@ -259,17 +290,11 @@ pub(super) fn get_last_hash(path: &Path) -> Result<String, AuditError> {
     let max_tail_bytes = u64::try_from(MAX_AUDIT_ENTRY_BYTES + 3).unwrap_or(u64::MAX);
     let tail_start = length.saturating_sub(max_tail_bytes);
     file.seek(SeekFrom::Start(tail_start))
-        .map_err(|source| AuditError::Read {
-            path: path.display().to_string(),
-            source,
-        })?;
+        .map_err(|source| read_err(path, source))?;
     let mut tail = Vec::with_capacity(usize::try_from(length - tail_start).unwrap_or(0));
     file.take(max_tail_bytes)
         .read_to_end(&mut tail)
-        .map_err(|source| AuditError::Read {
-            path: path.display().to_string(),
-            source,
-        })?;
+        .map_err(|source| read_err(path, source))?;
 
     while tail
         .last()
@@ -352,7 +377,27 @@ mod storage_coverage_tests {
         assert_eq!(get_last_hash(&blank_only).expect("genesis"), "genesis");
         assert!(read_all_entries(&blank_only).expect("empty").is_empty());
 
+        let corrupt = dir.path().join("collide.jsonl");
+        std::fs::write(&corrupt, b"bad").expect("write corrupt");
+        let existing_q = corrupt.with_added_extension("corrupt-20260101T000000.000000Z");
+        std::fs::write(&existing_q, b"prior").expect("write existing quarantine");
+        let quarantined =
+            quarantine_corrupt_audit_log_with_stamp(&corrupt, "20260101T000000.000000Z")
+                .expect("quarantine with collision suffix");
+        assert!(quarantined.to_string_lossy().ends_with("-1"));
+
+        let err = finish_locked_operation::<()>(
+            Err(read_err(&blank_only, io::Error::other("read"))),
+            Err(unlock_err(&blank_only, io::Error::other("unlock"))),
+            "read",
+        );
+        assert!(err.is_err());
+
         #[cfg(unix)]
-        assert!(sync_audit_directory(&dir.path().join("no-such-dir")).is_err());
+        {
+            assert!(sync_audit_directory(&dir.path().join("no-such-dir")).is_err());
+            let dir_file = File::open(dir.path()).expect("open dir");
+            assert!(audit_lines(dir_file).next().expect("eisdir item").is_err());
+        }
     }
 }

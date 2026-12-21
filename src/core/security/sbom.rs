@@ -386,4 +386,24 @@ mod tests {
         let report: Sbom = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(report.bom_format, "CycloneDX");
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn export_default_writes_into_configured_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || SbomGenerator::new().export_default(&sample_sbom()).unwrap(),
+        );
+        assert!(path.is_file());
+        assert!(path.starts_with(dir.path().join("sbom")));
+    }
 }

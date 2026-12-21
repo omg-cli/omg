@@ -67,11 +67,9 @@ async fn assess(
             reports
         }
         Err(error) => {
-            tracing::warn!(
-                error = %crate::cli::style::sanitize_terminal_text(&error.to_string()),
-                packages = known.len(),
-                "Advisory source failed during package admission; degrading to unknown coverage"
-            );
+            let safe_error = crate::cli::style::sanitize_terminal_text(&error.to_string());
+            let package_count = known.len();
+            tracing::warn!(error = %safe_error, packages = package_count, "Advisory source failed during package admission; degrading to unknown coverage");
             known
                 .iter()
                 .cloned()

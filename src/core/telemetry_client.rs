@@ -207,7 +207,15 @@ impl Drop for RequestPermit<'_> {
 
 /// Send batched telemetry events with circuit breaker support
 pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
-    if !crate::core::telemetry::is_enhanced_telemetry_enabled() || events.is_empty() {
+    send_batch_if(
+        crate::core::telemetry::is_enhanced_telemetry_enabled(),
+        events,
+    )
+    .await
+}
+
+async fn send_batch_if(enabled: bool, events: Vec<TelemetryEvent>) -> Result<()> {
+    if !enabled || events.is_empty() {
         return Ok(());
     }
     send_batch_to(super::service_api::CLI_BATCH, &CIRCUIT, events).await
@@ -392,5 +400,25 @@ mod tests {
             .expect("200 OK batch");
         assert!(send_batch_to(&url, &circuit, vec![event]).await.is_err());
         server.await.expect("server done");
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn send_batch_if_respects_open_global_circuit_without_network() {
+        *CIRCUIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            CircuitState::Open(Instant::now());
+        let event = TelemetryEvent::Command(CommandEvent {
+            command: "status".to_string(),
+            duration_ms: 1,
+            success: true,
+            backend: None,
+        });
+        let result = send_batch_if(true, vec![event]).await;
+        *CIRCUIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CircuitState::Closed(0);
+        assert!(result.is_err());
     }
 }

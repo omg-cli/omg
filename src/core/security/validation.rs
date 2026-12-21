@@ -232,6 +232,17 @@ pub fn is_local_debian_package_file(name: &str) -> bool {
         && has_safe_archive_path_chars(name)
 }
 
+#[cfg(unix)]
+fn canonicalize_local_archive_with(
+    input: &std::path::Path,
+    safe_path: &str,
+    canonicalize: impl FnOnce(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> anyhow::Result<std::path::PathBuf> {
+    canonicalize(input).map_err(|error| {
+        anyhow::anyhow!("Cannot resolve local package archive {safe_path}: {error}")
+    })
+}
+
 /// Resolve a local package archive through an ownership and mode boundary.
 ///
 /// The archive and its immediate directory must be owned by root or the
@@ -253,9 +264,8 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
         "local package archive must not be a symlink: {safe_path}"
     );
 
-    let canonical = std::fs::canonicalize(input).map_err(|error| {
-        anyhow::anyhow!("Cannot resolve local package archive {safe_path}: {error}")
-    })?;
+    let canonical =
+        canonicalize_local_archive_with(input, &safe_path, |p| std::fs::canonicalize(p))?;
     let metadata = std::fs::metadata(&canonical)?;
     anyhow::ensure!(
         metadata.is_file(),
@@ -850,5 +860,22 @@ mod tests {
         let err = validate_local_package_file(fake_dir.to_str().expect("utf8"))
             .expect_err("directory archive must fail");
         assert!(err.to_string().contains("is not a regular file"));
+
+        let canon_err = canonicalize_local_archive_with(
+            std::path::Path::new("vanished.pkg.tar.zst"),
+            "vanished.pkg.tar.zst",
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "vanished",
+                ))
+            },
+        )
+        .expect_err("canonicalize failure must propagate");
+        assert!(
+            canon_err
+                .to_string()
+                .contains("Cannot resolve local package archive")
+        );
     }
 }

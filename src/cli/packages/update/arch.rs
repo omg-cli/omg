@@ -169,6 +169,12 @@ async fn run_full_sysupgrade() -> anyhow::Result<()> {
     run_sysupgrade().await
 }
 
+async fn list_updates_blocking() -> Result<Vec<UpdateInfo>> {
+    tokio::task::spawn_blocking(crate::package_managers::get_update_list)
+        .await
+        .context("Update listing task failed")?
+}
+
 /// Execute a full system upgrade and record it in history.
 ///
 /// Used by the privileged arms of `update --fast` / `--turbo`: previously
@@ -176,9 +182,7 @@ async fn run_full_sysupgrade() -> anyhow::Result<()> {
 /// success without upgrading anything.
 async fn run_sysupgrade() -> anyhow::Result<()> {
     let history = crate::core::history::HistoryManager::new()?;
-    let updates = tokio::task::spawn_blocking(crate::package_managers::get_update_list)
-        .await
-        .context("Update listing task failed")??;
+    let updates = list_updates_blocking().await?;
     let changes = history_changes(updates);
     let result = tokio::task::spawn_blocking(|| {
         crate::package_managers::execute_transaction(
@@ -205,9 +209,7 @@ pub async fn update_turbo() -> Result<()> {
         style::caution("⚡")
     );
 
-    let updates = tokio::task::spawn_blocking(crate::package_managers::get_update_list)
-        .await
-        .context("Update listing task failed")??;
+    let updates = list_updates_blocking().await?;
     if updates.is_empty() {
         println!();
         println!("  {} System is up to date!", style::positive("✓"));
@@ -331,6 +333,105 @@ pub(super) async fn update_omarchy_aur(yes: bool, attended: bool) -> Result<()> 
         AurUpdateMode::Omarchy { attended },
     )
     .await
+}
+
+fn print_no_updates_notice(policy_skipped: usize, aur_check_incomplete: bool, dry_run: bool) {
+    if policy_skipped == 0 && !aur_check_incomplete {
+        modern_ui::print_up_to_date();
+    } else {
+        modern_ui::print_info("No eligible updates from the completed checks");
+    }
+    if dry_run {
+        ui::print_dry_run_footer();
+    }
+}
+
+fn print_update_completion(
+    installed_count: usize,
+    policy_skipped: usize,
+    aur_check_incomplete: bool,
+) {
+    crate::core::usage::track_update_result(installed_count, true);
+    if installed_count > 0 {
+        modern_ui::print_success(&format!("Upgraded {installed_count} packages"));
+    } else if policy_skipped == 0 && !aur_check_incomplete {
+        modern_ui::print_up_to_date();
+    }
+}
+
+async fn apply_official_updates<FDef, FDir>(
+    official_count: usize,
+    needs_deferred_sync: bool,
+    run_deferred: FDef,
+    run_direct: FDir,
+) -> Result<()>
+where
+    FDef: std::future::Future<Output = Result<()>>,
+    FDir: std::future::Future<Output = Result<()>>,
+{
+    if needs_deferred_sync {
+        // Databases were refreshed before the prompt (or skipped via
+        // `--no-sync`). The child only commits the upgrade. `fullupdate`
+        // would download every repository again.
+        println!(
+            "  {} Upgrading {official_count} official packages...",
+            style::community("→")
+        );
+        run_deferred.await
+    } else {
+        let pb =
+            modern_ui::modern_spinner("Upgrading", &format!("{official_count} official packages"));
+        let result = run_direct.await;
+        if result.is_ok() {
+            modern_ui::finish_success(&pb, "Upgraded", &format!("{official_count} packages"));
+        } else {
+            modern_ui::finish_clear(&pb);
+        }
+        result
+    }
+}
+
+fn finalize_aur_build_outputs(
+    aur_updates: &mut Vec<PackageChange>,
+    installed: Vec<PackageChange>,
+    installed_count: usize,
+    failures: &[(&str, &anyhow::Error)],
+    skipped_outputs: &[String],
+    record: &impl Fn(Vec<PackageChange>, Result<()>) -> Result<()>,
+) -> Result<()> {
+    let failed_count = failures.len() + skipped_outputs.len();
+    for (package_base, error) in failures {
+        let error = style::sanitize_terminal_text(&format!("{error:#}"));
+        println!(
+            "  {} {}: {error}",
+            style::negative("✗"),
+            style::package(package_base)
+        );
+    }
+    if !skipped_outputs.is_empty() {
+        modern_ui::print_warning(&format!(
+            "Skipped {} AUR output(s) after prerequisite failures: {}",
+            skipped_outputs.len(),
+            skipped_outputs.join(", ")
+        ));
+    }
+    if failed_count > 0 {
+        modern_ui::print_warning(&format!(
+            "Upgraded {installed_count} packages, {failed_count} failed"
+        ));
+        // Keep installed split-package outputs available for rollback
+        // even when a different base fails in the same build wave.
+        if !installed.is_empty() {
+            record(installed, Ok(())).with_context(|| {
+                format!(
+                    "{failed_count} update failures and an error recording installed AUR packages"
+                )
+            })?;
+        }
+        anyhow::bail!("{failed_count} package(s) failed to update");
+    }
+    *aur_updates = installed;
+    Ok(())
 }
 
 #[expect(
@@ -479,14 +580,7 @@ async fn update_packages(
     println!();
 
     if all_updates.is_empty() {
-        if policy_skipped == 0 && !aur_check_incomplete {
-            modern_ui::print_up_to_date();
-        } else {
-            modern_ui::print_info("No eligible updates from the completed checks");
-        }
-        if dry_run {
-            ui::print_dry_run_footer();
-        }
+        print_no_updates_notice(policy_skipped, aur_check_incomplete, dry_run);
         return Ok(());
     }
 
@@ -530,31 +624,15 @@ async fn update_packages(
     let mut installed_count = 0;
 
     if !official_updates.is_empty() {
-        let result = if needs_deferred_sync {
-            // Databases were refreshed before the prompt (or skipped via
-            // `--no-sync`). The child only commits the upgrade. `fullupdate`
-            // would download every repository again.
-            println!(
-                "  {} Upgrading {official_count} official packages...",
-                style::community("→")
-            );
+        let result = apply_official_updates(
+            official_count,
+            needs_deferred_sync,
             crate::package_managers::arch::run_privileged_operation("update", &[], &[], || async {
                 Ok(())
-            })
-            .await
-        } else {
-            let pb = modern_ui::modern_spinner(
-                "Upgrading",
-                &format!("{official_count} official packages"),
-            );
-            let result = pm.update().await;
-            if result.is_ok() {
-                modern_ui::finish_success(&pb, "Upgraded", &format!("{official_count} packages"));
-            } else {
-                modern_ui::finish_clear(&pb);
-            }
-            result
-        };
+            }),
+            pm.update(),
+        )
+        .await;
         if result.is_ok() {
             installed_count += official_count;
         }
@@ -609,40 +687,15 @@ async fn update_packages(
             })
             .await
             .context("AUR history version refresh task failed")?;
-            let failed_count =
-                build_summary.failed_output_count() + build_summary.skipped_output_count();
-            for (package_base, error) in build_summary.failures() {
-                let error = style::sanitize_terminal_text(&format!("{error:#}"));
-                println!(
-                    "  {} {}: {error}",
-                    style::negative("✗"),
-                    style::package(package_base)
-                );
-            }
-            if build_summary.skipped_output_count() > 0 {
-                modern_ui::print_warning(&format!(
-                    "Skipped {} AUR output(s) after prerequisite failures: {}",
-                    build_summary.skipped_output_count(),
-                    build_summary.skipped_outputs().join(", ")
-                ));
-            }
-            if failed_count > 0 {
-                modern_ui::print_warning(&format!(
-                    "Upgraded {installed_count} packages, {failed_count} failed"
-                ));
-                // Keep installed split-package outputs available for rollback
-                // even when a different base fails in the same build wave.
-                if !installed.is_empty() {
-                    record(installed, Ok(())).with_context(|| {
-                        format!(
-                            "{failed_count} update failures and an error recording installed AUR packages"
-                        )
-                    })?;
-                }
-                anyhow::bail!("{failed_count} package(s) failed to update");
-            }
-            aur_updates = installed;
-            Ok(())
+            let failures: Vec<(&str, &anyhow::Error)> = build_summary.failures().collect();
+            finalize_aur_build_outputs(
+                &mut aur_updates,
+                installed,
+                installed_count,
+                &failures,
+                build_summary.skipped_outputs(),
+                &record,
+            )
         }
         .await;
         if let Err(error) = record(aur_updates, operation_result) {
@@ -650,12 +703,7 @@ async fn update_packages(
             return Err(error);
         }
     }
-    crate::core::usage::track_update_result(installed_count, true);
-    if installed_count > 0 {
-        modern_ui::print_success(&format!("Upgraded {installed_count} packages"));
-    } else if policy_skipped == 0 && !aur_check_incomplete {
-        modern_ui::print_up_to_date();
-    }
+    print_update_completion(installed_count, policy_skipped, aur_check_incomplete);
     Ok(())
 }
 
@@ -871,6 +919,78 @@ mod tests {
                         .expect("check-only update");
                 });
             },
+        );
+    }
+
+    #[tokio::test]
+    async fn update_reporting_official_apply_and_aur_finalization_helpers_cover_all_branches() {
+        let record_ok = |_: Vec<PackageChange>, _: Result<()>| Ok(());
+        let record_err =
+            |_: Vec<PackageChange>, _: Result<()>| anyhow::bail!("history write failed");
+
+        print_no_updates_notice(0, false, false);
+        print_no_updates_notice(1, true, true);
+        print_update_completion(2, 0, false);
+        print_update_completion(0, 0, false);
+        print_update_completion(0, 1, false);
+
+        apply_official_updates(
+            2,
+            true,
+            std::future::ready(Ok(())),
+            std::future::ready(Ok(())),
+        )
+        .await
+        .expect("deferred official update");
+        apply_official_updates(
+            2,
+            false,
+            std::future::ready(Ok(())),
+            std::future::ready(Ok(())),
+        )
+        .await
+        .expect("direct official update ok");
+        assert!(
+            apply_official_updates(
+                2,
+                false,
+                std::future::ready(Ok(())),
+                std::future::ready(Err(anyhow::anyhow!("alpm err"))),
+            )
+            .await
+            .is_err()
+        );
+
+        let mut aur_ok = history_changes(vec![update_info("paru", "AUR")]);
+        let installed_ok = aur_ok.clone();
+        finalize_aur_build_outputs(&mut aur_ok, installed_ok, 1, &[], &[], &record_ok)
+            .expect("clean aur build wave");
+
+        let mut aur_partial = history_changes(vec![update_info("paru", "AUR")]);
+        let installed_partial = aur_partial.clone();
+        let build_err = anyhow::anyhow!("makepkg failed");
+        let skipped = vec!["paru-dep".to_owned()];
+        assert!(
+            finalize_aur_build_outputs(
+                &mut aur_partial,
+                installed_partial.clone(),
+                1,
+                &[("broken-aur", &build_err)],
+                &skipped,
+                &record_ok,
+            )
+            .is_err()
+        );
+        assert!(
+            finalize_aur_build_outputs(
+                &mut aur_partial,
+                installed_partial,
+                1,
+                &[("broken-aur", &build_err)],
+                &skipped,
+                &record_err,
+            )
+            .is_err()
         );
     }
 

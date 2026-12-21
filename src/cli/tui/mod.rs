@@ -395,17 +395,31 @@ async fn run_app(
             });
         }
 
-        if should_refresh_team(
+        maybe_dispatch_team_refresh(
             app.current_tab,
-            team_refresh_in_flight,
-            last_team_refresh.elapsed(),
-        ) {
-            team_refresh_in_flight = true;
-            last_team_refresh = Instant::now();
-            dispatch_team_refresh(&team_tx, app::App::fetch_remote_team_status());
-        }
+            &mut team_refresh_in_flight,
+            &mut last_team_refresh,
+            &team_tx,
+            app::App::fetch_remote_team_status,
+        );
 
         tokio::task::yield_now().await;
+    }
+}
+
+fn maybe_dispatch_team_refresh<F>(
+    tab: app::Tab,
+    in_flight: &mut bool,
+    last_refresh: &mut Instant,
+    team_tx: &tokio::sync::mpsc::Sender<Option<crate::core::env::team::TeamStatus>>,
+    fetch: impl FnOnce() -> F,
+) where
+    F: Future<Output = Option<crate::core::env::team::TeamStatus>> + Send + 'static,
+{
+    if should_refresh_team(tab, *in_flight, last_refresh.elapsed()) {
+        *in_flight = true;
+        *last_refresh = Instant::now();
+        dispatch_team_refresh(team_tx, fetch());
     }
 }
 
@@ -512,6 +526,19 @@ fn handle_special_key_actions(
     key_code: KeyCode,
     action_tx: &tokio::sync::mpsc::Sender<ActionResult>,
 ) -> Option<app::ConfirmationAction> {
+    handle_special_key_actions_with(app, key_code, action_tx, app::App::run_security_audit)
+}
+
+fn handle_special_key_actions_with<F, Fut>(
+    app: &mut app::App,
+    key_code: KeyCode,
+    action_tx: &tokio::sync::mpsc::Sender<ActionResult>,
+    run_audit: F,
+) -> Option<app::ConfirmationAction>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<usize>> + Send + 'static,
+{
     if app.pending_confirmation.is_some() {
         match key_code {
             KeyCode::Enter => return app.take_confirmation(),
@@ -532,8 +559,9 @@ fn handle_special_key_actions(
             app.request_confirmation(app::ConfirmationAction::RemoveOrphans);
         }
         KeyCode::Char('a') if app.current_tab == app::Tab::Security => {
-            spawn_action(app, "security audit", action_tx, async {
-                let vulns = app::App::run_security_audit().await?;
+            let audit_fut = run_audit();
+            spawn_action(app, "security audit", action_tx, async move {
+                let vulns = audit_fut.await?;
                 Ok(format_security_audit_summary(vulns))
             });
         }
@@ -814,6 +842,10 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_action_and_team_refresh_deliver_results() {
+        async fn no_team_status() -> Option<crate::core::env::team::TeamStatus> {
+            None
+        }
+
         let mut app = app::App::new_detached();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         spawn_action(&mut app, "audit", &tx, async { Ok("clean".to_string()) });
@@ -824,7 +856,41 @@ mod tests {
         assert_eq!(outcome.expect("ok outcome"), "clean");
 
         let (team_tx, mut team_rx) = tokio::sync::mpsc::channel(1);
-        dispatch_team_refresh(&team_tx, async { None });
+        let mut in_flight = false;
+        let mut stale = Instant::now()
+            .checked_sub(Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS))
+            .unwrap_or_else(Instant::now);
+        maybe_dispatch_team_refresh(
+            app::Tab::Dashboard,
+            &mut in_flight,
+            &mut stale,
+            &team_tx,
+            no_team_status,
+        );
+        assert!(!in_flight);
+        maybe_dispatch_team_refresh(
+            app::Tab::Team,
+            &mut in_flight,
+            &mut stale,
+            &team_tx,
+            no_team_status,
+        );
+        assert!(in_flight);
         assert!(team_rx.recv().await.expect("team refresh").is_none());
+
+        let mut sec_app = app::App::new_detached().with_tab(app::Tab::Security);
+        let (sec_tx, mut sec_rx) = tokio::sync::mpsc::channel(1);
+        assert_eq!(
+            handle_special_key_actions_with(&mut sec_app, KeyCode::Char('a'), &sec_tx, || async {
+                Ok(2)
+            }),
+            None
+        );
+        let (sec_label, sec_outcome) = sec_rx.recv().await.expect("security audit result");
+        assert_eq!(sec_label, "security audit");
+        assert_eq!(
+            sec_outcome.expect("security audit ok"),
+            "2 reported vulnerabilities"
+        );
     }
 }

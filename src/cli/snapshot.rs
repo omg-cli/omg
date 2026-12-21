@@ -190,15 +190,11 @@ fn write_snapshot_file_exclusive(
     use std::io::Write as _;
     let mut temp = tempfile::NamedTempFile::new_in(dir)
         .with_context(|| format!("Failed to stage snapshot in {}", dir.display()))?;
+    let write_ctx = format!("Failed to write snapshot: {}", snapshot_path.display());
     temp.write_all(snapshot_content.as_bytes())
-        .context(format!(
-            "Failed to write snapshot: {}",
-            snapshot_path.display()
-        ))?;
-    temp.as_file().sync_all().context(format!(
-        "Failed to sync snapshot: {}",
-        snapshot_path.display()
-    ))?;
+        .context(write_ctx)?;
+    let sync_ctx = format!("Failed to sync snapshot: {}", snapshot_path.display());
+    temp.as_file().sync_all().context(sync_ctx)?;
     match std::fs::hard_link(temp.path(), snapshot_path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

@@ -286,11 +286,28 @@ impl App {
     }
 
     pub(crate) async fn fetch_remote_team_status() -> Option<TeamStatus> {
-        let license = crate::core::license::load_license()?;
-        if !license.is_token_valid() {
+        Self::fetch_remote_team_status_with(
+            crate::core::license::load_license,
+            crate::core::license::StoredLicense::is_token_valid,
+            crate::core::license::fetch_team_members,
+        )
+        .await
+    }
+
+    async fn fetch_remote_team_status_with<F, Fut>(
+        load_license: impl FnOnce() -> Option<crate::core::license::StoredLicense>,
+        is_valid: impl FnOnce(&crate::core::license::StoredLicense) -> bool,
+        fetch_members: F,
+    ) -> Option<TeamStatus>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<crate::core::license::TeamMember>>>,
+    {
+        let license = load_license()?;
+        if !is_valid(&license) {
             return None;
         }
-        let members = crate::core::license::fetch_team_members().await.ok()?;
+        let members = fetch_members().await.ok()?;
         Some(crate::core::env::team::TeamStatus {
             format_version: crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
             config: crate::core::env::team::TeamConfig {
@@ -1220,5 +1237,74 @@ short: 1 2 3
             "Active (env unverified)"
         );
         assert_eq!(App::fleet_member_drift_summary(false), "Inactive");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fetch_remote_team_status_maps_fleet_members_and_rejects_invalid_tokens() {
+        async fn empty_members() -> Result<Vec<crate::core::license::TeamMember>> {
+            Ok(Vec::new())
+        }
+
+        let _ = App::fetch_remote_team_status().await;
+
+        let license = crate::core::license::StoredLicense {
+            key: "OMG-TEST".to_string(),
+            tier: "team".to_string(),
+            features: Vec::new(),
+            customer: Some("Acme".to_string()),
+            expires_at: None,
+            validated_at: 0,
+            token: None,
+            machine_id: None,
+        };
+        assert!(
+            App::fetch_remote_team_status_with(|| Some(license.clone()), |_| false, empty_members)
+                .await
+                .is_none()
+        );
+        assert!(
+            App::fetch_remote_team_status_with(|| Some(license.clone()), |_| true, empty_members)
+                .await
+                .expect("empty fleet status")
+                .members
+                .is_empty()
+        );
+
+        let status = App::fetch_remote_team_status_with(
+            || Some(license),
+            |_| true,
+            || async {
+                Ok(vec![
+                    crate::core::license::TeamMember {
+                        machine_id: "m1".to_string(),
+                        hostname: Some("workstation".to_string()),
+                        os: None,
+                        arch: None,
+                        omg_version: None,
+                        last_seen_at: "2026-01-01T00:00:00Z".to_string(),
+                        is_active: true,
+                    },
+                    crate::core::license::TeamMember {
+                        machine_id: "m2".to_string(),
+                        hostname: None,
+                        os: None,
+                        arch: None,
+                        omg_version: None,
+                        last_seen_at: String::new(),
+                        is_active: false,
+                    },
+                ])
+            },
+        )
+        .await
+        .expect("remote team status");
+        assert_eq!(status.config.name, "Acme Fleet");
+        assert_eq!(status.members.len(), 2);
+        assert_eq!(
+            status.members[0].drift_summary.as_deref(),
+            Some("Active (env unverified)")
+        );
+        assert_eq!(status.members[1].drift_summary.as_deref(), Some("Inactive"));
     }
 }

@@ -1153,6 +1153,57 @@ fn install_managed_blocking(
         return Err(error);
     }
 
+    promote_and_activate_managed_tool(
+        tools_dir,
+        manager,
+        install_name,
+        &install_dir,
+        &staging_dir,
+        bin_dir,
+        has_previous_install,
+        &mut staging_guard,
+        &pb,
+        || {
+            // LINKING PHASE
+            // PEP 405: a venv is identified by a pyvenv.cfg marker next to bin/.
+            // Base interpreter files (python, pip, activate) in a venv are environment
+            // plumbing, not the installed tool's entry points, so don't link them into
+            // the shared bin dir where they would shadow system Python/pip.
+            // https://peps.python.org/pep-0405/
+            let is_venv = install_dir.join("pyvenv.cfg").is_file();
+            npm_admission
+                .as_ref()
+                .map_or(Ok(()), |admission| admission.verify(&install_dir))
+                .and_then(|()| {
+                    tool_admission
+                        .as_ref()
+                        .map_or(Ok(()), |admission| admission.verify(&install_dir))
+                })
+                .and_then(|()| {
+                    let linked = link_binaries(&install_dir, bin_dir, is_venv)?;
+                    anyhow::ensure!(
+                        linked > 0 || !matches!(manager, "go" | "cargo"),
+                        "{manager} produced no executable commands for '{install_name}'"
+                    );
+                    Ok(())
+                })
+        },
+    )
+}
+
+#[expect(clippy::too_many_arguments)] // Transaction boundary shares install paths, guard, progress bar, and activation closure
+fn promote_and_activate_managed_tool(
+    tools_dir: &Path,
+    manager: &str,
+    install_name: &str,
+    install_dir: &Path,
+    staging_dir: &Path,
+    bin_dir: &Path,
+    has_previous_install: bool,
+    staging_guard: &mut StagingDirGuard,
+    pb: &indicatif::ProgressBar,
+    activate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // Keep the backup until shared-bin activation also succeeds. Directory
     // promotion and command linking are one logical transaction.
     let mut backup_dir = None;
@@ -1162,8 +1213,8 @@ fn install_managed_blocking(
             unique_install_suffix()
         ));
         if let Err(error) = promote_staged_install_with(
-            &install_dir,
-            &staging_dir,
+            install_dir,
+            staging_dir,
             &backup,
             install_name,
             |from, to| fs::rename(from, to),
@@ -1173,7 +1224,7 @@ fn install_managed_blocking(
         }
         staging_guard.disarm();
         backup_dir = Some(backup);
-    } else if let Err(error) = fs::rename(&staging_dir, &install_dir) {
+    } else if let Err(error) = fs::rename(staging_dir, install_dir) {
         pb.finish_and_clear();
         return Err(error)
             .with_context(|| format!("Failed to promote staged install of '{install_name}'"));
@@ -1182,44 +1233,21 @@ fn install_managed_blocking(
     }
 
     pb.finish_and_clear();
-    // LINKING PHASE
-    // PEP 405: a venv is identified by a pyvenv.cfg marker next to bin/.
-    // Base interpreter files (python, pip, activate) in a venv are environment
-    // plumbing, not the installed tool's entry points, so don't link them into
-    // the shared bin dir where they would shadow system Python/pip.
-    // https://peps.python.org/pep-0405/
-    let is_venv = install_dir.join("pyvenv.cfg").is_file();
-    let activation = npm_admission
-        .as_ref()
-        .map_or(Ok(()), |admission| admission.verify(&install_dir))
-        .and_then(|()| {
-            tool_admission
-                .as_ref()
-                .map_or(Ok(()), |admission| admission.verify(&install_dir))
-        })
-        .and_then(|()| {
-            let linked = link_binaries(&install_dir, bin_dir, is_venv)?;
-            anyhow::ensure!(
-                linked > 0 || !matches!(manager, "go" | "cargo"),
-                "{manager} produced no executable commands for '{install_name}'"
-            );
-            Ok(())
-        });
-    if let Err(error) = activation {
+    if let Err(error) = activate() {
         let failed_dir = tools_dir.join(manager).join(format!(
             ".{install_name}.failed-{}",
             unique_install_suffix()
         ));
-        fs::rename(&install_dir, &failed_dir)
+        fs::rename(install_dir, &failed_dir)
             .context("Managed tool activation failed and rollback could not move it aside")?;
         let _failed_guard = StagingDirGuard::new(failed_dir);
         if let Some(backup) = &backup_dir {
-            return restore_backup_after_activation_failure(backup, &install_dir, bin_dir, error);
+            return restore_backup_after_activation_failure(backup, install_dir, bin_dir, error);
         }
-        cleanup_broken_managed_links(bin_dir, &install_dir)?;
+        cleanup_broken_managed_links(bin_dir, install_dir)?;
         return Err(error).context("Failed to activate managed tool");
     }
-    cleanup_broken_managed_links(bin_dir, &install_dir)?;
+    cleanup_broken_managed_links(bin_dir, install_dir)?;
     if let Some(backup) = backup_dir
         && let Err(error) = fs::remove_dir_all(&backup)
     {
@@ -1451,11 +1479,15 @@ pub fn list() -> Result<()> {
 }
 
 pub async fn remove(name: &str) -> Result<()> {
+    let (tools_dir, bin_dir) = get_dirs();
+    remove_in(name, &tools_dir, &bin_dir).await
+}
+
+async fn remove_in(name: &str, tools_dir: &Path, bin_dir: &Path) -> Result<()> {
     crate::core::security::validate_package_name(name)?;
 
-    let (tools_dir, bin_dir) = get_dirs();
     let mut candidates = Vec::new();
-    let registry = installed_registry_entry(&tools_dir, name)?;
+    let registry = installed_registry_entry(tools_dir, name)?;
     if let Some((manager, package, _)) = registry {
         if manager == "pacman" {
             return crate::cli::packages::remove(&[package.to_string()], false, false, false).await;
@@ -1508,7 +1540,7 @@ pub async fn remove(name: &str) -> Result<()> {
 
     // Cleanup symlinks (broken links)
     println!("  {} Cleaning symlinks...", style::dim("→"));
-    match fs::read_dir(&bin_dir) {
+    match fs::read_dir(bin_dir) {
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
@@ -1866,20 +1898,23 @@ mod tests {
     }
 
     #[test]
-    fn gem_update_preserves_the_exact_receipt_version() -> Result<()> {
-        let tools = tempfile::tempdir()?;
+    fn gem_update_preserves_the_exact_receipt_version() {
+        let tools = tempfile::tempdir().expect("tempdir");
         let install = tools.path().join("gem/fixture-gem");
-        fs::create_dir_all(install.join("bin"))?;
+        fs::create_dir_all(install.join("bin")).expect("gem bin");
         fs::write(
             install.join(".omg-security-receipt.json"),
             r#"{"manager":"gem","package":"fixture-gem@1.2.3"}"#,
-        )?;
-        assert_eq!(installed_tool_names_in(tools.path())?, ["fixture-gem"]);
+        )
+        .expect("write receipt");
         assert_eq!(
-            update_source(tools.path(), "fixture-gem")?,
+            installed_tool_names_in(tools.path()).expect("installed names"),
+            ["fixture-gem"]
+        );
+        assert_eq!(
+            update_source(tools.path(), "fixture-gem").expect("update source"),
             Some(("gem".into(), "fixture-gem@1.2.3".into()))
         );
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -3805,6 +3840,50 @@ esac
             .expect_err("colliding relink fails");
             assert!(err.to_string().contains("re-linking binaries failed"));
         }
+
+        let tx_root = tempfile::tempdir().expect("tx root");
+        let tx_tools = tx_root.path().join("tools");
+        let tx_bin = tx_root.path().join("bin");
+        fs::create_dir_all(tx_tools.join("cargo")).expect("cargo dir");
+        fs::create_dir_all(&tx_bin).expect("tx bin");
+        let tx_install = tx_tools.join("cargo/demo");
+        let tx_staging = tx_tools.join("cargo/.demo.staging-1");
+        fs::create_dir_all(&tx_staging).expect("tx staging");
+        let mut guard1 = StagingDirGuard::new(tx_staging.clone());
+        let pb = indicatif::ProgressBar::hidden();
+        let fail_activate = || anyhow::bail!("activation boom");
+        let err = promote_and_activate_managed_tool(
+            &tx_tools,
+            "cargo",
+            "demo",
+            &tx_install,
+            &tx_staging,
+            &tx_bin,
+            true,
+            &mut guard1,
+            &pb,
+            fail_activate,
+        )
+        .expect_err("missing previous install must fail promotion");
+        assert!(err.to_string().contains("move previous install"));
+
+        fs::create_dir_all(tx_install.join("bin")).expect("prev install");
+        let mut guard2 = StagingDirGuard::new(tx_staging.clone());
+        let err = promote_and_activate_managed_tool(
+            &tx_tools,
+            "cargo",
+            "demo",
+            &tx_install,
+            &tx_staging,
+            &tx_bin,
+            true,
+            &mut guard2,
+            &pb,
+            fail_activate,
+        )
+        .expect_err("activation failure with backup must restore previous version");
+        assert!(err.to_string().contains("previous version restored"));
+        assert!(tx_install.is_dir());
     }
 
     #[serial_test::serial]
@@ -3817,18 +3896,11 @@ esac
         fs::create_dir_all(tools_dir.join("npm/dup-tool/bin")).expect("npm dup");
         fs::create_dir_all(&bin_dir).expect("bin dir");
 
-        let data_dir = dir.path().to_path_buf();
-        temp_env::with_vars(
-            [
-                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
-                ("OMG_DATA_DIR", Some(data_dir.as_os_str())),
-            ],
-            || {
-                let err = futures::executor::block_on(remove("dup-tool"))
-                    .expect_err("ambiguous tool must fail");
-                assert!(err.to_string().contains("Ambiguous tool"));
-            },
-        );
+        let err = remove_in("dup-tool", &tools_dir, &bin_dir)
+            .await
+            .expect_err("ambiguous tool must fail");
+        assert!(err.to_string().contains("Ambiguous tool"));
+        assert!(update("no-such-tool-wave2").await.is_err());
 
         let receipt_tools = tempfile::tempdir().expect("receipt tools");
         let rt = receipt_tools.path();

@@ -16,22 +16,39 @@ pub(super) fn has_header(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<LockCoordinates> {
+    parse_with(
+        bytes,
+        &crate::core::paths::data_dir().join("versions/bun"),
+        admit_bun,
+        security::RuntimeAdmission::verify_before_execution,
+    )
+}
+
+fn admit_bun(installation: &Path) -> Result<security::RuntimeAdmission> {
+    security::require_selected_path("bun", installation)
+}
+
+fn parse_with<A>(
+    bytes: &[u8],
+    versions: &Path,
+    admit: impl FnOnce(&Path) -> Result<A>,
+    verify: impl FnOnce(&A) -> Result<()>,
+) -> Result<LockCoordinates> {
     ensure!(has_header(bytes), "Unrecognized Bun binary lockfile header");
     ensure!(
         bytes.len() <= MAX_METADATA_BYTES,
         "Bun lockfile exceeds its size limit"
     );
-    let versions = crate::core::paths::data_dir().join("versions/bun");
-    let version = common::get_current_version(&versions)
+    let version = common::get_current_version(versions)
         .context("Legacy bun.lockb review requires an active OMG-managed Bun")?;
     let installation = versions.join(version);
     ensure!(
         common::is_trusted_runtime_bin_dir(&installation),
         "Managed Bun root is not trusted for lockfile review"
     );
-    let admission = security::require_selected_path("bun", &installation)?;
     let executable = installation.join(if cfg!(windows) { "bun.exe" } else { "bun" });
     common::require_regular_file(&executable)?;
+    let admission = admit(&installation)?;
 
     let sandbox = tempfile::Builder::new().prefix("omg-bun-lock-").tempdir()?;
     let config = sandbox.path().join("bunfig.toml");
@@ -39,7 +56,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<LockCoordinates> {
     std::fs::write(&config, [])?;
     let mut command = Command::new(executable);
     configure(&mut command, sandbox.path(), &config);
-    admission.verify_before_execution()?;
+    verify(&admission)?;
     let rendered = tool_artifacts::run_with_timeout(
         command,
         "Bun binary lockfile review",
@@ -138,6 +155,49 @@ mod tests {
             command
                 .get_envs()
                 .any(|(k, v)| k == "BUN_CONFIG_NO_DOTENV" && v == Some(std::ffi::OsStr::new("1")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn parse_with_runs_renderer_and_admit_bun_rejects_unadmitted_install() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let versions = dir.path().join("versions/bun");
+        let install = versions.join("1.0.0");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&install, versions.join("current")).unwrap();
+        let fake_bun = install.join("bun");
+        std::fs::write(
+            &fake_bun,
+            b"#!/bin/sh\nprintf '# yarn lockfile v1\\n# bun ./bun.lockb --hash: 1234\\nlodash@4.17.10:\\n  version \"4.17.10\"\\n  resolved \"https://registry.npmjs.org/lodash/-/lodash-4.17.10.tgz\"\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let minimal = [BUN_LOCKB_HEADER, &[0]].concat();
+        // Production parse() and admit_bun() fail closed without an admission receipt.
+        let prod_err = temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || parse(&minimal),
+        );
+        assert!(prod_err.is_err());
+        assert!(admit_bun(&install).is_err());
+
+        // Seam test exercises sandbox setup, timeout runner, parse_rendered, and incomplete=true.
+        let result = parse_with(&minimal, &versions, |_| Ok(()), |()| Ok(())).unwrap();
+        assert!(result.incomplete);
+        assert!(
+            result
+                .coordinates
+                .contains(&("lodash".into(), "4.17.10".into()))
         );
     }
 }

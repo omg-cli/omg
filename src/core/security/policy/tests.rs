@@ -1767,9 +1767,10 @@ fn prepared_transaction_requires_advisory_evidence_for_explicit_policy() -> anyh
 #[test]
 #[serial_test::serial]
 fn explicit_policy_exists_and_handoff_fail_closed_on_dangling_symlink() {
-    if crate::config::Settings::rerun_test_unprivileged(
-        "core::security::policy::tests::explicit_policy_exists_and_handoff_fail_closed_on_dangling_symlink",
-    ) {
+    const NAME: &str = "core::security::policy::tests::explicit_policy_exists_and_handoff_fail_closed_on_dangling_symlink";
+    if crate::core::testing::run_isolated_test(NAME)
+        || crate::config::Settings::rerun_test_unprivileged(NAME)
+    {
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");

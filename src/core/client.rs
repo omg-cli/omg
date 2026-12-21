@@ -117,6 +117,15 @@ fn sync_stream_peer_uid(stream: &SyncUnixStream) -> std::io::Result<u32> {
             &raw mut len,
         )
     };
+    parse_peer_cred_result(rc, len, cred.uid)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_peer_cred_result(
+    rc: nix::libc::c_int,
+    len: nix::libc::socklen_t,
+    uid: u32,
+) -> std::io::Result<u32> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -125,7 +134,7 @@ fn sync_stream_peer_uid(stream: &SyncUnixStream) -> std::io::Result<u32> {
             "SO_PEERCRED returned unexpected credential length {len}"
         )));
     }
-    Ok(cred.uid)
+    Ok(uid)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -251,10 +260,7 @@ impl DaemonClient {
             match UnixStream::connect(&socket_path).await {
                 Ok(stream) => {
                     let expected_uid = nix::unistd::geteuid().as_raw();
-                    verify_daemon_peer_uid(
-                        stream.peer_cred().map(|cred| cred.uid()),
-                        expected_uid,
-                    )?;
+                    verify_daemon_peer_uid(stream.peer_cred().map(|c| c.uid()), expected_uid)?;
                     if attempt > 0 {
                         tracing::debug!("Connected to daemon after {} retries", attempt);
                     } else {
@@ -1149,6 +1155,7 @@ mod tests {
                     status_requests: 0,
                 }),
                 super::ResponseResult::Ping("wrong".to_string()),
+                super::ResponseResult::IndexRefreshed { packages: 42 },
             ];
             for (index, result) in expected.into_iter().enumerate() {
                 let frame = server.next().await.expect("frame").expect("bytes");
@@ -1171,8 +1178,33 @@ mod tests {
             let metrics = client.metrics().await.expect("metrics");
             assert_eq!(metrics.requests_total, 3);
             assert!(client.metrics().await.is_err());
+            assert_eq!(client.refresh_index().await.expect("refresh"), 42);
         };
 
         tokio::join!(requester, responder);
+    }
+
+    #[test]
+    fn wait_for_socket_ready_and_peer_cred_error_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!super::wait_for_daemon_ready(
+            &dir.path().join("missing.sock"),
+            2,
+            std::time::Duration::from_nanos(1),
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(super::parse_peer_cred_result(-1, 0, 0).is_err());
+            assert!(super::parse_peer_cred_result(0, 0, 0).is_err());
+            assert_eq!(
+                super::parse_peer_cred_result(
+                    0,
+                    std::mem::size_of::<nix::libc::ucred>() as nix::libc::socklen_t,
+                    1000,
+                )
+                .expect("valid cred"),
+                1000
+            );
+        }
     }
 }

@@ -154,13 +154,11 @@ impl RubyManager {
             &expected_tag,
             archive_name,
         )?;
+        let download_err =
+            format!("Failed to download pre-built Ruby {version}. Try: omg list ruby --available");
         download_with_progress(self.client, download_url, &download_path, &checksum)
             .await
-            .with_context(|| {
-                format!(
-                    "Failed to download pre-built Ruby {version}. Try: omg list ruby --available"
-                )
-            })?;
+            .context(download_err)?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, download_url, &version)

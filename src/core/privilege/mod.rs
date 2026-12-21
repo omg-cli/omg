@@ -191,12 +191,10 @@ fn elevate_if_needed_with_root(args: &[String], running_as_root: bool) -> anyhow
                 .context("Failed to start elevation thread")?
                 .join()
                 .map_err(|_| anyhow::anyhow!("elevation thread panicked"))?
-        })?;
+        })
     } else {
-        run_elevation(&args_refs)?;
+        run_elevation(&args_refs)
     }
-
-    Ok(())
 }
 
 /// Request elevation with full `argv` (including `argv[0]`, the executable name).
@@ -265,6 +263,21 @@ fn validate_elevation_operation(operation: &str, args: &[String]) -> std::io::Re
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod elevate_wrapper_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn elevate_if_needed_and_elevate_for_operation_wrappers_execute_safely() {
+        let args = vec!["omg".to_string(), "sync".to_string()];
+        temp_env::with_var("CARGO_PRIMARY_PACKAGE", Some("1"), || {
+            let _ = elevate_if_needed(&args);
+            let _ = elevate_for_operation("sync", &args);
+        });
+    }
+}
 
 #[cfg(all(test, unix))]
 mod trusted_program_tests;
