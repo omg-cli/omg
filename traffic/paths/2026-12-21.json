@@ -1,0 +1,53 @@
+{
+  "data": [
+    {
+      "count": 9,
+      "path": "/omg-cli/omg",
+      "title": "Overview",
+      "uniques": 7
+    },
+    {
+      "count": 2,
+      "path": "/omg-cli/omg/releases/tag/v0.2.1",
+      "title": "/releases/tag/v0.2.1",
+      "uniques": 2
+    },
+    {
+      "count": 1,
+      "path": "/PyRo1121/omg/blob/main/THIRD-PARTY-LICENSES.md",
+      "title": "g/blob/main/THIRD-PARTY-LICENSES.md",
+      "uniques": 1
+    },
+    {
+      "count": 1,
+      "path": "/omg-cli/omg/blob/main/handoff.md",
+      "title": "/blob/main/handoff.md",
+      "uniques": 1
+    },
+    {
+      "count": 1,
+      "path": "/omg-cli/omg/commits",
+      "title": "/commits",
+      "uniques": 1
+    },
+    {
+      "count": 1,
+      "path": "/omg-cli/omg/compare/v0.2.1...main",
+      "title": "/compare/v0.2.1...main",
+      "uniques": 1
+    },
+    {
+      "count": 1,
+      "path": "/omg-cli/omg/pull/1215",
+      "title": "/pull/1215",
+      "uniques": 1
+    },
+    {
+      "count": 1,
+      "path": "/omg-cli/omg/pulls",
+      "title": "/pulls",
+      "uniques": 1
+    }
+  ],
+  "date": "2026-12-21"
+}
