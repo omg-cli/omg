@@ -910,7 +910,7 @@ with socket.socket(socket.AF_UNIX) as server:
         self.assertEqual(PRODUCER.OMARCHY_CASES['omarchy-runtime-foreign-lock'].lock_location, 'foreign')
         script = PRODUCER.omarchy_guest_script()
         self.assertIn('runtime_environment=()', script)
-        self.assertIn('coordination_lock=/tmp/omarchy-update.lock', script)
+        self.assertIn('coordination_lock="$case_dir/data/run/omarchy-update.lock"', script)
         self.assertIn('flock --nonblock 9 9< \"$coordination_lock\"', script)
         self.assertIn('foreign fallback lock was preserved', script)
 

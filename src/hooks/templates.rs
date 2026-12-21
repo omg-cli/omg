@@ -23,11 +23,10 @@ fi
 
 zmodload zsh/datetime
 
-_omg_filter_path() {
-  local _omg_in="$1" _omg_out="" _omg_seg _omg_owned _omg_skip _omg_first=1 _omg_has_more
-  shift
-  if [[ -z "$_omg_in" ]]; then
-    REPLY=""
+_omg_remove_path_once() {
+  local _omg_in="$1" _omg_target="$2" _omg_out="" _omg_seg _omg_removed=0 _omg_first=1 _omg_has_more
+  if [[ -z "$_omg_in" || -z "$_omg_target" ]]; then
+    REPLY="$_omg_in"
     return 0
   fi
   local _omg_rem="$_omg_in"
@@ -40,14 +39,9 @@ _omg_filter_path() {
       _omg_seg=$_omg_rem
       _omg_has_more=0
     fi
-    _omg_skip=0
-    for _omg_owned in "$@"; do
-      if [[ -n "$_omg_owned" && "$_omg_seg" == "$_omg_owned" ]]; then
-        _omg_skip=1
-        break
-      fi
-    done
-    if (( ! _omg_skip )); then
+    if (( ! _omg_removed )) && [[ "$_omg_seg" == "$_omg_target" ]]; then
+      _omg_removed=1
+    else
       if (( _omg_first )); then
         _omg_out=$_omg_seg
         _omg_first=0
@@ -58,6 +52,16 @@ _omg_filter_path() {
     (( _omg_has_more )) || break
   done
   REPLY=$_omg_out
+}
+
+_omg_filter_path() {
+  local _omg_cur="$1" _omg_owned
+  shift
+  for _omg_owned in "$@"; do
+    _omg_remove_path_once "$_omg_cur" "$_omg_owned"
+    _omg_cur=$REPLY
+  done
+  REPLY=$_omg_cur
 }
 
 _omg_reset_path() {
@@ -191,11 +195,10 @@ if [[ $- == *i* && -z ${_OMG_NOTICE_STARTED+x} ]]; then
   \command omg __update-notice
 fi
 
-_omg_filter_path() {
-  local _omg_in="$1" _omg_out="" _omg_seg _omg_owned _omg_skip _omg_first=1 _omg_has_more
-  shift
-  if [[ -z "$_omg_in" ]]; then
-    REPLY=""
+_omg_remove_path_once() {
+  local _omg_in="$1" _omg_target="$2" _omg_out="" _omg_seg _omg_removed=0 _omg_first=1 _omg_has_more
+  if [[ -z "$_omg_in" || -z "$_omg_target" ]]; then
+    REPLY="$_omg_in"
     return 0
   fi
   local _omg_rem="$_omg_in"
@@ -208,14 +211,9 @@ _omg_filter_path() {
       _omg_seg=$_omg_rem
       _omg_has_more=0
     fi
-    _omg_skip=0
-    for _omg_owned in "$@"; do
-      if [[ -n "$_omg_owned" && "$_omg_seg" == "$_omg_owned" ]]; then
-        _omg_skip=1
-        break
-      fi
-    done
-    if (( ! _omg_skip )); then
+    if (( ! _omg_removed )) && [[ "$_omg_seg" == "$_omg_target" ]]; then
+      _omg_removed=1
+    else
       if (( _omg_first )); then
         _omg_out=$_omg_seg
         _omg_first=0
@@ -226,6 +224,16 @@ _omg_filter_path() {
     (( _omg_has_more )) || break
   done
   REPLY=$_omg_out
+}
+
+_omg_filter_path() {
+  local _omg_cur="$1" _omg_owned
+  shift
+  for _omg_owned in "$@"; do
+    _omg_remove_path_once "$_omg_cur" "$_omg_owned"
+    _omg_cur=$REPLY
+  done
+  REPLY=$_omg_cur
 }
 
 _omg_reset_path() {
@@ -340,11 +348,13 @@ end
 function _omg_hook --on-variable PWD --on-event fish_prompt
   set -l _omg_base $PATH
   for _omg_owned in $_OMG_PATH_ADDITIONS
-    while set -l index (contains -i -- $_omg_owned $_omg_base)
+    set -l index (contains -i -- $_omg_owned $_omg_base)
+    if test -n "$index"
       set -e _omg_base[$index]
     end
     if set -q VIRTUAL_ENV; and set -q _OLD_VIRTUAL_PATH
-      while set -l index (contains -i -- $_omg_owned $_OLD_VIRTUAL_PATH)
+      set index (contains -i -- $_omg_owned $_OLD_VIRTUAL_PATH)
+      if test -n "$index"
         set -e _OLD_VIRTUAL_PATH[$index]
       end
     end

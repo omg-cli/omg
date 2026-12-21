@@ -11008,8 +11008,15 @@ if [ "$#" -ge 4 ] && [ "$1" = -C ]; then
         printf '%s\\n' "$sha"
         exit 0
     fi
-    if [ "$#" -eq 4 ] && [ "$3" = show ] && [ "$4" = "${sha}:.SRCINFO" ]; then
-        printf 'pkgbase = demo\\npkgver = 1\\npkgrel = 1\\narch = any\\npkgname = demo\\n'
+    if [ "$#" -eq 4 ] && [ "$3" = cat-file ] && [ "$4" = --batch ]; then
+        payload=$(printf 'pkgbase = demo\\npkgver = 1\\npkgrel = 1\\narch = any\\npkgname = demo\\n')
+        while IFS= read -r spec; do
+            if [ "$spec" = "${sha}:.SRCINFO" ]; then
+                printf '%s blob %s\\n%s\\n\\n' "$sha" "$((${#payload} + 1))" "$payload"
+            else
+                printf '%s missing\\n' "$spec"
+            fi
+        done
         exit 0
     fi
     if [ "$#" -eq 5 ] && [ "$3" = checkout ] && [ "$4" = --detach ] && [ "$5" = "$sha" ]; then
@@ -11038,27 +11045,31 @@ if mode == 'git-contract':
         sha = '0123456789abcdef0123456789abcdef01234567'
         bounded_log = ['log', '--no-show-signature', '--format=%H', '--max-count=10001']
         commands = [
-            (bounded_log, True),
-            (['log', '--format=%H'], False),
-            (bounded_log[:-1], False),
-            (['log', '--format=%H', '--max-count=10001'], False),
-            (bounded_log[:-1] + ['--max-count=10002'], False),
-            (['show', sha + ':.SRCINFO'], True),
-            (['show', 'fixture-commit:.SRCINFO'], False),
-            (['checkout', '--detach', sha], True),
-            (['checkout', '--detach', 'fixture-commit'], False),
+            (bounded_log, None, True),
+            (['log', '--format=%H'], None, False),
+            (bounded_log[:-1], None, False),
+            (['log', '--format=%H', '--max-count=10001'], None, False),
+            (bounded_log[:-1] + ['--max-count=10002'], None, False),
+            (['cat-file', '--batch'], (sha + ':.SRCINFO\n').encode(), True),
+            (['cat-file', '--batch'], b'fixture-commit:.SRCINFO\n', True),
+            (['checkout', '--detach', sha], None, True),
+            (['checkout', '--detach', 'fixture-commit'], None, False),
         ]
-        for arguments, accepted in commands:
+        for arguments, stdin_bytes, accepted in commands:
             result = subprocess.run([git, '-C', checkout] + arguments,
-                                    capture_output=True, timeout=5)
+                                    input=stdin_bytes, capture_output=True, timeout=5)
             if (result.returncode == 0) != accepted:
                 raise RuntimeError('Git fixture contract mismatch for ' + repr(arguments) +
                                    ': status=' + str(result.returncode) +
                                    ' stderr=' + repr(result.stderr))
             if arguments == bounded_log and result.stdout != (sha + '\n').encode():
                 raise RuntimeError('Git fixture must emit one full commit ID: ' + repr(result.stdout))
-            if arguments == ['show', sha + ':.SRCINFO'] and b'pkgver = 1\n' not in result.stdout:
-                raise RuntimeError('Git fixture must emit historical metadata: ' + repr(result.stdout))
+            if arguments == ['cat-file', '--batch'] and stdin_bytes == (sha + ':.SRCINFO\n').encode():
+                if b' blob 63\n' not in result.stdout or b'pkgver = 1\n' not in result.stdout:
+                    raise RuntimeError('Git fixture must emit historical metadata blob: ' + repr(result.stdout))
+            if arguments == ['cat-file', '--batch'] and stdin_bytes == b'fixture-commit:.SRCINFO\n':
+                if result.stdout != b'fixture-commit:.SRCINFO missing\n':
+                    raise RuntimeError('Git fixture must report unknown commit as missing: ' + repr(result.stdout))
         with open(os.path.join(checkout, 'PKGBUILD')) as recipe:
             if 'intentional-history-fixture-failure' not in recipe.read():
                 raise RuntimeError('Git fixture must preserve the intentional build failure')

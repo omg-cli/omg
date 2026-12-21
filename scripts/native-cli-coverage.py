@@ -1892,9 +1892,10 @@ OMARCHY_CASE_SETUP
   coordination_lock="$case_dir/run/omarchy-update.lock"
   if test "$lock_location" != session; then
     runtime_environment=()
-    coordination_lock=/tmp/omarchy-update.lock
+    coordination_lock="$case_dir/data/run/omarchy-update.lock"
   fi
   if test "$lock_location" = foreign; then
+    install -d -m 700 -o nobody -g nobody "$case_dir/data/run"
     if test -e "$coordination_lock"; then
       test -f "$coordination_lock" && test ! -L "$coordination_lock"
       test "$(stat -c '%u:%a' "$coordination_lock")" = "$(id -u nobody):600"

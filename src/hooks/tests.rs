@@ -1606,6 +1606,10 @@ printf '%s\n%s\n%s\n' "$PATH" "$_OMG_PATH_PREFIX" "$_OLD_VIRTUAL_PATH"
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
         lines,
-        vec!["/venv/bin:/tmp/a1/bin:/usr/bin", "/venv/bin", "/usr/bin",]
+        vec![
+            "/venv/bin:/tmp/a1/bin:/tmp/a[1]/bin:/usr/bin",
+            "/venv/bin",
+            "/usr/bin",
+        ]
     );
 }
