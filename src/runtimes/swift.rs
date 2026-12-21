@@ -412,8 +412,8 @@ impl SwiftManager {
         let version_dir = self.versions_dir.join(&version);
 
         if is_valid_version_dir(&version_dir)
-            && fs::symlink_metadata(version_dir.join(SWIFT_BINARY))
-                .is_ok_and(|meta| meta.file_type().is_file())
+            && super::common::require_internal_runtime_binary(&version_dir, Path::new(SWIFT_BINARY))
+                .is_ok()
         {
             print_already_installed("Swift", &version);
             return self.use_version(&version);
@@ -490,8 +490,8 @@ impl SwiftManager {
         url: &str,
     ) -> Result<()> {
         let version_dir = self.versions_dir.join(version);
-        if !fs::symlink_metadata(staging.path().join(SWIFT_BINARY))
-            .is_ok_and(|meta| meta.file_type().is_file())
+        if super::common::require_internal_runtime_binary(staging.path(), Path::new(SWIFT_BINARY))
+            .is_err()
         {
             remove_file_best_effort(download_path, "runtime archive");
             anyhow::bail!(

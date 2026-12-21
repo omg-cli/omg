@@ -137,7 +137,7 @@ def main():
     require('OMG_ISOLATED_FIXTURE_TEST' not in os.environ, 'Unexpected inherited isolated-test marker')
     manifest = project/'Cargo.toml'
     features = feature_closure(tomllib.loads(manifest.read_text()), args.features.split(','))
-    require({'fedora', 'pgp', 'license', 'rusqlite', 'sequoia-openpgp'} == features,
+    require({'fedora', 'pgp', 'license'} == features,
             'Expected native Fedora CI feature closure')
     artifact = select_libtest(args.artifacts.read_text(), manifest, features)
     target = Path(os.environ.get('CARGO_TARGET_DIR', project/'target')).resolve()
