@@ -9,7 +9,7 @@ function __omg_dynamic_complete
     end
 
     if test -n "$last"
-        set -l suggestions (omg complete --shell fish --current "$cur" --last "$last" --full "$full" 2>/dev/null)
+        set -l suggestions (command omg complete --shell fish --current "$cur" --last "$last" --full "$full" 2>/dev/null)
         or return
         string join -- \n $suggestions
     end
