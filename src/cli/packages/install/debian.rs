@@ -363,7 +363,11 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         println!("{}", style::sanitize_terminal_text(line));
     }
-    crate::cli::ui::print_dry_run_footer();
+    println!(
+        "  {} {} No changes will be made (dry run)",
+        style::info("ℹ"),
+        style::dim("•")
+    );
     Ok(())
 }
 

@@ -1589,10 +1589,8 @@ mod tests {
         assert_eq!(classify_archive("tool.tgz"), Some(ArchiveKind::TarGz));
         assert_eq!(classify_archive("tool.zip"), Some(ArchiveKind::Zip));
         assert_eq!(classify_archive("tool.tar.xz"), Some(ArchiveKind::TarXz));
-        assert_eq!(
-            classify_archive("tool-linux-amd64"),
-            Some(ArchiveKind::BareBinary)
-        );
+        let host_bare = format!("tool-{}-{}", host_os_tokens()[0], host_arch_tokens()[0]);
+        assert_eq!(classify_archive(&host_bare), Some(ArchiveKind::BareBinary));
         assert_eq!(classify_archive("tool.tar.bz2"), None);
         assert_eq!(classify_archive("tool.7z"), None);
     }

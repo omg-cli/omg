@@ -3550,7 +3550,7 @@ esac
                    if line.startswith('generate-man\t'))
         page = '.TH "omg" "1"\n.SH "NAME"\nomg\\-command\n.SH "SYNOPSIS"\nomg\n'
         pages = tuple((ROOT / 'tests/man_page_inventory.txt').read_text().splitlines())
-        self.assertEqual(len(pages), 140)
+        self.assertEqual(len(pages), 141)
         product = f'''[[ "$1" == generate-man && "$2" == --output ]] || exit 70
 mkdir -p "$3"
 for name in {shlex.join(pages)}; do
@@ -3566,7 +3566,7 @@ printf 'Generated {len(pages)} man pages\\n'
             ('find "$3" -type f ! -name omg.1 ! -name omg-generate-man.1 -delete\n'
              'printf "Generated 2 man pages\\n"; exit 0\n', 'FAIL'),
             ('touch "$3/omg-invented.1"\n', 'FAIL'),
-            ('printf "Generated 141 man pages\\n"; exit 0\n', 'FAIL'),
+            (f'printf "Generated {len(pages) + 1} man pages\\n"; exit 0\n', 'FAIL'),
         ):
             with self.subTest(mutation=mutation):
                 announcement = f"printf 'Generated {len(pages)} man pages\\n'"

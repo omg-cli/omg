@@ -4384,7 +4384,7 @@
         "license",
         "pgp"
       ],
-      "sha256": "c0c21262d14806fd7563d7d62f2ea39e785497e067b1cc8e527196128079f618"
+      "sha256": "aa8fe3740ec8bf086f52d0b0f5b6caf910d1c8f4bb131f879c71d68b1320df4f"
     },
     {
       "binary": "omgd",
@@ -4404,7 +4404,7 @@
         "license",
         "pgp"
       ],
-      "sha256": "c0c21262d14806fd7563d7d62f2ea39e785497e067b1cc8e527196128079f618"
+      "sha256": "aa8fe3740ec8bf086f52d0b0f5b6caf910d1c8f4bb131f879c71d68b1320df4f"
     },
     {
       "binary": "omgd",
@@ -4424,7 +4424,7 @@
         "license",
         "pgp"
       ],
-      "sha256": "c0c21262d14806fd7563d7d62f2ea39e785497e067b1cc8e527196128079f618"
+      "sha256": "aa8fe3740ec8bf086f52d0b0f5b6caf910d1c8f4bb131f879c71d68b1320df4f"
     },
     {
       "binary": "omgd",
@@ -4444,7 +4444,7 @@
         "license",
         "pgp"
       ],
-      "sha256": "c0c21262d14806fd7563d7d62f2ea39e785497e067b1cc8e527196128079f618"
+      "sha256": "aa8fe3740ec8bf086f52d0b0f5b6caf910d1c8f4bb131f879c71d68b1320df4f"
     },
     {
       "binary": "omgd",
@@ -4464,7 +4464,7 @@
         "macos",
         "pgp"
       ],
-      "sha256": "c0c21262d14806fd7563d7d62f2ea39e785497e067b1cc8e527196128079f618"
+      "sha256": "aa8fe3740ec8bf086f52d0b0f5b6caf910d1c8f4bb131f879c71d68b1320df4f"
     },
     {
       "binary": "omgd",
@@ -4482,7 +4482,7 @@
       "features": [
         "debian-pure"
       ],
-      "sha256": "7931e44ee2c12b63b3b05e5ded6c20c348d64533d3cc77b4ecbbd76c59382d38"
+      "sha256": "74376c757731e0988e05e488a98a00fff7449af99e182d0dd945c448de7efb66"
     },
     {
       "binary": "omgd",
@@ -4499,7 +4499,7 @@
         "license",
         "pgp"
       ],
-      "sha256": "c0c21262d14806fd7563d7d62f2ea39e785497e067b1cc8e527196128079f618"
+      "sha256": "aa8fe3740ec8bf086f52d0b0f5b6caf910d1c8f4bb131f879c71d68b1320df4f"
     },
     {
       "binary": "omgd",
@@ -4518,7 +4518,7 @@
         "license",
         "pgp"
       ],
-      "sha256": "c0c21262d14806fd7563d7d62f2ea39e785497e067b1cc8e527196128079f618"
+      "sha256": "aa8fe3740ec8bf086f52d0b0f5b6caf910d1c8f4bb131f879c71d68b1320df4f"
     },
     {
       "binary": "omgd",

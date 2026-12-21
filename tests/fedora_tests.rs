@@ -800,7 +800,24 @@ mod dnf_integration {
             let home = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")?;
-            let socket = home.path().join("omg.sock");
+            struct SocketCleanup(std::path::PathBuf);
+            impl Drop for SocketCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let socket = if nix::unistd::geteuid().is_root() {
+                let path = omg_lib::core::paths::socket_path();
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                }
+                let _ = std::fs::remove_file(&path);
+                path
+            } else {
+                home.path().join("omg.sock")
+            };
+            let _cleanup = SocketCleanup(socket.clone());
             let listener = UnixListener::bind(&socket)?;
             listener.set_nonblocking(true)?;
             let mut command = std::process::Command::new("/usr/bin/timeout");

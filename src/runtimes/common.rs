@@ -6129,7 +6129,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    // macOS APFS enforces valid UTF-8 filenames and rejects `b"1.0.\xff"` with EILSEQ.
+    #[cfg(target_os = "linux")]
     fn staging_and_non_utf8_versions_are_hidden_from_both_queries() -> anyhow::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let temp = TempDir::new()?;

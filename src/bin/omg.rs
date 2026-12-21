@@ -8,9 +8,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(feature = "license")]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 
 #[cfg(feature = "license")]
@@ -2999,10 +2997,11 @@ mod tests {
                 omg_lib::core::env::distro::Distro::Debian
                     | omg_lib::core::env::distro::Distro::Ubuntu
             );
-        assert_eq!(command_requires_root(&orphans), !native_fedora);
+        let macos = matches!(distro, omg_lib::core::env::distro::Distro::MacOS);
+        assert_eq!(command_requires_root(&orphans), !native_fedora && !macos);
         assert_eq!(
             command_requires_root(&cache),
-            !native_fedora && !native_debian
+            !native_fedora && !native_debian && !macos
         );
         assert_eq!(command_requires_root(&Commands::Sync), !native_fedora);
     }

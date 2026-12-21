@@ -522,12 +522,21 @@ fn search_sync_official_only(query: &str, limit: usize, backend: Backend) -> Res
         // Keep the synchronous detail path when the daemon can still answer.
         if should_offer_picker(false) {
             let entries = picker_entries(&packages);
-            if let Some(name) = pick_package(&entries)?
-                && !super::info_sync(&name)?
-            {
-                crate::cli::tea::run_blocking_future(async move {
-                    super::info_after_fast_miss(&name).await
-                })??;
+            if let Some(name) = pick_package(&entries)? {
+                let details = match super::info_sync(&name) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => crate::cli::tea::run_blocking_future(async move {
+                        super::info_after_fast_miss(&name).await
+                    })
+                    .and_then(std::convert::identity),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = details {
+                    eprintln!(
+                        "Failed to show package details: {}",
+                        style::sanitize_terminal_diagnostic(&format!("{error:#}"))
+                    );
+                }
             }
         }
         Ok(true)
