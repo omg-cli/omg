@@ -1666,6 +1666,10 @@ mod tests {
         *REPORT_USAGE_ENDPOINT_OVERRIDE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        assert_eq!(
+            UsageStats::report_usage_endpoint().as_ref(),
+            crate::core::service_api::REPORT_USAGE
+        );
         server.await.expect("server done");
         sync_res.expect("loopback usage sync succeeds");
     }

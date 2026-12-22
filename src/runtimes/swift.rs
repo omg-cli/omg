@@ -329,10 +329,6 @@ impl SwiftManager {
     /// install. A failed refresh falls back to the existing cache with a
     /// warning; with neither cached keys nor a fresh download the install
     /// fails closed.
-    async fn ensure_keyring(&self) -> Result<PathBuf> {
-        self.ensure_keyring_from(SWIFT_KEYS_URL).await
-    }
-
     async fn ensure_keyring_from(&self, keys_url: &str) -> Result<PathBuf> {
         if let Some(parent) = self.keyring_path.parent() {
             fs::create_dir_all(parent).with_context(|| {
@@ -427,6 +423,9 @@ impl SwiftManager {
             print_already_installed("Swift", &version);
             return self.use_version(&version);
         }
+        self.confirm_install_version(&version, version_confirmed)
+            .await?;
+
         let ubuntu = ubuntu_release()?;
         let arch_suffix = host_arch_suffix()?;
         super::common::require_unoccupied_install_destination(&version_dir)?;
@@ -436,9 +435,6 @@ impl SwiftManager {
             style::runtime("OMG"),
             style::caution(&version)
         );
-
-        self.confirm_install_version(&version, version_confirmed)
-            .await?;
 
         let url = tarball_url(&version, &ubuntu, arch_suffix);
         let sig_url = format!("{url}.sig");
@@ -455,7 +451,7 @@ impl SwiftManager {
             "{} Fetching Swift release-signing keys...",
             style::informative("→")
         );
-        let keyring = self.ensure_keyring().await?;
+        let keyring = self.ensure_keyring_from(SWIFT_KEYS_URL).await?;
 
         // Fetch the detached `.sig` sidecar (bounded to 16 KiB) BEFORE
         // downloading the ~1 GiB tarball so missing/invalid signatures fail fast.
@@ -1314,10 +1310,16 @@ mod tests {
         fs::write(&keyring_path, b"not-a-valid-keyring").expect("write cached keyring");
         let fixture = super::super::test_https::HttpsFixture::new(
             "api.github.com",
-            vec![(
-                "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
-                br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
-            )],
+            vec![
+                (
+                    "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+                    br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
+                ),
+                (
+                    "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+                    br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
+                ),
+            ],
         )
         .await
         .expect("swift api fixture");
@@ -1347,6 +1349,8 @@ mod tests {
             .confirm_install_version("6.2.0", false)
             .await
             .expect("unconfirmed version verifies against upstream releases");
-        assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
+        // Uninstalled exact version hits `install` -> `confirm_install_version(..., false)` and fails cleanly.
+        assert!(manager.install("6.9.9").await.is_err());
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
     }
 }

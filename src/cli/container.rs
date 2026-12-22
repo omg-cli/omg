@@ -930,6 +930,10 @@ mod tests {
             .is_err(),
             "shell() must reject malformed env after validating a good image"
         );
+        assert!(
+            shell(None, None, &["INVALID_ENV".to_string()], &[]).is_err(),
+            "shell() without an image override must still reject malformed env"
+        );
         for bad_tag in ["", "app\u{202e}tag", "app\u{200b}tag", "app;rm"] {
             assert!(
                 build(None, bad_tag, false, &[], &None).is_err(),

@@ -2780,16 +2780,21 @@ mod tests {
 
     #[tokio::test]
     async fn accept_and_spawn_client_rejects_mismatched_peer_uid() {
-        use tokio::io::AsyncWriteExt as _;
+        use super::super::handlers::tests::{PausedInfoBackend, PausedLookup};
+        use super::super::protocol::encode_frame;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let manager: Arc<dyn crate::package_managers::PackageManager> =
-            Arc::new(crate::core::testing::TestPackageManager::new());
+        let backend = Arc::new(PausedInfoBackend {
+            inner: crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path()),
+            started: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+            lookup: PausedLookup::Status,
+        });
         let state = Arc::new(
             DaemonState::new_isolated(
                 dir.path(),
                 crate::daemon::index::PackageIndex::empty(),
-                manager,
+                backend.clone(),
             )
             .expect("isolated state"),
         );
@@ -2808,9 +2813,9 @@ mod tests {
         ));
         assert!(connections.is_empty());
 
-        // Matching UID spawns client task; sending an oversized frame length
-        // causes handle_client to return Err and hit the error-logging branch.
-        let (mut client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        // Matching UID spawns client task; closing the peer mid-request causes
+        // handle_client to return Err(BrokenPipe) and hit the error-logging branch.
+        let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
         assert!(super::accept_and_spawn_client(
             server_stream,
             nix::unistd::getuid().as_raw(),
@@ -2819,11 +2824,17 @@ mod tests {
             &permits,
             &mut connections,
         ));
-        client_stream
-            .write_all(&u32::MAX.to_be_bytes())
-            .await
-            .expect("write oversized frame header");
-        drop(client_stream);
+        let mut client = tokio_util::codec::Framed::new(
+            client_stream,
+            LengthDelimitedCodec::builder()
+                .max_frame_length(super::super::protocol::MAX_FRAME_SIZE)
+                .new_codec(),
+        );
+        let req = encode_frame(&Request::Status { id: 104 }).expect("encode");
+        client.send(req.into()).await.expect("send");
+        backend.started.notified().await;
+        drop(client);
+        backend.resume.notify_one();
         while let Some(res) = connections.join_next().await {
             res.expect("client task joined");
         }

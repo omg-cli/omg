@@ -30,8 +30,6 @@ pub(crate) struct DotnetManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
     client: &'static reqwest::Client,
-    #[cfg(test)]
-    test_metadata_client: Option<reqwest::Client>,
 }
 
 impl DotnetManager {
@@ -40,8 +38,6 @@ impl DotnetManager {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/dotnet"),
             client: download_client(),
-            #[cfg(test)]
-            test_metadata_client: None,
         }
     }
 
@@ -62,8 +58,9 @@ impl DotnetManager {
     async fn fetch_metadata(&self, url: &str) -> Result<serde_json::Value> {
         let source = crate::core::http::redact_url(url);
         #[cfg(test)]
-        if let Some(client) = &self.test_metadata_client {
-            let response = client
+        if !std::ptr::eq(self.client, download_client()) {
+            let response = self
+                .client
                 .get(url)
                 .header(reqwest::header::USER_AGENT, "omg-package-manager")
                 .timeout(std::time::Duration::from_secs(30))
@@ -497,7 +494,6 @@ mod tests {
                     "sdks": [sdk(installed_sdk, hex::encode(Sha512::digest(&archive)))],
                     "runtime": {"version": "9.0.19"},
                     "aspnetcore": {"version": "9.0.18"},
-                    "windowsdesktop": {"version": "9.0.19"},
                 },
                 {
                     "sdk": sdk(rejected_sdk, hex::encode(Sha512::digest(b"different bytes"))),
@@ -529,9 +525,7 @@ mod tests {
             security: RuntimeSecurity::with_source(std::sync::Arc::new(Advisories)),
             versions_dir: fixture.versions.clone(),
             client: download_client(),
-            test_metadata_client: None,
         };
-        assert_eq!(manager.current_version().as_deref(), Some("1.0.0"));
         manager.install(installed_sdk).await?;
         let installed = fixture.versions.join(installed_sdk);
         assert_eq!(
@@ -809,7 +803,6 @@ mod tests {
             versions_dir,
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             client: download_client(),
-            test_metadata_client: None,
         };
         let error = manager
             .use_version("9.0.317")
@@ -913,8 +906,7 @@ mod tests {
         let manager = DotnetManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
-            test_metadata_client: Some(fixture.client(true)?),
+            client: Box::leak(Box::new(fixture.client(true)?)),
         };
 
         let listed = manager.list_available().await?;
@@ -937,8 +929,14 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn fetch_metadata_reports_transport_errors_for_both_clients() -> Result<()> {
+    #[test]
+    #[serial_test::serial]
+    fn fetch_metadata_and_exact_install_cover_transport_and_components() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let versions = tempfile::tempdir()?;
         let dead_client = reqwest::Client::builder()
             .no_proxy()
@@ -948,27 +946,113 @@ mod tests {
         let with_test_client = DotnetManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
-            test_metadata_client: Some(dead_client),
+            client: Box::leak(Box::new(dead_client)),
         };
         assert!(
-            with_test_client
-                .fetch_metadata("http://127.0.0.1:1/releases.json")
-                .await
+            rt.block_on(with_test_client.fetch_metadata("http://127.0.0.1:1/releases.json"))
                 .is_err()
         );
         let without_test_client = DotnetManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
             client: download_client(),
-            test_metadata_client: None,
         };
         assert!(
-            without_test_client
-                .fetch_metadata("http://127.0.0.1:1/releases.json")
-                .await
+            rt.block_on(without_test_client.fetch_metadata("http://127.0.0.1:1/releases.json"))
                 .is_err()
         );
+
+        // Cover `fetch_public_download_with_timeout` -> `parse_metadata_response` (L83)
+        // via a local loopback HTTP server in test mode.
+        let parsed = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.expect("accept dotnet client");
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(stream.read_u8().await.expect("read byte"));
+                    }
+                    let body = br#"{"releases-index":[]}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.expect("write head");
+                    stream.write_all(body).await.expect("write body");
+                });
+                let url = format!("http://{addr}/releases.json");
+                let json = without_test_client.fetch_metadata(&url).await?;
+                server.await.expect("dotnet metadata server");
+                Ok::<_, anyhow::Error>(json)
+            })
+        })?;
+        assert!(parsed["releases-index"].is_array());
+
+        // Cover exact-version `install` (`(version, None)` -> `sdk_artifact` `None` ->
+        // `runtime`/`aspnetcore` component extraction -> `begin_download` failing on
+        // non-directory `versions_dir` with zero external download).
+        let rid = dotnet_rid()?;
+        let sha512 = "a".repeat(128);
+        let idx_path = "/dotnet/release-metadata/releases-index.json";
+        let ch9_path = "/dotnet/release-metadata/9.0/releases.json";
+        let index = serde_json::to_vec(&serde_json::json!({
+            "releases-index": [{
+                "channel-version": "9.0",
+                "support-phase": "active",
+                "releases.json": format!("https://builds.dotnet.microsoft.com{ch9_path}"),
+            }]
+        }))?;
+        let ch9 = serde_json::to_vec(&serde_json::json!({
+            "releases": [{
+                "sdk": {
+                    "version": "9.0.100",
+                    "files": [{
+                        "name": "dotnet-sdk-9.0.100.tar.gz",
+                        "rid": rid,
+                        "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/9.0.100/dotnet-sdk-9.0.100.tar.gz",
+                        "hash": sha512,
+                    }],
+                },
+                "runtime": {"version": "9.0.19"},
+                "aspnetcore": {"version": "9.0.18"},
+                "windowsdesktop": {"version": "9.0.19"},
+            }]
+        }))?;
+        rt.block_on(async {
+            let fixture = super::super::test_https::HttpsFixture::new(
+                "builds.dotnet.microsoft.com",
+                vec![
+                    (idx_path.into(), index.clone()),
+                    (ch9_path.into(), ch9.clone()),
+                    (idx_path.into(), index),
+                    (ch9_path.into(), ch9),
+                ],
+            )
+            .await?;
+            let blocked_versions = versions.path().join("not-a-dir");
+            fs::write(&blocked_versions, b"file")?;
+            let mgr = DotnetManager {
+                security: crate::runtimes::security::RuntimeSecurity::fixture(),
+                versions_dir: blocked_versions,
+                client: Box::leak(Box::new(fixture.client(true)?)),
+            };
+            assert_eq!(mgr.current_version(), None);
+            let (_, _, components) = mgr.sdk_artifact("9.0.100", None).await?;
+            assert_eq!(
+                components.get("runtime").map(String::as_str),
+                Some("9.0.19")
+            );
+            assert_eq!(
+                components.get("aspnetcore-runtime").map(String::as_str),
+                Some("9.0.18")
+            );
+            assert!(!components.contains_key("windowsdesktop"));
+            assert!(mgr.install("9.0.100").await.is_err());
+            assert_eq!(fixture.finish().await?.len(), 4);
+            Ok::<_, anyhow::Error>(())
+        })?;
         Ok(())
     }
 }

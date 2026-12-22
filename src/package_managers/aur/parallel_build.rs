@@ -382,6 +382,47 @@ impl ParallelBuilder {
         authorized_jobs: &mut HashMap<String, AuthorizedBuild>,
         sudoloop: Option<&Arc<crate::core::sudoloop::SudoLoop>>,
     ) -> Result<ParallelBuildSummary> {
+        self.build_level_with(
+            level_num,
+            total_levels,
+            packages,
+            jobs,
+            authorized_jobs,
+            sudoloop,
+            Self::run_authorized_job,
+        )
+        .await
+    }
+
+    fn run_authorized_job(
+        client: Arc<AurClient>,
+        authorized: AuthorizedBuild,
+        sudoloop: Option<Arc<crate::core::sudoloop::SudoLoop>>,
+    ) -> futures::future::BoxFuture<'static, Result<super::client::BuiltPackages>> {
+        Box::pin(async move {
+            client
+                .install_authorized_package_outputs(authorized, sudoloop.as_deref())
+                .await
+        })
+    }
+
+    async fn build_level_with<R>(
+        &self,
+        level_num: usize,
+        total_levels: usize,
+        packages: &[String],
+        jobs: &HashMap<String, BuildJob>,
+        authorized_jobs: &mut HashMap<String, AuthorizedBuild>,
+        sudoloop: Option<&Arc<crate::core::sudoloop::SudoLoop>>,
+        run_job: R,
+    ) -> Result<ParallelBuildSummary>
+    where
+        R: Fn(
+            Arc<AurClient>,
+            AuthorizedBuild,
+            Option<Arc<crate::core::sudoloop::SudoLoop>>,
+        ) -> futures::future::BoxFuture<'static, Result<super::client::BuiltPackages>>,
+    {
         // Builds within a wave run concurrently. Successful archives install
         // once per wave; INSTALL_LOCK serializes ALPM.
         crate::cli::modern_ui::print_section(&format!(
@@ -416,11 +457,7 @@ impl ParallelBuilder {
                 })?;
 
                 tracing::info!("Building {} for outputs {:?}", job.package, job.outputs);
-                let task = tasks.spawn(async move {
-                    client
-                        .install_authorized_package_outputs(authorized, task_sudoloop.as_deref())
-                        .await
-                });
+                let task = tasks.spawn(run_job(client, authorized, task_sudoloop));
                 in_flight_jobs.insert(task.id(), job);
             }
 
@@ -778,5 +815,51 @@ mod tests {
             .await
             .expect("build_packages_with executes through execute_build_waves");
         assert_eq!(wave_summary.failed_output_count(), 1);
+
+        // Cover build_level_with Ok(archives) -> preserve_installed_reasons -> install_built_packages_with_attended.
+        let unattended_client =
+            Arc::new(AurClient::test_client_in(temp.path().join("aur-ok"), false));
+        let unattended_builder = ParallelBuilder::new(Arc::clone(&unattended_client), 1);
+        let hook_job = BuildJob::new("wave-hook".to_owned(), Vec::new());
+        let jobs = HashMap::from([("wave-hook".to_owned(), hook_job)]);
+        let mut auths = HashMap::from([(
+            "wave-hook".to_owned(),
+            unattended_client
+                .test_authorized_build("wave-hook")
+                .await
+                .expect("auth"),
+        )]);
+        let hook_dir = temp.path().join("hook-archive");
+        std::fs::create_dir(&hook_dir).expect("mkdir hook_dir");
+        let built = AurClient::test_built_hooked_package(&hook_dir).expect("built hook");
+        let built_slot = Arc::new(std::sync::Mutex::new(Some(built)));
+        let run_hook = |_, _, _| {
+            let built = built_slot
+                .lock()
+                .expect("lock")
+                .take()
+                .expect("built package");
+            Box::pin(async move { Ok(built) })
+                as futures::future::BoxFuture<
+                    'static,
+                    Result<crate::package_managers::aur::client::BuiltPackages>,
+                >
+        };
+        let err = unattended_builder
+            .build_level_with(
+                1,
+                1,
+                &["wave-hook".to_owned()],
+                &jobs,
+                &mut auths,
+                None,
+                run_hook,
+            )
+            .await
+            .expect_err("unattended hooked wave archive must fail install");
+        assert!(
+            err.to_string().contains("attended approval is required"),
+            "{err:#}"
+        );
     }
 }

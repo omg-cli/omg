@@ -262,7 +262,7 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
     }
 
     // Configure daemon startup
-    maybe_configure_daemon_startup(&mut stdout, skip_daemon, state.daemon_startup).await?;
+    configure_daemon_startup(&mut stdout, state.daemon_startup).await?;
 
     // Configure telemetry
     apply_telemetry_config(&mut stdout, state.telemetry_enabled)?;
@@ -1090,17 +1090,6 @@ fn initial_daemon_startup(
     }
 }
 
-async fn maybe_configure_daemon_startup(
-    stdout: &mut io::Stdout,
-    skip_daemon: bool,
-    startup: DaemonStartup,
-) -> Result<()> {
-    if !skip_daemon {
-        configure_daemon_startup(stdout, startup).await?;
-    }
-    Ok(())
-}
-
 fn print_completion(stdout: &mut io::Stdout, state: &WizardState) -> Result<()> {
     println!();
     execute!(
@@ -1479,10 +1468,7 @@ mod tests {
         );
 
         let mut stdout = io::stdout();
-        maybe_configure_daemon_startup(&mut stdout, true, DaemonStartup::Manual)
-            .await
-            .expect("skip daemon");
-        maybe_configure_daemon_startup(&mut stdout, false, DaemonStartup::Manual)
+        configure_daemon_startup(&mut stdout, DaemonStartup::Manual)
             .await
             .expect("manual daemon");
 
@@ -1546,6 +1532,7 @@ mod tests {
         temp_env::with_var("OMG_CONFIG_DIR", Some(cfg_dir.path()), || {
             apply_build_config(&mut stdout2, &cfg).expect("apply build config to isolated dir");
         });
+        let _ = run_interactive(true, true).await;
     }
 
     struct FailWriter;

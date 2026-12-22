@@ -1935,6 +1935,34 @@ mod tests {
             client: Box::leak(Box::new(bad_digest_fixture.client(true)?)),
         };
         assert!(fresh_mgr.install("1.2.3").await.is_err());
+
+        // Valid URL + valid inline digest reaches `begin_download(&self.versions_dir)?`
+        // and fails locally because `versions_dir` is a regular file (zero download).
+        let valid_digest_json = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": "v1.2.3",
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("https://github.com/omg-fixtures/registry/releases/download/v1.2.3/{asset_name}"),
+                "digest": format!("sha256:{}", "a".repeat(64))
+            }]
+        }]))?;
+        let valid_digest_fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/omg-fixtures/registry/releases?per_page=30&page=1".into(),
+                valid_digest_json,
+            )],
+        )
+        .await?;
+        let blocked_mgr = GenericToolManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            spec: &INSTALL_FIXTURE,
+            versions_dir: file,
+            client: Box::leak(Box::new(valid_digest_fixture.client(true)?)),
+        };
+        assert!(blocked_mgr.install("1.2.3").await.is_err());
+
         let dummy_release = GithubRelease {
             tag_name: "v1.2.3".to_owned(),
             prerelease: false,

@@ -1018,10 +1018,65 @@ pub async fn check_slsa(
     package: &str,
     certificate_identity: &SlsaCertificateIdentity,
     bundle: Option<&str>,
-    _ctx: &CliContext,
+    ctx: &CliContext,
 ) -> Result<()> {
+    Box::pin(check_slsa_with(
+        package,
+        certificate_identity,
+        bundle,
+        ctx,
+        verify_slsa_files,
+    ))
+    .await
+}
+
+async fn verify_slsa_files(
+    path: std::path::PathBuf,
+    bundle: Option<String>,
+    certificate_identity: String,
+    certificate_oidc_issuer: String,
+) -> Result<crate::core::security::slsa::SlsaVerificationResult> {
     use crate::core::security::SlsaVerifier;
 
+    let verifier = SlsaVerifier::new();
+    if let Some(bundle_path) = bundle {
+        let bundle_file = std::path::Path::new(&bundle_path);
+        if !bundle_file.exists() {
+            anyhow::bail!("Sigstore bundle not found: {bundle_path}");
+        }
+        verifier
+            .verify_bundle(
+                &path,
+                bundle_file,
+                &certificate_identity,
+                &certificate_oidc_issuer,
+            )
+            .await
+            .map_err(Into::into)
+    } else {
+        verifier
+            .verify_provenance(
+                &path,
+                None::<&std::path::Path>,
+                &certificate_identity,
+                &certificate_oidc_issuer,
+            )
+            .await
+            .map_err(Into::into)
+    }
+}
+
+async fn check_slsa_with<F, Fut>(
+    package: &str,
+    certificate_identity: &SlsaCertificateIdentity,
+    bundle: Option<&str>,
+    _ctx: &CliContext,
+    verify: F,
+) -> Result<()>
+where
+    F: FnOnce(std::path::PathBuf, Option<String>, String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::core::security::slsa::SlsaVerificationResult>>,
+{
     let certificate_oidc_issuer = certificate_identity.oidc_issuer.as_str();
     let certificate_identity = certificate_identity.identity.as_str();
 
@@ -1044,30 +1099,13 @@ pub async fn check_slsa(
         anyhow::bail!("File not found: {package}");
     }
 
-    let verifier = SlsaVerifier::new();
-    let result = if let Some(bundle_path) = bundle {
-        let bundle_file = std::path::Path::new(bundle_path);
-        if !bundle_file.exists() {
-            anyhow::bail!("Sigstore bundle not found: {bundle_path}");
-        }
-        verifier
-            .verify_bundle(
-                path,
-                bundle_file,
-                certificate_identity,
-                certificate_oidc_issuer,
-            )
-            .await?
-    } else {
-        verifier
-            .verify_provenance(
-                path,
-                None::<&std::path::Path>,
-                certificate_identity,
-                certificate_oidc_issuer,
-            )
-            .await?
-    };
+    let result = verify(
+        path.to_path_buf(),
+        bundle.map(ToOwned::to_owned),
+        certificate_identity.to_owned(),
+        certificate_oidc_issuer.to_owned(),
+    )
+    .await?;
 
     finish_slsa_verification(&result)
 }
@@ -1539,8 +1577,32 @@ pub async fn fix_vulnerabilities(
     dry_run: bool,
     yes: bool,
     min_severity: &str,
-    _ctx: &CliContext,
+    ctx: &CliContext,
 ) -> Result<()> {
+    Box::pin(fix_vulnerabilities_with(
+        dry_run,
+        yes,
+        min_severity,
+        ctx,
+        security_audit_result,
+        package_has_available_update,
+    ))
+    .await
+}
+
+async fn fix_vulnerabilities_with<FScan, FutScan, FUpd>(
+    dry_run: bool,
+    yes: bool,
+    min_severity: &str,
+    _ctx: &CliContext,
+    scan_fn: FScan,
+    has_update: FUpd,
+) -> Result<()>
+where
+    FScan: FnOnce() -> FutScan,
+    FutScan: std::future::Future<Output = Result<crate::core::security::scan::SecurityAuditResult>>,
+    FUpd: Fn(&str) -> Result<bool>,
+{
     #[cfg(not(feature = "arch"))]
     fix_requires_arch()?;
     #[cfg(feature = "arch")]
@@ -1558,10 +1620,11 @@ pub async fn fix_vulnerabilities(
     );
 
     #[cfg(unix)]
-    let scan_result = security_audit_result().await?;
+    let scan_result = scan_fn().await?;
 
     #[cfg(not(unix))]
     {
+        let _ = (scan_fn, has_update);
         anyhow::bail!(
             "Vulnerability scanning requires the daemon, which is only available on Unix systems."
         );
@@ -1606,7 +1669,7 @@ pub async fn fix_vulnerabilities(
             if severe_vulns.is_empty() {
                 continue;
             }
-            if package_has_available_update(pkg)? {
+            if has_update(pkg)? {
                 to_upgrade.push(pkg.clone());
             } else {
                 unfixable.extend(
@@ -1674,9 +1737,10 @@ pub async fn fix_vulnerabilities(
             }
         }
 
+        #[cfg(feature = "arch")]
+        require_native_remediation(crate::package_managers::resolve_backend()?)?;
         #[cfg(all(feature = "arch", not(test)))]
         {
-            require_native_remediation(crate::package_managers::resolve_backend()?)?;
             let pacman = crate::package_managers::ArchPackageManager::new();
             let history = crate::core::history::HistoryManager::new()?;
             apply_security_updates(&pacman, &history, &to_upgrade).await?;
@@ -3338,6 +3402,10 @@ mod tests {
             installed_license_assessment(""),
             (LicenseCategory::Unknown, true)
         );
+        assert_eq!(
+            installed_license_assessment("MIT, "),
+            (LicenseCategory::Unknown, true)
+        );
         render_license_policy_violations(1, &[]);
         render_license_policy_violations(
             1,
@@ -3399,6 +3467,15 @@ mod tests {
             .expect_err("warn_vulnerable is not allowed");
         assert!(err.to_string().contains("did not clear"));
         server.await.expect("server");
+
+        #[cfg(feature = "arch")]
+        {
+            let err = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                package_has_available_update("bash")
+            })
+            .expect_err("mock backend must refuse native update check");
+            assert!(err.to_string().contains("require an Arch host"));
+        }
     }
 
     #[tokio::test]
@@ -3519,6 +3596,68 @@ mod tests {
                     ))
                     .is_err()
                 );
+                let ok_slsa = crate::core::security::slsa::SlsaVerificationResult {
+                    verified: true,
+                    slsa_level: crate::core::security::SlsaLevel::Level3,
+                    transparency_log_entry: Some("rekor-uuid-2".into()),
+                    builder_id: Some("https://github.com/actions/runner".into()),
+                    build_timestamp: Some("2026-01-01T00:00:00Z".into()),
+                    error: None,
+                };
+                futures::executor::block_on(check_slsa_with(
+                    "Cargo.toml",
+                    &identity,
+                    None,
+                    &ctx,
+                    |_, _, _, _| std::future::ready(Ok(ok_slsa)),
+                ))
+                .expect("verified slsa through check_slsa_with");
+
+                #[cfg(feature = "arch")]
+                {
+                    let mock_scan = crate::core::security::scan::SecurityAuditResult {
+                        total_vulnerabilities: 1,
+                        high_severity: 1,
+                        vulnerabilities: vec![(
+                            "openssl".to_string(),
+                            vec![crate::core::security::scan::Vulnerability {
+                                id: "CVE-2026-0001".into(),
+                                summary: "test".into(),
+                                score: Some("8.5".into()),
+                                advisory_severity: None,
+                                native_advisory: None,
+                                applicability:
+                                    crate::core::security::scan::FindingApplicability::Applicable,
+                                affected_installed: Vec::new(),
+                            }],
+                        )],
+                        coverage: crate::core::security::scan::AuditCoverage::Reported {
+                            assessed: Vec::new(),
+                            unassessed: Vec::new(),
+                            sources: Vec::new(),
+                        },
+                    };
+                    futures::executor::block_on(fix_vulnerabilities_with(
+                        true,
+                        false,
+                        "medium",
+                        &ctx,
+                        || std::future::ready(Ok(mock_scan.clone())),
+                        |_| Ok(true),
+                    ))
+                    .expect("dry-run fix with mock scan");
+                    assert!(
+                        futures::executor::block_on(fix_vulnerabilities_with(
+                            false,
+                            true,
+                            "medium",
+                            &ctx,
+                            || std::future::ready(Ok(mock_scan)),
+                            |_| Ok(true),
+                        ))
+                        .is_err()
+                    );
+                }
             },
         );
     }

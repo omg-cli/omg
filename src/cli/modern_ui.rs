@@ -1107,8 +1107,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn phase_header_uses_a_bar_instead_of_emoji() {
-        let text = phase_header_text("Install", "3 packages");
+        let raw = phase_header_text("Install", "3 packages");
+        let text = console::strip_ansi_codes(&raw);
         assert!(!text.contains('📦'));
         assert!(text.contains("Install"));
         assert!(text.contains("3 packages"));
@@ -1116,8 +1118,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn update_check_header_still_says_checking_for_updates() {
-        let text = phase_header_text("Update", "Checking for updates");
+        let raw = phase_header_text("Update", "Checking for updates");
+        let text = console::strip_ansi_codes(&raw);
         assert!(text.contains("Checking for updates"));
     }
 

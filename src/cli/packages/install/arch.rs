@@ -95,17 +95,12 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
         if !recorded_official.is_empty()
             && let Err(error) = pm.install(&recorded_official).await
         {
-            let Some(name) = extract_missing_package(&error.to_string(), &recorded_official)
-                .filter(|name| !name.contains('/'))
-            else {
-                return Err(error);
-            };
-            // The failed ALPM transaction was atomic. Retry only its siblings.
-            retry_official_siblings_and_handle_missing(
+            handle_official_install_error(
                 &pm,
                 &mut recorded_official,
-                &name,
-                handle_missing_package(name.clone(), error, yes, replacement_hops),
+                error,
+                yes,
+                replacement_hops,
             )
             .await?;
         }
@@ -129,6 +124,28 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
         record_install_history(&recorded_official, operation_result)?;
     }
     Ok(())
+}
+
+async fn handle_official_install_error(
+    pm: &std::sync::Arc<dyn crate::package_managers::PackageManager>,
+    recorded_official: &mut Vec<String>,
+    error: anyhow::Error,
+    yes: bool,
+    replacement_hops: u32,
+) -> Result<()> {
+    let Some(name) = extract_missing_package(&error.to_string(), recorded_official)
+        .filter(|name| !name.contains('/'))
+    else {
+        return Err(error);
+    };
+    // The failed ALPM transaction was atomic. Retry only its siblings.
+    retry_official_siblings_and_handle_missing(
+        pm,
+        recorded_official,
+        &name,
+        handle_missing_package(name.clone(), error, yes, replacement_hops),
+    )
+    .await
 }
 
 fn packages_excluding(packages: &[String], excluded: &[String]) -> Vec<String> {
@@ -1467,5 +1484,47 @@ mod tests {
         let error = consume_replacement_hop(0, "next").unwrap_err();
         assert!(error.to_string().contains("replacement attempts"));
         assert!(error.to_string().contains("install 'next' explicitly"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn handle_official_install_error_retries_siblings_and_invokes_missing_handler() {
+        let dir = tempfile::tempdir().expect("mock dir");
+        let pm: std::sync::Arc<dyn crate::package_managers::PackageManager> = std::sync::Arc::new(
+            crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path()),
+        );
+        let mut unrelated = vec!["vim".to_string()];
+        let passthrough = handle_official_install_error(
+            &pm,
+            &mut unrelated,
+            anyhow::anyhow!("other error"),
+            true,
+            0,
+        )
+        .await
+        .expect_err("unrelated error must propagate");
+        assert!(passthrough.to_string().contains("other error"));
+
+        let mut recorded = vec!["missing-wave4".to_string()];
+        let err =
+            anyhow::anyhow!("✗ Package 'missing-wave4' not found in any configured repository.");
+        let result = temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some("arch")),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+            ],
+            || {
+                futures::executor::block_on(handle_official_install_error(
+                    &pm,
+                    &mut recorded,
+                    err,
+                    true,
+                    0,
+                ))
+            },
+        );
+        assert!(result.is_err());
+        assert!(recorded.is_empty());
     }
 }

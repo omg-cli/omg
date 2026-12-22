@@ -635,6 +635,13 @@ mod path_status_dir_tests {
     #[test]
     fn path_status_skips_directory_named_omg() {
         let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        nix::unistd::mkfifo(
+            &dir.path().join("omg"),
+            nix::sys::stat::Mode::from_bits_truncate(0o755),
+        )
+        .expect("fifo named omg");
+        #[cfg(not(unix))]
         std::fs::create_dir(dir.path().join("omg")).expect("dir named omg");
         assert_eq!(
             path_status(

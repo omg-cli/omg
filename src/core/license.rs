@@ -1584,6 +1584,10 @@ mod tests {
         *VALIDATE_LICENSE_ENDPOINT_OVERRIDE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        assert_eq!(
+            validate_license_endpoint().as_ref(),
+            crate::core::service_api::VALIDATE_LICENSE
+        );
         server.await.expect("server done");
         assert!(resp.valid);
     }

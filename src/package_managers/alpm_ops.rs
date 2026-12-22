@@ -1343,6 +1343,33 @@ fn select_provider_index(
     0
 }
 
+fn confirm_import_key_question(
+    policy: TransactionPolicy,
+    yes_flag: bool,
+    attended: bool,
+    term: &console::Term,
+    fingerprint: &str,
+) -> bool {
+    if matches!(policy, TransactionPolicy::Standard) && attended && !yes_flag {
+        let prompt = format!("Import PGP key {fingerprint}?");
+        prompt_confirm_on(
+            term,
+            &prompt,
+            false,
+            "PGP key import prompt interrupted; refusing import",
+        )
+    } else {
+        if matches!(policy, TransactionPolicy::Omarchy) {
+            tracing::error!(
+                "Native Omarchy updates require existing trusted signing keys; trust bootstrap is unavailable"
+            );
+        } else {
+            tracing::warn!("Unknown signing key refused; an attended trust decision is required");
+        }
+        false
+    }
+}
+
 fn finish_download_lane(lane: &Mutex<Option<ProgressTask>>) {
     let mut guard = lane
         .lock()
@@ -1485,30 +1512,17 @@ fn setup_alpm_callbacks_in(
                 ));
             }
             alpm::Question::ImportKey(mut q) => {
-                q.set_import(false);
-                if matches!(policy, TransactionPolicy::Standard)
-                    && console::user_attended()
-                    && !crate::core::privilege::get_yes_flag()
-                {
-                    let fingerprint = sanitize(q.fingerprint());
-                    let prompt = format!("Import PGP key {fingerprint}?");
-                    let confirmed = prompt_confirm_on(
-                        &console::Term::stderr(),
-                        &prompt,
-                        false,
-                        "PGP key import prompt interrupted; refusing import",
-                    );
-                    q.set_import(confirmed);
-                    if !confirmed {
-                        record_refusal(&AlpmQuestionRefusals::record_refused_key_import);
-                    }
-                } else {
+                let fingerprint = sanitize(q.fingerprint());
+                let confirmed = confirm_import_key_question(
+                    *policy,
+                    crate::core::privilege::get_yes_flag(),
+                    console::user_attended(),
+                    &console::Term::stderr(),
+                    &fingerprint,
+                );
+                q.set_import(confirmed);
+                if !confirmed {
                     record_refusal(&AlpmQuestionRefusals::record_refused_key_import);
-                    if matches!(policy, TransactionPolicy::Omarchy) {
-                        tracing::error!("Native Omarchy updates require existing trusted signing keys; trust bootstrap is unavailable");
-                    } else {
-                        tracing::warn!("Unknown signing key refused; an attended trust decision is required");
-                    }
                 }
             }
             alpm::Question::Corrupted(mut q) => {
@@ -2435,9 +2449,7 @@ fn prepared_advisory_packages(
                     );
                     hash.update(&buffer[..count]);
                 }
-                if let Some(signals) = signals {
-                    signals.check()?;
-                }
+                signals.map_or(Ok(()), AdmissionSignals::check)?;
                 anyhow::ensure!(
                     bytes == metadata.len(),
                     "Prepared archive changed while hashing"
@@ -3035,6 +3047,24 @@ impl PreparedAdvisoryAdmission {
     }
 }
 
+fn has_reason_changes(
+    alpm: &alpm::Alpm,
+    reasons: &[(String, alpm::PackageReason)],
+) -> Result<bool> {
+    for (name, reason) in reasons {
+        let lookup = optional_alpm_pkg(
+            alpm.localdb().pkg(name.as_str()),
+            "Failed to inspect installed reason for",
+            name,
+            None,
+        );
+        if lookup?.is_none_or(|package| package.reason() != *reason) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn commit_alpm_transaction(
     alpm: &mut alpm::Alpm,
     main_task: &ProgressTask,
@@ -3076,19 +3106,7 @@ fn commit_alpm_transaction(
     }
 
     let no_package_changes = alpm.trans_add().is_empty() && alpm.trans_remove().is_empty();
-    let mut reason_changes = false;
-    for (name, reason) in reasons {
-        let lookup = optional_alpm_pkg(
-            alpm.localdb().pkg(name.as_str()),
-            "Failed to inspect installed reason for",
-            name,
-            None,
-        );
-        if lookup?.is_none_or(|package| package.reason() != *reason) {
-            reason_changes = true;
-            break;
-        }
-    }
+    let reason_changes = has_reason_changes(alpm, reasons)?;
     if no_package_changes && !reason_changes {
         main_task.clear();
         println!();
@@ -6901,6 +6919,27 @@ mod tests {
             super::resolve_provider_selection(Ok(usize::MAX), "virt"),
             None
         );
+        assert!(!super::confirm_import_key_question(
+            super::TransactionPolicy::Standard,
+            false,
+            true,
+            &term,
+            "ABCD1234",
+        ));
+        assert!(!super::confirm_import_key_question(
+            super::TransactionPolicy::Standard,
+            false,
+            false,
+            &term,
+            "ABCD1234",
+        ));
+        assert!(!super::confirm_import_key_question(
+            super::TransactionPolicy::Omarchy,
+            false,
+            false,
+            &term,
+            "ABCD1234",
+        ));
         let providers = ["a".to_owned(), "b".to_owned()];
         assert_eq!(
             super::select_provider_index(
@@ -7035,6 +7074,21 @@ mod tests {
         .expect("parse config");
         let mut alpm = fixture.open();
         super::register_configured_syncdbs(&alpm, &config).expect("register syncdbs");
+        let (cand_db, cand_pkg) =
+            super::omarchy_install_candidate(&alpm, "arch-pkg").expect("omarchy candidate");
+        assert_eq!((cand_db.name(), cand_pkg.name()), ("core", "arch-pkg"));
+        let reasons = super::installation_reasons(
+            &alpm,
+            &["arch-pkg".to_owned()],
+            Some(&[super::super::arch_install::InstallIntent::Requested]),
+        )
+        .expect("installation reasons");
+        assert_eq!(
+            reasons,
+            vec![("arch-pkg".to_owned(), alpm::PackageReason::Explicit)]
+        );
+        assert!(super::has_reason_changes(&alpm, &reasons).expect("reason changes for absent pkg"));
+        assert!(!super::has_reason_changes(&alpm, &[]).expect("empty reasons"));
 
         // Adding two distinct sync packages with the same name triggers ALPM_ERR_TRANS_DUP_TARGET.
         let add_err = super::prepare_alpm_transaction(
@@ -7068,10 +7122,13 @@ mod tests {
     fn question_callback_handles_ignorepkg_and_select_provider_noninteractively() {
         let fixture = RepositoryFixture::new().expect("fixture");
         fixture
+            .write_local("ignored-pkg", "1-1")
+            .expect("write local ignored pkg");
+        fixture
             .write_sync(
                 "core",
                 &[
-                    ("ignored-pkg", "1-1", ""),
+                    ("ignored-pkg", "2-1", ""),
                     ("app-needs-virt", "1-1", "%DEPENDS%\nvirt-cap\n\n"),
                     ("prov-a", "1-1", "%PROVIDES%\nvirt-cap\n\n"),
                     ("prov-b", "1-1", "%PROVIDES%\nvirt-cap\n\n"),
@@ -7089,48 +7146,44 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(super::AlpmQuestionRefusals::default()));
         let _task = super::setup_alpm_callbacks(&alpm, &refusals);
 
+        // Sysupgrade with an installed IgnorePkg triggers Question::InstallIgnorepkg.
+        alpm.trans_init(alpm::TransFlag::empty())
+            .expect("init sysupgrade");
+        alpm.sync_sysupgrade(false)
+            .expect("sysupgrade auto-answers IgnorePkg");
+        alpm.trans_release().expect("release sysupgrade");
+
+        // Virtual provider ambiguity triggers Question::SelectProvider during resolvedeps.
         let guard = super::prepare_alpm_transaction(
             &mut alpm,
-            vec!["ignored-pkg".to_owned(), "app-needs-virt".to_owned()],
+            vec!["app-needs-virt".to_owned()],
             TransactionKind::Install,
             &config,
         )
-        .expect("prepare transaction with ignored and virtual-dep packages");
+        .expect("prepare transaction with virtual-dep package");
         guard
             .0
             .trans_prepare()
-            .expect("trans_prepare auto-answers IgnorePkg and SelectProvider");
+            .expect("trans_prepare auto-answers SelectProvider");
         drop(guard);
 
-        // Installed ignored-pkg 1-1 with sync 2-1 triggers InstallIgnorepkg during sysupgrade.
-        let local_ignored = fixture.database().join("local/ignored-pkg-1-1");
-        std::fs::create_dir_all(&local_ignored).expect("local ignored-pkg dir");
-        std::fs::write(
-            local_ignored.join("desc"),
-            "%NAME%\nignored-pkg\n\n%VERSION%\n1-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
-        )
-        .expect("local ignored-pkg desc");
+        // Cached 1-byte corrupt archive matching %CSIZE% (1) with mismatched SHA-256
+        // triggers Progress::IntegrityStart and Question::Corrupted on commit.
         fixture
             .write_sync(
                 "core",
-                &[
-                    ("ignored-pkg", "2-1", ""),
-                    (
-                        "corrupt-pkg",
-                        "1-1",
-                        "%SHA256SUM%\n0000000000000000000000000000000000000000000000000000000000000000\n\n",
-                    ),
-                ],
+                &[(
+                    "corrupt-pkg",
+                    "1-1",
+                    "%SHA256SUM%\n0000000000000000000000000000000000000000000000000000000000000000\n\n",
+                )],
             )
-            .expect("write sync with ignored upgrade and corrupt pkg");
+            .expect("write sync with corrupt pkg");
         let mut alpm2 = fixture.open();
         let cache_dir = fixture.directory.path().join("cache");
         std::fs::create_dir_all(&cache_dir).expect("cache dir");
-        std::fs::write(
-            cache_dir.join("corrupt-pkg-1-1-any.pkg.tar.zst"),
-            b"corrupted-payload",
-        )
-        .expect("write corrupt cached archive");
+        std::fs::write(cache_dir.join("corrupt-pkg-1-1-any.pkg.tar.zst"), b"x")
+            .expect("write 1-byte corrupt cached archive");
         alpm2
             .set_cachedirs(std::iter::once(cache_dir.to_str().expect("utf8 cache dir")))
             .expect("set cachedirs");
@@ -7140,20 +7193,6 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(super::AlpmQuestionRefusals::default()));
         let _task2 = super::setup_alpm_callbacks(&alpm2, &refusals2);
 
-        let upgrade_guard = super::prepare_alpm_transaction(
-            &mut alpm2,
-            Vec::new(),
-            TransactionKind::SystemUpgrade,
-            &config,
-        )
-        .expect("prepare sysupgrade with ignored-pkg");
-        upgrade_guard
-            .0
-            .trans_prepare()
-            .expect("sysupgrade prepare triggers InstallIgnorepkg");
-        drop(upgrade_guard);
-
-        // Cached corrupt archive with mismatched SHA-256 triggers Question::Corrupted on commit.
         let corrupt_guard = super::prepare_alpm_transaction(
             &mut alpm2,
             vec!["corrupt-pkg".to_owned()],

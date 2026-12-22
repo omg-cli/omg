@@ -473,6 +473,10 @@ mod system_coverage_tests {
         assert!(copy_audit_history(&legacy, &file_as_parent.join("audit")).is_err());
         assert!(prepare_system_audit_directory(&dest_parent, &file_as_parent).is_err());
 
+        let fresh_audit = dir.path().join("fresh-audit");
+        create_audit_directory(&fresh_audit).expect("create fresh audit directory");
+        assert!(fresh_audit.is_dir());
+
         let dir_handle = File::open(&dest_parent).expect("open dir");
         assert!(ensure_regular_audit_file(&dir_handle, &dest_parent).is_err());
         assert!(relative_audit_path(Path::new("/other/file"), &dest_parent).is_err());

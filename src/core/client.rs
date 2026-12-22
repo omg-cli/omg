@@ -56,18 +56,16 @@ pub fn wait_for_daemon_ready(
     let total_budget = interval.saturating_mul(attempts).max(interval);
     let deadline = std::time::Instant::now() + total_budget;
     for attempt in 0..attempts {
-        if attempt > 0 {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            std::thread::sleep(interval.min(remaining));
-        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        if socket_path.exists()
+        if attempt > 0 {
+            std::thread::sleep(interval.min(remaining));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !remaining.is_zero()
+            && socket_path.exists()
             && let Ok(mut client) = SyncDaemonClient::acquire_at(socket_path, remaining)
             && client.ping().is_ok()
         {

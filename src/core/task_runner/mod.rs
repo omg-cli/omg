@@ -294,6 +294,18 @@ fn execute_process(
     )
 }
 
+fn maybe_install_rust_toolchain(
+    rust_manager: &RustManager,
+    request: &crate::runtimes::rust::RustToolchainRequest,
+    status: &crate::runtimes::rust::RustToolchainStatus,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<()> {
+    if rust_toolchain_needs_install(status, confirm)? {
+        run_async(rust_manager.ensure_toolchain(request))?;
+    }
+    Ok(())
+}
+
 fn rust_toolchain_needs_install(
     status: &crate::runtimes::rust::RustToolchainStatus,
     confirm: impl FnOnce(&str) -> Result<bool>,
@@ -344,9 +356,7 @@ fn execute_process_in(
             let rust_manager = RustManager::new();
             let request = RustManager::parse_toolchain_file(&toolchain_file)?;
             let status = rust_manager.toolchain_status(&request)?;
-            if rust_toolchain_needs_install(&status, confirm_interactively)? {
-                run_async(rust_manager.ensure_toolchain(&request))?;
-            }
+            maybe_install_rust_toolchain(&rust_manager, &request, &status, confirm_interactively)?;
         }
         // Runtime selection below still requires reviewed managed bytes when
         // rustup owns PATH; do not silently install a competing toolchain here.
@@ -653,6 +663,19 @@ mod coverage_tests {
                 .to_string()
                 .contains("Rust toolchain setup cancelled")
         );
+        let rust_manager = RustManager::new();
+        let bad_req = crate::runtimes::rust::RustToolchainRequest {
+            channel: "../invalid".into(),
+            components: vec![],
+            targets: vec![],
+            profile: None,
+        };
+        maybe_install_rust_toolchain(&rust_manager, &bad_req, &satisfied, |_| Ok(false))
+            .expect("satisfied skips install");
+        assert!(
+            maybe_install_rust_toolchain(&rust_manager, &bad_req, &missing_comp, |_| Ok(true))
+                .is_err()
+        );
 
         // Cover .venv without bin/ subdir and strict mise.toml load error.
         let mise_err_dir = TempDir::new().expect("mise err dir");
@@ -718,6 +741,35 @@ mod coverage_tests {
                     .expect("pnpm --version exercises corepack check");
 
                     // Missing yarn with corepack present passes the early corepack gate.
+                    assert!(
+                        execute_process_in(
+                            "yarn",
+                            &["--version".into()],
+                            &[],
+                            None,
+                            &proj,
+                            &proj,
+                            &proj,
+                        )
+                        .is_err()
+                    );
+                },
+            );
+
+            // Missing yarn with a managed Node version installed skips the corepack check.
+            let data_dir = sandbox.path().join("data");
+            let node_bin = data_dir.join("versions/node/22.0.0/bin");
+            fs::create_dir_all(&node_bin).expect("node bin");
+            fs::write(node_bin.join("node"), "#!/bin/sh\nexit 0\n").expect("node");
+            fs::set_permissions(node_bin.join("node"), fs::Permissions::from_mode(0o755))
+                .expect("chmod node");
+            temp_env::with_vars(
+                [
+                    ("PATH", Some(OsStr::new(""))),
+                    ("OMG_DATA_DIR", Some(data_dir.as_os_str())),
+                    ("OMG_NATIVE_TEST_DATA_DIR", Some(OsStr::new("1"))),
+                ],
+                || {
                     assert!(
                         execute_process_in(
                             "yarn",

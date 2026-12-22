@@ -62,10 +62,6 @@ fn record_substitution_scan(bytes: usize) {
     tests::SUBSTITUTION_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
 }
 
-#[cfg(not(test))]
-#[inline]
-const fn record_substitution_scan(_: usize) {}
-
 #[derive(Debug, Clone)]
 pub struct PkgBuild {
     pub name: String,
@@ -477,6 +473,7 @@ impl PkgBuild {
                 };
                 let (key, value) = substitutions[index];
                 for pattern in [format!("${key}"), format!("${{{key}}}")] {
+                    #[cfg(test)]
                     record_substitution_scan(result.len());
                     let matches = result.matches(&pattern).count();
                     let retained = result.len() - matches * pattern.len();
@@ -486,6 +483,7 @@ impl PkgBuild {
                         "PKGBUILD variable '{key}' expands beyond {MAX_SUBSTITUTED_VALUE_BYTES} bytes"
                     );
                     if matches > 0 {
+                        #[cfg(test)]
                         record_substitution_scan(result.len());
                         result = result.replace(&pattern, value);
                     }

@@ -338,9 +338,15 @@ async fn search_internal(
         total_matches,
     )?;
 
-    if let Some(name) =
-        maybe_run_async_picker(should_offer_picker(json), &display_packages, pick_package).await?
-    {
+    run_picker_and_show_info(should_offer_picker(json), &display_packages, pick_package).await
+}
+
+async fn run_picker_and_show_info(
+    offer_picker: bool,
+    display_packages: &[DisplayPackage],
+    picker: fn(&[(String, String)]) -> Result<Option<String>>,
+) -> Result<()> {
+    if let Some(name) = maybe_run_async_picker(offer_picker, display_packages, picker).await? {
         super::info_with_json(&name, false).await?;
     }
 
@@ -1453,5 +1459,63 @@ mod tests {
         for (i, row) in actual.iter().skip(1).enumerate() {
             assert_eq!(row.name, format!("zzztree-i18n-aa{i:04}.noarch"));
         }
+    }
+
+    struct FailAfterWrites {
+        remaining_ok: usize,
+    }
+
+    impl Write for FailAfterWrites {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining_ok == 0 {
+                return Err(std::io::Error::other("write failed"));
+            }
+            self.remaining_ok -= 1;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn picker_show_info_and_write_search_results_remaining_error_are_covered() {
+        let pkg = DisplayPackage {
+            name: "git".into(),
+            version: "2.45.0".into(),
+            description: "Version control".into(),
+            source: "Official".into(),
+            votes: None,
+            popularity: None,
+            maintainer: None,
+            out_of_date: None,
+            extra_language_packs: 0,
+        };
+        let dir = tempfile::tempdir().expect("search tempdir");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("search picker runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8"))),
+            ],
+            || {
+                rt.block_on(run_picker_and_show_info(
+                    true,
+                    std::slice::from_ref(&pkg),
+                    |entries| Ok(entries.first().map(|(name, _)| name.clone())),
+                ))
+                .expect("picked package info succeeds in mock mode");
+            },
+        );
+        let mut writer = FailAfterWrites { remaining_ok: 2 };
+        assert!(write_search_results(&mut writer, "git", &[pkg], 10).is_err());
+        writer.flush().expect("flush");
     }
 }

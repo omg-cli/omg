@@ -188,9 +188,19 @@ pub(super) fn record_global(
     resource: &str,
     description: &str,
 ) {
+    record_into_global(&AUDIT_LOGGER, event, severity, resource, description);
+}
+
+fn record_into_global(
+    mutex: &std::sync::Mutex<Option<AuditLogger>>,
+    event: AuditEventType,
+    severity: AuditSeverity,
+    resource: &str,
+    description: &str,
+) {
     let safe_resource = tracing_safe_audit_text(&bounded_audit_field(resource));
     let Some(mut guard) =
-        lock_or_handle_poison(&AUDIT_LOGGER, event, &safe_resource, mark_audit_incomplete)
+        lock_or_handle_poison(mutex, event, &safe_resource, mark_audit_incomplete)
     else {
         return;
     };
@@ -448,6 +458,13 @@ mod queue_coverage_tests {
             .is_none()
         );
         assert!(marked);
+        record_into_global(
+            &poisoned,
+            AuditEventType::SecurityAudit,
+            AuditSeverity::Warning,
+            "res",
+            "poisoned logger drop",
+        );
         let mut drain_marked = false;
         let drain_err = finish_drain_join(Err(io::Error::other("join")), || drain_marked = true);
         assert!(drain_err.is_err());

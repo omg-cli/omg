@@ -79,40 +79,61 @@ fn needs_runtime_install(
     }
 }
 
-pub(super) fn ensure_python_runtime(version: &str) -> Result<String> {
+fn ensure_python_runtime_with(
+    version: &str,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<String> {
     let normalized = version.trim_start_matches('v').to_string();
     let manager = crate::runtimes::PythonManager::new();
     let installed = manager
         .list_installed()
         .context("Failed to list installed Python versions")?;
-    if needs_runtime_install("Python", &normalized, &installed, confirm_interactively)? {
+    if needs_runtime_install("Python", &normalized, &installed, confirm)? {
+        run_async(manager.install(&normalized))?;
+    }
+    Ok(normalized)
+}
+
+pub(super) fn ensure_python_runtime(version: &str) -> Result<String> {
+    ensure_python_runtime_with(version, confirm_interactively)
+}
+
+fn ensure_go_runtime_with(
+    version: &str,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<String> {
+    let normalized = version.trim_start_matches('v').to_string();
+    let manager = crate::runtimes::GoManager::new();
+    let installed = manager
+        .list_installed()
+        .context("Failed to list installed Go versions")?;
+    if needs_runtime_install("Go", &normalized, &installed, confirm)? {
         run_async(manager.install(&normalized))?;
     }
     Ok(normalized)
 }
 
 pub(super) fn ensure_go_runtime(version: &str) -> Result<String> {
+    ensure_go_runtime_with(version, confirm_interactively)
+}
+
+fn ensure_ruby_runtime_with(
+    version: &str,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<String> {
     let normalized = version.trim_start_matches('v').to_string();
-    let manager = crate::runtimes::GoManager::new();
+    let manager = crate::runtimes::RubyManager::new();
     let installed = manager
         .list_installed()
-        .context("Failed to list installed Go versions")?;
-    if needs_runtime_install("Go", &normalized, &installed, confirm_interactively)? {
+        .context("Failed to list installed Ruby versions")?;
+    if needs_runtime_install("Ruby", &normalized, &installed, confirm)? {
         run_async(manager.install(&normalized))?;
     }
     Ok(normalized)
 }
 
 pub(super) fn ensure_ruby_runtime(version: &str) -> Result<String> {
-    let normalized = version.trim_start_matches('v').to_string();
-    let manager = crate::runtimes::RubyManager::new();
-    let installed = manager
-        .list_installed()
-        .context("Failed to list installed Ruby versions")?;
-    if needs_runtime_install("Ruby", &normalized, &installed, confirm_interactively)? {
-        run_async(manager.install(&normalized))?;
-    }
-    Ok(normalized)
+    ensure_ruby_runtime_with(version, confirm_interactively)
 }
 
 fn java_version_installed(installed: &[String], feature: &str) -> bool {
@@ -141,16 +162,30 @@ fn java_needs_install(
     }
 }
 
-pub(super) fn ensure_java_runtime(version: &str) -> Result<String> {
+fn ensure_java_runtime_with(
+    version: &str,
+    installed_override: Option<&[String]>,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<String> {
     let manager = crate::runtimes::JavaManager::new();
     let feature = crate::runtimes::java::java_feature_number(version.trim())?;
-    let installed = manager
-        .list_installed()
-        .context("Failed to list installed Java versions")?;
-    if java_needs_install(&feature, &installed, confirm_interactively)? {
+    let owned_installed;
+    let installed = if let Some(list) = installed_override {
+        list
+    } else {
+        owned_installed = manager
+            .list_installed()
+            .context("Failed to list installed Java versions")?;
+        &owned_installed
+    };
+    if java_needs_install(&feature, installed, confirm)? {
         run_async(manager.install(&feature))?;
     }
     Ok(feature)
+}
+
+pub(super) fn ensure_java_runtime(version: &str) -> Result<String> {
+    ensure_java_runtime_with(version, None, confirm_interactively)
 }
 
 fn js_runtime_ready_or_confirm(
@@ -181,16 +216,24 @@ fn js_runtime_ready_or_confirm(
     }
 }
 
-pub(super) fn ensure_node_runtime(version: &str) -> Result<String> {
+fn ensure_node_runtime_with(
+    version: &str,
+    system_ok: bool,
+    installed_override: Option<&[String]>,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<String> {
     let normalized = version.trim_start_matches('v');
-    let system_ok = system_runtime_satisfies("node", normalized);
     let node_manager = NodeManager::new();
-    let installed = if system_ok {
-        Vec::new()
+    let owned_installed;
+    let installed: &[String] = if let Some(list) = installed_override {
+        list
+    } else if system_ok {
+        &[]
     } else {
-        node_manager
+        owned_installed = node_manager
             .list_installed()
-            .context("Failed to list installed Node.js versions")?
+            .context("Failed to list installed Node.js versions")?;
+        &owned_installed
     };
     let nvm_version = if system_ok
         || installed
@@ -205,9 +248,9 @@ pub(super) fn ensure_node_runtime(version: &str) -> Result<String> {
         "Node.js",
         normalized,
         system_ok,
-        &installed,
+        installed,
         nvm_version,
-        confirm_interactively,
+        confirm,
     )? {
         return Ok(ready);
     }
@@ -216,30 +259,53 @@ pub(super) fn ensure_node_runtime(version: &str) -> Result<String> {
     Ok(resolved)
 }
 
-pub(super) fn ensure_bun_runtime(version: &str) -> Result<String> {
+pub(super) fn ensure_node_runtime(version: &str) -> Result<String> {
     let normalized = version.trim_start_matches('v');
-    let system_ok = system_runtime_satisfies("bun", normalized);
-    let bun_manager = BunManager::new();
-    let installed = if system_ok {
-        Vec::new()
-    } else {
-        bun_manager
-            .list_installed()
-            .context("Failed to list installed Bun versions")?
-    };
-    if let Some(ready) = js_runtime_ready_or_confirm(
-        "Bun",
-        normalized,
-        system_ok,
-        &installed,
+    ensure_node_runtime_with(
+        version,
+        system_runtime_satisfies("node", normalized),
         None,
         confirm_interactively,
-    )? {
+    )
+}
+
+fn ensure_bun_runtime_with(
+    version: &str,
+    system_ok: bool,
+    installed_override: Option<&[String]>,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<String> {
+    let normalized = version.trim_start_matches('v');
+    let bun_manager = BunManager::new();
+    let owned_installed;
+    let installed: &[String] = if let Some(list) = installed_override {
+        list
+    } else if system_ok {
+        &[]
+    } else {
+        owned_installed = bun_manager
+            .list_installed()
+            .context("Failed to list installed Bun versions")?;
+        &owned_installed
+    };
+    if let Some(ready) =
+        js_runtime_ready_or_confirm("Bun", normalized, system_ok, installed, None, confirm)?
+    {
         return Ok(ready);
     }
     let resolved = run_async(bun_manager.resolve_alias(normalized))?;
     run_async(bun_manager.install(&resolved))?;
     Ok(resolved)
+}
+
+pub(super) fn ensure_bun_runtime(version: &str) -> Result<String> {
+    let normalized = version.trim_start_matches('v');
+    ensure_bun_runtime_with(
+        version,
+        system_runtime_satisfies("bun", normalized),
+        None,
+        confirm_interactively,
+    )
 }
 
 pub(super) fn admitted_runtime_for_command(
@@ -705,6 +771,11 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn ensure_runtime_helpers_cover_installed_install_cancel_and_missing_nvm_home() {
+        if crate::core::testing::run_isolated_test(
+            "core::task_runner::runtime::tests::ensure_runtime_helpers_cover_installed_install_cancel_and_missing_nvm_home",
+        ) {
+            return;
+        }
         let confirm_yes = |_: &str| Ok(true);
         let confirm_no = |_: &str| Ok(false);
 
@@ -772,8 +843,94 @@ mod tests {
             confirm_interactively_with("Install now?", true, &console::Term::buffered_stderr())
                 .is_err()
         );
-        // ensure_python_runtime exercises PythonManager list + non-TTY prompt.
-        assert!(ensure_python_runtime("3.99.99").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let sandbox = TempDir::new().expect("runtime sandbox");
+            let data = sandbox.path().join("data");
+            let config = sandbox.path().join("config");
+            fs::create_dir_all(&config).expect("config dir");
+            for (rt, ver, bin_name, script) in [
+                ("python", "3.12.0", "python3", "#!/bin/sh\nexit 0\n"),
+                ("go", "1.23.0", "go", "#!/bin/sh\nexit 0\n"),
+                ("ruby", "3.3.0", "ruby", "#!/bin/sh\nexit 0\n"),
+                ("java", "21", "java", "#!/bin/sh\nexit 0\n"),
+                ("node", "20.0.0", "node", "#!/bin/sh\necho v20.0.0\n"),
+                ("bun", "1.2.0", "bun", "#!/bin/sh\necho 1.2.0\n"),
+            ] {
+                let bin_dir = data.join("versions").join(rt).join(ver).join("bin");
+                fs::create_dir_all(&bin_dir).expect("rt bin dir");
+                let exe = bin_dir.join(bin_name);
+                fs::write(&exe, script).expect("write rt bin");
+                fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+                if rt == "bun" {
+                    let top_bun = data.join("versions/bun").join(ver).join("bun");
+                    fs::write(&top_bun, script).expect("write top bun");
+                    fs::set_permissions(&top_bun, fs::Permissions::from_mode(0o755))
+                        .expect("chmod top bun");
+                }
+            }
+            temp_env::with_vars(
+                [
+                    ("OMG_DATA_DIR", Some(data.as_os_str())),
+                    ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                    ("OMG_NATIVE_TEST_DATA_DIR", Some(OsStr::new("1"))),
+                    ("OMG_TEST_MODE", Some(OsStr::new("1"))),
+                ],
+                || {
+                    assert!(ensure_python_runtime("3.99.99").is_err());
+                    assert_eq!(
+                        ensure_node_runtime_with("20.0.0", true, None, confirm_no)
+                            .expect("system node"),
+                        "20.0.0"
+                    );
+                    assert_eq!(
+                        ensure_bun_runtime_with("1.2.0", true, None, confirm_no)
+                            .expect("system bun"),
+                        "1.2.0"
+                    );
+                    for (rt, ver) in [("java", "21"), ("node", "20.0.0"), ("bun", "1.2.0")] {
+                        let ver_dir = data.join("versions").join(rt).join(ver);
+                        drop(
+                            crate::runtimes::security::fixture_prepare(rt, ver, &ver_dir, &ver_dir)
+                                .expect("fixture prepare"),
+                        );
+                    }
+                    // Already-installed fast paths hit Ok(normalized) / Ok(feature).
+                    assert_eq!(
+                        ensure_python_runtime_with("3.12.0", confirm_no).expect("python ok"),
+                        "3.12.0"
+                    );
+                    assert_eq!(
+                        ensure_go_runtime_with("1.23.0", confirm_no).expect("go ok"),
+                        "1.23.0"
+                    );
+                    assert_eq!(
+                        ensure_ruby_runtime_with("3.3.0", confirm_no).expect("ruby ok"),
+                        "3.3.0"
+                    );
+                    assert_eq!(
+                        ensure_java_runtime_with("21", Some(&[]), confirm_yes).expect("java ok"),
+                        "21"
+                    );
+                    assert_eq!(
+                        ensure_node_runtime_with("20.0.0", false, Some(&[]), confirm_yes)
+                            .expect("node ok"),
+                        "20.0.0"
+                    );
+                    assert_eq!(
+                        ensure_bun_runtime_with("1.2.0", false, Some(&[]), confirm_yes)
+                            .expect("bun ok"),
+                        "1.2.0"
+                    );
+                    // Offline install rejection paths (invalid version fails before network).
+                    assert!(ensure_python_runtime_with("bad;ver", confirm_yes).is_err());
+                    assert!(ensure_go_runtime_with("bad;ver", confirm_yes).is_err());
+                    assert!(ensure_ruby_runtime_with("bad;ver", confirm_yes).is_err());
+                },
+            );
+        }
 
         // nvm_resolve_version_in(None, ...) returns Ok(None) deterministically.
         assert!(

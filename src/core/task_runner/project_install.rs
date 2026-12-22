@@ -334,6 +334,32 @@ fn review_with_source(
             "Workspace manifest changed during review"
         );
     }
+    recheck_lock_inventory(
+        lock_root,
+        root,
+        manager,
+        locks,
+        clean_env,
+        &checked,
+        checked_incomplete,
+    )?;
+    Ok(Some(ReviewedProject {
+        manager,
+        locks,
+        digest,
+        clean_env,
+    }))
+}
+
+fn recheck_lock_inventory(
+    lock_root: &Path,
+    root: &Path,
+    manager: &str,
+    locks: &[&str],
+    clean_env: bool,
+    checked: &[SecurityPackage],
+    checked_incomplete: bool,
+) -> Result<()> {
     if let Some(bytes) = project_lock::metadata(lock_root, locks)? {
         let (rechecked_inventory, rechecked_unknown) =
             project_lock::inventory_in(lock_root, root, manager, &bytes, clean_env)?;
@@ -342,12 +368,7 @@ fn review_with_source(
             "Project registry configuration changed during review"
         );
     }
-    Ok(Some(ReviewedProject {
-        manager,
-        locks,
-        digest,
-        clean_env,
-    }))
+    Ok(())
 }
 
 impl ReviewedProject {
@@ -486,6 +507,18 @@ mod tests {
         ));
         assert!(!is_manager_operation("yarn", &s(&["--version"])));
         assert!(!is_manager_operation("yarn", &s(&["workspaces", "list"])));
+
+        let empty = tempfile::tempdir().expect("empty dir");
+        recheck_lock_inventory(
+            empty.path(),
+            empty.path(),
+            "npm",
+            &["package-lock.json"],
+            true,
+            &[],
+            false,
+        )
+        .expect("absent lockfile recheck succeeds");
     }
 
     struct CleanSource;

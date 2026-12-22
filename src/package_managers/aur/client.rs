@@ -621,12 +621,10 @@ impl ReviewedSource {
                             }
                         }
                         std::path::Component::CurDir => {}
-                        _ => {
-                            anyhow::bail!(
-                                "Reviewed AUR path {} contains invalid components",
-                                review_path(rel_path)
-                            );
-                        }
+                        _ => anyhow::bail!(
+                            "Reviewed AUR path {} contains invalid components",
+                            review_path(rel_path)
+                        ),
                     }
                 }
             }
@@ -2943,6 +2941,35 @@ impl AurClient {
     }
 
     #[cfg(test)]
+    pub(super) fn test_built_hooked_package(dir: &Path) -> Result<BuiltPackages> {
+        let archive = dir.join("wave-hook-1-1-any.pkg.tar.gz");
+        let file = File::create(&archive)?;
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let pkginfo = b"arch = any\npackager = Fixture Maintainer <fixture@example.invalid>\npkgname = wave-hook\npkgbase = wave-hook\npkgver = 1-1\n";
+        let buildinfo = b"format = 2\npkgname = wave-hook\npkgbase = wave-hook\npkgver = 1-1\npkgarch = any\npackager = Fixture Maintainer <fixture@example.invalid>\n";
+        for (name, bytes) in [
+            (".PKGINFO", pkginfo.as_slice()),
+            (".BUILDINFO", buildinfo.as_slice()),
+            (".MTREE", b"#mtree\n".as_slice()),
+            (".INSTALL", b"post_install() { :; }\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes)?;
+        }
+        builder.into_inner()?.finish()?;
+        let snapshot = ArchiveSnapshot::capture(&archive)?;
+        Ok(BuiltPackages {
+            archives: vec![AuthorizedArchive::from_snapshot(snapshot)?],
+            profile: AurSecurityProfile::Standard,
+            requested_outputs: BTreeSet::from(["wave-hook".to_owned()]),
+        })
+    }
+
+    #[cfg(test)]
     pub(super) async fn test_authorized_build(&self, package: &str) -> Result<AuthorizedBuild> {
         let lifecycle_guard = self.acquire_build_lifecycle().await?;
         Ok(AuthorizedBuild {
@@ -4235,6 +4262,13 @@ impl AurClient {
         Ok(command)
     }
 
+    fn resolve_sudo_owner(user: Option<String>) -> Result<Option<(String, Option<PathBuf>)>> {
+        match user {
+            Some(user) => Ok(Some((user, original_user_home()?))),
+            None => Ok(None),
+        }
+    }
+
     async fn git_clone_from(&self, package: &str, url: &str) -> Result<()> {
         let safe_url = crate::core::http::redact_url(url);
         let dest = self.build_dir.join(package);
@@ -4247,11 +4281,7 @@ impl AurClient {
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(2);
 
-        let sudo_owner = if let Some(user) = original_user() {
-            Some((user, original_user_home()?))
-        } else {
-            None
-        };
+        let sudo_owner = Self::resolve_sudo_owner(original_user())?;
         let mut command = Self::build_git_clone_command(
             url,
             &dest,
@@ -13381,11 +13411,11 @@ mod update_error_tests {
         };
         AurClient::prefetch_reviewed_sources(&empty_srcinfo, &srcdest, "demo", true).await;
 
-        // 2. Valid .SRCINFO with an unreachable HTTP source (triggers summary.failed > 0 warning).
+        // 2. Valid .SRCINFO with an unreachable HTTPS source (triggers download_sources + summary.failed > 0).
         let failed_http = ReviewedSource {
             files: BTreeMap::from([(
                 PathBuf::from(".SRCINFO"),
-                b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tsource = http://127.0.0.1:1/missing.tar.gz\npkgname = demo\n".to_vec(),
+                b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tsource = https://127.0.0.1:1/missing.tar.gz\npkgname = demo\n".to_vec(),
             )]),
             symlinks: BTreeSet::new(),
             digest: String::new(),
@@ -13437,6 +13467,15 @@ mod update_error_tests {
             AurClient::build_git_clone_command("https://example.invalid/demo.git", &missing, None)
                 .expect("build direct git clone command");
         assert_eq!(direct_cmd.as_std().get_program(), "git");
+
+        assert!(
+            AurClient::resolve_sudo_owner(None)
+                .expect("none owner")
+                .is_none()
+        );
+        let resolved =
+            AurClient::resolve_sudo_owner(Some("nobody".to_owned())).expect("some owner");
+        assert_eq!(resolved.as_ref().map(|(u, _)| u.as_str()), Some("nobody"));
 
         temp_env::with_vars([("SUDO_USER", Some("nobody")), ("DOAS_USER", None)], || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -13674,6 +13713,75 @@ mod update_error_tests {
                 .await
                 .is_err()
         );
+        assert!(
+            AurClient::install_built_packages_attended(&[], None)
+                .await
+                .is_err()
+        );
+
+        // Exercise build_authorized_package_outputs end-to-end (both failing and succeeding native builds).
+        let mut build_settings = Settings::default();
+        build_settings.aur.build_method = AurBuildMethod::Native;
+        build_settings.aur.allow_unsafe_builds = true;
+        build_settings.aur.allow_network = false;
+        let build_client = AurClient {
+            build_dir: dir.path().join("native-aur"),
+            settings: build_settings,
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+        let fail_dir = build_client.build_dir.join("cov-fail");
+        std::fs::create_dir_all(&fail_dir).expect("mkdir cov-fail");
+        std::fs::write(
+            fail_dir.join("PKGBUILD"),
+            b"pkgname=cov-fail\npkgver=1\npkgrel=1\narch=('any')\nbuild() { return 1; }\npackage() { :; }\n",
+        )
+        .expect("write fail PKGBUILD");
+        std::fs::write(
+            fail_dir.join(".SRCINFO"),
+            b"pkgbase = cov-fail\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\npkgname = cov-fail\n",
+        )
+        .expect("write fail .SRCINFO");
+        let fail_auth = AuthorizedBuild {
+            lifecycle_guard: build_client
+                .acquire_build_lifecycle()
+                .await
+                .expect("fail lifecycle"),
+            package: "cov-fail".to_owned(),
+            requested_outputs: vec!["cov-fail".to_owned()],
+            reviewed_digest: ReviewedSource::capture(&fail_dir).expect("capture fail"),
+        };
+        assert!(
+            build_client
+                .install_authorized_package_outputs(fail_auth, None)
+                .await
+                .is_err()
+        );
+
+        let ok_dir = build_client.build_dir.join("cov-ok");
+        std::fs::create_dir_all(&ok_dir).expect("mkdir cov-ok");
+        std::fs::write(
+            ok_dir.join("PKGBUILD"),
+            b"pkgname=cov-ok\npkgver=1\npkgrel=1\narch=('any')\npackage() { :; }\n",
+        )
+        .expect("write ok PKGBUILD");
+        std::fs::write(
+            ok_dir.join(".SRCINFO"),
+            b"pkgbase = cov-ok\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\npkgname = cov-ok\n",
+        )
+        .expect("write ok .SRCINFO");
+        let ok_auth = AuthorizedBuild {
+            lifecycle_guard: build_client
+                .acquire_build_lifecycle()
+                .await
+                .expect("ok lifecycle"),
+            package: "cov-ok".to_owned(),
+            requested_outputs: vec!["cov-ok".to_owned()],
+            reviewed_digest: ReviewedSource::capture(&ok_dir).expect("capture ok"),
+        };
+        let _ = build_client
+            .install_authorized_package_outputs(ok_auth, None)
+            .await;
 
         let dep_target = AurTarget {
             name: "demo".to_owned(),

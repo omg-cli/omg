@@ -7,8 +7,16 @@ use anyhow::Result;
 /// Inspect the actual file capability attribute, including an empty set.
 #[cfg(target_os = "linux")]
 pub(super) fn file_has_capability_xattr(exe: &std::path::Path) -> Result<bool> {
+    interpret_capability_xattr(exe, rustix::fs::getxattr_query(exe, "security.capability"))
+}
+
+#[cfg(target_os = "linux")]
+fn interpret_capability_xattr(
+    exe: &std::path::Path,
+    result: rustix::io::Result<usize>,
+) -> Result<bool> {
     // Even a zero-length attribute is present and needs explicit cleanup.
-    match rustix::fs::getxattr_query(exe, "security.capability") {
+    match result {
         Ok(_) => Ok(true),
         Err(error)
             if error == rustix::io::Errno::NODATA || error == rustix::io::Errno::OPNOTSUPP =>
@@ -183,6 +191,10 @@ mod coverage_tests {
 
     #[test]
     fn turbo_mode_bails_when_user_declines_and_cleans_legacy_capabilities() {
+        assert!(
+            interpret_capability_xattr(Path::new("/usr/bin/omg"), Ok(0))
+                .expect("present xattr returns true")
+        );
         let stub_sudo = || Ok(noop_command());
         let stub_setcap = || Ok(PathBuf::from("/usr/bin/setcap"));
         let _ = confirm_legacy_capability_cleanup();

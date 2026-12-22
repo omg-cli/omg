@@ -718,13 +718,18 @@ fn format_daemon_already_running(socket_path: &std::path::Path) -> String {
 /// Start the daemon
 #[cfg(unix)]
 pub fn daemon(foreground: bool) -> Result<()> {
-    // Check if daemon is already running
     let socket_path = crate::core::client::default_socket_path();
+    daemon_at(&socket_path, foreground)
+}
 
-    if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire()
-        && client.ping().is_ok()
+#[cfg(unix)]
+fn daemon_at(socket_path: &std::path::Path, foreground: bool) -> Result<()> {
+    if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire_at(
+        socket_path,
+        std::time::Duration::from_secs(5),
+    ) && client.ping().is_ok()
     {
-        println!("{}", format_daemon_already_running(&socket_path));
+        println!("{}", format_daemon_already_running(socket_path));
         return Ok(());
     }
 
@@ -766,7 +771,7 @@ pub fn daemon(foreground: bool) -> Result<()> {
         // the process exits right after, so no other task is starved.
         let ready = if spawn.is_ok() {
             crate::core::client::wait_for_daemon_ready(
-                &socket_path,
+                socket_path,
                 30,
                 std::time::Duration::from_millis(100),
             )
@@ -1351,7 +1356,23 @@ async fn default_aur_rebuild(
     name: &str,
     version: &str,
 ) -> Result<String> {
-    ensure_arch_rollback_backend(crate::package_managers::resolve_backend()?)?;
+    default_aur_rebuild_with(
+        client,
+        crate::package_managers::resolve_backend()?,
+        name,
+        version,
+    )
+    .await
+}
+
+#[cfg(feature = "arch")]
+async fn default_aur_rebuild_with(
+    client: &crate::package_managers::AurClient,
+    backend: crate::package_managers::Backend,
+    name: &str,
+    version: &str,
+) -> Result<String> {
+    ensure_arch_rollback_backend(backend)?;
     client.downgrade_from_history(name, version).await
 }
 
@@ -1363,6 +1384,24 @@ pub async fn rollback(id: Option<String>, yes: bool) -> Result<()> {
         default_aur_rebuild,
     )
     .await
+}
+
+#[cfg(feature = "arch")]
+async fn restore_arch_cached_packages(
+    backend: crate::package_managers::Backend,
+    cached_packages: &[String],
+) -> Result<()> {
+    if backend == crate::package_managers::Backend::Arch {
+        install_arch_rollback_packages(cached_packages).await
+    } else {
+        // Preserve archive diagnostics and failure history in mock mode.
+        cached_packages
+            .iter()
+            .try_for_each(|path| {
+                crate::core::security::validate_local_package_file(path).map(|_| ())
+            })
+            .and_then(|()| ensure_arch_rollback_backend(backend))
+    }
 }
 
 #[cfg(feature = "arch")]
@@ -1540,17 +1579,7 @@ async fn rollback_with_aur_rebuild(
                     style::info("→"),
                     cached_packages.len()
                 );
-                let result = if backend == crate::package_managers::Backend::Arch {
-                    install_arch_rollback_packages(&cached_packages).await
-                } else {
-                    // Preserve archive diagnostics and failure history in mock mode.
-                    cached_packages
-                        .iter()
-                        .try_for_each(|path| {
-                            crate::core::security::validate_local_package_file(path).map(|_| ())
-                        })
-                        .and_then(|()| ensure_arch_rollback_backend(backend))
-                };
+                let result = restore_arch_cached_packages(backend, &cached_packages).await;
                 let changes = packages
                     .iter()
                     .map(|(name, version)| crate::core::history::PackageChange {
@@ -2586,7 +2615,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn install_arch_rollback_packages_accepts_empty_slice() {
-        install_arch_rollback_packages(&[])
+        restore_arch_cached_packages(crate::package_managers::Backend::Arch, &[])
             .await
             .expect("empty rollback package list succeeds");
         let client = crate::package_managers::AurClient::new().expect("aur client");
@@ -2595,5 +2624,86 @@ mod tests {
         })
         .expect_err("mock backend must refuse arch AUR rollback");
         assert!(err.to_string().contains("Cannot restore Arch packages"));
+        let err = default_aur_rebuild_with(
+            &client,
+            crate::package_managers::Backend::Arch,
+            "bad/pkg",
+            "1.0",
+        )
+        .await
+        .expect_err("invalid package name fails downgrade_from_history");
+        assert!(!err.to_string().is_empty());
+
+        let hist_dir = tempfile::tempdir().expect("hist dir");
+        let hist_path = hist_dir.path().join("history.json");
+        let mgr = crate::core::history::HistoryManager::new_in(hist_path).expect("history mgr");
+        mgr.finish_operation(
+            crate::core::history::TransactionType::Install,
+            vec![crate::core::history::PackageChange {
+                architecture: None,
+                name: "vim".into(),
+                old_version: None,
+                new_version: Some("1.0".into()),
+                source: "extra".into(),
+            }],
+            Ok(()),
+        )
+        .expect("record install");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(hist_dir.path().as_os_str())),
+            ],
+            || {
+                let _ = futures::executor::block_on(rollback(None, false));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn daemon_reports_already_running_when_socket_responds_to_ping() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("sock dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod sock dir");
+        let sock_path = dir.path().join("omg.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock daemon");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut len_buf = [0_u8; 4];
+            stream.read_exact(&mut len_buf).expect("read len");
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut frame = vec![0_u8; len];
+            stream.read_exact(&mut frame).expect("read frame");
+            let (_, payload) = crate::daemon::protocol::split_frame(&frame).expect("split");
+            let req: crate::daemon::protocol::Request =
+                bitcode::deserialize(payload).expect("decode");
+            let resp = crate::daemon::protocol::Response::Success {
+                id: req.id(),
+                result: crate::daemon::protocol::ResponseResult::Ping("pong".to_owned()),
+            };
+            let wire = crate::daemon::protocol::encode_frame(&resp).expect("encode");
+            let wire_len = u32::try_from(wire.len()).expect("frame len");
+            stream
+                .write_all(&wire_len.to_be_bytes())
+                .expect("write len");
+            stream.write_all(&wire).expect("write wire");
+            stream.flush().expect("flush");
+        });
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&std::ffi::OsStr>),
+                ("OMG_DISABLE_DAEMON", None::<&std::ffi::OsStr>),
+            ],
+            || {
+                daemon_at(&sock_path, false).expect("daemon reports already running");
+            },
+        );
+        server.join().expect("server thread");
     }
 }

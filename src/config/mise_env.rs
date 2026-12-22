@@ -1102,7 +1102,14 @@ fn is_dangerous_reviewed_env_key(name: &str) -> bool {
     )
 }
 
-fn validate_reviewed_env_pairs(pairs: &[(String, String)], path: &Path) -> Result<()> {
+fn validate_reviewed_env_pairs(
+    allow_sources: bool,
+    pairs: &[(String, String)],
+    path: &Path,
+) -> Result<()> {
+    if allow_sources {
+        return Ok(());
+    }
     for (key, _) in pairs {
         anyhow::ensure!(
             !is_dangerous_reviewed_env_key(key),
@@ -1154,9 +1161,7 @@ pub(crate) fn load_mise_env_chain_with_sources(
         for directive in &parsed.files {
             match load_env_file(directive)? {
                 Some(pairs) => {
-                    if !allow_sources {
-                        validate_reviewed_env_pairs(&pairs, &directive.path)?;
-                    }
+                    validate_reviewed_env_pairs(allow_sources, &pairs, &directive.path)?;
                     file_pairs.push((directive.clone(), pairs));
                 }
                 None if strict == Strictness::Strict => {
