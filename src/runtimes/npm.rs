@@ -774,6 +774,7 @@ mod admission_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn banned_transitive_dependency_stops_npm_before_materialization() {
         const NAME: &str = "runtimes::npm::admission_tests::banned_transitive_dependency_stops_npm_before_materialization";
         if crate::core::testing::run_isolated_test(NAME) {
@@ -839,6 +840,7 @@ mod admission_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn changed_advisories_after_ci_refuse_the_next_npm_execution() {
         let fixture = Fixture::new();
         let source = ChangingSource {
@@ -867,6 +869,7 @@ mod admission_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn changed_advisories_after_signatures_refuse_opted_in_lifecycle_scripts() {
         const NAME: &str = "runtimes::npm::admission_tests::changed_advisories_after_signatures_refuse_opted_in_lifecycle_scripts";
         if crate::core::testing::run_isolated_test(NAME) {
@@ -904,6 +907,7 @@ mod admission_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn retained_npm_admission_rechecks_evidence_before_publication() {
         let fixture = Fixture::new();
         let source = ChangingSource {
@@ -932,6 +936,7 @@ mod admission_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn retained_npm_admission_refuses_policy_changes_before_publication() {
         const NAME: &str = "runtimes::npm::admission_tests::retained_npm_admission_refuses_policy_changes_before_publication";
         if crate::core::testing::run_isolated_test(NAME) {
@@ -984,6 +989,7 @@ mod admission_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn attended_unknown_npm_review_stays_unknown_and_cannot_supply_cached_clean_authority() {
         const NAME: &str = "runtimes::npm::admission_tests::attended_unknown_npm_review_stays_unknown_and_cannot_supply_cached_clean_authority";
         if std::env::var_os("OMG_NPM_UNKNOWN_REVIEW_FIXTURE").is_none() {
@@ -1173,6 +1179,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn managed_npm_rejects_redirected_versions_before_resolution() -> Result<()> {
         for path in ["versions/node", "versions"] {
             let fixture = Fixture::new();
@@ -1187,6 +1194,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn unsupported_or_unreadable_bundled_npm_metadata_never_runs_a_manager() {
         let fixture = Fixture::new();
         let metadata = fixture.node.join("lib/node_modules/npm/package.json");
@@ -1200,6 +1208,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn missing_runtime_authority_and_unwritable_manifest_stop_before_resolution() {
         let fixture = Fixture::new();
         let identity = fixture.identity_file();
@@ -1251,6 +1260,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn failed_signatures_and_failed_receipt_publication_never_return_an_admission() {
         for marker in ["signature-reject", "receipt-directory"] {
             let fixture = Fixture::new();
@@ -1270,6 +1280,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn retained_npm_admission_refuses_a_malformed_dependency_lock() {
         let fixture = Fixture::new();
         let admission = fixture.install().expect("controlled signed installation");
@@ -1285,6 +1296,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn existing_npm_selection_rechecks_runtime_receipts_and_signature_results() {
         let fixture = Fixture::new();
         drop(fixture.install().expect("controlled initial installation"));
@@ -1348,6 +1360,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn failed_existing_receipt_write_does_not_return_a_replacement_review() {
         let fixture = Fixture::new();
         drop(fixture.install().expect("controlled initial installation"));
@@ -1375,6 +1388,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn package_scoped_signature_override_remains_bound_through_existing_selection() {
         const NAME: &str = "runtimes::npm::admission_tests::package_scoped_signature_override_remains_bound_through_existing_selection";
         if crate::core::testing::run_isolated_test(NAME) {
@@ -1436,6 +1450,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn cached_npm_selection_requires_a_valid_lock_and_current_node_authority() {
         let fixture = Fixture::new();
         drop(fixture.install().expect("controlled initial installation"));
@@ -1474,6 +1489,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn retained_cached_npm_admission_refuses_changed_receipt_expiry_or_imported_content() {
         for case in ["receipt", "expired", "implementation"] {
             let fixture = Fixture::new();
@@ -1542,6 +1558,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn malformed_advisory_receipt_cannot_establish_cached_authority() {
         let fixture = Fixture::new();
         drop(fixture.install().expect("controlled signed installation"));
@@ -1573,6 +1590,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn cached_selection_rejects_invalid_lock_even_with_a_bound_candidate_tree() {
         let fixture = Fixture::new();
         drop(fixture.install().expect("controlled signed installation"));
@@ -1602,6 +1620,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn cached_selection_requires_admission_for_the_newly_selected_node() {
         let fixture = Fixture::new();
         drop(fixture.install().expect("controlled signed installation"));
@@ -1647,6 +1666,7 @@ esac
     }
 
     #[test]
+    #[serial_test::serial]
     fn rebuild_failure_refuses_activation_when_scripts_allowed() {
         let fixture = Fixture::new();
         fs::write(fixture.owner.path().join("rebuild-reject"), b"reject")

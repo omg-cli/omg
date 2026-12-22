@@ -401,6 +401,10 @@ fn print_update_completion(
     }
 }
 
+fn noop_deferred_upgrade() -> std::future::Ready<Result<()>> {
+    std::future::ready(Ok(()))
+}
+
 async fn apply_official_updates<FDef, FDir>(
     official_count: usize,
     needs_deferred_sync: bool,
@@ -494,8 +498,11 @@ async fn update_packages(
         AurUpdateMode::Omarchy { attended } => attended,
     };
 
-    let needs_deferred_sync =
-        !aur_only && !check_only && !dry_run && !crate::core::caps::can_write_pacman_db();
+    let needs_deferred_sync = !aur_only
+        && !check_only
+        && !dry_run
+        && !crate::core::paths::test_mode()
+        && !crate::core::caps::can_write_pacman_db();
 
     modern_ui::print_phase_header(
         "🔄",
@@ -662,9 +669,12 @@ async fn update_packages(
         let result = apply_official_updates(
             official_count,
             needs_deferred_sync,
-            crate::package_managers::arch::run_privileged_operation("update", &[], &[], || {
-                std::future::ready(Ok(()))
-            }),
+            crate::package_managers::arch::run_privileged_operation(
+                "update",
+                &[],
+                &[],
+                noop_deferred_upgrade,
+            ),
             pm.update(),
         )
         .await;
@@ -971,105 +981,130 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn update_reporting_official_apply_and_aur_finalization_helpers_cover_all_branches() {
-        let record_ok = |_: Vec<PackageChange>, _: Result<()>| Ok(());
-        let record_err =
-            |_: Vec<PackageChange>, _: Result<()>| anyhow::bail!("history write failed");
+    #[test]
+    #[serial_test::serial]
+    fn update_reporting_official_apply_and_aur_finalization_helpers_cover_all_branches() {
+        let data_dir = tempfile::tempdir().expect("data tempdir");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("update helper runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                (
+                    "OMG_DATA_DIR",
+                    Some(data_dir.path().to_str().expect("utf8")),
+                ),
+            ],
+            || {
+                rt.block_on(async {
+                    let record_ok = |_: Vec<PackageChange>, _: Result<()>| Ok(());
+                    let record_err = |_: Vec<PackageChange>, _: Result<()>| {
+                        anyhow::bail!("history write failed")
+                    };
 
-        print_no_updates_notice(0, false, false);
-        print_no_updates_notice(1, true, true);
-        print_update_completion(2, 0, false);
-        print_update_completion(0, 0, false);
-        print_update_completion(0, 1, false);
+                    print_no_updates_notice(0, false, false);
+                    print_no_updates_notice(1, true, true);
+                    print_update_completion(2, 0, false);
+                    print_update_completion(0, 0, false);
+                    print_update_completion(0, 1, false);
 
-        apply_official_updates(
-            2,
-            true,
-            std::future::ready(Ok(())),
-            std::future::ready(Ok(())),
-        )
-        .await
-        .expect("deferred official update");
-        apply_official_updates(
-            2,
-            false,
-            std::future::ready(Ok(())),
-            std::future::ready(Ok(())),
-        )
-        .await
-        .expect("direct official update ok");
-        assert!(
-            apply_official_updates(
-                2,
-                false,
-                std::future::ready(Ok(())),
-                std::future::ready(Err(anyhow::anyhow!("alpm err"))),
-            )
-            .await
-            .is_err()
-        );
+                    noop_deferred_upgrade().await.expect("noop upgrade");
+                    apply_official_updates(
+                        2,
+                        true,
+                        std::future::ready(Ok(())),
+                        std::future::ready(Ok(())),
+                    )
+                    .await
+                    .expect("deferred official update");
+                    apply_official_updates(
+                        2,
+                        false,
+                        std::future::ready(Ok(())),
+                        std::future::ready(Ok(())),
+                    )
+                    .await
+                    .expect("direct official update ok");
+                    assert!(
+                        apply_official_updates(
+                            2,
+                            false,
+                            std::future::ready(Ok(())),
+                            std::future::ready(Err(anyhow::anyhow!("alpm err"))),
+                        )
+                        .await
+                        .is_err()
+                    );
 
-        let mut aur_ok = history_changes(vec![update_info("paru", "AUR")]);
-        let installed_ok = aur_ok.clone();
-        finalize_aur_build_outputs(&mut aur_ok, installed_ok, 1, &[], &[], &record_ok)
-            .expect("clean aur build wave");
+                    let mut aur_ok = history_changes(vec![update_info("paru", "AUR")]);
+                    let installed_ok = aur_ok.clone();
+                    finalize_aur_build_outputs(&mut aur_ok, installed_ok, 1, &[], &[], &record_ok)
+                        .expect("clean aur build wave");
 
-        let mut aur_partial = history_changes(vec![update_info("paru", "AUR")]);
-        let installed_partial = aur_partial.clone();
-        let build_err = anyhow::anyhow!("makepkg failed");
-        let skipped = vec!["paru-dep".to_owned()];
+                    let mut aur_partial = history_changes(vec![update_info("paru", "AUR")]);
+                    let installed_partial = aur_partial.clone();
+                    let build_err = anyhow::anyhow!("makepkg failed");
+                    let skipped = vec!["paru-dep".to_owned()];
 
-        let hist_dir = tempfile::tempdir().expect("history tempdir");
-        let history =
-            crate::core::history::HistoryManager::new_in(hist_dir.path().join("history.json"))
-                .expect("history manager");
-        run_sysupgrade_with(
-            &history,
-            std::future::ready(Ok(vec![update_info("linux", "core")])),
-            std::future::ready(Ok(())),
-        )
-        .await
-        .expect("sysupgrade helper succeeds");
-        record_update_wave(&history, Vec::new(), Ok(()), 0).expect("wave ok");
-        assert!(record_update_wave(&history, Vec::new(), Err(anyhow::anyhow!("fail")), 0).is_err());
-        let refreshed = refresh_aur_history_versions_blocking(Vec::new())
-            .await
-            .expect("empty refresh");
-        assert!(refreshed.is_empty());
+                    let hist_dir = tempfile::tempdir().expect("history tempdir");
+                    let history = crate::core::history::HistoryManager::new_in(
+                        hist_dir.path().join("history.json"),
+                    )
+                    .expect("history manager");
+                    run_sysupgrade_with(
+                        &history,
+                        std::future::ready(Ok(vec![update_info("linux", "core")])),
+                        std::future::ready(Ok(())),
+                    )
+                    .await
+                    .expect("sysupgrade helper succeeds");
+                    record_update_wave(&history, Vec::new(), Ok(()), 0).expect("wave ok");
+                    assert!(
+                        record_update_wave(&history, Vec::new(), Err(anyhow::anyhow!("fail")), 0)
+                            .is_err()
+                    );
+                    let refreshed = refresh_aur_history_versions_blocking(Vec::new())
+                        .await
+                        .expect("empty refresh");
+                    assert!(refreshed.is_empty());
 
-        assert!(
-            finalize_aur_build_outputs(
-                &mut aur_partial,
-                Vec::new(),
-                0,
-                &[("broken-aur", &build_err)],
-                &skipped,
-                &record_ok,
-            )
-            .is_err()
-        );
-        assert!(
-            finalize_aur_build_outputs(
-                &mut aur_partial,
-                installed_partial.clone(),
-                1,
-                &[("broken-aur", &build_err)],
-                &skipped,
-                &record_ok,
-            )
-            .is_err()
-        );
-        assert!(
-            finalize_aur_build_outputs(
-                &mut aur_partial,
-                installed_partial,
-                1,
-                &[("broken-aur", &build_err)],
-                &skipped,
-                &record_err,
-            )
-            .is_err()
+                    assert!(
+                        finalize_aur_build_outputs(
+                            &mut aur_partial,
+                            Vec::new(),
+                            0,
+                            &[("broken-aur", &build_err)],
+                            &skipped,
+                            &record_ok,
+                        )
+                        .is_err()
+                    );
+                    assert!(
+                        finalize_aur_build_outputs(
+                            &mut aur_partial,
+                            installed_partial.clone(),
+                            1,
+                            &[("broken-aur", &build_err)],
+                            &skipped,
+                            &record_ok,
+                        )
+                        .is_err()
+                    );
+                    assert!(
+                        finalize_aur_build_outputs(
+                            &mut aur_partial,
+                            installed_partial,
+                            1,
+                            &[("broken-aur", &build_err)],
+                            &skipped,
+                            &record_err,
+                        )
+                        .is_err()
+                    );
+                });
+            },
         );
     }
 

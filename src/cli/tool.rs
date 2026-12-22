@@ -3118,6 +3118,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn package_exceptions_require_an_exact_comma_delimited_match() {
         temp_env::with_var(
             ALLOW_NPM_SCRIPTS_ENV,
@@ -3163,6 +3164,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn host_environment_exception_is_scoped_to_manager_and_package() {
         temp_env::with_var(ALLOW_HOST_ENV, Some("npm:private-cli"), || {
             assert!(host_environment_is_allowed("npm", "private-cli"));
@@ -3172,6 +3174,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn active_overrides_report_only_the_matching_manager_and_package() {
         temp_env::with_vars(
             [
@@ -3198,6 +3201,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn security_receipt_records_effective_policy() {
         let staging = tempfile::tempdir().expect("staging directory");
         fs::create_dir_all(staging.path().join("bin")).expect("bin directory");
@@ -3355,6 +3359,7 @@ exit 1
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::serial]
     fn secured_commands_close_stdin_and_forbid_new_privileges() {
         let staging = tempfile::tempdir().expect("staging directory");
         let assert_restricted = || {
