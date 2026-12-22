@@ -2905,18 +2905,21 @@ mod tests {
         }
     }
 
+    #[serial_test::serial]
     #[test]
     fn removal_preview_reaches_backend_before_elevation() {
         let cli = Cli::try_parse_from(["omg", "remove", "--dry-run", "jq"]).unwrap();
         assert!(!command_requires_root(&cli.command));
     }
 
+    #[serial_test::serial]
     #[test]
     fn removal_dispatch_retains_the_callers_history_context() {
         let cli = Cli::try_parse_from(["omg", "remove", "jq"]).unwrap();
         assert!(!command_requires_root(&cli.command));
     }
 
+    #[serial_test::serial]
     #[tokio::test]
     async fn native_fedora_removal_recursive_mode_refuses_without_elevation() {
         for dry_run in [false, true] {
@@ -2945,6 +2948,7 @@ mod tests {
         }
     }
 
+    #[serial_test::serial]
     #[test]
     fn native_fedora_removal_reexec_preserves_dry_run_and_validation() {
         let expected: Vec<String> = ["omg", "remove", "--dry-run", "--", "jq"]
@@ -2983,6 +2987,7 @@ mod tests {
         }
     }
 
+    #[serial_test::serial]
     #[test]
     fn dry_run_clean_never_requires_root() {
         let command = Commands::Clean {
@@ -2996,6 +3001,7 @@ mod tests {
         assert!(!command_requires_root(&command));
     }
 
+    #[serial_test::serial]
     #[test]
     fn cleanup_and_sync_elevation_use_the_selected_backend() {
         let aur_only = Commands::Clean {
