@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-#[cfg(feature = "arch")]
-use crate::cli::security::LicenseCategory;
 use crate::cli::security::spreadsheet_safe_cell;
 use crate::core::license;
+#[cfg(feature = "arch")]
+use crate::core::security::policy::{
+    LicenseClassification as LicenseCategory, assess_license_expression,
+};
 
 fn artifact_stamp() -> String {
     format!(
@@ -43,19 +45,31 @@ impl LocalCommandRunner for EnterpriseCommands {
     }
 }
 
+fn write_report_file(path: &Path, report: &Report) -> Result<()> {
+    let content = serde_json::to_string_pretty(report)?;
+    crate::core::safe_ops::atomic_write_file_sync_private(path, &content)
+}
+
 /// Generate executive reports
 pub async fn reports(report_type: &str, _ctx: &CliContext) -> Result<()> {
+    reports_with(report_type, Path::new("."), license::fetch_team_members()).await
+}
+
+async fn reports_with(
+    report_type: &str,
+    output_dir: &Path,
+    members: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
     execute_cmd(Components::loading(format!(
         "Generating {report_type} report..."
     )))?;
 
-    let report = generate_report(report_type).await?;
+    let report = generate_report_with(report_type, members).await?;
     let filename = format!("omg-report-{report_type}-{}.json", artifact_stamp());
 
-    let content = serde_json::to_string_pretty(&report)?;
-    crate::core::safe_ops::atomic_write_file_sync(&filename, &content)?;
+    write_report_file(&output_dir.join(&filename), &report)?;
 
     let report_sections = vec![
         "Observed fleet machine count".to_string(),
@@ -105,7 +119,10 @@ pub fn audit_export(
     // Resolve every source before creating the export directory. An
     // unsupported backend must not leave a misleading empty evidence path.
     let files = vec![
-        ("limitations.json", generate_audit_export_limitations()?),
+        (
+            "limitations.json",
+            generate_audit_export_limitations(period_str)?,
+        ),
         ("change-log.json", generate_change_log_json()?),
         ("policy-enforcement.json", generate_policy_json()?),
         ("installed-packages.csv", generate_installed_packages_csv()?),
@@ -129,36 +146,30 @@ pub fn audit_export(
             Some("Export Details"),
             vec![
                 ("Framework", format),
-                ("Period", period_str),
+                ("Period label", period_str),
                 ("Output", output),
             ],
         ),
         Cmd::spacer(),
         Cmd::card("Generated Files", file_list),
         Cmd::spacer(),
-        Components::complete("Ready for auditor review"),
+        Cmd::warning(format!(
+            "Current snapshots and up to {CHANGE_LOG_LIMIT} recent audit entries. The period label does not filter evidence."
+        )),
     ]))?;
 
     Ok(())
 }
 
-/// Scan for license compliance issues
-pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
-    use crate::cli::packages::execute_cmd;
-
-    if let Some(fmt) = export {
-        // Only formats with real serializers are offered; 'spdx' previously
-        // emitted JSON under an .spdx name, misrepresenting the artifact.
-        if !matches!(fmt.to_lowercase().as_str(), "json" | "csv") {
-            anyhow::bail!("Unsupported license export format '{fmt}'. Valid formats: json, csv");
-        }
+fn serialize_license_export(scan: &LicenseScan, format: &str) -> Result<String> {
+    if format.eq_ignore_ascii_case("csv") {
+        generate_license_csv(scan)
+    } else {
+        Ok(serde_json::to_string_pretty(scan)?)
     }
+}
 
-    let scan = perform_license_scan()?;
-
-    // Display results. Percentages are license assignments over all observed
-    // assignments, not packages: a package may legitimately declare more than
-    // one license, so package-count denominators can exceed 100%.
+fn render_license_scan_cmd(scan: LicenseScan, export_result: Cmd<()>) -> Cmd<()> {
     let license_inventory = license_inventory_rows(&scan);
 
     let mut violations = vec![];
@@ -166,15 +177,7 @@ pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
         violations.push(format!("{} - {}", violation.package, violation.reason));
     }
 
-    let mut unknown = vec![];
-    for pkg in scan.unknown.iter().take(5) {
-        unknown.push(pkg.clone());
-    }
-    if scan.unknown.len() > 5 {
-        unknown.push(format!("... and {} more", scan.unknown.len() - 5));
-    }
-
-    execute_cmd(Cmd::batch([
+    Cmd::batch([
         Cmd::header(
             "License Compliance Scan",
             format!("{} total packages", scan.total),
@@ -197,28 +200,45 @@ pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
                 Components::limited_card("Policy Violations", violations, 20),
             ])
         },
-        if unknown.is_empty() {
+        if scan.unknown.is_empty() {
             Cmd::none()
         } else {
-            Cmd::batch([Cmd::spacer(), Cmd::card("Unknown Licenses", unknown)])
+            Cmd::batch([
+                Cmd::spacer(),
+                Components::limited_card("Unknown Licenses", scan.unknown, 5),
+            ])
         },
-        if let Some(format) = export {
-            Cmd::batch([Cmd::spacer(), {
-                let filename = format!("license-scan-{}.{}", artifact_stamp(), format);
-                let content = if format.eq_ignore_ascii_case("csv") {
-                    generate_license_csv(&scan)?
-                } else {
-                    serde_json::to_string_pretty(&scan)?
-                };
-                crate::core::safe_ops::atomic_write_file_sync(&filename, content)?;
-                Cmd::success(format!("Exported to {filename}"))
-            }])
-        } else {
-            Cmd::none()
-        },
-    ]))?;
+        export_result,
+    ])
+}
 
-    Ok(())
+/// Scan for license compliance issues
+pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+
+    if let Some(fmt) = export {
+        // Only formats with real serializers are offered; 'spdx' previously
+        // emitted JSON under an .spdx name, misrepresenting the artifact.
+        if !matches!(fmt.to_lowercase().as_str(), "json" | "csv") {
+            anyhow::bail!("Unsupported license export format '{fmt}'. Valid formats: json, csv");
+        }
+    }
+
+    let scan = perform_license_scan()?;
+
+    let export_result = if let Some(format) = export {
+        let filename = format!("license-scan-{}.{}", artifact_stamp(), format);
+        let content = serialize_license_export(&scan, format)?;
+        crate::core::safe_ops::atomic_write_file_sync_private(&filename, content)?;
+        Cmd::batch([
+            Cmd::spacer(),
+            Cmd::success(format!("Exported to {filename}")),
+        ])
+    } else {
+        Cmd::none()
+    };
+
+    execute_cmd(render_license_scan_cmd(scan, export_result))
 }
 
 /// Enterprise policy management
@@ -308,13 +328,39 @@ fn observed_report_summary(
     }
 }
 
-async fn generate_report(report_type: &str) -> Result<Report> {
+#[cfg(unix)]
+async fn collect_report_metrics(
+    socket_override: Option<std::path::PathBuf>,
+) -> crate::core::metrics::MetricsSnapshot {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut client = match socket_override {
+            Some(path) => crate::core::client::DaemonClient::probe_socket(path).await?,
+            None => crate::core::client::DaemonClient::connect().await?,
+        };
+        client.metrics().await
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => snapshot,
+        _ => crate::core::metrics::GLOBAL_METRICS.snapshot(),
+    }
+}
+
+async fn generate_report_with(
+    report_type: &str,
+    members: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+) -> Result<Report> {
     // A failed team lookup must not become a fabricated zero-machine report.
-    let members = license::fetch_team_members()
+    let members = members
         .await
         .context("Failed to fetch team members for enterprise report")?;
     let machine_count = members.len();
 
+    // Prefer live daemon metrics (which track requests across CLI invocations)
+    // over process-local counters that start at zero in a fresh CLI process.
+    #[cfg(unix)]
+    let metrics = collect_report_metrics(None).await;
+    #[cfg(not(unix))]
     let metrics = crate::core::metrics::GLOBAL_METRICS.snapshot();
 
     Ok(Report {
@@ -329,8 +375,14 @@ async fn generate_report(report_type: &str) -> Result<Report> {
     })
 }
 
-fn generate_audit_export_limitations() -> Result<String> {
+const CHANGE_LOG_LIMIT: usize = 100;
+
+fn generate_audit_export_limitations(period_label: &str) -> Result<String> {
     serde_json::to_string_pretty(&serde_json::json!({
+        "period_label": period_label,
+        "period_filter_applied": false,
+        "change_log_recent_entry_limit": CHANGE_LOG_LIMIT,
+        "inventory_scope": "current snapshot",
         "unavailable_evidence": [{
             "artifact": "access-control-matrix",
             "reason": "No authoritative identity-provider role source is configured; OMG will not fabricate access-control evidence."
@@ -342,7 +394,7 @@ fn generate_audit_export_limitations() -> Result<String> {
 fn generate_change_log_json() -> Result<String> {
     let logger = crate::core::security::audit::AuditLogger::new()
         .context("Failed to open audit log for enterprise export")?;
-    let entries = match logger.get_recent(100) {
+    let entries = match logger.get_recent(CHANGE_LOG_LIMIT) {
         Ok(entries) => entries,
         Err(error) if error.is_not_found() => Vec::new(),
         Err(error) => {
@@ -446,24 +498,9 @@ struct LicenseViolation {
     reason: String,
 }
 
-/// Reason text for a license that needs legal review, or `None` when the
-/// license does not require review.
-///
-/// This deliberately shares `LicenseCategory::from_license` with `omg audit`
-/// (src/cli/security.rs) so both commands agree on what counts as copyleft.
-/// A previous `"GPL" in <uppercase>` substring test misreported three ways: it
-/// understated AGPL as plain copyleft, missed MPL-2.0 entirely because "MPL"
-/// has no "GPL" substring, and only caught LGPL by accident because "GPL" is a
-/// substring of "LGPL-2.1" while still naming GPL in the reason.
-///
-/// `scripts/qemu-license-oracle.py` mirrors this mapping.
-///
-/// Gated to the `arch` feature because its only caller is the ALPM-backed
-/// scan below; without this the function is dead code on every other backend
-/// and `clippy -D warnings` fails the debian, fedora and macOS lanes.
 #[cfg(feature = "arch")]
-fn enterprise_license_review_reason(license: &str) -> Option<&'static str> {
-    match LicenseCategory::from_license(license) {
+fn enterprise_license_review_reason(category: LicenseCategory) -> Option<&'static str> {
+    match category {
         LicenseCategory::StrongCopyleft => {
             Some("Strong copyleft license (AGPL) requires legal review")
         }
@@ -498,15 +535,14 @@ fn perform_license_scan() -> Result<LicenseScan> {
             } else {
                 for lic in &pkg.licenses {
                     *by_license.entry(lic.clone()).or_insert(0) += 1;
-                    if crate::core::security::policy::assess_license_expression(lic)
-                        .unresolved_review
-                    {
+                    let assessment = assess_license_expression(lic);
+                    if assessment.unresolved_review {
                         unresolved_review.push(LicenseReview {
                             package: pkg.name.clone(),
                             license: lic.clone(),
                         });
                     }
-                    if let Some(reason) = enterprise_license_review_reason(lic) {
+                    if let Some(reason) = enterprise_license_review_reason(assessment.category) {
                         violations.push(LicenseViolation {
                             package: pkg.name.clone(),
                             license: lic.clone(),
@@ -588,7 +624,11 @@ mod tests {
 
     #[test]
     fn audit_export_limitations_do_not_fabricate_access_control_evidence() {
-        let limitations = generate_audit_export_limitations().expect("limitations JSON");
+        let limitations = generate_audit_export_limitations("2025-Q1").expect("limitations JSON");
+        let metadata: serde_json::Value = serde_json::from_str(&limitations).expect("valid JSON");
+        assert_eq!(metadata["period_label"], "2025-Q1");
+        assert_eq!(metadata["period_filter_applied"], false);
+        assert_eq!(metadata["change_log_recent_entry_limit"], 100);
 
         assert!(limitations.contains("access-control-matrix"));
         assert!(limitations.contains("authoritative"));
@@ -621,17 +661,17 @@ mod tests {
     fn enterprise_review_reason_classifies_the_copyleft_family() {
         // The three cases a "GPL" substring test got wrong.
         assert_eq!(
-            enterprise_license_review_reason("MPL-2.0"),
+            enterprise_license_review_reason(assess_license_expression("MPL-2.0").category),
             Some("Copyleft license requires legal review"),
             "MPL-2.0 is copyleft but contains no GPL substring"
         );
         assert_eq!(
-            enterprise_license_review_reason("AGPL-3.0"),
+            enterprise_license_review_reason(assess_license_expression("AGPL-3.0").category),
             Some("Strong copyleft license (AGPL) requires legal review"),
             "AGPL must not be reported as plain copyleft"
         );
         assert_eq!(
-            enterprise_license_review_reason("LGPL-2.1"),
+            enterprise_license_review_reason(assess_license_expression("LGPL-2.1").category),
             Some("Copyleft license requires legal review"),
             "LGPL is copyleft and must not be named GPL"
         );
@@ -640,17 +680,11 @@ mod tests {
     #[test]
     #[cfg(feature = "arch")]
     fn enterprise_review_reason_matches_the_audit_classifier() {
-        // AGPL and ordinary copyleft must agree with `omg audit`, and
-        // permissive or unknown licenses must not be flagged for review.
         for license in ["GPL-2.0", "GPL-3.0", "LGPL-2.1", "MPL-2.0", "AGPL-3.0"] {
-            let audit_says_copyleft = matches!(
-                LicenseCategory::from_license(license),
-                LicenseCategory::Copyleft | LicenseCategory::StrongCopyleft
-            );
-            assert_eq!(
-                enterprise_license_review_reason(license).is_some(),
-                audit_says_copyleft,
-                "enterprise and audit disagree for {license}"
+            assert!(
+                enterprise_license_review_reason(assess_license_expression(license).category)
+                    .is_some(),
+                "{license}"
             );
         }
         for license in [
@@ -664,7 +698,7 @@ mod tests {
             "LIMITED",
         ] {
             assert_eq!(
-                enterprise_license_review_reason(license),
+                enterprise_license_review_reason(assess_license_expression(license).category),
                 None,
                 "{license} should not require copyleft review"
             );
@@ -745,5 +779,80 @@ mod tests {
         );
         let scope_err = policy::show(Some("bad scope!"), &ctx).await.unwrap_err();
         assert!(scope_err.to_string().contains("Invalid policy scope"));
+    }
+
+    #[tokio::test]
+    async fn report_write_license_export_unknown_card_and_metrics_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report_path = dir.path().join("report.json");
+        let report = Report {
+            generated_at: 1_700_000_000,
+            kind: "executive".to_string(),
+            summary: observed_report_summary(2, 1, 0, 3),
+        };
+        write_report_file(&report_path, &report).expect("write report");
+        assert!(report_path.is_file());
+
+        let scan = LicenseScan {
+            total: 2,
+            by_license: HashMap::from([("MIT".to_string(), 1)]),
+            violations: Vec::new(),
+            unknown: vec!["mystery-pkg".to_string()],
+            unresolved_review: Vec::new(),
+        };
+        let csv = serialize_license_export(&scan, "csv").expect("csv export");
+        assert!(csv.contains("MIT,1,false"));
+        let json = serialize_license_export(&scan, "json").expect("json export");
+        assert!(json.contains("mystery-pkg"));
+        let cmd = render_license_scan_cmd(scan, Cmd::none());
+        assert!(matches!(cmd, Cmd::Batch(_)));
+
+        #[cfg(unix)]
+        {
+            use futures::{SinkExt as _, StreamExt as _};
+            use std::os::unix::fs::PermissionsExt as _;
+            use tokio::net::UnixListener;
+            use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+            // Fallback when default daemon is unavailable
+            let _fallback = collect_report_metrics(None).await;
+
+            // Live daemon metrics snapshot path
+            let sock_dir = tempfile::tempdir().expect("sock dir");
+            std::fs::set_permissions(sock_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod sock dir");
+            let sock_path = sock_dir.path().join("omg.sock");
+            let listener = UnixListener::bind(&sock_path).expect("bind mock daemon");
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+                let req_bytes = framed.next().await.expect("frame").expect("bytes");
+                let (_, payload) = crate::daemon::protocol::split_frame(&req_bytes).expect("split");
+                let req: crate::daemon::protocol::Request =
+                    bitcode::deserialize(payload).expect("decode");
+                let resp = crate::daemon::protocol::Response::Success {
+                    id: req.id(),
+                    result: crate::daemon::protocol::ResponseResult::Metrics(
+                        crate::core::metrics::GLOBAL_METRICS.snapshot(),
+                    ),
+                };
+                let wire = crate::daemon::protocol::encode_frame(&resp).expect("encode");
+                framed.send(wire.into()).await.expect("send");
+            });
+            let _live = collect_report_metrics(Some(sock_path)).await;
+            server.await.expect("mock daemon");
+        }
+
+        let dir = tempfile::tempdir().expect("report dir");
+        reports_with("executive", dir.path(), async { Ok(Vec::new()) })
+            .await
+            .expect("reports_with writes private report");
+        let ctx = CliContext { json: false };
+        let err = license_scan(Some("spdx"), &ctx)
+            .expect_err("unsupported license export format must fail");
+        assert!(
+            err.to_string()
+                .contains("Unsupported license export format")
+        );
     }
 }

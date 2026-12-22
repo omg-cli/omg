@@ -72,7 +72,6 @@ pub struct RepoConfig {
     pub name: String,
     pub servers: Vec<String>,
     pub sig_level: Option<String>,
-    pub include: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -101,11 +100,27 @@ fn strip_inline_comment(line: &str) -> &str {
     line.split('#').next().unwrap_or_default().trim_end()
 }
 
+fn collect_glob_paths<E>(
+    iter: impl IntoIterator<Item = std::result::Result<PathBuf, E>>,
+    include: &str,
+) -> Result<Vec<PathBuf>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    iter.into_iter()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("Failed to expand pacman Include pattern {include:?}"))
+}
+
 fn load_config_with_includes(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
     output: &mut String,
 ) -> Result<()> {
+    anyhow::ensure!(
+        visited.len() < 64,
+        "Pacman configuration includes are nested too deeply"
+    );
     let canonical = path
         .canonicalize()
         .with_context(|| format!("Failed to resolve pacman configuration {}", path.display()))?;
@@ -125,20 +140,43 @@ fn load_config_with_includes(
             .map(|(_, value)| value.trim());
         if let Some(include) = include {
             anyhow::ensure!(!include.is_empty(), "Pacman Include path cannot be empty");
-            anyhow::ensure!(
-                !include.contains(['*', '?', '[']),
-                "Globbed pacman Include paths are not supported: {include}"
-            );
             let include_path = Path::new(include);
-            let resolved = if include_path.is_absolute() {
-                include_path.to_path_buf()
+            let parent = canonical
+                .parent()
+                .context("Pacman configuration has no parent directory")?;
+            if include.contains(['*', '?', '[']) {
+                let pattern = if include_path.is_absolute() {
+                    include.to_owned()
+                } else {
+                    let parent = parent
+                        .to_str()
+                        .context("Pacman configuration path is not UTF-8")?;
+                    Path::new(&glob::Pattern::escape(parent))
+                        .join(include_path)
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("Pacman Include pattern is not UTF-8"))?
+                };
+                let options = glob::MatchOptions {
+                    case_sensitive: true,
+                    require_literal_separator: true,
+                    require_literal_leading_dot: true,
+                };
+                let glob_iter = glob::glob_with(&pattern, options)
+                    .with_context(|| format!("Invalid pacman Include pattern {include:?}"))?;
+                let mut paths = collect_glob_paths(glob_iter, include)?;
+                anyhow::ensure!(
+                    !paths.is_empty(),
+                    "Pacman Include pattern {include:?} matched no files"
+                );
+                // Match pacman's ordered glob expansion so includes retain mirror priority.
+                paths.sort_unstable();
+                for path in paths {
+                    load_config_with_includes(&path, visited, output)?;
+                }
             } else {
-                canonical
-                    .parent()
-                    .context("Pacman configuration has no parent directory")?
-                    .join(include_path)
-            };
-            load_config_with_includes(&resolved, visited, output)?;
+                load_config_with_includes(&parent.join(include_path), visited, output)?;
+            }
         } else {
             output.push_str(raw_line);
             output.push('\n');
@@ -216,7 +254,11 @@ impl PacmanConfig {
                 continue;
             }
 
-            if line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with('[') {
+                anyhow::ensure!(
+                    line.ends_with(']'),
+                    "Unterminated pacman section header: {line}"
+                );
                 finish(
                     std::mem::replace(&mut current_section, Section::Preamble),
                     &mut config.repos,
@@ -240,12 +282,9 @@ impl PacmanConfig {
                 continue;
             }
 
-            let (key, value) = if let Some(eq_pos) = line.find('=') {
-                let k = line[..eq_pos].trim();
-                let v = line[eq_pos + 1..].trim();
-                (k, Some(v))
-            } else {
-                (line, None)
+            let (key, value) = match line.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(v.trim())),
+                None => (line, None),
             };
 
             match &mut current_section {
@@ -264,10 +303,24 @@ impl PacmanConfig {
         Ok(config)
     }
 
-    fn append_signature_option(option: &mut Option<String>, value: Option<&str>) {
-        let Some(value) = value else {
-            return;
-        };
+    fn require_non_empty_value<'a>(key: &str, value: Option<&'a str>) -> Result<&'a str> {
+        let value = value.with_context(|| format!("{key} requires a value"))?;
+        anyhow::ensure!(!value.is_empty(), "{key} requires a non-empty value");
+        Ok(value)
+    }
+
+    fn extend_list_option(target: &mut Vec<String>, key: &str, value: Option<&str>) -> Result<()> {
+        let value = value.with_context(|| format!("{key} requires a value"))?;
+        target.extend(value.split_whitespace().map(String::from));
+        Ok(())
+    }
+
+    fn append_option_value(
+        option: &mut Option<String>,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<()> {
+        let value = Self::require_non_empty_value(key, value)?;
         match option {
             Some(existing) => {
                 existing.push(' ');
@@ -275,21 +328,24 @@ impl PacmanConfig {
             }
             None => *option = Some(value.to_string()),
         }
+        Ok(())
     }
 
     fn parse_option(config: &mut PacmanConfig, key: &str, value: Option<&str>) -> Result<()> {
         match key {
-            "RootDir" => config.root_dir = value.map(String::from),
-            "DBPath" => config.db_path = value.map(String::from),
-            "CacheDir" => {
-                if let Some(value) = value {
-                    config
-                        .cache_dirs
-                        .extend(value.split_whitespace().map(String::from));
-                }
+            "RootDir" => {
+                config.root_dir = Some(Self::require_non_empty_value(key, value)?.to_owned());
             }
-            "LogFile" => config.log_file = value.map(String::from),
-            "GPGDir" => config.gpg_dir = value.map(String::from),
+            "DBPath" => {
+                config.db_path = Some(Self::require_non_empty_value(key, value)?.to_owned());
+            }
+            "CacheDir" => Self::extend_list_option(&mut config.cache_dirs, key, value)?,
+            "LogFile" => {
+                config.log_file = Some(Self::require_non_empty_value(key, value)?.to_owned());
+            }
+            "GPGDir" => {
+                config.gpg_dir = Some(Self::require_non_empty_value(key, value)?.to_owned());
+            }
             "DownloadUser" => {
                 let username = value.context("DownloadUser requires a username")?;
                 anyhow::ensure!(
@@ -299,56 +355,20 @@ impl PacmanConfig {
                 );
                 config.download_user = Some(username.to_owned());
             }
-            "HookDir" => {
-                if let Some(value) = value {
-                    config
-                        .hook_dirs
-                        .extend(value.split_whitespace().map(String::from));
-                }
-            }
-            "Architecture" => config.architecture = value.map(String::from),
-            "SigLevel" => Self::append_signature_option(&mut config.sig_level, value),
+            "HookDir" => Self::extend_list_option(&mut config.hook_dirs, key, value)?,
+            "Architecture" => Self::append_option_value(&mut config.architecture, key, value)?,
+            "SigLevel" => Self::append_option_value(&mut config.sig_level, key, value)?,
             "LocalFileSigLevel" => {
-                Self::append_signature_option(&mut config.local_file_sig_level, value);
+                Self::append_option_value(&mut config.local_file_sig_level, key, value)?;
             }
             "RemoteFileSigLevel" => {
-                Self::append_signature_option(&mut config.remote_file_sig_level, value);
+                Self::append_option_value(&mut config.remote_file_sig_level, key, value)?;
             }
-            "HoldPkg" => {
-                if let Some(v) = value {
-                    config
-                        .hold_pkg
-                        .extend(v.split_whitespace().map(String::from));
-                }
-            }
-            "IgnorePkg" => {
-                if let Some(v) = value {
-                    config
-                        .ignore_pkg
-                        .extend(v.split_whitespace().map(String::from));
-                }
-            }
-            "IgnoreGroup" => {
-                if let Some(v) = value {
-                    config
-                        .ignore_group
-                        .extend(v.split_whitespace().map(String::from));
-                }
-            }
-            "NoUpgrade" => {
-                if let Some(v) = value {
-                    config
-                        .no_upgrade
-                        .extend(v.split_whitespace().map(String::from));
-                }
-            }
-            "NoExtract" => {
-                if let Some(v) = value {
-                    config
-                        .no_extract
-                        .extend(v.split_whitespace().map(String::from));
-                }
-            }
+            "HoldPkg" => Self::extend_list_option(&mut config.hold_pkg, key, value)?,
+            "IgnorePkg" => Self::extend_list_option(&mut config.ignore_pkg, key, value)?,
+            "IgnoreGroup" => Self::extend_list_option(&mut config.ignore_group, key, value)?,
+            "NoUpgrade" => Self::extend_list_option(&mut config.no_upgrade, key, value)?,
+            "NoExtract" => Self::extend_list_option(&mut config.no_extract, key, value)?,
             "ParallelDownloads" => {
                 let value = value.context("ParallelDownloads requires a value")?;
                 let count: u32 = value
@@ -371,8 +391,7 @@ impl PacmanConfig {
                 let server = value.context("Repository Server requires a value")?;
                 repo.servers.push(server.to_owned());
             }
-            "SigLevel" => Self::append_signature_option(&mut repo.sig_level, value),
-            "Include" => repo.include = value.map(String::from),
+            "SigLevel" => Self::append_option_value(&mut repo.sig_level, key, value)?,
             "Usage" => {
                 repo.usage |= value
                     .context("Repository Usage requires a value")?
@@ -426,29 +445,11 @@ impl PacmanConfig {
     }
 
     pub fn resolve_servers(&self, repo: &RepoConfig, arch: &str) -> Result<Vec<String>> {
-        let mut servers = Vec::new();
-
-        for server in &repo.servers {
-            servers.push(server.replace("$repo", &repo.name).replace("$arch", arch));
-        }
-
-        if let Some(ref include_path) = repo.include {
-            let mirrorlist = std::fs::read_to_string(include_path)
-                .with_context(|| format!("Failed to read mirrorlist: {include_path}"))?;
-
-            for line in mirrorlist.lines() {
-                let line = strip_inline_comment(line).trim();
-                if let Some((key, url)) = line.split_once('=')
-                    && key.trim() == "Server"
-                {
-                    servers.push(
-                        url.trim()
-                            .replace("$repo", &repo.name)
-                            .replace("$arch", arch),
-                    );
-                }
-            }
-        }
+        let servers = repo
+            .servers
+            .iter()
+            .map(|server| server.replace("$repo", &repo.name).replace("$arch", arch))
+            .collect::<Vec<_>>();
 
         anyhow::ensure!(
             servers
@@ -618,6 +619,39 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_includes_preserve_order_and_change_the_config_fingerprint() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("config[1]");
+        std::fs::create_dir(&root)?;
+        let config_path = root.join("pacman.conf");
+        std::fs::write(&config_path, "[core]\nInclude = mirrors-*.conf\n")?;
+        std::fs::write(
+            root.join("mirrors-b.conf"),
+            "Server = https://backup.invalid\n",
+        )
+        .expect("write mirrors-b.conf");
+        let before = PacmanConfig::fingerprint(&config_path)?;
+        std::fs::write(
+            root.join("mirrors-a.conf"),
+            "Server = https://primary.invalid\n",
+        )
+        .expect("write mirrors-a.conf");
+        let config = PacmanConfig::parse(&config_path)?;
+        assert_eq!(
+            config.repos[0].servers,
+            ["https://primary.invalid", "https://backup.invalid"]
+        );
+        assert_ne!(before, PacmanConfig::fingerprint(&config_path)?);
+        let err = collect_glob_paths(
+            [Err(std::io::Error::other("glob unreadable"))],
+            "mirrors-*.conf",
+        )
+        .expect_err("glob entry error must propagate with include context");
+        assert!(format!("{err:#}").contains("Failed to expand pacman Include pattern"));
+        Ok(())
+    }
+
+    #[test]
     fn invalid_repository_mirrors_do_not_reach_native_clients() -> Result<()> {
         for server in ["", "https://mirror.example/\0repo"] {
             let config = PacmanConfig::parse_str(&format!("[core]\nServer = {server}\n"))?;
@@ -660,6 +694,14 @@ mod tests {
 
         let error = PacmanConfig::parse(&first).expect_err("include cycles must fail");
         assert!(error.to_string().contains("include cycle"), "{error}");
+    }
+
+    #[test]
+    fn malformed_section_cannot_attach_servers_to_the_previous_repository() {
+        let error =
+            PacmanConfig::parse_str("[core]\n[extra\nServer = https://example.invalid/extra\n")
+                .expect_err("unterminated section must fail");
+        assert!(error.to_string().contains("Unterminated pacman section"));
     }
 
     #[test]
@@ -713,6 +755,20 @@ mod tests {
             config.repos[0].sig_level.as_deref(),
             Some("PackageRequired DatabaseNever")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "arch")]
+    fn repeated_architecture_directives_keep_order_for_alpm_and_mirrors() {
+        let config = PacmanConfig::parse_str(
+            "[options]\nArchitecture = x86_64 i686\nArchitecture = aarch64\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.package_architectures().unwrap(),
+            ["x86_64", "i686", "aarch64"]
+        );
+        assert_eq!(config.primary_package_architecture().unwrap(), "x86_64");
     }
 
     #[test]
@@ -820,5 +876,43 @@ Server = https://example.com/$repo/$arch
         let config = PacmanConfig::parse_str(content).unwrap();
         let names = config.get_repo_names();
         assert_eq!(names, vec!["core", "extra", "custom-repo"]);
+    }
+
+    #[test]
+    fn bare_and_empty_value_requiring_directives_are_rejected() {
+        for directive in [
+            "[options]\nRootDir\n",
+            "[options]\nRootDir =\n",
+            "[options]\nDBPath\n",
+            "[options]\nSigLevel\n",
+            "[options]\nSigLevel =\n",
+            "[options]\nArchitecture =\n",
+            "[options]\nIgnorePkg\n",
+            "[core]\nSigLevel\n",
+            "[core]\nSigLevel =\n",
+        ] {
+            let error = PacmanConfig::parse_str(directive)
+                .expect_err("bare or empty value-requiring directive must fail");
+            assert!(
+                error.to_string().contains("requires a"),
+                "{directive:?} -> {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_wildcard_include_expands_matching_files() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mirror = directory.path().join("mirror-1.conf");
+        std::fs::write(&mirror, "Server = https://abs.invalid\n").expect("write mirror");
+        let pattern = directory.path().join("mirror-*.conf");
+        let config_path = directory.path().join("pacman.conf");
+        std::fs::write(
+            &config_path,
+            format!("[core]\nInclude = {}\n", pattern.display()),
+        )
+        .expect("write config");
+        let config = PacmanConfig::parse(&config_path).expect("parse absolute wildcard");
+        assert_eq!(config.repos[0].servers, ["https://abs.invalid"]);
     }
 }

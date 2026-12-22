@@ -38,6 +38,9 @@ mod core { pub mod security {
     pub fn validate_package_name(_: &str) -> anyhow::Result<()> { Ok(()) }
 } pub mod paths { pub fn test_mode() -> bool { false } } }
 mod package_managers {
+    #[derive(PartialEq, Eq)]
+    pub enum Backend { Dnf, Homebrew }
+    pub fn resolve_backend() -> anyhow::Result<Backend> { Ok(Backend::Dnf) }
     pub struct Package { pub name: String, pub version: String }
     pub mod types { pub type RemovalPackage = super::Package; }
     pub struct Manager;
@@ -60,17 +63,23 @@ mod cli {
         pub fn error(s: &str) -> &str { s }
         pub fn package(s: &str) -> &str { s }
         pub fn version(s: &str) -> &str { s }
+        pub fn sanitize_terminal_text(s: &str) -> &str { s }
     }
     pub mod ui { pub fn print_spacer() {} pub fn print_dry_run_footer() {} }
     pub mod modern_ui {
         pub fn print_phase_header(_: &str, title: &str, _: &str) { println!("{title}"); }
         pub fn print_warning(message: &str) { println!("{message}"); }
     }
+    pub fn validate_removal_targets(_: &[String], _: Option<crate::package_managers::Backend>) -> anyhow::Result<()> { Ok(()) }
     pub mod remove { include!("__SOURCE__"); }
     pub async fn confirmation_count(requested: &[String]) -> anyhow::Result<usize> {
         remove::confirmation_count(requested).await
     }
     pub mod packages {
+        pub fn deduplicate_packages(packages: &[String]) -> Vec<String> {
+            assert_eq!(packages, ["library"]);
+            packages.to_vec()
+        }
         macro_rules! dispatch_backend {
             (debian: $debian:block, arch: $arch:block, generic: $generic:block $(,)?) => { $generic };
         }

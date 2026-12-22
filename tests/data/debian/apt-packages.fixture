@@ -1,0 +1,123 @@
+Package: libc6
+Source: glibc
+Version: 2.36-9+deb12u9
+Installed-Size: 13848
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: amd64
+Multi-Arch: same
+Replaces: libc6-amd64 (<< 2.36-9)
+Provides: glibc-2.36-1,
+ libc-abi-2.36
+Depends: libgcc-s1
+Breaks: locales (<< 2.36),
+ nscd (<< 2.36)
+Description: GNU C Library: Shared libraries
+ Contains the standard libraries that are used by nearly all programs on
+ the system.
+Description-md5: 7b5f9b9d3f3d3e5e5a5c5b5a5f5e5d5c
+Section: libs
+Priority: optional
+Filename: pool/main/g/glibc/libc6_2.36-9+deb12u9_amd64.deb
+Size: 2758124
+MD5sum: 0123456789abcdef0123456789abcdef
+SHA256: 0000000000000000000000000000000000000000000000000000000000000001
+
+Package: libc6
+Source: glibc
+Version: 2.36-9+deb12u9
+Installed-Size: 12496
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: i386
+Multi-Arch: same
+Provides: glibc-2.36-1
+Depends: libgcc-s1
+Breaks: locales (<< 2.36)
+Description: GNU C Library: Shared libraries
+ Contains the standard libraries that are used by nearly all programs on
+ the system.
+Description-md5: 7b5f9b9d3f3d3e5e5a5c5b5a5f5e5d5c
+Section: libs
+Priority: optional
+Filename: pool/main/g/glibc/libc6_2.36-9+deb12u9_i386.deb
+Size: 2610400
+MD5sum: 1123456789abcdef0123456789abcdef
+SHA256: 0000000000000000000000000000000000000000000000000000000000000002
+
+Package: ca-certificates
+Version: 20230311+deb12u1
+Installed-Size: 384
+Maintainer: Julien Cristau <jcristau@debian.org>
+Architecture: all
+Multi-Arch: foreign
+Depends: openssl (>= 1.1.1),
+ debconf (>= 0.5) | debconf-2.0
+Description: Common CA certificates
+ Contains the certificate authorities shipped with Mozilla's browser.
+Description-md5: 8c6e0c0e4e4e4f6f6b6d6c6b606f6e6d
+Section: misc
+Priority: optional
+Filename: pool/main/c/ca-certificates/ca-certificates_20230311+deb12u1_all.deb
+Size: 153284
+MD5sum: 2123456789abcdef0123456789abcdef
+SHA256: 0000000000000000000000000000000000000000000000000000000000000003
+
+Package: zfsutils-linux
+Source: zfs-linux
+Version: 2.1.11-1+deb12u1
+Installed-Size: 1640
+Maintainer: Debian ZFS on Linux maintainers <pkg-zfsonlinux-devel@alioth-lists.debian.net>
+Architecture: amd64
+Multi-Arch: foreign
+Depends: libc6 (>= 2.34),
+ libnvpair3linux (= 2.1.11-1+deb12u1),
+ libzfs4linux (= 2.1.11-1+deb12u1),
+ python3:any
+Description: command-line tools to manage OpenZFS filesystems
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers.
+Description-md5: 9d7f1d1f5f5f50707c7e7d7c71707f7e
+Section: contrib/admin
+Priority: optional
+Filename: pool/contrib/z/zfs-linux/zfsutils-linux_2.1.11-1+deb12u1_amd64.deb
+Size: 502116
+MD5sum: 3123456789abcdef0123456789abcdef
+SHA256: 0000000000000000000000000000000000000000000000000000000000000004
+
+Package: firmware-linux-nonfree
+Source: firmware-nonfree
+Version: 20230210-5
+Installed-Size: 64
+Maintainer: Debian Kernel Team <debian-kernel@lists.debian.org>
+Architecture: all
+Multi-Arch: foreign
+Depends: firmware-amd-graphics (= 20230210-5),
+ firmware-misc-nonfree (= 20230210-5)
+Description: Binary firmware for various drivers in the Linux kernel (metapackage)
+ This package depends on binary firmware for various drivers in the Linux
+ kernel.
+Description-md5: ae802e20606061818d8f8e8d8281808f
+Section: non-free-firmware/metapackages
+Priority: optional
+Filename: pool/non-free-firmware/f/firmware-nonfree/firmware-linux-nonfree_20230210-5_all.deb
+Size: 27412
+MD5sum: 4123456789abcdef0123456789abcdef
+SHA256: 0000000000000000000000000000000000000000000000000000000000000005
+
+Package: openssl
+Version: 3.0.15-1~deb12u1
+Installed-Size: 2450
+Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>
+Architecture: amd64
+Multi-Arch: foreign
+Depends: libc6 (>= 2.34),
+ libssl3t64 (>= 3.0.15-1~deb12u1)
+Description: Secure Sockets Layer toolkit - cryptographic utility
+ This package is part of the OpenSSL project's implementation of the SSL
+ and TLS cryptographic protocols for secure communication over the Internet.
+Description-md5: bf913f31717172929e909f9e93929190
+Section: utils
+Priority: optional
+Filename: pool/main/o/openssl/openssl_3.0.15-1~deb12u1_amd64.deb
+Size: 1419820
+MD5sum: 5123456789abcdef0123456789abcdef
+SHA256: 0000000000000000000000000000000000000000000000000000000000000006

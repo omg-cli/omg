@@ -61,8 +61,8 @@ impl SystemInfo {
         // MAKEFLAGS - use all detected logical cores.
         let makeflags = if self.cpu_cores > 1 {
             explanation.push(format!(
-                "Using -j{} for parallel compilation ({}x speedup potential)",
-                self.cpu_cores, self.cpu_cores
+                "Using -j{} for parallel compilation",
+                self.cpu_cores
             ));
             format!("-j{}", self.cpu_cores)
         } else {
@@ -72,9 +72,7 @@ impl SystemInfo {
         // ccache - great for C/C++ rebuilds
         let enable_ccache = self.ccache_available;
         if enable_ccache {
-            explanation.push(
-                "ccache detected → enabling compiler cache (50-90% faster rebuilds)".to_string(),
-            );
+            explanation.push("ccache detected → enabling compiler cache".to_string());
         } else {
             explanation.push("Install 'ccache' for faster C/C++ rebuilds".to_string());
         }
@@ -92,13 +90,7 @@ impl SystemInfo {
         }
 
         // RAM considerations
-        let disable_secure_makepkg = self.ram_gb >= 16.0;
-        if self.ram_gb >= 16.0 {
-            explanation.push(format!(
-                "{:.0}GB RAM detected → disabling secure clean builds for faster rebuilds",
-                self.ram_gb
-            ));
-        } else if self.ram_gb < 8.0 {
+        if self.ram_gb < 8.0 {
             explanation.push(format!(
                 "{:.1}GB RAM detected → consider reducing parallel jobs for large packages",
                 self.ram_gb
@@ -107,7 +99,7 @@ impl SystemInfo {
 
         // Build concurrency for AUR operations
         let build_concurrency = if self.cpu_cores >= 8 {
-            4.min(self.cpu_cores / 2)
+            4
         } else if self.cpu_cores >= 4 {
             2
         } else {
@@ -124,7 +116,8 @@ impl SystemInfo {
             makeflags,
             enable_ccache,
             enable_sccache,
-            disable_secure_makepkg,
+            // Hardware capacity shouldn't change the user's build safety defaults.
+            disable_secure_makepkg: false,
             build_concurrency,
             explanation,
         }
@@ -161,13 +154,17 @@ fn ram_gb_from_meminfo(content: &str) -> Result<f64> {
         let Some(rest) = line.strip_prefix("MemTotal:") else {
             continue;
         };
-        let kb_str = rest
-            .split_whitespace()
+        let mut fields = rest.split_whitespace();
+        let kb_str = fields
             .next()
             .ok_or_else(|| anyhow::anyhow!("MemTotal line has no size"))?;
         let kb: u64 = kb_str
             .parse()
             .with_context(|| format!("Invalid MemTotal value {kb_str}"))?;
+        anyhow::ensure!(
+            kb > 0 && fields.next() == Some("kB") && fields.next().is_none(),
+            "Expected a positive MemTotal size in kB"
+        );
         return Ok(kb as f64 / 1_048_576.0);
     }
     anyhow::bail!("MemTotal not found in /proc/meminfo")
@@ -215,6 +212,13 @@ mod tests {
     }
 
     #[test]
+    fn ram_gb_from_meminfo_requires_positive_kilobytes() {
+        for size in ["0 kB", "123", "123 MB", "123 kB extra"] {
+            assert!(ram_gb_from_meminfo(&format!("MemTotal: {size}")).is_err());
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn test_system_info_detect() {
         let info = SystemInfo::detect().unwrap();
@@ -238,7 +242,15 @@ mod tests {
         assert_eq!(rec.makeflags, "-j8");
         assert!(rec.enable_ccache);
         assert!(!rec.enable_sccache);
-        assert!(rec.disable_secure_makepkg);
+        assert!(!rec.disable_secure_makepkg);
         assert_eq!(rec.build_concurrency, 4);
+        for ram_gb in [4.0, 15.0, 32.0, 128.0] {
+            let recommendation = SystemInfo {
+                ram_gb,
+                ..info.clone()
+            }
+            .recommend();
+            assert!(!recommendation.disable_secure_makepkg);
+        }
     }
 }

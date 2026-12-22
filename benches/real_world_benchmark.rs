@@ -1,5 +1,5 @@
 // Real-world benchmark comparing OMG operations to typical Debian package
-// manager operations. Requires `apt-cache`, `dpkg`, `dpkg-query`, and an
+// manager operations. Requires `apt-cache`, `apt-mark`, `dpkg-query`, and an
 // installed `omg` binary on PATH (Debian-family system); commands failing at
 // runtime abort the benchmark instead of silently measuring spawn failures.
 
@@ -15,11 +15,17 @@ fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("Failed to execute {program}: {e}"))?;
 
-    if output.status.success() {
-        String::from_utf8(output.stdout).map_err(|e| format!("Invalid UTF-8: {e}"))
-    } else {
-        Err(format!("Command failed with status: {}", output.status))
+    if !output.status.success() {
+        return Err(format!(
+            "Command failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
+    if output.stdout.trim_ascii().is_empty() {
+        return Err("Expected package data on stdout".to_owned());
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("Invalid UTF-8: {e}"))
 }
 
 /// Run a command inside a benchmark iteration, aborting loudly on failure so a
@@ -101,30 +107,30 @@ fn bench_info(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark list operations
+/// Compare manually installed packages. `omg list` lists runtime versions.
 fn bench_list(c: &mut Criterion) {
-    let mut group = c.benchmark_group("list_installed");
+    let mut group = c.benchmark_group("list_explicit");
     group.measurement_time(Duration::from_secs(15));
     group.sample_size(10);
 
-    group.bench_function("dpkg-l", |b| {
+    group.bench_function("apt-mark-showmanual", |b| {
         b.iter(|| {
-            black_box(must_run("dpkg", &["-l"]));
+            black_box(must_run("apt-mark", &["showmanual"]));
         });
     });
 
-    group.bench_function("omg-list", |b| {
+    group.bench_function("omg-explicit", |b| {
         b.iter(|| {
-            black_box(must_run("omg", &["list"]));
+            black_box(must_run("omg", &["explicit"]));
         });
     });
 
     group.finish();
 }
 
-/// Benchmark package existence checks
-fn bench_check_installed(c: &mut Criterion) {
-    let mut group = c.benchmark_group("check_installed");
+/// Look up metadata for an installed package. `omg info` can also find uninstalled packages.
+fn bench_installed_metadata(c: &mut Criterion) {
+    let mut group = c.benchmark_group("installed_metadata");
     group.measurement_time(Duration::from_secs(10));
     group.sample_size(20);
 
@@ -170,7 +176,7 @@ criterion_group!(
     bench_search,
     bench_info,
     bench_list,
-    bench_check_installed,
+    bench_installed_metadata,
     bench_policy
 );
 

@@ -384,6 +384,9 @@ def fedora_source_tests():
 
 def staged_units(features, directory):
     directory.mkdir(parents=True, exist_ok=True)
+    for name in ('list.json', 'selection.json', 'recipe.json', 'admission-error.json',
+                 'source-tests.json', 'list.stderr.log', 'run.stdout.log', 'run.stderr.log', 'junit.xml'):
+        (directory / name).unlink(missing_ok=True)
     if 'fedora' not in COVERAGE.strings(features.split(',')):
         return subprocess.run(['cargo', 'test', '--lib', '--bins', '--no-default-features',
                                '--features', features, '--locked', '--no-fail-fast',
@@ -393,9 +396,6 @@ def staged_units(features, directory):
     args = ['--lib', '--bins', '--test', 'fedora_tests'] + native_args[native_args.index('--no-default-features'):]
     required = ['omg', 'omg::bin/omg', 'omg::bin/omgd', 'omg::fedora_tests']
     junit = Path('target/nextest/ci/junit.xml')
-    for name in ('list.json', 'selection.json', 'recipe.json', 'admission-error.json',
-                 'source-tests.json', 'list.stderr.log', 'run.stdout.log', 'run.stderr.log', 'junit.xml'):
-        (directory / name).unlink(missing_ok=True)
     junit.unlink(missing_ok=True)
     try:
         source = command_output(['git', 'rev-parse', 'HEAD'])
@@ -450,11 +450,18 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     evidence = directory / 'execution'
     evidence.mkdir(exist_ok=True)
+    behavior_directory = evidence / 'behavior'
+    daemon_directory = evidence / 'daemon'
     try:
         for name in ('recipe.json', 'list.json', 'provenance.json', 'junit.xml',
                      'selection.json', 'receipts.json', 'required.json', 'coverage.json',
                      'aggregate.json', 'admission-error.json', 'library-identity.json'):
             (evidence / name).unlink(missing_ok=True)
+        for lane_directory in (behavior_directory, daemon_directory):
+            for name in ('provenance.json', 'receipts.json', 'required.json', 'coverage.json'):
+                (lane_directory / name).unlink(missing_ok=True)
+        for name in ('omg.json', 'omgd.json'):
+            (directory / name).unlink(missing_ok=True)
         source = command_output(['git', 'rev-parse', 'HEAD'])
         require(source == os.environ['OMG_CONTRACT_SOURCE_SHA'], 'checkout source mismatch')
         manifest = COVERAGE.read_json('tests/contracts/manifest.json')
@@ -516,17 +523,10 @@ def main():
         behavior_hashes = {name: sha256_file(path) for name, path in behavior_paths.items()}
         daemon_path = daemon_subject(listing, Path.cwd())
         daemon_hash = sha256_file(daemon_path)
-        behavior_directory = evidence / 'behavior'
         behavior_directory.mkdir(exist_ok=True)
-        daemon_directory = evidence / 'daemon'
         daemon_directory.mkdir(exist_ok=True)
-        for name in ('provenance.json', 'receipts.json', 'required.json', 'coverage.json'):
-            (behavior_directory / name).unlink(missing_ok=True)
-            (daemon_directory / name).unlink(missing_ok=True)
         junit = Path('target/nextest/ci/junit.xml')
-        # Clear only this invocation's outputs so restored/stale artifacts cannot pass.
-        for path in (junit, directory / 'omg.json', directory / 'omgd.json'):
-            path.unlink(missing_ok=True)
+        junit.unlink(missing_ok=True)
         run_env = dict(os.environ)
         if behavior_paths:
             run_env['OMG_CONTRACT_EXPECTED_CLI'] = str(behavior_paths['omg'])

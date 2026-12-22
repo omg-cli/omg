@@ -180,6 +180,7 @@ export async function applyValidatedProposal(proposal, context) {
 
 export function verificationRequest() {
     const request = decodeVerificationEnvironment(process.env);
+
     if (!request) return null;
 
     if (
@@ -197,7 +198,7 @@ export function verificationRequest() {
 }
 
 export function verificationContext(request) {
-    return {
+    const context = {
         repository: request.repository,
         branch: request.ref.slice(11),
         baseSha: request.sha,
@@ -207,8 +208,11 @@ export function verificationContext(request) {
         workspace: "/workspace",
         gitDirectory: "/tmp/ci-source",
         reportDirectory: `/tmp/ci-review-reports/${randomUUID()}`,
-        ...(request.verification ? { regression: request.verification.regression } : {}),
     };
+
+    if (request.verification) context.regression = request.verification.regression;
+
+    return context;
 }
 
 export async function runRegression(request) {

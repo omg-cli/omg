@@ -1,9 +1,9 @@
-//! PKGBUILD metadata parser
+//! PKGBUILD metadata parser (`PKGBUILD(5)`: <https://man.archlinux.org/man/PKGBUILD.5>).
 //!
-//! Extracts package information from PKGBUILD files without a Bash interpreter.
-//! Handles multi-line arrays properly for accurate dependency extraction.
+//! Extracts package metadata without executing Bash, supporting multi-line arrays
+//! and `+=` array appends while skipping function-local assignments.
 
-use alpm_types::Version;
+use crate::package_managers::types::Version;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io::Read;
@@ -56,6 +56,12 @@ fn safe_read_file(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|error| invalid_pkgbuild_data(error.to_string()))
 }
 
+#[cfg(test)]
+#[inline]
+fn record_substitution_scan(bytes: usize) {
+    tests::SUBSTITUTION_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
+}
+
 #[derive(Debug, Clone)]
 pub struct PkgBuild {
     pub name: String,
@@ -92,7 +98,10 @@ impl Default for PkgBuild {
 }
 
 fn strip_inline_comment(line: &str) -> &str {
-    let mut quote = None;
+    strip_comment_with_quote(line, None)
+}
+
+fn strip_comment_with_quote(line: &str, mut quote: Option<char>) -> &str {
     let mut escaped = false;
 
     for (index, character) in line.char_indices() {
@@ -124,30 +133,65 @@ fn strip_inline_comment(line: &str) -> &str {
     line
 }
 
-fn is_shell_identifier(value: &str) -> bool {
+fn is_variable_name(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte == b'_' || byte.is_ascii_lowercase())
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn strip_outer_quotes(value: &str) -> &str {
+    if let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        inner
+    } else if let Some(inner) = value
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        inner
+    } else {
+        value
+    }
+}
+
+fn is_function_name(value: &str) -> bool {
+    // Split package functions inherit punctuation from the output package name (PKGBUILD(5)).
     let mut characters = value.chars();
     characters
         .next()
         .is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
-        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '+' | '@')
+        })
 }
 
-fn function_declaration(line: &str) -> bool {
+/// Quote-, comment-, and brace-aware check for Bash / `PKGBUILD(5)` function headers.
+pub(crate) fn function_declaration(line: &str) -> bool {
     let line = strip_inline_comment(line).trim();
-    if let Some(rest) = line.strip_prefix("function ") {
+    if let Some(rest) = line.strip_prefix("function")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let rest = rest.trim_start();
         let name = rest
             .split(|character: char| {
                 character.is_whitespace() || character == '(' || character == '{'
             })
             .next()
             .unwrap_or_default();
-        return is_shell_identifier(name);
+        return is_function_name(name);
     }
 
     let Some((name, rest)) = line.split_once('(') else {
         return false;
     };
-    is_shell_identifier(name.trim()) && rest.trim_start().starts_with(')')
+    let Some(after_close) = rest.trim_start().strip_prefix(')') else {
+        return false;
+    };
+    let after_close = after_close.trim_start();
+    is_function_name(name.trim()) && (after_close.is_empty() || after_close.starts_with('{'))
 }
 
 fn unquoted_braces(line: &str) -> (u32, u32) {
@@ -254,13 +298,6 @@ impl SubstitutionIndex {
         tests::SUBSTITUTION_SCAN_BYTES.with(|count| count.set(count.get() + value.len()));
         let mut next = None;
         for (offset, _) in value.match_indices('$') {
-            // The parser historically admits an empty assignment name; its
-            // bare pattern is "$", including the start of braced references.
-            if let Some(index) = self.nodes[0].index
-                && index >= minimum
-            {
-                next = Some(next.map_or(index, |previous: usize| previous.min(index)));
-            }
             let mut tail = &value.as_bytes()[offset + 1..];
             let braced = tail.first() == Some(&b'{');
             if braced {
@@ -359,15 +396,15 @@ impl PkgBuild {
                 continue;
             }
 
-            let Some((key, val)) = line.split_once('=') else {
+            let Some((raw_key, val)) = line.split_once('=') else {
                 continue;
             };
-            let key = key.trim();
+            let (key, append) = match raw_key.trim().strip_suffix('+') {
+                Some(stripped) => (stripped.trim(), true),
+                None => (raw_key.trim(), false),
+            };
             let val = strip_inline_comment(val).trim();
-            if !key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            {
+            if !is_variable_name(key) {
                 continue;
             }
 
@@ -381,15 +418,33 @@ impl PkgBuild {
                     };
                     let start = array_content.len();
                     array_content.push(' ');
-                    array_content.push_str(strip_inline_comment(next_line));
+                    array_content.push_str(strip_comment_with_quote(next_line, completion.quote));
                     complete = completion.scan(&array_content[start..])?;
                 }
-                vars.insert(key.to_string(), array_content);
+                if append
+                    && let Some(existing) = vars.get_mut(key)
+                    && existing.trim_start().starts_with('(')
+                    && existing.trim_end().ends_with(')')
+                {
+                    let trimmed_len = existing.trim_end().len();
+                    existing.truncate(trimmed_len - 1);
+                    existing.push(' ');
+                    existing.push_str(
+                        array_content
+                            .trim_start()
+                            .strip_prefix('(')
+                            .unwrap_or(&array_content),
+                    );
+                } else {
+                    vars.insert(key.to_string(), array_content);
+                }
             } else {
-                vars.insert(
-                    key.to_string(),
-                    val.trim_matches('"').trim_matches('\'').to_string(),
-                );
+                let unquoted = strip_outer_quotes(val);
+                if append && let Some(existing) = vars.get_mut(key) {
+                    existing.push_str(unquoted);
+                } else {
+                    vars.insert(key.to_string(), unquoted.to_string());
+                }
             }
         }
 
@@ -417,16 +472,22 @@ impl PkgBuild {
                     break;
                 };
                 let (key, value) = substitutions[index];
-                #[cfg(test)]
-                tests::SUBSTITUTION_SCAN_BYTES.with(|count| count.set(count.get() + result.len()));
-                result = result.replace(&format!("${key}"), value);
-                #[cfg(test)]
-                tests::SUBSTITUTION_SCAN_BYTES.with(|count| count.set(count.get() + result.len()));
-                result = result.replace(&format!("${{{key}}}"), value);
-                anyhow::ensure!(
-                    result.len() <= MAX_SUBSTITUTED_VALUE_BYTES,
-                    "PKGBUILD variable '{key}' expands beyond {MAX_SUBSTITUTED_VALUE_BYTES} bytes"
-                );
+                for pattern in [format!("${key}"), format!("${{{key}}}")] {
+                    #[cfg(test)]
+                    record_substitution_scan(result.len());
+                    let matches = result.matches(&pattern).count();
+                    let retained = result.len() - matches * pattern.len();
+                    anyhow::ensure!(
+                        retained.saturating_add(matches.saturating_mul(value.len()))
+                            <= MAX_SUBSTITUTED_VALUE_BYTES,
+                        "PKGBUILD variable '{key}' expands beyond {MAX_SUBSTITUTED_VALUE_BYTES} bytes"
+                    );
+                    if matches > 0 {
+                        #[cfg(test)]
+                        record_substitution_scan(result.len());
+                        result = result.replace(&pattern, value);
+                    }
+                }
                 minimum = index + 1;
             }
             Ok(result)
@@ -469,12 +530,8 @@ impl PkgBuild {
 }
 
 fn parse_array(value: &str) -> Result<Vec<String>> {
-    let cleaned = value
-        .lines()
-        .map(strip_inline_comment)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let trimmed = cleaned.trim();
+    // Comments were removed before expansion. A substituted '#' is data.
+    let trimmed = value.trim();
     let inner = trimmed
         .strip_prefix('(')
         .and_then(|value| value.strip_suffix(')'))
@@ -571,10 +628,6 @@ mod tests {
                     "scanned {work} bytes for {} input bytes",
                     content.len()
                 );
-                println!(
-                    "substitution assignments={assignments} reference={reference:?} input_bytes={} work_bytes={work}",
-                    content.len()
-                );
             }
         }
     }
@@ -603,10 +656,6 @@ mod tests {
                 "scanned {work} bytes for {} input bytes",
                 content.len()
             );
-            println!(
-                "array lines={lines} input_bytes={} work_bytes={work}",
-                content.len()
-            );
         }
     }
 
@@ -628,10 +677,60 @@ mod tests {
     }
 
     #[test]
-    fn empty_assignment_name_preserves_bare_dollar_replacement() {
-        let package = PkgBuild::parse_content("=Q\npkgdesc='${x}'\n")
-            .expect("historically admitted empty name");
-        assert_eq!(package.description, "Q{x}");
+    fn empty_assignment_name_is_rejected() {
+        let package =
+            PkgBuild::parse_content("=Q\n+=R\npkgdesc='${x}'\n").expect("invalid names ignored");
+        assert_eq!(package.description, "${x}");
+    }
+
+    #[test]
+    fn array_appends_accumulate_validpgpkeys_depends_and_sources() {
+        let package = PkgBuild::parse_content(
+            r#"
+                pkgname=demo
+                pkgver=1.0
+                pkgrel=1
+                depends=(base)
+                depends+=(
+                    openssl
+                    "zlib"
+                )
+                source=(https://example.test/a.tar.gz)
+                source+=(https://example.test/b.patch)
+                validpgpkeys+=(AAAA1111)
+                validpgpkeys+=(BBBB2222)
+            "#,
+        )
+        .expect("array appends");
+
+        assert_eq!(package.depends, ["base", "openssl", "zlib"]);
+        assert_eq!(
+            package.sources,
+            [
+                "https://example.test/a.tar.gz",
+                "https://example.test/b.patch"
+            ]
+        );
+        assert_eq!(package.validpgpkeys, ["AAAA1111", "BBBB2222"]);
+    }
+
+    #[test]
+    fn quote_stripping_removes_only_one_matched_outer_pair() {
+        let package = PkgBuild::parse_content(
+            "pkgname=demo\npkgver=1\npkgrel=1\npkgdesc=\"'literal'\"\nurl='\"quoted\"'\n",
+        )
+        .expect("matched outer quotes");
+        assert_eq!(package.description, "'literal'");
+        assert_eq!(package.url, "\"quoted\"");
+    }
+
+    #[test]
+    fn function_declaration_handles_quotes_comments_and_braces() {
+        assert!(function_declaration("build() {"));
+        assert!(function_declaration("package_demo-cli() # comment"));
+        assert!(function_declaration("function\tprepare {"));
+        assert!(!function_declaration("pkgdesc=\"build() {\""));
+        assert!(!function_declaration("foo() bar"));
     }
 
     #[test]
@@ -701,6 +800,25 @@ mod tests {
     }
 
     #[test]
+    fn array_comments_respect_continued_quotes_and_substituted_hashes() {
+        let package = PkgBuild::parse_content(
+            "tag='#archive'\nsource=(\"first\n#part\" # comment\n$tag)\npkgdesc=after",
+        )
+        .expect("continued source array");
+        assert_eq!(package.sources, ["first #part", "#archive"]);
+        assert_eq!(package.description, "after");
+    }
+
+    #[test]
+    fn punctuated_split_package_functions_keep_dependencies_local() {
+        let package = PkgBuild::parse_content(
+            "depends=(base)\npackage_demo-cli() {\ndepends=(cli)\n}\nfunction package_lib++.so {\ndepends=(lib)\n}\n",
+        )
+        .expect("split package functions");
+        assert_eq!(package.depends, ["base"]);
+    }
+
+    #[test]
     fn function_assignments_do_not_override_top_level_metadata() {
         let package = PkgBuild::parse_content(
             r#"
@@ -726,6 +844,18 @@ mod tests {
 
         assert_eq!(package.description, "top-level description");
         assert_eq!(package.validpgpkeys, ["TOPLEVELKEY"]);
+    }
+
+    #[test]
+    fn substitution_budget_includes_literal_bytes_for_both_spellings() {
+        let value = "x".repeat(MAX_SUBSTITUTED_VALUE_BYTES / 2);
+        for reference in ["$a", "${a}"] {
+            let input = format!("a={value}\npkgdesc={reference}{reference}");
+            let package = PkgBuild::parse_content(&input).expect("exactly at the limit");
+            assert_eq!(package.description.len(), MAX_SUBSTITUTED_VALUE_BYTES);
+            let error = PkgBuild::parse_content(&format!("{input}!")).expect_err("over budget");
+            assert!(error.to_string().contains("expands beyond"));
+        }
     }
 
     #[test]
@@ -830,5 +960,23 @@ mod tests {
         assert_eq!(package.release, "1");
         assert_eq!(package.depends, ["openssl", "zlib"]);
         assert_eq!(package.sources, ["https://example.test/archive#fragment"]);
+    }
+
+    #[test]
+    fn scalar_append_and_variable_substitution_compose() {
+        let package = PkgBuild::parse_content(
+            r#"
+                pkgname="demo"
+                pkgver="1.0"
+                pkgrel="1"
+                pkgdesc="hello "
+                pkgdesc+="world"
+                url="https://example.test/${pkgname}-$pkgver"
+            "#,
+        )
+        .expect("scalar append and substitution should parse");
+
+        assert_eq!(package.description, "hello world");
+        assert_eq!(package.url, "https://example.test/demo-1.0");
     }
 }

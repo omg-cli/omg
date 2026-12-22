@@ -79,6 +79,7 @@ fn is_root_protected_env(var: &str) -> bool {
                 | "OMG_CACHE_DIR"
                 | "OMG_DAEMON_DATA_DIR"
                 | "OMG_SOCKET_PATH"
+                | "XDG_RUNTIME_DIR"
         )
 }
 
@@ -97,22 +98,25 @@ fn elevated_user_home() -> Option<PathBuf> {
     }
     elevated_home_from(
         std::env::var("SUDO_USER").ok().as_deref(),
-        std::env::var("SUDO_HOME").ok().as_deref(),
         std::env::var("DOAS_USER").ok().as_deref(),
     )
 }
 
-fn elevated_home_from(
-    sudo_user: Option<&str>,
-    _sudo_home: Option<&str>,
-    doas_user: Option<&str>,
-) -> Option<PathBuf> {
-    elevated_home_from_lookup(sudo_user, doas_user, |user| {
-        nix::unistd::User::from_name(user)
-            .ok()
-            .flatten()
-            .map(|entry| entry.dir)
-    })
+fn elevated_home_from(sudo_user: Option<&str>, doas_user: Option<&str>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        elevated_home_from_lookup(sudo_user, doas_user, |user| {
+            nix::unistd::User::from_name(user)
+                .ok()
+                .flatten()
+                .map(|entry| entry.dir)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (sudo_user, doas_user);
+        None
+    }
 }
 
 fn elevated_home_from_lookup(
@@ -120,9 +124,9 @@ fn elevated_home_from_lookup(
     doas_user: Option<&str>,
     lookup: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    let user = sudo_user
-        .filter(|user| is_valid_username(user))
-        .or_else(|| doas_user.filter(|user| is_valid_username(user)))?;
+    let user = crate::core::privilege::resolve_invoking_user(sudo_user, doas_user)
+        .ok()
+        .flatten()?;
     lookup(user)
 }
 
@@ -274,15 +278,6 @@ pub fn config_dir() -> PathBuf {
     )
 }
 
-#[inline]
-fn is_valid_username(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\0')
-        && !name.contains("..")
-        && name.len() <= 256
-}
-
 /// Effective-user cache directory. Root does not consume the invoking user's cache.
 /// Unprivileged processes retain their XDG cache dir/omg or ~/.cache/omg.
 #[must_use]
@@ -301,6 +296,14 @@ fn overridden_pacman_root() -> Option<PathBuf> {
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.pacman_root.clone()
+}
+
+#[cfg(any(test, debug_assertions))]
+fn overridden_pacman_db_dir() -> Option<PathBuf> {
+    let guard = get_overrides()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.pacman_db_dir.clone()
 }
 
 /// Whether the pacman root was redirected via a test override or an explicit,
@@ -325,9 +328,7 @@ pub fn pacman_root() -> PathBuf {
     if let Some(root) = overridden_pacman_root() {
         return root;
     }
-    env_path("OMG_PACMAN_ROOT")
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("/"))
+    env_path("OMG_PACMAN_ROOT").unwrap_or_else(|| PathBuf::from("/"))
 }
 
 #[cfg(feature = "arch")]
@@ -349,7 +350,7 @@ pub fn pacman_root_result() -> anyhow::Result<PathBuf> {
     if let Some(root) = overridden_pacman_root() {
         return require_absolute_pacman_path(root, "pacman root override");
     }
-    if let Some(root) = env_path("OMG_PACMAN_ROOT").filter(|path| !path.as_os_str().is_empty()) {
+    if let Some(root) = env_path("OMG_PACMAN_ROOT") {
         return require_absolute_pacman_path(root, "OMG_PACMAN_ROOT");
     }
     let config = crate::core::pacman_conf::PacmanConfig::parse(pacman_conf_path())?;
@@ -362,7 +363,9 @@ pub fn pacman_root_result() -> anyhow::Result<PathBuf> {
 }
 
 fn pacman_env_dir(name: &str, require_root_owned: bool) -> Option<PathBuf> {
-    let path = env_path(name).filter(|path| !path.as_os_str().is_empty())?;
+    let path = env_path(name)?;
+    #[cfg(not(unix))]
+    let _ = require_root_owned;
     #[cfg(unix)]
     if require_root_owned {
         use std::os::unix::fs::MetadataExt as _;
@@ -391,13 +394,8 @@ fn pacman_env_dir(name: &str, require_root_owned: bool) -> Option<PathBuf> {
 #[must_use]
 pub fn pacman_db_dir() -> PathBuf {
     #[cfg(any(test, debug_assertions))]
-    {
-        let guard = get_overrides()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ref db) = guard.pacman_db_dir {
-            return db.clone();
-        }
+    if let Some(db) = overridden_pacman_db_dir() {
+        return db;
     }
     pacman_env_dir("OMG_PACMAN_DB_DIR", crate::core::privilege::is_root())
         .unwrap_or_else(|| pacman_root().join("var/lib/pacman"))
@@ -409,13 +407,8 @@ pub fn pacman_db_dir() -> PathBuf {
 #[cfg(feature = "arch")]
 pub fn pacman_db_dir_result() -> anyhow::Result<PathBuf> {
     #[cfg(any(test, debug_assertions))]
-    {
-        let guard = get_overrides()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ref db) = guard.pacman_db_dir {
-            return require_absolute_pacman_path(db.clone(), "pacman database override");
-        }
+    if let Some(db) = overridden_pacman_db_dir() {
+        return require_absolute_pacman_path(db, "pacman database override");
     }
     if let Some(db) = pacman_env_dir("OMG_PACMAN_DB_DIR", crate::core::privilege::is_root()) {
         return require_absolute_pacman_path(db, "OMG_PACMAN_DB_DIR");
@@ -425,9 +418,13 @@ pub fn pacman_db_dir_result() -> anyhow::Result<PathBuf> {
     if let Some(db) = config.db_path {
         return require_absolute_pacman_path(PathBuf::from(db), "DBPath");
     }
-    let root = if let Some(root) =
-        env_path("OMG_PACMAN_ROOT").filter(|path| !path.as_os_str().is_empty())
-    {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(root) = overridden_pacman_root() {
+        return Ok(
+            require_absolute_pacman_path(root, "pacman root override")?.join("var/lib/pacman")
+        );
+    }
+    let root = if let Some(root) = env_path("OMG_PACMAN_ROOT") {
         require_absolute_pacman_path(root, "OMG_PACMAN_ROOT")?
     } else {
         require_absolute_pacman_path(
@@ -535,13 +532,9 @@ pub fn pacman_conf_path() -> PathBuf {
 #[must_use]
 pub fn socket_path() -> PathBuf {
     env_path("OMG_SOCKET_PATH").unwrap_or_else(|| {
-        if let Some(runtime_dir) = env_path("XDG_RUNTIME_DIR")
-            && !runtime_dir.as_os_str().is_empty()
-        {
-            runtime_dir.join("omg.sock")
-        } else {
-            platform_socket_path()
-        }
+        env_path("XDG_RUNTIME_DIR")
+            .filter(|dir| dir.is_absolute())
+            .map_or_else(platform_socket_path, |dir| dir.join("omg.sock"))
     })
 }
 
@@ -569,10 +562,12 @@ fn uid_temp_socket_path_in(uid: u32, root: &std::path::Path) -> PathBuf {
     // parent validation below would then fail every daemon start until
     // someone manually removes it, so divert to a directory only this user
     // can create. Deterministic, so daemon and client agree without talking.
-    if fallback.is_dir() && validate_socket_parent(&fallback.join("omg.sock")).is_err() {
-        return home_fallback_socket_path();
+    let socket = fallback.join("omg.sock");
+    match validate_socket_parent(&socket) {
+        Ok(()) => socket,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => socket,
+        Err(_) => home_fallback_socket_path(),
     }
-    fallback.join("omg.sock")
 }
 
 /// Runtime socket under the user's own data dir, used only when the shared
@@ -697,7 +692,11 @@ pub fn prepare_socket_parent(socket_path: &std::path::Path) -> std::io::Result<(
             "daemon socket path must have a parent directory",
         )
     })?;
-    if !parent.exists() {
+    // Inspect without following symlinks (CWE-59): only create when absent.
+    if matches!(
+        std::fs::symlink_metadata(parent),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
         // The data directory may itself be missing on daemon-first startup.
         // Create every new ancestor privately; never chmod existing entries.
         create_private_data_directory(parent)?;
@@ -932,6 +931,20 @@ mod tests {
             elevated_home_from_lookup(Some("missing"), None, |_| None),
             None
         );
+        // Conflicting SUDO_USER/DOAS_USER or invalid SUDO_USER must fail closed
+        // instead of falling through to DOAS_USER.
+        assert_eq!(
+            elevated_home_from_lookup(Some("alice"), Some("bob"), lookup),
+            None
+        );
+        assert_eq!(
+            elevated_home_from_lookup(Some("../root"), Some("bob"), lookup),
+            None
+        );
+        assert_eq!(
+            elevated_home_from_lookup(Some("alice"), Some("alice"), lookup),
+            Some(PathBuf::from("/var/home/alice"))
+        );
     }
 
     #[test]
@@ -967,6 +980,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
+    fn occupied_tmp_paths_divert_without_following_links() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("omg-101");
+        std::fs::write(&file, b"untouched")?;
+        let link = root.path().join("omg-102");
+        std::os::unix::fs::symlink("missing", &link)?;
+        for uid in [101, 102] {
+            assert_eq!(
+                uid_temp_socket_path_in(uid, root.path()),
+                data_dir().join("run/omg.sock")
+            );
+        }
+        assert_eq!(std::fs::read(file)?, b"untouched");
+        assert_eq!(std::fs::read_link(link)?, PathBuf::from("missing"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
     fn squatted_tmp_fallback_diverts_to_home_directory() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -996,6 +1029,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_socket_parent_creates_nested_dirs_owner_only() {
         use std::os::unix::fs::PermissionsExt;
@@ -1152,6 +1186,13 @@ mod tests {
                     pacman_db_dir_result().unwrap(),
                     PathBuf::from("/srv/arch-root/var/lib/pacman")
                 );
+                set_test_overrides(Some(PathBuf::from("/srv/test-root")), None);
+                let overridden_db = pacman_db_dir_result();
+                reset_test_overrides();
+                assert_eq!(
+                    overridden_db.unwrap(),
+                    PathBuf::from("/srv/test-root/var/lib/pacman")
+                );
             },
         );
 
@@ -1203,6 +1244,15 @@ mod tests {
         temp_env::with_var("OMG_PACMAN_DB_DIR", Some(linked.as_os_str()), || {
             assert!(pacman_env_dir("OMG_PACMAN_DB_DIR", true).is_none());
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pacman_db_dir_honors_test_override() {
+        set_test_overrides(None, Some(PathBuf::from("/srv/override-db")));
+        let resolved = pacman_db_dir();
+        reset_test_overrides();
+        assert_eq!(resolved, PathBuf::from("/srv/override-db"));
     }
 
     #[test]

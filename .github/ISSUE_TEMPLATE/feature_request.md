@@ -7,14 +7,10 @@ assignees: ''
 
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+## What are you trying to do?
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+Describe a concrete task and how you handle it today.
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
+## What would you like to change?
 
-**Additional context**
-Add any other context or screenshots about the feature request here.
+Describe the outcome you want. If you considered another approach, explain where it falls short.

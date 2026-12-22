@@ -1,10 +1,4 @@
 //! Team collaboration features for shared environment management
-//!
-//! Provides:
-//! - Team workspaces with centralized lock management
-//! - Git-based sync with automatic drift detection
-//! - Real-time team status dashboard
-//! - Conflict resolution for environment changes
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -392,23 +386,36 @@ impl TeamWorkspace {
             LockUpdate::Keep => current_lock_hash(&lock_path)?,
         };
 
-        let in_sync = lock_hash.is_empty() || current_env.hash == lock_hash;
-        let member = TeamMember {
+        let now = jiff::Timestamp::now().as_second();
+        let local = TeamMember {
             id: status.config.member_id.clone(),
             name: local_member_name(),
             env_hash: current_env.hash.clone(),
-            last_sync: jiff::Timestamp::now().as_second(),
-            in_sync,
-            drift_summary: (!in_sync).then(|| "Environment differs from team lock".to_string()),
+            last_sync: now,
+            in_sync: false,
+            drift_summary: None,
         };
-        if let Some(existing) = status.members.iter_mut().find(|m| m.id == member.id) {
-            *existing = member;
+        if let Some(existing) = status.members.iter_mut().find(|m| m.id == local.id) {
+            *existing = local;
         } else {
-            status.members.push(member);
+            status.members.push(local);
         }
 
+        for member in &mut status.members {
+            if member.id != status.config.member_id && status.lock_hash == lock_hash {
+                continue;
+            }
+            member.in_sync = !lock_hash.is_empty() && member.env_hash == lock_hash;
+            member.drift_summary = if lock_hash.is_empty() {
+                Some("No team lock baseline (omg.lock) found".to_owned())
+            } else if member.in_sync {
+                None
+            } else {
+                Some("Environment differs from team lock".to_owned())
+            };
+        }
         status.lock_hash = lock_hash;
-        status.updated_at = jiff::Timestamp::now().as_second();
+        status.updated_at = now;
 
         self.ensure_config_dir()?;
         let status_json = serde_json::to_vec_pretty(&status)?;
@@ -477,9 +484,15 @@ impl TeamWorkspace {
             }
         }
 
-        // Update status and return whether we're in sync
         let status = self.update_status().await?;
-        let member = status.members.iter().find(|m| m.id == config.member_id);
+        anyhow::ensure!(
+            !status.lock_hash.is_empty(),
+            "No team lock baseline (omg.lock) found; run 'omg team push' or configure a remote first"
+        );
+        let member = status
+            .members
+            .iter()
+            .find(|m| m.id == status.config.member_id);
 
         Ok(member.is_some_and(|m| m.in_sync))
     }
@@ -1076,6 +1089,44 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_lock_rechecks_other_members() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut workspace = TeamWorkspace::new(directory.path())?;
+        workspace.init("fixture-team", "Fixture")?;
+        let mut status = workspace.load_status()?;
+        status.lock_hash = "old".into();
+        status.members.push(TeamMember {
+            id: format!("{}-other", status.config.member_id),
+            name: "Other".into(),
+            env_hash: "old".into(),
+            last_sync: 42,
+            in_sync: true,
+            drift_summary: None,
+        });
+        std::fs::write(workspace.status_path(), serde_json::to_vec(&status)?)?;
+        let mut state = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: String::new(),
+        };
+        state.hash = state.calculate_hash();
+        workspace.persist_status(&state, LockUpdate::Replace)?;
+        let saved = workspace.load_status()?;
+        assert_eq!(saved.in_sync_count(), 1);
+        let other = &saved.members[1];
+        assert!(!other.in_sync);
+        assert_eq!(other.last_sync, 42);
+        assert_eq!(other.env_hash, "old");
+        assert_eq!(
+            other.drift_summary.as_deref(),
+            Some("Environment differs from team lock")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn team_status_refuses_a_directory_at_its_lock_path() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut workspace = TeamWorkspace::new(directory.path())?;
@@ -1307,5 +1358,49 @@ mod tests {
             .expect_err("non-gist remote must fail loudly, not fake a local-only sync");
 
         assert!(error.to_string().contains("Unsupported team remote URL"));
+    }
+
+    #[test]
+    fn sync_keep_preserves_other_members_when_lock_hash_is_unchanged() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut workspace = TeamWorkspace::new(directory.path()).expect("create workspace");
+        workspace
+            .init("fixture-team", "Fixture")
+            .expect("init workspace");
+        let mut state = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: String::new(),
+        };
+        state.hash = state.calculate_hash();
+        state
+            .save(directory.path().join("omg.lock"))
+            .expect("save lock");
+        let mut status = workspace
+            .persist_status(&state, LockUpdate::Keep)
+            .expect("initial persist");
+        status.members.push(TeamMember {
+            id: "remote-member".to_owned(),
+            name: "remote".to_owned(),
+            env_hash: "other-hash".to_owned(),
+            last_sync: 1,
+            in_sync: true,
+            drift_summary: Some("preserved".to_owned()),
+        });
+        let status_json = serde_json::to_vec_pretty(&status).expect("serialize status");
+        crate::core::safe_ops::atomic_write_file_sync(workspace.status_path(), status_json)
+            .expect("write status with remote member");
+
+        let updated = workspace
+            .persist_status(&state, LockUpdate::Keep)
+            .expect("persist keep");
+        let remote = updated
+            .members
+            .iter()
+            .find(|m| m.id == "remote-member")
+            .expect("remote member kept");
+        assert_eq!(remote.drift_summary.as_deref(), Some("preserved"));
     }
 }

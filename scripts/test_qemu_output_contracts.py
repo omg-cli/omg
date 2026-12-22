@@ -1545,7 +1545,8 @@ refusals={'diff':'Failed to inspect lockfile missing.lock','diff-from':'Failed t
     'rollback-yes':'No history entries available for rollback','env-export-missing-lock':'Failed to inspect lockfile omg.lock',
     'account-link-stdin':'Dashboard token is empty','workspace-run':"1 project(s) failed to run 'true'",
     'workspace-check':'1 project(s) need attention, 0 failed to check (of 1 total)',
-    'team-compliance-export':"No compliance data is available to export to '"+str(pathlib.Path.cwd()/'compliance.json')+"'; compliance evidence requires an evaluated report"}
+    'team-compliance-export':"No compliance data is available to export to '"+str(pathlib.Path.cwd()/'compliance.json')+"'; compliance evidence requires an evaluated report",
+    'team-compliance-enforce':'Compliance enforcement requested, but no local compliance evaluation engine exists yet; refusing to report success without evaluation'}
 for name in ['team-members','team-activity','fleet-status','enterprise-reports','enterprise-reports-type','enterprise-policy-show','enterprise-policy-scope']: refusals[name]=missing_account
 if case == 'metrics':
     print('Error: Daemon not running. Performance metrics require the daemon (start it with: omg daemon): Failed to connect to daemon at '+os.environ['OMG_SOCKET_PATH'],file=__import__('sys').stderr); raise SystemExit(1)
@@ -1613,9 +1614,8 @@ elif case.startswith('team-golden-'):
         if mutant=='version': item['runtimes']['node']='99'
         golden([value for value in items if value['name']!=selected]+[item]);print("Golden path '"+selected+"' created!")
         if selected=='flagged': print('Node: 20\nPython: 3.12\nPackages: ripgrep')
-elif case.startswith('team-compliance'):
+elif case == 'team-compliance':
     print('Compliance Status\nNo local data\nCompliance scoring is not computed locally; view evaluated results on the dashboard')
-    if case.endswith('enforce'): print('Enforcement mode requested, but no compliance evaluation engine exists locally; nothing can be enforced yet')
 elif case.startswith('tool-'):
     if case=='tool-list':
         print('OMG Installed Tools:')
@@ -2066,7 +2066,7 @@ done
         row = next(line for line in
                    (ROOT / 'tests/cli_behavior_inventory.tsv').read_text(encoding='utf-8').splitlines()
                    if line.startswith('hook\t'))
-        source = (ROOT / 'src/hooks/mod.rs').read_text(encoding='utf-8')
+        source = (ROOT / 'src/hooks/templates.rs').read_text(encoding='utf-8')
         hook = re.search(r'const BASH_HOOK: &str = r#"(.*?)"#;', source, re.S).group(1)
         for content, expected, label in (
             ('', 'FAIL', 'no hook'),
@@ -3202,7 +3202,7 @@ esac
     @unittest.skipIf(os.name == 'nt', 'Full runner needs POSIX shell descriptors')
     def test_status_rows_require_distro_native_counts_instead_of_only_exit_zero(self):
         native = {
-            'pacman': 'case "$1" in -Qq) printf "a\\nb\\nc\\n" ;; -Qqe) printf "a\\nb\\n" ;; -Qdtq|-Quq) printf "c\\n" ;; *) exit 17 ;; esac\n',
+            'pacman': 'case "$1" in -Qq) printf "a\\nb\\nc\\n" ;; -Qqe) printf "a\\nb\\n" ;; -Qdtq) printf "c\\n" ;; -Qu) printf "c 1 -> 2\\n" ;; *) exit 17 ;; esac\n',
             'dpkg-query': 'printf "installed\\nconfig-files\\ninstalled\\ninstalled\\n"\n',
             'apt-mark': 'printf "a\\nb\\n"\n',
             'apt-get': 'printf "Remv c [1.0]\\n"\n',
@@ -3261,7 +3261,7 @@ esac
     @unittest.skipIf(os.name == 'nt', 'Full runner needs POSIX shell descriptors')
     def test_outdated_rows_compare_reported_updates_to_native_queries(self):
         native = {
-            'pacman': '[[ "$1" == -Quq ]] || exit 17\nprintf "c\\n"\n',
+            'pacman': '[[ "$1" == -Qu ]] || exit 17\nprintf "c 1 -> 2\\n"\n',
             'apt': 'printf "c/stable 2 amd64 [upgradable from: 1]\\n"\n',
             'dnf': (
                 f'[[ "$*" == "{FEDORA_UPGRADE_QUERY}" ]] || exit 17\n'
@@ -3550,7 +3550,7 @@ esac
                    if line.startswith('generate-man\t'))
         page = '.TH "omg" "1"\n.SH "NAME"\nomg\\-command\n.SH "SYNOPSIS"\nomg\n'
         pages = tuple((ROOT / 'tests/man_page_inventory.txt').read_text().splitlines())
-        self.assertEqual(len(pages), 140)
+        self.assertEqual(len(pages), 141)
         product = f'''[[ "$1" == generate-man && "$2" == --output ]] || exit 70
 mkdir -p "$3"
 for name in {shlex.join(pages)}; do
@@ -3566,7 +3566,7 @@ printf 'Generated {len(pages)} man pages\\n'
             ('find "$3" -type f ! -name omg.1 ! -name omg-generate-man.1 -delete\n'
              'printf "Generated 2 man pages\\n"; exit 0\n', 'FAIL'),
             ('touch "$3/omg-invented.1"\n', 'FAIL'),
-            ('printf "Generated 141 man pages\\n"; exit 0\n', 'FAIL'),
+            (f'printf "Generated {len(pages) + 1} man pages\\n"; exit 0\n', 'FAIL'),
         ):
             with self.subTest(mutation=mutation):
                 announcement = f"printf 'Generated {len(pages)} man pages\\n'"

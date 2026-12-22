@@ -1,9 +1,11 @@
 import { snapshotSchema, type Snapshot } from "./snapshot";
 import type { ReadableStreamDefaultReader } from "@cloudflare/workers-types/index.ts";
 
+type BodyReader = Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock">;
+
 export type InspectionRequest = Pick<Request, "url" | "method"> & {
   headers: Pick<Headers, "get">;
-  body: { getReader(): Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> } | null;
+  body: { getReader(): BodyReader } | null;
 };
 
 export type InspectorResult = { summary: string; model?: string; usage?: unknown };
@@ -34,17 +36,23 @@ export async function authorized(
 }
 
 export async function readBoundedJson(
-  request: Pick<InspectionRequest, "body">,
+  request: Pick<InspectionRequest, "body" | "headers">,
   maximumBytes: number,
 ): Promise<{ kind: "value"; value: unknown; byteLength: number } | { kind: "error"; status: number; error: string }> {
-  const reader = request.body?.getReader();
+  const mediaType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
 
-  if (!reader) return { kind: "error", status: 400, error: "Missing snapshot" };
+  if (mediaType !== "application/json")
+    return { kind: "error", status: 415, error: "Expected application/json" };
+
+  if (!request.body) return { kind: "error", status: 400, error: "Missing snapshot" };
 
   const chunks: Uint8Array[] = [];
   let size = 0;
+  let reader: BodyReader | undefined;
 
   try {
+    reader = request.body.getReader();
+
     for (;;) {
       const chunk = await reader.read();
 
@@ -63,7 +71,7 @@ export async function readBoundedJson(
   } catch {
     return { kind: "error", status: 400, error: "Invalid body" };
   } finally {
-    reader.releaseLock();
+    reader?.releaseLock();
   }
 
   const bytes = new Uint8Array(size);
@@ -104,8 +112,6 @@ export async function handleInspection(
   if (!(await authorized(request, env.CI_INSPECTOR_TOKEN)))
     return respond({ error: "Unauthorized" }, 401);
 
-  if (!request.headers.get("content-type")?.startsWith("application/json"))
-    return respond({ error: "Expected application/json" }, 415);
   const body = await readBoundedJson(request, MAX_BODY);
 
   if (body.kind === "error") return respond({ error: body.error }, body.status);

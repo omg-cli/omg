@@ -806,13 +806,15 @@ mod edge_cases_tests {
 
         assert!(app.search_results.is_empty());
 
-        // Navigation should not panic with empty lists
-        app.handle_key(KeyCode::Down);
-        app.handle_key(KeyCode::Up);
-        app.handle_key(KeyCode::Char('j'));
-        app.handle_key(KeyCode::Char('k'));
-
-        assert_eq!(app.selected_index, 0);
+        for key in [
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+        ] {
+            app.handle_key(key);
+            assert_eq!(app.selected_index, 0, "empty list after {key:?}");
+        }
     }
 
     #[tokio::test]

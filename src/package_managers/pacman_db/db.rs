@@ -4,15 +4,16 @@
 //! libalpm via direct tar.gz/tar.zst parsing. First load parses all DBs;
 //! subsequent lookups are served from the in-memory cache.
 
+use crate::package_managers::types::Version;
+use ahash::{AHashMap, AHashSet};
 use alpm_db;
 use alpm_repo_db;
-use alpm_types::Version;
 use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::os::unix::{
@@ -22,7 +23,7 @@ use std::os::unix::{
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::RwLock;
-
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use tracing::instrument;
 
@@ -36,13 +37,13 @@ const MAX_DESC_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SYNC_ENTRIES: usize = 100_000;
 const MAX_DERIVED_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const SYNC_CACHE_NAME: &str = "sync_db_source_v5";
-const LOCAL_CACHE_NAME: &str = "local_db_source_v5";
+const LOCAL_CACHE_NAME: &str = "local_db_source_v6";
 
 /// Sync database cache, validated against its source identity on reuse.
 static SYNC_DB_CACHE: std::sync::LazyLock<RwLock<DbCache>> =
     std::sync::LazyLock::new(|| RwLock::new(DbCache::default()));
 
-/// Global cache for local database
+/// Local database cache, validated against its source identity on reuse.
 static LOCAL_DB_CACHE: std::sync::LazyLock<RwLock<LocalDbCache>> =
     std::sync::LazyLock::new(|| RwLock::new(LocalDbCache::default()));
 
@@ -50,8 +51,9 @@ static LOCAL_DB_CACHE: std::sync::LazyLock<RwLock<LocalDbCache>> =
 struct DbCache {
     packages: Vec<RepositoryPackages>,
     last_modified: Option<SyncDbEpoch>,
+    /// Unix timestamp in seconds (0 = unset), updated atomically under a read lock.
     #[serde(skip)]
-    last_accessed: Option<SystemTime>,
+    last_accessed: AtomicU64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,8 +93,14 @@ impl DbCache {
         None
     }
 
-    fn select(&self, usage: RepoUsage) -> Result<HashMap<&str, &SyncDbPackage>> {
-        let mut selected = HashMap::with_capacity(20_000);
+    fn select(&self, usage: RepoUsage) -> Result<AHashMap<&str, &SyncDbPackage>> {
+        let capacity = self
+            .packages
+            .iter()
+            .filter(|repository| repository.usage.intersects(usage))
+            .filter_map(|repository| repository.packages.as_ref().ok().map(HashMap::len))
+            .sum();
+        let mut selected = AHashMap::with_capacity(capacity);
         for repository in &self.packages {
             if !repository.usage.intersects(usage) {
                 continue;
@@ -114,7 +122,7 @@ impl DbCache {
 fn load_sync_packages(sync_dir: &Path) -> Result<Vec<RepositoryPackages>> {
     let config = PacmanConfig::parse(paths::pacman_conf_path())
         .context("Failed to read pacman repository policy")?;
-    let available: HashMap<_, _> = collect_sync_db_paths_with_config(sync_dir, &config)?
+    let available: AHashMap<_, _> = collect_sync_db_paths_with_config(sync_dir, &config)?
         .into_iter()
         .map(|(path, name)| (name, path))
         .collect();
@@ -155,7 +163,7 @@ fn collect_sync_db_paths_with_config(
     }
 
     let repo_order = config.get_repo_names();
-    let mut available = HashMap::with_capacity(repo_order.len());
+    let mut available = AHashMap::with_capacity(repo_order.len());
 
     for entry in std::fs::read_dir(sync_dir).with_context(|| {
         format!(
@@ -180,11 +188,8 @@ fn collect_sync_db_paths_with_config(
             continue;
         }
 
-        // Only process .db files (not .db.sig or other extensions)
-        if !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
-        {
+        // Only process .db files (not .db.sig or other extensions; libalpm opens exact `.db`)
+        if path.extension() != Some(std::ffi::OsStr::new("db")) {
             continue;
         }
 
@@ -203,9 +208,9 @@ fn collect_sync_db_paths_with_config(
 struct LocalDbCache {
     packages: HashMap<String, LocalDbPackage>,
     last_modified: Option<LocalDbEpoch>,
-    /// Last access time for TTL-based eviction (30-minute safety net)
+    /// Unix timestamp in seconds (0 = unset), updated atomically under a read lock.
     #[serde(skip)]
-    last_accessed: Option<SystemTime>,
+    last_accessed: AtomicU64,
 }
 
 /// A package entry from the sync database
@@ -306,7 +311,7 @@ impl Default for LocalDbPackage {
 /// Parse a sync database file (core.db, extra.db, multilib.db)
 /// Returns a `HashMap` of package name -> `SyncDbPackage`
 pub fn parse_sync_db(path: &Path, repo_name: &str) -> Result<HashMap<String, SyncDbPackage>> {
-    let mut packages = HashMap::new();
+    let mut packages = HashMap::with_capacity(256);
     parse_sync_db_into(
         path,
         repo_name,
@@ -330,14 +335,19 @@ pub(crate) fn parse_sync_db_package(
     repo_name: &str,
     name: &str,
 ) -> Result<Option<SyncDbPackage>> {
-    let mut names = std::collections::HashSet::new();
+    let (target_repo, target_name) = name
+        .split_once('/')
+        .map_or((None, name), |(repo, pkg)| (Some(repo), pkg));
+    let repo_matches = target_repo.is_none_or(|repo| repo == repo_name);
+    let mut names = AHashSet::with_capacity(256);
     let mut selected = None;
     parse_sync_db_into(
         path,
         repo_name,
         &|desc| {
             let identity = desc.name().to_owned();
-            let package = (identity == name).then(|| desc.into_package(repo_name));
+            let package =
+                (repo_matches && identity == target_name).then(|| desc.into_package(repo_name));
             (identity, package)
         },
         &mut |entry, (identity, package)| {
@@ -379,7 +389,7 @@ fn parse_sync_db_into<T: Send>(
 
         if probe.starts_with(&[0x1f, 0x8b]) {
             Box::new(BudgetedReader::new(
-                GzDecoder::new(file),
+                MultiGzDecoder::new(file),
                 BudgetedSink::max_budget(),
             ))
         } else if probe.starts_with(b"BZh") {
@@ -429,15 +439,19 @@ fn parse_sync_db_into<T: Send>(
             "Pacman sync database has too many entries"
         );
         let entry = entry?;
-        let entry_path = entry.path()?.to_path_buf();
-        let path_str = entry_path.to_string_lossy();
-
-        if path_str.ends_with("/desc") {
+        if entry.path_bytes().ends_with(b"/desc") {
+            let entry_path = entry.path()?.to_path_buf();
             anyhow::ensure!(
-                entry.size() <= MAX_DESC_BYTES,
+                entry.header().entry_type().is_file(),
+                "Pacman sync database desc must be a regular file: {}",
+                entry_path.display()
+            );
+            let declared_size = entry.size();
+            anyhow::ensure!(
+                declared_size <= MAX_DESC_BYTES,
                 "Pacman sync database desc exceeds the {MAX_DESC_BYTES}-byte limit"
             );
-            let mut raw = Vec::new();
+            let mut raw = Vec::with_capacity(usize::try_from(declared_size).unwrap_or(0));
             entry
                 .take(MAX_DESC_BYTES + 1)
                 .read_to_end(&mut raw)
@@ -490,7 +504,10 @@ fn parse_sync_desc(entry_path: &Path, raw: Vec<u8>, repo_name: &str) -> Result<P
         entry_path.display()
     );
     let package_version = pkg.canonical_version();
-    require_package_version(&package_version)?;
+    anyhow::ensure!(
+        !package_version.as_bytes().contains(&0),
+        "Invalid package version {package_version:?}"
+    );
     let directory = entry_path
         .parent()
         .and_then(Path::to_str)
@@ -500,21 +517,25 @@ fn parse_sync_desc(entry_path: &Path, raw: Vec<u8>, repo_name: &str) -> Result<P
         "Nested sync package directory identity in {} from repository {repo_name}",
         entry_path.display()
     );
-    alpm_types::Name::from_str(pkg.name()).with_context(|| {
-        format!(
-            "Invalid package name in {} from repository {repo_name}",
-            entry_path.display()
-        )
-    })?;
+    if matches!(pkg, ParsedSyncDesc::Manual(_)) {
+        alpm_types::Name::from_str(pkg.name()).with_context(|| {
+            format!(
+                "Invalid package name in {} from repository {repo_name}",
+                entry_path.display()
+            )
+        })?;
+    }
     let (before_release, _) = directory
         .rsplit_once('-')
         .context("Missing sync package release in directory identity")?;
     let (native_name, _) = before_release
         .rsplit_once('-')
         .context("Missing sync package version in directory identity")?;
-    let native_version = require_package_version(&directory[native_name.len() + 1..])?;
+    let dir_version = &directory[native_name.len() + 1..];
+    let version_matches = dir_version == package_version
+        || require_package_version(dir_version)?.to_string() == package_version;
     anyhow::ensure!(
-        native_name == pkg.name() && native_version.to_string() == package_version,
+        native_name == pkg.name() && version_matches,
         "Inconsistent package identity in {} from repository {repo_name}",
         entry_path.display()
     );
@@ -527,37 +548,23 @@ fn parse_sync_descriptions<T: Send>(
     project: &(impl Fn(ParsedSyncDesc) -> T + Sync),
     collect: &mut impl FnMut(&Path, T) -> Result<()>,
 ) -> Result<()> {
-    static POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
-        let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
-        match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
-            Ok(pool) => Some(pool),
-            Err(error) => {
-                tracing::warn!(
-                    "Cannot start repository parsing workers; parsing serially: {error}"
-                );
-                None
-            }
-        }
-    });
     if descriptions.is_empty() {
         return Ok(());
     }
-    // At most four parsing tasks per bounded batch. Archive I/O stays serial.
-    let minimum_records = descriptions.len().div_ceil(4).max(16);
     let entries = std::mem::take(descriptions);
     let parse = |(path, raw): (PathBuf, Vec<u8>)| {
         let package = parse_sync_desc(&path, raw, repo_name).map(project);
         (path, package)
     };
-    let parsed: Vec<_> = match &*POOL {
-        Some(pool) => pool.install(|| {
-            entries
-                .into_par_iter()
-                .with_min_len(minimum_records)
-                .map(parse)
-                .collect()
-        }),
-        None => entries.into_iter().map(parse).collect(),
+    let parsed: Vec<_> = if entries.len() < 16 {
+        entries.into_iter().map(parse).collect()
+    } else {
+        let minimum_records = entries.len().div_ceil(4).max(16);
+        entries
+            .into_par_iter()
+            .with_min_len(minimum_records)
+            .map(parse)
+            .collect()
     };
     for (path, package) in parsed {
         collect(&path, package?)?;
@@ -729,10 +736,11 @@ fn parse_desc_manual(content: &str, repo: &str) -> Result<SyncDbPackage> {
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
+            current_section = "";
             continue;
         }
 
-        if line.starts_with('%') && line.ends_with('%') {
+        if line.len() > 2 && line.starts_with('%') && line.ends_with('%') {
             current_section = line;
             continue;
         }
@@ -773,9 +781,47 @@ fn parse_desc_manual(content: &str, repo: &str) -> Result<SyncDbPackage> {
     Ok(pkg)
 }
 
+const fn known_desc_section_bit(section: &str) -> Option<u32> {
+    let idx = match section.as_bytes() {
+        b"%FILENAME%" => 0,
+        b"%NAME%" => 1,
+        b"%BASE%" => 2,
+        b"%VERSION%" => 3,
+        b"%DESC%" => 4,
+        b"%GROUPS%" => 5,
+        b"%CSIZE%" => 6,
+        b"%ISIZE%" => 7,
+        b"%MD5SUM%" => 8,
+        b"%SHA256SUM%" => 9,
+        b"%PGPSIG%" => 10,
+        b"%URL%" => 11,
+        b"%LICENSE%" => 12,
+        b"%ARCH%" => 13,
+        b"%BUILDDATE%" => 14,
+        b"%INSTALLDATE%" => 15,
+        b"%PACKAGER%" => 16,
+        b"%SIZE%" => 17,
+        b"%REASON%" => 18,
+        b"%VALIDATION%" => 19,
+        b"%REPLACES%" => 20,
+        b"%CONFLICTS%" => 21,
+        b"%PROVIDES%" => 22,
+        b"%DEPENDS%" => 23,
+        b"%OPTDEPENDS%" => 24,
+        b"%MAKEDEPENDS%" => 25,
+        b"%CHECKDEPENDS%" => 26,
+        b"%XDATA%" => 27,
+        b"%REQUIREDBY%" => 28,
+        b"%OPTFOR%" => 29,
+        _ => return None,
+    };
+    Some(1u32 << idx)
+}
+
 fn validate_desc_cardinality(content: &str, scalar_sections: &[&str]) -> Result<()> {
     // Sparse vendor records still follow the upstream section cardinality rules.
-    let mut sections = HashSet::new();
+    let mut seen_known: u32 = 0;
+    let mut seen_extra: Option<AHashSet<&str>> = None;
     let mut scalar = None;
     let mut value_seen = false;
     for line in content
@@ -784,8 +830,15 @@ fn validate_desc_cardinality(content: &str, scalar_sections: &[&str]) -> Result<
         .filter(|line| !line.is_empty())
     {
         if line.starts_with('%') && line.ends_with('%') {
+            let is_new = if let Some(bit) = known_desc_section_bit(line) {
+                let fresh = (seen_known & bit) == 0;
+                seen_known |= bit;
+                fresh
+            } else {
+                seen_extra.get_or_insert_with(AHashSet::new).insert(line)
+            };
             anyhow::ensure!(
-                sections.insert(line),
+                is_new,
                 "Duplicate descriptor section {}",
                 crate::cli::style::sanitize_terminal_text(line)
             );
@@ -885,7 +938,7 @@ fn inspect_native_local_database(path: &Path, snapshot: &LocalHealthSnapshot) ->
             crate::cli::style::sanitize_terminal_text(&conflict.reason().to_string())
         );
     }
-    let mut owners = HashMap::new();
+    let mut owners = AHashMap::with_capacity(packages.len() * 16);
     for package in packages {
         for file in package.files().files() {
             let name = file.name();
@@ -1012,7 +1065,7 @@ struct LocalHealthSnapshot {
 }
 
 fn health_identity(metadata: &fs::Metadata) -> Vec<u8> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(64);
     for value in [
         metadata.dev(),
         metadata.ino(),
@@ -1055,7 +1108,7 @@ fn health_file(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         "Local package file changed: {}",
         path.display()
     );
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
     (&file).take(MAX_DESC_BYTES + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_DESC_BYTES,
@@ -1147,11 +1200,10 @@ impl LocalHealthSnapshot {
                         std::str::from_utf8(&bytes).context("Local package desc is not UTF-8")?;
                     let package = parse_local_desc_content(content)?;
                     anyhow::ensure!(!package.name.is_empty(), "Local package entry has no name");
-                    let name = package.name.clone();
-                    anyhow::ensure!(
-                        packages.insert(name.clone(), package).is_none(),
-                        "Duplicate local package name {name}"
-                    );
+                    let key = package.name.clone();
+                    if let Some(existing) = packages.insert(key, package) {
+                        anyhow::bail!("Duplicate local package name {}", existing.name);
+                    }
                 }
                 fingerprints.insert(relative.join(required), fingerprint);
             }
@@ -1172,14 +1224,23 @@ impl LocalHealthSnapshot {
 /// Parse the local package database (/var/lib/pacman/local/)
 /// Returns a `HashMap` of package name -> `LocalDbPackage`
 pub fn parse_local_db(path: &Path) -> Result<HashMap<String, LocalDbPackage>> {
-    if !path.try_exists().with_context(|| {
-        format!(
-            "Failed to inspect pacman local directory {}",
-            path.display()
-        )
-    })? {
-        return Ok(HashMap::new());
-    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to inspect pacman local directory {}",
+                    path.display()
+                )
+            });
+        }
+    };
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "Pacman local database must be a directory: {}",
+        path.display()
+    );
 
     let mut desc_paths = Vec::with_capacity(2000);
     for entry in std::fs::read_dir(path)
@@ -1191,6 +1252,11 @@ pub fn parse_local_db(path: &Path) -> Result<HashMap<String, LocalDbPackage>> {
         let meta = entry
             .metadata()
             .with_context(|| format!("Failed to inspect local entry {}", pkg_path.display()))?;
+        anyhow::ensure!(
+            !meta.is_symlink(),
+            "Unexpected symlink in pacman local database: {}",
+            pkg_path.display()
+        );
         if !meta.is_dir() {
             continue;
         }
@@ -1207,7 +1273,10 @@ pub fn parse_local_db(path: &Path) -> Result<HashMap<String, LocalDbPackage>> {
 
     let mut packages = HashMap::with_capacity(parsed.len());
     for pkg in parsed {
-        packages.insert(pkg.name.clone(), pkg);
+        let key = pkg.name.clone();
+        if let Some(existing) = packages.insert(key, pkg) {
+            anyhow::bail!("Duplicate local package name {:?}", existing.name);
+        }
     }
 
     Ok(packages)
@@ -1222,7 +1291,7 @@ fn deserialize_package_version<'de, D>(deserializer: D) -> std::result::Result<V
 where
     D: serde::Deserializer<'de>,
 {
-    let version = Version::deserialize(deserializer)?;
+    let version = alpm_types::Version::deserialize(deserializer)?;
     require_package_version(&version.to_string()).map_err(serde::de::Error::custom)
 }
 
@@ -1243,7 +1312,7 @@ fn parse_local_desc(path: &Path) -> Result<LocalDbPackage> {
         metadata.len() <= MAX_DESC_BYTES,
         "Local package desc exceeds the {MAX_DESC_BYTES}-byte limit"
     );
-    let mut content = String::new();
+    let mut content = String::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
     file.take(MAX_DESC_BYTES + 1)
         .read_to_string(&mut content)
         .with_context(|| format!("Failed to read local package desc {}", path.display()))?;
@@ -1258,11 +1327,6 @@ fn parse_local_desc(path: &Path) -> Result<LocalDbPackage> {
 fn parse_local_desc_content(content: &str) -> Result<LocalDbPackage> {
     use alpm_db::desc::DbDescFile;
 
-    // Modern pacman never writes `%REQUIREDBY%`/`%OPTFOR%` sections into local
-    // desc files, so reverse dependencies cannot be read from disk. They are
-    // derived from `%DEPENDS%`/`%PROVIDES%` at query time (see
-    // `compute_required_names`) under the canonical orphan rule
-    // (`types::is_orphan_package`, `pacman -Qdt` semantics).
     let desc = match DbDescFile::from_str(content) {
         Ok(DbDescFile::V1(desc)) => desc,
         Ok(DbDescFile::V2(desc)) => desc.into(),
@@ -1271,9 +1335,12 @@ fn parse_local_desc_content(content: &str) -> Result<LocalDbPackage> {
             Err(_) => return parse_local_desc_manual(content),
         },
     };
+    if content.as_bytes().contains(&0) {
+        require_package_version(&desc.version.to_string())?;
+    }
     Ok(LocalDbPackage {
         name: desc.name.to_string(),
-        version: require_package_version(&desc.version.to_string())?,
+        version: Version::from(desc.version),
         desc: desc.description.to_string(),
         install_date: desc.installdate.to_string(),
         url: desc.url.as_ref().map(ToString::to_string),
@@ -1321,7 +1388,7 @@ fn parse_local_desc_manual(content: &str) -> Result<LocalDbPackage> {
             continue;
         }
 
-        if line.starts_with('%') && line.ends_with('%') {
+        if line.len() > 2 && line.starts_with('%') && line.ends_with('%') {
             current_field = Some(line);
             continue;
         }
@@ -1348,6 +1415,7 @@ fn parse_local_desc_manual(content: &str) -> Result<LocalDbPackage> {
     if name.is_empty() {
         anyhow::bail!("Failed to parse local desc file: no NAME found");
     }
+    alpm_types::Name::from_str(&name).context("Invalid local package name")?;
 
     // pacman writes 0 for explicitly installed and 1 for dependencies.
     // Anything else is malformed; fail loudly instead of guessing.
@@ -1374,6 +1442,7 @@ fn parse_local_desc_manual(content: &str) -> Result<LocalDbPackage> {
 }
 
 /// Save cache to disk in binary format
+#[cfg(test)]
 fn save_cache_to_disk<T: Serialize>(cache: &T, name: &str) -> Result<()> {
     save_cache_to_disk_in(cache, &paths::cache_dir(), name)
 }
@@ -1428,11 +1497,16 @@ fn open_package_cache_directory(path: &Path, create: bool) -> Result<fs::File> {
     Ok(directory)
 }
 
+#[cfg(test)]
 fn save_cache_to_disk_in<T: Serialize>(cache: &T, cache_dir: &Path, name: &str) -> Result<()> {
+    let data = bitcode::serialize(cache)?;
+    save_encoded_cache_to_disk_in(&data, cache_dir, name)
+}
+
+fn save_encoded_cache_to_disk_in(data: &[u8], cache_dir: &Path, name: &str) -> Result<()> {
     use rustix::fs::{Mode, OFlags, openat, renameat};
 
     let directory = open_package_cache_directory(cache_dir, true)?;
-    let data = bitcode::serialize(cache)?;
     anyhow::ensure!(
         data.len() as u64 <= MAX_DERIVED_CACHE_BYTES,
         "Package cache exceeds size limit"
@@ -1445,7 +1519,7 @@ fn save_cache_to_disk_in<T: Serialize>(cache: &T, cache_dir: &Path, name: &str) 
         Mode::RUSR | Mode::WUSR,
     )?);
     let result = (|| {
-        file.write_all(&data)?;
+        file.write_all(data)?;
         file.sync_all()?;
         renameat(&directory, &temporary, &directory, format!("{name}.bin"))?;
         directory.sync_all()?;
@@ -1465,8 +1539,8 @@ fn remove_temporary_package_cache(directory: &fs::File, temporary: &str) {
     }
 }
 
-fn persist_cache_best_effort<T: Serialize>(cache: &T, name: &str) {
-    if let Err(error) = save_cache_to_disk(cache, name) {
+fn persist_encoded_cache_best_effort(data: &[u8], name: &str) {
+    if let Err(error) = save_encoded_cache_to_disk_in(data, &paths::cache_dir(), name) {
         tracing::warn!("Failed to persist {name} package cache: {error}");
     }
 }
@@ -1501,7 +1575,7 @@ fn load_cache_from_disk_in<T: for<'de> Deserialize<'de>>(
         before.len() <= MAX_DERIVED_CACHE_BYTES,
         "Package cache exceeds size limit"
     );
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
     (&file)
         .take(MAX_DERIVED_CACHE_BYTES + 1)
         .read_to_end(&mut data)?;
@@ -1517,14 +1591,16 @@ fn load_cache_from_disk_in<T: for<'de> Deserialize<'de>>(
     Ok(cache)
 }
 
-/// Check if cache is expired based on TTL (30-minute safety net)
-fn is_cache_expired(last_accessed: Option<SystemTime>) -> bool {
-    if let Some(last_access) = last_accessed
-        && let Ok(elapsed) = SystemTime::now().duration_since(last_access)
-    {
-        return elapsed.as_secs() > CACHE_TTL_SECS;
+fn system_time_to_epoch_secs(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn epoch_secs_to_system_time(secs: u64) -> Option<SystemTime> {
+    if secs == 0 {
+        return None;
     }
-    false
+    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
 }
 
 fn is_cache_reusable<E: Copy + Eq>(
@@ -1533,33 +1609,45 @@ fn is_cache_reusable<E: Copy + Eq>(
     has_packages: bool,
     last_accessed: Option<SystemTime>,
 ) -> bool {
-    cache_epoch == Some(current_epoch) && has_packages && !is_cache_expired(last_accessed)
+    // Disk snapshots omit the access time. Start their TTL on first use.
+    cache_epoch == Some(current_epoch)
+        && has_packages
+        && last_accessed.is_none_or(|time| {
+            time.elapsed()
+                .is_ok_and(|age| age.as_secs() < CACHE_TTL_SECS)
+        })
 }
 
 /// Shared access to the fields that both on-disk caches serialize, so a
 /// single generic loader serves both timestamp and metadata identities.
 /// Each cache's disk namespace identifies its persisted representation.
-trait PackageCache: Serialize + for<'de> Deserialize<'de> {
+trait PackageCache: Default + Serialize + for<'de> Deserialize<'de> {
     type Packages;
-
-    fn has_packages(&self) -> bool;
     type Epoch: Copy + Eq;
 
+    fn has_packages(&self) -> bool;
     fn packages_mut(&mut self) -> &mut Self::Packages;
     fn last_modified(&self) -> Option<Self::Epoch>;
     fn set_last_modified(&mut self, time: Option<Self::Epoch>);
-    fn last_accessed(&self) -> Option<SystemTime>;
-    fn set_last_accessed(&mut self, time: Option<SystemTime>);
+    fn last_accessed_atomic(&self) -> &AtomicU64;
+
+    fn last_accessed(&self) -> Option<SystemTime> {
+        epoch_secs_to_system_time(self.last_accessed_atomic().load(Ordering::Relaxed))
+    }
+
+    fn touch_last_accessed(&self, now_secs: u64) {
+        self.last_accessed_atomic()
+            .store(now_secs, Ordering::Relaxed);
+    }
 }
 
 impl PackageCache for DbCache {
     type Packages = Vec<RepositoryPackages>;
+    type Epoch = SyncDbEpoch;
 
     fn has_packages(&self) -> bool {
         !self.packages.is_empty()
     }
-    type Epoch = SyncDbEpoch;
-
     fn packages_mut(&mut self) -> &mut Self::Packages {
         &mut self.packages
     }
@@ -1569,22 +1657,18 @@ impl PackageCache for DbCache {
     fn set_last_modified(&mut self, time: Option<SyncDbEpoch>) {
         self.last_modified = time;
     }
-    fn last_accessed(&self) -> Option<SystemTime> {
-        self.last_accessed
-    }
-    fn set_last_accessed(&mut self, time: Option<SystemTime>) {
-        self.last_accessed = time;
+    fn last_accessed_atomic(&self) -> &AtomicU64 {
+        &self.last_accessed
     }
 }
 
 impl PackageCache for LocalDbCache {
     type Packages = HashMap<String, LocalDbPackage>;
+    type Epoch = LocalDbEpoch;
 
     fn has_packages(&self) -> bool {
         !self.packages.is_empty()
     }
-    type Epoch = LocalDbEpoch;
-
     fn packages_mut(&mut self) -> &mut Self::Packages {
         &mut self.packages
     }
@@ -1594,11 +1678,8 @@ impl PackageCache for LocalDbCache {
     fn set_last_modified(&mut self, time: Option<LocalDbEpoch>) {
         self.last_modified = time;
     }
-    fn last_accessed(&self) -> Option<SystemTime> {
-        self.last_accessed
-    }
-    fn set_last_accessed(&mut self, time: Option<SystemTime>) {
-        self.last_accessed = time;
+    fn last_accessed_atomic(&self) -> &AtomicU64 {
+        &self.last_accessed
     }
 }
 
@@ -1614,6 +1695,22 @@ fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn install_cache_if_stale<C: PackageCache>(
+    cache_lock: &RwLock<C>,
+    candidate: C,
+    reusable: impl Fn(&C) -> bool,
+    now: u64,
+) -> bool {
+    let mut cache = write_lock(cache_lock);
+    if reusable(&cache) {
+        cache.touch_last_accessed(now);
+        return false;
+    }
+    candidate.touch_last_accessed(now);
+    *cache = candidate;
+    true
 }
 
 /// Ensure `cache_lock` holds a cache for `current_epoch`, using (in order of
@@ -1636,62 +1733,48 @@ fn ensure_cache_loaded<C: PackageCache>(
             cache.last_accessed(),
         )
     };
-    let now = || Some(SystemTime::now());
+    let now_secs = || system_time_to_epoch_secs(SystemTime::now());
 
-    // Fast path: in-memory hit under shared read lock when recently accessed.
+    // Fast path: in-memory hit under shared read lock; AtomicU64 refreshes TTL
+    // without ever acquiring an exclusive write lock on warm hits.
     {
         let cache = read_lock(cache_lock);
-        if reusable(&cache)
-            && cache
-                .last_accessed()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|elapsed| elapsed.as_secs() < 5)
-        {
-            return Ok(());
-        }
-    }
-
-    // Refresh TTL under brief write lock on warm hit.
-    {
-        let mut cache = write_lock(cache_lock);
         if reusable(&cache) {
-            cache.set_last_accessed(now());
+            let now = now_secs();
+            let prev = cache.last_accessed_atomic().load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 5 {
+                cache.touch_last_accessed(now);
+            }
             return Ok(());
         }
     }
 
-    // Try to load from disk cache first (FAST < 5ms)
     if let Ok(disk_cache) = load_cache_from_disk::<C>(disk_name)
         && reusable(&disk_cache)
     {
-        let mut cache = write_lock(cache_lock);
-        // Double-check: another thread may have loaded while we were waiting.
-        if reusable(&cache) {
-            cache.set_last_accessed(now());
-            return Ok(());
-        }
-        *cache = disk_cache;
-        cache.set_last_accessed(now());
+        install_cache_if_stale(cache_lock, disk_cache, reusable, now_secs());
         return Ok(());
     }
 
-    // Cache miss or stale - need to reload/parse
     let packages = load_fresh()?;
 
-    let mut cache = write_lock(cache_lock);
-    // Re-check: another thread may have loaded while we were parsing.
-    if reusable(&cache) {
-        cache.set_last_accessed(now());
+    // Build and serialize the immutable snapshot off the write lock so readers
+    // never block on bitcode serialization or filesystem fsyncs.
+    let mut fresh_cache = C::default();
+    *fresh_cache.packages_mut() = packages;
+    fresh_cache.set_last_modified(Some(current_epoch));
+    fresh_cache.touch_last_accessed(now_secs());
+    let encoded = bitcode::serialize(&fresh_cache);
+
+    if !install_cache_if_stale(cache_lock, fresh_cache, reusable, now_secs()) {
         return Ok(());
     }
-
-    *cache.packages_mut() = packages;
-    cache.set_last_modified(Some(current_epoch));
-    cache.set_last_accessed(now());
 
     // Persist for faster restarts; the in-memory cache is authoritative
     // for this process, so a disk write failure is logged, not fatal.
-    persist_cache_best_effort(&*cache, disk_name);
+    if let Ok(bytes) = encoded {
+        persist_encoded_cache_best_effort(&bytes, disk_name);
+    }
 
     Ok(())
 }
@@ -1934,13 +2017,13 @@ pub fn invalidate_caches() -> Result<()> {
         let mut cache = write_lock(&SYNC_DB_CACHE);
         cache.packages.clear();
         cache.last_modified = None;
-        cache.last_accessed = None;
+        cache.last_accessed.store(0, Ordering::Relaxed);
     }
     {
         let mut cache = write_lock(&LOCAL_DB_CACHE);
         cache.packages.clear();
         cache.last_modified = None;
-        cache.last_accessed = None;
+        cache.last_accessed.store(0, Ordering::Relaxed);
     }
     super::super::alpm_direct::clear_alpm_cache();
 
@@ -1954,6 +2037,7 @@ fn invalidate_derived_cache_files(cache_dir: &Path) -> Result<()> {
         "sync_db_source_v3",
         "sync_db_source_v2",
         LOCAL_CACHE_NAME,
+        "local_db_source_v5",
         "local_db_source_v4",
         "local_db_source_v3",
         "local_db_source_v2",
@@ -1977,23 +2061,50 @@ fn remove_cache_file(path: &Path) -> Result<()> {
     }
 }
 
-/// Search-eligible packages, with duplicate names selected by repository priority.
-pub fn get_detailed_packages() -> Result<Vec<SyncDbPackage>> {
+fn with_sync_cache<T>(f: impl FnOnce(&DbCache) -> Result<T>) -> Result<T> {
     let sync_dir = paths::pacman_sync_dir_result()?;
     let epoch = SyncDbEpoch::from_configured_sync_dir(&sync_dir)?;
     ensure_sync_cache_loaded_at(&sync_dir, epoch)?;
 
     let cache = read_lock(&SYNC_DB_CACHE);
-    let packages = cache
-        .select(RepoUsage::SEARCH)?
-        .into_values()
-        .cloned()
-        .collect();
+    anyhow::ensure!(
+        cache.last_modified == Some(epoch),
+        "Package cache was invalidated while querying; retry the operation"
+    );
+    let result = f(&cache)?;
     anyhow::ensure!(
         cache.last_modified == Some(SyncDbEpoch::from_configured_sync_dir(&sync_dir)?),
         "Package databases changed while querying; retry the operation"
     );
-    Ok(packages)
+    Ok(result)
+}
+
+fn with_local_cache<T>(
+    action: &str,
+    f: impl FnOnce(&HashMap<String, LocalDbPackage>) -> Result<T>,
+) -> Result<T> {
+    let local_dir = paths::pacman_local_dir_result()?;
+    let epoch = LocalDbEpoch::from_local_dir(&local_dir)?;
+    ensure_local_cache_loaded_at(&local_dir, epoch)?;
+
+    let cache = read_lock(&LOCAL_DB_CACHE);
+    let result = f(&cache.packages)?;
+    anyhow::ensure!(
+        cache.last_modified == Some(LocalDbEpoch::from_local_dir(&local_dir)?),
+        "Local package database changed while {action}; retry the operation"
+    );
+    Ok(result)
+}
+
+/// Search-eligible packages, with duplicate names selected by repository priority.
+pub fn get_detailed_packages() -> Result<Vec<SyncDbPackage>> {
+    with_sync_cache(|cache| {
+        Ok(cache
+            .select(RepoUsage::SEARCH)?
+            .into_values()
+            .cloned()
+            .collect())
+    })
 }
 
 /// A pending update derived from the pure-Rust pacman caches.
@@ -2016,17 +2127,18 @@ pub fn check_updates_cached() -> Result<Vec<CachedUpdate>> {
     let sync_dir = paths::pacman_sync_dir_result()?;
     let local_dir = paths::pacman_local_dir_result()?;
 
-    // Ensure caches are loaded using the already-observed epoch
     ensure_sync_cache_loaded_at(&sync_dir, before.sync)?;
     ensure_local_cache_loaded_at(&local_dir, before.local)?;
 
-    // Hold both cache locks simultaneously - no cloning or 20k-entry map rebuild!
     let sync_cache = read_lock(&SYNC_DB_CACHE);
     let local_cache = read_lock(&LOCAL_DB_CACHE);
+    anyhow::ensure!(
+        sync_cache.last_modified == Some(before.sync)
+            && local_cache.last_modified == Some(before.local),
+        "Package caches were invalidated while checking updates; retry the operation"
+    );
     sync_cache.validate_usage(RepoUsage::UPGRADE)?;
 
-    // Compare versions - Parallelized with Rayon for <1ms update check on 2000+ pkgs
-    // Optimized: filter references first, then clone only needed data at the end
     let updates: Vec<_> = local_cache
         .packages
         .par_iter()
@@ -2057,14 +2169,11 @@ pub fn check_updates_cached() -> Result<Vec<CachedUpdate>> {
                 })
                 .map(|sync_pkg| (name, local_pkg, sync_pkg))
         })
-        .map(|(name, local_pkg, sync_pkg)| {
-            // Only clone once at the end
-            CachedUpdate {
-                name: name.clone(),
-                old_version: local_pkg.version.clone(),
-                new_version: sync_pkg.version.clone(),
-                repo: sync_pkg.repo.clone(),
-            }
+        .map(|(name, local_pkg, sync_pkg)| CachedUpdate {
+            name: name.clone(),
+            old_version: local_pkg.version.clone(),
+            new_version: sync_pkg.version.clone(),
+            repo: sync_pkg.repo.clone(),
         })
         .collect();
 
@@ -2176,52 +2285,32 @@ fn find_local_package(local_dir: &Path, name: &str) -> Result<Option<LocalDbPack
     Ok(package)
 }
 
-/// Get a specific local package - FAST (<1ms)
+/// Look up an installed package by exact name.
 #[inline]
 pub fn get_local_package(name: &str) -> Result<Option<LocalDbPackage>> {
-    let local_dir = paths::pacman_local_dir_result()?;
-    let epoch = LocalDbEpoch::from_local_dir(&local_dir)?;
-    ensure_local_cache_loaded_at(&local_dir, epoch)?;
+    with_local_cache("querying", |packages| Ok(packages.get(name).cloned()))
+}
 
-    let cache = read_lock(&LOCAL_DB_CACHE);
-    let package = cache.packages.get(name).cloned();
-    anyhow::ensure!(
-        cache.last_modified == Some(LocalDbEpoch::from_local_dir(&local_dir)?),
-        "Local package database changed while querying; retry the operation"
-    );
-    Ok(package)
+/// Check whether an installed package with the exact `name` exists without cloning its record.
+#[inline]
+pub fn has_local_package(name: &str) -> Result<bool> {
+    with_local_cache("querying", |packages| Ok(packages.contains_key(name)))
 }
 
 /// Get the first install-eligible sync package by exact name.
 #[inline]
 pub fn get_sync_package(name: &str) -> Result<Option<SyncDbPackage>> {
-    let sync_dir = paths::pacman_sync_dir_result()?;
-    let epoch = SyncDbEpoch::from_configured_sync_dir(&sync_dir)?;
-    ensure_sync_cache_loaded_at(&sync_dir, epoch)?;
-
-    let cache = read_lock(&SYNC_DB_CACHE);
-    cache.validate_usage(RepoUsage::INSTALL)?;
-    let package = cache.get_validated(name, RepoUsage::INSTALL).cloned();
-    anyhow::ensure!(
-        cache.last_modified == Some(SyncDbEpoch::from_configured_sync_dir(&sync_dir)?),
-        "Package databases changed while querying; retry the operation"
-    );
-    Ok(package)
+    with_sync_cache(|cache| {
+        cache.validate_usage(RepoUsage::INSTALL)?;
+        Ok(cache.get_validated(name, RepoUsage::INSTALL).cloned())
+    })
 }
 
-/// List all local packages using cache - FAST (<1ms)
+/// List all installed packages from the local cache.
 pub fn list_local_cached() -> Result<Vec<LocalDbPackage>> {
-    let local_dir = paths::pacman_local_dir_result()?;
-    let epoch = LocalDbEpoch::from_local_dir(&local_dir)?;
-    ensure_local_cache_loaded_at(&local_dir, epoch)?;
-
-    let cache = read_lock(&LOCAL_DB_CACHE);
-    let packages = cache.packages.values().cloned().collect();
-    anyhow::ensure!(
-        cache.last_modified == Some(LocalDbEpoch::from_local_dir(&local_dir)?),
-        "Local package database changed while querying; retry the operation"
-    );
-    Ok(packages)
+    with_local_cache("querying", |packages| {
+        Ok(packages.values().cloned().collect())
+    })
 }
 
 /// A declared dependency that nothing installed satisfies.
@@ -2233,24 +2322,13 @@ pub struct UnsatisfiedDependency {
     pub dependency: String,
 }
 
-/// Report dependencies declared by the local database at `path` that nothing
-/// installed satisfies.
-pub fn unsatisfied_local_dependencies(path: &Path) -> Vec<UnsatisfiedDependency> {
-    match parse_local_db(path) {
-        Ok(packages) => unsatisfied_dependencies(&packages),
-        Err(error) => {
-            tracing::debug!(error = %error, "cannot resolve dependencies from an unreadable database");
-            Vec::new()
-        }
-    }
-}
-
 /// Required relations use the installed or explicitly provided version.
 /// Optional dependencies are excluded. Diagnostics retain the original relation.
 fn unsatisfied_dependencies(
     packages: &HashMap<String, LocalDbPackage>,
 ) -> Vec<UnsatisfiedDependency> {
-    let mut provided: HashMap<&str, Vec<HealthRelation<'_>>> = HashMap::new();
+    let mut provided: AHashMap<&str, Vec<HealthRelation<'_>>> =
+        AHashMap::with_capacity(packages.len() / 2);
     for package in packages.values() {
         for raw in &package.provides {
             if let Ok(relation) = health_relation(raw)
@@ -2374,6 +2452,11 @@ pub(crate) fn get_potential_aur_package_records() -> Result<Vec<LocalDbPackage>>
 
     let sync_cache = read_lock(&SYNC_DB_CACHE);
     let local_cache = read_lock(&LOCAL_DB_CACHE);
+    anyhow::ensure!(
+        sync_cache.last_modified == Some(before.sync)
+            && local_cache.last_modified == Some(before.local),
+        "Package caches were invalidated while classifying foreign packages; retry the operation"
+    );
 
     sync_cache.validate_usage(RepoUsage::ALL)?;
     let mut potential = Vec::with_capacity(local_cache.packages.len() / 10);
@@ -2400,12 +2483,13 @@ pub(crate) fn get_potential_aur_package_records() -> Result<Vec<LocalDbPackage>>
 /// dependencies satisfied by provisions) so the pure-Rust fast path matches
 /// `pacman -Qdt` ("only packages neither required nor optionally required")
 /// instead of trusting `%REQUIREDBY%` sections, which modern pacman no longer writes.
-fn compute_required_names(
-    packages: &HashMap<String, LocalDbPackage>,
-) -> Result<std::collections::HashSet<String>> {
+fn compute_required_names<'a>(
+    packages: &'a HashMap<String, LocalDbPackage>,
+) -> Result<AHashSet<&'a str>> {
     // Virtual dependencies ("app depends on virtual-svc") are satisfied by
     // the installed packages whose `%PROVIDES%` name that capability.
-    let mut providers: HashMap<&str, Vec<(&str, HealthRelation<'_>)>> = HashMap::new();
+    let mut providers: AHashMap<&'a str, Vec<(&'a str, HealthRelation<'a>)>> =
+        AHashMap::with_capacity(packages.len() / 2);
     for (name, pkg) in packages {
         for provide in &pkg.provides {
             let relation = health_relation(provide)?;
@@ -2416,12 +2500,11 @@ fn compute_required_names(
             providers
                 .entry(relation.name)
                 .or_default()
-                .push((name, relation));
+                .push((name.as_str(), relation));
         }
     }
 
-    let mut required: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(packages.len());
+    let mut required: AHashSet<&'a str> = AHashSet::with_capacity(packages.len());
     for pkg in packages.values() {
         for raw in pkg.depends.iter().chain(&pkg.optdepends) {
             let raw = raw
@@ -2431,9 +2514,10 @@ fn compute_required_names(
                 .with_context(|| format!("Invalid dependency declared by {}", pkg.name))?;
             if let Some(installed) = packages.get(relation.name)
                 && installed.name != pkg.name
-                && relation.accepts(Some(&installed.version.to_string()))
+                && (relation.operator.is_empty()
+                    || relation.accepts(Some(&installed.version.to_string())))
             {
-                required.insert(installed.name.clone());
+                required.insert(installed.name.as_str());
             }
             if let Some(candidates) = providers.get(relation.name) {
                 required.extend(
@@ -2442,7 +2526,7 @@ fn compute_required_names(
                         .filter(|(owner, provided)| {
                             *owner != pkg.name && relation.accepts(provided.version)
                         })
-                        .map(|(owner, _)| (*owner).to_owned()),
+                        .map(|(owner, _)| *owner),
                 );
             }
         }
@@ -2451,7 +2535,7 @@ fn compute_required_names(
     Ok(required)
 }
 
-/// Get total package counts - INSTANT (<1ms with cache)
+/// Count installed packages, explicit installs, and orphans.
 ///
 /// The third element counts orphans under the canonical rule
 /// (`types::is_orphan_package`, `pacman -Qdt` semantics): dependencies that
@@ -2461,48 +2545,31 @@ fn compute_required_names(
 /// into local desc files.
 #[inline]
 pub fn get_counts_fast() -> Result<(usize, usize, usize)> {
-    let local_dir = paths::pacman_local_dir_result()?;
-    let epoch = LocalDbEpoch::from_local_dir(&local_dir)?;
-    ensure_local_cache_loaded_at(&local_dir, epoch)?;
-
-    let cache = read_lock(&LOCAL_DB_CACHE);
-    let total = cache.packages.len();
-    let required = compute_required_names(&cache.packages)?;
-    let mut explicit = 0;
-    let mut orphans = 0;
-    for (name, pkg) in &cache.packages {
-        if pkg.explicit {
-            explicit += 1;
-        } else if crate::package_managers::types::is_orphan_package(
-            pkg.explicit,
-            !required.contains(name),
-        ) {
-            orphans += 1;
+    with_local_cache("counting", |packages| {
+        let total = packages.len();
+        let required = compute_required_names(packages)?;
+        let mut explicit = 0;
+        let mut orphans = 0;
+        for (name, pkg) in packages {
+            if pkg.explicit {
+                explicit += 1;
+            } else if crate::package_managers::types::is_orphan_package(
+                pkg.explicit,
+                !required.contains(name.as_str()),
+            ) {
+                orphans += 1;
+            }
         }
-    }
-
-    anyhow::ensure!(
-        cache.last_modified == Some(LocalDbEpoch::from_local_dir(&local_dir)?),
-        "Local package database changed while counting; retry the operation"
-    );
-    Ok((total, explicit, orphans))
+        Ok((total, explicit, orphans))
+    })
 }
 
-/// Get explicit package count only - INSTANT (skips orphan dependency graph)
+/// Count explicit installs without computing reverse dependencies.
 #[inline]
 pub fn get_explicit_count() -> Result<usize> {
-    let local_dir = paths::pacman_local_dir_result()?;
-    let epoch = LocalDbEpoch::from_local_dir(&local_dir)?;
-    ensure_local_cache_loaded_at(&local_dir, epoch)?;
-
-    let cache = read_lock(&LOCAL_DB_CACHE);
-    let explicit = cache.packages.values().filter(|pkg| pkg.explicit).count();
-
-    anyhow::ensure!(
-        cache.last_modified == Some(LocalDbEpoch::from_local_dir(&local_dir)?),
-        "Local package database changed while counting; retry the operation"
-    );
-    Ok(explicit)
+    with_local_cache("counting", |packages| {
+        Ok(packages.values().filter(|pkg| pkg.explicit).count())
+    })
 }
 
 #[cfg(test)]
@@ -2815,7 +2882,12 @@ mod tests {
             "[core]\n",
             |db| {
                 fs::remove_dir(db.join("sync")).unwrap();
-                assert!(get_local_package("widget").unwrap().is_some());
+                let installed = get_local_package("widget")
+                    .unwrap()
+                    .expect("installed widget");
+                assert_eq!(installed.version.to_string(), "1-1");
+                assert!(get_local_package("wid").unwrap().is_none());
+                assert_eq!(get_counts_fast().unwrap(), (1, 1, 0));
                 assert!(
                     check_updates_cached().is_err(),
                     "absent sync directory is not a complete configured universe"
@@ -3223,9 +3295,8 @@ mod tests {
 
         let huge = crate::package_managers::parse_version_or_zero("1.18446744073709551616-1");
         let one = crate::package_managers::parse_version_or_zero("1.0-1");
-        let compare = |a: &alpm_types::Version, b: &alpm_types::Version| {
-            crate::package_managers::types::compare_versions(a, b)
-        };
+        let compare =
+            |a: &Version, b: &Version| crate::package_managers::types::compare_versions(a, b);
 
         // Deterministic and antisymmetric on both sides of the overflow.
         assert_eq!(compare(&huge, &one), Ordering::Greater);
@@ -3240,7 +3311,7 @@ mod tests {
             for b in battery {
                 let va = crate::package_managers::parse_version_or_zero(a);
                 let vb = crate::package_managers::parse_version_or_zero(b);
-                assert_eq!(compare(&va, &vb), va.cmp(&vb), "{a} vs {b}");
+                assert_eq!(compare(&va, &vb), alpm::vercmp(a, b), "{a} vs {b}");
             }
         }
     }
@@ -4556,9 +4627,13 @@ mod tests {
         assert_eq!(parse_local_db(temp.path()).unwrap().len(), 1);
         let broken = temp.path().join("broken-1-1");
         fs::create_dir(&broken).unwrap();
-        let cases: [(&str, &[u8]); 3] = [
+        let cases: [(&str, &[u8]); 4] = [
             ("absent-name", b"%VERSION%\n1-1\n\n%REASON%\n0\n"),
             ("empty-name", b"%NAME%\n\n%VERSION%\n1-1\n\n%REASON%\n0\n"),
+            (
+                "invalid-name",
+                b"%NAME%\ninvalid package name\n\n%VERSION%\n1-1\n\n%REASON%\n0\n",
+            ),
             (
                 "invalid-utf8",
                 b"%NAME%\nbroken\n\n%VERSION%\n1-1\n\n%DESC%\n\xff\n",
@@ -4581,6 +4656,8 @@ mod tests {
                         .is_some_and(|cause| { cause.kind() == std::io::ErrorKind::InvalidData }),
                     "invalid UTF-8 must retain its decoding cause: {message}"
                 );
+            } else if case == "invalid-name" {
+                assert!(message.contains("Invalid local package name"), "{message}");
             } else {
                 assert!(message.contains("no NAME found"), "{case}: {message}");
             }
@@ -4982,6 +5059,7 @@ mod tests {
     fn invalidate_derived_cache_files_removes_live_and_legacy_names() -> Result<()> {
         let directory = tempfile::tempdir()?;
         for name in [
+            "local_db_source_v6.bin",
             "sync_db_source_v5.bin",
             "sync_db_source_v4.bin",
             "sync_db_source_v3.bin",
@@ -5001,6 +5079,7 @@ mod tests {
         }
         invalidate_derived_cache_files(directory.path())?;
         for name in [
+            "local_db_source_v6.bin",
             "sync_db_source_v5.bin",
             "sync_db_source_v4.bin",
             "sync_db_source_v3.bin",
@@ -5245,33 +5324,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_local_package() {
-        // Only run if we have a real system
-        if crate::core::paths::pacman_local_dir().exists() {
-            // pacman should always be installed
-            if let Ok(Some(pkg)) = get_local_package("pacman") {
-                assert!(!pkg.version.to_string().is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn test_get_package_counts_consistent_on_real_systems() {
-        if crate::core::paths::pacman_local_dir().exists() {
-            let (total, explicit, deps) = match get_counts_fast() {
-                Ok(counts) => counts,
-                Err(e) => unreachable!("Failed to get counts: {e}"),
-            };
-            assert!(total > 0);
-            // `deps` counts TRUE ORPHANS only, which are a subset of the
-            // non-explicit packages — not a disjoint class that closes the
-            // accounting equation (most dependencies have dependants).
-            assert!(explicit <= total);
-            assert!(explicit + deps <= total);
-        }
-    }
-
     /// Fixture helper: writes local desc files shaped like modern pacman's
     /// output — no `%REQUIREDBY%`/`%OPTFOR%` sections ever — so reverse
     /// dependencies exist only in other packages' `%DEPENDS%`/`%OPTDEPENDS%`
@@ -5365,6 +5417,12 @@ mod tests {
                 .to_string()
                 .contains("Duplicate local package name")
         );
+        assert!(
+            parse_local_db(temp.path())
+                .unwrap_err()
+                .to_string()
+                .contains("Duplicate local package name")
+        );
     }
 
     #[test]
@@ -5373,6 +5431,8 @@ mod tests {
         let link = temp.path().join("alias");
         std::os::unix::fs::symlink(temp.path().join("app"), &link).unwrap();
         assert!(check_local_db_health(temp.path()).is_err());
+        assert!(parse_local_db(temp.path()).is_err());
+        assert!(parse_local_db(&link).is_err());
         fs::remove_file(link).unwrap();
         fs::remove_file(temp.path().join("app/files")).unwrap();
         std::os::unix::fs::symlink(temp.path().join("app/desc"), temp.path().join("app/files"))
@@ -5753,14 +5813,6 @@ mod tests {
             }],
             "expected only the unmet name, with constraints and self-references resolved"
         );
-    }
-
-    /// A database that cannot be parsed must not be reported as a clean set of
-    /// satisfied dependencies; the structural check owns that failure.
-    #[test]
-    fn unsatisfied_local_dependencies_is_empty_for_an_unreadable_database() {
-        let temp = tempfile::TempDir::new().unwrap();
-        assert!(unsatisfied_local_dependencies(&temp.path().join("absent")).is_empty());
     }
 
     /// Regression (audit ARCH-R1): a dependency whose desc lacks the dead
@@ -6147,6 +6199,14 @@ mod tests {
     }
 
     #[test]
+    fn cache_accepts_disk_snapshots_but_rejects_clock_rollback() {
+        let now = SystemTime::now();
+        let future = now + std::time::Duration::from_hours(1);
+        assert!(is_cache_reusable(Some(now), now, true, None));
+        assert!(!is_cache_reusable(Some(now), now, true, Some(future)));
+    }
+
+    #[test]
     fn test_is_cache_reusable_rejects_expired_entries() {
         let now = SystemTime::now();
         let expired = now - std::time::Duration::from_secs(CACHE_TTL_SECS + 5);
@@ -6372,7 +6432,7 @@ mod tests {
                 },
             )]),
             last_modified: Some(LocalDbEpoch::from_local_dir(temp.path()).unwrap()),
-            last_accessed: None,
+            ..LocalDbCache::default()
         };
 
         fs::write(temp.path().join("local_db_rdeps.bin"), b"legacy cache").unwrap();
@@ -6402,5 +6462,109 @@ mod tests {
         let fresh = now - std::time::Duration::from_secs(2);
 
         assert!(is_cache_reusable(Some(now), now, true, Some(fresh)));
+    }
+
+    #[test]
+    fn sync_db_rejects_non_regular_desc_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("core.db");
+        let file = fs::File::create(&db_path).expect("create db");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_cksum();
+        archive
+            .append_link(&mut header, "pkg-1.0-1/desc", "target")
+            .expect("append symlink desc");
+        archive.into_inner().unwrap().finish().unwrap();
+
+        let error = parse_sync_db(&db_path, "core").expect_err("symlink desc entry must fail");
+        assert!(error.to_string().contains("must be a regular file"));
+    }
+
+    #[test]
+    fn validate_desc_cardinality_covers_extended_and_unknown_sections() {
+        validate_desc_cardinality(
+            "%XDATA%\npkgtype=pkg\n%REQUIREDBY%\na\n%OPTFOR%\nb\n%CUSTOM_TAG%\nc\n",
+            &["%NAME%"],
+        )
+        .expect("extended and unique unknown sections are valid");
+
+        let error = validate_desc_cardinality("%CUSTOM_TAG%\na\n%CUSTOM_TAG%\nb\n", &["%NAME%"])
+            .expect_err("duplicate unknown section must fail");
+        assert!(error.to_string().contains("Duplicate descriptor section"));
+    }
+
+    #[test]
+    fn ensure_cache_loaded_touches_stale_access_and_preserves_concurrent_fill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let epoch = LocalDbEpoch::from_local_dir(dir.path()).expect("epoch");
+        let make_seeded = |accessed: u64| {
+            let cache = LocalDbCache {
+                packages: HashMap::from([(
+                    "pkg".to_string(),
+                    LocalDbPackage {
+                        name: "pkg".to_string(),
+                        ..Default::default()
+                    },
+                )]),
+                last_modified: Some(epoch),
+                ..LocalDbCache::default()
+            };
+            cache.touch_last_accessed(accessed);
+            cache
+        };
+        let now = system_time_to_epoch_secs(SystemTime::now());
+        let lock = RwLock::new(make_seeded(now.saturating_sub(10)));
+
+        ensure_cache_loaded(&lock, "unused_disk_cache", epoch, || Ok(HashMap::new()))
+            .expect("warm hit refreshes last_accessed");
+        assert!(
+            read_lock(&lock)
+                .last_accessed_atomic()
+                .load(Ordering::Relaxed)
+                >= now
+        );
+
+        let racing_lock = RwLock::new(LocalDbCache::default());
+        ensure_cache_loaded(&racing_lock, "missing_disk_cache_race", epoch, || {
+            *write_lock(&racing_lock) = make_seeded(now);
+            Ok(HashMap::new())
+        })
+        .expect("concurrent fill is preserved");
+        assert!(read_lock(&racing_lock).packages.contains_key("pkg"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn has_local_package_checks_installed_names() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                paths::reset_test_overrides();
+                let _ = invalidate_caches();
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("local");
+        fs::create_dir_all(local.join("widget-1.0-1")).unwrap();
+        fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+        fs::write(
+            local.join("widget-1.0-1/desc"),
+            "%NAME%\nwidget\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n",
+        )
+        .unwrap();
+
+        let _restore = Restore;
+        paths::set_test_overrides(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+        );
+        invalidate_caches().expect("invalidate caches");
+        assert!(has_local_package("widget").expect("present package"));
+        assert!(!has_local_package("absent").expect("absent package"));
     }
 }

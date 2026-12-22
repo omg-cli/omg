@@ -24,6 +24,15 @@ SPEC.loader.exec_module(NATIVE)
 
 
 class WholeSuiteAdmission(unittest.TestCase):
+    def test_staged_cargo_run_does_not_republish_fedora_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            for name in ('selection.json', 'source-tests.json', 'junit.xml', 'operator-note.txt'):
+                (output / name).write_text('previous run')
+            with patch.object(NATIVE.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)):
+                self.assertEqual(NATIVE.staged_units('arch,license', output), 1)
+            self.assertEqual([path.name for path in output.iterdir()], ['operator-note.txt'])
+
     def test_ubuntu_2604_requires_native_apt_candidate_execution(self):
         workflow = (Path(__file__).resolve().parents[1]
                     / '.github/workflows/ci.yml').read_text()
@@ -384,7 +393,16 @@ class NativeReceipts(unittest.TestCase):
                 'package-name': 'omg', 'package-id': 'fixture-package',
                 'binary-path': str(library),
             }
+            stale_outputs = [Path(directory) / name for name in ('omg.json', 'omgd.json')]
+            for lane in ('behavior', 'daemon'):
+                lane_dir = Path(directory) / 'execution' / lane
+                lane_dir.mkdir(parents=True)
+                stale_outputs.extend(lane_dir / name for name in
+                                     ('provenance.json', 'receipts.json', 'required.json', 'coverage.json'))
+            for path in stale_outputs:
+                path.write_text('{"passed": true}')
             self.assertEqual(NATIVE.main(), 2)
+            self.assertEqual([path for path in stale_outputs if path.exists()], [])
             binding.assert_called_once()
             self.assertEqual(command.call_count, 1)
             self.assertEqual(command.call_args.args[0][:3], ['cargo', 'nextest', 'list'])

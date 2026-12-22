@@ -1,0 +1,171 @@
+Package: libc6
+Status: install ok installed
+Priority: optional
+Section: libs
+Installed-Size: 13842
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: amd64
+Multi-Arch: same
+Source: glibc
+Version: 2.36-9+deb12u8
+Replaces: libc6-amd64 (<< 2.36-9),
+ hurd-libs0.3 (<< 1:0.9.git20230218-1)
+Provides: glibc-2.36-1,
+ libc-abi-2.36
+Depends: libgcc-s1
+Recommends: libidn2-0 (>= 2.0.5~)
+Breaks: locales (<< 2.36),
+ locales-all (<< 2.36),
+ nscd (<< 2.36)
+Description: GNU C Library: Shared libraries
+ Contains the standard libraries that are used by nearly all programs on
+ the system. This package includes shared versions of the standard C library
+ and the standard math library, as well as many others.
+
+Package: libc6
+Status: install ok installed
+Priority: optional
+Section: libs
+Installed-Size: 12490
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: i386
+Multi-Arch: same
+Source: glibc
+Version: 2.36-9+deb12u8
+Provides: glibc-2.36-1
+Depends: libgcc-s1
+Breaks: locales (<< 2.36),
+ nscd (<< 2.36)
+Description: GNU C Library: Shared libraries
+ Contains the standard libraries that are used by nearly all programs on
+ the system (i386 multiarch co-installation).
+
+Package: libssl3t64
+Status: install ok installed
+Priority: optional
+Section: libs
+Installed-Size: 5412
+Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>
+Architecture: amd64
+Multi-Arch: same
+Source: openssl (3.0.14-1~deb12u2)
+Version: 3.0.14-1~deb12u2
+Provides: libssl3 (= 3.0.14-1~deb12u2)
+Depends: libc6 (>= 2.34)
+Breaks: libssl3 (<< 3.0.14-1~deb12u2),
+ python3-m2crypto (<< 0.38.0-4)
+Replaces: libssl3 (<< 3.0.14-1~deb12u2)
+Description: Secure Sockets Layer toolkit - shared libraries
+ This package is part of the OpenSSL project's implementation of the SSL
+ and TLS cryptographic protocols for secure communication over the Internet.
+ .
+ It provides the libssl and libcrypto shared libraries.
+
+Package: ca-certificates
+Status: install ok installed
+Priority: optional
+Section: misc
+Installed-Size: 382
+Maintainer: Julien Cristau <jcristau@debian.org>
+Architecture: all
+Multi-Arch: foreign
+Version: 20230311
+Depends: openssl (>= 1.1.1),
+ debconf (>= 0.5) | debconf-2.0
+Description: Common CA certificates
+ Contains the certificate authorities shipped with Mozilla's browser to allow
+ SSL-based applications to check for the authenticity of SSL connections.
+
+Package: python3
+Status: install ok installed
+Priority: optional
+Section: python
+Installed-Size: 96
+Maintainer: Matthias Klose <doko@debian.org>
+Architecture: amd64
+Multi-Arch: allowed
+Source: python3-defaults
+Version: 3.11.2-1+b1
+Provides: python3-supported (= 3.11)
+Pre-Depends: python3-minimal (= 3.11.2-1+b1)
+Depends: python3.11 (>= 3.11.2-1~),
+ libpython3-stdlib (= 3.11.2-1+b1)
+Replaces: python3-minimal (<< 3.1.2-2)
+Description: interactive high-level object-oriented language (default python3 version)
+ Python, the high-level, interactive object oriented language, includes an
+ extensive class library with lots of goodies for network programming, system
+ administration, sounds and graphics.
+
+Package: dpkg
+Status: install ok installed
+Essential: yes
+Priority: required
+Section: admin
+Installed-Size: 6794
+Maintainer: Dpkg Developers <debian-dpkg@lists.debian.org>
+Architecture: amd64
+Multi-Arch: no
+Version: 1.21.22
+Pre-Depends: libbz2-1.0,
+ libc6 (>= 2.34),
+ liblzma5 (>= 5.4.0),
+ libmd0 (>= 0.0.0),
+ libselinux1 (>= 3.1~),
+ libzstd1 (>= 1.5.2),
+ zlib1g (>= 1:1.1.4)
+Provides: dpkg-db-backup
+Breaks: apt (<< 1.1~exp14),
+ lsb-base (<< 4.1+Debian10)
+Replaces: dpkg-dev (<< 1.15.8)
+Description: Debian package management system
+ This package provides the low-level infrastructure for handling the
+ installation and removal of Debian software packages.
+
+Package: mawk
+Status: install ok installed
+Priority: required
+Section: interpreters
+Installed-Size: 234
+Maintainer: Boyuan Yang <byang@debian.org>
+Architecture: amd64
+Multi-Arch: foreign
+Version: 1.3.4.20200120-3.1
+Provides: awk
+Pre-Depends: libc6 (>= 2.29)
+Description: Pattern scanning and text processing language
+ Mawk is an interpreter for the AWK Programming Language.
+
+Package: nginx-common
+Status: deinstall ok config-files
+Priority: optional
+Section: httpd
+Installed-Size: 210
+Maintainer: Debian Nginx Maintainers <pkg-nginx-maintainers@alioth-lists.debian.net>
+Architecture: all
+Multi-Arch: foreign
+Source: nginx
+Version: 1.22.1-9
+Conffiles:
+ /etc/nginx/nginx.conf 4e4a5b2c1d0f9e8a7b6c5d4e3f2a1b0c
+Description: small, powerful, scalable web/proxy server - common files
+ Residual configuration files after package removal.
+
+Package: unattended-upgrades
+Status: install ok half-configured
+Priority: optional
+Section: admin
+Installed-Size: 312
+Maintainer: Michael Vogt <mvo@debian.org>
+Architecture: all
+Multi-Arch: foreign
+Version: 2.9.1+nmu4
+Depends: debconf (>= 0.5) | debconf-2.0,
+ lsb-release,
+ python3:any,
+ python3-apt,
+ python3-dbus,
+ ucf
+Description: automatic installation of security upgrades
+ This package can download and install security upgrades automatically
+ and unattended, taking care to only install packages from the
+ configured APT source.

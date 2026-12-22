@@ -13,14 +13,17 @@ use omg_lib::package_managers::debian_db;
 /// Warm the debian_db index and caches so benchmarks measure steady state
 /// instead of first-load cost.
 pub fn warm_index() {
-    let _ = debian_db::search_fast("vim");
-    let _ = debian_db::get_info_fast("vim");
+    debian_db::search_fast("vim").expect("warm search index");
+    debian_db::get_info_fast("vim")
+        .expect("warm package cache")
+        .expect("benchmark requires vim in the package index");
 }
 
 /// Dependency-resolution scenarios shared by both Debian bench targets:
 /// `(label, package)` ordered from few dependencies to complex trees.
 pub const RESOLVE_SCENARIOS: &[(&str, &str)] = &[
-    ("no_deps", "hello"),
+    ("system", "dpkg"),
+    ("small", "hello"),
     ("few_deps", "htop"),
     ("moderate_deps", "vim"),
     ("many_deps", "gcc"),
@@ -28,6 +31,19 @@ pub const RESOLVE_SCENARIOS: &[(&str, &str)] = &[
     ("deep_tree", "firefox-esr"),
     ("large_tree", "gimp"),
 ];
+
+/// The dependency reader returns empty lists for packages absent from dpkg status.
+pub fn installed_scenarios() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    RESOLVE_SCENARIOS.iter().filter(|(_, package)| {
+        let installed = debian_db::get_package_version(package)
+            .expect("read dpkg status")
+            .is_some();
+        if !installed {
+            eprintln!("Skipping dependency benchmark for uninstalled package {package}");
+        }
+        installed
+    })
+}
 
 /// Debian version-comparison scenarios shared by both targets:
 /// `(label, version_a, version_b)` covering epochs, revisions, tilde

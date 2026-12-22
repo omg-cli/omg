@@ -50,11 +50,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for _ in {1..300}; do
-  [[ ! -s "$root/advisory.pid" ]] || break
+  [[ -s "$root/advisory.pid" && -S "$OMG_SOCKET_PATH" ]] && break
   kill -0 "$daemon_pid"
   sleep 0.1
 done
-test -s "$root/advisory.pid"
+test -S "$OMG_SOCKET_PATH"
+child=$(cat "$root/advisory.pid")
+[[ "$child" =~ ^[1-9][0-9]*$ ]]
+kill -0 "$child"
 started=$SECONDS
 kill -TERM "$daemon_pid"
 status=0
@@ -63,13 +66,20 @@ daemon_pid=
 elapsed=$((SECONDS-started))
 printf 'daemon_exit=%s shutdown_seconds=%s\n' "$status" "$elapsed"
 [[ "$status" == 0 && "$elapsed" -lt 10 ]]
-! grep -Fq 'Security audit completed' "$root/daemon.log"
-child=$(cat "$root/advisory.pid")
+if grep -Fq 'Security audit completed' "$root/daemon.log"; then
+  echo 'Cancelled advisory was reported as a completed scan' >&2
+  exit 1
+else
+  [[ $? == 1 ]]
+fi
 for _ in {1..50}; do
   kill -0 "$child" 2>/dev/null || break
   sleep 0.1
 done
-! kill -0 "$child" 2>/dev/null
+if kill -0 "$child" 2>/dev/null; then
+  printf 'Advisory child %s survived daemon shutdown\n' "$child" >&2
+  exit 1
+fi
 [[ ! -e "$OMG_SOCKET_PATH" && ! -L "$OMG_SOCKET_PATH" ]]
 echo 'PASS: cancelled advisory, reaped child, no false completed scan, socket removed'
 PROBE

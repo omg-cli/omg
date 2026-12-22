@@ -6,9 +6,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
+
 const root = fileURLToPath(new URL('../../', import.meta.url));
+
 const policy = 'portable-read-v1';
+
+const cacheSeedContract = JSON.parse(readFileSync(path.join(here, 'cache-seed-contract.json'), 'utf8'));
+
 class DeploymentFailure extends Error {}
+
 const require = (condition, message) => { if (!condition) throw new DeploymentFailure(message); };
 
 export function deploymentConfiguration(config, env, seed) {
@@ -28,15 +34,18 @@ export function deploymentConfiguration(config, env, seed) {
     isDeepStrictEqual(config.durable_objects, { bindings: [{ name: 'CACHE_MINTS', class_name: 'CacheMintBudget' }] }) &&
     isDeepStrictEqual(config.exports, { CacheMintBudget: { type: 'durable-object', storage: 'sqlite' } }),
   'unexpected deployment target or bindings');
-  const fields = ['schemaVersion', 'recipeDigest', 'compilerIdentityDigest', 'target', 'cwd', 'sourceDigest',
-    'argumentsDigest', 'outputDigest', 'outputBytes', 'producerSourceSha', 'producerRunId', 'producerAttempt'];
-  require(seed && isDeepStrictEqual(Object.keys(seed).sort(), fields.sort()) && seed.schemaVersion === 1 &&
-    ['recipeDigest', 'compilerIdentityDigest', 'sourceDigest', 'argumentsDigest', 'outputDigest'].every(
-      name => /^[a-f0-9]{64}$/.test(seed[name] ?? '')) && seed.target === 'x86_64-unknown-linux-gnu' &&
-    seed.cwd === '/tmp/omg-r2-read-probe-v1' && Number.isSafeInteger(seed.outputBytes) &&
-    seed.outputBytes > 0 && seed.outputBytes <= 1024 * 1024 && seed.producerSourceSha === env.GITHUB_SHA &&
+
+  const fields = [...cacheSeedContract.fields];
+
+  require(seed && isDeepStrictEqual(Object.keys(seed).sort(), fields.sort())
+    && seed.schemaVersion === cacheSeedContract.schemaVersion &&
+    cacheSeedContract.digestFields.every(
+      name => /^[a-f0-9]{64}$/.test(seed[name] ?? '')) && seed.target === cacheSeedContract.target &&
+    seed.cwd === cacheSeedContract.cwd && Number.isSafeInteger(seed.outputBytes) &&
+    seed.outputBytes > 0 && seed.outputBytes <= cacheSeedContract.maxOutputBytes && seed.producerSourceSha === env.GITHUB_SHA &&
     seed.producerRunId === env.GITHUB_RUN_ID && seed.producerAttempt === Number(env.GITHUB_RUN_ATTEMPT),
   'seed does not belong to this successful trusted producer');
+
   return { ...config, main: path.join(here, 'src/index.ts'), account_id: env.CLOUDFLARE_ACCOUNT_ID,
     vars: { R2_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, SOURCE_SHA: env.GITHUB_SHA, CACHE_SEED: JSON.stringify(seed) } };
 }
@@ -49,14 +58,19 @@ export async function deploy({ env = process.env, run = spawnSync, fetcher = fet
   require(env.CLOUDFLARE_API_TOKEN && env.OMG_R2_CACHE_ACCESS_KEY_ID && env.OMG_R2_CACHE_SECRET_ACCESS_KEY,
     'existing deployment and R2 credentials required');
   const scratch = mkdtempSync(path.join(env.RUNNER_TEMP, 'omg-ci-artifacts-deploy-'));
+
   const call = (command, args, input) => {
     const operation = command === 'git' ? args[0] : args.includes('bulk') ? 'secret-bulk'
       : args.includes('--dry-run') ? 'dry-run' : 'deploy';
+
     const result = run(command, args, { cwd: root, env: { ...env, WRANGLER_SEND_METRICS: 'false', CI: 'true' },
       input, encoding: 'utf8', timeout: 180000, maxBuffer: 1024 * 1024 });
+
     require(!result.error && result.status === 0, `artifact deployment ${operation} failed (exit ${result.status})`);
+
     return result.stdout.trim();
   };
+
   try {
     require(call('git', ['rev-parse', 'HEAD']) === env.GITHUB_SHA, 'checkout differs from deployment source');
     call('git', ['diff', '--exit-code', 'HEAD', '--', 'services/ci-artifacts', 'scripts/ci-r2-cache.py']);
@@ -73,9 +87,11 @@ export async function deploy({ env = process.env, run = spawnSync, fetcher = fet
       R2_PARENT_ACCESS_KEY_ID: env.OMG_R2_CACHE_ACCESS_KEY_ID,
       R2_PARENT_SECRET_ACCESS_KEY: env.OMG_R2_CACHE_SECRET_ACCESS_KEY,
     }));
+
     const response = await fetcher(`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/omg-ci-artifacts/deployments`, {
       redirect: 'error', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` },
     });
+
     require(response.ok, `deployment readback failed (HTTP ${response.status})`);
     const raw = await response.text(); require(raw.length <= 65536, 'oversized deployment readback');
     const api = JSON.parse(raw);
@@ -90,10 +106,13 @@ export async function deploy({ env = process.env, run = spawnSync, fetcher = fet
     const health = await healthResponse.json();
     require(health.sourceSha === env.GITHUB_SHA && health.policyVersion === policy &&
       health.seedRecipeDigest === seed.recipeDigest, 'Worker source/policy/seed readback mismatch');
+
     const refusal = await fetcher(`${endpoint}/v1/compiler-cache/credentials`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
     });
+
     require(refusal.status === 401, 'unauthenticated credential request was not refused');
+
     const receipt = { schemaVersion: 1, sourceSha: env.GITHUB_SHA, runId: env.GITHUB_RUN_ID,
       runAttempt: Number(env.GITHUB_RUN_ATTEMPT), endpoint, policyVersion: policy,
       seedRecipeDigest: seed.recipeDigest, seedOutputDigest: seed.outputDigest,
@@ -105,8 +124,11 @@ export async function deploy({ env = process.env, run = spawnSync, fetcher = fet
       },
       configurationSha256: createHash('sha256').update(JSON.stringify(config)).digest('hex'),
       deploymentId: latest.id, versionId: latest.versions[0].version_id, verifiedAt: new Date().toISOString() };
+
     writeFileSync(path.join(env.RUNNER_TEMP, 'omg-ci-artifacts-deployment.json'), JSON.stringify(receipt, null, 2));
+
     if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `endpoint=${endpoint}\nsource_sha=${env.GITHUB_SHA}\n`);
+
     return receipt;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

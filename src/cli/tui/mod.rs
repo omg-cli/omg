@@ -131,7 +131,7 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     let app_result = std::panic::AssertUnwindSafe(run_app(&mut terminal, &mut app))
         .catch_unwind()
         .await;
-    let cleanup_result = cleanup_terminal(&mut terminal);
+    let cleanup_result = restore_terminal(&mut terminal);
 
     match app_result {
         Ok(result) => result.and(cleanup_result),
@@ -144,19 +144,26 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     }
 }
 
-/// Cleanup terminal state - extracted to ensure consistent cleanup
-fn cleanup_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
+fn first_cleanup_error(steps: [io::Result<()>; 3]) -> Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
+    for step in steps {
+        if let Err(err) = step {
+            first_err.get_or_insert_with(|| err.into());
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
-fn suspend_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
+/// Restore terminal state, attempting every cleanup step and returning the first error.
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    first_cleanup_error([
+        disable_raw_mode(),
+        execute!(terminal.backend_mut(), LeaveAlternateScreen),
+        terminal.show_cursor(),
+    ])
 }
 
 fn resume_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
@@ -203,17 +210,15 @@ async fn run_app(
     let mut last_search = String::new();
     let mut next_search_id = 0;
     let mut search_request = None;
-    let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ActionResult>();
-    let (search_tx, mut search_rx) = tokio::sync::mpsc::unbounded_channel::<SearchCompletion>();
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<ActionResult>(1);
+    let (search_tx, mut search_rx) = tokio::sync::mpsc::channel::<SearchCompletion>(8);
     let (team_tx, mut team_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Option<crate::core::env::team::TeamStatus>>();
+        tokio::sync::mpsc::channel::<Option<crate::core::env::team::TeamStatus>>(1);
     let mut history_refresh = None;
     let mut history_refresh_requested = app.external_refresh_enabled;
     #[cfg(unix)]
-    let (daemon_tx, mut daemon_rx) = tokio::sync::mpsc::unbounded_channel::<(
-        bool,
-        Option<crate::daemon::protocol::StatusResult>,
-    )>();
+    let (daemon_tx, mut daemon_rx) =
+        tokio::sync::mpsc::channel::<(bool, Option<crate::daemon::protocol::StatusResult>)>(1);
     #[cfg(unix)]
     let mut daemon_refresh_in_flight = false;
     #[cfg(unix)]
@@ -266,8 +271,7 @@ async fn run_app(
             && let Some(task) = history_refresh.take()
             && let Ok(Ok(history)) = task.join()
         {
-            app.history = history;
-            app.history_loaded = true;
+            app.apply_history(history);
         }
         if history_refresh_requested
             && history_refresh.is_none()
@@ -387,32 +391,60 @@ async fn run_app(
             let sender = daemon_tx.clone();
             tokio::spawn(async move {
                 let status = app::App::fetch_daemon_status().await;
-                let _ = sender.send(status);
+                let _ = sender.send(status).await;
             });
         }
 
-        if should_refresh_team(
+        maybe_dispatch_team_refresh(
             app.current_tab,
-            team_refresh_in_flight,
-            last_team_refresh.elapsed(),
-        ) {
-            team_refresh_in_flight = true;
-            last_team_refresh = Instant::now();
-            let sender = team_tx.clone();
-            tokio::spawn(async move {
-                let status = app::App::fetch_remote_team_status().await;
-                let _ = sender.send(status);
-            });
-        }
+            &mut team_refresh_in_flight,
+            &mut last_team_refresh,
+            &team_tx,
+            app::App::fetch_remote_team_status,
+        );
 
         tokio::task::yield_now().await;
     }
 }
 
+fn maybe_dispatch_team_refresh<F>(
+    tab: app::Tab,
+    in_flight: &mut bool,
+    last_refresh: &mut Instant,
+    team_tx: &tokio::sync::mpsc::Sender<Option<crate::core::env::team::TeamStatus>>,
+    fetch: impl FnOnce() -> F,
+) where
+    F: Future<Output = Option<crate::core::env::team::TeamStatus>> + Send + 'static,
+{
+    if should_refresh_team(tab, *in_flight, last_refresh.elapsed()) {
+        *in_flight = true;
+        *last_refresh = Instant::now();
+        dispatch_team_refresh(team_tx, fetch());
+    }
+}
+
+fn dispatch_team_refresh(
+    team_tx: &tokio::sync::mpsc::Sender<Option<crate::core::env::team::TeamStatus>>,
+    fut: impl Future<Output = Option<crate::core::env::team::TeamStatus>> + Send + 'static,
+) {
+    let sender = team_tx.clone();
+    tokio::spawn(async move {
+        let status = fut.await;
+        let _ = sender.send(status).await;
+    });
+}
+
+fn format_security_audit_summary(vulns: usize) -> String {
+    if vulns > 0 {
+        tracing::warn!("Found {vulns} vulnerabilities");
+    }
+    format!("{vulns} reported vulnerabilities")
+}
+
 fn dispatch_search(
     app: &mut app::App,
     query: &str,
-    sender: &tokio::sync::mpsc::UnboundedSender<SearchCompletion>,
+    sender: &tokio::sync::mpsc::Sender<SearchCompletion>,
     next_search_id: &mut u64,
 ) -> SearchRequest {
     app.search_results.clear();
@@ -427,7 +459,7 @@ fn dispatch_search(
         let result = app::App::search_packages(&query)
             .await
             .map_err(|error| crate::cli::style::sanitize_terminal_text(&format!("{error:#}")));
-        let _ = sender.send(SearchCompletion { request_id, result });
+        let _ = sender.send(SearchCompletion { request_id, result }).await;
     });
     SearchRequest::Running { request_id, task }
 }
@@ -472,7 +504,7 @@ fn apply_search_completion(
 fn spawn_action(
     app: &mut app::App,
     label: &'static str,
-    action_tx: &tokio::sync::mpsc::UnboundedSender<ActionResult>,
+    action_tx: &tokio::sync::mpsc::Sender<ActionResult>,
     fut: impl Future<Output = anyhow::Result<String>> + Send + 'static,
 ) {
     if app.action_in_flight {
@@ -480,18 +512,33 @@ fn spawn_action(
         return;
     }
     app.action_in_flight = true;
+    app.action_error = None;
+    app.action_summary = Some(format!("{label} in progress"));
     let sender = action_tx.clone();
     tokio::spawn(async move {
         let outcome = fut.await;
-        let _ = sender.send((label, outcome));
+        let _ = sender.send((label, outcome)).await;
     });
 }
 
 fn handle_special_key_actions(
     app: &mut app::App,
     key_code: KeyCode,
-    action_tx: &tokio::sync::mpsc::UnboundedSender<ActionResult>,
+    action_tx: &tokio::sync::mpsc::Sender<ActionResult>,
 ) -> Option<app::ConfirmationAction> {
+    handle_special_key_actions_with(app, key_code, action_tx, app::App::run_security_audit)
+}
+
+fn handle_special_key_actions_with<F, Fut>(
+    app: &mut app::App,
+    key_code: KeyCode,
+    action_tx: &tokio::sync::mpsc::Sender<ActionResult>,
+    run_audit: F,
+) -> Option<app::ConfirmationAction>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<usize>> + Send + 'static,
+{
     if app.pending_confirmation.is_some() {
         match key_code {
             KeyCode::Enter => return app.take_confirmation(),
@@ -512,13 +559,10 @@ fn handle_special_key_actions(
             app.request_confirmation(app::ConfirmationAction::RemoveOrphans);
         }
         KeyCode::Char('a') if app.current_tab == app::Tab::Security => {
-            spawn_action(app, "security audit", action_tx, async {
-                let vulns = app::App::run_security_audit().await?;
-                match vulns {
-                    0 => tracing::info!("No vulnerabilities found!"),
-                    found => tracing::warn!("Found {found} vulnerabilities"),
-                }
-                Ok(String::new())
+            let audit_fut = run_audit();
+            spawn_action(app, "security audit", action_tx, async move {
+                let vulns = audit_fut.await?;
+                Ok(format_security_audit_summary(vulns))
             });
         }
         _ => app.handle_key(key_code),
@@ -532,7 +576,7 @@ async fn run_terminal_action(
     action: app::ConfirmationAction,
 ) -> Result<()> {
     app.action_in_flight = true;
-    if let Err(error) = suspend_terminal(terminal) {
+    if let Err(error) = restore_terminal(terminal) {
         app.action_in_flight = false;
         return Err(error);
     }
@@ -566,11 +610,13 @@ async fn run_terminal_action(
 }
 
 fn report_action_result(app: &mut app::App, result: anyhow::Result<String>, action: &str) {
+    app.action_summary = None;
     match result {
         Ok(summary) => {
             app.action_error = None;
             if !summary.is_empty() {
                 tracing::info!("{action}: {summary}");
+                app.action_summary = Some(format!("{action}: {summary}"));
             }
         }
         Err(e) => {
@@ -683,7 +729,7 @@ mod tests {
             });
         app.search_error = Some("stale error".to_string());
         app.selected_index = 3;
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
         let mut next_search_id = 0;
 
         let mut active_search = Some(dispatch_search(&mut app, "", &sender, &mut next_search_id));
@@ -745,7 +791,7 @@ mod tests {
 
     #[test]
     fn mutation_shortcuts_require_confirmation_before_dispatch() {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
 
         for (key, expected) in [
             (KeyCode::Char('u'), app::ConfirmationAction::UpdateSystem),
@@ -771,5 +817,80 @@ mod tests {
         assert!(should_quit(interrupt, false));
         assert!(should_quit(interrupt, true));
         assert!(!should_dispatch_key(update));
+    }
+
+    #[test]
+    fn first_cleanup_error_and_security_audit_summary_cover_branches() {
+        first_cleanup_error([Ok(()), Ok(()), Ok(())]).expect("all ok");
+        let err = first_cleanup_error([
+            Err(io::Error::other("first")),
+            Err(io::Error::other("second")),
+            Ok(()),
+        ])
+        .expect_err("first error must win");
+        assert!(err.to_string().contains("first"));
+
+        assert_eq!(
+            format_security_audit_summary(0),
+            "0 reported vulnerabilities"
+        );
+        assert_eq!(
+            format_security_audit_summary(2),
+            "2 reported vulnerabilities"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_action_and_team_refresh_deliver_results() {
+        async fn no_team_status() -> Option<crate::core::env::team::TeamStatus> {
+            None
+        }
+
+        let mut app = app::App::new_detached();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        spawn_action(&mut app, "audit", &tx, async { Ok("clean".to_string()) });
+        assert!(app.action_in_flight);
+        assert_eq!(app.action_summary.as_deref(), Some("audit in progress"));
+        let (label, outcome) = rx.recv().await.expect("action result");
+        assert_eq!(label, "audit");
+        assert_eq!(outcome.expect("ok outcome"), "clean");
+
+        let (team_tx, mut team_rx) = tokio::sync::mpsc::channel(1);
+        let mut in_flight = false;
+        let mut stale = Instant::now()
+            .checked_sub(Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS))
+            .unwrap_or_else(Instant::now);
+        maybe_dispatch_team_refresh(
+            app::Tab::Dashboard,
+            &mut in_flight,
+            &mut stale,
+            &team_tx,
+            no_team_status,
+        );
+        assert!(!in_flight);
+        maybe_dispatch_team_refresh(
+            app::Tab::Team,
+            &mut in_flight,
+            &mut stale,
+            &team_tx,
+            no_team_status,
+        );
+        assert!(in_flight);
+        assert!(team_rx.recv().await.expect("team refresh").is_none());
+
+        let mut sec_app = app::App::new_detached().with_tab(app::Tab::Security);
+        let (sec_tx, mut sec_rx) = tokio::sync::mpsc::channel(1);
+        assert_eq!(
+            handle_special_key_actions_with(&mut sec_app, KeyCode::Char('a'), &sec_tx, || async {
+                Ok(2)
+            }),
+            None
+        );
+        let (sec_label, sec_outcome) = sec_rx.recv().await.expect("security audit result");
+        assert_eq!(sec_label, "security audit");
+        assert_eq!(
+            sec_outcome.expect("security audit ok"),
+            "2 reported vulnerabilities"
+        );
     }
 }

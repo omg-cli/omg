@@ -6,72 +6,18 @@ description: Checks maintainers complete before publishing a release
 
 # Release readiness checklist
 
-> **Who this page is for:** OMG maintainers and contributors. It documents the release checklist.
-> It is not an everyday user guide. If you are new to OMG, start with
-> [Getting started](./getting-started.md).
+Use this checklist before tagging a release. Match each claim to its tested source, platform and artifact. A successful local build alone cannot establish runtime coverage or byte-for-byte reproducibility.
 
-Use this checklist before tagging a release. A successful build does not establish runtime coverage, reproducibility of every binary byte, or platform parity.
+## Before tagging
 
-## 1) Local Quality Gates
+- Run formatting and the relevant feature-scoped checks for the change. Use the [CI workflow](../.github/workflows/ci.yml) for the platform’s feature set, toolchain prerequisites, compiler flags and test selections. The [Cargo manifest](../Cargo.toml) and [toolchain pin](../rust-toolchain.toml) own the Rust requirement.
+- Inspect the exact main commit’s [release evidence](../scripts/require-release-evidence.py), including coverage and the benchmark gate. Check for regressions in package operations and daemon lifecycle. A Linux backend run establishes Linux coverage; verify WSL separately before making a WSL claim.
+- Check that changes to public behavior or build requirements are reflected in the [README](../README.md) and [contribution guide](../CONTRIBUTING.md). Keep candidate, staged-archive and published-archive results distinguishable.
 
-```bash
-cargo fmt --all -- --check
-cargo check --all-targets --locked
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
-```
+## Before announcing delivery
 
-## 2) Feature-Scoped Validation
+- Confirm the [release workflow](../.github/workflows/release.yml) admitted the expected Linux and Apple Silicon archives and ran staged checks for the APT ABIs. For commands that require the daemon, verify the tested installation includes the matching `omgd`.
+- Confirm the [collector](../scripts/collect-release-artifacts.sh) accepted the required archive set, checksum sidecars and SBOM. Review tag- and workflow-bound attestations and the lockfile check during SBOM generation.
+- Record the actual published-archive smoke results, failures and artifact hashes. Describe only the platforms and artifacts those runs exercised. The release evidence supports artifact verification. Public documentation makes no SLSA-level or compliance-certification claim.
 
-Run feature-scoped checks to match CI behavior and avoid false negatives from mutually exclusive platform stacks.
-
-```bash
-# Portable baseline
-cargo clippy --all-targets --no-default-features --features pgp,license --locked -- -D warnings
-
-# Arch
-cargo clippy --all-targets --no-default-features --features arch,license --locked -- -D warnings
-
-# Debian (requires libapt-pkg-dev)
-cargo clippy --all-targets --no-default-features --features debian --locked -- -D warnings
-
-# Fedora
-cargo clippy --all-targets --no-default-features --features fedora,license --locked -- -D warnings
-
-# macOS
-cargo clippy --all-targets --no-default-features --features macos,license --locked -- -D warnings
-```
-
-## 3) Platform Build Prerequisites
-
-- Debian/Ubuntu (`--features debian`): `libapt-pkg-dev`, `clang`, `cmake`
-- Arch (`--features arch`): `libalpm` toolchain
-- Fedora (`--features fedora`): rpm/sqlite development stack
-- macOS: Xcode Command Line Tools
-
-## 4) CI Expectations
-
-- Quick gate passes (`fmt`, portable `clippy`, `check`, portable tests)
-- Linux matrix passes (Arch, Debian Bookworm and Trixie, Fedora, and the Ubuntu job)
-- Native macOS job passes. Linux jobs exercise the distribution backend, not WSL integration; verify WSL separately before claiming coverage
-- Coverage job completes and uploads merged report
-
-## 5) Ship Criteria
-
-- No new warnings/errors in scoped `clippy` runs
-- No regressions in critical tests (`e2e_package_operations`, daemon cache/lifecycle)
-- README and CONTRIBUTING reflect current Rust requirement (1.95.0+)
-- All six release archives build successfully: Arch, Debian Bookworm, Debian
-  Trixie, Ubuntu, Fedora, and Apple Silicon macOS.
-- APT 6 and APT 7 staged smoke passes before publication. The selected
-  published-archive smoke cases also pass; retain artifact hashes and failures.
-- Daemon-dependent commands have a matching `omgd` binary in the tested installation
-- Archive checksums and tag/workflow-bound attestations verify
-- Generated release SBOM is present and the generation step leaves `Cargo.lock` unchanged
-- Public docs distinguish local candidate evidence from published-artifact results and make no SLSA-level or compliance-certification claim
-
-## Where to go next
-
-- [Release operations](./release-operations.md) covers publication and R2 recovery.
-- [QA loop](./qa-loop.md) explains how failed cases become issues.
-- [QEMU local guide](./qemu-local.md) describes guest evidence and its limits.
+[Release operations](./release-operations.md) covers publication and R2 recovery. The [QA loop](./qa-loop.md) explains how failures are reported, and the [local QEMU guide](./qemu-local.md) describes guest evidence.

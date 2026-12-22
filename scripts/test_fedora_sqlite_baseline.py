@@ -1,6 +1,5 @@
 import copy
 import datetime
-import hashlib
 import importlib.util
 import io
 import json
@@ -8,7 +7,6 @@ import os
 from pathlib import Path
 import tarfile
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -377,7 +375,8 @@ class BaselineTests(unittest.TestCase):
         from test_ci_gates import job_block
         workflow = (fixtures.ROOT/'.github/workflows/fedora-sqlite.yml').read_text()
         publisher = (fixtures.ROOT/'.github/workflows/fedora-sqlite-publish.yml').read_text()
-        build, publish = job_block(workflow,'build'), job_block(publisher,'publish')
+        job_block(workflow, 'build')
+        publish = job_block(publisher, 'publish')
         self.assertEqual(workflow.count('python3 scripts/fedora-sqlite.py '), 1)
         self.assertNotIn('id-token: write', workflow)
         self.assertNotIn('attestations: write', workflow)

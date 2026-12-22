@@ -1,7 +1,7 @@
 //! Resolved package admission shares one source, policy and terminal decision boundary.
 
 use super::advisory_review::{AdvisoryRiskIdentity, AdvisoryRiskReview};
-use super::policy::SecurityPolicy;
+use super::policy::{SecurityPolicy, combined_license_expression};
 use super::vulnerability::{
     AssessmentUse, PackageAssessment, PackageCoverage, UnknownCoverage, VulnerabilitySource,
     validate_assessment_inventory,
@@ -66,13 +66,18 @@ async fn assess(
             validate_assessment_inventory(&known, &reports)?;
             reports
         }
-        Err(_) => known
-            .iter()
-            .cloned()
-            .map(|package| {
-                PackageAssessment::unknown(package, UnknownCoverage::EvidenceUnavailable)
-            })
-            .collect(),
+        Err(error) => {
+            let safe_error = crate::cli::style::sanitize_terminal_text(&error.to_string());
+            let package_count = known.len();
+            tracing::warn!(error = %safe_error, packages = package_count, "Advisory source failed during package admission; degrading to unknown coverage");
+            known
+                .iter()
+                .cloned()
+                .map(|package| {
+                    PackageAssessment::unknown(package, UnknownCoverage::EvidenceUnavailable)
+                })
+                .collect()
+        }
     };
     let mut known_reports = known_reports.into_iter();
     let mut reports = inventory
@@ -102,6 +107,29 @@ async fn assess(
     Ok(reports)
 }
 
+fn enforce_admission_policy(
+    policy: &SecurityPolicy,
+    assessments: &[PackageAssessment],
+) -> Result<()> {
+    for report in assessments {
+        ensure!(
+            !report.has_malware_rejection(),
+            "Blocked package '{}' due to malware rejection verdict; malware cannot be overridden interactively",
+            crate::cli::style::sanitize_terminal_text(&report.package.name)
+        );
+        let package = &report.package;
+        let license = combined_license_expression(package.licenses.iter().map(String::as_str));
+        policy.check_source(&package.name, &package.origin, license.as_deref())?;
+    }
+    if policy.minimum_grade > crate::core::security::policy::SecurityGrade::Community
+        || (crate::core::security::policy::explicit_policy_exists()
+            && *policy != SecurityPolicy::default())
+    {
+        policy.check_sources_and_findings(assessments)?;
+    }
+    Ok(())
+}
+
 /// Review the proposed inventory and revalidate the evidence after consent.
 pub(crate) async fn review_async(
     inventory: &[SecurityPackage],
@@ -120,6 +148,11 @@ pub(crate) async fn review_async(
         "Package admission context exceeds its bound"
     );
     let (policy, policy_sha256) = policy_identity()?;
+    if policy.advisory_requirement
+        == crate::core::security::policy::AdvisoryRequirement::FreshSnapshot
+    {
+        return Err(crate::core::security::policy::PolicyError::PreparedAdmissionRequired.into());
+    }
     let uid = crate::core::privilege::invoking_uid()?;
     let euid = nix::unistd::geteuid().as_raw();
     let context = serde_json::to_string(&(
@@ -131,15 +164,15 @@ pub(crate) async fn review_async(
         euid,
     ))?;
     let assessments = assess(source, inventory, gaps).await?;
-    for report in &assessments {
-        policy.check_source(&report.package.name, &report.package.origin, None)?;
-    }
+    enforce_admission_policy(&policy, &assessments)?;
     let risk = AdvisoryRiskReview::new_with_unknown(&assessments, &context)?;
     if let Some(risk) = &risk {
         let mut details = risk.details().to_owned();
         for gap in gaps {
             details.push_str("\nCoverage gap: ");
-            details.push_str(&serde_json::to_string(gap)?);
+            details.push_str(&crate::cli::style::sanitize_terminal_text(
+                &serde_json::to_string(gap)?,
+            ));
         }
         details.push_str("\nAdvisory information: https://www.cve.org/\nMissing or partial evidence does not establish that these packages are safe.");
         ensure!(
@@ -218,7 +251,7 @@ impl PackageReview {
     }
 
     pub(crate) async fn verify_async(&self, source: &dyn VulnerabilitySource) -> Result<()> {
-        let (_, policy) = policy_identity()?;
+        let (policy_obj, policy) = policy_identity()?;
         ensure!(
             policy == self.policy_sha256
                 && crate::core::privilege::invoking_uid()? == self.uid
@@ -226,6 +259,7 @@ impl PackageReview {
             "Package admission policy or invoking principal changed"
         );
         let current = assess(source, &self.inventory, &self.gaps).await?;
+        enforce_admission_policy(&policy_obj, &current)?;
         let risk = AdvisoryRiskReview::new_with_unknown(&current, &self.context)?;
         ensure!(
             risk.as_ref().map(AdvisoryRiskReview::id) == self.review_id.as_deref(),
@@ -264,6 +298,7 @@ mod tests {
     const UNAVAILABLE: usize = 2;
     const MISMATCH: usize = 3;
     const PANIC: usize = 4;
+    const MALWARE: usize = 5;
     const TEST: &str = "core::security::package_review::tests::shared_package_admission_preserves_evidence_and_requires_exact_consent";
 
     struct FixtureSource {
@@ -330,7 +365,19 @@ mod tests {
                                     ecosystem: "npm".into(),
                                 },
                             },
-                            findings: if state == KNOWN {
+                            findings: if state == MALWARE {
+                                vec![Vulnerability {
+                                    applicability: FindingApplicability::Applicable,
+                                    id: "MAL-2026-9999".into(),
+                                    summary: "[MALWARE] Controlled malware fixture".into(),
+                                    score: None,
+                                    advisory_severity: Some(
+                                        crate::core::security::scan::AdvisorySeverity::Critical,
+                                    ),
+                                    native_advisory: None,
+                                    affected_installed: Vec::new(),
+                                }]
+                            } else if state == KNOWN {
                                 vec![Vulnerability {
                                     applicability: FindingApplicability::Applicable,
                                     id: "CVE-2021-23337".into(),
@@ -412,6 +459,12 @@ mod tests {
         assert_eq!(partial[1].findings[0].id, "CVE-2021-23337");
         assert_eq!(partial[3].findings[0].id, "CVE-2021-23337");
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        let unavailable = FixtureSource::new(UNAVAILABLE);
+        let degraded = assess(&unavailable, &[subject(SecurityOrigin::NpmRegistry)], &[]).await?;
+        assert_eq!(
+            degraded[0].coverage.unknown_reason(),
+            Some(UnknownCoverage::EvidenceUnavailable)
+        );
         Ok(())
     }
 
@@ -431,6 +484,9 @@ mod tests {
     fn run_isolated_cases() -> Result<()> {
         let executable = std::env::current_exe()?;
         for case in [
+            "fresh-snapshot",
+            "malware-hard-reject",
+            "explicit-policy-blocks-finding",
             "known-no-tty",
             "unavailable-no-tty",
             "gaps-no-tty",
@@ -539,7 +595,9 @@ print('controlling-PTY case passed:', kind)
         std::fs::write(&policy_path, toml::to_string(&SecurityPolicy::default())?)?;
         crate::core::privilege::set_yes_flag(true);
         let unknown = matches!(case.as_str(), "unknown-no-source" | "unknown-accept");
-        let state = if case.starts_with("known-") {
+        let state = if case == "malware-hard-reject" {
+            MALWARE
+        } else if case.starts_with("known-") || case == "explicit-policy-blocks-finding" {
             KNOWN
         } else if case == "unavailable-no-tty" {
             UNAVAILABLE
@@ -571,6 +629,67 @@ print('controlling-PTY case passed:', kind)
         };
         let marker = root.join("mutation-started");
         let context = "exact controlled archive SHA256 and requested install";
+        if case == "fresh-snapshot" {
+            let policy = SecurityPolicy {
+                advisory_requirement:
+                    crate::core::security::policy::AdvisoryRequirement::FreshSnapshot,
+                ..SecurityPolicy::default()
+            };
+            std::fs::write(&policy_path, toml::to_string(&policy)?)?;
+            let error = review_async(&inventory, context, &gaps, &source)
+                .await
+                .err()
+                .expect("FreshSnapshot must refuse generic package admission");
+            let policy_err = error
+                .downcast_ref::<crate::core::security::policy::PolicyError>()
+                .expect("expected PolicyError");
+            assert_eq!(
+                std::mem::discriminant(policy_err),
+                std::mem::discriminant(
+                    &crate::core::security::policy::PolicyError::PreparedAdmissionRequired
+                )
+            );
+            assert!(!marker.exists());
+            assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+            return Ok(());
+        }
+        if case == "malware-hard-reject" {
+            let error = review_async(&inventory, context, &gaps, &source)
+                .await
+                .err()
+                .expect("malware verdict must hard-reject before interactive review");
+            assert!(
+                error.to_string().contains("malware rejection verdict"),
+                "unexpected error: {error:#}"
+            );
+            assert!(!marker.exists());
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+            return Ok(());
+        }
+        if case == "explicit-policy-blocks-finding" {
+            let policy = SecurityPolicy {
+                advisory_requirement: crate::core::security::policy::AdvisoryRequirement::Review,
+                ..SecurityPolicy::default()
+            };
+            std::fs::write(&policy_path, toml::to_string(&policy)?)?;
+            let error = review_async(&inventory, context, &gaps, &source)
+                .await
+                .err()
+                .expect("explicit policy must enforce minimum_grade before interactive review");
+            let policy_err = error
+                .downcast_ref::<crate::core::security::policy::PolicyError>()
+                .expect("expected PolicyError");
+            assert!(policy_err.to_string().contains("RISK (Vulnerabilities)"));
+            assert!(!marker.exists());
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+            return Ok(());
+        }
+        if case == "clean" {
+            let mut policy = SecurityPolicy::default();
+            policy.allowed_licenses.push("MIT".into());
+            std::fs::write(&policy_path, toml::to_string(&policy)?)?;
+            inventory[0].licenses.push("MIT".into());
+        }
         let reviewed = if matches!(case.as_str(), "clean-sync" | "initial-worker-panic") {
             review(&inventory, context, &gaps, &source)
         } else {

@@ -6,12 +6,8 @@ use std::time::Duration;
 use crate::cli::{style, ui};
 #[cfg(unix)]
 use crate::core::client::SyncDaemonClient;
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-use crate::core::env::distro::is_debian_like;
 #[cfg(unix)]
 use crate::daemon::protocol::WirePackageSource;
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-use crate::package_managers::VersionDisplay;
 use crate::package_managers::get_package_manager;
 
 #[cfg(feature = "arch")]
@@ -64,17 +60,23 @@ impl DnfInfoSource {
 }
 
 fn validate_info_selector(package: &str) -> Result<()> {
+    let backend = crate::package_managers::resolve_backend()?;
     #[cfg(feature = "fedora")]
-    if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Fedora {
+    if backend == crate::package_managers::Backend::Fedora {
         return crate::package_managers::DnfPackageManager::validate_query_selector(package);
     }
+    #[cfg(any(feature = "debian", feature = "debian-pure"))]
+    if backend == crate::package_managers::Backend::Debian {
+        return crate::core::security::validation::validate_debian_package_selector(package)
+            .map_err(Into::into);
+    }
+    let _ = backend;
     crate::core::security::validate_package_name(package).map_err(Into::into)
 }
 
 /// Show package information (Synchronous fast-path)
 pub fn info_sync(package: &str) -> Result<bool> {
     let backend = crate::package_managers::resolve_backend()?;
-    // SECURITY: Validate package name
     if let Err(e) = validate_info_selector(package) {
         anyhow::bail!("Invalid package name: {e}");
     }
@@ -88,35 +90,21 @@ pub fn info_sync(package: &str) -> Result<bool> {
         return Ok(false);
     }
 
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if is_debian_like() {
-        if crate::core::paths::test_mode() {
-            return display_debian_fixture_info(package);
+    #[cfg(feature = "debian")]
+    if backend == crate::package_managers::Backend::Debian {
+        if let Some(info) = crate::package_managers::apt_get_sync_pkg_info(package)? {
+            display_package_info(&info);
+            return Ok(true);
         }
-        #[cfg(feature = "debian")]
-        {
-            if let Some(info) = crate::package_managers::apt_get_sync_pkg_info(package)? {
-                display_package_info(&info);
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        #[cfg(all(not(feature = "debian"), feature = "debian-pure"))]
-        {
-            return display_debian_fixture_info(package);
-        }
+        return Ok(false);
     }
 
-    // Try daemon first (ULTRA FAST - <1ms)
     #[cfg(unix)]
     if let Ok(mut client) = SyncDaemonClient::acquire_with_timeout(DAEMON_INFO_TIMEOUT)
         && let Ok(info) = client.info(package)
     {
         display_detailed_info(&info, backend)?;
-
-        // Track usage
         crate::core::usage::track_info();
-
         return Ok(true);
     }
 
@@ -130,35 +118,12 @@ pub fn info_sync(package: &str) -> Result<bool> {
             {
                 // display_pkg_info already renders the Source row.
                 crate::package_managers::display_pkg_info(&info);
-
-                // Track usage
                 crate::core::usage::track_info();
-
                 return Ok(true);
             }
         }
     }
 
-    Ok(false)
-}
-
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn display_debian_fixture_info(package: &str) -> Result<bool> {
-    if let Some(pkg) = crate::package_managers::debian_db::get_info_fast(package)? {
-        let version = pkg.version.version_string();
-        let source = format!("Official repository ({})", style::info("apt"));
-        ui::print_package_info(
-            &ui::InfoCore {
-                name: &pkg.name,
-                version: &version,
-                source: &source,
-                installed: pkg.installed,
-                description: &pkg.description,
-            },
-            &ui::InfoExtras::none(),
-        );
-        return Ok(true);
-    }
     Ok(false)
 }
 
@@ -185,8 +150,11 @@ fn daemon_info_source_label(
 ) -> String {
     if backend == crate::package_managers::Backend::Fedora {
         DnfInfoSource::from_daemon_repo(&info.repo).label().into()
-    } else if info.source == WirePackageSource::Official {
-        format!("Official repository ({})", style::info(&info.repo))
+    } else if info.source != WirePackageSource::Aur {
+        format!(
+            "Official repository ({})",
+            style::info(&style::sanitize_terminal_text(&info.repo))
+        )
     } else {
         style::warning("AUR (Arch User Repository)")
     }
@@ -199,11 +167,8 @@ fn display_detailed_info(
 ) -> Result<()> {
     let selector = daemon_installation_selector(backend, info);
     let source_label = daemon_info_source_label(info, backend);
-    #[cfg(not(target_os = "macos"))]
     let installed = crate::package_managers::is_installed_fast(&selector)
         .context("Failed to query local package installation state")?;
-    #[cfg(target_os = "macos")]
-    let installed = crate::package_managers::is_installed_fast(&selector).unwrap_or(false);
     ui::print_package_info(
         &ui::InfoCore {
             name: &info.name,
@@ -304,7 +269,26 @@ async fn info_text(package: &str, sync_missed: bool) -> Result<()> {
     .await
 }
 
+#[cfg(feature = "arch")]
+fn aur_package_installed_with(name: &str, lookup: Result<bool>) -> Result<bool> {
+    lookup.with_context(|| format!("Failed to query local installation state for {name}"))
+}
+
+#[cfg(feature = "arch")]
+fn aur_package_installed(name: &str) -> Result<bool> {
+    aur_package_installed_with(name, crate::package_managers::is_installed_fast(name))
+}
+
 async fn info_json(package: &str) -> Result<()> {
+    info_json_at(
+        package,
+        #[cfg(feature = "arch")]
+        AUR_RPC_URL,
+    )
+    .await
+}
+
+async fn info_json_at(package: &str, #[cfg(feature = "arch")] aur_rpc: &str) -> Result<()> {
     let backend = crate::package_managers::resolve_backend()?;
     if backend == crate::package_managers::Backend::Mock {
         let pm = get_package_manager()?;
@@ -339,24 +323,12 @@ async fn info_json(package: &str) -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if is_debian_like() {
-        #[cfg(feature = "debian")]
-        let (name, version, description, installed) = if crate::core::paths::test_mode() {
-            let pkg = crate::package_managers::debian_db::get_info_fast(package)?
-                .with_context(|| format!("Package '{package}' not found"))?;
-            (pkg.name, pkg.version, pkg.description, pkg.installed)
-        } else {
-            let info = crate::package_managers::apt_get_sync_pkg_info(package)?
-                .with_context(|| format!("Package '{package}' not found"))?;
-            (info.name, info.version, info.description, info.installed)
-        };
-        #[cfg(all(not(feature = "debian"), feature = "debian-pure"))]
-        let (name, version, description, installed) = {
-            let pkg = crate::package_managers::debian_db::get_info_fast(package)?
-                .with_context(|| format!("Package '{package}' not found"))?;
-            (pkg.name, pkg.version, pkg.description, pkg.installed)
-        };
+    #[cfg(feature = "debian")]
+    if backend == crate::package_managers::Backend::Debian {
+        let info = crate::package_managers::apt_get_sync_pkg_info(package)?
+            .with_context(|| format!("Package '{package}' not found"))?;
+        let (name, version, description, installed) =
+            (info.name, info.version, info.description, info.installed);
         let json_obj = serde_json::json!({
             "name": name,
             "version": version,
@@ -397,6 +369,43 @@ async fn info_json(package: &str) -> Result<()> {
             );
             return Ok(());
         }
+
+        // Fall back to AUR in JSON mode just like text mode when the daemon is
+        // unavailable and the package is not in official Arch repositories.
+        #[cfg(feature = "arch")]
+        {
+            let details =
+                tokio::time::timeout(AUR_INFO_TIMEOUT, info_detailed_at(aur_rpc, package))
+                    .await
+                    .with_context(|| format!("Timed out looking up {package} on the AUR"))?
+                    .with_context(|| format!("Failed to look up {package} on the AUR"))?;
+            if let Some(pkg) = details {
+                let installed = aur_package_installed(&pkg.name)?;
+                let json_obj = serde_json::json!({
+                    "name": pkg.name,
+                    "version": pkg.version,
+                    "description": pkg.description.unwrap_or_default(),
+                    "url": "",
+                    "size": 0u64,
+                    "download_size": 0u64,
+                    "repo": "aur",
+                    "depends": Vec::<String>::new(),
+                    "licenses": Vec::<String>::new(),
+                    "source": "aur",
+                    "maintainer": pkg.maintainer,
+                    "votes": pkg.num_votes,
+                    "popularity": pkg.popularity,
+                    "out_of_date": pkg.out_of_date.is_some(),
+                    "installed": installed,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json_obj)
+                        .context("Failed to serialize package info as JSON")?
+                );
+                return Ok(());
+            }
+        }
     }
 
     #[cfg(any(feature = "fedora", feature = "macos", target_os = "macos"))]
@@ -414,7 +423,8 @@ async fn info_fallback(
     sync_missed: bool,
     #[cfg(feature = "arch")] aur_rpc: &str,
 ) -> Result<()> {
-    if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Mock {
+    let backend = crate::package_managers::resolve_backend()?;
+    if backend == crate::package_managers::Backend::Mock {
         let pm = get_package_manager()?;
         let info = manager_info(pm.as_ref(), package)
             .await?
@@ -428,13 +438,13 @@ async fn info_fallback(
     }
 
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if is_debian_like() {
+    if backend == crate::package_managers::Backend::Debian {
         anyhow::bail!("Package '{package}' not found. Try: omg search {package}");
     }
 
     #[cfg(any(feature = "fedora", feature = "macos", target_os = "macos"))]
     if matches!(
-        crate::package_managers::resolve_backend()?,
+        backend,
         crate::package_managers::Backend::Fedora | crate::package_managers::Backend::MacOS
     ) {
         let pm = get_package_manager()?;
@@ -475,7 +485,7 @@ async fn info_fallback(
         let description = pkg.description.as_deref().unwrap_or_default();
         let maintainer = pkg.maintainer.as_deref().unwrap_or("orphan");
         let source = style::warning("AUR (Arch User Repository)");
-        let installed = crate::package_managers::is_installed_fast(&pkg.name).unwrap_or(false);
+        let installed = aur_package_installed(&pkg.name)?;
         ui::print_package_info(
             &ui::InfoCore {
                 name: &pkg.name,
@@ -566,6 +576,95 @@ mod tests {
     use super::info_with_json;
     #[cfg(unix)]
     use crate::daemon::protocol::{DetailedPackageInfo, WirePackageSource};
+
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial_test::serial]
+    fn info_json_aur_fallback_serializes_metadata_and_propagates_local_db_errors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let catalog = tempfile::tempdir().expect("catalog tempdir");
+        let root = catalog.path().join("root");
+        let db = catalog.path().join("db");
+        let conf = catalog.path().join("pacman.conf");
+        std::fs::create_dir(&root).expect("root dir");
+        std::fs::create_dir_all(db.join("local")).expect("local db dir");
+        std::fs::create_dir(db.join("sync")).expect("sync db dir");
+        std::fs::write(db.join("local/ALPM_DB_VERSION"), "9\n").expect("db version");
+        std::fs::write(
+            &conf,
+            format!(
+                "[options]\nRootDir = {}\nDBPath = {}\n",
+                root.display(),
+                db.display()
+            ),
+        )
+        .expect("pacman.conf");
+
+        let hit_body = r#"{"type":"multiinfo","results":[{"Name":"aur-demo","Version":"2-1","Description":"Fixture","Maintainer":"fixture","NumVotes":1,"Popularity":0.1,"OutOfDate":null,"FirstSubmitted":1,"LastModified":2}]}"#;
+        let miss_body = r#"{"type":"multiinfo","results":[]}"#;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        assert!(super::aur_package_installed_with("aur-demo", Ok(true)).expect("ok state"));
+        assert!(
+            super::aur_package_installed_with("aur-demo", Err(anyhow::anyhow!("db error")))
+                .is_err()
+        );
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_TEST_DISTRO", None),
+                ("OMG_PACMAN_CONF", Some(conf.to_str().expect("conf"))),
+                (
+                    "OMG_PACMAN_LOCAL_DIR",
+                    Some(db.join("local").to_str().expect("local")),
+                ),
+                (
+                    "OMG_CONFIG_DIR",
+                    Some(catalog.path().to_str().expect("cfg")),
+                ),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+            ],
+            || {
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+                rt.block_on(async {
+                    let server = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind mock aur");
+                    let endpoint = format!("http://{}/rpc", server.local_addr().expect("addr"));
+                    let reply = tokio::spawn(async move {
+                        for body in [hit_body, miss_body] {
+                            let (mut stream, _) = server.accept().await.expect("accept");
+                            let mut request = String::new();
+                            BufReader::new(&mut stream)
+                                .read_line(&mut request)
+                                .await
+                                .expect("read req");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            stream.write_all(resp.as_bytes()).await.expect("write resp");
+                        }
+                    });
+                    super::info_json_at("aur-demo", &endpoint)
+                        .await
+                        .expect("AUR JSON fallback succeeds");
+                    assert!(
+                        super::info_json_at("missing-aur-demo", &endpoint)
+                            .await
+                            .is_err()
+                    );
+                    reply.await.expect("server join");
+                });
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+            },
+        );
+    }
 
     #[cfg(feature = "arch")]
     #[test]
@@ -687,11 +786,22 @@ mod tests {
                 label
             );
         }
+        info.source = WirePackageSource::Apt;
+        info.repo = "apt".into();
+        assert!(
+            super::daemon_info_source_label(&info, Backend::Debian).contains("Official repository")
+        );
         info.source = WirePackageSource::Aur;
         assert!(
             super::daemon_info_source_label(&info, Backend::Arch)
                 .contains("AUR (Arch User Repository)")
         );
+        info.source = WirePackageSource::Official;
+        info.repo = "core\x1b]52;c;secret\x07\nforged".into();
+        let sanitized = super::daemon_info_source_label(&info, Backend::Arch);
+        assert!(!sanitized.contains("\x1b]"));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\n'));
     }
 
     #[cfg(unix)]

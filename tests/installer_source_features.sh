@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 task_dir=$(mktemp -d "${TMPDIR:-/tmp}/installer-source.XXXXXX")
 trap 'rm -rf "$task_dir"' EXIT
 
-for scenario in ubuntu22-x86 ubuntu22-arm ubuntu24-x86 ubuntu24-arm debian arch arch-missing-libarchive fedora macos ubuntu-retry ubuntu-rename-directory ubuntu-missing-binary ubuntu-rustc-failure ubuntu-configured-success; do
+for scenario in ubuntu22-x86 ubuntu22-arm ubuntu24-x86 ubuntu24-arm debian arch arch-missing-libarchive fedora macos ubuntu-retry ubuntu-rename-directory ubuntu-missing-binary ubuntu-missing-daemon ubuntu-daemon-failure ubuntu-rustc-failure ubuntu-configured-success; do
   fixture="$task_dir/$scenario"
   mkdir -p "$fixture/source" "$fixture/tools" "$fixture/home"
   distro=ubuntu
@@ -59,6 +59,7 @@ fi
 mkdir -p "$CARGO_TARGET_DIR/$FIXTURE_TARGET/release"
 for binary in omg omgd; do
   if [[ "$FIXTURE_SCENARIO" == ubuntu-missing-binary && "$binary" == omg ]]; then continue; fi
+  if [[ "$FIXTURE_SCENARIO" == ubuntu-missing-daemon && "$binary" == omgd ]]; then continue; fi
   printf '#!/bin/sh\nprintf "fixture binary\\n"\n' > "$CARGO_TARGET_DIR/$FIXTURE_TARGET/release/$binary"
   chmod +x "$CARGO_TARGET_DIR/$FIXTURE_TARGET/release/$binary"
 done
@@ -77,6 +78,10 @@ EOF
   cat > "$fixture/tools/mv" <<'EOF'
 #!/usr/bin/env bash
 [[ $# == 3 && "$1" == -fT ]] || exit 2
+if [[ "$FIXTURE_SCENARIO" == ubuntu-daemon-failure && "$3" == "$FIXTURE/bin/omgd" ]]; then
+  echo 'Fixture daemon replacement failed' >&2
+  exit 1
+fi
 if [[ "$FIXTURE_RENAME_DIRECTORY" == 1 ]]; then mkdir -p "$3"; fi
 exec /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "Fixture rename failed: $!\n"' -- "$2" "$3"
 EOF
@@ -99,6 +104,11 @@ EOF
       cp "$fixture/home/.bashrc" "$fixture/original-bashrc"
       ;;
   esac
+  if [[ "$scenario" == ubuntu-daemon-failure ]]; then
+    mkdir -p "$fixture/bin"
+    printf 'original CLI\n' > "$fixture/bin/omg"
+    printf 'original daemon\n' > "$fixture/bin/omgd"
+  fi
   status=0
   env -u BASH_ENV -u ENV -u OMG_UNINSTALL \
     HOME="$fixture/home" SHELL="$fixture_shell" TERM= \
@@ -121,14 +131,21 @@ EOF
   [[ "$retry" == 0 ]] || expected_status=1
   [[ "$missing_libarchive" == 0 ]] || expected_status=1
   [[ "$rename_directory" == 0 ]] || expected_status=1
-  case "$scenario" in ubuntu-missing-binary | ubuntu-rustc-failure) expected_status=1 ;; esac
+  case "$scenario" in ubuntu-missing-binary | ubuntu-missing-daemon | ubuntu-daemon-failure | ubuntu-rustc-failure) expected_status=1 ;; esac
   if [[ "$status" != "$expected_status" ]]; then
     cat "$fixture/output" >&2
     printf '%s: expected exit %s, got %s\n' "$scenario" "$expected_status" "$status" >&2
     exit 1
   fi
+  if [[ "$expected_status" != 0 ]]; then
+    if grep -Fq 'Installation Complete!' "$fixture/output"; then
+      printf '%s: installer reported success after failure\n' "$scenario" >&2
+      exit 1
+    else
+      [[ $? == 1 ]]
+    fi
+  fi
   if [[ "$scenario" == ubuntu-missing-binary || "$scenario" == ubuntu-rustc-failure ]]; then
-    ! grep -Fq 'Installation Complete!' "$fixture/output"
     [[ ! -e "$fixture/config" && ! -e "$fixture/data" && ! -e "$fixture/bin/omg" ]]
     cmp "$fixture/original-bashrc" "$fixture/home/.bashrc"
     [[ ! -e "$fixture/home/.bashrc.omg-backup" ]]
@@ -137,7 +154,7 @@ EOF
       printf '%s: host lookup failure refused before build or configuration\n' "$scenario"
       continue
     fi
-    grep -Fq 'binary missing from install source' "$fixture/output"
+    grep -Fq 'incomplete binary pair' "$fixture/output"
   fi
   if [[ "$missing_libarchive" == 1 ]]; then
     grep -Fq 'Missing dependencies: libarchive' "$fixture/output"
@@ -165,6 +182,14 @@ EOF
   fi
   if [[ "$scenario" == ubuntu-missing-binary ]]; then
     [[ -x "$fixture/target/$target/release/omgd" && ! -e "$fixture/bin/omgd" ]]
+  elif [[ "$scenario" == ubuntu-missing-daemon ]]; then
+    grep -Fq 'incomplete binary pair' "$fixture/output"
+    [[ -x "$fixture/target/$target/release/omg" && ! -e "$fixture/bin/omg" && ! -e "$fixture/bin/omgd" ]]
+    [[ ! -e "$fixture/config" && ! -e "$fixture/data" ]]
+  elif [[ "$scenario" == ubuntu-daemon-failure ]]; then
+    grep -Fq 'Fixture daemon replacement failed' "$fixture/output"
+    [[ $(cat "$fixture/bin/omg") == 'original CLI' && $(cat "$fixture/bin/omgd") == 'original daemon' ]]
+    [[ ! -e "$fixture/config" && ! -e "$fixture/data" ]]
   elif [[ "$rename_directory" == 1 ]]; then
     grep -Fq 'Fixture rename failed:' "$fixture/output"
     [[ -d "$fixture/bin/omg" && ! -e "$fixture/bin/omg/omg" && ! -e "$fixture/bin/omgd" ]]

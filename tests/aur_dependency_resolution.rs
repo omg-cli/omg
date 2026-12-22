@@ -1,13 +1,11 @@
 //! AUR dependency-graph and build-wave planning contracts.
 //!
-//! Run real AUR scenarios with both `OMG_RUN_SYSTEM_TESTS=1` and
-//! `OMG_RUN_NETWORK_TESTS=1`.
+//! Run the ignored install only on a disposable Arch guest with
+//! `OMG_RUN_SYSTEM_TESTS=1`, `OMG_RUN_NETWORK_TESTS=1` and
+//! `OMG_RUN_DESTRUCTIVE_TESTS=1`. Discard the guest after the test.
 
 #![cfg(all(feature = "arch", target_os = "linux"))]
 
-pub mod common;
-
-use common::*;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
@@ -147,7 +145,7 @@ fn test_toposort_parallel_independent() {
 
     // All should be in same level since independent
     assert_eq!(levels.len(), 1);
-    assert_eq!(levels[0].len(), 3);
+    assert_eq!(levels[0], ["pkg1", "pkg2", "pkg3"]);
 
     println!("✓ Independent packages in same level");
 }
@@ -213,14 +211,13 @@ fn test_toposort_complex_graph() {
 
     let levels = ParallelBuilder::topological_levels(&graph).unwrap();
 
-    // Verify correct ordering
+    assert_eq!(levels.len(), 6);
     assert_eq!(levels[0], vec!["a"]);
     assert_eq!(levels[1], vec!["b"]);
     assert_eq!(levels[2], vec!["c"]);
-    // d and e can be parallel
-    assert_eq!(levels[3].len(), 2);
-    // f and g in different levels or same depending on completion
-    assert!(levels.len() >= 5);
+    assert_eq!(levels[3], ["d", "e"]);
+    assert_eq!(levels[4], ["f", "g"]);
+    assert_eq!(levels[5], ["h"]);
 
     println!("✓ Complex graph sorted correctly");
 }
@@ -347,8 +344,8 @@ fn test_parallel_minimum_parallelism() {
 
     // Should be 5 levels (one for each package)
     assert_eq!(levels.len(), 5);
-    for level in &levels {
-        assert_eq!(level.len(), 1); // Only one package per level
+    for (i, level) in levels.iter().enumerate() {
+        assert_eq!(level, &[format!("pkg-{i}")]);
     }
 
     println!("✓ Sequential build for linear dependencies");
@@ -383,9 +380,9 @@ fn test_parallel_mixed_parallelism() {
 
     assert_eq!(levels.len(), 4);
     assert_eq!(levels[0], vec!["pkg1"]);
-    assert_eq!(levels[1].len(), 2); // pkg2 and pkg3 parallel
+    assert_eq!(levels[1], ["pkg2", "pkg3"]);
     assert_eq!(levels[2], vec!["pkg4"]);
-    assert_eq!(levels[3].len(), 2); // pkg5 and pkg6 parallel
+    assert_eq!(levels[3], ["pkg5", "pkg6"]);
 
     println!("✓ Mixed parallelism optimized correctly");
 }
@@ -395,62 +392,62 @@ fn test_parallel_mixed_parallelism() {
 // ============================================================================
 
 #[test]
+#[ignore = "installs yay-bin and dependencies on a disposable Arch guest"]
 fn test_realworld_aur_helper_dependencies() {
-    require_system_tests!();
-    require_network_tests!();
-    require_arch!();
+    for flag in [
+        "OMG_RUN_SYSTEM_TESTS",
+        "OMG_RUN_NETWORK_TESTS",
+        "OMG_RUN_DESTRUCTIVE_TESTS",
+    ] {
+        assert_eq!(std::env::var(flag).as_deref(), Ok("1"), "set {flag}=1");
+    }
+    assert!(std::path::Path::new("/etc/arch-release").is_file());
 
-    println!("\n=== Test: Real-World AUR Helper Dependencies ===");
-
-    // yay depends on pacman, go (for building from source), etc.
+    // Inspect both fields after a single install. Never uninstall a host
+    // package or delete a user's AUR cache to manufacture a clean fixture.
     let package = "yay-bin";
-
-    cleanup_package(package);
-
-    let result = run_omg(&["install", package]);
-    result.assert_success();
-
-    // Verify all dependencies were resolved
-    let info = Command::new("pacman")
-        .args(["-Qi", package])
+    let installed = Command::new("pacman")
+        .arg("-Qq")
         .output()
-        .expect("Failed to query package");
-
-    let output = String::from_utf8_lossy(&info.stdout);
-    assert!(output.contains("Depends On"));
-
-    println!("✓ Real-world dependencies resolved");
-}
-
-#[test]
-fn test_realworld_optional_dependencies_metadata() {
-    require_system_tests!();
-    require_network_tests!();
-    require_arch!();
-
-    println!("\n=== Test: Optional Dependencies Handling ===");
-
-    let package = "yay-bin";
-
-    cleanup_package(package);
-
-    let result = run_omg(&["install", package]);
-    result.assert_success();
-
-    // Contract: after installation, pacman's local database exposes the AUR
-    // package's optional-dependency metadata rather than dropping the field.
-    let info = Command::new("pacman")
-        .args(["-Qi", package])
-        .output()
-        .expect("Failed to query package");
-
-    let output = String::from_utf8_lossy(&info.stdout);
+        .expect("query installed packages");
+    assert!(installed.status.success());
     assert!(
-        output.contains("Optional Deps"),
-        "pacman -Qi {package} must list the 'Optional Deps' field:\n{output}"
+        !String::from_utf8_lossy(&installed.stdout)
+            .lines()
+            .any(|name| matches!(name, "yay" | "yay-bin" | "yay-git")),
+        "use a fresh Arch guest without yay"
     );
 
-    println!("✓ Optional dependencies metadata present");
+    let result = Command::new(env!("CARGO_BIN_EXE_omg"))
+        .env_remove("OMG_TEST_MODE")
+        .env_remove("OMG_TEST_DISTRO")
+        .env("OMG_DISABLE_DAEMON", "1")
+        .args(["install", "-y", package])
+        .output()
+        .expect("run real AUR install");
+    assert!(result.status.success(), "{result:?}");
+
+    let info = Command::new("pacman")
+        .env("LC_ALL", "C")
+        .args(["-Qi", package])
+        .output()
+        .expect("query installed package");
+    assert!(info.status.success(), "{info:?}");
+    let output = String::from_utf8_lossy(&info.stdout);
+    let field = |label: &str| {
+        output
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(key, value)| (key.trim() == label).then_some(value.trim()))
+            .unwrap_or_else(|| panic!("missing {label} in {output}"))
+    };
+    assert_eq!(field("Name"), package);
+    assert!(
+        field("Depends On")
+            .split_whitespace()
+            .any(|dep| dep.split(['<', '>', '=']).next() == Some("pacman"))
+    );
+    assert!(!field("Optional Deps").is_empty());
 }
 
 // ============================================================================
@@ -488,38 +485,27 @@ fn test_edge_single_package() {
 fn test_edge_duplicate_dependencies() {
     println!("\n=== Test: Edge Case - Duplicate Dependencies ===");
 
-    let jobs = vec![BuildJob::new(
-        "pkg".to_string(),
-        vec![
-            "dep1".to_string(),
-            "dep1".to_string(),
-            "dep2".to_string(),
-            "dep2".to_string(),
-        ],
-    )];
+    // Only dependencies included in the build are retained by the graph.
+    let jobs = vec![
+        BuildJob::new("dep1".to_string(), vec![]),
+        BuildJob::new("dep2".to_string(), vec![]),
+        BuildJob::new(
+            "pkg".to_string(),
+            vec![
+                "dep1".to_string(),
+                "dep1".to_string(),
+                "dep2".to_string(),
+                "dep2".to_string(),
+            ],
+        ),
+    ];
 
     let graph = ParallelBuilder::build_dependency_graph(&jobs);
 
-    // Should deduplicate
-    assert!(graph.get("pkg").unwrap().len() <= 2);
+    assert_eq!(
+        graph["pkg"],
+        HashSet::from(["dep1".to_string(), "dep2".to_string()])
+    );
 
     println!("✓ Duplicate dependencies handled");
-}
-
-// ============================================================================
-// HELPER FUNCTIONS
-// ============================================================================
-
-fn cleanup_package(package: &str) {
-    use std::fs;
-
-    let cache_dir = omg_lib::core::paths::cache_dir().join("aur").join(package);
-
-    if cache_dir.exists() {
-        fs::remove_dir_all(&cache_dir).expect("Failed to clear the AUR package cache");
-    }
-
-    let _ = Command::new("sudo")
-        .args(["pacman", "-Rns", "--noconfirm", package])
-        .output();
 }

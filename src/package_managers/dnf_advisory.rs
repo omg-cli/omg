@@ -1,5 +1,5 @@
 //! DNF owns RPM version applicability; detailed collections are not installed inventory.
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -106,8 +106,9 @@ pub(super) struct AdvisoryReference {
 
 pub(super) type AdvisoryRows = Vec<(ApplicableAdvisory, AdvisoryDetails)>;
 
-/// Split only the structural NEVRA fields; DNF performs RPM ordering.
-pub(super) fn package_identity(nevra: &str) -> Result<(&str, &str)> {
+/// Split a NEVRA string into `(name, evr, architecture)`.
+/// RPM version ordering itself is performed by DNF / `rpm_version`.
+pub(super) fn split_nevra(nevra: &str) -> Result<(&str, &str, &str)> {
     ensure!(
         !nevra.chars().any(|c| c.is_whitespace() || c.is_control()),
         "Invalid advisory NEVRA whitespace"
@@ -131,12 +132,36 @@ pub(super) fn package_identity(nevra: &str) -> Result<(&str, &str)> {
         ensure!(
             !epoch.is_empty()
                 && epoch.bytes().all(|c| c.is_ascii_digit())
+                && epoch.parse::<u32>().is_ok()
                 && !version.is_empty()
                 && !version.contains(':'),
             "Invalid advisory NEVRA epoch"
         );
     }
+    let evr = &nvr[name.len() + 1..];
+    Ok((name, evr, architecture))
+}
+
+/// Split only the structural NEVRA fields; DNF performs RPM ordering.
+pub(super) fn package_identity(nevra: &str) -> Result<(&str, &str)> {
+    let (name, _, architecture) = split_nevra(nevra)?;
     Ok((name, architecture))
+}
+
+fn sort_findings(findings: &mut [crate::core::security::scan::Vulnerability]) {
+    findings.sort_unstable_by(|left, right| {
+        left.id.cmp(&right.id).then_with(|| {
+            left.native_advisory
+                .as_ref()
+                .map(|native| native.advisory_nevra.as_str())
+                .cmp(
+                    &right
+                        .native_advisory
+                        .as_ref()
+                        .map(|native| native.advisory_nevra.as_str()),
+                )
+        })
+    });
 }
 
 pub(super) fn audit_result(
@@ -186,7 +211,7 @@ pub(super) fn audit_result(
         packages.entry(name).or_default().push(finding);
     }
     for findings in packages.values_mut() {
-        findings.sort_by(|left, right| left.id.cmp(&right.id));
+        sort_findings(findings);
     }
     Ok(SecurityAuditResult {
         coverage: crate::core::security::scan::AuditCoverage::Unreported,
@@ -209,6 +234,19 @@ pub(super) fn add_architecture_findings(
         .collect();
     for (name, findings) in supplemental.vulnerabilities {
         let existing = groups.entry(name).or_default();
+        let mut covered: HashSet<(String, String, String, Option<String>)> = existing
+            .iter()
+            .flat_map(|previous| {
+                previous.affected_installed.iter().map(move |identity| {
+                    (
+                        previous.id.clone(),
+                        identity.name.clone(),
+                        identity.version.clone(),
+                        identity.architecture.clone(),
+                    )
+                })
+            })
+            .collect();
         for mut finding in findings {
             let fixed = &finding
                 .native_advisory
@@ -220,9 +258,12 @@ pub(super) fn add_architecture_findings(
                 .into_iter()
                 .flatten()
                 .filter(|identity| {
-                    !existing.iter().any(|previous| {
-                        previous.id == finding.id && previous.affected_installed.contains(identity)
-                    })
+                    covered.insert((
+                        finding.id.clone(),
+                        identity.name.clone(),
+                        identity.version.clone(),
+                        identity.architecture.clone(),
+                    ))
                 })
                 .cloned()
                 .collect();
@@ -234,7 +275,7 @@ pub(super) fn add_architecture_findings(
             result.high_severity += usize::from(finding.meets_minimum(MinimumSeverity::High));
             existing.push(finding);
         }
-        existing.sort_by(|left, right| left.id.cmp(&right.id));
+        sort_findings(existing);
     }
     result.vulnerabilities = groups
         .into_iter()
@@ -278,10 +319,12 @@ fn join_rows(rows: Vec<ApplicableAdvisory>, metadata: Vec<&RawValue>) -> Result<
             Entry::Occupied(entry) => {
                 // DNF can emit the same record from multiple mirror IDs.
                 // Compare the full row, including fields unused by the report.
-                ensure!(
-                    entry.get().0.get() == raw.get(),
-                    "Conflicting DNF advisory metadata"
-                );
+                let previous = entry.get().0.get();
+                if previous != raw.get() {
+                    let previous: serde_json::Value = serde_json::from_str(previous)?;
+                    let current: serde_json::Value = serde_json::from_str(raw.get())?;
+                    ensure!(previous == current, "Conflicting DNF advisory metadata");
+                }
             }
         }
     }
@@ -525,6 +568,10 @@ mod tests {
             package_identity("pkg-0:1.0~rc1-3.fc44.noarch").unwrap(),
             ("pkg", "noarch")
         );
+        assert_eq!(
+            package_identity("pkg-4294967295:1.0-1.fc44.noarch").unwrap(),
+            ("pkg", "noarch")
+        );
         for invalid in [
             "pkg",
             "pkg-1-2",
@@ -533,6 +580,7 @@ mod tests {
             "pkg-1-2.",
             "pkg-x:1-2.x86_64",
             "pkg-:1-2.x86_64",
+            "pkg-4294967296:1-2.x86_64",
             "pkg-1:2:3-2.x86_64",
             "pkg-1-2.x86_64\n",
         ] {
@@ -571,6 +619,27 @@ mod tests {
                 .unwrap()
                 .published_severity,
             "FutureLabel"
+        );
+    }
+
+    #[test]
+    fn duplicate_advisory_id_tie_breaks_deterministically_on_advisory_nevra() {
+        let row: serde_json::Value = serde_json::from_slice::<Vec<_>>(LIST).unwrap().remove(0);
+        let mut i686 = row.clone();
+        i686["nevra"] = "bind-libs-32:9.18-2.fc44.i686".into();
+        let list = serde_json::to_vec(&vec![row, i686]).unwrap();
+        let result = audit_result(join_advisories(&list, DETAILS).unwrap()).unwrap();
+        let nevras: Vec<_> = result.vulnerabilities[0]
+            .1
+            .iter()
+            .map(|f| f.native_advisory.as_ref().unwrap().advisory_nevra.as_str())
+            .collect();
+        assert_eq!(
+            nevras,
+            [
+                "bind-libs-32:9.18-2.fc44.i686",
+                "bind-libs-32:9.18-2.fc44.x86_64",
+            ]
         );
     }
 }

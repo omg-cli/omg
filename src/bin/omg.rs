@@ -8,9 +8,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(feature = "license")]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 
 #[cfg(feature = "license")]
@@ -115,6 +113,15 @@ fn split_elevated_invocation(args: &[String], parent_records: bool) -> Option<(&
         return None;
     }
     let packages = &args[separator_pos + 1..];
+    // A targeted request must never become a whole-system upgrade.
+    if !packages.is_empty()
+        && matches!(
+            command.as_str(),
+            "update" | "upgrade" | "fullupdate" | "turboupdate" | "sync"
+        )
+    {
+        return None;
+    }
     Some((command.as_str(), packages))
 }
 
@@ -172,10 +179,9 @@ fn try_fast_elevated(
     // Privileged re-exec entrypoints: "upgrade", "fullupdate", and "turboupdate"
     // are NOT clap-defined user commands. They exist so internal privileged flows
     // can re-exec `sudo omg …` and land directly on the minimal transaction path
-    // (see ALLOWED_ROOT_OPS in src/core/privilege.rs and the run_privileged_operation
+    // (see ALLOWED_ROOT_OPS in src/core/privilege/mod.rs and the run_privileged_operation
     // labels in src/cli/packages/update/arch.rs). They still require the literal `--`
-    // separator, and every token after it must be a package name; anything else
-    // falls through to clap via split_elevated_invocation.
+    // separator and accept no targets. Other shapes fall through to clap.
     let (command, package_tokens) = split_elevated_invocation(args, parent_records)?;
     let selected = match omg_lib::package_managers::resolve_backend() {
         Ok(backend) => backend,
@@ -295,9 +301,9 @@ fn try_fast_elevated(
     }
 }
 
-/// Parse a `--limit` value accepted by the fast search path.
+/// Parse a positive `--limit` value accepted by the fast search path.
 /// Returns `None` for non-numeric or zero values so the invocation defers to
-/// clap, whose own validation owns the user-facing error.
+/// clap/async (which handles zero-limit queries and invalid-value diagnostics).
 fn parse_fast_limit(value: &str) -> Option<usize> {
     match value.parse::<usize>() {
         Ok(limit @ 1..) => Some(limit),
@@ -527,51 +533,62 @@ fn try_print_counter(counter: FastCounter, json: bool) -> Result<bool> {
 }
 
 /// Ultra-fast path for explicit --count (bypasses tokio entirely)
-fn try_fast_explicit_count(args: &[String]) -> bool {
+fn try_fast_explicit_count(args: &[String]) -> Result<bool> {
+    try_fast_explicit_count_with(
+        args,
+        omg_lib::package_managers::resolve_backend,
+        omg_lib::core::fast_status::FastStatus::read_explicit_count,
+        packages::explicit_sync,
+    )
+}
+
+fn try_fast_explicit_count_with(
+    args: &[String],
+    resolve_backend: impl FnOnce() -> Result<omg_lib::package_managers::Backend>,
+    read_explicit_count: impl FnOnce() -> Option<usize>,
+    explicit_sync: impl FnOnce(bool) -> Result<()>,
+) -> Result<bool> {
     if has_help_flag(args) || has_json_flag(args) {
-        return false;
+        return Ok(false);
     }
 
-    if args.len() == 3
-        && args[1] == "explicit"
-        && matches!(args[2].as_str(), "--count" | "-c")
-        && let Ok(backend) = omg_lib::package_managers::resolve_backend()
-    {
+    if args.len() == 3 && args[1] == "explicit" && matches!(args[2].as_str(), "--count" | "-c") {
+        let backend = resolve_backend()?;
         #[cfg(feature = "fedora")]
         if backend == omg_lib::package_managers::Backend::Fedora {
-            return false;
+            return Ok(false);
         }
         if backend == omg_lib::package_managers::Backend::Mock {
-            return packages::explicit_sync(true).is_ok();
+            explicit_sync(true)?;
+            return Ok(true);
         }
-        if let Some(count) = omg_lib::core::fast_status::FastStatus::read_explicit_count() {
+        if let Some(count) = read_explicit_count() {
             println!("{count}");
-            return true;
+            return Ok(true);
         }
-        if packages::explicit_sync(true).is_ok() {
-            return true;
-        }
+        explicit_sync(true)?;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 /// Ultra-fast path for simple search
 ///
 /// Handles: `omg search <query>`, `omg s <query>`, `omg search <query> --no-aur`
 /// Falls through to the async path for `--detailed` or `--json`.
-fn try_fast_search(args: &[String]) -> bool {
+fn try_fast_search(args: &[String]) -> Result<bool> {
     if has_help_flag(args) {
-        return false;
+        return Ok(false);
     }
 
     // Need at least: ["omg", "search", "<query>"]
     if args.len() < 3 {
-        return false;
+        return Ok(false);
     }
 
     let cmd = &args[1];
     if cmd != "search" && cmd != "s" {
-        return false;
+        return Ok(false);
     }
 
     // Find query (first non-flag arg after the command) and parse flags
@@ -588,26 +605,26 @@ fn try_fast_search(args: &[String]) -> bool {
                 saw_limit = true;
                 i += 1;
                 if i >= args.len() {
-                    return false;
+                    return Ok(false);
                 }
                 let Some(parsed) = parse_fast_limit(&args[i]) else {
-                    return false;
+                    return Ok(false);
                 };
                 limit = parsed;
             }
             s if s.starts_with("--limit=") && !saw_limit => {
                 saw_limit = true;
                 let Some(parsed) = parse_fast_limit(&s["--limit=".len()..]) else {
-                    return false;
+                    return Ok(false);
                 };
                 limit = parsed;
             }
             // Any other flag means this search needs the full async path
-            s if s.starts_with('-') => return false,
+            s if s.starts_with('-') => return Ok(false),
             s => {
                 if query.is_some() {
                     // Multiple positional args — not a simple search
-                    return false;
+                    return Ok(false);
                 }
                 query = Some(s);
             }
@@ -616,25 +633,22 @@ fn try_fast_search(args: &[String]) -> bool {
     }
 
     let Some(query) = query else {
-        return false;
+        return Ok(false);
     };
 
-    match packages::search_sync_cli_with_limit(query, false, no_aur, limit) {
-        Ok(handled) => handled,
-        Err(error) => {
-            tracing::debug!("Fast search path failed, deferring to async path: {error}");
-            false
-        }
-    }
+    packages::search_sync_cli_with_limit(query, false, no_aur, limit)
 }
 
 /// Ultra-fast path for simple info
-fn try_fast_info(args: &[String]) -> Option<bool> {
+fn try_fast_info(args: &[String]) -> Result<Option<bool>> {
     if has_help_flag(args) || has_json_flag(args) {
-        return None;
+        return Ok(None);
     }
 
-    packages::info_sync(info_package_from_fast_args(args)?).ok()
+    let Some(package) = info_package_from_fast_args(args) else {
+        return Ok(None);
+    };
+    Ok(Some(packages::info_sync(package)?))
 }
 
 /// `omg info fd` plus global quiet/verbose flags in any order.
@@ -702,21 +716,20 @@ fn try_fast_completions(args: &[String]) -> Result<bool> {
 }
 
 /// Ultra-fast path for which command
-fn try_fast_which(args: &[String]) -> bool {
+fn try_fast_which(args: &[String]) -> Result<bool> {
     if has_help_flag(args) {
-        return false;
+        return Ok(false);
     }
 
     if args.len() == 3 && args[1] == "which" {
         let runtime = &args[2];
         if runtime.starts_with('-') {
-            return false;
+            return Ok(false);
         }
-        // On failure, defer so the standard error reporter owns the message and
-        // the process exits non-zero.
-        return handle_which_command(runtime).is_ok();
+        handle_which_command(runtime)?;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 /// Parsed form of a pre-parse `omg list|ls` invocation tail: optional runtime
@@ -767,75 +780,63 @@ fn try_fast_list(args: &[String]) -> Result<bool> {
 }
 
 /// Ultra-fast path for status command
-fn try_fast_status(args: &[String]) -> bool {
+fn try_fast_status(args: &[String]) -> Result<bool> {
     if has_help_flag(args) {
-        return false;
+        return Ok(false);
     }
 
-    if args.len() == 2 && args[1] == "status" && commands::status_sync().is_ok() {
-        return true;
+    if args.len() == 2 && args[1] == "status" {
+        commands::status_sync().context("Status check failed")?;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 fn parse_fast_hook_env_shell(tail: &[String]) -> Option<&str> {
-    match tail {
+    let shell = match tail {
         [] => Some("zsh"),
         [flag, shell] if matches!(flag.as_str(), "-s" | "--shell") && !shell.starts_with('-') => {
             Some(shell.as_str())
         }
         [flag] => flag.strip_prefix("--shell="),
         _ => None,
-    }
+    }?;
+    matches!(shell, "bash" | "zsh" | "fish").then_some(shell)
 }
 
 /// Ultra-fast path for hook commands
-fn try_fast_hooks(args: &[String]) -> bool {
+fn try_fast_hooks(args: &[String]) -> Result<bool> {
     if has_help_flag(args) {
-        return false;
+        return Ok(false);
     }
 
     if args.len() >= 2 {
         match args[1].as_str() {
             "hook" if args.len() == 3 => {
-                let shell = &args[2];
-                if hooks::print_hook(shell).is_ok() {
-                    return true;
+                let shell = args[2].as_str();
+                if matches!(shell, "bash" | "zsh" | "fish") {
+                    hooks::print_hook(shell)?;
+                    return Ok(true);
                 }
             }
-            "hook-env"
-                if let Some(shell) = parse_fast_hook_env_shell(&args[2..])
-                    && hooks::hook_env(shell).is_ok() =>
-            {
-                return true;
+            "hook-env" if let Some(shell) = parse_fast_hook_env_shell(&args[2..]) => {
+                hooks::hook_env(shell)?;
+                return Ok(true);
             }
             _ => {}
         }
     }
-    false
+    Ok(false)
 }
 
 fn try_fast_paths(args: &[String]) -> Result<bool> {
-    #[cfg(all(unix, feature = "fedora"))]
-    if args.len() == 2
-        && args[1] == "status"
-        && matches!(
-            omg_lib::package_managers::resolve_backend(),
-            Ok(omg_lib::package_managers::Backend::Fedora)
-        )
-    {
-        // Fedora status owns the daemon request and direct fallback.
-        commands::status_sync()?;
-        return Ok(true);
-    }
-
     if try_fast_counter(args)?
-        || try_fast_explicit_count(args)
-        || try_fast_search(args)
-        || try_fast_which(args)
+        || try_fast_explicit_count(args)?
+        || try_fast_search(args)?
+        || try_fast_which(args)?
         || try_fast_list(args)?
-        || try_fast_status(args)
-        || try_fast_hooks(args)
+        || try_fast_status(args)?
+        || try_fast_hooks(args)?
     {
         return Ok(true);
     }
@@ -863,13 +864,25 @@ fn direct_root_warning_required(args: &[String], is_root: bool, reexec_elevated:
     // Root bypasses normal discretionary-access checks, so keeping the full CLI
     // under root needlessly enlarges its authority:
     // https://man7.org/linux/man-pages/man7/capabilities.7.html
-    is_root
-        && !reexec_elevated
-        && !args.iter().skip(1).any(|argument| {
-            matches!(
-                argument.as_str(),
-                "-h" | "--help" | "-V" | "--version" | "--json" | "-q" | "--quiet"
-            )
+    // Stop flag scanning at POSIX `--` and honor combined short flags like `-vq`.
+    if !is_root || reexec_elevated {
+        return false;
+    }
+    !args
+        .iter()
+        .skip(1)
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| {
+            if let Some(short_flags) = argument.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+                short_flags
+                    .chars()
+                    .any(|flag| matches!(flag, 'h' | 'V' | 'q'))
+            } else {
+                matches!(
+                    argument.as_str(),
+                    "--help" | "--version" | "--json" | "--quiet"
+                )
+            }
         })
 }
 
@@ -920,25 +933,35 @@ fn restore_sigpipe_default() -> Result<()> {
     Ok(())
 }
 
-fn main() {
-    #[cfg(unix)]
-    if let Err(error) = restore_sigpipe_default() {
-        finish(Err(error.context("Failed to configure Unix pipe handling")));
-    }
+fn prepare_startup(args: &mut Vec<String>) -> Result<Option<(bool, bool)>> {
+    prepare_startup_with(
+        args,
+        #[cfg(unix)]
+        restore_sigpipe_default,
+        omg_lib::core::privilege::is_root(),
+        omg_lib::core::security::policy::inherit_policy,
+    )
+}
 
-    let mut args: Vec<String> = std::env::args().collect();
+fn prepare_startup_with(
+    args: &mut Vec<String>,
+    #[cfg(unix)] restore_sigpipe: impl FnOnce() -> Result<()>,
+    is_root: bool,
+    inherit_policy: impl FnOnce(&str) -> Result<()>,
+) -> Result<Option<(bool, bool)>> {
+    #[cfg(unix)]
+    restore_sigpipe().context("Failed to configure Unix pipe handling")?;
 
     #[cfg(feature = "arch")]
-    if let Err(error) = omg_lib::cli::packages::contain_inherited_transport(&args) {
-        finish(Err(error));
-    }
+    omg_lib::cli::packages::contain_inherited_transport(args)?;
 
-    if omg_lib::cli::update_notice::try_handle(&args) {
+    if omg_lib::cli::update_notice::try_handle(args) {
         std::process::exit(0);
     }
 
-    if let Some(show_all) = root_help_selection(&args) {
-        finish(omg_lib::cli::help::print_root_help(show_all));
+    if let Some(show_all) = root_help_selection(args) {
+        omg_lib::cli::help::print_root_help(show_all)?;
+        return Ok(None);
     }
 
     // Strip the sudo re-exec marker. Elevation travels via argv because
@@ -946,16 +969,25 @@ fn main() {
     // ELEVATED_MARKER in core::privilege). The marker is honored ONLY for a
     // root process: anyone else invoking the reserved token keeps their
     // arguments untouched and gets clap's unknown-command error.
-    let (reexec_elevated, parent_records) =
-        strip_internal_invocation_markers(&mut args, omg_lib::core::privilege::is_root());
+    let (reexec_elevated, parent_records) = strip_internal_invocation_markers(args, is_root);
     if reexec_elevated
         && args
             .get(1)
             .is_some_and(|arg| arg.starts_with(omg_lib::core::security::policy::POLICY_MARKER))
-        && let Err(error) = omg_lib::core::security::policy::inherit_policy(&args.remove(1))
     {
-        finish(Err(error));
+        inherit_policy(&args.remove(1))?;
     }
+    Ok(Some((reexec_elevated, parent_records)))
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().collect();
+
+    let (reexec_elevated, parent_records) = match prepare_startup(&mut args) {
+        Ok(Some(markers)) => markers,
+        Ok(None) => finish(Ok(()), &args),
+        Err(error) => finish(Err(error), &args),
+    };
     if console::user_attended()
         && direct_root_warning_required(&args, omg_lib::core::privilege::is_root(), reexec_elevated)
     {
@@ -969,7 +1001,7 @@ fn main() {
     omg_lib::core::privilege::set_parent_owns_history(parent_records);
 
     if let Some(result) = try_native_dnf_admission(&args, reexec_elevated) {
-        finish(result);
+        finish(result, &args);
     }
 
     // FASTEST PATH: Elevated re-exec - skip ALL initialization
@@ -981,30 +1013,31 @@ fn main() {
     #[cfg(feature = "arch")]
     {
         if let Some(result) = try_fast_elevated(&args, reexec_elevated, parent_records) {
-            finish(result);
+            finish(result, &args);
         }
     }
 
     match try_fast_paths(&args) {
-        Ok(true) => finish(Ok(())),
+        Ok(true) => finish(Ok(()), &args),
         Ok(false) => {}
-        Err(error) => finish(Err(error)),
+        Err(error) => finish(Err(error), &args),
     }
 
-    let info_fast_result = try_fast_info(&args);
-    if info_fast_result == Some(true) {
-        finish(Ok(()));
-    }
+    let info_fast_result = match try_fast_info(&args) {
+        Ok(Some(true)) => finish(Ok(()), &args),
+        Ok(other) => other,
+        Err(error) => finish(Err(error), &args),
+    };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     let result = match runtime {
-        Ok(runtime) => runtime.block_on(async_main(args, info_fast_result == Some(false))),
+        Ok(runtime) => runtime.block_on(async_main(&args, info_fast_result == Some(false))),
         Err(error) => Err(anyhow::Error::new(error).context("Failed to initialize async runtime")),
     };
 
-    finish(result);
+    finish(result, &args);
 }
 
 /// Single owner of process-level error reporting.
@@ -1014,15 +1047,22 @@ fn main() {
 /// process exit code. Returning `!` replaces the old `Result`-returning main,
 /// whose anyhow `Termination` impl printed errors but could never show
 /// suggestions or differentiate exit codes.
-fn finish(result: Result<()>) -> ! {
-    let result = complete_audit(
-        result,
-        omg_lib::core::security::audit::flush_pending_audit_events(),
-    );
+fn finish_with_exit(result: Result<()>, args: &[String]) -> i32 {
+    let audit = omg_lib::core::security::audit::flush_pending_audit_events();
+    if audit.is_ok()
+        && let Err(ref error) = result
+        && let Some(exit) = error.downcast_ref::<omg_lib::cli::ProcessExit>()
+    {
+        if exit.0 == 0 {
+            omg_lib::cli::update_notice::after_command(args);
+        }
+        return exit.0;
+    }
+    let result = complete_audit(result, audit);
     match result {
         Ok(()) => {
-            omg_lib::cli::update_notice::after_command();
-            std::process::exit(0);
+            omg_lib::cli::update_notice::after_command(args);
+            0
         }
         Err(error) => {
             use std::io::Write;
@@ -1031,9 +1071,13 @@ fn finish(result: Result<()>) -> ! {
             if let Some(suggestion) = omg_lib::core::error::suggest_for_anyhow(&error) {
                 let _ = writeln!(stderr, "\nSuggestion: {suggestion}");
             }
-            std::process::exit(1);
+            1
         }
     }
+}
+
+fn finish(result: Result<()>, args: &[String]) -> ! {
+    std::process::exit(finish_with_exit(result, args));
 }
 
 fn complete_audit(operation: Result<()>, audit: Result<()>) -> Result<()> {
@@ -1046,12 +1090,13 @@ fn complete_audit(operation: Result<()>, audit: Result<()>) -> Result<()> {
     }
 }
 
-async fn async_main(args: Vec<String>, info_fast_missed: bool) -> Result<()> {
+async fn async_main(args: &[String], info_fast_missed: bool) -> Result<()> {
     // Record startup time for telemetry
     omg_lib::core::telemetry::record_startup_time();
 
     let cmd_start = std::time::Instant::now();
-    let cli = Cli::parse_from(&args);
+    let cli = Cli::parse_from(args);
+    validate_json_output(&cli.command, cli.json)?;
 
     // Initialize session tracking (will create new session if expired)
     omg_lib::core::telemetry::track_session_start();
@@ -1123,8 +1168,20 @@ async fn async_main(args: Vec<String>, info_fast_missed: bool) -> Result<()> {
 
     let ctx = omg_lib::cli::CliContext { json: cli.json };
 
+    // Record CLI startup latency right before command dispatch so execution
+    // time is measured separately from startup overhead.
+    if let Some(startup_ms) = omg_lib::core::telemetry::get_startup_duration_ms() {
+        omg_lib::core::telemetry::track_performance_event("cli_startup", startup_ms);
+    }
+
     let result = dispatch_command(&cli.command, &ctx, info_fast_missed).await;
-    finish_command_telemetry(cmd_start, command_name(&cli.command), result.is_ok()).await;
+    let succeeded = match &result {
+        Ok(()) => true,
+        Err(error) => error
+            .downcast_ref::<omg_lib::cli::ProcessExit>()
+            .is_some_and(|exit| exit.0 == 0),
+    };
+    finish_command_telemetry(cmd_start, command_name(&cli.command), succeeded).await;
     if let Some(task) = telemetry_ping {
         match task.await {
             Ok(Ok(())) => {}
@@ -1135,7 +1192,6 @@ async fn async_main(args: Vec<String>, info_fast_missed: bool) -> Result<()> {
     result
 }
 
-/// Validate package names for security
 fn command_requires_root(command: &Commands) -> bool {
     let native_fedora = cfg!(feature = "fedora")
         && matches!(
@@ -1149,10 +1205,37 @@ fn command_requires_root(command: &Commands) -> bool {
         Commands::Clean {
             orphans,
             cache,
+            aur,
             all,
             dry_run,
             ..
-        } => !dry_run && (*orphans || *cache || *all) && !native_fedora,
+        } => {
+            let distro = omg_lib::core::env::distro::detect_distro();
+            // macOS clean is unsupported; reject unprivileged without prompting for root.
+            if matches!(distro, omg_lib::core::env::distro::Distro::MacOS) {
+                return false;
+            }
+            // On Debian/Ubuntu, only `--orphans` is supported; let `--cache`/`--all` fail
+            // cleanly in `clean.rs` without triggering a root prompt first.
+            #[cfg(any(feature = "debian", feature = "debian-pure"))]
+            let debian_unsupported = matches!(
+                distro,
+                omg_lib::core::env::distro::Distro::Debian
+                    | omg_lib::core::env::distro::Distro::Ubuntu
+            ) && (*cache || *aur || *all);
+            #[cfg(not(any(feature = "debian", feature = "debian-pure")))]
+            let debian_unsupported = false;
+            // On Arch, `--aur` / `--all` must clean the unprivileged caller's
+            // AUR cache before elevating only system-scoped `--orphans`/`--cache`.
+            let arch_user_aur_clean = cfg!(feature = "arch")
+                && matches!(distro, omg_lib::core::env::distro::Distro::Arch)
+                && (*aur || *all);
+            !dry_run
+                && (*orphans || *cache || *all)
+                && !native_fedora
+                && !arch_user_aur_clean
+                && !debian_unsupported
+        }
         _ => false,
     }
 }
@@ -1211,20 +1294,32 @@ fn validate_package_security(command: &Commands) -> Result<()> {
                     packages,
                 );
             }
+            #[cfg(feature = "debian")]
+            if omg_lib::package_managers::resolve_backend()?
+                == omg_lib::package_managers::Backend::Debian
+            {
+                omg_lib::package_managers::apt::validate_removal_selectors(packages)?;
+                return Ok(());
+            }
             omg_lib::core::security::validate_package_names(packages)?;
         }
         Commands::Info { package }
         | Commands::Why { package, .. }
         | Commands::Blame { package } => {
+            let backend = omg_lib::package_managers::resolve_backend()?;
             #[cfg(feature = "fedora")]
-            if omg_lib::package_managers::resolve_backend()?
-                == omg_lib::package_managers::Backend::Fedora
-            {
+            if backend == omg_lib::package_managers::Backend::Fedora {
                 omg_lib::package_managers::DnfPackageManager::validate_query_selector(package)?;
-            } else {
-                omg_lib::core::security::validate_package_name(package)?;
+                return Ok(());
             }
-            #[cfg(not(feature = "fedora"))]
+            #[cfg(any(feature = "debian", feature = "debian-pure"))]
+            if backend == omg_lib::package_managers::Backend::Debian
+                && matches!(command, Commands::Info { .. })
+            {
+                omg_lib::core::security::validation::validate_debian_package_selector(package)?;
+                return Ok(());
+            }
+            let _ = backend;
             omg_lib::core::security::validate_package_name(package)?;
         }
         _ => {}
@@ -1344,8 +1439,13 @@ async fn finish_command_telemetry(
         success,
         Some(&backend),
     );
-    omg_lib::core::telemetry::end_session_and_flush().await;
-    omg_lib::core::usage::sync_usage_now().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(
+            omg_lib::core::telemetry::end_session_and_flush(),
+            omg_lib::core::usage::sync_usage_now(),
+        );
+    })
+    .await;
 }
 
 fn handle_hooks_command(command: &omg_lib::cli::HooksCommands) -> Result<()> {
@@ -1519,7 +1619,6 @@ fn validate_update_flags(
     Ok(())
 }
 
-#[expect(clippy::fn_params_excessive_bools)] // Maps directly to CLI update flags
 async fn handle_update_command(
     check: bool,
     yes: bool,
@@ -1621,7 +1720,13 @@ async fn handle_migrate_command(command: &MigrateCommands) -> Result<()> {
 const fn command_supports_json(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Search { .. }
+        Commands::Audit {
+            command: None
+                | Some(
+                    omg_lib::cli::AuditCommands::Check { .. }
+                        | omg_lib::cli::AuditCommands::Scan { .. }
+                )
+        } | Commands::Search { .. }
             | Commands::Info { .. }
             | Commands::Explicit { .. }
             | Commands::ExplicitCount
@@ -1636,22 +1741,24 @@ const fn command_supports_json(command: &Commands) -> bool {
     )
 }
 
+fn validate_json_output(command: &Commands, json: bool) -> Result<()> {
+    // Global --json contract: reject unsupported combinations explicitly instead
+    // of silently emitting human-readable output (or requesting elevation first).
+    if json && !command_supports_json(command) {
+        anyhow::bail!(
+            "--json is not supported for `{}`; supported: audit, audit scan, audit check, search, info, explicit, list, status, history, stats, outdated, ec, tc, oc, uc",
+            command_name(command)
+        );
+    }
+    Ok(())
+}
+
 /// Main command dispatcher - routes commands to appropriate handlers
-#[expect(clippy::too_many_lines)]
 async fn dispatch_command(
     command: &Commands,
     ctx: &omg_lib::cli::CliContext,
     info_fast_missed: bool,
 ) -> Result<()> {
-    // Global --json contract: reject unsupported combinations explicitly instead
-    // of silently emitting human-readable output.
-    if ctx.json && !command_supports_json(command) {
-        anyhow::bail!(
-            "--json is not supported for `{}`; supported: search, info, explicit, list, status, history, stats, outdated, ec, tc, oc, uc",
-            command_name(command)
-        );
-    }
-
     match command {
         // Single dispatcher: each group runner is invoked directly here; there is
         // deliberately no blanket `impl LocalCommandRunner for Commands` fallback.
@@ -1663,15 +1770,8 @@ async fn dispatch_command(
             using,
             all,
         } => {
-            let run_cmd = omg_lib::cli::run::RunCommand {
-                task: task.clone(),
-                args: args.clone(),
-                watch: *watch,
-                parallel: *parallel,
-                using: using.clone(),
-                all: *all,
-            };
-            run_cmd.execute(ctx).await?;
+            omg_lib::cli::run::execute_run(task, args, *watch, *parallel, using.as_deref(), *all)
+                .await?;
         }
         Commands::Tool { command } => command.execute(ctx).await?,
         Commands::Env { command } => command.execute(ctx).await?,
@@ -1994,6 +2094,26 @@ mod fast_path_tests {
             true,
             false
         ));
+        assert!(!direct_root_warning_required(
+            &args(&["omg", "-vq", "sync"]),
+            true,
+            false
+        ));
+        assert!(!direct_root_warning_required(
+            &args(&["omg", "-qv", "sync"]),
+            true,
+            false
+        ));
+        assert!(direct_root_warning_required(
+            &args(&["omg", "install", "--", "-q"]),
+            true,
+            false
+        ));
+        assert!(direct_root_warning_required(
+            &args(&["omg", "install", "--", "--json"]),
+            true,
+            false
+        ));
     }
 
     #[test]
@@ -2150,6 +2270,16 @@ mod fast_path_tests {
 
     #[cfg(feature = "arch")]
     #[test]
+    fn elevated_system_operations_never_discard_targets() {
+        for command in ["update", "upgrade", "fullupdate", "turboupdate", "sync"] {
+            let argv = args(&["omg", command, "--", "ripgrep"]);
+            assert!(split_elevated_invocation(&argv, false).is_none());
+            assert!(split_elevated_invocation(&argv, true).is_none());
+        }
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
     fn unowned_elevated_mutations_defer_to_full_history_owner() {
         for command in ["remove", "install", "install-plan"] {
             let argv = args(&["omg", command, "--", "ripgrep"]);
@@ -2205,9 +2335,10 @@ mod fast_path_tests {
 
     #[test]
     fn malformed_fast_path_tails_defer_to_clap() {
-        assert!(!try_fast_explicit_count(&args(&[
-            "omg", "explicit", "extra", "--count",
-        ])));
+        assert!(
+            !try_fast_explicit_count(&args(&["omg", "explicit", "extra", "--count"]))
+                .expect("malformed explicit count defers to clap")
+        );
         assert!(
             !try_fast_completions(&args(&["omg", "completions", "bash", "--stdout", "extra",]))
                 .expect("fast completion parser")
@@ -2222,7 +2353,7 @@ mod fast_path_tests {
             vec!["omg", "hook-env", "--shell=powershell"],
         ] {
             assert!(
-                !try_fast_hooks(&args(&argv)),
+                !try_fast_hooks(&args(&argv)).expect("malformed hook defers to clap"),
                 "unexpected fast hook dispatch for {argv:?}"
             );
         }
@@ -2252,12 +2383,10 @@ mod fast_path_tests {
             parse_fast_hook_env_shell(&args_or_panic(&["-s", "bash", "--quiet"])),
             None
         );
-        assert!(try_fast_hooks(&args(&["omg", "hook-env"])));
-        assert!(try_fast_hooks(&args(&["omg", "hook-env", "-s", "zsh"])));
-        assert!(try_fast_hooks(&args(&[
-            "omg", "hook-env", "--shell", "bash"
-        ])));
-        assert!(try_fast_hooks(&args(&["omg", "hook-env", "--shell=fish"])));
+        assert!(try_fast_hooks(&args(&["omg", "hook-env"])).unwrap());
+        assert!(try_fast_hooks(&args(&["omg", "hook-env", "-s", "zsh"])).unwrap());
+        assert!(try_fast_hooks(&args(&["omg", "hook-env", "--shell", "bash"])).unwrap());
+        assert!(try_fast_hooks(&args(&["omg", "hook-env", "--shell=fish"])).unwrap());
     }
 
     #[test]
@@ -2452,11 +2581,14 @@ mod tests {
             "exit-fixture",
             "accepted before exit\nretained intact",
         );
-        super::finish(if outcome == "success" {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!("inert audit exit failure"))
-        });
+        super::finish(
+            if outcome == "success" {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("inert audit exit failure"))
+            },
+            &[],
+        );
     }
 
     #[cfg(unix)]
@@ -2598,9 +2730,12 @@ mod tests {
     #[test]
     fn error_reporting_fixture() {
         if std::env::var_os("OMG_ERROR_REPORTING_FIXTURE").is_some() {
-            super::finish(Err(anyhow::anyhow!(
-                "package not found: inert error-reporting fixture"
-            )));
+            super::finish(
+                Err(anyhow::anyhow!(
+                    "package not found: inert error-reporting fixture"
+                )),
+                &[],
+            );
         }
     }
 
@@ -2758,17 +2893,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "debian")]
+    fn debian_removal_accepts_multiarch_package_names() {
+        if omg_lib::package_managers::resolve_backend()
+            .is_ok_and(|backend| backend == omg_lib::package_managers::Backend::Debian)
+        {
+            let cli = Cli::try_parse_from(["omg", "remove", "--dry-run", "libc6:amd64"]).unwrap();
+            validate_package_security(&cli.command).unwrap();
+            let invalid = Cli::try_parse_from(["omg", "remove", "--dry-run", "libc6:"]).unwrap();
+            assert!(validate_package_security(&invalid.command).is_err());
+        }
+    }
+
+    #[serial_test::serial]
+    #[test]
     fn removal_preview_reaches_backend_before_elevation() {
         let cli = Cli::try_parse_from(["omg", "remove", "--dry-run", "jq"]).unwrap();
         assert!(!command_requires_root(&cli.command));
     }
 
+    #[serial_test::serial]
     #[test]
     fn removal_dispatch_retains_the_callers_history_context() {
         let cli = Cli::try_parse_from(["omg", "remove", "jq"]).unwrap();
         assert!(!command_requires_root(&cli.command));
     }
 
+    #[serial_test::serial]
     #[tokio::test]
     async fn native_fedora_removal_recursive_mode_refuses_without_elevation() {
         for dry_run in [false, true] {
@@ -2797,6 +2948,7 @@ mod tests {
         }
     }
 
+    #[serial_test::serial]
     #[test]
     fn native_fedora_removal_reexec_preserves_dry_run_and_validation() {
         let expected: Vec<String> = ["omg", "remove", "--dry-run", "--", "jq"]
@@ -2835,6 +2987,7 @@ mod tests {
         }
     }
 
+    #[serial_test::serial]
     #[test]
     fn dry_run_clean_never_requires_root() {
         let command = Commands::Clean {
@@ -2848,6 +3001,7 @@ mod tests {
         assert!(!command_requires_root(&command));
     }
 
+    #[serial_test::serial]
     #[test]
     fn cleanup_and_sync_elevation_use_the_selected_backend() {
         let aur_only = Commands::Clean {
@@ -2866,13 +3020,189 @@ mod tests {
             dry_run: false,
             yes: false,
         };
+        let orphans = Commands::Clean {
+            orphans: true,
+            cache: false,
+            aur: false,
+            all: false,
+            dry_run: false,
+            yes: false,
+        };
         assert!(!command_requires_root(&aur_only));
-        let native_fedora = cfg!(feature = "fedora")
-            && matches!(
-                omg_lib::core::env::distro::detect_distro(),
-                omg_lib::core::env::distro::Distro::Fedora,
-            );
-        assert_eq!(command_requires_root(&cache), !native_fedora);
+        let distro = omg_lib::core::env::distro::detect_distro();
+        #[cfg(feature = "fedora")]
+        let native_fedora = matches!(distro, omg_lib::core::env::distro::Distro::Fedora);
+        #[cfg(not(feature = "fedora"))]
+        let native_fedora = false;
+        #[cfg(any(feature = "debian", feature = "debian-pure"))]
+        let native_debian = matches!(
+            distro,
+            omg_lib::core::env::distro::Distro::Debian | omg_lib::core::env::distro::Distro::Ubuntu
+        );
+        #[cfg(not(any(feature = "debian", feature = "debian-pure")))]
+        let native_debian = false;
+        let macos = matches!(distro, omg_lib::core::env::distro::Distro::MacOS);
+        assert_eq!(command_requires_root(&orphans), !native_fedora && !macos);
+        assert_eq!(
+            command_requires_root(&cache),
+            !native_fedora && !native_debian && !macos
+        );
         assert_eq!(command_requires_root(&Commands::Sync), !native_fedora);
+    }
+
+    #[test]
+    fn fast_search_and_which_fall_through_on_invalid_or_ambiguous_args() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "--limit"]))
+                .expect("missing limit falls through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "--limit", "abc"]))
+                .expect("invalid limit falls through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "--limit=abc"]))
+                .expect("invalid inline limit falls through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "foo", "bar"]))
+                .expect("multiple positionals fall through")
+        );
+        assert!(
+            !try_fast_search(&to_args(&["omg", "search", "--no-aur"]))
+                .expect("missing query falls through")
+        );
+        assert!(
+            !try_fast_which(&to_args(&["omg", "which", "--bad"]))
+                .expect("flag runtime falls through")
+        );
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn clean_command_does_not_require_root_on_macos() {
+        let clean = Commands::Clean {
+            orphans: true,
+            cache: false,
+            aur: false,
+            all: false,
+            dry_run: false,
+            yes: false,
+        };
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some("macos")),
+            ],
+            || {
+                assert!(!command_requires_root(&clean));
+            },
+        );
+    }
+
+    #[test]
+    fn fast_explicit_count_prepare_startup_and_finish_cover_branches() {
+        let noop_sync = |_: bool| Ok(());
+        #[cfg(unix)]
+        let ok_sigpipe = || Ok(());
+        let ok_policy = |_: &str| Ok(());
+
+        let count_args = vec![
+            "omg".to_string(),
+            "explicit".to_string(),
+            "--count".to_string(),
+        ];
+        assert!(
+            try_fast_explicit_count_with(
+                &count_args,
+                || Ok(omg_lib::package_managers::Backend::Arch),
+                || Some(7),
+                noop_sync,
+            )
+            .expect("fast status count succeeds")
+        );
+        assert!(
+            try_fast_explicit_count_with(
+                &count_args,
+                || Ok(omg_lib::package_managers::Backend::Arch),
+                || None,
+                noop_sync,
+            )
+            .expect("fallback explicit_sync succeeds")
+        );
+
+        let mut policy_ok_args = vec![
+            "omg".to_string(),
+            omg_lib::core::privilege::ELEVATED_MARKER.to_string(),
+            format!("{}ok", omg_lib::core::security::policy::POLICY_MARKER),
+        ];
+        assert_eq!(
+            prepare_startup_with(
+                &mut policy_ok_args,
+                #[cfg(unix)]
+                ok_sigpipe,
+                true,
+                ok_policy,
+            )
+            .expect("valid policy marker succeeds"),
+            Some((true, false))
+        );
+
+        let mut policy_args = vec![
+            "omg".to_string(),
+            omg_lib::core::privilege::ELEVATED_MARKER.to_string(),
+            format!("{}bad", omg_lib::core::security::policy::POLICY_MARKER),
+        ];
+        let policy_err = prepare_startup_with(
+            &mut policy_args,
+            #[cfg(unix)]
+            ok_sigpipe,
+            true,
+            |_| anyhow::bail!("bad policy marker"),
+        )
+        .expect_err("invalid policy marker fails startup");
+        assert!(policy_err.to_string().contains("bad policy marker"));
+
+        #[cfg(unix)]
+        {
+            let mut sigpipe_args = vec!["omg".to_string()];
+            let sigpipe_err = prepare_startup_with(
+                &mut sigpipe_args,
+                || anyhow::bail!("sigpipe fail"),
+                false,
+                ok_policy,
+            )
+            .expect_err("sigpipe error fails startup");
+            assert!(
+                sigpipe_err
+                    .to_string()
+                    .contains("Failed to configure Unix pipe handling")
+            );
+        }
+
+        let mut help_args = vec!["omg".to_string(), "--help".to_string()];
+        assert!(
+            prepare_startup_with(
+                &mut help_args,
+                #[cfg(unix)]
+                ok_sigpipe,
+                false,
+                ok_policy,
+            )
+            .expect("help startup returns None")
+            .is_none()
+        );
+
+        assert_eq!(
+            finish_with_exit(Err(omg_lib::cli::ProcessExit(0).into()), &[]),
+            0
+        );
+        assert_eq!(
+            finish_with_exit(Err(omg_lib::cli::ProcessExit(9).into()), &[]),
+            9
+        );
+        assert_eq!(finish_with_exit(Ok(()), &[]), 0);
+        assert_eq!(finish_with_exit(Err(anyhow::anyhow!("boom")), &[]), 1);
     }
 }

@@ -1,4 +1,4 @@
-//! S-Tier E2E Tests for ALPM Transaction Handling
+//! ALPM transaction tests.
 //!
 //! Uses `AlpmHarness` for isolated transaction testing (no root needed)
 //! and real system database for read-only validation.
@@ -13,14 +13,14 @@ use alpm_harness::{AlpmHarness, HarnessPkg};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// =============================================================================
-// TRANSACTION LIFECYCLE TESTS (using harness - no root needed)
-// =============================================================================
+fn add_target(alpm: &alpm::Alpm, name: &str) {
+    let db = alpm.syncdbs().first().expect("fixture repository");
+    let pkg = db.pkg(name).expect("fixture package");
+    alpm.trans_add_pkg(pkg).expect("add transaction target");
+}
 
 #[test]
 fn test_alpm_transaction_init_and_release() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     let mut alpm = harness.alpm().expect("Failed to get handle");
 
@@ -33,8 +33,6 @@ fn test_alpm_transaction_init_and_release() {
 
 #[test]
 fn test_alpm_transaction_add_package() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     harness
         .add_sync_pkgs(
@@ -53,14 +51,7 @@ fn test_alpm_transaction_add_package() {
     alpm.trans_init(alpm::TransFlag::empty())
         .expect("Should init transaction");
 
-    // Add package using same pattern as production code
-    for db in alpm.syncdbs() {
-        if let Ok(pkg) = db.pkg("ed") {
-            alpm.trans_add_pkg(pkg)
-                .expect("Should add pkg to transaction");
-            break;
-        }
-    }
+    add_target(&alpm, "ed");
 
     let to_add = alpm.trans_add();
     assert_eq!(to_add.len(), 1, "Should have 1 package in transaction");
@@ -70,8 +61,6 @@ fn test_alpm_transaction_add_package() {
 
 #[test]
 fn test_alpm_transaction_prepare() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     harness
         .add_installable_sync_pkg("core", &HarnessPkg::new("ed", "1.20-1"))
@@ -84,31 +73,15 @@ fn test_alpm_transaction_prepare() {
     alpm.trans_init(alpm::TransFlag::empty())
         .expect("Should init transaction");
 
-    for db in alpm.syncdbs() {
-        if let Ok(pkg) = db.pkg("ed") {
-            let _ = alpm.trans_add_pkg(pkg);
-            break;
-        }
-    }
-
-    // "ed" is installable (desc carries %FILENAME%/sizes and a cached
-    // payload), so prepare must fully resolve the transaction instead of
-    // silently failing.
-    let prepared = alpm.trans_prepare();
-    assert!(
-        prepared.is_ok(),
-        "prepare must succeed for an installable target: {:?}",
-        prepared.err()
-    );
-    // Drop before release since PrepareError borrows alpm
-    drop(prepared);
+    add_target(&alpm, "ed");
+    alpm.trans_prepare().expect("prepare installable target");
+    let target = alpm.trans_add().first().expect("prepared target");
+    assert_eq!(target.name(), "ed");
     alpm.trans_release().expect("Should release transaction");
 }
 
 #[test]
 fn test_alpm_transaction_multiple_packages() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     harness
         .add_sync_pkgs(
@@ -128,13 +101,8 @@ fn test_alpm_transaction_multiple_packages() {
     alpm.trans_init(alpm::TransFlag::empty())
         .expect("Should init transaction");
 
-    let names = ["pkg-a", "pkg-b", "pkg-c"];
-    for db in alpm.syncdbs() {
-        for name in &names {
-            if let Ok(pkg) = db.pkg(*name) {
-                let _ = alpm.trans_add_pkg(pkg);
-            }
-        }
+    for name in ["pkg-a", "pkg-b", "pkg-c"] {
+        add_target(&alpm, name);
     }
 
     let to_add = alpm.trans_add();
@@ -145,8 +113,6 @@ fn test_alpm_transaction_multiple_packages() {
 
 #[test]
 fn test_alpm_transaction_init_release_cycle() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     let mut alpm = harness.alpm().expect("Failed to get handle");
 
@@ -200,25 +166,13 @@ fn test_alpm_package_version_comparison() {
     require_arch!();
 
     omg_lib::package_managers::alpm_direct::with_handle(|alpm| {
-        let localdb = alpm.localdb();
-        for pkg in localdb.pkgs().iter().take(5) {
-            let version = pkg.version().as_str();
-            let cmp = alpm::vercmp(version, version);
-            assert_eq!(
-                cmp,
-                std::cmp::Ordering::Equal,
-                "Version should equal itself"
-            );
-            // Real installed versions are strictly greater than the lowest
-            // possible version, pinning that vercmp orders (not just compares
-            // reflexively) through omg's alpm handle.
-            let vs_zero = alpm::vercmp(version, "0");
-            assert_eq!(
-                vs_zero,
-                std::cmp::Ordering::Greater,
-                "installed version {version} must order greater than 0"
-            );
-        }
+        let pacman = alpm.localdb().pkg("pacman")?;
+        let version = pacman.version().as_str();
+        assert_eq!(alpm::vercmp(version, version), std::cmp::Ordering::Equal);
+        assert_eq!(
+            alpm::vercmp("1:1.0-2", "1:1.0-1"),
+            std::cmp::Ordering::Greater
+        );
         Ok(())
     })
     .expect("Version comparison test failed");
@@ -240,13 +194,11 @@ fn test_alpm_dependency_chain_query() {
             assert!(!deps.is_empty(), "bash should have dependencies");
 
             for dep in deps {
-                let dep_name = dep.name();
-                let satisfied = localdb.pkg(dep_name).is_ok()
-                    || localdb
-                        .pkgs()
-                        .iter()
-                        .any(|p| p.provides().iter().any(|prov| prov.name() == dep_name));
-                assert!(satisfied, "Dependency '{dep_name}' should be satisfied");
+                let dependency = dep.to_string();
+                assert!(
+                    localdb.pkgs().find_satisfier(dependency.as_str()).is_some(),
+                    "Dependency '{dependency}' should be satisfied"
+                );
             }
         }
         Ok(())
@@ -260,47 +212,29 @@ fn test_alpm_dependency_chain_query() {
 
 #[test]
 fn test_alpm_log_callback_receives_transaction_events() {
-    require_arch!();
-
     let log_count = Arc::new(AtomicU64::new(0));
 
     let harness = AlpmHarness::new().expect("Failed to create harness");
     harness
-        .add_sync_pkg("core", &HarnessPkg::new("ed", "1.20-1"))
+        .add_installable_sync_pkg("core", &HarnessPkg::new("ed", "1.20-1"))
         .expect("Failed to add package");
     let mut alpm = harness.alpm().expect("Failed to get handle");
     alpm.register_syncdb("core", alpm::SigLevel::NONE)
         .expect("Failed to register db");
 
+    alpm.trans_init(alpm::TransFlag::empty())
+        .expect("Should init");
+    add_target(&alpm, "ed");
     alpm.set_log_cb(Arc::clone(&log_count), |_level, _msg, counter| {
         counter.fetch_add(1, Ordering::Relaxed);
     });
-
-    alpm.trans_init(alpm::TransFlag::empty())
-        .expect("Should init");
-    for db in alpm.syncdbs() {
-        if let Ok(pkg) = db.pkg("ed") {
-            alpm.trans_add_pkg(pkg)
-                .expect("Should add pkg to transaction");
-            break;
-        }
-    }
-    // libalpm routes its dependency-resolution messages through the log
-    // callback during prepare, so the callback must have fired by now.
-    drop(alpm.trans_prepare());
-    alpm.trans_release().expect("Should release");
-
+    alpm.trans_prepare().expect("prepare installable target");
     assert!(
         log_count.load(Ordering::Relaxed) > 0,
         "log callback must receive at least one message during prepare"
     );
+    alpm.trans_release().expect("Should release");
 }
-
-// NOTE: there is deliberately no progress-callback test here. Progress events
-// only fire during payload extraction inside `trans_commit`, which requires a
-// sync server and populated package cache that this desc-only harness cannot
-// provide; an unasserted counter would pass even if callbacks were never
-// delivered.
 
 // =============================================================================
 // EDGE CASE TESTS
@@ -308,8 +242,6 @@ fn test_alpm_log_callback_receives_transaction_events() {
 
 #[test]
 fn test_alpm_double_release_protection() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     let mut alpm = harness.alpm().expect("Failed to get handle");
 
@@ -323,8 +255,6 @@ fn test_alpm_double_release_protection() {
 
 #[test]
 fn test_alpm_init_without_release() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     let mut alpm = harness.alpm().expect("Failed to get handle");
 
@@ -342,8 +272,6 @@ fn test_alpm_init_without_release() {
 
 #[test]
 fn test_alpm_empty_transaction_prepare() {
-    require_arch!();
-
     let harness = AlpmHarness::new().expect("Failed to create harness");
     let mut alpm = harness.alpm().expect("Failed to get handle");
 

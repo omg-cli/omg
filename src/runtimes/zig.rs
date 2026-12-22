@@ -1,11 +1,4 @@
-//! Native Zig runtime manager - PURE RUST
-//!
-//! Downloads and manages Zig versions from the official release index.
-//!
-//! Features:
-//! - Official tarballs from ziglang.org (`download/index.json`)
-//! - Inline SHA-256 verification and Zig publisher Minisign verification
-//! - Normalized `bin/zig` layout shared with the registry tools
+//! Verifies Zig release archives with SHA-256 and Minisign before installing bin/zig.
 
 use anyhow::{Context, Result};
 use minisign_verify::{PublicKey, Signature};
@@ -15,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::common::{
-    GITHUB_USER_AGENT, activate_version, begin_staged_install, complete_staged_install,
-    download_with_progress, normalize_version, parse_sha256_digest, print_already_installed,
-    print_installed, print_using, remove_file_best_effort,
+    GITHUB_USER_AGENT, activate_version_with_lease, begin_download, begin_staged_install,
+    complete_staged_install, download_with_progress, make_staged_executable, normalize_version,
+    parse_sha256_digest, print_already_installed, print_installed, print_using,
+    remove_file_best_effort,
 };
 use crate::cli::style;
 use crate::core::http::{
@@ -74,39 +68,22 @@ impl ZigManager {
         Ok(parse_zig_versions(&self.fetch_index().await?))
     }
 
-    /// Resolve `latest` and partial requests against the index. Exact
-    /// versions pass through so the installed fast path is preserved.
-    pub async fn resolve_alias(&self, alias: &str) -> Result<String> {
-        let alias = normalize_version(alias);
-        if alias == "latest" {
-            let versions = self.list_available().await?;
-            versions
-                .first()
-                .map(|version| version.version.clone())
-                .context("No Zig versions found upstream")
-        } else {
-            Ok(alias)
-        }
-    }
-
-    /// Resolve a partial version request (`0`, `0.15`) to the newest matching
-    /// index release before any tarball URL is built.
-    async fn resolve_requested_version(&self, version: &str) -> Result<String> {
-        if !super::common::is_partial_version(version) {
-            return Ok(version.to_owned());
-        }
-        let available = self.list_available().await?;
-        let names: Vec<String> = available
-            .iter()
-            .map(|version| version.version.clone())
-            .collect();
-        Ok(super::resolve_version_request(&names, version))
-    }
-
-    /// Install Zig - PURE RUST, NO SUBPROCESS
     pub async fn install(&self, version: &str) -> Result<()> {
-        let version = self.resolve_alias(version).await?;
-        let version = self.resolve_requested_version(&version).await?;
+        let version = normalize_version(version);
+        // Keep the same index for artifact lookup, deferring exact requests until needed.
+        let (version, index) = if version == "latest" || super::common::is_partial_version(&version)
+        {
+            let index = self.fetch_index().await?;
+            let mut versions = parse_zig_versions(&index).into_iter().map(|v| v.version);
+            let resolved = if version == "latest" {
+                versions.next().context("No Zig versions found upstream")?
+            } else {
+                super::resolve_version_request(&versions.collect::<Vec<_>>(), &version)
+            };
+            (resolved, Some(index))
+        } else {
+            (version, None)
+        };
         crate::core::security::validate_runtime_version(&version)?;
         let version_dir = self.versions_dir.join(&version);
 
@@ -121,7 +98,10 @@ impl ZigManager {
             style::caution(&version)
         );
 
-        let index = self.fetch_index().await?;
+        let index = match index {
+            Some(index) => index,
+            None => self.fetch_index().await?,
+        };
         let ZigArtifact {
             url,
             filename,
@@ -131,12 +111,8 @@ impl ZigManager {
             format!("Could not fetch the required Zig Minisign signature for {filename}")
         })?;
 
-        fs::create_dir_all(&self.versions_dir)?;
-
         println!("{} Downloading {filename}...", style::informative("→"));
-        let downloads = tempfile::Builder::new()
-            .prefix(".download-")
-            .tempdir_in(&self.versions_dir)?;
+        let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&filename);
         download_with_progress(self.client, url.as_str(), &download_path, &checksum).await?;
 
@@ -181,6 +157,7 @@ impl ZigManager {
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
         super::common::require_regular_file(&self.versions_dir.join(&version).join("bin/zig"))?;
         let admission = self.security.installed(
             "zig",
@@ -188,7 +165,7 @@ impl ZigManager {
             super::security::ReviewMode::FreshAttended,
         )?;
         admission.verify(&self.versions_dir.join(&version))?;
-        activate_version(&self.versions_dir, &version, Path::new("bin/zig"))?;
+        activate_version_with_lease(&self.versions_dir, &version, Path::new("bin/zig"), &lease)?;
         print_using("Zig", &version, &self.versions_dir.join("current/bin"));
         Ok(())
     }
@@ -200,7 +177,6 @@ impl ZigManager {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 super::common::impl_runtime_common!(ZigManager);
 
 /// Host target triple as named by the Zig release index.
@@ -220,16 +196,12 @@ fn parse_zig_versions(index: &serde_json::Value) -> Vec<ZigVersion> {
         return Vec::new();
     };
     let mut versions: Vec<ZigVersion> = table
-        .iter()
-        .filter(|(key, _)| *key != "master")
-        .filter_map(|(key, entry)| {
-            let version = entry
-                .get("version")
-                .and_then(serde_json::Value::as_str)
-                .filter(|version| !version.is_empty())
-                .unwrap_or(key);
-            (!version.is_empty()).then(|| ZigVersion {
-                version: version.to_owned(),
+        .keys()
+        .filter_map(|key| {
+            // Artifact lookup uses the index key, not the optional display version.
+            let parsed = semver::Version::parse(key).ok()?;
+            parsed.pre.is_empty().then(|| ZigVersion {
+                version: key.clone(),
             })
         })
         .collect();
@@ -262,6 +234,7 @@ fn index_artifact(index: &serde_json::Value, version: &str, target: &str) -> Res
             && url.port().is_none()
             && url.username().is_empty()
             && url.password().is_none()
+            && url.query().is_none()
             && url.fragment().is_none(),
         "Zig tarball URL must be on https://ziglang.org"
     );
@@ -372,29 +345,6 @@ async fn stage_zig_tree(
     Ok(staging)
 }
 
-/// Ensure a staged binary is executable (archives may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("Zig installs are unsupported on this platform")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,6 +423,7 @@ mod tests {
             client: download_client(),
             publisher_key: FIXTURE_KEY,
         };
+        let _ = manager.current_version();
         let error = manager
             .install(missing_version)
             .await
@@ -492,9 +443,8 @@ mod tests {
         assert!(message.contains("does not name the requested archive"));
         assert!(!fixture.versions.join(wrong_version).exists());
         fixture.assert_previous();
-
         manager
-            .install(version)
+            .install("0.15")
             .await
             .expect("complete authenticated public installation");
         let installed = fixture.versions.join(version);
@@ -538,7 +488,11 @@ mod tests {
 
     #[test]
     fn index_parsing_skips_master_and_sorts_newest_first() {
-        let versions = parse_zig_versions(&fixture_index());
+        let mut index = fixture_index();
+        index["0.16.0"]["version"] = json!("0.16.0+display");
+        index["0.17.0-rc.1"] = json!({});
+        index["metadata"] = json!({});
+        let versions = parse_zig_versions(&index);
         let names: Vec<&str> = versions
             .iter()
             .map(|version| version.version.as_str())
@@ -746,5 +700,31 @@ mod tests {
             .await
             .expect("flat archive must stage via strip=0 fallback");
         assert!(staged.path().join("bin/zig").is_file());
+    }
+
+    #[tokio::test]
+    async fn zig_install_latest_errors_when_no_stable_versions_exist() {
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "ziglang.org",
+            vec![(
+                "/download/index.json".to_owned(),
+                br#"{"master":{}}"#.to_vec(),
+            )],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = ZigManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            publisher_key: FIXTURE_KEY,
+        };
+        let error = manager
+            .install("latest")
+            .await
+            .expect_err("empty stable index must fail");
+        assert!(format!("{error:#}").contains("No Zig versions found upstream"));
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
     }
 }

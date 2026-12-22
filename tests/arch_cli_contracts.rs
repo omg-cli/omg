@@ -808,72 +808,10 @@ fn enterprise_license_scan_bounds_large_reports() -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct PrivateFixtureEntry {
-    directory: bool,
-    len: u64,
-    modified: std::time::SystemTime,
-    readonly: bool,
-    bytes: Vec<u8>,
-    #[cfg(unix)]
-    identity: (u64, u64, u32, u32, u32, i64, i64, i64, i64),
-}
-
 fn private_fixture_state(
     root: &Path,
-) -> Result<std::collections::BTreeMap<std::path::PathBuf, PrivateFixtureEntry>> {
-    fn visit(
-        root: &Path,
-        path: &Path,
-        state: &mut std::collections::BTreeMap<std::path::PathBuf, PrivateFixtureEntry>,
-    ) -> Result<()> {
-        let metadata = std::fs::symlink_metadata(path)?;
-        anyhow::ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "private fixture contains a symlink or special file: {}",
-            path.display()
-        );
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt as _;
-            (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.mode(),
-                metadata.uid(),
-                metadata.gid(),
-                metadata.mtime(),
-                metadata.mtime_nsec(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            )
-        };
-        state.insert(
-            path.strip_prefix(root)?.to_path_buf(),
-            PrivateFixtureEntry {
-                directory: metadata.is_dir(),
-                len: metadata.len(),
-                modified: metadata.modified()?,
-                readonly: metadata.permissions().readonly(),
-                bytes: if metadata.is_file() {
-                    std::fs::read(path)?
-                } else {
-                    Vec::new()
-                },
-                #[cfg(unix)]
-                identity,
-            },
-        );
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                visit(root, &entry?.path(), state)?;
-            }
-        }
-        Ok(())
-    }
-    let mut state = std::collections::BTreeMap::new();
-    visit(root, root, &mut state)?;
-    Ok(state)
+) -> Result<std::collections::BTreeMap<std::path::PathBuf, common::FixtureEntry>> {
+    common::fixture_snapshot(root)
 }
 
 fn prepare_large_dependency_fixture(project: &common::TestProject) -> Result<()> {

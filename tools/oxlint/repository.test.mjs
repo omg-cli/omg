@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
 
@@ -32,6 +32,11 @@ test("project lint rejects any assertions, ignore directives and empty catches",
       "it.todo('todo');",
       "test.skipIf(false)('conditional', () => {});",
       "/* @ts-nocheck */",
+      "describe.skipIf(true)('disabled', () => {});",
+      "test.if(false)('disabled', () => {});",
+      "it['skip']('disabled', () => {});",
+      "test.skipIf(process.platform === 'win32')('platform', () => {});",
+      "test[skip]('dynamic method', () => {});",
     ].join("\n"));
 
     writeFileSync(js, [
@@ -55,7 +60,7 @@ test("project lint rejects any assertions, ignore directives and empty catches",
 
       for (const { code, filename, labels } of JSON.parse(result.stdout).diagnostics) {
         if (code.startsWith("omg(")) {
-          diagnostics.push(`${filename.split("/").pop()}:${labels[0].span.line} ${code}`);
+          diagnostics.push(`${basename(filename)}:${labels[0].span.line} ${code}`);
         }
       }
 
@@ -67,7 +72,10 @@ test("project lint rejects any assertions, ignore directives and empty catches",
         "sample.ts:14 omg(no-skipped-tests)",
         "sample.ts:15 omg(no-skipped-tests)",
         "sample.ts:17 omg(no-lint-disable)",
+        "sample.ts:18 omg(no-skipped-tests)",
+        "sample.ts:19 omg(no-skipped-tests)",
         "sample.ts:2 omg(no-as-any)",
+        "sample.ts:20 omg(no-skipped-tests)",
         "sample.ts:3 omg(no-as-any)",
         "sample.ts:4 omg(no-ts-ignore)",
         "sample.ts:6 omg(no-empty-catch)",

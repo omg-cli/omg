@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 
-use super::types::{SecurityOrigin, SecurityPackage, parse_version};
+use super::types::{SecurityOrigin, SecurityPackage, compare_versions, parse_version};
 
 use crate::core::security::scan::{
     AdvisoryProvenance, AdvisoryReference, AdvisorySeverity, FindingApplicability,
@@ -23,6 +23,11 @@ pub(crate) fn audit_result(
     )?))
 }
 
+// Feed admission and installed inventory must agree on exact lookup keys.
+pub(super) fn valid_package_key(name: &str) -> bool {
+    name.parse::<alpm_types::Name>().is_ok()
+}
+
 pub(crate) fn assess_packages(
     installed: &[SecurityPackage],
     advisories: &[AlsaIssue],
@@ -38,7 +43,7 @@ pub(crate) fn assess_packages(
         HashMap::with_capacity(installed.len());
     for (idx, package) in installed.iter().enumerate() {
         ensure!(
-            !package.name.trim().is_empty(),
+            valid_package_key(&package.name),
             "Incomplete or invalid Arch package advisory identity"
         );
         let parsed = parse_version(&package.version)
@@ -91,7 +96,7 @@ pub(crate) fn assess_packages(
         ensure!(
             !advisory.name.trim().is_empty()
                 && !advisory.packages.is_empty()
-                && advisory.packages.iter().all(|name| !name.trim().is_empty())
+                && advisory.packages.iter().all(|name| valid_package_key(name))
                 && !advisory.issues.is_empty()
                 && advisory.issues.iter().all(|id| !id.trim().is_empty()),
             "Incomplete Arch advisory identity"
@@ -109,9 +114,6 @@ pub(crate) fn assess_packages(
             "Unknown Arch advisory status for {}",
             advisory.name
         );
-        if advisory.status == "Not affected" {
-            continue;
-        }
         let severity = match advisory.severity.as_str() {
             "Critical" => AdvisorySeverity::Critical,
             "High" => AdvisorySeverity::Important,
@@ -122,12 +124,13 @@ pub(crate) fn assess_packages(
         };
         // Validate independently of installed matches: candidate cache admission
         // calls this with an empty inventory before retaining the whole feed.
-        let fixed = advisory
-            .fixed
-            .as_deref()
-            .filter(|value| !value.is_empty())
+        let published_fix = advisory.fixed.as_deref().filter(|value| !value.is_empty());
+        let fixed = published_fix
             .map(|value| parse_version(value).context("Invalid Arch advisory fixed version"))
             .transpose()?;
+        if advisory.status == "Not affected" {
+            continue;
+        }
         let mut matched_indices = HashSet::new();
         for pkg_name in &advisory.packages {
             let Some(indices) = assessments_by_name.get(pkg_name.as_str()) else {
@@ -138,7 +141,7 @@ pub(crate) fn assess_packages(
                     continue;
                 }
                 if let Some(fixed) = &fixed
-                    && &parsed_versions[idx] >= fixed
+                    && !compare_versions(&parsed_versions[idx], fixed).is_lt()
                 {
                     continue;
                 }
@@ -172,7 +175,7 @@ pub(crate) fn assess_packages(
                             "Status: {}; affected snapshot: {}; fixed: {}",
                             advisory.status,
                             advisory.affected,
-                            advisory.fixed.as_deref().unwrap_or("not published")
+                            published_fix.unwrap_or("not published")
                         ),
                         references,
                     }),
@@ -340,6 +343,58 @@ mod tests {
     }
 
     #[test]
+    fn malformed_package_keys_cannot_silently_skip_matches() {
+        let advisory: AlsaIssue = serde_json::from_str(r#"{"name":"AVG-test","packages":["fixture"],"status":"Vulnerable","severity":"High","affected":"1.0-1","fixed":"","issues":["CVE-test"]}"#).unwrap();
+        let installed = SecurityPackage {
+            origin: SecurityOrigin::Unknown,
+            name: "fixture".into(),
+            version: "1.0-1".into(),
+            advisory_source: None,
+            architecture: None,
+            description: String::new(),
+            licenses: vec![],
+        };
+        let feed = std::slice::from_ref(&advisory);
+        let result = audit_result(std::slice::from_ref(&installed), feed).unwrap();
+        let detail = result.vulnerabilities[0].1[0]
+            .native_advisory
+            .as_ref()
+            .unwrap();
+        assert!(detail.description.ends_with("fixed: not published"));
+        for key in [
+            " fixture",
+            "fixture ",
+            "fix\tture",
+            "fixture\0",
+            "core/fixture",
+            "fixture=1",
+        ] {
+            let mut invalid = advisory.clone();
+            invalid.packages = vec![key.into()];
+            assert!(audit_result(&[], &[invalid]).is_err());
+            let mut malformed = installed.clone();
+            malformed.name = key.into();
+            assert!(audit_result(&[malformed], feed).is_err());
+        }
+    }
+
+    #[test]
+    fn advisory_comparison_handles_large_numeric_segments() {
+        let advisory: AlsaIssue = serde_json::from_str(r#"{"name":"AVG-test","packages":["fixture"],"status":"Fixed","severity":"High","affected":"1.0-1","fixed":"1.18446744073709551616-1","issues":["CVE-test"]}"#).unwrap();
+        let installed = [SecurityPackage {
+            origin: SecurityOrigin::Unknown,
+            name: "fixture".into(),
+            version: "1.2-1".into(),
+            advisory_source: None,
+            architecture: None,
+            description: String::new(),
+            licenses: vec![],
+        }];
+        let result = audit_result(&installed, std::slice::from_ref(&advisory)).unwrap();
+        assert_eq!(result.total_vulnerabilities, 1);
+    }
+
+    #[test]
     fn unknown_severity_and_unpublished_fix_do_not_invent_safety_or_scores() {
         let mut advisory: AlsaIssue = serde_json::from_str(r#"{"name":"AVG-test","packages":["fixture"],"status":"Unknown","severity":"Unknown","affected":"1.0-1","fixed":null,"issues":["CVE-test"]}"#).unwrap();
         let installed = [SecurityPackage {
@@ -428,7 +483,9 @@ mod tests {
             audit_result(&[], std::slice::from_ref(&invalid)).is_err(),
             "cache admission must reject malformed fixed versions without installed matches"
         );
-        assert!(audit_result(&installed, &[invalid]).is_err());
+        assert!(audit_result(&installed, std::slice::from_ref(&invalid)).is_err());
+        invalid.status = "Not affected".into();
+        assert!(audit_result(&[], &[invalid]).is_err());
         let mut unknown = advisory;
         unknown.status = "Unexpected".into();
         assert!(audit_result(&installed, &[unknown]).is_err());

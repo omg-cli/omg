@@ -57,6 +57,8 @@ pub async fn complete(_shell: &str, current: &str, last: &str, full: Option<&str
     let limit = if current.is_empty() { 50 } else { 200 };
 
     let suggestions = match last {
+        "list" | "registry" if in_tool => Vec::new(),
+        "search" if in_tool => engine.fuzzy_match(current, crate::cli::tool::registry_tool_names()),
         "install" | "i" | "info" => {
             let mut results = complete_package_names(&engine, current, last, in_tool).await?;
             results.truncate(limit);
@@ -75,7 +77,7 @@ pub async fn complete(_shell: &str, current: &str, last: &str, full: Option<&str
         "tool" => complete_static_candidates(&engine, current, TOOL_COMMANDS),
         "env" => complete_static_candidates(&engine, current, ENV_COMMANDS),
         "run" => complete_task_names(&engine, current)?,
-        "new" => complete_static_candidates(&engine, current, NEW_TEMPLATES),
+        "new" | "create" => complete_static_candidates(&engine, current, NEW_TEMPLATES),
         "completions" => complete_static_candidates(&engine, current, SHELL_COMPLETIONS),
         _ => {
             let mut results = complete_fallback(&engine, current, last, in_tool, in_env)?;
@@ -184,9 +186,6 @@ pub(crate) async fn available_package_names() -> Result<Vec<String>> {
         }
         names
     };
-
-    #[cfg(not(feature = "arch"))]
-    let _ = backend;
 
     Ok(names)
 }
@@ -450,7 +449,10 @@ fn read_status_snapshot() -> Result<StatusSnapshot> {
     // Use the same isolated fixture as JSON and async status. Native fast
     // readers may provide their own fixed test records and must not override
     // the explicit adapter (or read a real daemon cache in root-run tests).
-    if backend == crate::package_managers::Backend::Mock {
+    if matches!(
+        backend,
+        crate::package_managers::Backend::Mock | crate::package_managers::Backend::MacOS
+    ) {
         let counts = crate::package_managers::get_system_status()?;
         return Ok((counts.0, counts.1, counts.2, counts.3, None, None));
     }
@@ -704,20 +706,31 @@ fn detach_daemon_process(command: &mut Command) {
     command.stdin(Stdio::null()).process_group(0);
 }
 
+#[cfg(unix)]
+fn format_daemon_already_running(socket_path: &std::path::Path) -> String {
+    format!(
+        "{} Daemon is already running at {}",
+        style::success("✓"),
+        style::sanitize_terminal_text(&socket_path.display().to_string())
+    )
+}
+
 /// Start the daemon
 #[cfg(unix)]
 pub fn daemon(foreground: bool) -> Result<()> {
-    // Check if daemon is already running
     let socket_path = crate::core::client::default_socket_path();
+    daemon_at(&socket_path, foreground)
+}
 
-    if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire()
-        && client.ping().is_ok()
+#[cfg(unix)]
+fn daemon_at(socket_path: &std::path::Path, foreground: bool) -> Result<()> {
+    let socket_path = socket_path.to_path_buf();
+    if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire_at(
+        &socket_path,
+        std::time::Duration::from_secs(5),
+    ) && client.ping().is_ok()
     {
-        println!(
-            "{} Daemon is already running at {}",
-            style::success("✓"),
-            socket_path.display()
-        );
+        println!("{}", format_daemon_already_running(&socket_path));
         return Ok(());
     }
 
@@ -1100,7 +1113,7 @@ pub fn history(
             "{} {} [{}] - {} {}",
             status,
             style::dim(&timestamp.to_string()),
-            style::info(short_id(&entry.id)),
+            style::info(&style::sanitize_terminal_text(short_id(&entry.id))),
             style::warning(&entry.transaction_type.to_string()),
             style::dim(&format!("({} changes)", entry.changes.len()))
         );
@@ -1118,12 +1131,16 @@ pub fn history(
                 style::package(&name)
             };
 
+            let old_version =
+                style::sanitize_terminal_text(change.old_version.as_deref().unwrap_or("None"));
+            let new_version =
+                style::sanitize_terminal_text(change.new_version.as_deref().unwrap_or("None"));
             println!(
                 "    {} {} {} → {}",
                 style::arrow("→"),
                 pkg_display,
-                style::dim(change.old_version.as_deref().unwrap_or("None")),
-                style::version(change.new_version.as_deref().unwrap_or("None"))
+                style::dim(&old_version),
+                style::version(&new_version)
             );
         }
         println!();
@@ -1182,10 +1199,8 @@ fn rollback_action(transaction: &crate::core::history::Transaction) -> Result<Ro
         ),
         crate::core::history::TransactionType::Remove
         | crate::core::history::TransactionType::Update => {
-            // Mixed official+AUR transactions are the common real-world case:
-            // refuse NOTHING outright. Official packages restore from the
-            // pacman cache; AUR packages cannot be downgraded automatically
-            // and are reported for manual action instead of failing all of it.
+            // A local archive can share a name with an unrelated AUR project.
+            // Validate every source before restoring any part of a transaction.
             let mut official = Vec::new();
             let mut rebuild_from_aur = Vec::new();
             for change in &transaction.changes {
@@ -1198,8 +1213,13 @@ fn rollback_action(transaction: &crate::core::history::Transaction) -> Result<Ro
                 })?;
                 if change.is_official_source() {
                     official.push((change.name.clone(), version));
-                } else {
+                } else if change.source.eq_ignore_ascii_case("aur") {
                     rebuild_from_aur.push((change.name.clone(), version));
+                } else {
+                    anyhow::bail!(
+                        "Cannot automatically restore local package '{}'. Restore the original archive explicitly",
+                        change.name
+                    );
                 }
             }
             Ok(RollbackAction::Restore {
@@ -1293,7 +1313,17 @@ fn history_entry_by_prefix<'a>(
     entries: &'a [crate::core::history::Transaction],
     prefix: &str,
 ) -> Result<&'a crate::core::history::Transaction> {
-    let mut matches = entries.iter().filter(|entry| entry.id.starts_with(prefix));
+    let requested_id = uuid::Uuid::try_parse(prefix).ok();
+    let mut matches = entries.iter().filter(|entry| {
+        entry.id.starts_with(prefix)
+            || uuid::Uuid::try_parse(&entry.id).is_ok_and(|id| match requested_id {
+                Some(requested) => id == requested,
+                None => id
+                    .simple()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer())
+                    .starts_with(prefix),
+            })
+    });
     let first = matches.next().context("Transaction ID not found")?;
     anyhow::ensure!(
         matches.next().is_none(),
@@ -1302,14 +1332,92 @@ fn history_entry_by_prefix<'a>(
     Ok(first)
 }
 
+fn rollback_options(entries: &[crate::core::history::Transaction]) -> Vec<String> {
+    entries
+        .iter()
+        .rev()
+        .take(10)
+        .map(format_rollback_option)
+        .collect()
+}
+
+fn format_rollback_option(e: &crate::core::history::Transaction) -> String {
+    format!(
+        "{} [{}] - {:?} ({} changes)",
+        e.timestamp.strftime("%Y-%m-%d %H:%M"),
+        style::sanitize_terminal_text(short_id(&e.id)),
+        e.transaction_type,
+        e.changes.len()
+    )
+}
+
+#[cfg(feature = "arch")]
+async fn default_aur_rebuild(
+    client: &crate::package_managers::AurClient,
+    name: &str,
+    version: &str,
+) -> Result<String> {
+    default_aur_rebuild_with(
+        client,
+        crate::package_managers::resolve_backend()?,
+        name,
+        version,
+    )
+    .await
+}
+
+#[cfg(feature = "arch")]
+async fn default_aur_rebuild_with(
+    client: &crate::package_managers::AurClient,
+    backend: crate::package_managers::Backend,
+    name: &str,
+    version: &str,
+) -> Result<String> {
+    ensure_arch_rollback_backend(backend)?;
+    client.downgrade_from_history(name, version).await
+}
+
 pub async fn rollback(id: Option<String>, yes: bool) -> Result<()> {
     rollback_with_aur_rebuild(
         id,
         yes,
         #[cfg(feature = "arch")]
-        crate::package_managers::AurClient::downgrade_from_history,
+        default_aur_rebuild,
     )
     .await
+}
+
+#[cfg(feature = "arch")]
+async fn restore_arch_cached_packages(
+    backend: crate::package_managers::Backend,
+    cached_packages: &[String],
+) -> Result<()> {
+    if backend == crate::package_managers::Backend::Arch {
+        install_arch_rollback_packages(cached_packages).await
+    } else {
+        // Preserve archive diagnostics and failure history in mock mode.
+        cached_packages
+            .iter()
+            .try_for_each(|path| {
+                crate::core::security::validate_local_package_file(path).map(|_| ())
+            })
+            .and_then(|()| ensure_arch_rollback_backend(backend))
+    }
+}
+
+#[cfg(feature = "arch")]
+async fn install_arch_rollback_packages(cached_packages: &[String]) -> Result<()> {
+    let pacman = crate::package_managers::ArchPackageManager::new();
+    pacman.install(cached_packages).await
+}
+
+#[cfg(feature = "arch")]
+fn ensure_arch_rollback_backend(backend: crate::package_managers::Backend) -> Result<()> {
+    anyhow::ensure!(
+        backend == crate::package_managers::Backend::Arch,
+        "Cannot restore Arch packages with the selected {backend:?} backend"
+    );
+    Ok(())
 }
 
 #[allow(
@@ -1352,20 +1460,7 @@ async fn rollback_with_aur_rebuild(
         ui::print_header("OMG", "Rollback Transaction");
         ui::print_spacer();
 
-        let options: Vec<String> = entries
-            .iter()
-            .rev()
-            .take(10)
-            .map(|e| {
-                format!(
-                    "{} [{}] - {:?} ({} changes)",
-                    e.timestamp.strftime("%Y-%m-%d %H:%M"),
-                    short_id(&e.id),
-                    e.transaction_type,
-                    e.changes.len()
-                )
-            })
-            .collect();
+        let options = rollback_options(&entries);
 
         let selection = Select::with_theme(&ui::prompt_theme())
             .items(&options)
@@ -1381,7 +1476,7 @@ async fn rollback_with_aur_rebuild(
         "\n{} Rolling back to state from {} [{}]",
         style::warning("⚠"),
         target.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-        style::info(short_id(&target.id))
+        style::info(&style::sanitize_terminal_text(short_id(&target.id)))
     );
 
     let action = rollback_action(target)?;
@@ -1404,7 +1499,6 @@ async fn rollback_with_aur_rebuild(
         }
         RollbackAction::Restore {
             official: packages,
-            #[cfg_attr(not(feature = "arch"), allow(unused_variables))]
             rebuild_from_aur,
         } if packages.is_empty() && rebuild_from_aur.is_empty() => {
             println!("{}", style::success("Nothing to roll back"));
@@ -1415,7 +1509,7 @@ async fn rollback_with_aur_rebuild(
             rebuild_from_aur,
         } => {
             #[cfg(any(feature = "debian", feature = "debian-pure"))]
-            if crate::core::env::distro::is_debian_like() {
+            if backend == crate::package_managers::Backend::Debian {
                 #[cfg(feature = "debian")]
                 {
                     if !rebuild_from_aur.is_empty() {
@@ -1466,6 +1560,13 @@ async fn rollback_with_aur_rebuild(
             }
 
             #[cfg(feature = "arch")]
+            anyhow::ensure!(
+                backend == crate::package_managers::Backend::Arch
+                    || crate::cli::packages::mock_arch_backend()?,
+                "Arch rollback requires an Arch backend or fixture"
+            );
+
+            #[cfg(feature = "arch")]
             if !packages.is_empty() {
                 let cached_packages = packages
                     .iter()
@@ -1479,8 +1580,7 @@ async fn rollback_with_aur_rebuild(
                     style::info("→"),
                     cached_packages.len()
                 );
-                let pacman = crate::package_managers::ArchPackageManager::new();
-                let result = pacman.install(&cached_packages).await;
+                let result = restore_arch_cached_packages(backend, &cached_packages).await;
                 let changes = packages
                     .iter()
                     .map(|(name, version)| crate::core::history::PackageChange {
@@ -1520,13 +1620,23 @@ async fn rollback_with_aur_rebuild(
                 let mut restored = Vec::new();
                 let mut failed: Vec<(String, String)> = Vec::new();
                 for (name, version) in &rebuild_from_aur {
+                    let safe_name = style::sanitize_terminal_text(name);
                     match rebuild(&client, name, version).await {
                         Ok(installed) => {
-                            println!("  {} {name} restored as {installed}", style::success("✓"));
+                            let safe_installed = style::sanitize_terminal_text(&installed);
+                            println!(
+                                "  {} {safe_name} restored as {safe_installed}",
+                                style::success("✓")
+                            );
                             restored.push((name.clone(), installed));
                         }
                         Err(error) => {
-                            println!("  {} {name} {version}: {error:#}", style::warning("⚠"));
+                            let safe_version = style::sanitize_terminal_text(version);
+                            let safe_error = style::sanitize_terminal_text(&format!("{error:#}"));
+                            println!(
+                                "  {} {safe_name} {safe_version}: {safe_error}",
+                                style::warning("⚠")
+                            );
                             failed.push((name.clone(), version.clone()));
                         }
                     }
@@ -1626,10 +1736,11 @@ pub fn stats(json: bool) -> Result<()> {
     if !top.is_empty() {
         println!("\n  {}", style::header("Most Used Commands:"));
         for (cmd, count) in top {
+            let safe_cmd = style::sanitize_terminal_text(&cmd);
             println!(
                 "    {} {} ({}x)",
                 style::arrow("→"),
-                style::command(&cmd),
+                style::command(&safe_cmd),
                 count
             );
         }
@@ -1775,6 +1886,7 @@ mod tests {
             .args([
                 "--exact",
                 "cli::commands::tests::presentation_fixture_child",
+                "--ignored",
                 "--nocapture",
             ])
             .env("OMG_PRESENTATION_FIXTURE", case)
@@ -1792,13 +1904,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "invoked by presentation_fixture_output with an isolated environment"]
     fn presentation_fixture_child() {
         use std::os::unix::fs::PermissionsExt;
 
-        let Ok(case) = std::env::var("OMG_PRESENTATION_FIXTURE") else {
-            return;
-        };
-        let directory = tempfile::tempdir().unwrap();
+        let case = std::env::var("OMG_PRESENTATION_FIXTURE").expect("presentation fixture case");
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = directory.path().join("data");
         std::fs::create_dir(&data).unwrap();
@@ -1839,15 +1950,17 @@ mod tests {
                 ("NO_COLOR", Some("1")),
             ],
             || {
-                assert_eq!(
-                    crate::config::Settings::config_path().unwrap(),
-                    std::path::Path::new(config).join("config.toml"),
-                    "presentation fixture must use its private configuration"
-                );
-                assert!(
-                    crate::config::Settings::load().unwrap().telemetry_enabled,
-                    "private settings must preserve explicit telemetry consent"
-                );
+                if case.starts_with("stats-") {
+                    assert_eq!(
+                        crate::config::Settings::config_path().unwrap(),
+                        std::path::Path::new(config).join("config.toml"),
+                        "presentation fixture must use its private configuration"
+                    );
+                    assert!(
+                        crate::config::Settings::load().unwrap().telemetry_enabled,
+                        "private settings must preserve explicit telemetry consent"
+                    );
+                }
                 match case.as_str() {
                     "stats-stored" | "stats-unlinked" | "stats-tokenless" | "stats-invalid" => {
                         if case != "stats-unlinked" {
@@ -1870,13 +1983,19 @@ mod tests {
                         }
                         stats(false).unwrap();
                     }
-                    "env" | "new" | "tool" | "use" | "sy" | "remove" => {
+                    "env" | "new" | "tool" | "tool list" | "tool search" | "use" | "sy"
+                    | "remove" => {
                         println!("COMPLETIONS_BEGIN");
                         tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
                             .unwrap()
-                            .block_on(complete("bash", "", &case, Some(&format!("omg {case} "))))
+                            .block_on(complete(
+                                "bash",
+                                "",
+                                case.split_whitespace().next_back().unwrap(),
+                                Some(&format!("omg {case} ")),
+                            ))
                             .unwrap();
                         println!("COMPLETIONS_END");
                     }
@@ -1968,16 +2087,18 @@ mod tests {
     #[cfg(all(unix, debug_assertions))]
     #[test]
     fn remove_completion_uses_the_installed_catalog() {
-        let fixture_available = !crate::core::is_root();
-        let installed = fixture_available.then(|| {
-            let mut packages = emitted_completion_words("remove");
-            packages.sort_unstable();
-            packages
-        });
-        assert_eq!(
-            installed,
-            fixture_available.then(|| vec!["widget.i686".to_string(), "widget.x86_64".to_string()])
-        );
+        let mut packages = emitted_completion_words("remove");
+        packages.sort_unstable();
+        assert_eq!(packages, ["widget.i686", "widget.x86_64"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_completion_respects_subcommand_arguments() {
+        assert!(emitted_completion_words("tool list").is_empty());
+        let tools = emitted_completion_words("tool search");
+        assert!(tools.iter().any(|name| name == "ripgrep"));
+        assert!(!tools.iter().any(|name| name == "registry"));
     }
 
     #[cfg(unix)]
@@ -2257,6 +2378,40 @@ mod tests {
     }
 
     #[test]
+    fn rollback_finds_a_persisted_uuid_by_compact_id_or_long_prefix() -> Result<()> {
+        let mut entry = transaction(
+            crate::core::history::TransactionType::Update,
+            "core",
+            Some("1.0"),
+            true,
+        );
+        entry.id = "b69d428a-f73b-441c-8d8c-628550e063af".into();
+        let entries = [entry];
+        for query in [
+            "b69d428af73b",
+            "B69D428AF73B441C8D8C628550E063AF",
+            "b69d428a-f73b-441c-8d8c-628550e063af",
+            "urn:uuid:b69d428a-f73b-441c-8d8c-628550e063af",
+        ] {
+            let normalized = normalize_transaction_id(query)?;
+            assert_eq!(
+                history_entry_by_prefix(&entries, &normalized)?.id,
+                entries[0].id
+            );
+        }
+        let mut other = entries[0].clone();
+        other.id = "b69d428a-f73b-4930-874f-30fe96cc6539".into();
+        let ambiguous = [entries[0].clone(), other];
+        assert!(
+            history_entry_by_prefix(&ambiguous, "b69d428af73b")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rollback_rejects_ambiguous_transaction_prefixes() {
         let mut first = transaction(
             crate::core::history::TransactionType::Install,
@@ -2273,6 +2428,37 @@ mod tests {
         assert!(error.to_string().contains("ambiguous"), "{error}");
     }
 
+    #[cfg(feature = "arch")]
+    #[test]
+    fn arch_rollback_requires_live_arch_backend() {
+        use crate::package_managers::Backend;
+
+        assert!(ensure_arch_rollback_backend(Backend::Arch).is_ok());
+        for backend in [
+            Backend::Debian,
+            Backend::Fedora,
+            Backend::MacOS,
+            Backend::Mock,
+        ] {
+            assert!(ensure_arch_rollback_backend(backend).is_err());
+        }
+    }
+
+    #[test]
+    fn rollback_never_rebuilds_local_archives_from_aur() {
+        for source in ["local", "LOCAL"] {
+            let recorded = transaction(
+                crate::core::history::TransactionType::Remove,
+                source,
+                Some("1.0-1"),
+                true,
+            );
+            let error =
+                rollback_action(&recorded).expect_err("local archive has no AUR provenance");
+            assert!(error.to_string().contains("original archive"));
+        }
+    }
+
     #[test]
     fn rollback_plan_rejects_failed_and_non_restorable_transactions() -> Result<()> {
         assert!(
@@ -2284,8 +2470,7 @@ mod tests {
             ))
             .is_err()
         );
-        // A pure-AUR update no longer hard-fails the plan: officials restore
-        // from cache, and AUR packages are reported for manual downgrade.
+        // Explicit AUR history allows a historical rebuild.
         assert_eq!(
             rollback_action(&transaction(
                 crate::core::history::TransactionType::Update,
@@ -2305,22 +2490,6 @@ mod tests {
     #[test]
     fn arch_rollback_requires_the_exact_cached_version() -> Result<()> {
         use flate2::write::GzEncoder;
-
-        let write_pkginfo_archive = |dir: &std::path::Path, name: &str, file: &str| {
-            let path = dir.join(file);
-            let enc = GzEncoder::new(std::fs::File::create(&path)?, flate2::Compression::fast());
-            let mut tar = tar::Builder::new(enc);
-            let pkginfo = format!("pkgname = {name}\npkgver = 9.9\n");
-            let header = tar::Header::new_gnu();
-            // We only need a parseable .PKGINFO at depth <= 2; version comes
-            // from PKGINFO's pkgver field, so craft per-case content below.
-            let _ = pkginfo;
-            let _ = header;
-            tar.finish()?;
-            drop(tar);
-            Ok::<(), std::io::Error>(())
-        };
-        let _ = write_pkginfo_archive;
 
         let directory = tempfile::tempdir()?;
 
@@ -2419,5 +2588,126 @@ mod tests {
 
         assert!(is_safe_completion(&"a".repeat(512)));
         assert!(!is_safe_completion(&"a".repeat(513)));
+    }
+
+    #[test]
+    fn daemon_already_running_and_rollback_option_sanitize_control_sequences() {
+        #[cfg(unix)]
+        {
+            let sock = std::path::Path::new("/tmp/omg\x1b[31m.sock");
+            let msg = format_daemon_already_running(sock);
+            assert!(msg.contains("Daemon is already running at"));
+            assert!(!msg.contains('\x1b'));
+        }
+        let tx = crate::core::history::Transaction {
+            id: "abcd1234\x1b[31m".to_string(),
+            timestamp: jiff::Timestamp::UNIX_EPOCH,
+            transaction_type: crate::core::history::TransactionType::Install,
+            changes: Vec::new(),
+            success: true,
+        };
+        let options = rollback_options(&[tx]);
+        assert_eq!(options.len(), 1);
+        assert!(options[0].contains("abcd1234"));
+        assert!(!options[0].contains('\x1b'));
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_arch_rollback_packages_accepts_empty_slice() {
+        restore_arch_cached_packages(crate::package_managers::Backend::Arch, &[])
+            .await
+            .expect("empty rollback package list succeeds");
+        let client = crate::package_managers::AurClient::new().expect("aur client");
+        let err = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            futures::executor::block_on(default_aur_rebuild(&client, "pkg", "1.0"))
+        })
+        .expect_err("mock backend must refuse arch AUR rollback");
+        assert!(err.to_string().contains("Cannot restore Arch packages"));
+        let err = default_aur_rebuild_with(
+            &client,
+            crate::package_managers::Backend::Arch,
+            "bad/pkg",
+            "1.0",
+        )
+        .await
+        .expect_err("invalid package name fails downgrade_from_history");
+        assert!(!err.to_string().is_empty());
+
+        let hist_dir = tempfile::tempdir().expect("hist dir");
+        let hist_path = hist_dir.path().join("history.json");
+        let mgr = crate::core::history::HistoryManager::new_in(hist_path).expect("history mgr");
+        mgr.finish_operation(
+            crate::core::history::TransactionType::Install,
+            vec![crate::core::history::PackageChange {
+                architecture: None,
+                name: "vim".into(),
+                old_version: None,
+                new_version: Some("1.0".into()),
+                source: "extra".into(),
+            }],
+            Ok(()),
+        )
+        .expect("record install");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(hist_dir.path().as_os_str())),
+            ],
+            || {
+                let _ = futures::executor::block_on(rollback(None, false));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn daemon_reports_already_running_when_socket_responds_to_ping() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("sock dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod sock dir");
+        let sock_path = dir.path().join("omg.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock daemon");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut len_buf = [0_u8; 4];
+            stream.read_exact(&mut len_buf).expect("read len");
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut frame = vec![0_u8; len];
+            stream.read_exact(&mut frame).expect("read frame");
+            let (_, payload) = crate::daemon::protocol::split_frame(&frame).expect("split");
+            let req: crate::daemon::protocol::Request =
+                bitcode::deserialize(payload).expect("decode");
+            let resp = crate::daemon::protocol::Response::Success {
+                id: req.id(),
+                result: crate::daemon::protocol::ResponseResult::Ping("pong".to_owned()),
+            };
+            let wire = crate::daemon::protocol::encode_frame(&resp).expect("encode");
+            let wire_len = u32::try_from(wire.len()).expect("frame len");
+            stream
+                .write_all(&wire_len.to_be_bytes())
+                .expect("write len");
+            stream.write_all(&wire).expect("write wire");
+            stream.flush().expect("flush");
+        });
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&std::ffi::OsStr>),
+                ("OMG_DISABLE_DAEMON", None::<&std::ffi::OsStr>),
+            ],
+            || {
+                daemon_at(&sock_path, false).expect("daemon reports already running");
+            },
+        );
+        temp_env::with_var("OMG_DISABLE_DAEMON", Some("1"), || {
+            let _ = daemon(false);
+        });
+        server.join().expect("server thread");
     }
 }

@@ -37,7 +37,7 @@ omg env check
 omg run build
 ```
 
-An environment check detects drift; it does not install dependencies or prove reproducible builds. Preserve ecosystem lockfiles. A global `--json` option does not imply every command emits a stable machine-readable result, and vulnerability findings alone do not make `omg audit scan` fail. Inspect command-specific behavior before using it as a CI gate.
+An environment check detects drift; it does not install dependencies or prove reproducible builds. Preserve ecosystem lockfiles. A global `--json` option does not imply every command emits a stable machine-readable result, and the default `omg audit scan` reports findings without failing on them. Use `omg audit scan --fail-on-findings` when the job must fail on a finding.
 
 Keep tokens in the CI secret store. Do not expose publishing credentials to untrusted pull requests or write them into shell startup files. Cache only rebuildable artifacts, with backend and version in the cache key; do not publish account credentials, history, or audit data as a build cache.
 

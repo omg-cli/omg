@@ -6,7 +6,7 @@
 use std::fs::File;
 #[cfg(test)]
 use std::io::BufReader;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -16,6 +16,7 @@ use flate2::read::GzDecoder;
 use futures::StreamExt;
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tracing::{info, instrument};
 
 use crate::config::Settings;
@@ -153,19 +154,57 @@ fn lock_metadata(location: &MetadataRoot, access: MetadataAccess) -> Result<Meta
 }
 
 fn current_generation(root: &Path) -> Result<Option<(Manifest, AurIndex)>> {
-    let bytes = match std::fs::read(root.join("manifest.json")) {
-        Ok(bytes) => bytes,
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let manifest_path = root.join("manifest.json");
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&manifest_path)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
+    }
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES,
+        "Invalid AUR metadata manifest file"
+    );
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    (&mut file)
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+        "AUR metadata manifest exceeds size limit"
+    );
     let manifest: Manifest =
         serde_json::from_slice(&bytes).context("Invalid AUR metadata manifest")?;
     let (archive, index) = generation_paths(root, &manifest)?;
     anyhow::ensure!(
-        std::fs::metadata(archive)?.is_file(),
+        std::fs::symlink_metadata(archive)?.is_file(),
         "AUR metadata archive is missing"
     );
     Ok(Some((manifest, AurIndex::open(&index)?)))
+}
+
+fn try_lock_shared_metadata(location: &MetadataRoot) -> Result<Option<MetadataLock>> {
+    match lock_metadata(location, MetadataAccess::Shared) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn open_fresh_metadata_index_at(
@@ -173,19 +212,11 @@ fn open_fresh_metadata_index_at(
     ttl: Duration,
 ) -> Result<Option<AurIndex>> {
     let root = location.path();
-    let _lock = match lock_metadata(location, MetadataAccess::Shared) {
-        Ok(lock) => lock,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
+    let Some(_lock) = try_lock_shared_metadata(location)? else {
+        return Ok(None);
     };
     let manifest = root.join("manifest.json");
-    let fresh = std::fs::metadata(manifest)
+    let fresh = std::fs::symlink_metadata(manifest)
         .and_then(|m| m.modified())
         .is_ok_and(|modified| modified_within_ttl(modified, ttl));
     if !fresh {
@@ -227,6 +258,25 @@ pub async fn sync_aur_metadata(
     sync_aur_metadata_at(client, settings, force, metadata_root(), AUR_META_URL).await
 }
 
+fn read_current_generation_freshness(
+    location: &MetadataRoot,
+    ttl: Duration,
+) -> Result<Option<(Manifest, bool)>> {
+    let Some(_shared_lock) = try_lock_shared_metadata(location)? else {
+        return Ok(None);
+    };
+    let root = location.path();
+    let current = current_generation(&root).unwrap_or_else(|error| {
+        tracing::warn!("Ignoring incomplete AUR metadata generation: {error}");
+        None
+    });
+    let fresh = current.is_some()
+        && std::fs::symlink_metadata(root.join("manifest.json"))
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified_within_ttl(modified, ttl));
+    Ok(current.map(|(manifest, _)| (manifest, fresh)))
+}
+
 async fn sync_aur_metadata_at(
     client: &reqwest::Client,
     settings: &Settings,
@@ -239,48 +289,23 @@ async fn sync_aur_metadata_at(
     }
 
     let root = location.path();
-    let publication_lock =
-        tokio::task::spawn_blocking(move || lock_metadata(&location, MetadataAccess::Exclusive))
+    let read_location = location.clone();
+    let ttl = Duration::from_secs(settings.aur.metadata_cache_ttl_secs);
+    let current =
+        tokio::task::spawn_blocking(move || read_current_generation_freshness(&read_location, ttl))
             .await??;
-    let current = current_generation(&root).unwrap_or_else(|error| {
-        tracing::warn!("Ignoring incomplete AUR metadata generation: {error}");
-        None
-    });
-    if !force && current.is_some() {
-        let fresh = std::fs::metadata(root.join("manifest.json"))
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| {
-                modified_within_ttl(
-                    modified,
-                    Duration::from_secs(settings.aur.metadata_cache_ttl_secs),
-                )
-            });
-        if fresh {
-            return Ok(());
-        }
+
+    if !force && current.as_ref().is_some_and(|(_, fresh)| *fresh) {
+        return Ok(());
     }
     if current.is_none() && !force {
-        let legacy = root.join("packages-meta-ext-v1.json.gz");
-        let fresh = std::fs::metadata(&legacy)
-            .and_then(|m| m.modified())
-            .is_ok_and(|modified| {
-                modified_within_ttl(
-                    modified,
-                    Duration::from_secs(settings.aur.metadata_cache_ttl_secs),
-                )
-            });
-        if fresh {
-            let root = root.clone();
-            tokio::task::spawn_blocking(move || {
-                let _publication_lock = publication_lock;
-                anyhow::ensure!(
-                    std::fs::metadata(&legacy)?.len() <= MAX_AUR_METADATA_BYTES,
-                    "legacy AUR metadata exceeds size limit"
-                );
-                let bytes = std::fs::read(legacy)?;
-                publish_generation(&root, &bytes, AurMetaCache::default())
-            })
-            .await??;
+        let root_for_legacy = root.clone();
+        let loc_for_legacy = location.clone();
+        let migrated = tokio::task::spawn_blocking(move || -> Result<bool> {
+            migrate_fresh_legacy_archive(&loc_for_legacy, &root_for_legacy, ttl)
+        })
+        .await??;
+        if migrated {
             return Ok(());
         }
     }
@@ -297,10 +322,11 @@ async fn sync_aur_metadata_at(
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         let (manifest, _) =
             current.context("AUR metadata server returned 304 without a complete generation")?;
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || {
-            let _publication_lock = publication_lock;
-            commit_manifest(&root, &manifest)
+        let root_for_304 = root.clone();
+        let loc_for_304 = location.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _publication_lock = lock_metadata(&loc_for_304, MetadataAccess::Exclusive)?;
+            refresh_generation(&root_for_304, &manifest)
         })
         .await??;
         return Ok(());
@@ -308,7 +334,6 @@ async fn sync_aur_metadata_at(
 
     let response = response.error_for_status()?;
 
-    // Capture headers before consuming body
     let etag = response
         .headers()
         .get(ETAG)
@@ -326,32 +351,101 @@ async fn sync_aur_metadata_at(
             "AUR metadata declares {length} bytes, exceeding the {MAX_AUR_METADATA_BYTES}-byte limit"
         );
     }
-    let mut bytes = Vec::new();
+
+    let root_for_staging = root.clone();
+    let (staging_dir, std_archive) =
+        tokio::task::spawn_blocking(move || create_staging_archive(&root_for_staging)).await??;
+    let mut archive_file = tokio::fs::File::from_std(std_archive);
+    let mut downloaded = 0u64;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Failed to read AUR metadata")?;
-        let next_len = bytes
-            .len()
-            .checked_add(chunk.len())
+        let chunk_len = u64::try_from(chunk.len()).context("AUR metadata chunk is too large")?;
+        downloaded = downloaded
+            .checked_add(chunk_len)
             .context("AUR metadata byte count overflowed")?;
         anyhow::ensure!(
-            u64::try_from(next_len).unwrap_or(u64::MAX) <= MAX_AUR_METADATA_BYTES,
+            downloaded <= MAX_AUR_METADATA_BYTES,
             "AUR metadata exceeded the {MAX_AUR_METADATA_BYTES}-byte limit"
         );
-        bytes.extend_from_slice(&chunk);
+        archive_file
+            .write_all(&chunk)
+            .await
+            .context("Failed to write AUR metadata archive")?;
     }
+    archive_file
+        .flush()
+        .await
+        .context("Failed to flush AUR metadata archive")?;
+    archive_file
+        .sync_all()
+        .await
+        .context("Failed to sync AUR metadata archive")?;
+    drop(archive_file);
+
     let validators = AurMetaCache {
         etag,
         last_modified,
     };
-    tokio::task::spawn_blocking(move || {
-        let _publication_lock = publication_lock;
-        publish_generation(&root, &bytes, validators)
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let staged = finalize_staged_generation(staging_dir)?;
+        let _publication_lock = lock_metadata(&location, MetadataAccess::Exclusive)?;
+        let expected = current
+            .as_ref()
+            .map(|(manifest, _)| manifest.generation.as_str());
+        publish_if_unchanged(&root, staged, validators, expected)
     })
     .await??;
 
     info!("AUR metadata synced and indexed");
     Ok(())
+}
+
+/// Migrate a fresh legacy `packages-meta-ext-v1.json.gz` archive without
+/// `stat -> open` TOCTOU or full-file heap buffering.
+fn migrate_fresh_legacy_archive(
+    location: &MetadataRoot,
+    root: &Path,
+    ttl: Duration,
+) -> Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let legacy = root.join("packages-meta-ext-v1.json.gz");
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&legacy)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "legacy AUR metadata must be a regular file");
+    let fresh = meta
+        .modified()
+        .is_ok_and(|modified| modified_within_ttl(modified, ttl));
+    if !fresh {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        meta.len() <= MAX_AUR_METADATA_BYTES,
+        "legacy AUR metadata exceeds size limit"
+    );
+
+    let (generation, mut staging_file) = create_staging_archive(root)?;
+    let mut bounded = Read::by_ref(&mut file).take(MAX_AUR_METADATA_BYTES + 1);
+    let copied = std::io::copy(&mut bounded, &mut staging_file)?;
+    anyhow::ensure!(
+        copied <= MAX_AUR_METADATA_BYTES,
+        "legacy AUR metadata exceeds size limit"
+    );
+    staging_file.sync_all()?;
+    drop(staging_file);
+    let staged = finalize_staged_generation(generation)?;
+    let _publication_lock = lock_metadata(location, MetadataAccess::Exclusive)?;
+    publish_if_unchanged(root, staged, AurMetaCache::default(), None)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -381,25 +475,107 @@ fn commit_manifest(root: &Path, manifest: &Manifest) -> Result<()> {
     persist_file_atomically(&root.join("manifest.json"), &serde_json::to_vec(manifest)?)
 }
 
-fn publish_generation(root: &Path, bytes: &[u8], validators: AurMetaCache) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+fn refresh_generation(root: &Path, requested: &Manifest) -> Result<()> {
+    let (active, _) = current_generation(root)?
+        .context("AUR metadata generation disappeared during revalidation")?;
+    if active.generation == requested.generation {
+        commit_manifest(root, &active)?;
+    }
+    Ok(())
+}
 
-    std::fs::create_dir_all(root)?;
+fn create_staging_archive(root: &Path) -> Result<(tempfile::TempDir, File)> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)?;
     let generation = tempfile::Builder::new()
-        .prefix("gen-")
+        .prefix("staging-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(root)?;
     let archive = generation.path().join("archive.gz");
-    let index = generation.path().join("index.rkyv");
-    let mut file = File::options()
+    let file = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&archive)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    Ok((generation, file))
+}
+
+fn finalize_staged_generation(generation: tempfile::TempDir) -> Result<tempfile::TempDir> {
+    let archive = generation.path().join("archive.gz");
+    let index = generation.path().join("index.rkyv");
     build_index(&archive, &index)?;
     File::open(generation.path())?.sync_all()?;
+    Ok(generation)
+}
+
+#[cfg(test)]
+fn stage_generation(root: &Path, bytes: &[u8]) -> Result<tempfile::TempDir> {
+    let (generation, mut file) = create_staging_archive(root)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    finalize_staged_generation(generation)
+}
+
+fn remove_old_generation(path: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(path) {
+        tracing::debug!(%error, path = %path.display(), "Failed to remove old AUR metadata generation");
+    }
+}
+
+fn prune_old_generations(root: &Path, active_generation: &str) {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::debug!(%error, root = %root.display(), "Failed to read AUR metadata root for pruning");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("gen-") || name_str == active_generation {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        remove_old_generation(&entry.path());
+    }
+}
+
+// Called under the publication lock. A delayed download or legacy migration
+// must not overwrite a complete generation published while it was staging.
+fn publish_if_unchanged(
+    root: &Path,
+    staged: tempfile::TempDir,
+    validators: AurMetaCache,
+    expected: Option<&str>,
+) -> Result<()> {
+    // An incomplete generation remains eligible for repair, as at request time.
+    if let Ok(Some((active, _))) = current_generation(root)
+        && Some(active.generation.as_str()) != expected
+    {
+        return Ok(());
+    }
+    commit_staged_generation(root, staged, validators)
+}
+
+fn commit_staged_generation(
+    root: &Path,
+    staged: tempfile::TempDir,
+    validators: AurMetaCache,
+) -> Result<()> {
+    // Only expose gen-* to pruning after acquiring the publication lock.
+    let generation = tempfile::Builder::new().prefix("gen-").tempdir_in(root)?;
+    std::fs::rename(staged.path(), generation.path())?;
+    let _ = staged.keep();
     let name = generation
         .path()
         .file_name()
@@ -407,14 +583,21 @@ fn publish_generation(root: &Path, bytes: &[u8], validators: AurMetaCache) -> Re
         .to_str()
         .context("invalid generation name")?
         .to_owned();
-    let _persisted = generation.keep();
     File::open(root)?.sync_all()?;
     let manifest = Manifest {
-        generation: name,
+        generation: name.clone(),
         validators,
     };
     commit_manifest(root, &manifest).context("Failed to publish AUR metadata generation")?;
+    let _persisted = generation.keep();
+    prune_old_generations(root, &name);
     Ok(())
+}
+
+#[cfg(test)]
+fn publish_generation(root: &Path, bytes: &[u8], validators: AurMetaCache) -> Result<()> {
+    let staged = stage_generation(root, bytes)?;
+    commit_staged_generation(root, staged, validators)
 }
 
 #[cfg(test)]
@@ -633,6 +816,60 @@ mod tests {
         assert!(index.get("legacy").is_some());
         assert!(manifest.validators.etag.is_none());
         assert!(manifest.validators.last_modified.is_none());
+    }
+
+    #[test]
+    fn legacy_migration_rejects_symlink_fifo_and_oversized_files() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let location = MetadataRoot::new(directory.path().join("aur"));
+        let root = location.path();
+        std::fs::create_dir_all(&root).expect("create root");
+        let legacy = root.join("packages-meta-ext-v1.json.gz");
+
+        let target = directory.path().join("outside.gz");
+        std::fs::write(&target, catalogue("outside")).expect("write target");
+        std::os::unix::fs::symlink(&target, &legacy).expect("symlink legacy");
+        assert!(migrate_fresh_legacy_archive(&location, &root, Duration::from_mins(5)).is_err());
+
+        std::fs::remove_file(&legacy).expect("remove symlink");
+        nix::unistd::mkfifo(
+            &legacy,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("mkfifo legacy");
+        let error = migrate_fresh_legacy_archive(&location, &root, Duration::from_mins(5))
+            .expect_err("FIFO must be rejected without blocking");
+        assert!(error.to_string().contains("regular file"));
+
+        std::fs::remove_file(&legacy).expect("remove fifo");
+        File::create(&legacy)
+            .expect("create oversized")
+            .set_len(MAX_AUR_METADATA_BYTES + 1)
+            .expect("set oversized len");
+        let error = migrate_fresh_legacy_archive(&location, &root, Duration::from_mins(5))
+            .expect_err("oversized legacy archive must be rejected");
+        assert!(error.to_string().contains("exceeds size limit"));
+    }
+
+    #[test]
+    fn prune_old_generations_skips_symlinks_without_removing_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("_meta");
+        let victim = directory.path().join("victim");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&victim)?;
+        std::fs::write(victim.join("keep"), b"safe")?;
+
+        let old_dir = root.join("gen-old");
+        std::fs::create_dir(&old_dir)?;
+        let symlink_gen = root.join("gen-link");
+        std::os::unix::fs::symlink(&victim, &symlink_gen)?;
+
+        prune_old_generations(&root, "gen-active");
+        assert!(!old_dir.exists());
+        assert!(symlink_gen.is_symlink());
+        assert_eq!(std::fs::read(victim.join("keep"))?, b"safe");
+        Ok(())
     }
 
     #[tokio::test]
@@ -968,6 +1205,48 @@ mod tests {
             .unwrap();
         assert!(current.get("new").is_some());
         assert!(current.get("old").is_none());
+    }
+
+    #[test]
+    fn delayed_download_and_legacy_migration_cannot_replace_a_new_generation() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        let migration = stage_generation(root, &catalogue("legacy")).expect("stage legacy");
+        publish_generation(root, &catalogue("initial"), AurMetaCache::default())
+            .expect("publish initial");
+        let (initial, _) = current_generation(root)
+            .expect("read initial")
+            .expect("initial exists");
+        let delayed = stage_generation(root, &catalogue("delayed")).expect("stage delayed");
+        publish_generation(root, &catalogue("current"), AurMetaCache::default())
+            .expect("publish current");
+        publish_if_unchanged(root, migration, AurMetaCache::default(), None)
+            .expect("ignore stale migration");
+        publish_if_unchanged(
+            root,
+            delayed,
+            AurMetaCache::default(),
+            Some(&initial.generation),
+        )
+        .expect("ignore delayed download");
+        let (_, index) = current_generation(root)
+            .expect("read current")
+            .expect("current exists");
+        assert!(index.get("current").is_some());
+    }
+
+    #[test]
+    fn overlapping_publications_preserve_staging_and_ignore_stale_revalidation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let pending = stage_generation(root, &catalogue("second"))?;
+        publish_generation(root, &catalogue("first"), AurMetaCache::default())?;
+        let (first, _) = current_generation(root)?.unwrap();
+        commit_staged_generation(root, pending, AurMetaCache::default())?;
+        refresh_generation(root, &first)?;
+        let (_, current) = current_generation(root)?.unwrap();
+        assert!(current.get("second").is_some());
+        Ok(())
     }
 
     #[test]
@@ -1434,5 +1713,66 @@ mod tests {
             );
         }
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn try_lock_shared_metadata_distinguishes_not_found_from_other_errors() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = MetadataRoot::new(directory.path().join("missing-aur"));
+        assert!(
+            read_current_generation_freshness(&missing, Duration::from_mins(5))
+                .expect("missing root returns Ok(None)")
+                .is_none()
+        );
+
+        let bad_build_dir = directory.path().join("bad-aur");
+        std::fs::create_dir_all(&bad_build_dir).expect("create bad build dir");
+        std::fs::write(bad_build_dir.join("_meta"), b"not a directory")
+            .expect("write non-dir _meta");
+        let bad = MetadataRoot::new(bad_build_dir);
+        let error = try_lock_shared_metadata(&bad)
+            .err()
+            .expect("non-directory _meta must return Err");
+        assert!(error.to_string().contains("not a directory"));
+    }
+
+    #[test]
+    fn migrate_fresh_legacy_archive_skips_stale_file() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let location = MetadataRoot::new(directory.path().join("aur"));
+        let root = location.path();
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::write(
+            root.join("packages-meta-ext-v1.json.gz"),
+            catalogue("stale"),
+        )
+        .expect("write legacy archive");
+
+        let migrated = migrate_fresh_legacy_archive(&location, &root, Duration::ZERO)
+            .expect("stale legacy archive returns Ok(false)");
+        assert!(!migrated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_old_generations_handles_missing_root_non_utf8_and_removal_errors() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        prune_old_generations(&directory.path().join("missing"), "gen-active");
+
+        let root = directory.path().join("_meta");
+        std::fs::create_dir_all(&root).expect("create root");
+        let non_utf8 = root.join(std::ffi::OsStr::from_bytes(b"gen-\xff"));
+        std::fs::write(&non_utf8, b"x").expect("write non-utf8 entry");
+        let stale = root.join("gen-stale");
+        std::fs::create_dir(&stale).expect("create stale dir");
+
+        prune_old_generations(&root, "gen-active");
+        assert!(non_utf8.exists());
+        assert!(!stale.exists());
+
+        // Nonexistent target exercises the removal error path under both root and non-root.
+        remove_old_generation(&root.join("gen-already-gone"));
     }
 }

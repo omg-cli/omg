@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { authenticate, credentialRequest, loginArgs, parseCredentials } from "./hosted-image-probe.mjs";
 
 const HOST = "registry.cloudflare.com";
+
 const SECRET = "registry-password-value";
+
 const TOKEN = "test-api-token";
 
 function response(payload, status = 200) {
@@ -34,22 +36,29 @@ describe("login ordering and redaction", () => {
     test("fetches first, then logs in with the password only on stdin and an owned Docker config", async () => {
         const calls = [];
         const dockerConfig = "/tmp/owned-docker-config";
+
         const spawn = (command, args, options) => {
             calls.push({ command, args, options });
+
             return { status: 0 };
         };
+
         const fetchImpl = async (url, init) => {
             calls.push({ url, init });
+
             return response({ success: true, result: { username: "ci", password: SECRET, registry_host: HOST } });
         };
+
         const previous = process.env.DOCKER_HOST;
         process.env.DOCKER_HOST = "tcp://docker-daemon:2375";
+
         try {
             await authenticate("account-id", TOKEN, HOST, dockerConfig, { fetchImpl, spawn });
         } finally {
             if (previous === undefined) delete process.env.DOCKER_HOST;
             else process.env.DOCKER_HOST = previous;
         }
+
         expect(calls).toHaveLength(2);
         expect(calls[0].url).toContain("/containers/registries/registry.cloudflare.com/credentials");
         expect(calls[1].command).toBe("docker");
@@ -62,8 +71,13 @@ describe("login ordering and redaction", () => {
 
     test("propagates HTTP failure without reading or printing the secret body", async () => {
         let bodyRead = false;
-        const fetchImpl = async () => ({ ok: false, status: 401, json: async () => { bodyRead = true; return { result: { password: SECRET } }; } });
+
+        const fetchImpl = async () => ({ ok: false, status: 401, json: async () => { bodyRead = true;
+
+ return { result: { password: SECRET } }; } });
+
         const spawn = () => { throw new Error("login must not run"); };
+
         const error = await authenticate("account-id", TOKEN, HOST, "/tmp/owned", { fetchImpl, spawn }).then(() => null, (value) => value);
         expect(error?.message).toBe("Registry credential request failed with HTTP 401");
         expect(error?.message).not.toContain(SECRET);

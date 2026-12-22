@@ -266,20 +266,21 @@ fn command_notice_allowed(args: &[String]) -> bool {
 
 /// Print a cached advisory after successful interactive commands, before exit.
 /// Background refresh never blocks the completed command or installs an update.
-pub fn after_command() {
+pub fn after_command(args: &[String]) {
     #[cfg(unix)]
     {
         use std::io::IsTerminal;
         if !std::io::stdout().is_terminal() || !std::io::stderr().is_terminal() {
             return;
         }
-        let args: Vec<String> = std::env::args().collect();
-        if command_notice_allowed(&args)
+        if command_notice_allowed(args)
             && let Err(error) = unix::run(false)
         {
             tracing::debug!("Update notice unavailable: {error:#}");
         }
     }
+    #[cfg(not(unix))]
+    let _ = args;
 }
 
 /// Handle the private shell protocol before telemetry, logging or runtime startup.

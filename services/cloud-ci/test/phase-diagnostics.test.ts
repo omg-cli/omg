@@ -54,11 +54,14 @@ test("diagnostic write failures are bounded and sanitized without replacing comm
     console.warn = (value: string) => {
         warnings.push(value);
     };
+
     try {
         const trace = new PhaseDiagnostics("c".repeat(64), async () => {
             throw new Error("private-token");
         });
+
         const failure = new Error("original command failure");
+
         for (let index = 0; index < 3; index++) {
             await expect(
                 trace.run("restore", async () => {
@@ -66,6 +69,7 @@ test("diagnostic write failures are bounded and sanitized without replacing comm
                 }),
             ).rejects.toBe(failure);
         }
+
         await trace.flush();
         expect(warnings).toEqual([
             JSON.stringify({
@@ -82,6 +86,7 @@ test("diagnostic write failures are bounded and sanitized without replacing comm
 test("reconstruction hydrates validated history, keeps the 64 event cap, and continues sequence", async () => {
     const id = "f".repeat(64);
     const store = new Map<string, string>();
+
     const open = () =>
         new PhaseDiagnostics(
             id,
@@ -92,6 +97,7 @@ test("reconstruction hydrates validated history, keeps the 64 event cap, and con
         );
 
     const first = open();
+
     for (let index = 0; index < 40; index++) await first.run("log-read", async () => index);
     await first.flush();
 
@@ -116,6 +122,7 @@ test("unavailable read preserves durable history and the command outcome", async
     console.warn = (value: string) => {
         warnings.push(value);
     };
+
     try {
         const trace = new PhaseDiagnostics(
             id,
@@ -126,6 +133,7 @@ test("unavailable read preserves durable history and the command outcome", async
                 throw new Error("private-fixture-secret");
             },
         );
+
         expect(await trace.run("log-read", async () => 7)).toBe(7);
         await trace.flush();
         expect(store.get(key)).toBe(stored);
@@ -141,6 +149,7 @@ test("unavailable read preserves durable history and the command outcome", async
 test("malformed or sensitive stored history is rejected without being overwritten", async () => {
     const id = "b".repeat(64);
     const key = `diagnostics/sandboxes/${id}.json`;
+
     const stored = JSON.stringify({
         version: 1,
         sandboxId: id,
@@ -155,7 +164,9 @@ test("malformed or sensitive stored history is rejected without being overwritte
         ],
         truncated: false,
     });
+
     const store = new Map([[key, stored]]);
+
     const trace = new PhaseDiagnostics(
         id,
         async (target, value) => {
@@ -163,6 +174,7 @@ test("malformed or sensitive stored history is rejected without being overwritte
         },
         async (target) => store.get(target) ?? null,
     );
+
     expect(await trace.run("log-read", async () => 9)).toBe(9);
     await trace.flush();
     expect(store.get(key)).toBe(stored);

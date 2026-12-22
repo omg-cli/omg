@@ -179,7 +179,7 @@ fn bench_parallel_channel_throughput(c: &mut Criterion) {
                         // Spawn sender task
                         let sender = tokio::spawn(async move {
                             for i in 0..message_count {
-                                let _ = tx.send(i).await;
+                                tx.send(i).await.expect("benchmark receiver dropped");
                             }
                         });
 
@@ -192,7 +192,8 @@ fn bench_parallel_channel_throughput(c: &mut Criterion) {
                             }
                         }
 
-                        sender.await.unwrap();
+                        sender.await.expect("benchmark sender failed");
+                        assert_eq!(received, message_count);
                         std::hint::black_box(received)
                     })
                 });
@@ -334,7 +335,7 @@ fn bench_parallel_task_spawning(c: &mut Criterion) {
                     let results: Vec<usize> = futures::future::join_all(handles)
                         .await
                         .into_iter()
-                        .flatten()
+                        .map(|result| result.expect("benchmark task failed"))
                         .collect();
 
                     std::hint::black_box(results)
@@ -353,7 +354,7 @@ fn bench_parallel_task_spawning(c: &mut Criterion) {
                         let tx = tx.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_micros(10)).await;
-                            let _ = tx.send(i * 2).await;
+                            tx.send(i * 2).await.expect("benchmark receiver dropped");
                         });
                     }
                     drop(tx);
@@ -362,6 +363,7 @@ fn bench_parallel_task_spawning(c: &mut Criterion) {
                     while let Some(value) = rx.recv().await {
                         results.push(value);
                     }
+                    assert_eq!(results.len(), n, "missing task results");
 
                     std::hint::black_box(results)
                 })

@@ -15,9 +15,15 @@
 struct IndexFile {
 	pkgIndexFile* ptr;
 
-	String archive_uri(str filename) const { return ptr->ArchiveURI(std::string(filename)); }
-	String describe(bool short_desc) const { return ptr->Describe(short_desc); }
-	bool is_trusted() const { return ptr->IsTrusted(); }
+	String archive_uri(str filename) const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->ArchiveURI(std::string(filename));
+	}
+	String describe(bool short_desc) const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->Describe(short_desc);
+	}
+	bool is_trusted() const { return ptr != nullptr && ptr->IsTrusted(); }
 
 	IndexFile(pkgIndexFile* file) : ptr(file) {};
 };
@@ -68,12 +74,27 @@ struct PkgRecords {
 struct SourceParser {
 	pkgSrcRecords::Parser* ptr;
 
-	String as_str() const { return ptr->AsStr(); }
-	String package() const { return ptr->Package(); }
-	String version() const { return ptr->Version(); }
-	String maintainer() const { return ptr->Maintainer(); }
-	String section() const { return ptr->Section(); }
-	bool end() const { return ptr == 0; }
+	String as_str() const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->AsStr();
+	}
+	String package() const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->Package();
+	}
+	String version() const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->Version();
+	}
+	String maintainer() const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->Maintainer();
+	}
+	String section() const {
+		if (ptr == nullptr) { return String(); }
+		return ptr->Section();
+	}
+	bool end() const { return ptr == nullptr; }
 
 	SourceParser(pkgSrcRecords::Parser* parser) : ptr(parser) {};
 };

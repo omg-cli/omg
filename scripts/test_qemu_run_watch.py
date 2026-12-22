@@ -27,13 +27,27 @@ FAKE_WATCHER = textwrap.dedent("""\
     marker = Path('watch-runs.marker')
     if mode == 'no-sigint':
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if mode == 'shutdown-output':
+        def on_interrupt(signum, frame):
+            print('smoke-task-ok', flush=True)
+            raise SystemExit(130)
+        signal.signal(signal.SIGINT, on_interrupt)
 
     def task():
         with marker.open('a') as output:
             output.write('omg-qemu-watch-run\\n')
-        print('smoke-task-ok', flush=True)
+        print('nested-smoke-task-ok' if mode == 'nested' else 'smoke-task-ok', flush=True)
+        if mode == 'failed-task':
+            print('Task failed: exit status 1', file=sys.stderr, flush=True)
 
     task()
+    if mode == 'redirect':
+        trigger = Path('src/watch-trigger.txt')
+        trigger.unlink()
+        trigger.symlink_to('../protected')
+    if mode == 'fifo':
+        marker.unlink()
+        os.mkfifo(marker)
     if mode == 'early-double':
         task()
     print('Watching for changes...', flush=True)
@@ -54,6 +68,9 @@ FAKE_WATCHER = textwrap.dedent("""\
         if mode == 'storm':
             time.sleep(.12)
             task()
+        if mode == 'duplicate-output':
+            time.sleep(.12)
+            print('smoke-task-ok', flush=True)
     if mode == 'background-leak':
         child = os.fork()
         if child == 0:
@@ -99,9 +116,36 @@ class RunWatchCheck(unittest.TestCase):
             "readiness_seen": True, "rerun_seen": True, "ctrl_c_stopped": True,
         })
 
+    def test_nonfinite_quiet_interval_is_rejected_before_launch(self):
+        for value in ("nan", "inf"):
+            with self.subTest(value=value):
+                result = self.probe("normal", quiet=value)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse((self.fixture / "watch-runs.marker").exists())
+
+    def test_dangling_evidence_links_are_rejected_before_launch(self):
+        target = self.fixture / "missing"
+        for name in ("watch-runs.marker", "watch-evidence.json"):
+            with self.subTest(name=name):
+                link = self.fixture / name
+                link.symlink_to(target)
+                result = self.probe("normal")
+                self.assertIn("watch fixture is not clean", result.stderr)
+                self.assertFalse(target.exists())
+                link.unlink()
+
+    def test_task_cannot_redirect_the_source_edit(self):
+        protected = self.fixture / "protected"
+        protected.write_text("untouched\n")
+        result = self.probe("redirect")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(protected.read_text(), "untouched\n")
+        self.assertFalse((self.fixture / "watch-evidence.json").exists())
+
     def test_false_green_watchers_do_not_write_receipt(self):
         for mode in ("no-rerun", "fake-print", "early-double", "storm",
-                     "no-sigint", "background-leak"):
+                     "nested", "failed-task", "fifo",
+                     "duplicate-output", "shutdown-output", "no-sigint", "background-leak"):
             with self.subTest(mode=mode):
                 marker = self.fixture / "watch-runs.marker"
                 receipt = self.fixture / "watch-evidence.json"

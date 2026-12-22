@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -207,16 +208,23 @@ fn read_handoff(handoff: &str) -> Result<InstallRequest> {
     let rest = handoff
         .strip_prefix(PREFIX)
         .context("Invalid installation descriptor")?;
-    let fields = rest.split('/').collect::<Vec<_>>();
-    anyhow::ensure!(fields.len() == 3, "Malformed installation descriptor");
-    let pid: u32 = fields[0].parse()?;
-    let fd: u32 = fields[1].parse()?;
-    let hash = fields[2];
-    anyhow::ensure!(
-        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid installation digest"
-    );
-    let mut file = File::open(format!("/proc/{pid}/fd/{fd}"))?;
+    let (pid_str, after_pid) = rest
+        .split_once('/')
+        .context("Malformed installation descriptor")?;
+    let (fd_str, hash) = after_pid
+        .split_once('/')
+        .context("Malformed installation descriptor")?;
+    anyhow::ensure!(!hash.contains('/'), "Malformed installation descriptor");
+    let pid: u32 = pid_str.parse()?;
+    let fd: u32 = fd_str.parse()?;
+    let mut expected_digest = [0_u8; 32];
+    hex::decode_to_slice(hash, &mut expected_digest)
+        .map_err(|_| anyhow::anyhow!("Invalid installation digest"))?;
+    // A FIFO must not stall the privileged child before the regular-file check.
+    let file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
+        .open(format!("/proc/{pid}/fd/{fd}"))?;
     let metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file() && metadata.len() <= MAX_DESCRIPTOR_BYTES,
@@ -227,7 +235,6 @@ fn read_handoff(handoff: &str) -> Result<InstallRequest> {
             .contains(SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL),
         "Installation descriptor is not immutable"
     );
-    file.rewind()?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_DESCRIPTOR_BYTES + 1)
         .read_to_end(&mut bytes)?;
@@ -236,7 +243,7 @@ fn read_handoff(handoff: &str) -> Result<InstallRequest> {
         "Installation descriptor exceeds size limit"
     );
     anyhow::ensure!(
-        hex::encode(Sha256::digest(&bytes)) == hash,
+        Sha256::digest(&bytes).as_slice() == expected_digest,
         "Installation descriptor digest mismatch"
     );
     InstallRequest::decode(&bytes)
@@ -358,6 +365,32 @@ mod tests {
     }
 
     #[test]
+    fn fifo_handoff_is_rejected_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("descriptor");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let reader = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let handoff = format!(
+            "{PREFIX}{}/{}/{}",
+            std::process::id(),
+            reader.as_raw_fd(),
+            "0".repeat(64)
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(read_handoff(&handoff)).unwrap());
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("descriptor validation did not finish without a writer");
+        worker.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("bounded regular file"));
+    }
+
+    #[test]
     fn malformed_or_unsealed_requests_are_rejected() {
         for bytes in [
             br#"{"version":2,"items":[{"target":{"Named":"helper"},"intent":"Automatic"}]}"#.as_slice(),
@@ -386,6 +419,20 @@ mod tests {
             "0".repeat(64)
         );
         assert!(read_handoff(&wrong_digest).is_err());
+        let uppercase_handoff = format!(
+            "{PREFIX}{}/{}/{}",
+            std::process::id(),
+            sealed.file.as_raw_fd(),
+            sealed.digest.to_ascii_uppercase()
+        );
+        assert!(read_handoff(&uppercase_handoff).is_ok());
+        let extra_slash = format!("{}/extra", sealed.handoff());
+        assert!(
+            read_handoff(&extra_slash)
+                .unwrap_err()
+                .to_string()
+                .contains("Malformed installation descriptor")
+        );
     }
 }
 

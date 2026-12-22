@@ -86,14 +86,17 @@ fn get_hooks_dir_at(cwd: &Path) -> Result<PathBuf> {
         anyhow::bail!("Not a git repository");
     }
 
-    let hooks = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // Only the line terminator belongs to Git. Spaces are part of the path.
+    let hooks = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
     anyhow::ensure!(!hooks.is_empty(), "Git returned an empty hooks path");
-    let hooks = PathBuf::from(hooks);
-    Ok(if hooks.is_absolute() {
-        hooks
-    } else {
-        cwd.join(hooks)
-    })
+    #[cfg(unix)]
+    let hooks = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(hooks)
+    };
+    #[cfg(not(unix))]
+    let hooks = std::str::from_utf8(hooks)?.trim_end_matches('\r');
+    Ok(cwd.join(hooks))
 }
 
 /// Get the hooks directory for the current repository.
@@ -139,14 +142,11 @@ fn read_hook_file(path: &Path) -> Result<Option<String>> {
     Ok(Some(content))
 }
 
-fn is_generated_hook(name: &str, content: &str) -> bool {
-    match name {
-        "pre-commit" => content == PRE_COMMIT_HOOK,
-        "post-checkout" => content == POST_CHECKOUT_HOOK,
-        "post-merge" => content == POST_MERGE_HOOK,
-        _ => false,
-    }
-}
+const MANAGED_HOOKS: &[(&str, &str)] = &[
+    ("pre-commit", PRE_COMMIT_HOOK),
+    ("post-checkout", POST_CHECKOUT_HOOK),
+    ("post-merge", POST_MERGE_HOOK),
+];
 
 /// Install all Git hooks
 pub fn install(force: bool) -> Result<()> {
@@ -155,16 +155,10 @@ pub fn install(force: bool) -> Result<()> {
     let hooks_dir = get_hooks_dir()?;
     fs::create_dir_all(&hooks_dir)?;
 
-    let hooks = [
-        ("pre-commit", PRE_COMMIT_HOOK),
-        ("post-checkout", POST_CHECKOUT_HOOK),
-        ("post-merge", POST_MERGE_HOOK),
-    ];
-
     let mut installed = 0;
     let mut skipped = 0;
 
-    for (name, content) in hooks {
+    for &(name, content) in MANAGED_HOOKS {
         let hook_path = hooks_dir.join(name);
 
         // Check if hook already exists
@@ -253,11 +247,10 @@ pub fn uninstall() -> Result<()> {
 
 fn uninstall_from(hooks_dir: &Path) -> Result<()> {
     println!("{} Uninstalling Git hooks...\n", style::header("OMG"));
-    let hooks = ["pre-commit", "post-checkout", "post-merge"];
 
     let mut removed = 0;
 
-    for name in hooks {
+    for &(name, expected) in MANAGED_HOOKS {
         let hook_path = hooks_dir.join(name);
 
         match read_hook_file(&hook_path)? {
@@ -265,7 +258,7 @@ fn uninstall_from(hooks_dir: &Path) -> Result<()> {
                 println!("  {} {} (not installed)", style::dim("•"), name);
                 continue;
             }
-            Some(content) if !is_generated_hook(name, &content) => {
+            Some(content) if content != expected => {
                 println!(
                     "  {} {} (not an unmodified current OMG hook, skipping)",
                     style::warning("⚠"),
@@ -301,16 +294,14 @@ pub fn status() -> Result<()> {
         return Ok(());
     };
 
-    let hooks = ["pre-commit", "post-checkout", "post-merge"];
-
-    for name in hooks {
+    for &(name, expected) in MANAGED_HOOKS {
         let hook_path = hooks_dir.join(name);
 
         match read_hook_file(&hook_path)? {
             None => {
                 println!("  {} {} - not installed", style::dim("○"), name);
             }
-            Some(content) if is_generated_hook(name, &content) => {
+            Some(content) if content == expected => {
                 println!("  {} {} - installed (OMG)", style::success("●"), name);
             }
             Some(_) => {
@@ -333,18 +324,19 @@ pub fn status() -> Result<()> {
     Ok(())
 }
 
-/// Hooks that OMG installs and can run manually.
-const MANAGED_HOOKS: &[&str] = &["pre-commit", "post-checkout", "post-merge"];
-
 /// Run a specific hook manually
 pub fn run_hook(hook_name: &str) -> Result<()> {
     // SECURITY: only the hooks OMG manages may be executed; joining raw input
     // onto the hooks directory would allow `omg hooks run ../../some/exec`
     // to escape .git/hooks entirely.
     anyhow::ensure!(
-        MANAGED_HOOKS.contains(&hook_name),
+        MANAGED_HOOKS.iter().any(|&(name, _)| name == hook_name),
         "Unknown hook '{hook_name}'. Managed hooks: {}",
-        MANAGED_HOOKS.join(", ")
+        MANAGED_HOOKS
+            .iter()
+            .map(|hook| hook.0)
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 
     let hooks_dir = get_hooks_dir()?;
@@ -410,7 +402,7 @@ mod tests {
         let unrelated = directory.path().join("pre-push");
         fs::write(&unrelated, "custom automation")?;
         uninstall_from(directory.path())?;
-        for name in MANAGED_HOOKS {
+        for &(name, _) in MANAGED_HOOKS {
             assert!(!directory.path().join(name).exists());
         }
         assert_eq!(fs::read_to_string(unrelated)?, "custom automation");
@@ -461,12 +453,12 @@ mod tests {
         git(directory.path(), &["init", "-q"]);
         git(
             directory.path(),
-            &["config", "core.hooksPath", "custom-hooks"],
+            &["config", "core.hooksPath", " custom-hooks "],
         );
 
         assert_eq!(
             get_hooks_dir_at(directory.path()).unwrap(),
-            directory.path().join("custom-hooks")
+            directory.path().join(" custom-hooks ")
         );
     }
 
@@ -556,7 +548,17 @@ mod tests {
 
     #[test]
     fn generated_hooks_do_not_suggest_broken_env_sync() {
-        assert!(!POST_CHECKOUT_HOOK.contains("omg env sync"));
-        assert!(!POST_MERGE_HOOK.contains("omg env sync"));
+        for hook in [POST_CHECKOUT_HOOK, POST_MERGE_HOOK] {
+            assert!(hook.contains("omg env check"));
+            assert!(!hook.contains("omg env sync"));
+        }
+    }
+
+    #[test]
+    fn run_hook_rejects_unknown_hook_and_lists_managed_hooks() {
+        let err = run_hook("not-a-managed-hook").expect_err("unknown hook must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown hook 'not-a-managed-hook'"));
+        assert!(msg.contains("pre-commit"));
     }
 }

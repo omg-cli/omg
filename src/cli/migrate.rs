@@ -456,6 +456,8 @@ fn plan_package_migration(
         }
         plan.to_install.push(target);
     }
+    // Different source names can resolve to one install target.
+    plan.to_install = crate::cli::packages::deduplicate_packages(&plan.to_install);
     plan
 }
 
@@ -471,7 +473,7 @@ fn create_package_mapping(name: &str) -> PackageMapping {
 fn categorize_package(name: &str) -> &'static str {
     if name.contains("lib") {
         "library"
-    } else if name.contains("dev") || name.contains("devel") {
+    } else if name.contains("dev") {
         "development"
     } else if name.ends_with("-doc") || name.ends_with("-docs") {
         "documentation"
@@ -568,6 +570,15 @@ mod tests {
         assert_eq!(plan.to_install, vec!["build-essential", "custom-tool"]);
         assert_eq!(plan.mapped.len(), 1);
         assert_eq!(plan.unmapped, vec!["custom-tool"]);
+    }
+
+    #[test]
+    fn migration_counts_each_install_once_after_mapping() {
+        let packages = ["python", "git", "python3"].map(create_package_mapping);
+        let plan = plan_package_migration(&packages, "arch", "debian");
+        assert_eq!(plan.to_install, ["python3", "git"]);
+        assert_eq!(plan.mapped.len(), 1);
+        assert_eq!(plan.unmapped, ["git", "python3"]);
     }
 
     #[test]

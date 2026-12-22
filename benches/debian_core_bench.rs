@@ -100,7 +100,9 @@ fn bench_info_package_types(c: &mut Criterion) {
     for (name, pkg) in package_types {
         group.bench_with_input(BenchmarkId::new("info", name), &pkg, |b, &p| {
             b.iter(|| {
-                let info = get_info_fast(p);
+                let info = get_info_fast(p)
+                    .expect("package lookup failed")
+                    .expect("benchmark package missing from index");
                 std::hint::black_box(info)
             });
         });
@@ -140,12 +142,10 @@ fn bench_dependencies_complexity(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(15));
     group.sample_size(50);
 
-    let packages = debian_common::RESOLVE_SCENARIOS;
-
-    for (name, pkg) in packages {
+    for (name, pkg) in debian_common::installed_scenarios() {
         group.bench_with_input(BenchmarkId::new("get_deps", *name), pkg, |b, &p| {
             b.iter(|| {
-                let deps = get_package_dependencies(p);
+                let deps = get_package_dependencies(p).expect("dependency lookup failed");
                 std::hint::black_box(deps)
             });
         });

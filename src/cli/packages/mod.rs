@@ -28,7 +28,7 @@ pub use explicit::{explicit_sync, explicit_sync_with_json};
 pub use info::info_after_fast_miss;
 pub use info::{info, info_sync, info_with_json};
 pub use install::install;
-pub(crate) use install::validate_install_request;
+pub(crate) use install::{deduplicate_packages, validate_install_request};
 pub use remove::remove;
 #[cfg(feature = "fedora")]
 pub(crate) use remove::review_fedora_removal;
@@ -68,7 +68,7 @@ macro_rules! dispatch_backend {
 pub(crate) use dispatch_backend;
 
 #[cfg(feature = "arch")]
-fn mock_arch_backend() -> anyhow::Result<bool> {
+pub(super) fn mock_arch_backend() -> anyhow::Result<bool> {
     Ok(
         crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Mock
             && crate::core::env::distro::detect_distro() == crate::core::env::distro::Distro::Arch,
@@ -91,16 +91,8 @@ pub(crate) fn execute_cmd(cmd: crate::cli::tea::Cmd<()>) -> anyhow::Result<()> {
                 // Not supported or applicable in fallback mode
             }
             Cmd::Batch(cmds) => {
-                let mut first_error = None;
                 for command in cmds {
-                    if let Err(error) = execute_inner(command)
-                        && first_error.is_none()
-                    {
-                        first_error = Some(error);
-                    }
-                }
-                if let Some(error) = first_error {
-                    return Err(error);
+                    execute_inner(command)?;
                 }
             }
             Cmd::View(View::PrintLn(output)) => {
@@ -141,8 +133,6 @@ pub(crate) fn execute_cmd(cmd: crate::cli::tea::Cmd<()>) -> anyhow::Result<()> {
     }
 
     execute_inner(cmd)?;
-
-    // Ensure output is flushed.
     std::io::stdout().flush()?;
     std::io::stderr().flush()?;
     Ok(())
@@ -158,6 +148,13 @@ mod tests {
         let error = execute_cmd(Cmd::error("package operation failed"))
             .expect_err("fallback Cmd::Error must fail the command");
         assert!(error.to_string().contains("package operation failed"));
+    }
+
+    #[test]
+    fn fallback_executor_batch_short_circuits_on_first_error() {
+        let batch = Cmd::batch([Cmd::error("first failure"), Cmd::error("second failure")]);
+        let error = execute_cmd(batch).expect_err("Cmd::Batch must fail fast on View::Error");
+        assert_eq!(error.to_string(), "first failure");
     }
 
     #[test]

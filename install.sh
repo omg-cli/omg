@@ -5,19 +5,21 @@
 # Canonical source: this file. The omg-web production copy must remain byte-identical.
 #
 # Usage:
-#   curl -fsSL https://getomg.dev/install.sh | bash
+#   curl --proto '=https' --tlsv1.2 -fsSL https://getomg.dev/install.sh -o omg-install.sh
+#   less omg-install.sh
+#   bash omg-install.sh
 #
-# Options (set before piping to bash):
+# Options (set before running the script):
 #   OMG_NO_TELEMETRY=1  - Disable anonymous telemetry (no prompt)
 #   OMG_SKIP_SHELL=1    - Skip shell integration
 #   OMG_VERSION=v0.1.224 - Install specific version
 #
 # Uninstall:
-#   curl -fsSL https://... | bash -s -- --uninstall
+#   bash omg-install.sh --uninstall
 # (removes binaries and shell integration; rc files are backed up first)
 #
 # Example with no telemetry:
-#   curl -fsSL https://... | OMG_NO_TELEMETRY=1 bash
+#   OMG_NO_TELEMETRY=1 bash omg-install.sh
 #
 
 set -uo pipefail
@@ -36,16 +38,12 @@ YELLOW='\033[33m'
 BLUE='\033[34m'
 MAGENTA='\033[35m'
 CYAN='\033[36m'
-BG_BLUE='\033[44m'
-BG_RED='\033[41m'
 
 # ⚙️ Configuration
 OMG_VERSION="${OMG_VERSION:-latest}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/omg"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omg"
-REPO_OWNER="omg-cli"
-REPO_NAME="omg"
 
 RELEASES_BASE_URL="https://releases.omg.latham.cloud"
 LATEST_VERSION_URL="${RELEASES_BASE_URL}/latest-version"
@@ -203,7 +201,10 @@ install_binary() {
     rm -rf "$staging_dir"
     error "Failed to copy $(basename "$src") to $INSTALL_DIR"
   fi
-  chmod +x "$tmp_dst"
+  if ! chmod +x "$tmp_dst"; then
+    rm -rf "$staging_dir"
+    error "Failed to make $dst executable"
+  fi
   if ! rename_install_binary "$tmp_dst" "$dst"; then
     rm -rf "$staging_dir"
     error "Failed to install $dst"
@@ -229,6 +230,18 @@ install_binary_pair() (
       return 1
     fi
   done
+  local lock_path
+  lock_path="$(dirname "$first_dst")/.omg-self-update.lock"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$lock_path" || {
+      warn "Failed to open shared installation lock: $lock_path"
+      return 1
+    }
+    if ! flock -n 9; then
+      warn "Another OMG installation or self-update is in progress; retry when it finishes"
+      return 1
+    fi
+  fi
   if ! transaction_dir=$(mktemp -d "$(dirname "$first_dst")/omg-pair.XXXXXX"); then
     warn "Failed to create a private binary-pair transaction directory"
     return 1
@@ -236,16 +249,20 @@ install_binary_pair() (
   first_backup="$transaction_dir/first-backup"
 
   rollback_binary_pair() {
+    local restore_failed=false
     if [[ "$first_committed" == true ]]; then
       if [[ "$had_first" == true ]]; then
         if ! rename_install_binary "$first_backup" "$first_dst"; then
-          warn "CRITICAL: failed to restore $first_dst after daemon installation failed"
+          warn "CRITICAL: failed to restore $first_dst after daemon installation failed; backup retained at $first_backup"
+          restore_failed=true
         fi
       else
         rm -f "$first_dst"
       fi
     fi
-    rm -rf "$transaction_dir"
+    if [[ "$restore_failed" != true ]]; then
+      rm -rf "$transaction_dir"
+    fi
   }
   trap rollback_binary_pair EXIT
   trap 'exit 129' HUP
@@ -605,7 +622,11 @@ install_from_release() {
 
   header "Installing Prebuilt OMG"
   info "Platform: ${detected_os}/${detected_distro}/${detected_arch}"
-  tmp_dir=$(mktemp -d)
+  if ! tmp_dir=$(mktemp -d); then
+    tmp_dir=""
+    warn "Failed to create a private release directory"
+    return 1
+  fi
   trap 'cleanup_tmp_dir' RETURN
 
   start_spinner "Downloading prebuilt binary"
@@ -705,7 +726,7 @@ install_from_release() {
   probe_release_binary "$omg_path" omg "$actual_version" || return 1
   probe_release_binary "$omgd_path" omgd "$actual_version" || return 1
 
-  mkdir -p "$INSTALL_DIR"
+  mkdir -p "$INSTALL_DIR" || return 1
   install_binary_pair "$omg_path" "$INSTALL_DIR/omg" "$omgd_path" "$INSTALL_DIR/omgd" || return 1
 
   success "Installed prebuilt binaries to $INSTALL_DIR"
@@ -865,17 +886,7 @@ check_dependencies() {
           fi
           ;;
         debian | ubuntu)
-          # Translate probe names to real Debian package names.
-          local apt_pkgs=()
-          local pkg
-          for pkg in "${missing[@]}"; do
-            case "$pkg" in
-            libarchive) apt_pkgs+=("libarchive-dev") ;;
-            openssl) apt_pkgs+=("libssl-dev") ;;
-            *) apt_pkgs+=("$pkg") ;;
-            esac
-          done
-          if sudo apt-get update >/dev/null 2>&1 && sudo apt-get install -y "${apt_pkgs[@]}" >/dev/null 2>&1; then
+          if sudo apt-get update >/dev/null 2>&1 && sudo apt-get install -y "${missing[@]}" >/dev/null 2>&1; then
             stop_spinner "Dependencies installed"
           else
             fail_spinner "Failed to install dependencies"
@@ -932,7 +943,7 @@ build_omg() {
 
   local work_dir="$SCRIPT_DIR"
   info "Installing from source directory"
-  cd "$work_dir"
+  cd "$work_dir" || return 1
 
   # Select features based on platform. WSL reports Linux and uses its distro backend.
   local cargo_features=""
@@ -977,11 +988,9 @@ build_omg() {
   fi
 
   # Install
-  mkdir -p "$INSTALL_DIR"
-  install_binary "$target_dir/$host_target/release/omg" "$INSTALL_DIR/omg" || return 1
-  if [[ -f "$target_dir/$host_target/release/omgd" ]]; then
-    install_binary "$target_dir/$host_target/release/omgd" "$INSTALL_DIR/omgd" || return 1
-  fi
+  mkdir -p "$INSTALL_DIR" || return 1
+  install_binary_pair "$target_dir/$host_target/release/omg" "$INSTALL_DIR/omg" \
+    "$target_dir/$host_target/release/omgd" "$INSTALL_DIR/omgd" || return 1
 
   success "Installed to $INSTALL_DIR/omg"
 }
@@ -1028,16 +1037,27 @@ setup_telemetry() {
 
   # Ask for consent; non-interactive runs default to opted-out.
   if ask_yes_no "Allow anonymous telemetry to help improve OMG?" "n"; then
-    success "Telemetry enabled. Thank you for helping improve OMG!"
-    printf "  ${DIM}Opt out anytime with: export OMG_TELEMETRY=0${RESET}\n"
+    if [[ -x "$INSTALL_DIR/omg" ]] && "$INSTALL_DIR/omg" telemetry opt-in >/dev/null 2>&1; then
+      success "Telemetry enabled. Thank you for helping improve OMG!"
+      printf "  ${DIM}Opt out anytime with: omg telemetry opt-out (or export OMG_TELEMETRY=0)${RESET}\n"
+    else
+      warn "Could not persist telemetry opt-in; run 'omg telemetry opt-in' after installation"
+    fi
   else
+    if [[ -x "$INSTALL_DIR/omg" ]]; then
+      "$INSTALL_DIR/omg" telemetry opt-out >/dev/null 2>&1 || true
+    fi
     set_telemetry_opt_out
-    success "Telemetry disabled. You can re-enable with: unset OMG_TELEMETRY"
+    success "Telemetry disabled. You can re-enable with: omg telemetry opt-in"
   fi
 }
 
 # Helper to set telemetry opt-out in shell config
 set_telemetry_opt_out() {
+  if [[ "${OMG_SKIP_SHELL:-0}" == "1" ]]; then
+    return
+  fi
+
   local shell_type
   shell_type=$(basename "${SHELL:-/bin/sh}")
   local rc_file=""

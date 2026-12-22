@@ -1,6 +1,8 @@
+import { z } from "zod";
 import { expect, mock, test } from "bun:test";
 
 const evidence = new Map();
+
 const pending = [];
 
 await Promise.resolve(
@@ -21,6 +23,7 @@ await Promise.resolve(
         },
         blockConcurrencyWhile(callback) {
           this.initialization = callback();
+
           return this.initialization;
         },
       };
@@ -28,7 +31,8 @@ await Promise.resolve(
         BACKUP_BUCKET: {
           async get(key) {
             const text = evidence.get(key);
-            return typeof text === "string" ? { text: async () => text } : null;
+
+            return z.string().safeParse(text).success ? { text: async () => text } : null;
           },
           async put(key, value) {
             evidence.set(key, value);
@@ -39,14 +43,17 @@ await Promise.resolve(
       };
       async createBackup(options) {
         await this.ctx.initialization;
+
         return options;
       }
       async restoreBackup(backup) {
         await this.ctx.initialization;
+
         return backup;
       }
       async execWithSessionToken(command) {
         await this.ctx.initialization;
+
         return { exitCode: this.probeExitCode, command };
       }
       async onStop() { await this.ctx.initialization; }
@@ -55,6 +62,7 @@ await Promise.resolve(
       async listFiles(directory) {
         await this.ctx.initialization;
         this.calls.push("list");
+
         if(directory === "/tmp") return {success:true,count:3,files:[
           {absolutePath:"/tmp/omg-ci-unit-evidence",type:"directory",size:0},
           {absolutePath:"/tmp/ci-step.out",type:"file",size:5},
@@ -72,10 +80,13 @@ await Promise.resolve(
       async readFile(path, options) {
         await this.ctx.initialization;
         this.calls.push("read");
+
         if(path === "/tmp/ci-step.out" || path === "/tmp/ci-step.err") {
           if(this.failRead) throw new Error("private provider detail");
+
           return {content:new ReadableStream({start(controller){controller.enqueue(new Uint8Array([60,255,0,38,62]));controller.close();}})};
         }
+
         expect(path).toBe("/tmp/omg-ci-unit-evidence/report.xml");
         expect(options).toEqual({ encoding: "none" });
 
@@ -267,21 +278,26 @@ test("lifecycle diagnostics retain bounded stop reason and exit code before SDK 
 
 test("real adapter retains raw runner diagnostics before destroy without accepting them as proof", async () => {
   const id=`cl-123-1-${"a".repeat(40)}-ta-${"b".repeat(16)}`;
+
   for(const failure of ["none","read","write"]){
     const sandbox=new CiSandbox();
     sandbox.failRead=failure === "read";
     const stored=new Map();
     sandbox.env.BACKUP_BUCKET.put=async(key,body)=>{
       if(!key.startsWith("diagnostics/runner-logs/"))return {};
+
       if(failure === "write")throw new Error("private storage detail");
       sandbox.calls.push("put");
       stored.set(key,new Uint8Array(await new Response(body).arrayBuffer()));
+
       return {};
     };
+
     await sandbox.startProcess("trusted wrapped command",{env:{OMG_DIAGNOSTIC_RUN_ID:id,OMG_CI_LEAF_STEP:"script-contracts"}});
     await sandbox.destroy();
     expect(sandbox.calls.at(-1)).toBe("destroy");
     expect([...stored.keys()].sort()).toEqual(failure === "none"?[`diagnostics/runner-logs/${id}/script-contracts.stderr`,`diagnostics/runner-logs/${id}/script-contracts.stdout`]:[]);
+
     for(const value of stored.values())expect(value).toEqual(new Uint8Array([60,255,0,38,62]));
   }
 });
@@ -299,8 +315,10 @@ test.each(["frozen-dependencies", "script-contracts"])("recreated adapter preser
     restarted.env.BACKUP_BUCKET.put = async (key, body) => {
       if (key.startsWith("diagnostics/runner-logs/"))
         stored.set(key, new Uint8Array(await new Response(body).arrayBuffer()));
+
       return {};
     };
+
     const backup = await restarted.createBackup({ path: "/workspace" });
     expect(backup.excludes).toEqual(stage === "frozen-dependencies" ? undefined : ["*", ".*"]);
     await restarted.destroy();
@@ -308,6 +326,7 @@ test.each(["frozen-dependencies", "script-contracts"])("recreated adapter preser
       `diagnostics/runner-logs/${id}/${stage}.stderr`,
       `diagnostics/runner-logs/${id}/${stage}.stdout`,
     ]);
+
     for (const bytes of stored.values()) expect(bytes).toEqual(new Uint8Array([60,255,0,38,62]));
     expect(restarted.calls.at(-1)).toBe("destroy");
 });
@@ -315,12 +334,14 @@ test.each(["frozen-dependencies", "script-contracts"])("recreated adapter preser
 test.each(["missing-metadata", "saved", "unavailable"])("teardown records %s diagnostic custody without accepting test proof", async (mode) => {
   const sandbox = new CiSandbox();
   sandbox.failRead = mode === "unavailable";
+
   if (mode !== "missing-metadata") {
     await sandbox.startProcess("private command", { env: {
       OMG_DIAGNOSTIC_RUN_ID: `cl-789-1-${"d".repeat(40)}`,
       OMG_CI_LEAF_STEP: "source-format", PRIVATE_VALUE: "private-credential",
     } });
   }
+
   await sandbox.destroy();
   const body = evidence.get(`diagnostics/sandboxes/${"a".repeat(64)}-retention.json`);
   expect(body).toBeDefined();
@@ -341,8 +362,10 @@ test("an unavailable retention diagnostic cannot prevent sandbox destruction", a
   const sandbox = new CiSandbox();
   sandbox.env.BACKUP_BUCKET.put = async (key) => {
     if (key.endsWith("-retention.json")) throw new Error("private provider detail");
+
     return {};
   };
+
   await sandbox.destroy();
   expect(sandbox.calls.at(-1)).toBe("destroy");
 });

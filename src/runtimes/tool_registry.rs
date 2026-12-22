@@ -543,7 +543,7 @@ mod tests {
     fn registry_does_not_shadow_bespoke_managers() {
         for tool in REGISTRY_TOOLS {
             assert!(
-                !super::super::NATIVE_RUNTIMES.contains(&tool.name),
+                !super::super::SUPPORTED_RUNTIMES.contains(&tool.name),
                 "{} collides with a bespoke manager",
                 tool.name
             );

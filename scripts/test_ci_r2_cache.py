@@ -113,7 +113,7 @@ class R2CacheTests(unittest.TestCase):
     def test_pr_bad_response_continues_cold_without_daemon_or_exports(self):
         for change in ({'bucket': 'other'}, {'endpoint': 'https://evil'}, {'mode': 'READ_WRITE'},
                        {'prefix': 'benchmark-v1/'}, {'sessionToken': ''}, {'extra': 'value'},
-                       {'expiresAt': 1}, {'admitted': {}}, {'seed': {}}):
+                       {'expiresAt': 1}, {'schemaVersion': True}, {'admitted': {}}, {'seed': {}}):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 env, run, fetch, probe, calls = self.pr_fixture(root, change=change)
@@ -122,6 +122,27 @@ class R2CacheTests(unittest.TestCase):
                 self.assertFalse((root / 'env').exists())
                 self.assertEqual((root / 'output').read_text(), 'enabled=false\ndisposition=invalid-response\n')
                 self.assertNotIn(['sccache', '--start-server'], calls)
+
+    def test_pr_rejects_mistyped_identity_fields_before_starting_cache(self):
+        for section, field, invalid in (
+            ('admitted', 'runAttempt', True), ('admitted', 'pullRequest', 12.0),
+            ('seed', 'schemaVersion', True), ('seed', 'producerRunId', 123),
+            ('seed', 'producerSourceSha', int('1' * 40)),
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env, run, fetch, _, calls = self.pr_fixture(root)
+
+                def malformed(*args):
+                    response = fetch(*args)
+                    if section in response:
+                        response[section][field] = invalid
+                    return response
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    CACHE.configure_pr(env, run, malformed)
+                self.assertNotIn(['sccache', '--start-server'], calls)
+                self.assertIn('disposition=invalid-response', (root / 'output').read_text())
 
     def test_short_remaining_first_mint_lifetime_cannot_activate_a_forty_minute_job(self):
         for remaining in (120, 2519):

@@ -13,19 +13,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::common::{
-    GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version_with_linked_binary,
+    GithubAsset, GithubRelease, activate_version_with_linked_binary_with_lease, begin_download,
     begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
-    normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
+    find_staged_binary, make_staged_executable, normalize_version, parse_sha256_digest,
+    pathdiff_relative, print_already_installed, print_installed, print_using,
     remove_file_best_effort, require_regular_file, validate_download_filename,
 };
 use super::tool_registry::RegistryTool;
-use crate::{
-    cli::style,
-    core::http::{BoundedResponseExt, download_client},
-};
-
-/// How far below the staging root the primary binary may live.
-const MAX_BINARY_SEARCH_DEPTH: usize = 4;
+use crate::{cli::style, core::http::download_client};
 
 /// Releases scanned per `list_available` (30 newest × 3 pages).
 const LIST_PER_PAGE: u32 = 30;
@@ -51,7 +46,7 @@ fn version_from_tag(tag: &str) -> Option<String> {
         .chars()
         .next()
         .is_some_and(|first| first.is_ascii_digit());
-    (numbered && !version.is_empty()).then_some(version)
+    numbered.then_some(version)
 }
 
 fn version_for_tool(tag: &str, tool: &str) -> Option<String> {
@@ -63,7 +58,6 @@ fn version_for_tool(tag: &str, tool: &str) -> Option<String> {
     version_from_tag(tag)
 }
 
-/// Parse releases into deterministic newest-first versions.
 fn parse_registry_versions(releases: Vec<GithubRelease>, tool: &str) -> Vec<RegistryVersion> {
     releases
         .into_iter()
@@ -76,7 +70,6 @@ fn parse_registry_versions(releases: Vec<GithubRelease>, tool: &str) -> Vec<Regi
         .collect()
 }
 
-/// Pick the newest stable version (GitHub lists newest first).
 fn pick_latest_stable(versions: Vec<RegistryVersion>) -> Option<String> {
     versions
         .into_iter()
@@ -125,14 +118,15 @@ fn is_sidecar_or_packaging(name: &str) -> bool {
         ".dmg",
         ".pkg",
     ];
+    // Extensionless checksum lists otherwise look like bare executables,
+    // including when the publisher attaches a digest to the list itself.
     SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || ["checksums", "sha256sums", "sha512sums"]
+            .iter()
+            .any(|token| has_token(name, token))
 }
 
 /// Match a whole dash/underscore/dot-separated segment inside an asset name.
-///
-/// Segment equality (rather than substring search) keeps short tokens honest:
-/// `doc` matches `Docs.zip` but not `asciidoc`, and `386` matches `tool-386`
-/// but not the `13864` in a build number.
 fn has_token(name: &str, needle: &str) -> bool {
     name.split(['-', '_', '.']).any(|segment| segment == needle)
 }
@@ -141,8 +135,7 @@ fn has_token(name: &str, needle: &str) -> bool {
 fn is_excluded_platform(name: &str) -> bool {
     const WINDOWS: &[&str] = &["windows", "win64", "win32", "msvc", "mingw"];
     const OTHER_ARCH: &[&str] = &[
-        "armv7", "armv6", "armhf", "i386", "i686", "386", "32-bit", "ppc64", "s390x", "riscv",
-        "mips", "loong64",
+        "arm", "arm32", "armhf", "armel", "i386", "i486", "i586", "i686", "386",
     ];
     // Source and documentation archives are never installable payloads
     // (e.g. `otp_src_27.0.tar.gz`, `scala-docs-*.tgz`).
@@ -156,9 +149,28 @@ fn is_excluded_platform(name: &str) -> bool {
         "dragonfly",
         "solaris",
         "illumos",
+        "sunos",
         "android",
+        "ios",
+        "tvos",
+        "watchos",
+        "visionos",
+        "plan9",
+        "aix",
+        "fuchsia",
+        "redox",
+        "hurd",
+        "haiku",
+        "cygwin",
+        "msys",
+        "msys2",
+        "wasi",
+        "wasm",
     ];
-    OTHER_OS.iter().any(|token| has_token(name, token))
+    name.contains("32-bit")
+        || has_token(name, "win")
+        || (has_token(name, "x86") && !name.contains("x86_64") && !name.contains("x86-64"))
+        || OTHER_OS.iter().any(|token| has_token(name, token))
         || WINDOWS.iter().any(|token| name.contains(token))
         || OTHER_ARCH.iter().any(|token| has_token(name, token))
         || NOT_A_BINARY.iter().any(|token| has_token(name, token))
@@ -186,24 +198,34 @@ impl ArchiveKind {
     }
 }
 
-/// Classify an asset filename, or `None` when OMG cannot extract it.
-///
-/// Extension matching is case-insensitive (vendors mix `ZIP`/`Zip`); unknown
-/// containers (`.tar.bz2`, `.7z`, …) have no extractor and map to `None`.
+/// Classify a lowercased filename, rejecting unsupported archive formats
+/// and extensionless documentation/metadata files.
 fn classify_archive(name: &str) -> Option<ArchiveKind> {
-    // Dot-separated tail, reversed: `["gz", "tar", …]`, `["zip", …]`, or the
-    // whole name when there is no dot (a bare binary).
-    let lowered = name.to_ascii_lowercase();
-    let tail: Vec<&str> = lowered.rsplit('.').collect();
-    match tail.as_slice() {
-        ["gz", "tar", ..] | ["tgz", ..] => Some(ArchiveKind::TarGz),
-        ["zip", ..] => Some(ArchiveKind::Zip),
-        ["xz", "tar", ..] | ["txz", ..] => Some(ArchiveKind::TarXz),
-        [_] => Some(ArchiveKind::BareBinary),
-        _ if lowered.split('.').skip(1).all(|part| {
-            let digits = part.bytes().take_while(u8::is_ascii_digit).count();
-            digits > 0 && (digits == part.len() || part[digits..].starts_with(['-', '_']))
-        }) =>
+    const IGNORED_EXTENSIONLESS: &[&str] = &[
+        "license",
+        "readme",
+        "changelog",
+        "notice",
+        "authors",
+        "copying",
+        "makefile",
+        "install",
+        "news",
+        "todo",
+    ];
+    let mut tail = name.rsplit('.');
+    match (tail.next(), tail.next()) {
+        (Some("gz"), Some("tar")) | (Some("tgz"), _) => Some(ArchiveKind::TarGz),
+        (Some("zip"), _) => Some(ArchiveKind::Zip),
+        (Some("xz"), Some("tar")) | (Some("txz"), _) => Some(ArchiveKind::TarXz),
+        _ if !IGNORED_EXTENSIONLESS.contains(&name)
+            && name.split('.').skip(1).all(|part| {
+                let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+                digits > 0 && (digits == part.len() || part[digits..].starts_with(['-', '_']))
+            })
+            && (name.contains('.')
+                || host_os_tokens().iter().any(|token| name.contains(token))
+                || host_arch_tokens().iter().any(|token| name.contains(token))) =>
         {
             Some(ArchiveKind::BareBinary)
         }
@@ -211,78 +233,25 @@ fn classify_archive(name: &str) -> Option<ArchiveKind> {
     }
 }
 
-/// Score an asset for this host. Higher wins; `None` means unusable.
-fn score_asset(asset_name: &str) -> Option<i64> {
-    let name = asset_name.to_ascii_lowercase();
-    if is_sidecar_or_packaging(&name) || is_excluded_platform(&name) {
-        return None;
-    }
-    let kind = classify_archive(asset_name)?;
-    let os_tokens = host_os_tokens();
-    if os_tokens.is_empty() {
-        return None;
-    }
-    // Bare binaries without any OS token (e.g. `kind-linux-amd64` always has
-    // one, but `jq-1.7` style names may not) are usable only when nothing
-    // else claims the host — handled by the fallback pass, not here.
-    if !os_tokens.iter().any(|token| name.contains(token)) {
-        return None;
-    }
-    let arch_tokens = host_arch_tokens();
-    let arch_rank = arch_tokens
-        .iter()
-        .position(|token| {
-            name.contains(&format!("-{token}"))
-                || name.contains(&format!("_{token}"))
-                || name.contains(&format!(".{token}"))
-                || name.contains(token)
-        })
-        .unwrap_or(arch_tokens.len());
-    if arch_rank >= arch_tokens.len() {
-        return None;
-    }
-    // Prefer gnu over musl on Linux (glibc hosts), archives over bare
-    // binaries, and exact-arch matches over genus matches.
-    let musl_penalty = i64::from(name.contains("musl"));
-    let arch_rank = i64::try_from(arch_rank).unwrap_or(i64::MAX);
-    Some(1_000_000 - i64::from(kind.rank()) * 10_000 - arch_rank * 100 - musl_penalty)
-}
-
-/// Select the best release asset for this host.
-///
-/// `must_contain`/`must_not_contain` come from the registry entry and steer
-/// past same-release decoys (native images, documentation archives). The
-/// first pass requires an OS token; the fallback pass accepts bare,
-/// platform-neutral binaries (no OS token, still arch-compatible and
-/// extractable) so single-asset tools stay installable.
+/// Prefer host builds. For generic releases such as Elixir's per-OTP zips,
+/// prefer a matching architecture, then the lexically first variant.
 fn select_asset<'a>(
     assets: &'a [GithubAsset],
     must_contain: Option<&str>,
     must_not_contain: Option<&str>,
 ) -> Option<(&'a GithubAsset, ArchiveKind)> {
-    let allowed = |asset: &GithubAsset| {
-        must_contain.is_none_or(|needle| asset.name.contains(needle))
-            && must_not_contain.is_none_or(|needle| !asset.name.contains(needle))
-    };
-    let mut best: Option<(&GithubAsset, ArchiveKind, i64)> = None;
-    for asset in assets.iter().filter(|asset| allowed(asset)) {
-        if let Some(score) = score_asset(&asset.name)
-            && let Some(kind) = classify_archive(&asset.name)
-            && best.is_none_or(|(_, _, best_score)| score > best_score)
-        {
-            best = Some((asset, kind, score));
-        }
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Preference<'a> {
+        Host(u8, usize, bool),
+        Fallback(bool, &'a str),
     }
-    if let Some((asset, kind, _)) = best {
-        return Some((asset, kind));
-    }
-    // Fallback for platform-neutral payloads (Elixir's `elixir-otp-27.zip`):
-    // keep only viable assets, prefer the host arch, and break remaining
-    // ties by smallest name so multi-variant releases (per-OTP zips) resolve
-    // deterministically — the lowest variant has the widest compatibility.
-    let mut fallback: Vec<(&GithubAsset, ArchiveKind)> = assets
+
+    assets
         .iter()
-        .filter(|asset| allowed(asset))
+        .filter(|asset| {
+            must_contain.is_none_or(|needle| asset.name.contains(needle))
+                && must_not_contain.is_none_or(|needle| !asset.name.contains(needle))
+        })
         .filter_map(|asset| {
             let name = asset.name.to_ascii_lowercase();
             if is_sidecar_or_packaging(&name)
@@ -292,24 +261,22 @@ fn select_asset<'a>(
             {
                 return None;
             }
-            classify_archive(&asset.name).map(|kind| (asset, kind))
-        })
-        .collect();
-    fallback.sort_by(|a, b| {
-        let arch_match = |asset: &GithubAsset| {
-            host_arch_tokens()
+            let kind = classify_archive(&name)?;
+            let arch = host_arch_tokens()
                 .iter()
-                .any(|token| asset.name.contains(*token))
-        };
-        arch_match(b.0)
-            .cmp(&arch_match(a.0))
-            .then_with(|| a.0.name.cmp(&b.0.name))
-    });
-    fallback.into_iter().next()
+                .position(|token| name.contains(token));
+            let preference = match arch {
+                Some(rank) if host_os_tokens().iter().any(|token| name.contains(token)) => {
+                    Preference::Host(kind.rank(), rank, name.contains("musl"))
+                }
+                _ => Preference::Fallback(arch.is_none(), &asset.name),
+            };
+            Some((preference, asset, kind))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, asset, kind)| (asset, kind))
 }
 
-/// Whether a bare asset name claims a foreign OS (used by the fallback pass
-/// so a `linux` binary is never installed on macOS and vice versa).
 fn names_foreign_os(name: &str) -> bool {
     const LINUX: &[&str] = &["linux"];
     const MACOS: &[&str] = &["apple", "darwin", "macos", "osx"];
@@ -327,8 +294,18 @@ fn names_foreign_os(name: &str) -> bool {
 /// are excluded first, so `amd64` never rejects an x86_64 asset.
 fn names_foreign_arch(name: &str) -> bool {
     const ALL_ARCH: &[&str] = &[
-        "x86_64", "amd64", "x64", "aarch64", "arm64", "armv7", "armv6", "i386", "i686", "armhf",
-        "ppc64", "s390x", "riscv", "mips", "loong64",
+        "x86_64",
+        "amd64",
+        "x64",
+        "aarch64",
+        "arm64",
+        "armv",
+        "ppc64",
+        "s390x",
+        "riscv",
+        "mips",
+        "loong64",
+        "loongarch64",
     ];
     ALL_ARCH
         .iter()
@@ -341,6 +318,61 @@ pub(crate) struct GenericToolManager {
     spec: &'static RegistryTool,
     versions_dir: PathBuf,
     client: &'static reqwest::Client,
+}
+
+/// Pin a GitHub-hosted tool release asset or checksum sidecar URL to
+/// `https://github.com/{repo}/releases/download/{tag}/{asset_name}`.
+///
+/// Permits monorepo single-slash tags (e.g., `kustomize/v5.4.1`) and RFC 3986
+/// `%2B`/`%2F` tag encodings while rejecting `..`, queries, fragments,
+/// credentials, and cross-repository substitution (SEC-10, CWE-20).
+fn validate_github_tool_asset_url(
+    url: &str,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+) -> Result<()> {
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.contains(['/', '\\', '?', '#', '\0'])
+            && !segment
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+    };
+    let (owner, name) = repo
+        .split_once('/')
+        .context("GitHub repository must be in owner/repo form")?;
+    anyhow::ensure!(
+        valid_segment(owner) && valid_segment(name),
+        "Invalid GitHub repository coordinate: {repo:?}"
+    );
+    let tag_segments: Vec<&str> = tag.split('/').collect();
+    anyhow::ensure!(
+        (1..=2).contains(&tag_segments.len())
+            && tag_segments.iter().all(|segment| valid_segment(segment)),
+        "Invalid GitHub release tag: {tag:?}"
+    );
+    anyhow::ensure!(
+        valid_segment(asset_name),
+        "Invalid GitHub release asset name: {asset_name:?}"
+    );
+    crate::core::http::validate_download_url(url)?;
+    let encoded_tag = tag.replace('+', "%2B");
+    let encoded_slash_tag = encoded_tag.replace('/', "%2F");
+    let matches_expected = [tag, encoded_tag.as_str(), encoded_slash_tag.as_str()]
+        .into_iter()
+        .any(|candidate_tag| {
+            url == format!(
+                "https://github.com/{repo}/releases/download/{candidate_tag}/{asset_name}"
+            )
+        });
+    anyhow::ensure!(
+        matches_expected,
+        "GitHub tool asset URL does not match expected {repo} release {tag}"
+    );
+    Ok(())
 }
 
 impl GenericToolManager {
@@ -392,33 +424,6 @@ impl GenericToolManager {
         Ok(parse_registry_versions(releases, self.spec.name))
     }
 
-    /// Resolve `latest` and partial requests (`1`, `1.2`) against the
-    /// upstream list. Exact versions pass through so the installed fast path
-    /// and the existing not-found UX are preserved.
-    pub async fn resolve_alias(&self, alias: &str) -> Result<String> {
-        let alias = normalize_version(alias);
-        if alias == "latest" {
-            let versions = self.list_available().await?;
-            pick_latest_stable(versions)
-                .with_context(|| format!("No {} versions found upstream", self.spec.name))
-        } else {
-            Ok(alias)
-        }
-    }
-
-    /// Resolve a partial version against the upstream list.
-    async fn resolve_requested_version(&self, version: &str) -> Result<String> {
-        if !super::common::is_partial_version(version) {
-            return Ok(version.to_owned());
-        }
-        let available = self.list_available().await?;
-        let names: Vec<String> = available
-            .iter()
-            .map(|version| version.version.clone())
-            .collect();
-        Ok(super::resolve_version_request(&names, version))
-    }
-
     /// Fetch the release whose derived version equals `version`.
     async fn release_for_version(&self, version: &str) -> Result<GithubRelease> {
         let releases = fetch_github_releases(
@@ -434,7 +439,9 @@ impl GenericToolManager {
         .with_context(|| format!("Failed to fetch {} releases from GitHub", self.spec.name))?;
         releases
             .into_iter()
-            .find(|release| version_for_tool(&release.tag_name, self.spec.name).as_deref() == Some(version))
+            .find(|release| {
+                version_for_tool(&release.tag_name, self.spec.name).as_deref() == Some(version)
+            })
             .with_context(|| {
                 format!(
                     "Version {version} not found for {}. Check available versions with: omg list {0} --available",
@@ -451,6 +458,7 @@ impl GenericToolManager {
         &self,
         release: &GithubRelease,
         asset: &GithubAsset,
+        is_github_hosted: bool,
     ) -> Result<String> {
         if let Some(digest) = asset.digest.as_deref() {
             return parse_sha256_digest(digest, "GitHub release asset digest");
@@ -485,26 +493,109 @@ impl GenericToolManager {
             .browser_download_url
             .clone()
             .with_context(|| format!("Checksum sidecar has no download URL: {sidecar_name}"))?;
-        let text = crate::core::http::fetch_public_download_with_timeout(
+        if is_github_hosted {
+            validate_github_tool_asset_url(&url, self.spec.repo, &release.tag_name, &sidecar_name)?;
+        }
+        let bytes = super::common::download_bounded_sidecar(
             &url,
-            GITHUB_USER_AGENT,
-            Some(std::time::Duration::from_secs(30)),
+            64 * 1024,
+            std::time::Duration::from_secs(30),
         )
         .await
-        .with_context(|| format!("Failed to fetch checksum sidecar {sidecar_name}"))?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("Checksum sidecar request failed: {sidecar_name}"))?
-        .bounded_text()
-        .await
-        .with_context(|| format!("Failed to read checksum sidecar {sidecar_name}"))?;
+        .with_context(|| format!("Failed to fetch checksum sidecar {sidecar_name}"))?;
+        let text = String::from_utf8(bytes)
+            .with_context(|| format!("Checksum sidecar is not valid UTF-8: {sidecar_name}"))?;
         checksum_document(&text, &asset.name, asset_specific)
+    }
+
+    /// Resolve the release metadata and whether the tool is hosted on GitHub.
+    async fn resolve_install_release(
+        &self,
+        version: &str,
+        matched_release: Option<GithubRelease>,
+    ) -> Result<(GithubRelease, bool)> {
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        if let Some(assets) = publisher_assets(self.spec.name, version, os, arch)? {
+            return Ok((
+                GithubRelease {
+                    tag_name: format!("v{version}"),
+                    prerelease: false,
+                    assets,
+                },
+                false,
+            ));
+        }
+        if let Some(release) = matched_release {
+            return Ok((release, true));
+        }
+        println!(
+            "{} Fetching {} {} release metadata...",
+            style::informative("→"),
+            self.display(),
+            version
+        );
+        Ok((self.release_for_version(version).await?, true))
+    }
+
+    fn validate_install_asset_url(
+        &self,
+        url: &str,
+        release: &GithubRelease,
+        asset_name: &str,
+        is_github_hosted: bool,
+    ) -> Result<()> {
+        if is_github_hosted {
+            validate_github_tool_asset_url(url, self.spec.repo, &release.tag_name, asset_name)?;
+        }
+        Ok(())
     }
 
     /// Install a version: resolve, download, verify, extract, activate.
     pub async fn install(&self, version: &str) -> Result<()> {
-        let version = self.resolve_alias(version).await?;
-        let version = self.resolve_requested_version(&version).await?;
+        let version = normalize_version(version);
+        // Resolve `latest` or partial requests in a single paginated fetch and
+        // retain the matched release to avoid a second 3-page scan.
+        let (version, matched_release) = if version == "latest"
+            || super::common::is_partial_version(&version)
+        {
+            let releases = fetch_github_releases(
+                self.client,
+                &self.releases_url(),
+                LIST_PER_PAGE,
+                LIST_MAX_PAGES,
+                |_| false,
+            )
+            .await
+            .with_context(|| format!("Failed to fetch {} releases from GitHub", self.spec.name))?;
+            let versions: Vec<RegistryVersion> = releases
+                .iter()
+                .filter_map(|release| {
+                    version_for_tool(&release.tag_name, self.spec.name).map(|v| RegistryVersion {
+                        version: v,
+                        prerelease: release.prerelease,
+                    })
+                })
+                .collect();
+            let resolved = if version == "latest" {
+                pick_latest_stable(versions)
+                    .with_context(|| format!("No {} versions found upstream", self.spec.name))?
+            } else {
+                let names: Vec<String> = versions
+                    .into_iter()
+                    .filter(|entry| !entry.prerelease)
+                    .map(|entry| entry.version)
+                    .collect();
+                super::common::resolve_partial_version(&names, &version)
+                    .with_context(|| format!("No matching stable release found for {version}"))?
+            };
+            let matched = releases.into_iter().find(|release| {
+                version_for_tool(&release.tag_name, self.spec.name).as_deref()
+                    == Some(resolved.as_str())
+            });
+            (resolved, matched)
+        } else {
+            (version, None)
+        };
         crate::core::security::validate_runtime_version(&version)?;
         let version_dir = self.versions_dir.join(&version);
 
@@ -520,21 +611,11 @@ impl GenericToolManager {
             style::caution(&version)
         );
 
-        println!(
-            "{} Fetching {} {} release metadata...",
-            style::informative("→"),
-            self.display(),
-            version
-        );
-        let mut release = self.release_for_version(&version).await?;
-        if let Some(assets) = publisher_assets(
-            self.spec.name,
-            &version,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        )? {
-            release.assets = assets;
-        }
+        // Tools hosted outside GitHub releases (`helm`, `terraform`) need zero
+        // GitHub API calls once the exact version is known.
+        let (release, is_github_hosted) = self
+            .resolve_install_release(&version, matched_release)
+            .await?;
         let (asset, kind) = select_asset(
             &release.assets,
             self.spec.asset_must_contain,
@@ -556,13 +637,13 @@ impl GenericToolManager {
                 self.spec.name, asset.name
             )
         })?;
-        let checksum = self.checksum_for_asset(&release, asset).await?;
+        self.validate_install_asset_url(&url, &release, &asset.name, is_github_hosted)?;
+        let checksum = self
+            .checksum_for_asset(&release, asset, is_github_hosted)
+            .await?;
 
-        fs::create_dir_all(&self.versions_dir)?;
         println!("{} Downloading {}...", style::informative("→"), asset.name);
-        let downloads = tempfile::Builder::new()
-            .prefix(".download-")
-            .tempdir_in(&self.versions_dir)?;
+        let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&asset.name);
         download_with_progress(self.client, &url, &download_path, &checksum).await?;
         self.publish_download(&download_path, &url, &version, kind)
@@ -610,17 +691,27 @@ impl GenericToolManager {
         kind: ArchiveKind,
         staging: tempfile::TempDir,
     ) -> Result<tempfile::TempDir> {
+        if kind == ArchiveKind::BareBinary {
+            let bin_dir = staging.path().join("bin");
+            fs::create_dir_all(&bin_dir)?;
+            let dest = bin_dir.join(self.spec.binary);
+            fs::copy(download_path, &dest).with_context(|| {
+                format!("Failed to stage downloaded binary: {}", dest.display())
+            })?;
+            make_staged_executable(&dest)?;
+            return Ok(staging);
+        }
+        self.extract_and_link(download_path, kind, staging).await
+    }
+
+    /// Extract once and link the discovered binary into `staging/bin`.
+    async fn extract_and_link(
+        &self,
+        download_path: &Path,
+        kind: ArchiveKind,
+        staging: tempfile::TempDir,
+    ) -> Result<tempfile::TempDir> {
         let staging = match kind {
-            ArchiveKind::BareBinary => {
-                let bin_dir = staging.path().join("bin");
-                fs::create_dir_all(&bin_dir)?;
-                let dest = bin_dir.join(self.spec.binary);
-                fs::copy(download_path, &dest).with_context(|| {
-                    format!("Failed to stage downloaded binary: {}", dest.display())
-                })?;
-                make_executable(&dest)?;
-                return Ok(staging);
-            }
             ArchiveKind::TarGz => {
                 super::common::extract_tar_gz_staged(download_path, staging, 0).await?
             }
@@ -630,14 +721,15 @@ impl GenericToolManager {
             ArchiveKind::TarXz => {
                 super::common::extract_tar_xz_staged(download_path, staging, 0).await?
             }
+            ArchiveKind::BareBinary => staging,
         };
-        let found = self.find_binary(staging.path()).with_context(|| {
+        let found = find_staged_binary(staging.path(), self.spec.binary)?.with_context(|| {
             format!(
                 "Installed {} archive but found no `{}` binary inside",
                 self.spec.name, self.spec.binary
             )
         })?;
-        make_executable(&found)?;
+        make_staged_executable(&found)?;
         let bin_dir = staging.path().join("bin");
         // The binary already lives exactly at `bin/<binary>`: nothing to do.
         if found.parent() == Some(bin_dir.as_path())
@@ -647,11 +739,11 @@ impl GenericToolManager {
         }
         fs::create_dir_all(&bin_dir)?;
         let link = bin_dir.join(self.spec.binary);
-        if link.exists() {
+        if staging_link_exists(&link)? {
             require_regular_file(&link)?;
             return Ok(staging);
         }
-        let target = pathdiff_relative(&found, &bin_dir);
+        let target = pathdiff_relative(&bin_dir, &found)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).with_context(|| {
             format!(
@@ -667,37 +759,11 @@ impl GenericToolManager {
         Ok(staging)
     }
 
-    /// Find the primary binary below `staging` (shallowest match wins).
-    fn find_binary(&self, staging: &Path) -> Option<PathBuf> {
-        let mut candidates = Vec::new();
-        let mut stack = vec![(staging.to_path_buf(), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_symlink() {
-                    continue;
-                }
-                if path.is_dir() {
-                    if depth < MAX_BINARY_SEARCH_DEPTH {
-                        stack.push((path, depth + 1));
-                    }
-                } else if path.file_name().and_then(|name| name.to_str()) == Some(self.spec.binary)
-                {
-                    candidates.push((depth, path));
-                }
-            }
-        }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        candidates.into_iter().next().map(|(_, path)| path)
-    }
-
     /// Switch to an installed version.
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
         let expected = Path::new("bin").join(self.spec.binary);
         super::common::require_internal_runtime_binary(
             &self.versions_dir.join(&version),
@@ -709,7 +775,8 @@ impl GenericToolManager {
             super::security::ReviewMode::FreshAttended,
         )?;
         admission.verify(&self.versions_dir.join(&version))?;
-        activate_version_with_linked_binary(&self.versions_dir, &version, &expected)?;
+        let vdir = &self.versions_dir;
+        activate_version_with_linked_binary_with_lease(vdir, &version, &expected, &lease)?;
         print_using(
             &self.display(),
             &version,
@@ -731,27 +798,12 @@ impl GenericToolManager {
     }
 }
 
-/// Ensure a staged binary is executable (ZIP archives may drop modes).
-#[cfg(unix)]
-fn make_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable shims; fail at install time.
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("Registry tool installs are unsupported on this platform")
+fn staging_link_exists(link: &Path) -> Result<bool> {
+    match fs::symlink_metadata(link) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("Failed to inspect staging binary link"),
+    }
 }
 
 fn publisher_assets(
@@ -827,30 +879,6 @@ fn checksum_document(text: &str, asset: &str, asset_specific: bool) -> Result<St
         }
     }
     found.with_context(|| format!("Checksum document has no exact entry for {asset}"))
-}
-
-/// Relative path from `base` to `target` for an internal staging symlink.
-fn pathdiff_relative(target: &Path, base: &Path) -> PathBuf {
-    let mut target = target.components().peekable();
-    let mut base = base.components().peekable();
-    // Skip the shared prefix.
-    loop {
-        match (target.peek(), base.peek()) {
-            (Some(a), Some(b)) if a == b => {
-                target.next();
-                base.next();
-            }
-            _ => break,
-        }
-    }
-    let mut relative = PathBuf::new();
-    for _ in base {
-        relative.push("..");
-    }
-    for component in target {
-        relative.push(component.as_os_str());
-    }
-    relative
 }
 
 #[cfg(test)]
@@ -1010,7 +1038,7 @@ mod tests {
         let release = manager.release_for_version("1.2.3").await?;
         let (asset, kind) =
             select_asset(&release.assets, None, None).expect("host-compatible fixture archive");
-        let checksum = manager.checksum_for_asset(&release, asset).await?;
+        let checksum = manager.checksum_for_asset(&release, asset, true).await?;
         let url = asset
             .browser_download_url
             .clone()
@@ -1034,11 +1062,31 @@ mod tests {
 
     #[tokio::test]
     async fn tls_registry_metadata_and_authenticated_archive_publish_reviewed_complete_content() {
+        use super::super::security::{
+            RuntimeEvidenceSource, RuntimeQuery, RuntimeSecurity, fixture_runtime_report,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Evidence(AtomicUsize);
+        impl RuntimeEvidenceSource for Evidence {
+            fn read(&self, query: &RuntimeQuery) -> Result<Vec<u8>> {
+                assert_eq!(query.runtime, INSTALL_FIXTURE.name);
+                assert_eq!(query.version, "1.2.3");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                fixture_runtime_report(query)
+            }
+        }
+
         let owner = tempfile::tempdir().expect("owned registry publication root");
         let versions = owner.path().join("versions/node");
-        let (manager, transport) = registry_publication_fixture(&versions, false, false)
+        let (mut manager, transport) = registry_publication_fixture(&versions, false, false)
             .await
             .expect("real fixed-origin TLS registry fixture");
+        let evidence = Arc::new(Evidence(AtomicUsize::new(0)));
+        manager.security = RuntimeSecurity::with_source(evidence.clone());
         let (archive, url, kind) = authenticated_registry_archive(&manager, owner.path())
             .await
             .expect("authenticated TLS fixture archive");
@@ -1046,9 +1094,15 @@ mod tests {
             .publish_download(&archive, &url, "1.2.3", kind)
             .await
             .expect("verified and admitted generic publication");
+        assert_eq!(evidence.0.load(Ordering::SeqCst), 1);
         manager
             .use_version("1.2.3")
             .expect("activate reviewed publication");
+        assert_eq!(
+            evidence.0.load(Ordering::SeqCst),
+            1,
+            "activation should reuse the published review"
+        );
         let installed = versions.join("1.2.3");
         assert_eq!(
             fs::read(installed.join("bin/fixture-tool")).expect("published contained launcher"),
@@ -1451,6 +1505,20 @@ mod tests {
     }
 
     #[test]
+    fn checksum_lists_never_win_bare_binary_selection() {
+        for name in [
+            "SHA256SUMS",
+            "tool_SHA256SUMS",
+            "tool-linux-amd64-checksums",
+        ] {
+            assert!(select_asset(&[asset(name)], None, None).is_none(), "{name}");
+        }
+        let assets = [asset("SHA256SUMS"), asset("tool.zip")];
+        let (selected, _) = select_asset(&assets, None, None).expect("generic archive");
+        assert_eq!(selected.name, "tool.zip");
+    }
+
+    #[test]
     fn select_asset_rejects_sidecars_and_windows_only() {
         let assets = vec![
             asset("tool-1.0.0-x86_64-pc-windows-msvc.zip"),
@@ -1503,6 +1571,22 @@ mod tests {
     }
 
     #[test]
+    fn fallback_rejects_foreign_payloads_with_short_platform_names() {
+        for name in [
+            "tool-linux-32-bit.zip",
+            "tool-linux-x86.tar.gz",
+            "tool-linux-arm.zip",
+            "tool-linux-arm32.zip",
+            "tool-linux-armv5te.zip",
+            "tool-linux-i586.zip",
+            "tool-linux-loongarch64.tar.gz",
+            "tool-win.zip",
+        ] {
+            assert!(select_asset(&[asset(name)], None, None).is_none(), "{name}");
+        }
+    }
+
+    #[test]
     fn select_asset_rejects_foreign_arch_without_host_candidate() {
         let assets = vec![
             asset("tool-aarch64-linux.tar.gz"),
@@ -1519,10 +1603,8 @@ mod tests {
         assert_eq!(classify_archive("tool.tgz"), Some(ArchiveKind::TarGz));
         assert_eq!(classify_archive("tool.zip"), Some(ArchiveKind::Zip));
         assert_eq!(classify_archive("tool.tar.xz"), Some(ArchiveKind::TarXz));
-        assert_eq!(
-            classify_archive("tool-linux-amd64"),
-            Some(ArchiveKind::BareBinary)
-        );
+        let host_bare = format!("tool-{}-{}", host_os_tokens()[0], host_arch_tokens()[0]);
+        assert_eq!(classify_archive(&host_bare), Some(ArchiveKind::BareBinary));
         assert_eq!(classify_archive("tool.tar.bz2"), None);
         assert_eq!(classify_archive("tool.7z"), None);
     }
@@ -1532,7 +1614,7 @@ mod tests {
         let base = Path::new("/staging/bin");
         let target = Path::new("/staging/tool-1.0/bin/rg");
         assert_eq!(
-            pathdiff_relative(target, base),
+            pathdiff_relative(base, target).expect("relative path"),
             PathBuf::from("../tool-1.0/bin/rg")
         );
     }
@@ -1593,6 +1675,307 @@ mod tests {
             .populate_staging(&zip_path, ArchiveKind::Zip, pre_staging)
             .await?;
         assert!(staged_existing.path().join("bin/rg").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn github_tool_asset_url_pins_repo_monorepo_tags_and_rejects_escapes() {
+        assert!(
+            validate_github_tool_asset_url(
+                "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.4.1/kustomize_v5.4.1_linux_amd64.tar.gz",
+                "kubernetes-sigs/kustomize",
+                "kustomize/v5.4.1",
+                "kustomize_v5.4.1_linux_amd64.tar.gz",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_github_tool_asset_url(
+                "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.1/checksums.txt",
+                "kubernetes-sigs/kustomize",
+                "kustomize/v5.4.1",
+                "checksums.txt",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_github_tool_asset_url(
+                "https://github.com/owner/tool/releases/download/v1.0.0%2Bbuild.1/tool.tar.gz",
+                "owner/tool",
+                "v1.0.0+build.1",
+                "tool.tar.gz",
+            )
+            .is_ok()
+        );
+        for bad in [
+            "https://evil.example/owner/tool/releases/download/v1.0.0/tool.tar.gz",
+            "https://github.com/other/tool/releases/download/v1.0.0/tool.tar.gz",
+            "https://github.com/owner/tool/releases/download/v1.0.0/tool.tar.gz?token=1",
+            "https://github.com/owner/tool/releases/download/v1.0.0/tool.tar.gz#frag",
+            "https://user:pass@github.com/owner/tool/releases/download/v1.0.0/tool.tar.gz",
+        ] {
+            assert!(
+                validate_github_tool_asset_url(bad, "owner/tool", "v1.0.0", "tool.tar.gz").is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(
+            validate_github_tool_asset_url(
+                "https://github.com/owner/tool/releases/download/../evil/tool.tar.gz",
+                "owner/tool",
+                "../evil",
+                "tool.tar.gz",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn checksum_for_asset_sidecar_validates_github_url_and_downloads_bounded_utf8() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let dir = tempfile::tempdir()?;
+        let mut manager = GenericToolManager::for_name("ripgrep").expect("ripgrep spec");
+        manager.versions_dir = dir.path().join("versions");
+
+        // GitHub-hosted sidecar URL from another repository must be rejected.
+        let bad_release = GithubRelease {
+            tag_name: "14.1.0".to_owned(),
+            prerelease: false,
+            assets: vec![
+                GithubAsset {
+                    name: "rg.tar.gz".to_owned(),
+                    browser_download_url: Some(
+                        "https://github.com/BurntSushi/ripgrep/releases/download/14.1.0/rg.tar.gz"
+                            .to_owned(),
+                    ),
+                    digest: None,
+                },
+                GithubAsset {
+                    name: "rg.tar.gz.sha256".to_owned(),
+                    browser_download_url: Some(
+                        "https://github.com/evil/ripgrep/releases/download/14.1.0/rg.tar.gz.sha256"
+                            .to_owned(),
+                    ),
+                    digest: None,
+                },
+            ],
+        };
+        let err = rt
+            .block_on(manager.checksum_for_asset(&bad_release, &bad_release.assets[0], true))
+            .expect_err("wrong-repo sidecar URL must fail");
+        assert!(err.to_string().contains("does not match expected"));
+
+        // Non-GitHub-hosted sidecar fetches over loopback in test mode (valid, invalid UTF-8, 404).
+        let digest = "a".repeat(64);
+        let valid_body = format!("{digest}  rg.tar.gz\n");
+        let (ok_res, utf8_err, status_err) =
+            temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                let server = tokio::spawn(async move {
+                    for (status, body) in [
+                        ("200 OK", valid_body.into_bytes()),
+                        ("200 OK", vec![0xff, 0xfe]),
+                        ("404 Not Found", b"missing".to_vec()),
+                    ] {
+                        let (mut stream, _) =
+                            listener.accept().await.expect("accept sidecar client");
+                        let mut req = Vec::new();
+                        while !req.ends_with(b"\r\n\r\n") {
+                            req.push(stream.read_u8().await.expect("read request byte"));
+                        }
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(head.as_bytes()).await.expect("write head");
+                        stream.write_all(&body).await.expect("write body");
+                    }
+                });
+
+                let sidecar_url = format!("http://{addr}/rg.tar.gz.sha256");
+                let loopback_release = GithubRelease {
+                    tag_name: "14.1.0".to_owned(),
+                    prerelease: false,
+                    assets: vec![
+                        GithubAsset {
+                            name: "rg.tar.gz".to_owned(),
+                            browser_download_url: Some(format!("http://{addr}/rg.tar.gz")),
+                            digest: None,
+                        },
+                        GithubAsset {
+                            name: "rg.tar.gz.sha256".to_owned(),
+                            browser_download_url: Some(sidecar_url),
+                            digest: None,
+                        },
+                    ],
+                };
+                let ok_res = manager
+                    .checksum_for_asset(&loopback_release, &loopback_release.assets[0], false)
+                    .await;
+                let utf8_err = manager
+                    .checksum_for_asset(&loopback_release, &loopback_release.assets[0], false)
+                    .await;
+                let status_err = manager
+                    .checksum_for_asset(&loopback_release, &loopback_release.assets[0], false)
+                    .await;
+                server.await.expect("sidecar fixture server");
+                Ok::<_, anyhow::Error>((ok_res, utf8_err, status_err))
+            })
+            })?;
+        assert_eq!(ok_res.expect("valid sidecar checksum"), digest);
+        assert!(
+            utf8_err
+                .expect_err("invalid UTF-8 sidecar must fail")
+                .to_string()
+                .contains("valid UTF-8")
+        );
+        assert!(
+            status_err
+                .expect_err("HTTP 404 sidecar must fail")
+                .to_string()
+                .contains("Failed to fetch checksum sidecar")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_resolves_latest_partial_publisher_assets_and_bare_extract() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let versions = dir.path().join("versions/node");
+        let (manager, _fixture) = registry_publication_fixture(&versions, false, false).await?;
+
+        // Pre-install 1.2.3 so `install("latest")` and `install("1.2")` resolve
+        // via GitHub releases API and activate cleanly without downloading.
+        let v_dir = versions.join("1.2.3");
+        fs::create_dir_all(v_dir.join("bin"))?;
+        fs::write(v_dir.join("bin/fixture-tool"), b"#!/bin/sh\n")?;
+        make_staged_executable(&v_dir.join("bin/fixture-tool"))?;
+        super::super::security::fixture_prepare("node", "1.2.3", &v_dir, &v_dir)?;
+
+        manager.install("latest").await.expect("install latest");
+        let (manager2, _fixture2) = registry_publication_fixture(&versions, false, false).await?;
+        manager2.install("1.2").await.expect("install partial 1.2");
+
+        // Exercise `resolve_install_release` for non-GitHub publisher assets (`helm`)
+        // and matched-release passthrough.
+        let helm = GenericToolManager::for_name("helm").expect("helm spec");
+        let (helm_rel, helm_gh) = helm
+            .resolve_install_release("3.14.0", None)
+            .await
+            .expect("helm publisher assets");
+        assert!(!helm_gh);
+        assert_eq!(helm_rel.tag_name, "v3.14.0");
+        let (matched_rel, matched_gh) = manager
+            .resolve_install_release("1.2.3", Some(helm_rel))
+            .await
+            .expect("matched release passthrough");
+        assert!(matched_gh);
+        assert_eq!(matched_rel.tag_name, "v3.14.0");
+
+        // Exercise `extract_and_link` with `ArchiveKind::BareBinary` directly.
+        let bare_stage = tempfile::tempdir_in(dir.path())?;
+        fs::create_dir_all(bare_stage.path().join("sub"))?;
+        fs::write(bare_stage.path().join("sub/fixture-tool"), b"#!/bin/sh\n")?;
+        let linked = manager
+            .extract_and_link(
+                &bare_stage.path().join("sub/fixture-tool"),
+                ArchiveKind::BareBinary,
+                bare_stage,
+            )
+            .await
+            .expect("bare binary extract_and_link");
+        assert!(linked.path().join("bin/fixture-tool").is_symlink());
+
+        // Exercise `staging_link_exists` unexpected-error (`ENOTDIR`) branch.
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, b"x")?;
+        assert!(staging_link_exists(&file.join("fixture-tool")).is_err());
+
+        // Exercise `install` reaching `validate_github_tool_asset_url` with valid URL
+        // and failing immediately on invalid digest (zero download).
+        let fresh_versions = dir.path().join("fresh-versions/node");
+        #[cfg(target_arch = "aarch64")]
+        let arch = "aarch64";
+        #[cfg(not(target_arch = "aarch64"))]
+        let arch = "x86_64";
+        #[cfg(target_os = "macos")]
+        let os = "darwin";
+        #[cfg(not(target_os = "macos"))]
+        let os = "linux";
+        let asset_name = format!("fixture-tool-{os}-{arch}.tar.gz");
+        let release_json = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": "v1.2.3",
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("https://github.com/omg-fixtures/registry/releases/download/v1.2.3/{asset_name}"),
+                "digest": "not-a-valid-sha256"
+            }]
+        }]))?;
+        let bad_digest_fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/omg-fixtures/registry/releases?per_page=30&page=1".into(),
+                release_json,
+            )],
+        )
+        .await?;
+        let fresh_mgr = GenericToolManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            spec: &INSTALL_FIXTURE,
+            versions_dir: fresh_versions,
+            client: Box::leak(Box::new(bad_digest_fixture.client(true)?)),
+        };
+        assert!(fresh_mgr.install("1.2.3").await.is_err());
+
+        // Valid URL + valid inline digest reaches `begin_download(&self.versions_dir)?`
+        // and fails locally because `versions_dir` is a regular file (zero download).
+        let valid_digest_json = serde_json::to_vec(&serde_json::json!([{
+            "tag_name": "v1.2.3",
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("https://github.com/omg-fixtures/registry/releases/download/v1.2.3/{asset_name}"),
+                "digest": format!("sha256:{}", "a".repeat(64))
+            }]
+        }]))?;
+        let valid_digest_fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/omg-fixtures/registry/releases?per_page=30&page=1".into(),
+                valid_digest_json,
+            )],
+        )
+        .await?;
+        let blocked_mgr = GenericToolManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            spec: &INSTALL_FIXTURE,
+            versions_dir: file,
+            client: Box::leak(Box::new(valid_digest_fixture.client(true)?)),
+        };
+        assert!(blocked_mgr.install("1.2.3").await.is_err());
+
+        let dummy_release = GithubRelease {
+            tag_name: "v1.2.3".to_owned(),
+            prerelease: false,
+            assets: Vec::new(),
+        };
+        fresh_mgr
+            .validate_install_asset_url(
+                "https://get.helm.sh/helm-v1.2.3.tar.gz",
+                &dummy_release,
+                "helm-v1.2.3.tar.gz",
+                false,
+            )
+            .expect("non-github hosted asset skips github URL pin");
         Ok(())
     }
 }

@@ -143,6 +143,9 @@ pub struct UsageStats {
     pub vulnerabilities_found: u64,
     /// Last sync timestamp
     pub last_sync: i64,
+    /// Command count in the last acknowledged usage snapshot.
+    #[serde(default)]
+    pub last_synced_commands: u64,
     /// Current streak (consecutive days)
     #[serde(default)]
     pub current_streak: u32,
@@ -290,21 +293,23 @@ impl UsageStats {
         today: jiff::civil::Date,
     ) {
         self.record_command_on(command, time_saved_ms, today);
-        match operation {
-            DailyOperation::Install => self.installs_today += 1,
-            DailyOperation::Search => self.searches_today += 1,
-            DailyOperation::RuntimeSwitch => self.runtimes_today += 1,
-        }
+        let count = match operation {
+            DailyOperation::Install => &mut self.installs_today,
+            DailyOperation::Search => &mut self.searches_today,
+            DailyOperation::RuntimeSwitch => &mut self.runtimes_today,
+        };
+        *count = count.saturating_add(1);
     }
 
     fn record_command_on(&mut self, command: &str, time_saved_ms: u64, today: jiff::civil::Date) {
         self.rollover_for(today);
-        self.total_commands += 1;
-        self.time_saved_ms += time_saved_ms;
-        *self.commands.entry(command.to_string()).or_insert(0) += 1;
-        self.queries_today += 1;
-        self.time_saved_today_ms += time_saved_ms;
-        self.queries_this_month += 1;
+        self.total_commands = self.total_commands.saturating_add(1);
+        self.time_saved_ms = self.time_saved_ms.saturating_add(time_saved_ms);
+        let count = self.commands.entry(command.to_string()).or_default();
+        *count = count.saturating_add(1);
+        self.queries_today = self.queries_today.saturating_add(1);
+        self.time_saved_today_ms = self.time_saved_today_ms.saturating_add(time_saved_ms);
+        self.queries_this_month = self.queries_this_month.saturating_add(1);
         self.check_achievements();
     }
 
@@ -326,7 +331,7 @@ impl UsageStats {
             if let Ok(last_date) = jiff::civil::Date::strptime("%Y-%m-%d", &self.last_query_date) {
                 let elapsed_days = (today - last_date).get_days();
                 if elapsed_days == 1 {
-                    self.current_streak += 1;
+                    self.current_streak = self.current_streak.saturating_add(1);
                 } else if elapsed_days > 1 {
                     self.current_streak = 1;
                 }
@@ -370,19 +375,6 @@ impl UsageStats {
         self.unlock(Achievement::Polyglot, self.runtimes_used.len() >= 7);
     }
 
-    /// Register a newly used runtime without persisting; callers batch this
-    /// with other mutations under one lock and a single save.
-    /// Returns whether the runtime was new (and thus state mutated).
-    fn record_runtime_on(&mut self, runtime: &str) -> bool {
-        let runtime_lower = runtime.to_lowercase();
-        if self.runtimes_used.contains(&runtime_lower) {
-            return false;
-        }
-        self.runtimes_used.push(runtime_lower);
-        self.check_achievements();
-        true
-    }
-
     /// Get time saved as human-readable string
     #[must_use]
     pub fn time_saved_human(&self) -> String {
@@ -401,10 +393,13 @@ impl UsageStats {
     /// Get most used commands (top 5)
     #[must_use]
     pub fn top_commands(&self) -> Vec<(String, u64)> {
-        let mut sorted: Vec<_> = self.commands.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        sorted.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-        sorted.truncate(5);
+        let mut sorted: Vec<_> = self.commands.iter().collect();
+        sorted.sort_unstable_by_key(|&(name, count)| (std::cmp::Reverse(*count), name));
         sorted
+            .into_iter()
+            .take(5)
+            .map(|(name, count)| (name.clone(), *count))
+            .collect()
     }
 
     /// Check if sync is needed (every 30 seconds for real-time dashboard)
@@ -414,15 +409,14 @@ impl UsageStats {
             return false;
         }
         let now = jiff::Timestamp::now().as_second();
-        now - self.last_sync > 30 // 30 seconds for near real-time updates
+        now.saturating_sub(self.last_sync) > 30
     }
 
     /// Check if immediate sync is needed (for important events)
     #[must_use]
     pub fn needs_immediate_sync(&self) -> bool {
-        // Sync immediately after first command, achievements, or milestones.
-        // An empty stats file must never trigger a sync.
-        if self.total_commands == 0 {
+        // A completed background sync can be followed immediately by CLI shutdown.
+        if self.total_commands <= self.last_synced_commands {
             return false;
         }
         self.total_commands == 1
@@ -448,26 +442,65 @@ impl UsageStats {
     }
 
     pub async fn sync(&mut self) -> Result<()> {
+        self.sync_with_consent(sync_allowed()).await
+    }
+
+    fn report_usage_endpoint() -> std::borrow::Cow<'static, str> {
+        #[cfg(test)]
+        {
+            let overridden = REPORT_USAGE_ENDPOINT_OVERRIDE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(overridden) = overridden {
+                return std::borrow::Cow::Owned(overridden);
+            }
+        }
+        std::borrow::Cow::Borrowed(super::service_api::REPORT_USAGE)
+    }
+
+    async fn sync_with_consent(&mut self, allowed: bool) -> Result<()> {
+        // Consent can change after the background task is scheduled. Direct
+        // callers must respect the same policy as the CLI.
+        if !allowed {
+            return Ok(());
+        }
+        let endpoint = Self::report_usage_endpoint();
+        self.sync_to(&endpoint).await
+    }
+
+    async fn sync_to(&mut self, endpoint: &str) -> Result<()> {
         let payload = self.sync_payload();
         let client = crate::core::http::shared_client();
-        client
-            .post(super::service_api::REPORT_USAGE)
+        let response = client
+            .post(endpoint)
             .json(&payload)
             .timeout(std::time::Duration::from_secs(5))
             .send()
-            .await?
-            .error_for_status()
-            .context("Usage sync server rejected the update")?;
+            .await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Usage sync server rejected the update ({})",
+            response.status()
+        );
 
-        self.last_sync = jiff::Timestamp::now().as_second();
-        // Merge only the sync timestamp into freshly-loaded state under the
-        // cross-process lock: writing back this task's snapshot would clobber
-        // counters recorded by concurrent invocations while the network
-        // request was in flight.
-        let synced_at = self.last_sync;
-        update_locked(&Self::path()?, |stats| stats.last_sync = synced_at)?;
+        // Merge only the acknowledged snapshot's metadata. Commands recorded
+        // while the request was in flight still need to be reported.
+        let synced_at = jiff::Timestamp::now().as_second();
+        let commands = self.total_commands;
+        update_locked(&Self::path()?, |stats| {
+            stats.mark_synced(commands, synced_at);
+        })?;
+        self.mark_synced(commands, synced_at);
 
         Ok(())
+    }
+
+    fn mark_synced(&mut self, commands: u64, synced_at: i64) {
+        if commands >= self.last_synced_commands && commands <= self.total_commands {
+            self.last_synced_commands = commands;
+            self.last_sync = synced_at;
+        }
     }
 }
 
@@ -652,7 +685,8 @@ pub fn track_install(packages: &[String]) {
         };
 
         for pkg in packages {
-            *stats.installed_packages.entry(pkg.clone()).or_insert(0) += 1;
+            let count = stats.installed_packages.entry(pkg.clone()).or_default();
+            *count = count.saturating_add(1);
         }
 
         stats.record_specialized_command(
@@ -664,6 +698,49 @@ pub fn track_install(packages: &[String]) {
     });
 }
 
+fn update_tracked_stats(
+    load: impl FnOnce() -> Option<UsageStats>,
+    update: impl FnOnce(&mut UsageStats),
+    save: impl FnOnce(&UsageStats) -> Result<()>,
+    label: &str,
+) {
+    let Some(mut stats) = load() else {
+        return;
+    };
+    update(&mut stats);
+    stats.check_achievements();
+    if let Err(error) = save(&stats) {
+        tracing::debug!("Failed to save usage stats after {label}: {error}");
+    }
+}
+
+/// Track a generated SBOM for local usage statistics and achievements.
+pub fn track_sbom_generated() {
+    with_usage_lock(|| {
+        update_tracked_stats(
+            load_for_tracking,
+            |stats| stats.sbom_generated = stats.sbom_generated.saturating_add(1),
+            UsageStats::save,
+            "SBOM generation",
+        );
+    });
+}
+
+/// Track discovered security findings for local usage statistics and achievements.
+pub fn track_vulnerabilities_found(count: u64) {
+    if count == 0 {
+        return;
+    }
+    with_usage_lock(|| {
+        update_tracked_stats(
+            load_for_tracking,
+            |stats| stats.vulnerabilities_found = stats.vulnerabilities_found.saturating_add(count),
+            UsageStats::save,
+            "vulnerability scan",
+        );
+    });
+}
+
 /// Track runtime switch
 pub fn track_runtime_switch(runtime: &str) {
     with_usage_lock(|| {
@@ -671,14 +748,16 @@ pub fn track_runtime_switch(runtime: &str) {
             return;
         };
 
-        *stats
+        let count = stats
             .runtime_usage_counts
             .entry(runtime.to_string())
-            .or_insert(0) += 1;
+            .or_default();
+        *count = count.saturating_add(1);
 
-        // Batched with the specialized-command record below into a single
-        // locked save instead of writing usage.json once per mutation.
-        let _ = stats.record_runtime_on(runtime);
+        let name = runtime.to_lowercase();
+        if !stats.runtimes_used.contains(&name) {
+            stats.runtimes_used.push(name);
+        }
 
         stats.record_specialized_command(
             "runtime_switch",
@@ -729,32 +808,41 @@ pub fn track_remove_result(success: bool) {
 
 /// Load the stored account only when its token is valid, so expired or
 /// unverifiable tokens stop attributing usage to the dashboard.
-fn licensed_for_sync() -> Option<crate::core::license::StoredLicense> {
-    crate::core::license::load_license().filter(super::license::StoredLicense::is_token_valid)
+fn licensed_for_sync() -> bool {
+    crate::core::license::load_license().is_some_and(|license| license.is_token_valid())
 }
 
 /// Remote dashboard sync posts only when telemetry is enabled AND an account
 /// is linked. Local usage counters are independent of this decision.
-fn sync_decision(effective_telemetry_enabled: bool, license_valid: bool) -> bool {
-    effective_telemetry_enabled && license_valid
+fn sync_decision(telemetry_enabled: bool, license_valid: impl FnOnce() -> bool) -> bool {
+    telemetry_enabled && license_valid()
+}
+
+fn sync_allowed() -> bool {
+    let enabled = !crate::core::telemetry::is_telemetry_opt_out();
+    sync_decision(enabled, licensed_for_sync)
 }
 
 fn sync_candidate() -> Option<UsageStats> {
-    if crate::core::paths::test_mode() {
-        return None;
-    }
-    if !sync_decision(
-        !crate::core::telemetry::is_telemetry_opt_out(),
-        licensed_for_sync().is_some(),
-    ) {
+    if !sync_allowed() {
         return None;
     }
     load_for_tracking()
 }
 
+#[cfg(test)]
+static REPORT_USAGE_ENDPOINT_OVERRIDE: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+static USAGE_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Sync usage in background if needed
 pub fn maybe_sync_background() {
-    let Some(mut stats) = sync_candidate() else {
+    maybe_sync_background_for(sync_candidate());
+}
+
+fn maybe_sync_background_for(candidate: Option<UsageStats>) {
+    let Some(mut stats) = candidate else {
         return;
     };
     if stats.needs_sync() || stats.needs_immediate_sync() {
@@ -762,7 +850,11 @@ pub fn maybe_sync_background() {
             tracing::debug!("Deferring usage sync until an async shutdown boundary");
             return;
         };
+        let Ok(guard) = USAGE_SYNC_LOCK.try_lock() else {
+            return;
+        };
         runtime.spawn(async move {
+            let _guard = guard;
             if let Err(e) = stats.sync().await {
                 tracing::debug!("Usage sync failed: {e}");
             }
@@ -772,10 +864,20 @@ pub fn maybe_sync_background() {
 
 /// Sync usage now (awaitable, for end of CLI commands)
 pub async fn sync_usage_now() {
-    let Some(mut stats) = sync_candidate() else {
+    sync_usage_now_for(sync_candidate()).await;
+}
+
+async fn sync_usage_now_for(candidate: Option<UsageStats>) {
+    let Ok(_guard) = USAGE_SYNC_LOCK.try_lock() else {
+        // Keep the runtime alive until the background request finishes or
+        // the caller's shutdown timeout expires.
+        drop(USAGE_SYNC_LOCK.lock().await);
         return;
     };
-    if stats.total_commands == 0 {
+    let Some(mut stats) = candidate else {
+        return;
+    };
+    if !stats.needs_sync() && !stats.needs_immediate_sync() {
         return;
     }
     if let Err(e) = stats.sync().await {
@@ -786,6 +888,55 @@ pub async fn sync_usage_now() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_usage_sync_respects_opt_out_before_network_or_save() {
+        use futures::FutureExt as _;
+
+        temp_env::with_var("OMG_TELEMETRY", Some("off"), || {
+            let mut stats = UsageStats {
+                total_commands: 1,
+                ..Default::default()
+            };
+            assert!(matches!(stats.sync().now_or_never(), Some(Ok(()))));
+            assert_eq!(stats.last_sync, 0);
+            assert_eq!(stats.last_synced_commands, 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_an_in_flight_usage_sync() {
+        let background = USAGE_SYNC_LOCK.lock().await;
+        let mut shutdown = std::pin::pin!(sync_usage_now());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        drop(background);
+        shutdown.await;
+    }
+
+    #[test]
+    fn top_commands_breaks_ties_by_name_at_the_cutoff() {
+        let mut stats = UsageStats::default();
+        for name in ["f", "b", "d", "c", "e", "a"] {
+            stats.commands.insert(name.to_owned(), 1);
+        }
+        stats.commands.insert("z".to_owned(), 2);
+        let names: Vec<_> = stats
+            .top_commands()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["z", "a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn oldest_stored_sync_timestamp_is_overdue() {
+        let stats = UsageStats {
+            total_commands: 2,
+            last_sync: i64::MIN,
+            ..Default::default()
+        };
+        assert!(stats.needs_sync());
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1010,14 +1161,102 @@ mod tests {
     fn usage_sync_refuses_to_post_when_telemetry_is_disabled() {
         // W8-B-02 regression: a valid account must not bypass the telemetry
         // opt-out; dashboard usage sync posts only when BOTH conditions hold.
-        assert!(!sync_decision(false, true));
-        assert!(!sync_decision(false, false));
+        let checks = std::cell::Cell::new(0_u32);
+        let check = || {
+            checks.set(checks.get() + 1);
+            true
+        };
+        assert!(!sync_decision(false, check));
+        assert_eq!(checks.get(), 0);
+        assert!(sync_decision(true, check));
+        assert_eq!(checks.get(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn usage_sync_to_and_tracking_cover_success_and_error_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = lock_fixture_tempdir();
+        let cfg = tempfile::tempdir().expect("temp config dir");
+
+        // licensed_for_sync executes cleanly (either false or bool depending on host).
+        temp_env::with_var("OMG_CONFIG_DIR", Some(cfg.path().as_os_str()), || {
+            let _ = licensed_for_sync();
+        });
+
+        // Tracking increments sbom_generated and vulnerabilities_found cleanly
+        // under both root and non-root (where OMG_DATA_DIR is ignored by root).
+        temp_env::with_var("OMG_DATA_DIR", Some(dir.path().as_os_str()), || {
+            let before = UsageStats::load().expect("load before");
+            track_sbom_generated();
+            track_vulnerabilities_found(0);
+            track_vulnerabilities_found(3);
+            let after = UsageStats::load().expect("load after");
+            assert_eq!(after.sbom_generated, before.sbom_generated + 1);
+            assert_eq!(
+                after.vulnerabilities_found,
+                before.vulnerabilities_found + 3
+            );
+        });
+
+        // sync_to against local loopback server covers both 200 OK and 500 error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for status in ["200 OK", "500 Internal Server Error"] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.expect("read req");
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("write resp");
+            }
+        });
+
+        let mut stats = UsageStats {
+            total_commands: 10,
+            ..Default::default()
+        };
+        let url = format!("http://{addr}/usage");
+        let guard = USAGE_SYNC_LOCK.lock().await;
+        // Held lock causes maybe_sync_background try_lock to bail cleanly.
+        maybe_sync_background();
+        drop(guard);
+
+        let result_ok = stats.sync_to(&url).await;
+        assert!(result_ok.is_ok());
+        assert_eq!(stats.last_synced_commands, 10);
+        assert!(stats.sync_to(&url).await.is_err());
+        server.await.expect("server done");
     }
 
     #[test]
     fn usage_sync_requires_both_telemetry_and_linked_account() {
-        assert!(!sync_decision(true, false));
-        assert!(sync_decision(true, true));
+        assert!(!sync_decision(true, || false));
+        assert!(sync_decision(true, || true));
+    }
+
+    #[test]
+    fn acknowledged_milestones_do_not_trigger_another_immediate_sync() {
+        let mut stats = UsageStats {
+            total_commands: 1,
+            ..Default::default()
+        };
+        assert!(stats.needs_immediate_sync());
+        stats.mark_synced(1, 10);
+        assert!(!stats.needs_immediate_sync());
+        stats.total_commands = 100;
+        stats.mark_synced(99, 20);
+        assert!(stats.needs_immediate_sync());
+        stats.mark_synced(100, 30);
+        stats.mark_synced(99, 40);
+        assert!(!stats.needs_immediate_sync());
+        assert_eq!(stats.last_sync, 30);
     }
 
     #[test]
@@ -1055,6 +1294,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stats.time_saved_human(), "2.0hr");
+    }
+
+    #[test]
+    fn full_usage_counters_do_not_wrap_or_interrupt_tracking() {
+        let today = jiff::civil::date(2025, 4, 10);
+        let mut stats = UsageStats {
+            total_commands: u64::MAX,
+            time_saved_ms: u64::MAX - 1,
+            last_query_date: today.to_string(),
+            searches_today: u64::MAX,
+            ..Default::default()
+        };
+        stats.commands.insert("search".to_owned(), u64::MAX);
+
+        stats.record_specialized_command_on("search", 100, DailyOperation::Search, today);
+
+        assert_eq!(stats.total_commands, u64::MAX);
+        assert_eq!(stats.time_saved_ms, u64::MAX);
+        assert_eq!(stats.searches_today, u64::MAX);
+        assert_eq!(stats.commands.get("search"), Some(&u64::MAX));
+        assert_eq!(stats.queries_today, 1);
     }
 
     #[test]
@@ -1250,12 +1510,24 @@ mod tests {
         assert_eq!(object.get("packages_searched"), Some(&serde_json::json!(1)));
         assert_eq!(object.get("runtimes_switched"), Some(&serde_json::json!(1)));
         assert!(!serialized.contains("private-package-name"));
-        assert!(!serialized.contains("private-license-key"));
-        assert!(!object.contains_key("installed_packages"));
-        assert!(!object.contains_key("runtime_usage_counts"));
-        assert!(!object.contains_key("license_key"));
-        assert!(!object.contains_key("machine_id"));
-        assert!(!object.contains_key("hostname"));
+        let allowed = [
+            "os",
+            "arch",
+            "omg_version",
+            "commands_run",
+            "packages_installed",
+            "packages_searched",
+            "runtimes_switched",
+            "sbom_generated",
+            "vulnerabilities_found",
+            "time_saved_ms",
+            "current_streak",
+            "achievements",
+        ];
+        assert_eq!(object.len(), allowed.len());
+        for key in allowed {
+            assert!(object.contains_key(key), "missing aggregate field {key}");
+        }
     }
 
     #[test]
@@ -1278,7 +1550,7 @@ mod tests {
         // Regression for the background-sync race: UsageStats::sync used to
         // write its stale snapshot back without the cross-process lock,
         // clobbering counters recorded while the network request was in
-        // flight. The timestamp-only merge must preserve them.
+        // flight. The metadata merge must preserve them.
         const WRITERS: usize = 4;
         let directory = lock_fixture_tempdir();
         let path = directory.path().join("usage.json");
@@ -1291,8 +1563,7 @@ mod tests {
             writers.push(std::thread::spawn(move || {
                 barrier.wait();
                 if writer_index == 0 {
-                    // Background-sync side: merge only the timestamp.
-                    update_locked(&path, |stats| stats.last_sync = 42)
+                    update_locked(&path, |stats| stats.mark_synced(0, 42))
                         .expect("timestamp merge must succeed");
                 } else {
                     // Tracking side: record a full command.
@@ -1334,5 +1605,72 @@ mod tests {
         assert!(error.to_string().contains(&lock_path.display().to_string()));
         assert!(format!("{error:#}").contains("Usage lock must have exactly one link"));
         assert_eq!(std::fs::read(&lock_path).unwrap(), b"unchanged");
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn tracking_and_sync_helpers_cover_empty_locked_and_endpoint_paths() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        update_tracked_stats(
+            || None,
+            UsageStats::check_achievements,
+            UsageStats::save,
+            "none-test",
+        );
+        update_tracked_stats(
+            || Some(UsageStats::default()),
+            |s| s.sbom_generated += 1,
+            |_| Err(anyhow::anyhow!("save failed")),
+            "err-test",
+        );
+
+        let mut due = UsageStats {
+            last_sync: 0,
+            total_commands: 1,
+            ..UsageStats::default()
+        };
+        {
+            let _held = USAGE_SYNC_LOCK.lock().await;
+            maybe_sync_background_for(Some(due.clone()));
+        }
+        temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            maybe_sync_background_for(Some(due.clone()));
+        });
+        tokio::task::yield_now().await;
+
+        let fresh = UsageStats {
+            last_sync: jiff::Timestamp::now().as_second(),
+            ..UsageStats::default()
+        };
+        sync_usage_now_for(Some(fresh)).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.expect("read req");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write resp");
+        });
+        *REPORT_USAGE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(format!("http://{addr}/usage"));
+        let sync_res = due.sync_with_consent(true).await;
+        *REPORT_USAGE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        assert_eq!(
+            UsageStats::report_usage_endpoint().as_ref(),
+            crate::core::service_api::REPORT_USAGE
+        );
+        server.await.expect("server done");
+        sync_res.expect("loopback usage sync succeeds");
     }
 }

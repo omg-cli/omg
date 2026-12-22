@@ -12,6 +12,7 @@ That file is the reviewed regression baseline and automated runs must not move i
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -19,11 +20,13 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
+MAX_MEASUREMENT_BYTES = 1 << 20
 SCENARIOS = ("search", "info", "status", "explicit", "update", "install", "remove")
 
 
@@ -37,7 +40,7 @@ def repo_root() -> Path:
 def git_capture(root: Path) -> dict:
     def run(args: list[str]) -> str:
         try:
-            return subprocess.check_output(args, cwd=root, text=True).strip()
+            return subprocess.check_output(args, cwd=root, text=True).rstrip("\n")
         except (subprocess.CalledProcessError, FileNotFoundError):
             return ""
 
@@ -245,8 +248,8 @@ def validate_results(source: Path, required: tuple[str, ...] = ()) -> list[str]:
     for name in present:
         try:
             with (source / f"{name}.json").open("rb") as handle:
-                content = handle.read(1048577)
-            if len(content) > 1048576:
+                content = handle.read(MAX_MEASUREMENT_BYTES + 1)
+            if len(content) > MAX_MEASUREMENT_BYTES:
                 errors.append(f"{name}: measurement file exceeds 1 MiB")
                 continue
             payload: object = json.loads(content)
@@ -302,10 +305,6 @@ def render_latest_md(meta: dict, source: Path) -> str:
         "",
         "## Preflight",
         "",
-        "Each timed command was executed once before hyperfine. Search and info had to",
-        "print `firefox`. Explicit count had to be a positive integer. Status had to",
-        "succeed. Runs with a non-zero exit are rejected.",
-        "",
     ]
     preflight = meta.get("preflight") or {}
     if preflight:
@@ -318,19 +317,25 @@ def render_latest_md(meta: dict, source: Path) -> str:
                 shown = value
             lines.append(f"| `{key}` | {shown} |")
         lines.append("")
+    else:
+        lines.extend(["No preflight evidence supplied.", ""])
 
     lines.extend(["## Results", ""])
     for name in SCENARIOS:
-        md_path = source / f"{name}.md"
         json_path = source / f"{name}.json"
-        if not md_path.is_file() and not json_path.is_file():
+        if not json_path.is_file():
             continue
+        payload = load_json(json_path)
+        rows = summarize_scenario(payload)
         lines.append(f"### {name}")
         lines.append("")
-        if md_path.is_file():
-            lines.append(md_path.read_text().rstrip())
-            lines.append("")
-        payload = load_json(json_path)
+        lines.extend(["| Command | Mean (ms) | SD (ms) | Min (ms) | Max (ms) | Runs |",
+                      "|---|---:|---:|---:|---:|---:|"])
+        for row in rows:
+            label = " ".join(str(row["command"]).splitlines()).replace("|", "\\|")
+            deviation = row["stddev_ms"] if row["stddev_ms"] is not None else "—"
+            lines.append(f"| {label} | {row['mean_ms']} | {deviation} | {row['min_ms']} | {row['max_ms']} | {row['runs']} |")
+        lines.append("")
         if payload:
             daemon = daemon_result(payload)
             native = native_result(payload)
@@ -365,6 +370,8 @@ def main() -> int:
         help="Directory containing hyperfine JSON/MD (default: benchmark_results)",
     )
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--badge-only", action="store_true",
+                      help="Print a validated OMG/pacman search badge without recording a run")
     mode.add_argument(
         "--validate-only",
         action="store_true",
@@ -398,33 +405,85 @@ def main() -> int:
         print(f"No hyperfine output directory at {source}", file=sys.stderr)
         return 1
 
-    errors = validate_results(source, tuple(args.scenario))
-    if errors:
-        print(
-            "Benchmark record rejected — invalid or failed measurements:",
-            file=sys.stderr,
-        )
-        for error in errors:
-            print(f"  - {error}", file=sys.stderr)
-        return 1
-
     if args.validate_only:
+        if not measurements_valid(source, tuple(args.scenario)):
+            return 1
         print("Measurement validation passed (not a workload-equivalence assertion)")
         return 0
 
-    git = git_capture(root)
-    host = host_capture()
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    record_id = args.id or f"{stamp}-{git.get('commit_short') or 'nogit'}"
-    records_dir = root / "benchmarks" / "records" / record_id
-    records_dir.mkdir(parents=True, exist_ok=True)
+    git = {} if args.badge_only else git_capture(root)
+    benchmarks = root / "benchmarks"
+    with tempfile.TemporaryDirectory(dir=benchmarks if benchmarks.is_dir() else root) as scratch:
+        snapshot = Path(scratch) / "record"
+        snapshot.mkdir()
+        for path in sorted(source.iterdir()):
+            if path.suffix not in {".json", ".md"} or not path.is_file():
+                continue
+            if path.suffix == ".json" and path.stem in SCENARIOS:
+                with path.open("rb") as stream:
+                    content = stream.read(MAX_MEASUREMENT_BYTES + 1)
+                if len(content) > MAX_MEASUREMENT_BYTES:
+                    print(f"{path.name}: measurement file exceeds 1 MiB", file=sys.stderr)
+                    return 1
+                (snapshot / path.name).write_bytes(content)
+            else:
+                shutil.copy2(path, snapshot / path.name)
+        if not measurements_valid(snapshot, tuple(args.scenario)):
+            return 1
+        return publish_record(args, root, snapshot, git)
 
-    copied = []
-    for path in sorted(source.glob("*")):
-        if path.suffix in {".json", ".md"} and path.is_file():
-            shutil.copy2(path, records_dir / path.name)
-            copied.append(path.name)
+
+def measurements_valid(source: Path, required: tuple[str, ...]) -> bool:
+    errors = validate_results(source, required)
+    if errors:
+        print("Benchmark record rejected — invalid or failed measurements:", file=sys.stderr)
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
+    return not errors
+
+
+def publish_record(args: argparse.Namespace, root: Path, source: Path, git: dict) -> int:
+    search = load_json(source / "search.json") or {}
+    daemon = daemon_result(search)
+    pacman = find_result(search.get("results", []), "pacman")
+    status = load_json(source / "status.json") or {}
+    status_daemon = daemon_result(status)
+    search_ms = round(ms(daemon), 1) if daemon else None
+    status_ms = round(ms(status_daemon), 1) if status_daemon else None
+    speedup = None
+    if daemon and pacman and ms(daemon) > 0:
+        speedup = f"{ms(pacman) / ms(daemon):.1f}x"
+    badge = {
+        "schemaVersion": 1, "label": "search",
+        "message": f"{search_ms}ms (pacman/OMG: {speedup})" if speedup else f"{search_ms}ms",
+        "color": "brightgreen",
+    }
+    if args.badge_only:
+        if not speedup:
+            print("Cannot generate comparison badge: missing usable OMG or pacman search result", file=sys.stderr)
+            return 1
+        print(json.dumps(badge, indent=2))
+        return 0
+    if args.update_gate and (search_ms is None or status_ms is None or not speedup):
+        print(
+            "Cannot update gate: missing daemon search, daemon status, or pacman result",
+            file=sys.stderr,
+        )
+        return 1
+
+    host = host_capture()
+    recorded_at = datetime.now(timezone.utc)
+    timestamp = recorded_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamp = recorded_at.strftime("%Y%m%d_%H%M%S")
+    record_id = args.id or f"{stamp}-{git.get('commit_short') or 'nogit'}"
+    if Path(record_id).name != record_id or record_id in (".", ".."):
+        print("Record id must be one directory name.", file=sys.stderr)
+        return 1
+    records_dir = root / "benchmarks" / "records" / record_id
+    if os.path.lexists(records_dir):
+        print(f"Benchmark record already exists: {record_id}", file=sys.stderr)
+        return 1
+    exports = [path for path in sorted(source.iterdir()) if path.suffix in {".json", ".md"} and path.is_file()]
 
     preflight = load_json(source / "preflight.json") or {}
     try:
@@ -440,17 +499,6 @@ def main() -> int:
         if payload:
             scenarios[name] = summarize_scenario(payload)
 
-    search = load_json(source / "search.json") or {}
-    daemon = daemon_result(search)
-    pacman = native_result(search)
-    status = load_json(source / "status.json") or {}
-    status_daemon = daemon_result(status)
-    search_ms = round(ms(daemon), 1) if daemon else None
-    status_ms = round(ms(status_daemon), 1) if status_daemon else None
-    speedup = None
-    if daemon and pacman and ms(daemon) > 0:
-        speedup = f"{ms(pacman) / ms(daemon):.1f}x"
-
     meta = {
         "id": record_id,
         "timestamp": timestamp,
@@ -460,7 +508,7 @@ def main() -> int:
         "warmup": args.warmup,
         "min_runs": args.min_runs,
         "max_runs": args.max_runs,
-        "source_files": copied,
+        "source_files": [path.name for path in exports],
         "preflight": preflight,
         "scenarios": scenarios,
         "headline": {
@@ -471,31 +519,26 @@ def main() -> int:
             "speedup": speedup,
         },
     }
-    (records_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    latest_text = render_latest_md(meta, source)
+    records_dir.parent.mkdir(parents=True, exist_ok=True)
+    (source / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    try:
+        source.rename(records_dir)
+    except OSError as error:
+        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+        print(f"Benchmark record already exists: {record_id}", file=sys.stderr)
+        return 1
 
     latest = root / "benchmarks" / "latest.md"
-    latest.write_text(render_latest_md(meta, source))
+    latest.write_text(latest_text)
 
     if search_ms is not None:
-        badge = {
-            "schemaVersion": 1,
-            "label": "search",
-            "message": (
-                f"{search_ms}ms ({speedup} faster)" if speedup else f"{search_ms}ms"
-            ),
-            "color": "brightgreen",
-        }
         (root / "benchmarks" / "badge.json").write_text(
             json.dumps(badge, indent=2) + "\n"
         )
 
     if args.update_gate:
-        if search_ms is None or status_ms is None or not speedup:
-            print(
-                "Cannot update gate: missing daemon search, daemon status, or pacman result",
-                file=sys.stderr,
-            )
-            return 1
         summary = {
             "timestamp": timestamp,
             "search_ms": search_ms,
@@ -518,7 +561,7 @@ def main() -> int:
         "|---|---|---:|---|---|",
     ]
     rows = []
-    for entry in sorted((root / "benchmarks" / "records").iterdir(), reverse=True):
+    for entry in index_path.parent.iterdir():
         meta_path = entry / "meta.json"
         if not meta_path.is_file():
             continue
@@ -526,15 +569,21 @@ def main() -> int:
         headline = item.get("headline") or {}
         git_info = item.get("git") or {}
         host_info = item.get("host") or {}
-        rows.append(
+        mean = headline.get("search_mean_ms")
+        search_display = "—" if mean is None else f"{mean} ms"
+        row = (
             f"| [`{entry.name}`]({entry.name}/) | `{git_info.get('commit_short', '')}` | "
-            f"{headline.get('search_mean_ms', '')} ms | {headline.get('speedup', '')} | "
+            f"{search_display} | {headline.get('speedup') or '—'} | "
             f"{(host_info.get('cpu') or '')[:40]} |"
         )
-    index_path.write_text("\n".join(index_lines + rows) + "\n")
+        rows.append((item.get("timestamp") or "", entry.name, row))
+    index_lines.extend(row for _, _, row in sorted(rows, reverse=True))
+    index_path.write_text("\n".join(index_lines) + "\n")
 
     print(f"Recorded {record_id}")
-    print(f"  search mean: {search_ms} ms  speedup: {speedup}")
+    if search_ms is not None:
+        comparison = f"  speedup: {speedup}" if speedup else ""
+        print(f"  search mean: {search_ms} ms{comparison}")
     print(f"  files: {records_dir}")
     return 0
 

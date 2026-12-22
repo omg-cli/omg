@@ -46,9 +46,6 @@ export async function handleSourceReview(
   if (!(await authorized(request, env.CI_INSPECTOR_TOKEN)))
     return respond({ error: "Unauthorized" }, 401);
 
-  if (!request.headers.get("content-type")?.startsWith("application/json"))
-    return respond({ error: "Expected application/json" }, 415);
-
   const body = await readBoundedJson(request, 512 * 1024);
 
   if (body.kind === "error") return respond({ error: body.error }, body.status);
@@ -70,6 +67,7 @@ export async function handleSourceReview(
 
     const suppliedPaths = input.sourceFiles.map((file) => file.path);
     const failureReads = result.readCiFailures ?? [];
+
     if (!Array.isArray(failureReads) || failureReads.length !== input.ciFailures.length ||
       new Set(failureReads).size !== failureReads.length ||
       failureReads.some(index => !Number.isSafeInteger(index) || index < 0 || index >= input.ciFailures.length))
@@ -81,6 +79,9 @@ export async function handleSourceReview(
       result.readPaths.some((path) => !suppliedPaths.includes(path))
     )
       throw new Error("Invalid source read receipt");
+
+    if (input.diff.length > 0 && !result.readDiff)
+      throw new Error("Supplied diff was not read");
 
     const proposal = validateReviewProposal(input, result.proposal);
 

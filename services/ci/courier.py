@@ -38,6 +38,7 @@ def validate(evidence, identity, image, mode, logs, workflow_status='complete', 
                 report.get('effectiveCapabilities') == 0 and report.get('rootWriteDenied') is True,
                 'native permission canary proof is incomplete')
     else:
+        require(report.get('candidateProcessesStopped') is True, 'candidate cleanup was not confirmed')
         require(report.get('runtimeOnly') is True and report.get('buildExecutor') == 'github-actions-image-build' and
                 report.get('buildSourceSha') == identity['sourceSha'], 'build and runtime provenance differ')
         require(isinstance(artifact_manifest_sha256, str) and re.fullmatch('[a-f0-9]{64}', artifact_manifest_sha256) and
@@ -45,6 +46,18 @@ def validate(evidence, identity, image, mode, logs, workflow_status='complete', 
                 'runtime artifacts differ from the verified image manifest')
         require(isinstance(report.get('libtestSha256'), str) and re.fullmatch('[a-f0-9]{64}', report['libtestSha256']),
                 'missing compiled test executable identity')
+        metadata = report.get('buildMetadata')
+        manifest = metadata.get('manifest') if isinstance(metadata, dict) else None
+        # Match the serialized bytes published by run.py, independently of the reported digest.
+        require(isinstance(manifest, dict) and manifest.get('sourceSha') == identity['sourceSha'] and
+                hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest() == artifact_manifest_sha256,
+                'runtime manifest does not match the verified image')
+        files = manifest.get('files')
+        require(isinstance(files, dict) and set(files) == {'omg', 'omgd', 'libtest'} and
+                all(isinstance(entry, dict) for entry in files.values()) and
+                files['libtest'].get('sha256') == report['libtestSha256'] and
+                report.get('binaryHashes') == {name: files[name].get('sha256') for name in ('omg', 'omgd')},
+                'runtime executable identities differ from manifest')
         require(report.get('sourceSha') == identity['sourceSha'] and report.get('profile') == 'release' and
                 report.get('features') == 'debian,pgp,license', 'native recipe mismatch')
         oracle = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'scripts/build-comparison.py'))
@@ -53,11 +66,15 @@ def validate(evidence, identity, image, mode, logs, workflow_status='complete', 
             oracle['verify_test'](row['stdout'], row['name'])
         inventory, daemon = report['inventory'], report['daemon']
         require(inventory['completeNamesEqual'] is True and inventory['nativeStateUnchanged'] is True and
-                inventory['beforeSha256'] == inventory['afterSha256'], 'native inventory was not verified')
+                isinstance(inventory.get('beforeSha256'), str) and re.fullmatch('[a-f0-9]{64}', inventory['beforeSha256']) and
+                inventory['beforeSha256'] == inventory.get('afterSha256'), 'native inventory was not verified')
+        state = daemon.get('native_state_unchanged')
         require(daemon['accepted'] is True and daemon['source_sha'] == identity['sourceSha'] and
                 daemon['native_candidate_count'] >= 25000 and daemon['info_requests_delta'] == 2 and
                 daemon['shutdown_returncode'] == 0 and daemon['socket_absent_after_shutdown'] is True and
-                daemon['native_state_unchanged'] == daemon['native_state_after_shutdown'], 'daemon proof failed')
+                isinstance(state, dict) and '/var/lib/dpkg/status' in state and
+                all(isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) for value in state.values()) and
+                state == daemon.get('native_state_after_shutdown'), 'daemon proof failed')
         require(set(report['binaryHashes']) == {'omg', 'omgd'}, 'both binary identities are required')
         for name, digest in report['binaryHashes'].items():
             require(re.fullmatch('[a-f0-9]{64}', digest) and daemon[name + '_sha256'] == digest,
@@ -102,9 +119,9 @@ def main():
     job = json.loads(request('/canary' if args.mode == 'canary' else '/runs', 'POST', identity))
     require(isinstance(job.get('id'), str) and re.fullmatch('[a-zA-Z0-9_-]{1,100}', job['id']), 'invalid job ID')
     path = '/runs/' + job['id']
-    (args.evidence_dir / 'submitted.json').write_text(json.dumps(job, indent=2))
     accepted = False
     try:
+        (args.evidence_dir / 'submitted.json').write_text(json.dumps(job, indent=2))
         deadline = time.monotonic() + (300 if args.mode == 'canary' else 2500)
         while True:
             status = json.loads(request(path))

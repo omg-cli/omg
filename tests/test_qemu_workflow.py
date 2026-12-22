@@ -580,14 +580,27 @@ exit "$rc"
         values = dict(line.split('=', 1) for line in output.read_text().splitlines()) if output.exists() else {}
         return result, values
 
-    def selection(self, directory, staged, distro, arch, tag='', event_name='workflow_dispatch', partition='all'):
+    def selection(self, directory, staged, distro, arch, tag='', event_name='workflow_dispatch', partition='all', recipes=None):
         block = step('Resolve selection')
         env = dict(STAGED=str(staged).lower(), REQUESTED_DISTRO=distro,
                    REQUESTED_ARCH=arch, REQUESTED_RELEASE_TAG=tag, EVENT_NAME=event_name, PARTITION=partition,
                    BUILD_X64=literal(block, 'BUILD_X64', 10), BUILD_ARM64=literal(block, 'BUILD_ARM64', 10))
+        if recipes:
+            env.update(recipes)
         # A local shell function replaces the only release API call.
         return self.run_script('gh() { printf "v9.8.7\\n"; }\n' + literal(block, 'run', 8), env, directory)
 
+
+    def test_selection_rejects_incomplete_and_duplicate_active_recipes(self):
+        for variable, arch in [('BUILD_X64', 'x64'), ('BUILD_ARM64', 'arm64')]:
+            rows = json.loads(literal(step('Resolve selection'), variable, 10))
+            for changed in (rows[1:], rows + [rows[0]], 'invalid json'):
+                with self.subTest(variable=variable, changed=type(changed)), tempfile.TemporaryDirectory() as tmp:
+                    value = json.dumps(changed) if isinstance(changed, list) else changed
+                    result, outputs = self.selection(Path(tmp), True, 'all', arch,
+                                                     recipes={variable: value})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('lanes', outputs)
 
     def test_automatic_partitions_are_disjoint_and_complete(self):
         for event in ('push', 'pull_request', 'merge_group'):

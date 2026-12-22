@@ -23,9 +23,10 @@ struct PkgCacheFile : public pkgCacheFile {
 
 	/// Update the package lists, handle errors and return a Result.
 	void update(AcqTextStatus& progress) const {
-		ListUpdate(
-			progress, *this->unconst()->GetSourceList(), progress.callback->pulse_interval()
-		);
+		AcqCallbackResetGuard reset_guard{progress};
+		const auto pulse_interval =
+			progress.callback != nullptr ? progress.callback->pulse_interval() : 0;
+		ListUpdate(progress, *this->unconst()->GetSourceList(), pulse_interval);
 		handle_errors();
 	}
 
@@ -80,9 +81,11 @@ struct PkgCacheFile : public pkgCacheFile {
 	}
 
 	UniquePtr<IndexFile> find_index(const PkgFileIterator& file) const {
-		pkgIndexFile* index;
+		pkgIndexFile* index = nullptr;
 		if (!this->unconst()->GetSourceList()->FindIndex(file, index)) {
-			_system->FindIndex(file, index);
+			if (!_system || !_system->FindIndex(file, index)) {
+				index = nullptr;
+			}
 		}
 		return std::make_unique<IndexFile>(index);
 	}

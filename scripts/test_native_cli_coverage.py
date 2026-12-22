@@ -910,7 +910,7 @@ with socket.socket(socket.AF_UNIX) as server:
         self.assertEqual(PRODUCER.OMARCHY_CASES['omarchy-runtime-foreign-lock'].lock_location, 'foreign')
         script = PRODUCER.omarchy_guest_script()
         self.assertIn('runtime_environment=()', script)
-        self.assertIn('coordination_lock=/tmp/omarchy-update.lock', script)
+        self.assertIn('coordination_lock="$case_dir/data/run/omarchy-update.lock"', script)
         self.assertIn('flock --nonblock 9 9< \"$coordination_lock\"', script)
         self.assertIn('foreign fallback lock was preserved', script)
 
@@ -2154,6 +2154,11 @@ class FreshAdmissionFixture(unittest.TestCase):
             'server-error': lambda r: r['cases'][0].update(server_errors=['failure']),
             'early-fetch': lambda r: r['cases'][0]['requests'][0].update(prompt_seen=False),
             'missing-fetch': lambda r: r['cases'][0].update(requests=[]),
+            'numeric-prompt': lambda r: r['cases'][0]['requests'][0].update(prompt_seen=1),
+            'preexisting-package': lambda r: r['cases'][0]['database_before'].update(
+                {'omg-fresh-archive-1-1/desc': 'c' * 64}),
+            'preexisting-payload': lambda r: r['cases'][0]['payload_before'].update(
+                r['cases'][0]['payload_after']),
             'wrong-committed-bytes': lambda r: r['cases'][0]['payload_after'].update(
                 {'usr/share/omg-fresh-archive.txt': 'c' * 64}),
         }

@@ -6,6 +6,58 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_CONFIG_FILES: usize = 256;
 
+#[cfg(unix)]
+pub(crate) fn current_euid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn current_euid() -> u32 {
+    0
+}
+
+/// Whether `dir` is safe to traverse as an ancestor for inherited project
+/// configuration: must be an existing directory owned by `euid` or root (`0`)
+/// and not world-writable (`mode & 0o002 == 0`, rejecting sticky `/tmp` and
+/// `/var/tmp`).
+#[cfg(unix)]
+pub(crate) fn is_trusted_config_dir(dir: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let uid = meta.uid();
+    let mode = meta.mode();
+    (uid == euid || uid == 0) && (mode & 0o002 == 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_trusted_config_dir(dir: &Path, _euid: u32) -> bool {
+    dir.is_dir()
+}
+
+/// Starting project directories owned by `euid` are allowed (so tempdirs under
+/// `/tmp` continue to work); otherwise fall back to `is_trusted_config_dir`.
+#[cfg(unix)]
+pub(crate) fn is_trusted_start_dir(dir: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    meta.uid() == euid || is_trusted_config_dir(dir, euid)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_trusted_start_dir(dir: &Path, euid: u32) -> bool {
+    is_trusted_config_dir(dir, euid)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Document {
     pub path: PathBuf,
@@ -41,11 +93,18 @@ fn add_document(
     seen: &mut HashSet<PathBuf>,
     path: PathBuf,
     root: &Path,
+    is_ancestor: bool,
+    euid: u32,
 ) -> Result<()> {
     if seen.contains(&path) {
         return Ok(());
     }
-    let content = match super::mise_env::read_bounded_regular_file(&path) {
+    let read_result = if is_ancestor {
+        super::mise_env::read_trusted_ancestor_file(&path, euid)
+    } else {
+        super::mise_env::read_bounded_regular_file(&path)
+    };
+    let content = match read_result {
         Ok(content) => content,
         Err(error)
             if error
@@ -89,7 +148,12 @@ fn add_fragments(
     seen: &mut HashSet<PathBuf>,
     directory: &Path,
     root: &Path,
+    is_ancestor: bool,
+    euid: u32,
 ) -> Result<()> {
+    if is_ancestor && directory.exists() && !is_trusted_config_dir(directory, euid) {
+        return Ok(());
+    }
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error)
@@ -121,31 +185,71 @@ fn add_fragments(
     }
     files.sort();
     for path in files {
-        add_document(documents, seen, path, root)?;
+        add_document(documents, seen, path, root, is_ancestor, euid)?;
     }
     Ok(())
 }
 
 /// Return low-to-high precedence documents, preserving each declaring root.
 /// `env` is supplied by the caller so configuration resolution never mutates process state.
+///
+/// Stops walking upward as soon as an untrusted or world-writable ancestor
+/// (such as `/tmp` or `/var/tmp`) is encountered.
 pub(crate) fn load(start: &Path, env: &HashMap<String, String>) -> Result<Vec<Document>> {
     let selected = selected_environments(env)?;
-    let mut roots: Vec<_> = start.ancestors().collect();
+    let euid = current_euid();
+    let mut roots = Vec::new();
+    for (depth, dir) in start.ancestors().enumerate() {
+        let is_ancestor = depth > 0;
+        let trusted = if is_ancestor {
+            is_trusted_config_dir(dir, euid)
+        } else {
+            is_trusted_start_dir(dir, euid)
+        };
+        if !trusted {
+            break;
+        }
+        roots.push((dir, is_ancestor));
+    }
     roots.reverse();
     let mut documents = Vec::new();
     let mut seen = HashSet::new();
-    for root in roots {
-        append_directory(root, &selected, &mut documents, &mut seen)?;
+    for (root, is_ancestor) in roots {
+        append_directory(
+            root,
+            &selected,
+            &mut documents,
+            &mut seen,
+            is_ancestor,
+            euid,
+        )?;
     }
     Ok(documents)
 }
 
 /// Load only this directory's layers so callers can preserve their ancestor policy.
+#[cfg(test)]
 pub(crate) fn load_directory(root: &Path, env: &HashMap<String, String>) -> Result<Vec<Document>> {
+    load_directory_checked(root, env, false, current_euid())
+}
+
+pub(crate) fn load_directory_checked(
+    root: &Path,
+    env: &HashMap<String, String>,
+    is_ancestor: bool,
+    euid: u32,
+) -> Result<Vec<Document>> {
     let selected = selected_environments(env)?;
     let mut documents = Vec::new();
     let mut seen = HashSet::new();
-    append_directory(root, &selected, &mut documents, &mut seen)?;
+    append_directory(
+        root,
+        &selected,
+        &mut documents,
+        &mut seen,
+        is_ancestor,
+        euid,
+    )?;
     Ok(documents)
 }
 
@@ -154,19 +258,49 @@ fn append_directory(
     selected: &[String],
     documents: &mut Vec<Document>,
     seen: &mut HashSet<PathBuf>,
+    is_ancestor: bool,
+    euid: u32,
 ) -> Result<()> {
     // Pinned upstream LOCAL_CONFIG_FILENAMES order, with overlays applied
     // at each directory rather than above the complete project hierarchy.
     for group in [".config/mise", ".mise", "mise"] {
-        add_fragments(documents, seen, &root.join(group).join("conf.d"), root)?;
-        add_document(documents, seen, root.join(group).join("config.toml"), root)?;
+        add_fragments(
+            documents,
+            seen,
+            &root.join(group).join("conf.d"),
+            root,
+            is_ancestor,
+            euid,
+        )?;
+        add_document(
+            documents,
+            seen,
+            root.join(group).join("config.toml"),
+            root,
+            is_ancestor,
+            euid,
+        )?;
         if group == ".config/mise" {
-            add_document(documents, seen, root.join(".config/mise/mise.toml"), root)?;
-            add_document(documents, seen, root.join(".config/mise.toml"), root)?;
+            add_document(
+                documents,
+                seen,
+                root.join(".config/mise/mise.toml"),
+                root,
+                is_ancestor,
+                euid,
+            )?;
+            add_document(
+                documents,
+                seen,
+                root.join(".config/mise.toml"),
+                root,
+                is_ancestor,
+                euid,
+            )?;
         }
     }
     for name in ["mise.toml", ".mise.toml"] {
-        add_document(documents, seen, root.join(name), root)?;
+        add_document(documents, seen, root.join(name), root, is_ancestor, euid)?;
     }
     let stems = [
         ".config/mise/config",
@@ -185,7 +319,7 @@ fn append_directory(
         "mise.local.toml",
         ".mise.local.toml",
     ] {
-        add_document(documents, seen, root.join(name), root)?;
+        add_document(documents, seen, root.join(name), root, is_ancestor, euid)?;
     }
     // Upstream appends each selected environment, including its local
     // overrides, after the entire ordinary/local configuration list.
@@ -196,6 +330,8 @@ fn append_directory(
                 seen,
                 root.join(format!("{stem}.{selected_env}.toml")),
                 root,
+                is_ancestor,
+                euid,
             )?;
         }
         for stem in stems {
@@ -204,6 +340,8 @@ fn append_directory(
                 seen,
                 root.join(format!("{stem}.{selected_env}.local.toml")),
                 root,
+                is_ancestor,
+                euid,
             )?;
         }
     }
@@ -405,5 +543,90 @@ mod compatibility {
         let env = load_mise_env_chain(&child, &base, Strictness::Strict).unwrap();
         assert!(env.set.contains(&("MODE".into(), "child".into())));
         assert!(env.set.contains(&("INHERITED".into(), "yes".into())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_stops_at_world_writable_sticky_ancestor_and_rejects_writable_ancestor_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let sticky_parent = root.path().join("shared_tmp");
+        fs::create_dir(&sticky_parent).unwrap();
+        fs::write(
+            sticky_parent.join("mise.toml"),
+            "[env]\nPOISONED='from_sticky_parent'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&sticky_parent, fs::Permissions::from_mode(0o1777)).unwrap();
+
+        let child = sticky_parent.join("project");
+        fs::create_dir(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(child.join("mise.toml"), "[env]\nSAFE='from_child'\n").unwrap();
+
+        let docs = super::load(&child, &HashMap::new()).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].path, child.join("mise.toml"));
+
+        // Also verify a group/world-writable ancestor config file inside a
+        // trusted ancestor directory is ignored.
+        let trusted_parent = root.path().join("trusted_parent");
+        fs::create_dir(&trusted_parent).unwrap();
+        fs::set_permissions(&trusted_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let writable_cfg = trusted_parent.join("mise.toml");
+        fs::write(&writable_cfg, "[env]\nBAD='writable'\n").unwrap();
+        fs::set_permissions(&writable_cfg, fs::Permissions::from_mode(0o664)).unwrap();
+
+        let inner = trusted_parent.join("inner");
+        fs::create_dir(&inner).unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+        let docs = super::load(&inner, &HashMap::new()).unwrap();
+        assert!(
+            docs.is_empty(),
+            "group/world-writable ancestor config must be ignored, got {docs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_helpers_and_grouped_config_error_paths() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let euid = super::current_euid();
+        let missing = root.path().join("missing");
+        assert!(!super::is_trusted_config_dir(&missing, euid));
+        assert!(!super::is_trusted_start_dir(&missing, euid));
+
+        let regular = root.path().join("regular_file");
+        fs::write(&regular, "not a dir").unwrap();
+        assert!(!super::is_trusted_config_dir(&regular, euid));
+        assert!(!super::is_trusted_start_dir(&regular, euid));
+
+        // Untrusted (world-writable) ancestor conf.d directory is skipped.
+        let parent = root.path().join("parent");
+        let conf_d = parent.join(".config/mise/conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(conf_d.join("01.toml"), "[env]\nBAD='1'\n").unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o777)).unwrap();
+        let child = parent.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(super::load(&child, &HashMap::new()).unwrap().is_empty());
+
+        // Malformed grouped config files propagate errors from each loader slot.
+        for rel in [
+            ".config/mise/config.toml",
+            ".config/mise/mise.toml",
+            ".config/mise.toml",
+        ] {
+            let case = tempfile::tempdir().unwrap();
+            let path = case.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "invalid = [").unwrap();
+            assert!(super::load(case.path(), &HashMap::new()).is_err());
+        }
     }
 }

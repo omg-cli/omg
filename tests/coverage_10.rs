@@ -568,8 +568,10 @@ fn timer_reports_at_least_the_slept_duration_in_milliseconds() {
 fn telemetry_fixture_isolation_preserves_parent_test_mode() {
     common::init_test_env();
     assert!(omg_lib::core::paths::test_mode());
-    assert!(isolated_fixture::run_isolated_test(
-        "opt_out_env_values_and_settings_file_gate_telemetry"
-    ));
+    temp_env::with_var("NEXTEST", None::<&str>, || {
+        assert!(isolated_fixture::run_isolated_test(
+            "opt_out_env_values_and_settings_file_gate_telemetry"
+        ));
+    });
     assert!(omg_lib::core::paths::test_mode());
 }

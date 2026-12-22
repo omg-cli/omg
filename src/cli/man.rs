@@ -11,17 +11,21 @@ use std::path::{Path, PathBuf};
 use super::args::Cli;
 use super::style;
 
-/// Generate man pages for all OMG commands
-pub fn generate(output_dir: Option<String>) -> Result<()> {
-    let output_path = if let Some(dir) = output_dir {
+fn resolve_output_path(output_dir: Option<String>, data_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = output_dir {
         PathBuf::from(shellexpand(&dir))
     } else {
-        // Default to ~/.local/share/man/man1
-        dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+        // Default to the user's XDG/platform data dir (typically ~/.local/share/man/man1)
+        data_dir
+            .unwrap_or_else(|| PathBuf::from(shellexpand("~/.local/share")))
             .join("man")
             .join("man1")
-    };
+    }
+}
+
+/// Generate man pages for all OMG commands
+pub fn generate(output_dir: Option<String>) -> Result<()> {
+    let output_path = resolve_output_path(output_dir, dirs::data_dir());
 
     // Create output directory if it doesn't exist
     fs::create_dir_all(&output_path)
@@ -30,7 +34,7 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
     println!(
         "{} Generating man pages to {}",
         style::info("→"),
-        output_path.display()
+        style::sanitize_terminal_text(&output_path.display().to_string())
     );
 
     let cmd = Cli::command();
@@ -46,7 +50,7 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
     println!("  {} omg.1", style::success("✓"));
     generated += 1;
 
-    generated += render_subcommand_pages(&cmd, &output_path, "omg")?;
+    generated += render_subcommand_pages(&cmd, &output_path, "omg", "omg")?;
 
     println!();
     println!("{} Generated {} man pages", style::success("✓"), generated);
@@ -60,16 +64,22 @@ pub fn generate(output_dir: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn render_subcommand_pages(command: &clap::Command, output: &Path, prefix: &str) -> Result<usize> {
+fn render_subcommand_pages(
+    command: &clap::Command,
+    output: &Path,
+    file_prefix: &str,
+    display_prefix: &str,
+) -> Result<usize> {
     let mut generated = 0;
     for subcommand in command.get_subcommands().filter(|cmd| !cmd.is_hide_set()) {
-        let name = format!("{prefix}-{}", subcommand.get_name());
-        let path = output.join(format!("{name}.1"));
+        let file_name = format!("{file_prefix}-{}", subcommand.get_name());
+        let display_name = format!("{display_prefix} {}", subcommand.get_name());
+        let path = output.join(format!("{file_name}.1"));
         let mut buffer = Vec::new();
-        Man::new(subcommand.clone()).render(&mut buffer)?;
+        Man::new(subcommand.clone().bin_name(display_name.clone())).render(&mut buffer)?;
         fs::write(&path, buffer).with_context(|| format!("Failed to write {}", path.display()))?;
-        println!("  {} {name}.1", style::success("✓"));
-        generated += 1 + render_subcommand_pages(subcommand, output, &name)?;
+        println!("  {} {file_name}.1", style::success("✓"));
+        generated += 1 + render_subcommand_pages(subcommand, output, &file_name, &display_name)?;
     }
     Ok(generated)
 }
@@ -82,4 +92,23 @@ fn shellexpand(path: &str) -> String {
         return path.replacen('~', &home, 1);
     }
     path.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_output_path_falls_back_when_data_dir_is_missing() {
+        let path = resolve_output_path(None, None);
+        assert!(path.ends_with("man/man1"));
+        assert_eq!(
+            resolve_output_path(Some("/tmp/custom".to_string()), None),
+            PathBuf::from("/tmp/custom")
+        );
+        assert_eq!(
+            resolve_output_path(None, Some(PathBuf::from("/var/share"))),
+            PathBuf::from("/var/share/man/man1")
+        );
+    }
 }

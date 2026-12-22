@@ -6,13 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-const MAX_AUR_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_AUR_SOURCE_DURATION: Duration = Duration::from_mins(15);
-const MAX_GIT_MIRROR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_GIT_MIRROR_ENTRIES: usize = 200_000;
-const MAX_GIT_STDERR_BYTES: u64 = 1024 * 1024;
-const MAX_GIT_CLONE_DURATION: Duration = Duration::from_mins(15);
-
 use alpm_srcinfo::SourceInfoV1;
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
@@ -22,6 +15,13 @@ use tracing::{debug, warn};
 
 use super::aur::git_process::{GitLimits, run_bounded_git};
 use crate::cli::progress::{Accent, Outcome, ProgressTask, TaskKind, TaskSpec};
+
+const MAX_AUR_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_AUR_SOURCE_DURATION: Duration = Duration::from_mins(15);
+const MAX_GIT_MIRROR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_GIT_MIRROR_ENTRIES: usize = 200_000;
+const MAX_GIT_STDERR_BYTES: u64 = 1024 * 1024;
+const MAX_GIT_CLONE_DURATION: Duration = Duration::from_mins(15);
 
 /// Represents a source file that can be downloaded
 #[derive(Debug, Clone)]
@@ -273,12 +273,51 @@ pub async fn prefetch_vcs_sources(sources: &[VcsSource], srcdest: &Path) -> VcsP
 /// Symlinks are deliberately not followed: an SRCDEST entry planted as a
 /// symlink must never be treated as a valid cache.
 async fn is_populated_directory(path: &Path) -> bool {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_dir() => {
-            std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
-        }
-        _ => false,
+    let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
     }
+    has_directory_entries(path).await
+}
+
+async fn has_directory_entries(path: &Path) -> bool {
+    match tokio::fs::read_dir(path).await {
+        Ok(mut entries) => entries
+            .next_entry()
+            .await
+            .is_ok_and(|entry| entry.is_some()),
+        Err(_) => false,
+    }
+}
+
+/// Resolve `url` and verify every returned address is public.
+async fn resolve_public_host(
+    url: &reqwest::Url,
+    label: &str,
+) -> Result<(String, u16, Vec<std::net::SocketAddr>)> {
+    let host = url
+        .host_str()
+        .with_context(|| format!("{label} URL has no host"))?
+        .to_owned();
+    let port = url
+        .port_or_known_default()
+        .with_context(|| format!("{label} URL has no port"))?;
+    let addresses: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await??
+    .collect();
+    anyhow::ensure!(
+        !addresses.is_empty()
+            && addresses
+                .iter()
+                .all(|address| crate::core::http::is_public_address(address.ip())),
+        "{label} resolves to a non-public address"
+    );
+    Ok((host, port, addresses))
 }
 
 /// Schemes omg is willing to mirror on its own.
@@ -297,38 +336,33 @@ fn is_prefetchable_git_url(url: &str) -> bool {
 
 /// `git clone --mirror` a source into its SRCDEST entry, atomically.
 async fn mirror_git_repository(url: &str, destination: &Path) -> Result<()> {
+    let git = crate::core::privilege::root_controlled_program_path("git")?;
+    mirror_git_repository_with(url, destination, &git).await
+}
+
+async fn mirror_git_repository_with(
+    url: &str,
+    destination: &Path,
+    git_program: &Path,
+) -> Result<()> {
     anyhow::ensure!(
         is_prefetchable_git_url(url),
         "AUR VCS prefetch requires a public HTTPS URL"
     );
     let parsed = reqwest::Url::parse(url)?;
-    let host = parsed
-        .host_str()
-        .context("AUR Git URL has no host")?
-        .to_owned();
-    let port = parsed
-        .port_or_known_default()
-        .context("AUR Git URL has no port")?;
-    let addresses: Vec<_> = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await??
-    .collect();
-    anyhow::ensure!(
-        !addresses.is_empty()
-            && addresses
-                .iter()
-                .all(|address| crate::core::http::is_public_address(address.ip())),
-        "AUR Git source resolves to a non-public address"
-    );
+    let (host, port, addresses) = resolve_public_host(&parsed, "AUR Git source").await?;
     let address = match addresses[0].ip() {
         std::net::IpAddr::V4(ip) => ip.to_string(),
         std::net::IpAddr::V6(ip) => format!("[{ip}]"),
     };
     let pinned_address = format!("{host}:{port}:{address}");
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    tokio::fs::create_dir_all(parent).await.ok();
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(parent)
+        .await
+        .with_context(|| format!("Failed to create SRCDEST directory {}", parent.display()))?;
 
     // Clear a stale non-directory or empty-directory occupant, but never a
     // symlink: a planted link could redirect the mirror outside SRCDEST.
@@ -364,7 +398,7 @@ async fn mirror_git_repository(url: &str, destination: &Path) -> Result<()> {
         .with_context(|| format!("Failed to stage a mirror in {}", parent.display()))?;
     let staging_path = staging.path().join("mirror");
 
-    let mut command = tokio::process::Command::new("git");
+    let mut command = tokio::process::Command::new(git_program);
     command
         .arg("-c")
         .arg(format!("http.curloptResolve={pinned_address}"))
@@ -505,19 +539,12 @@ pub async fn download_sources(sources: Vec<SourceFile>, srcdest: &Path) -> Sourc
     }
 
     let download_futures = sources.into_iter().map(|source| {
-        // Filename captured for the security check inside the async block.
-        let filename = source.filename.clone();
-        let dest_path = srcdest.join(&source.filename);
-
+        let filename = source.filename;
         async move {
-            // SECURITY (audit ADV-23-01): the filename may come from a
-            // hostile PKGBUILD's `name::url` rename syntax. Reject anything
-            // that is not a plain filename — separators, parent components,
-            // absolute paths — so downloads can never escape SRCDEST.
             if validate_source_filename(&filename).is_err() {
-                warn!("Rejecting unsafe source filename from PKGBUILD: {filename:?}");
                 return Err(anyhow::anyhow!("unsafe source filename: {filename:?}"));
             }
+            let dest_path = srcdest.join(&filename);
             match tokio::fs::symlink_metadata(&dest_path).await {
                 Ok(metadata) if metadata.is_file() => {
                     return Ok(());
@@ -537,7 +564,7 @@ pub async fn download_sources(sources: Vec<SourceFile>, srcdest: &Path) -> Sourc
             }
 
             let task = ProgressTask::start(&TaskSpec {
-                label: source.filename.clone(),
+                label: filename,
                 kind: TaskKind::Bytes { total: None },
                 accent: Accent::Network,
             });
@@ -546,15 +573,10 @@ pub async fn download_sources(sources: Vec<SourceFile>, srcdest: &Path) -> Sourc
         }
     });
 
-    // Download up to 8 files concurrently (network I/O bound, safe to parallelize)
-    let results: Vec<Result<()>> = stream::iter(download_futures)
-        .buffer_unordered(8)
-        .collect()
-        .await;
-
+    let mut results = stream::iter(download_futures).buffer_unordered(8);
     let mut succeeded = 0;
     let mut failed = 0;
-    for result in results {
+    while let Some(result) = results.next().await {
         match result {
             Ok(()) => succeeded += 1,
             Err(error) => {
@@ -587,23 +609,7 @@ async fn fetch_public_source(value: &str) -> Result<reqwest::Response> {
             url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
             "AUR sources require HTTPS without URL credentials"
         );
-        let host = url.host_str().context("Source URL has no host")?.to_owned();
-        let port = url
-            .port_or_known_default()
-            .context("Source URL has no port")?;
-        let addresses: Vec<_> = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            tokio::net::lookup_host((host.as_str(), port)),
-        )
-        .await??
-        .collect();
-        anyhow::ensure!(
-            !addresses.is_empty()
-                && addresses
-                    .iter()
-                    .all(|address| crate::core::http::is_public_address(address.ip())),
-            "AUR source resolves to a non-public address"
-        );
+        let (host, _, addresses) = resolve_public_host(&url, "AUR source").await?;
         // Redirects stay manual (Policy::none): each hop must re-resolve and
         // re-validate as public-only for SSRF protection, which reqwest's
         // automatic redirect policy cannot do. A total timeout also bounds
@@ -705,7 +711,7 @@ async fn download_to_file(
     {
         let chunk = chunk.context("Failed to read download chunk")?;
 
-        tokio::io::copy(&mut chunk.as_ref(), &mut file)
+        file.write_all(&chunk)
             .await
             .context("Failed to write chunk to file")?;
 
@@ -1026,9 +1032,10 @@ mod public_source_tests {
                     std::fs::write(&program, format!("{prefix}{body}"))?;
                     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
                     std::fs::write(&destination, b"stale occupant")?;
-                    let result = runtime.block_on(mirror_git_repository(
+                    let result = runtime.block_on(mirror_git_repository_with(
                         "https://1.1.1.1/omg-inert.git",
                         &destination,
+                        &program,
                     ));
                     let arguments = std::fs::read_to_string(bin.join("git.argv"))?;
                     let arguments: Vec<_> = arguments.lines().collect();
@@ -1101,9 +1108,10 @@ mod public_source_tests {
                 symlink(&untouched, &destination)?;
                 std::fs::remove_file(bin.join("git.argv"))?;
                 let error = runtime
-                    .block_on(mirror_git_repository(
+                    .block_on(mirror_git_repository_with(
                         "https://1.1.1.1/omg-inert.git",
                         &destination,
+                        &program,
                     ))
                     .expect_err("a symlink cannot select the clone destination");
                 assert!(error.to_string().contains("symlinked SRCDEST"));
@@ -1673,5 +1681,37 @@ mod public_source_tests {
         let summary = prefetch_vcs_sources(&sources, &srcdest).await;
         assert_eq!(summary.needs_network.len(), 3, "{summary:?}");
         assert!(summary.prefetched.is_empty(), "{summary:?}");
+    }
+
+    #[tokio::test]
+    async fn is_populated_directory_and_has_directory_entries_handle_non_directories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("missing");
+        assert!(!is_populated_directory(&missing).await);
+
+        let regular = temp.path().join("file");
+        std::fs::write(&regular, b"x").expect("write regular file");
+        assert!(!is_populated_directory(&regular).await);
+        // read_dir on a regular file returns ENOTDIR under both root and non-root.
+        assert!(!has_directory_entries(&regular).await);
+
+        let empty = temp.path().join("empty");
+        std::fs::create_dir(&empty).expect("create empty dir");
+        assert!(!is_populated_directory(&empty).await);
+
+        let populated = temp.path().join("populated");
+        std::fs::create_dir(&populated).expect("create populated dir");
+        std::fs::write(populated.join("entry"), b"x").expect("write entry");
+        assert!(is_populated_directory(&populated).await);
+    }
+
+    #[tokio::test]
+    async fn mirror_git_repository_rejects_non_https_urls() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let destination = temp.path().join("repo.git");
+        let error = mirror_git_repository("http://example.com/repo.git", &destination)
+            .await
+            .expect_err("non-HTTPS URL must be refused");
+        assert!(error.to_string().contains("public HTTPS URL"), "{error:#}");
     }
 }

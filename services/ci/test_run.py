@@ -14,6 +14,14 @@ SPEC.loader.exec_module(RUN)
 
 
 class NativeChecks(unittest.TestCase):
+    def test_daemon_requires_real_matching_package_snapshots(self):
+        state = {'/var/lib/dpkg/status': 'f' * 64}
+        self.assertTrue(RUN.verified_daemon_state(dict(native_state_unchanged=state, native_state_after_shutdown=state)))
+        self.assertFalse(RUN.verified_daemon_state({}))
+        for before, after in [({}, {}), (None, None), (state, {}), (dict.fromkeys(state, ''), dict.fromkeys(state, ''))]:
+            with self.subTest(before=before, after=after):
+                self.assertFalse(RUN.verified_daemon_state(dict(native_state_unchanged=before, native_state_after_shutdown=after)))
+
     def baked_inputs(self):
         cargo = (ROOT / 'Cargo.toml').read_bytes()
         document = RUN.tomllib.loads(cargo.decode())

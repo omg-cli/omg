@@ -41,8 +41,19 @@ struct Args {
 }
 
 #[cfg(unix)]
-#[tokio::main]
-async fn main() -> Result<()> {
+fn daemon_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 4)
+}
+
+#[cfg(unix)]
+fn main() -> Result<()> {
+    // Set the process file-creation mask while single-threaded, before
+    // starting Sentry or Tokio worker threads. POSIX umask(2) is process-global;
+    // toggling it in a multi-threaded process races concurrent file creation (CWE-362).
+    nix::sys::stat::umask(nix::sys::stat::Mode::S_IRWXG | nix::sys::stat::Mode::S_IRWXO);
+
     let args = Args::parse();
 
     // A custom build for another distro must fail before creating a socket
@@ -75,6 +86,21 @@ async fn main() -> Result<()> {
         .with(sentry_layer)
         .init();
 
+    // Size the multi-threaded Tokio runtime explicitly (Tokio docs: Builder::worker_threads):
+    // omgd is an I/O-bound local Unix socket server that offloads blocking work to
+    // spawn_blocking, so 2..=4 worker threads avoid over-provisioning on high-core hosts.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(daemon_worker_threads())
+        .thread_name("omgd-worker")
+        .enable_all()
+        .build()
+        .context("Failed to initialize Tokio runtime for omgd")?;
+
+    runtime.block_on(run_daemon(args))
+}
+
+#[cfg(unix)]
+async fn run_daemon(args: Args) -> Result<()> {
     // Determine socket path and establish a private, user-owned runtime directory.
     let socket_path = args.socket.unwrap_or_else(paths::socket_path);
     paths::prepare_socket_parent(&socket_path).with_context(|| {
@@ -114,12 +140,12 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Check if daemon is already responding on the socket. The ping is kept
-    // for compatibility with daemons from versions that did not take the lock;
-    // once every daemon holds the claim, the lock alone decides.
+    // Check if a pre-lock legacy daemon is already responding on the socket.
+    // Use `probe_socket` so OMG_DISABLE_DAEMON / OMG_TEST_MODE never suppresses
+    // the probe and causes us to unlink a live daemon's socket.
     if std::fs::symlink_metadata(&socket_path).is_ok() {
         if let Ok(mut client) =
-            omg_lib::core::client::DaemonClient::connect_to(socket_path.clone()).await
+            omg_lib::core::client::DaemonClient::probe_socket(socket_path.clone()).await
             && client.ping().await.is_ok()
         {
             anyhow::bail!(
@@ -130,16 +156,10 @@ async fn main() -> Result<()> {
         remove_stale_socket(&socket_path)?;
     }
 
-    // Create Unix socket listener. The node is created owner-only
-    // (umask tightened around bind) so there is no window where the socket
-    // accepts connections from other users before the explicit 0600 below.
-    let listener = {
-        use nix::sys::stat::{Mode, umask};
-        let previous = umask(Mode::S_IRWXG | Mode::S_IRWXO);
-        let listener = UnixListener::bind(&socket_path);
-        umask(previous);
-        listener?
-    };
+    // Create Unix socket listener. Process umask is already 0o077 (set in
+    // single-threaded `main()`), so the socket node is created owner-only with
+    // no window for other users before the explicit 0600 mode below.
+    let listener = UnixListener::bind(&socket_path)?;
     // RAII cleanup: removes the socket file on every exit path from here on
     // (graceful shutdown, fatal accept error, or panic caught below), so a
     // dead daemon never leaves a stale socket behind.
@@ -461,6 +481,15 @@ mod tests {
     #[test]
     fn removed_foreground_flag_is_rejected() {
         assert!(Args::try_parse_from(["omgd", "--foreground"]).is_err());
+    }
+
+    #[test]
+    fn worker_thread_count_is_bounded() {
+        let threads = daemon_worker_threads();
+        assert!(
+            (2..=4).contains(&threads),
+            "unexpected worker count: {threads}"
+        );
     }
 }
 

@@ -13,11 +13,13 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "AUR source must be a regular file");
     anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "AUR source must be a regular file"
+        metadata.len() <= MAX_SOURCE_FILE_BYTES,
+        "AUR source file exceeds limit"
     );
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
     file.take(MAX_SOURCE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(

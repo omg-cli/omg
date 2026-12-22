@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { handleInspection } from "../src/http";
+import { handlePatchReview } from "../src/patch-review-http";
+import { handleSourceReview } from "../src/review-http";
 
 const snapshot = {
   repository: "omg-cli/omg",
@@ -19,6 +21,28 @@ const snapshot = {
 };
 
 const env = { CI_INSPECTOR_TOKEN: "owner-secret" };
+
+for (const [path, handle] of [
+  ["/inspect", handleInspection],
+  ["/review", handleSourceReview],
+  ["/patch-review", handlePatchReview],
+] as const) {
+  test.each([
+    ["Application/JSON; charset=UTF-8", 400],
+    ["application/jsonp", 415],
+  ] as const)(`${path} handles %s with status %i`, async (contentType, status) => {
+    const input = new Request(`https://worker.example${path}`, {
+      method: "POST",
+      headers: { authorization: "Bearer owner-secret", "content-type": contentType },
+      body: "{",
+    });
+
+    const response = await handle(input, env, async () => { throw new Error("Unexpected inference"); });
+
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual({ error: status === 400 ? "Invalid JSON" : "Expected application/json" });
+  });
+}
 
 function request(
   payload: Parameters<typeof JSON.stringify>[0] = snapshot,

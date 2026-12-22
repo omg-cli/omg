@@ -1,8 +1,4 @@
 //! Error suggestion helpers for user-facing CLI failures.
-//!
-//! The former typed `OmgError` contract was deleted (wave-9): production code
-//! uniformly uses `anyhow::Error`, so pattern-matching on message text at the
-//! single CLI exit boundary is the only consumer of error context.
 
 /// Common error suggestions for anyhow errors
 #[cold]
@@ -22,18 +18,22 @@ pub fn suggest_for_anyhow(err: &anyhow::Error) -> Option<&'static str> {
     if msg.contains("not found") && msg.contains("command") {
         return Some("The required tool is not installed. Try: omg tool install <name>");
     }
-    if msg.contains("daemon") {
-        return Some("Start the daemon with: omg daemon");
-    }
     if msg.contains("rate limit") || msg.contains("too many requests") {
         return Some("Wait for the cooldown period, then retry your request");
+    }
+    if msg.contains("daemon") {
+        return Some("Start the daemon with: omg daemon");
     }
     if msg.contains("no such file") || msg.contains("file not found") {
         return Some("Check that the file path is correct and the file exists");
     }
-    if msg.contains("lock") && (msg.contains("exists") || msg.contains("conflict")) {
+    if msg
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "lock" | "lockfile"))
+        && (msg.contains("exists") || msg.contains("conflict"))
+    {
         return Some(
-            "A lock file exists. Another process might be running, or remove the lock file manually.",
+            "Check which process holds the lock and wait for it to finish before retrying.",
         );
     }
     if msg.contains("connection") || msg.contains("network") || msg.contains("timeout") {
@@ -113,6 +113,32 @@ mod tests {
             assert_eq!(
                 suggest_for_anyhow(&err),
                 Some("Start the daemon with: omg daemon")
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_rate_limits_do_not_suggest_starting_another_daemon() {
+        let err = anyhow::anyhow!("Rate limit exceeded").context("Daemon request failed");
+        assert_eq!(
+            suggest_for_anyhow(&err),
+            Some("Wait for the cooldown period, then retry your request")
+        );
+    }
+
+    #[test]
+    fn lock_guidance_requires_a_lock_token() {
+        assert_eq!(suggest_for_anyhow(&anyhow::anyhow!("Clock conflict")), None);
+        for message in [
+            "db.lck lock exists",
+            "lockfile conflict",
+            "file.lock exists",
+        ] {
+            assert_eq!(
+                suggest_for_anyhow(&anyhow::anyhow!(message)),
+                Some(
+                    "Check which process holds the lock and wait for it to finish before retrying."
+                )
             );
         }
     }

@@ -16,6 +16,7 @@ test('published image must match the tested local image and its registry digest'
 test('deploy configuration pins the exact image and refuses another worker or unsafe scheduling policy', () => {
     const config = { name: 'omg-native-ci', main: 'src/index.ts', containers: [{ class_name: 'NativeRunner',
         scheduling_policy: 'default', instance_type: 'standard-4', max_instances: 1 }], vars: {} };
+
     const account = 'a'.repeat(32), digest = 'sha256:' + 'b'.repeat(64);
     const pinned = pinnedConfiguration(config, account, digest);
     assert.equal(pinned.vars.CI_IMAGE_DIGEST, digest);
@@ -27,8 +28,10 @@ test('deploy configuration pins the exact image and refuses another worker or un
 
 test('provider admission waits for the exact image, completed rollout and idle healthy capacity', () => {
     const image = 'registry.cloudflare.com/' + 'a'.repeat(32) + '/omg-native-ci@sha256:' + 'b'.repeat(64);
+
     const app = { name: 'omg-native-ci-nativerunner', configuration: { image }, version: 2,
         active_rollout_id: 'rollout', health: { instances: { healthy: 1, active: 0, assigned: 0 } } };
+
     const rollout = { id: 'rollout', target_version: 2, target_configuration: { image }, status: 'completed' };
     assert.equal(providerReady(app, [rollout], image), true);
     assert.equal(providerReady({ ...app, health: { instances: { healthy: 0, starting: 1 } } }, [rollout], image), false);
@@ -53,16 +56,20 @@ test('offline smoke binds successful exact tests to the baked build and independ
     const source = 'a'.repeat(40), hash = 'b'.repeat(64);
     const files = Object.fromEntries(['omg', 'omgd', 'libtest'].map(name => [name, { sha256: hash, bytes: 1024 }]));
     const releaseProfile = { lto: 'fat', 'codegen-units': 1, panic: 'unwind', strip: true, 'opt-level': 3, incremental: false };
+
     const manifest = { schemaVersion: 1, sourceSha: source, profile: 'release', features: 'debian,pgp,license',
         cargoTomlSha256: hash, compiler: 'rustc 1.95.0 (pinned)', releaseProfile, files };
+
     const metadata = { manifest, artifactFiles: files, releaseProfile, tests: ['exact-one', 'exact-two'],
         frozen: { 'Cargo.toml': hash }, artifactManifestSha256: hash, buildReceiptSha256: hash,
         buildReceipt: { accepted: true, sourceSha: source, candidateProcessesStopped: true,
             runtimeOnly: false, buildExecutor: 'github-actions-image-build', artifactManifestSha256: hash } };
+
     const result = { accepted: true, sourceSha: source, runtimeOnly: true, buildExecutor: 'github-actions-image-build',
         buildSourceSha: source, artifactManifestSha256: hash, libtestSha256: hash, candidateProcessesStopped: true,
         binaryHashes: { omg: hash, omgd: hash }, buildMetadata: { manifest, buildReceiptSha256: hash },
         tests: metadata.tests.map(name => ({ name, passed: 1, failed: 0, ignored: 0 })) };
+
     const output = value => 'phase output\nOMG_CI_RESULT=' + JSON.stringify(value);
     assert.deepEqual(validateRuntimeSmoke(output(result), source, metadata), result);
     assert.throws(() => validateRuntimeSmoke(output(result), source, { ...metadata,

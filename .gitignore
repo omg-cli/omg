@@ -1,7 +1,3 @@
-# ============================================
-# OMG - Comprehensive .gitignore
-# ============================================
-
 # ---- Build outputs ----
 /target
 /fuzz/target/

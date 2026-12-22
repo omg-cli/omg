@@ -26,13 +26,13 @@ use crate::cli::modern_ui::OutputMode;
 use crate::cli::style::sanitize_terminal_diagnostic;
 use crate::core::{Package, PackageSource, is_root};
 use crate::package_managers::PackageManager;
-use crate::package_managers::types::{PackageStatus, UpdateInfo, parse_version_or_zero};
+use crate::package_managers::types::{PackageStatus, UpdateInfo, rpm_version};
 
 use rusqlite::{Connection, OpenFlags};
 use zerocopy::{FromBytes, Immutable, KnownLayout, big_endian::U32};
 
 mod catalog;
-mod rpm;
+pub(super) mod rpm;
 
 const DNF_HISTORY_DATABASE: &str = "transaction_history.sqlite";
 
@@ -48,6 +48,16 @@ mod rpm_tags {
     pub const EPOCH: u32 = 1003;
     pub const SUMMARY: u32 = 1004;
     pub const ARCH: u32 = 1022;
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct IdentityTags<'a> {
+    name: Option<&'a [u8]>,
+    version: Option<&'a [u8]>,
+    release: Option<&'a [u8]>,
+    epoch: Option<&'a [u8]>,
+    summary: Option<&'a [u8]>,
+    arch: Option<&'a [u8]>,
 }
 
 // RPM header data types (librpm numbering): 1=CHAR 2=INT8 3=INT16 4=INT32
@@ -155,13 +165,15 @@ struct RpmDatabaseIdentity {
 }
 
 impl RpmDatabaseIdentity {
-    fn read(path: &Path) -> Option<Self> {
-        let database = FileIdentity::read(path).ok()??;
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        let Some(database) = FileIdentity::read(path)? else {
+            return Ok(None);
+        };
         let mut wal_path = path.as_os_str().to_os_string();
         wal_path.push("-wal");
         // An absent WAL is valid; an unreadable one must not validate a hit.
-        let wal = FileIdentity::read(Path::new(&wal_path)).ok()?;
-        Some(Self { database, wal })
+        let wal = FileIdentity::read(Path::new(&wal_path))?;
+        Ok(Some(Self { database, wal }))
     }
 
     fn same_inventory_files(self, observed: Self) -> bool {
@@ -195,11 +207,16 @@ impl RpmDatabaseIdentity {
 /// SQLite's data_version is connection-local. Keep the same read-only observer
 /// alive for the snapshot instead of comparing values from fresh connections.
 /// No read transaction is retained between observation calls.
+#[derive(Debug)]
+struct ObserverState {
+    connection: Connection,
+    data_version: i64,
+}
+
 #[derive(Debug, Clone)]
 struct RpmDatabaseObservation {
     identity: RpmDatabaseIdentity,
-    connection: Arc<Mutex<Connection>>,
-    data_version: i64,
+    state: Arc<Mutex<ObserverState>>,
     inventory_fingerprint: [u8; 32],
 }
 
@@ -221,90 +238,202 @@ impl super::InstalledCatalogObservation for RpmInstalledCatalogObservation {
 }
 
 impl RpmDatabaseObservation {
-    fn fingerprint_inventory(connection: &Connection) -> Result<[u8; 32]> {
+    fn open_rpm_sqlite(path: &Path, busy_timeout: std::time::Duration) -> Result<Connection> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_EXRESCODE,
+        )
+        .context("Failed to open RPM SQLite database")?;
+        connection.busy_timeout(busy_timeout)?;
+        Ok(connection)
+    }
+
+    fn scan_packages(
+        connection: &Connection,
+        decode_packages: bool,
+        compute_fingerprint: bool,
+    ) -> Result<(Vec<InstalledPackage>, [u8; 32])> {
         use sha2::{Digest as _, Sha256};
 
         // One SELECT holds a coherent read snapshot while its cursor exists.
         // Length/domain framing binds row identities, every header byte, and
         // the row count without retaining the entire installed RPM database.
-        let mut digest = Sha256::new();
-        digest.update(b"OMG RPM Packages inventory v1\0");
+        let mut digest = compute_fingerprint.then(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"OMG RPM Packages inventory v1\0");
+            hasher
+        });
+        let mut packages = if decode_packages {
+            Vec::with_capacity(2048)
+        } else {
+            Vec::new()
+        };
         let mut statement = connection.prepare("SELECT hnum, blob FROM Packages ORDER BY hnum")?;
         let mut rows = statement.query([])?;
         let mut count = 0_u64;
         while let Some(row) = rows.next()? {
             let hnum: i64 = row.get(0)?;
             let blob = row.get_ref(1)?.as_blob()?;
-            digest.update([1]);
-            digest.update(hnum.to_be_bytes());
-            digest.update(u64::try_from(blob.len())?.to_be_bytes());
-            digest.update(blob);
+            if let Some(hasher) = digest.as_mut() {
+                hasher.update([1]);
+                hasher.update(hnum.to_be_bytes());
+                hasher.update(u64::try_from(blob.len())?.to_be_bytes());
+                hasher.update(blob);
+            }
+            if decode_packages {
+                let pkg = DnfPackageManager::parse_package_from_blob(blob).with_context(|| {
+                    format!(
+                        "Malformed RPM header in Packages table (row {}, {} packages decoded before the failure)",
+                        packages.len() + 1,
+                        packages.len()
+                    )
+                })?;
+                packages.push(pkg);
+            }
             count = count
                 .checked_add(1)
                 .context("RPM inventory row count overflow")?;
         }
-        digest.update([0]);
-        digest.update(count.to_be_bytes());
-        Ok(digest.finalize().into())
+        let fingerprint = match digest {
+            Some(mut hasher) => {
+                hasher.update([0]);
+                hasher.update(count.to_be_bytes());
+                hasher.finalize().into()
+            }
+            None => [0u8; 32],
+        };
+        Ok((packages, fingerprint))
     }
 
-    fn read(path: &Path) -> Option<Self> {
-        let before_open = RpmDatabaseIdentity::read(path)?;
-        let connection =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        let transaction = connection.unchecked_transaction().ok()?;
-        let data_version = transaction
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .ok()?;
-        let inventory_fingerprint = Self::fingerprint_inventory(&transaction).ok()?;
-        transaction.commit().ok()?;
+    fn finalize_observation(
+        path: &Path,
+        before_open: Option<RpmDatabaseIdentity>,
+        connection: Connection,
+        data_version: i64,
+        inventory_fingerprint: [u8; 32],
+    ) -> Result<Option<Self>> {
+        let after_open =
+            RpmDatabaseIdentity::read(path).context("Cannot stat RPM SQLite database")?;
         // The first read of a WAL database can create its empty WAL file,
         // even through a read-only connection. Capture that initialized WAL
         // identity while still rejecting replacement of the main database.
-        // The baseline read is finished before returning; concurrent commits
-        // are covered by generation/content checks at publication.
-        let identity = RpmDatabaseIdentity::read(path)?;
-        if identity.database != before_open.database {
-            return None;
-        }
-        let initialized_empty_wal =
-            before_open.wal.is_none() && identity.wal.is_some_and(|wal| wal.size == 0);
-        if !identity.same_inventory_files(before_open) && !initialized_empty_wal {
-            return None;
-        }
-        Some(Self {
-            identity,
-            connection: Arc::new(Mutex::new(connection)),
+        Ok(before_open
+            .zip(after_open)
+            .filter(|(before, after)| {
+                let initialized_empty_wal =
+                    before.wal.is_none() && after.wal.is_some_and(|wal| wal.size == 0);
+                after.database == before.database
+                    && (after.same_inventory_files(*before) || initialized_empty_wal)
+            })
+            .map(|(_, identity)| Self {
+                identity,
+                state: Arc::new(Mutex::new(ObserverState {
+                    connection,
+                    data_version,
+                })),
+                inventory_fingerprint,
+            }))
+    }
+
+    fn fingerprint_inventory(connection: &Connection) -> Result<[u8; 32]> {
+        Self::scan_packages(connection, false, true).map(|(_, fingerprint)| fingerprint)
+    }
+
+    fn read_with_packages(path: &Path) -> Result<(Vec<InstalledPackage>, Option<Self>)> {
+        let before_open =
+            RpmDatabaseIdentity::read(path).context("Cannot stat RPM SQLite database")?;
+        let connection = Self::open_rpm_sqlite(path, std::time::Duration::from_secs(5))?;
+        let transaction = connection.unchecked_transaction()?;
+        let (packages, inventory_fingerprint) = Self::scan_packages(&transaction, true, true)?;
+        let data_version: i64 =
+            transaction.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        transaction.commit()?;
+
+        let observation = Self::finalize_observation(
+            path,
+            before_open,
+            connection,
             data_version,
             inventory_fingerprint,
-        })
+        )?;
+        if observation.is_none() {
+            tracing::warn!(
+                path = %path.display(),
+                "RPM SQLite database identity changed during snapshot read; omitting reusable observation"
+            );
+        }
+        Ok((packages, observation))
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        let before_open = RpmDatabaseIdentity::read(path)
+            .context("Cannot stat RPM SQLite database")?
+            .context("RPM SQLite database does not exist")?;
+        let connection = Self::open_rpm_sqlite(path, std::time::Duration::from_secs(5))?;
+        let transaction = connection.unchecked_transaction()?;
+        let inventory_fingerprint = Self::fingerprint_inventory(&transaction)?;
+        let data_version: i64 =
+            transaction.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        transaction.commit()?;
+        Self::finalize_observation(
+            path,
+            Some(before_open),
+            connection,
+            data_version,
+            inventory_fingerprint,
+        )?
+        .context("RPM SQLite database identity changed during observation")
     }
 
     fn is_current(&self, path: &Path) -> bool {
         if !RpmDatabaseIdentity::read(path)
+            .ok()
+            .flatten()
             .is_some_and(|current| current.same_inventory_files(self.identity))
         {
             return false;
         }
-        let Ok(connection) = self.connection.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        let generation_matches = connection
+        let generation_matches = state
+            .connection
             .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-            .map(|version| version == self.data_version);
-        let contents_match = match generation_matches {
-            Ok(true) => true,
+            .map(|version| version == state.data_version);
+        let (contents_match, observed_version) = match generation_matches {
+            Ok(true) => (true, None),
             // Read-only, unwritable SHM with an empty WAL causes SQLite to
             // invalidate its page cache (and data_version) on every read.
             // Accept only identical, cryptographically fingerprinted package
-            // rows; real inventory changes and query/schema errors fail closed.
-            Ok(false) => Self::fingerprint_inventory(&connection)
-                .is_ok_and(|fingerprint| fingerprint == self.inventory_fingerprint),
-            Err(_) => false,
+            // rows within a coherent transaction, and advance `data_version`
+            // once the post-read file identity also confirms coherence.
+            Ok(false) => {
+                let verified = (|| -> Result<(bool, i64)> {
+                    let tx = state.connection.unchecked_transaction()?;
+                    let fingerprint = Self::fingerprint_inventory(&tx)?;
+                    let version: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+                    tx.commit()?;
+                    Ok((fingerprint == self.inventory_fingerprint, version))
+                })();
+                match verified {
+                    Ok((true, version)) => (true, Some(version)),
+                    _ => (false, None),
+                }
+            }
+            Err(_) => (false, None),
         };
-        contents_match
+        let identity_still_current = contents_match
             && RpmDatabaseIdentity::read(path)
-                .is_some_and(|current| current.same_inventory_files(self.identity))
+                .ok()
+                .flatten()
+                .is_some_and(|current| current.same_inventory_files(self.identity));
+        if identity_still_current && let Some(version) = observed_version {
+            state.data_version = version;
+        }
+        identity_still_current
     }
 }
 
@@ -355,7 +484,7 @@ impl InstalledPackage {
     fn as_package(&self) -> Package {
         Package {
             name: self.identity(),
-            version: parse_version_or_zero(&self.evr()),
+            version: rpm_version(&self.evr()),
             description: self.summary.clone(),
             source: PackageSource::Official,
             installed: true,
@@ -384,7 +513,7 @@ impl AvailablePackage<'_> {
     fn into_package(self) -> Package {
         Package {
             name: self.name.to_owned(),
-            version: parse_version_or_zero(self.version),
+            version: rpm_version(self.version),
             description: self.summary.to_owned(),
             source: PackageSource::Official,
             installed: false,
@@ -558,6 +687,13 @@ pub(crate) struct ReplacementCandidate {
 
 struct PlannedDnfAdvisories;
 
+fn compatible_rpm_architectures(left: &str, right: &str) -> bool {
+    left == right
+        || ((left == "noarch" || right == "noarch")
+            && !matches!(left, "src" | "nosrc")
+            && !matches!(right, "src" | "nosrc"))
+}
+
 enum AdvisoryLookup<'a> {
     ArchitectureChanges,
     Proposed(&'a [super::types::SecurityPackage]),
@@ -616,6 +752,14 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                 let mut assessments = Vec::with_capacity(packages.len());
                 let mut comparisons = Vec::new();
                 let mut candidates = Vec::new();
+                let mut findings_by_name: std::collections::HashMap<&str, Vec<&_>> =
+                    std::collections::HashMap::with_capacity(native.vulnerabilities.len());
+                for (name, findings) in &native.vulnerabilities {
+                    findings_by_name
+                        .entry(name.as_str())
+                        .or_default()
+                        .extend(findings.iter());
+                }
                 for package in packages {
                     let mut assessment = PackageAssessment::unknown(
                         package.clone(),
@@ -625,29 +769,26 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                         reason: UnknownCoverage::SourceNotCovered,
                         provenance: Some(AdvisoryProvenance::NativeDnf),
                     };
-                    for (_, findings) in native
-                        .vulnerabilities
-                        .iter()
-                        .filter(|(name, _)| name == &package.name)
-                    {
+                    if let Some(findings) = findings_by_name.get(package.name.as_str()) {
                         for finding in findings {
                             let native = finding
                                 .native_advisory
                                 .as_ref()
                                 .context("Missing native DNF advisory identity")?;
-                            let (name, architecture) =
-                                super::dnf_advisory::package_identity(&native.advisory_nevra)?;
-                            if package.architecture.as_deref() != Some(architecture) {
+                            let (_, fixed, architecture) =
+                                super::dnf_advisory::split_nevra(&native.advisory_nevra)?;
+                            // A fix can switch between a binary architecture and noarch.
+                            if !package.architecture.as_deref().is_some_and(|arch| {
+                                compatible_rpm_architectures(arch, architecture)
+                            }) {
                                 continue;
                             }
-                            let fixed = &native.advisory_nevra[name.len() + 1
-                                ..native.advisory_nevra.len() - architecture.len() - 1];
                             anyhow::ensure!(
                                 comparisons.len() < 10_000,
                                 "Native advisory comparison exceeds its bound"
                             );
                             comparisons.push((package.version.clone(), fixed.to_owned()));
-                            candidates.push((assessments.len(), finding.clone()));
+                            candidates.push((assessments.len(), (*finding).clone()));
                         }
                     }
                     assessments.push(assessment);
@@ -675,6 +816,10 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                     });
                     assessment.findings.dedup();
                 }
+                crate::core::security::vulnerability::enrich_native_findings(
+                    assessments.iter_mut().flat_map(|a| &mut a.findings),
+                )
+                .await;
                 Ok::<_, anyhow::Error>(assessments)
             }
             .await;
@@ -717,9 +862,8 @@ impl DnfPackageManager {
                     seen.insert(package.nevra.clone()),
                     "Duplicate DNF removal identity"
                 );
-                let (name, architecture) = super::dnf_advisory::package_identity(&package.nevra)?;
-                let version =
-                    &package.nevra[name.len() + 1..package.nevra.len() - architecture.len() - 1];
+                let (name, version, architecture) =
+                    super::dnf_advisory::split_nevra(&package.nevra)?;
                 Ok(super::types::RemovalPackage {
                     name: format!("{name}.{architecture}"),
                     version: version.to_owned(),
@@ -1050,11 +1194,7 @@ impl DnfPackageManager {
     }
 
     fn read_rpm_name_index(path: &Path, selector: &str) -> Result<Vec<InstalledPackage>> {
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.busy_timeout(std::time::Duration::ZERO)?;
+        let connection = RpmDatabaseObservation::open_rpm_sqlite(path, std::time::Duration::ZERO)?;
         // A literal package name can also look like a qualified selector.
         // Read every plausible name in a single snapshot before matching.
         let name_arch = selector.rsplit_once('.').map(|(name, _)| name);
@@ -1094,23 +1234,15 @@ impl DnfPackageManager {
         observe_snapshot: bool,
     ) -> Result<(Vec<InstalledPackage>, Option<RpmDatabaseObservation>)> {
         if let Some(db_path) = db_path.filter(|path| path.exists()) {
-            let identity = observe_snapshot
-                .then(|| RpmDatabaseObservation::read(db_path))
-                .flatten();
-            // Opening another SQLite connection can chmod the WAL and change
-            // its ctime even without a commit. Read through the observer so
-            // the inventory and its commit generation share one connection.
-            let result = if let Some(observation) = &identity {
-                let connection = observation
-                    .connection
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("RPM observer connection lock poisoned"))?;
-                Self::read_rpm_sqlite_connection(&connection)
+            let result = if observe_snapshot {
+                // Capture PRAGMA data_version, inventory fingerprint, and decoded
+                // RPM headers inside one single SQLite read transaction.
+                RpmDatabaseObservation::read_with_packages(db_path)
             } else {
-                Self::read_rpm_sqlite(db_path)
+                Self::read_rpm_sqlite(db_path).map(|packages| (packages, None))
             };
             match result {
-                Ok(packages) => return Ok((packages, identity)),
+                Ok(snapshot) => return Ok(snapshot),
                 Err(e) => {
                     tracing::warn!("SQLite access failed: {e:#}, falling back to rpm -qa");
                 }
@@ -1156,13 +1288,15 @@ impl DnfPackageManager {
             let home = home::home_dir()
                 .filter(|path| path.is_absolute())
                 .context("DNF requires an absolute home directory for user cache and state")?;
-            let state = std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .unwrap_or_else(|| home.join(".local/state"));
+            let xdg_path = |variable, default| {
+                std::env::var_os(variable)
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .unwrap_or_else(|| home.join(default))
+            };
             command
-                .env("XDG_CACHE_HOME", home.join(".cache"))
-                .env("XDG_STATE_HOME", state);
+                .env("XDG_CACHE_HOME", xdg_path("XDG_CACHE_HOME", ".cache"))
+                .env("XDG_STATE_HOME", xdg_path("XDG_STATE_HOME", ".local/state"));
         }
         Ok(command)
     }
@@ -1298,7 +1432,7 @@ impl DnfPackageManager {
 
     /// Database blobs omit the magic/reserved prefix used in RPM archive headers.
     /// All entries are validated, but only the package fields are retained.
-    fn parse_rpm_header(blob: &[u8]) -> Result<HashMap<u32, &[u8]>> {
+    fn parse_rpm_header(blob: &[u8]) -> Result<IdentityTags<'_>> {
         const MAX_HEADER_ENTRIES: u32 = 100_000;
 
         #[derive(FromBytes, KnownLayout, Immutable)]
@@ -1330,7 +1464,9 @@ impl DnfPackageManager {
         );
         let data_size = intro.data_size.get() as usize;
 
-        let entries_len = num_entries as usize * size_of::<IndexEntry>();
+        let entries_len = (num_entries as usize)
+            .checked_mul(size_of::<IndexEntry>())
+            .context("RPM header index size overflows")?;
         // The data area starts immediately after the index (librpm layout);
         // deriving it from the tail would let appended bytes shift the
         // payload window and satisfy string terminators outside the
@@ -1344,7 +1480,7 @@ impl DnfPackageManager {
         );
 
         let payload = &rest[data_start..data_start + data_size];
-        let mut tags = HashMap::with_capacity(6);
+        let mut tags = IdentityTags::default();
         for chunk in rest[..data_start].chunks_exact(size_of::<IndexEntry>()) {
             let entry =
                 IndexEntry::ref_from_bytes(chunk).expect("chunk length checked by chunks_exact");
@@ -1367,6 +1503,12 @@ impl DnfPackageManager {
                     "RPM EPOCH identity tag must be a single INT32"
                 );
             }
+            if tag == rpm_tags::SUMMARY {
+                anyhow::ensure!(
+                    matches!(tag_type, 6 | 9) && count >= 1,
+                    "RPM SUMMARY tag must be a string or i18n string"
+                );
+            }
 
             anyhow::ensure!(
                 (1..=9).contains(&tag_type),
@@ -1387,11 +1529,16 @@ impl DnfPackageManager {
 
             // Region length this tag occupies inside the payload.
             let region: usize = match tag_type {
-                1 | 2 => count.saturating_mul(1),
-                3 => count.saturating_mul(2),
-                4 => count.saturating_mul(4),
-                5 => count.saturating_mul(8),
-                7 => count,
+                1 | 2 | 7 => count,
+                3 => count
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow::anyhow!("RPM tag {tag} data region overflows"))?,
+                4 => count
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow::anyhow!("RPM tag {tag} data region overflows"))?,
+                5 => count
+                    .checked_mul(8)
+                    .ok_or_else(|| anyhow::anyhow!("RPM tag {tag} data region overflows"))?,
                 6 | 8 | 9 => {
                     let last = count.checked_sub(1).context("RPM string array is empty")?;
                     memchr::memchr_iter(0, &payload[base..])
@@ -1409,16 +1556,20 @@ impl DnfPackageManager {
                 "RPM tag {tag} data region exceeds payload"
             );
 
-            if matches!(
-                tag,
-                rpm_tags::NAME
-                    | rpm_tags::VERSION
-                    | rpm_tags::RELEASE
-                    | rpm_tags::EPOCH
-                    | rpm_tags::SUMMARY
-                    | rpm_tags::ARCH
-            ) {
-                tags.insert(tag, &payload[base..abs_end]);
+            let slot = match tag {
+                rpm_tags::NAME => Some(&mut tags.name),
+                rpm_tags::VERSION => Some(&mut tags.version),
+                rpm_tags::RELEASE => Some(&mut tags.release),
+                rpm_tags::EPOCH => Some(&mut tags.epoch),
+                rpm_tags::SUMMARY => Some(&mut tags.summary),
+                rpm_tags::ARCH => Some(&mut tags.arch),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                anyhow::ensure!(
+                    slot.replace(&payload[base..abs_end]).is_none(),
+                    "Duplicate RPM header tag {tag}"
+                );
             }
         }
 
@@ -1432,30 +1583,45 @@ impl DnfPackageManager {
     fn parse_package_from_blob(blob: &[u8]) -> Result<InstalledPackage> {
         let tags = Self::parse_rpm_header(blob)?;
 
-        // Helper to extract string from tag data
-        let get_string = |tag: u32| -> String {
-            tags.get(&tag)
-                .and_then(|data| data.split(|&byte| byte == 0).next())
-                .map(|data| String::from_utf8_lossy(data).to_string())
-                .unwrap_or_default()
+        let get_identity_string = |data: Option<&[u8]>, label: &str| -> Result<Option<String>> {
+            let Some(data) = data else {
+                return Ok(None);
+            };
+            let raw = data.split(|&byte| byte == 0).next().unwrap_or_default();
+            let value = std::str::from_utf8(raw)
+                .with_context(|| format!("RPM header {label} tag is not valid UTF-8"))?;
+            anyhow::ensure!(
+                value != "(none)"
+                    && !value
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control()),
+                "RPM header {label} tag contains invalid characters"
+            );
+            Ok(Some(value.to_owned()))
         };
 
-        let name = get_string(rpm_tags::NAME);
+        let summary = tags
+            .summary
+            .and_then(|data| data.split(|&byte| byte == 0).next())
+            .map(|data| String::from_utf8_lossy(data).into_owned())
+            .unwrap_or_default();
+
+        let name = get_identity_string(tags.name, "NAME")?.unwrap_or_default();
         if name.is_empty() {
             anyhow::bail!("RPM header missing NAME tag");
         }
 
         let epoch = tags
-            .get(&rpm_tags::EPOCH)
+            .epoch
             .map(|bytes| {
-                let bytes: [u8; 4] = (*bytes).try_into().context("Malformed RPM EPOCH tag")?;
+                let bytes: [u8; 4] = bytes.try_into().context("Malformed RPM EPOCH tag")?;
                 Ok::<_, anyhow::Error>(u32::from_be_bytes(bytes))
             })
             .transpose()?
             .unwrap_or(0);
-        let version = get_string(rpm_tags::VERSION);
-        let release = get_string(rpm_tags::RELEASE);
-        let architecture = get_string(rpm_tags::ARCH);
+        let version = get_identity_string(tags.version, "VERSION")?.unwrap_or_default();
+        let release = get_identity_string(tags.release, "RELEASE")?.unwrap_or_default();
+        let architecture = get_identity_string(tags.arch, "ARCH")?.unwrap_or_default();
         anyhow::ensure!(!version.is_empty(), "RPM header missing VERSION tag");
         anyhow::ensure!(!release.is_empty(), "RPM header missing RELEASE tag");
         // Legacy RPM databases store imported keys as architecture-less records.
@@ -1472,7 +1638,7 @@ impl DnfPackageManager {
             },
             release,
             architecture,
-            summary: get_string(rpm_tags::SUMMARY),
+            summary,
         })
     }
 
@@ -1481,34 +1647,14 @@ impl DnfPackageManager {
     /// Opens the configured database in read-only mode and parses
     /// RPM header blobs from the `Packages` table without a subprocess.
     fn read_rpm_sqlite(db_path: &Path) -> Result<Vec<InstalledPackage>> {
-        let conn = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .context("Failed to open RPM SQLite database")?;
-
+        let conn =
+            RpmDatabaseObservation::open_rpm_sqlite(db_path, std::time::Duration::from_secs(5))?;
         Self::read_rpm_sqlite_connection(&conn)
     }
 
     fn read_rpm_sqlite_connection(conn: &Connection) -> Result<Vec<InstalledPackage>> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-
-        let mut stmt = conn.prepare("SELECT blob FROM Packages ORDER BY hnum")?;
-        let mut packages = Vec::with_capacity(2048);
-
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let blob = row.get_ref(0)?.as_blob()?;
-            let pkg = Self::parse_package_from_blob(blob).with_context(|| {
-                format!(
-                    "Malformed RPM header in Packages table (row {}, {} packages decoded before the failure)",
-                    packages.len() + 1,
-                    packages.len()
-                )
-            })?;
-            packages.push(pkg);
-        }
-
+        let (packages, _) = RpmDatabaseObservation::scan_packages(conn, true, false)?;
         tracing::debug!("Loaded {} packages from SQLite database", packages.len());
         Ok(packages)
     }
@@ -1572,25 +1718,27 @@ impl DnfPackageManager {
         )
     }
 
-    fn search_repository_paths() -> Result<(catalog::RepositoryPaths, catalog::Stamps)> {
-        let mut paths = catalog::RepositoryPaths::default();
-        let before = paths.configuration_stamps()?;
+    async fn search_repository_paths() -> Result<(catalog::RepositoryPaths, catalog::Stamps)> {
+        let (mut paths, before) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let paths = catalog::RepositoryPaths::default();
+            let before = paths.configuration_stamps()?;
+            Ok((paths, before))
+        })
+        .await??;
         let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         command.env("LC_ALL", "C").arg("--dump-main-config");
-        let config = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(Self::query_output_with_deadline(
-                command,
-                std::time::Duration::from_secs(3),
-            ))?;
+        let config =
+            Self::query_output_with_deadline(command, std::time::Duration::from_secs(3)).await?;
         paths.add_effective_paths(std::str::from_utf8(&config)?)?;
-        anyhow::ensure!(
-            before == catalog::RepositoryPaths::default().configuration_stamps()?,
-            "DNF configuration changed while resolving repository inputs"
-        );
-        let configuration = paths.configuration_stamps()?;
-        Ok((paths, configuration))
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            anyhow::ensure!(
+                before == catalog::RepositoryPaths::default().configuration_stamps()?,
+                "DNF configuration changed while resolving repository inputs"
+            );
+            let configuration = paths.configuration_stamps()?;
+            Ok((paths, configuration))
+        })
+        .await?
     }
 
     async fn search_repository_metadata(
@@ -1775,13 +1923,12 @@ impl DnfPackageManager {
                 let mut winners = pairs
                     .clone()
                     .map(|pair| {
-                        if order.next().expect("validated RPM comparison count") < 0 {
-                            pair[1]
-                        } else {
-                            pair[0]
-                        }
+                        let cmp = order
+                            .next()
+                            .context("Incomplete RPM version comparison results")?;
+                        Ok(if cmp < 0 { pair[1] } else { pair[0] })
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>>>()?;
                 winners.extend_from_slice(pairs.remainder());
                 *builds = winners;
             }
@@ -1816,10 +1963,14 @@ impl DnfPackageManager {
             .into_iter()
             .map(InstalledPackage::as_package)
             .collect();
-        let matches_query = |name: &str, summary: &str| {
-            name.to_lowercase().contains(query_lower)
-                || summary.to_lowercase().contains(query_lower)
+        let contains = |haystack: &str| {
+            if haystack.is_ascii() && query_lower.is_ascii() {
+                super::types::contains_ignore_case(haystack, query_lower)
+            } else {
+                haystack.to_lowercase().contains(query_lower)
+            }
         };
+        let matches_query = |name: &str, summary: &str| contains(name) || contains(summary);
         // Any matching summary admits the identity. The installed row, or the
         // first repository row for an uninstalled identity, supplies its fields.
         let mut matching_identities: HashSet<_> = installed
@@ -2050,12 +2201,25 @@ impl DnfPackageManager {
         Ok(args)
     }
 
+    fn is_valid_rpm_name_field(field: &str) -> bool {
+        !field.is_empty()
+            && field
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+._-".contains(&byte))
+    }
+
     /// Validate a DNF package name, architecture identity, or full NEVRA.
     /// RPM version syntax is local to this backend; generic package validators
     /// continue to reject epochs and RPM prerelease/postrelease modifiers.
+    /// Rejects DNF5 `@group` specs and `/` paths symmetrically on both branches.
     pub fn validate_query_selector(selector: &str) -> Result<()> {
         if !selector.contains([':', '~', '^']) {
-            return crate::core::security::validate_package_name(selector).map_err(Into::into);
+            crate::core::security::validate_package_name(selector)?;
+            anyhow::ensure!(
+                Self::is_valid_rpm_name_field(selector),
+                "Invalid DNF selector name or architecture"
+            );
+            return Ok(());
         }
         let (nvr, architecture) = selector
             .rsplit_once('.')
@@ -2065,9 +2229,7 @@ impl DnfPackageManager {
         crate::core::security::validate_package_name(name)?;
         crate::core::security::validate_package_name(architecture)?;
         anyhow::ensure!(
-            [name, architecture].iter().all(|field| field
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"+._-".contains(&byte))),
+            Self::is_valid_rpm_name_field(name) && Self::is_valid_rpm_name_field(architecture),
             "Invalid DNF selector name or architecture"
         );
         let version = if let Some((epoch, version)) = version.split_once(':') {
@@ -2180,12 +2342,31 @@ impl DnfPackageManager {
 
     async fn capture_query(
         program: &str,
+        command: tokio::process::Command,
+        deadline: std::time::Duration,
+        cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+        forward_diagnostics: bool,
+    ) -> Result<std::process::Output> {
+        Self::capture_query_with_stdin(
+            program,
+            command,
+            None,
+            deadline,
+            cancelled,
+            forward_diagnostics,
+        )
+        .await
+    }
+
+    async fn capture_query_with_stdin(
+        program: &str,
         mut command: tokio::process::Command,
+        stdin_payload: Option<&[u8]>,
         deadline: std::time::Duration,
         mut cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
         forward_diagnostics: bool,
     ) -> Result<std::process::Output> {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
         if let Some(cancelled) = cancelled.as_mut() {
             anyhow::ensure!(
@@ -2196,8 +2377,13 @@ impl DnfPackageManager {
                 "{program} stored query cancelled before execution"
             );
         }
+        let stdin_stdio = if stdin_payload.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        };
         let mut child = command
-            .stdin(std::process::Stdio::null())
+            .stdin(stdin_stdio)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -2205,6 +2391,16 @@ impl DnfPackageManager {
             .with_context(|| format!("Could not start {program} query"))?;
         let result = {
             let operation = async {
+                let child_stdin = if stdin_payload.is_some() {
+                    Some(
+                        child
+                            .stdin
+                            .take()
+                            .with_context(|| format!("{program} stdin was not captured"))?,
+                    )
+                } else {
+                    None
+                };
                 let stdout = child
                     .stdout
                     .take()
@@ -2213,6 +2409,23 @@ impl DnfPackageManager {
                     .stderr
                     .take()
                     .with_context(|| format!("{program} stderr was not captured"))?;
+                let write_stdin = async {
+                    if let (Some(mut stdin), Some(payload)) = (child_stdin, stdin_payload) {
+                        // Tolerate BrokenPipe when the child exits early (e.g.
+                        // exit 75 when python3-libdnf5 is absent) before reading.
+                        if let Err(error) = stdin.write_all(payload).await
+                            && error.kind() != std::io::ErrorKind::BrokenPipe
+                        {
+                            return Err(anyhow::Error::from(error));
+                        }
+                        if let Err(error) = stdin.shutdown().await
+                            && error.kind() != std::io::ErrorKind::BrokenPipe
+                        {
+                            return Err(anyhow::Error::from(error));
+                        }
+                    }
+                    Ok(())
+                };
                 let output = async {
                     let mut bytes = Vec::new();
                     stdout
@@ -2228,7 +2441,7 @@ impl DnfPackageManager {
                 let diagnostics = async {
                     Ok(Self::capture_query_diagnostics(stderr, forward_diagnostics).await?)
                 };
-                let (stdout, stderr) = tokio::try_join!(output, diagnostics)?;
+                let ((), stdout, stderr) = tokio::try_join!(write_stdin, output, diagnostics)?;
                 let status = child
                     .wait()
                     .await
@@ -2299,45 +2512,46 @@ impl DnfPackageManager {
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let _cancel_on_drop = CancelStoredQuery(Some(cancel));
         command.env("LC_ALL", "C");
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            use std::io::Read;
-            let output = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(Self::controlled_query_output(
-                    "DNF",
-                    command,
-                    deadline,
-                    Some(cancelled),
-                ))?;
-            let path = directory.path().join("transaction.json");
-            let metadata = match path.symlink_metadata() {
-                // DNF prints the empty-transaction line after any skipped packages.
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && output.trim_ascii_end().rsplit(|&byte| byte == b'\n').next()
-                            == Some(b"Nothing to do.".as_slice()) =>
-                {
-                    return Ok(None);
-                }
-                result => result.context("DNF5 did not store a transaction")?,
-            };
-            anyhow::ensure!(
-                metadata.is_file(),
-                "DNF stored transaction is not a regular file"
-            );
-            let file =
-                std::fs::File::open(path).context("Cannot read the stored DNF transaction")?;
-            let mut bytes = Vec::new();
-            file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            anyhow::ensure!(
-                bytes.len() <= 64 * 1024 * 1024,
-                "DNF stored transaction exceeds 64 MiB"
-            );
-            Ok(Some((directory, bytes)))
-        })
-        .await
-        .context("DNF stored transaction owner failed")?
+        // Spawn a detached owner task on the current runtime so aborting the
+        // caller signals cancellation and waits for child reaping before
+        // dropping `directory`, without spinning up a nested Tokio runtime.
+        let handle = tokio::spawn(async move {
+            let output =
+                Self::controlled_query_output("DNF", command, deadline, Some(cancelled)).await?;
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                use std::io::Read;
+                let path = directory.path().join("transaction.json");
+                let metadata = match path.symlink_metadata() {
+                    // DNF prints the empty-transaction line after any skipped packages.
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && output.trim_ascii_end().rsplit(|&byte| byte == b'\n').next()
+                                == Some(b"Nothing to do.".as_slice()) =>
+                    {
+                        return Ok(None);
+                    }
+                    result => result.context("DNF5 did not store a transaction")?,
+                };
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "DNF stored transaction is not a regular file"
+                );
+                let file =
+                    std::fs::File::open(path).context("Cannot read the stored DNF transaction")?;
+                let mut bytes = Vec::new();
+                file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                anyhow::ensure!(
+                    bytes.len() <= 64 * 1024 * 1024,
+                    "DNF stored transaction exceeds 64 MiB"
+                );
+                Ok(Some((directory, bytes)))
+            })
+            .await
+            .context("DNF stored transaction reader failed")?
+        });
+        handle
+            .await
+            .context("DNF stored transaction owner failed")?
     }
 
     fn advisory_command(cache: &Path) -> Result<tokio::process::Command> {
@@ -2346,8 +2560,10 @@ impl DnfPackageManager {
             .context("DNF advisory cache path is not UTF-8")?;
         let mut command: tokio::process::Command = Self::native_package_command("dnf")?.into();
         // A fresh user's cache can otherwise be populated from root's stale
-        // cache even with --refresh. Use one audit-owned cache for both paths.
+        // cache even with --refresh. Use one audit-owned cache for both paths,
+        // and disable plugins to match `dnf_advisory_lookup.py` semantics.
         command.args([
+            "--disable-plugin=*".into(),
             format!("--setopt=cachedir={cache}"),
             format!("--setopt=system_cachedir={cache}"),
             "--setopt=cacheonly=none".into(),
@@ -2380,14 +2596,13 @@ impl DnfPackageManager {
             let Entry::Vacant(entry) = selected.entry(row.nevra.as_str()) else {
                 continue;
             };
-            let (name, architecture) = super::dnf_advisory::package_identity(&row.nevra)?;
-            let evr = &row.nevra[name.len() + 1..row.nevra.len() - architecture.len() - 1];
+            let (name, evr, architecture) = super::dnf_advisory::split_nevra(&row.nevra)?;
             for &(installed_arch, package) in by_name.get(name).into_iter().flatten() {
                 let matches = match scope {
                     InstalledAdvisoryMatch::Exact => installed_arch == architecture,
                     InstalledAdvisoryMatch::ArchitectureChange => {
                         installed_arch != architecture
-                            && (installed_arch == "noarch" || architecture == "noarch")
+                            && compatible_rpm_architectures(installed_arch, architecture)
                     }
                 };
                 if !matches {
@@ -2424,6 +2639,59 @@ impl DnfPackageManager {
             .collect()
     }
 
+    fn lock_advisory_cache(cache: &Path) -> Result<std::fs::File> {
+        crate::core::paths::create_private_data_directory(cache)
+            .with_context(|| format!("Could not create DNF advisory cache {}", cache.display()))?;
+        let metadata = cache
+            .symlink_metadata()
+            .with_context(|| format!("Could not inspect DNF advisory cache {}", cache.display()))?;
+        anyhow::ensure!(
+            metadata.file_type().is_dir(),
+            "DNF advisory cache must be a real directory, not a symlink"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            anyhow::ensure!(
+                metadata.uid() == rustix::process::geteuid().as_raw(),
+                "DNF advisory cache must be owned by the current user"
+            );
+            if metadata.mode() & 0o077 != 0 {
+                std::fs::set_permissions(cache, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| {
+                        format!("Could not tighten permissions on {}", cache.display())
+                    })?;
+            }
+        }
+        let lock_path = cache.join(".lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        let lock_file = options
+            .open(&lock_path)
+            .with_context(|| format!("Could not open DNF advisory lock {}", lock_path.display()))?;
+        anyhow::ensure!(
+            lock_file.metadata()?.is_file(),
+            "DNF advisory cache lock must be a regular file"
+        );
+        lock_file.lock().with_context(|| {
+            format!("Could not lock DNF advisory cache {}", lock_path.display())
+        })?;
+        Ok(lock_file)
+    }
+
+    /// Distinct exit code emitted by `dnf_advisory_lookup.py` solely when
+    /// `python3-libdnf5` is not installed (`EX_TEMPFAIL`). All other failures
+    /// (repo scope mismatch, row-bound overflow, malformed JSON, timeouts) fail
+    /// closed per `PackageManager::security_audit`.
+    const MISSING_LIBDNF5_EXIT_CODE: i32 = 75;
+
     async fn native_advisories(
         mode: AdvisoryLookup<'_>,
     ) -> Result<(
@@ -2431,6 +2699,12 @@ impl DnfPackageManager {
         super::dnf_advisory::AdvisoryRows,
     )> {
         let cache = crate::core::paths::cache_dir().join("dnf-security");
+        let lock_cache = cache.clone();
+        // Hold an exclusive flock across all four advisory subprocesses
+        // (refresh + cacheonly info + cacheonly repo info + libdnf5 lookup)
+        // to prevent concurrent torn reads or TOCTOU cache overwrites.
+        let _cache_lock =
+            tokio::task::spawn_blocking(move || Self::lock_advisory_cache(&lock_cache)).await??;
         let mut outputs = Vec::with_capacity(2);
         for details in [false, true] {
             let mut command = Self::advisory_command(&cache)?;
@@ -2449,13 +2723,21 @@ impl DnfPackageManager {
         let repository_ids =
             super::dnf_advisory::enabled_repository_ids(&Self::query_output(repositories).await?)?;
         let native = super::dnf_advisory::join_advisories(&outputs[0], &outputs[1])?;
-        let supplemental = Self::cached_advisory_lookup(&cache, &repository_ids, mode)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!("Supplemental Fedora advisory lookup unavailable: {error:#}");
-                Vec::new()
-            });
+        let supplemental = Self::cached_advisory_lookup(&cache, &repository_ids, mode).await?;
         Ok((native, supplemental))
+    }
+
+    fn parse_supplemental_lookup_output(
+        output: &std::process::Output,
+    ) -> Result<super::dnf_advisory::AdvisoryRows> {
+        if output.status.code() == Some(Self::MISSING_LIBDNF5_EXIT_CODE) {
+            let detail =
+                sanitize_terminal_diagnostic(String::from_utf8_lossy(&output.stderr).trim());
+            tracing::warn!("Supplemental Fedora advisory lookup unavailable: {detail}");
+            return Ok(Vec::new());
+        }
+        Self::require_query_success("DNF", output)?;
+        super::dnf_advisory::cached_lookup_result(&output.stdout)
     }
 
     async fn cached_advisory_lookup(
@@ -2463,6 +2745,12 @@ impl DnfPackageManager {
         repository_ids: &BTreeSet<String>,
         lookup: AdvisoryLookup<'_>,
     ) -> Result<super::dnf_advisory::AdvisoryRows> {
+        #[derive(serde::Serialize)]
+        struct AdvisoryLookupRequest<'a> {
+            expected_repositories: &'a BTreeSet<String>,
+            subjects: &'a [String],
+        }
+
         let (mode, subjects) = match lookup {
             AdvisoryLookup::ArchitectureChanges => ("architecture-changes", Vec::new()),
             AdvisoryLookup::Proposed(packages) => {
@@ -2495,20 +2783,48 @@ impl DnfPackageManager {
         for subject in &subjects {
             Self::validate_query_selector(subject)?;
         }
-        let repositories = serde_json::to_string(repository_ids)?;
+        let repositories = serde_json::to_vec(repository_ids)?;
         anyhow::ensure!(
             repositories.len() <= 64 * 1024,
             "DNF repository scope exceeds its bound"
         );
-        let mut command: tokio::process::Command = Self::native_package_command("python3")?.into();
+        // Pass repository IDs and subjects over stdin JSON instead of argv to
+        // avoid Linux execve(2) MAX_ARG_STRLEN / ARG_MAX E2BIG limits and
+        // /proc/<pid>/cmdline exposure.
+        let request = serde_json::to_vec(&AdvisoryLookupRequest {
+            expected_repositories: repository_ids,
+            subjects: &subjects,
+        })?;
+        let mut command: tokio::process::Command = match Self::native_package_command("python3") {
+            Ok(command) => command.into(),
+            Err(error) => {
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) {
+                    tracing::warn!(
+                        "Supplemental Fedora advisory lookup unavailable (python3 not found): {error:#}"
+                    );
+                    return Ok(Vec::new());
+                }
+                return Err(error);
+            }
+        };
         command
             .args(["-I", "-B", "-c", include_str!("dnf_advisory_lookup.py")])
             .arg(cache)
-            .args([mode, &repositories])
-            .args(subjects);
-        let output =
-            Self::query_output_with_deadline(command, std::time::Duration::from_secs(30)).await?;
-        super::dnf_advisory::cached_lookup_result(&output)
+            .arg(mode);
+        let output = Self::capture_query_with_stdin(
+            "DNF",
+            command,
+            Some(&request),
+            std::time::Duration::from_secs(30),
+            None,
+            false,
+        )
+        .await?;
+        Self::parse_supplemental_lookup_output(&output)
     }
 
     async fn native_history(since: Option<u64>) -> Result<Vec<NativeTransaction>> {
@@ -2636,28 +2952,7 @@ impl DnfPackageManager {
         use crate::core::history::PackageChange;
         let mut grouped: BTreeMap<(&str, &str), NativeVersionChanges> = BTreeMap::new();
         for package in packages {
-            anyhow::ensure!(
-                !package
-                    .nevra
-                    .chars()
-                    .any(|ch| ch.is_whitespace() || ch.is_control()),
-                "Invalid native NEVRA"
-            );
-            let (nvr, architecture) = package
-                .nevra
-                .rsplit_once('.')
-                .context("Native NEVRA has no architecture")?;
-            let (nv, release) = nvr
-                .rsplit_once('-')
-                .context("Native NEVRA has no release")?;
-            let (name, version) = nv.rsplit_once('-').context("Native NEVRA has no version")?;
-            anyhow::ensure!(
-                [name, version, release, architecture]
-                    .iter()
-                    .all(|field| !field.is_empty()),
-                "Native NEVRA has an empty field"
-            );
-            let evr = &nvr[name.len() + 1..];
+            let (name, evr, architecture) = super::dnf_advisory::split_nevra(&package.nevra)?;
             let changes = grouped.entry((name, architecture)).or_default();
             match package.action.as_str() {
                 "Install" | "Upgrade" | "Downgrade" => {
@@ -2707,17 +3002,21 @@ impl DnfPackageManager {
     }
 
     async fn execute_dnf(&self, args: Vec<String>) -> Result<()> {
-        let guarded = args
+        let action = args
             .iter()
             .find(|arg| !arg.starts_with('-'))
-            .is_some_and(|arg| matches!(arg.as_str(), "install" | "upgrade"));
-        if guarded {
+            .map(String::as_str);
+        let needs_admission = matches!(action, Some("install" | "upgrade"));
+        let removal = action == Some("remove");
+        if needs_admission {
             crate::core::security::policy::require_native_plan_support("DNF")?;
         }
-        let operation = if guarded && !is_root() {
+        let operation = if (needs_admission || removal) && !is_root() {
             crate::core::privilege::run_privileged_dnf(&args).await
-        } else if guarded {
+        } else if needs_admission {
             self.execute_reviewed_transaction(&args).await
+        } else if removal {
+            self.execute_unprompted_removal(&args).await
         } else if is_root() {
             let manager = self.cache_handle();
             tokio::task::spawn_blocking(move || {
@@ -2733,6 +3032,28 @@ impl DnfPackageManager {
         };
         self.invalidate_installed_cache();
         operation
+    }
+
+    async fn execute_unprompted_removal(&self, args: &[String]) -> Result<()> {
+        let DnfAdmission::Remove {
+            packages,
+            comment,
+            yes,
+            ..
+        } = Self::admission_request(args)?
+        else {
+            anyhow::bail!("DNF removal requires a removal request");
+        };
+        anyhow::ensure!(
+            yes,
+            "DNF library removal requires an explicit confirmation mode"
+        );
+        let Some(plan) = Self::prepare_removal(packages).await? else {
+            return Ok(());
+        };
+        crate::core::security::SecurityPolicy::load_default()?;
+        self.replay_removal_plan(plan, comment.map(str::to_owned))
+            .await
     }
 
     /// Only fixed transaction modes and validated package selectors cross elevation.
@@ -2851,8 +3172,7 @@ impl DnfPackageManager {
     async fn execute_reviewed_transaction(&self, args: &[String]) -> Result<()> {
         let (prepare_options, replay_options): (&[&str], &'static [&'static str]) =
             match Self::admission_request(args)? {
-                DnfAdmission::Install => (&[], &[]),
-                DnfAdmission::Upgrade { cached: false } => {
+                DnfAdmission::Install | DnfAdmission::Upgrade { cached: false } => {
                     (&[REQUIRE_ALL_REPOSITORIES], &[REQUIRE_ALL_REPOSITORIES])
                 }
                 DnfAdmission::Upgrade { cached: true } => (
@@ -2874,7 +3194,7 @@ impl DnfPackageManager {
             .args(prepare_options)
             .args(args)
             .arg(format!("--store={}", directory.path().display()));
-        let Some((directory, bytes)) =
+        let Some((mut directory, bytes)) =
             Self::owned_stored_transaction(command, directory, std::time::Duration::from_mins(30))
                 .await
                 .context("Could not prepare a stored DNF5 installation transaction")?
@@ -2882,29 +3202,40 @@ impl DnfPackageManager {
             crate::cli::modern_ui::print_info("DNF reported no package changes");
             return Ok(());
         };
-        let inventory = Self::proposed_inventory(&bytes)?;
+        let (inventory, reason_change_only) = Self::parse_proposed_transaction(&bytes)?;
         if inventory.is_empty() {
-            return Ok(());
-        }
-        let (directory, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let digest = Self::stored_tree_digest(directory.path())?;
-            Ok((directory, digest))
-        })
-        .await??;
-        let context = serde_json::to_string(&("omg-native-dnf-stored-v1", args, &digest))?;
-        let gaps = vec!["Fedora advisory matches are possible findings. Vendor fixed versions do not establish introduced ranges or branch applicability. CVE and disclosed zero-day coverage remains unknown. https://dnf5.readthedocs.io/en/stable/commands/advisory.8.html".into()];
-        let source = PlannedDnfAdvisories;
-        crate::core::security::package_review::review_async(&inventory, &context, &gaps, &source)
+            anyhow::ensure!(
+                reason_change_only,
+                "DNF produced a stored install or upgrade transaction without any installation targets"
+            );
+        } else {
+            let (directory_back, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let digest = Self::stored_tree_digest(directory.path())?;
+                Ok((directory, digest))
+            })
+            .await??;
+            directory = directory_back;
+            let context = serde_json::to_string(&("omg-native-dnf-stored-v1", args, &digest))?;
+            let gaps = vec!["Fedora advisory matches are possible findings. Vendor fixed versions do not establish introduced ranges or branch applicability. CVE and disclosed zero-day coverage remains unknown. https://dnf5.readthedocs.io/en/stable/commands/advisory.8.html".into()];
+            let source = PlannedDnfAdvisories;
+            // `review_async` already runs post-consent `verify_async(&source)`.
+            // Re-hashing the local stored tree immediately afterward binds the
+            // reviewed digest to the on-disk replay inputs without a 3rd lookup.
+            let _review = crate::core::security::package_review::review_async(
+                &inventory, &context, &gaps, &source,
+            )
             .await?;
-        let (directory, checked) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let digest = Self::stored_tree_digest(directory.path())?;
-            Ok((directory, digest))
-        })
-        .await??;
-        anyhow::ensure!(
-            checked == digest,
-            "DNF stored artifacts or repository evidence changed after review"
-        );
+            let (directory_back, checked) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let digest = Self::stored_tree_digest(directory.path())?;
+                Ok((directory, digest))
+            })
+            .await??;
+            directory = directory_back;
+            anyhow::ensure!(
+                checked == digest,
+                "DNF stored artifacts or repository evidence changed after review"
+            );
+        }
         let comment = args
             .first()
             .filter(|value| value.starts_with("--comment=omg-"))
@@ -2941,7 +3272,14 @@ impl DnfPackageManager {
         .await?
     }
 
+    #[cfg(test)]
     fn proposed_inventory(bytes: &[u8]) -> Result<Vec<super::types::SecurityPackage>> {
+        Self::parse_proposed_transaction(bytes).map(|(inventory, _)| inventory)
+    }
+
+    fn parse_proposed_transaction(
+        bytes: &[u8],
+    ) -> Result<(Vec<super::types::SecurityPackage>, bool)> {
         let transaction: StoredRemovalTransaction = serde_json::from_slice(bytes)
             .context("Invalid DNF5 stored installation transaction")?;
         anyhow::ensure!(
@@ -2954,23 +3292,31 @@ impl DnfPackageManager {
         );
         let mut inventory = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut has_reason_change = false;
+        let mut has_other_non_install = false;
         for package in transaction.rpms {
             anyhow::ensure!(
                 seen.insert((package.nevra.clone(), package.action.clone())),
                 "Duplicate DNF stored transaction operation"
             );
             match package.action.as_str() {
-                "Remove" | "Replaced" => continue,
+                "Remove" | "Replaced" => {
+                    has_other_non_install = true;
+                    continue;
+                }
+                "Reason Change" => {
+                    super::dnf_advisory::package_identity(&package.nevra)?;
+                    has_reason_change = true;
+                    continue;
+                }
                 "Install" | "Upgrade" | "Downgrade" | "Reinstall" => {}
                 _ => anyhow::bail!("Unsupported DNF stored action: {}", package.action),
             }
-            let (name, architecture) = super::dnf_advisory::package_identity(&package.nevra)?;
+            let (name, evr, architecture) = super::dnf_advisory::split_nevra(&package.nevra)?;
             inventory.push(super::types::SecurityPackage {
                 origin: super::types::SecurityOrigin::DistributionPackage,
                 name: name.into(),
-                version: package.nevra
-                    [name.len() + 1..package.nevra.len() - architecture.len() - 1]
-                    .into(),
+                version: evr.into(),
                 advisory_source: None,
                 architecture: Some(architecture.into()),
                 description: String::new(),
@@ -2984,7 +3330,9 @@ impl DnfPackageManager {
                 &right.architecture,
             ))
         });
-        Ok(inventory)
+        let reason_change_only =
+            inventory.is_empty() && has_reason_change && !has_other_non_install;
+        Ok((inventory, reason_change_only))
     }
 
     fn stored_tree_digest(root: &Path) -> Result<String> {
@@ -3026,14 +3374,25 @@ impl DnfPackageManager {
                 files.insert(path.strip_prefix(root)?.to_owned(), (path, metadata.len()));
             }
         }
+        let mut buffer = vec![0u8; 64 * 1024];
         for (relative, (path, length)) in files {
             let encoded = serde_json::to_vec(&relative)?;
             hash.update((encoded.len() as u64).to_be_bytes());
             hash.update(encoded);
             hash.update(length.to_be_bytes());
-            let mut file = std::fs::File::open(path)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+            }
+            let mut file = options.open(&path)?;
+            anyhow::ensure!(
+                file.metadata()?.is_file(),
+                "DNF stored tree contains a nonregular file"
+            );
             let mut read = 0u64;
-            let mut buffer = vec![0u8; 64 * 1024];
             loop {
                 let length = file.read(&mut buffer)?;
                 if length == 0 {
@@ -3259,12 +3618,10 @@ impl DnfPackageManager {
             replaces.sort_unstable();
             replaces.dedup();
             let key = (candidate.name, candidate.architecture);
-            // Native list output is sorted by NEVRA. Keep the newest
-            // candidate for each architecture and the first tied mirror.
-            if candidates
-                .get(&key)
-                .is_some_and(|prior| prior.new_version == candidate.version)
-            {
+            // Keep the first mirror on an RPM tie, regardless of spelling.
+            if candidates.get(&key).is_some_and(|prior| {
+                !rpm::evr::compare_pair(&candidate.version, &prior.new_version).is_gt()
+            }) {
                 continue;
             }
             candidates.insert(
@@ -3342,13 +3699,9 @@ impl DnfPackageManager {
                 .get(candidate.name.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let mut compatible = same_name.iter().filter(|package| {
-                let installed_arch = package.architecture.as_str();
-                installed_arch == arch
-                    || ((installed_arch == "noarch" || arch == "noarch")
-                        && !matches!(installed_arch, "src" | "nosrc")
-                        && !matches!(arch, "src" | "nosrc"))
-            });
+            let mut compatible = same_name
+                .iter()
+                .filter(|package| compatible_rpm_architectures(&package.architecture, arch));
             let mut old = compatible.next().with_context(|| {
                 format!(
                     "DNF upgrade {}.{arch} has no matching installed package",
@@ -3358,20 +3711,21 @@ impl DnfPackageManager {
             // When noarch crosses architectures, use the newest compatible
             // installed EVR, the same version DNF compares against.
             for package in compatible {
-                if package.version != old.version
-                    && Self::compare_native_evrs(vec![(
-                        old.version.clone(),
-                        package.version.clone(),
-                    )])
-                    .await?[0]
-                        < 0
+                if rpm::compare_update_versions(&package.version, &old.version)
+                    .await?
+                    .is_gt()
                 {
                     old = package;
                 }
             }
             anyhow::ensure!(
-                old.version != candidate.version,
-                "DNF upgrade has an unchanged version"
+                rpm::compare_update_versions(&candidate.version, &old.version)
+                    .await?
+                    .is_gt(),
+                "DNF upgrade {}.{arch} {} is not newer than installed {}",
+                candidate.name,
+                candidate.version,
+                old.version
             );
             updates.push(UpdateInfo {
                 architecture: Some(candidate.architecture.clone()),
@@ -3532,8 +3886,10 @@ impl DnfPackageManager {
 
     fn run_dnf(&self, args: &[&str]) -> Result<()> {
         if args
-            .first()
-            .is_some_and(|arg| matches!(*arg, "install" | "upgrade"))
+            .iter()
+            .copied()
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(|arg| matches!(arg, "install" | "upgrade"))
         {
             crate::core::security::policy::require_native_plan_support("DNF")?;
         }
@@ -3543,22 +3899,30 @@ impl DnfPackageManager {
         crate::core::security::audit::record_operation("dnf", &targets, "attempt")?;
         cmd.args(args);
         let status = Self::run_native_command(cmd, args == ["clean", "packages"]);
-        crate::core::security::audit::record_operation(
+        let succeeded = status.as_ref().is_ok_and(std::process::ExitStatus::success);
+        if succeeded {
+            self.invalidate_installed_cache();
+        }
+        let audit_result = crate::core::security::audit::record_operation(
             "dnf",
             &targets,
-            if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
-                "succeeded"
-            } else {
-                "failed"
-            },
-        )?;
+            if succeeded { "succeeded" } else { "failed" },
+        );
 
-        let status = status?;
-        if status.success() {
-            self.invalidate_installed_cache();
-            Ok(())
-        } else {
-            anyhow::bail!("dnf command failed with status {status}")
+        let command_result = match status {
+            Ok(exit) if exit.success() => Ok(()),
+            Ok(exit) => Err(anyhow::anyhow!("dnf command failed with status {exit}")),
+            Err(err) => Err(err.into()),
+        };
+        match (command_result, audit_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(cmd_err), Ok(())) => Err(cmd_err),
+            (Ok(()), Err(audit_err)) => {
+                Err(audit_err.context("dnf command succeeded, but audit persistence failed"))
+            }
+            (Err(cmd_err), Err(audit_err)) => Err(anyhow::anyhow!(
+                "{cmd_err:#}; audit persistence also failed: {audit_err:#}"
+            )),
         }
     }
 
@@ -3590,7 +3954,10 @@ impl DnfPackageManager {
     ) -> std::io::Result<std::process::ExitStatus> {
         let mut child = command.stderr(std::process::Stdio::piped()).spawn()?;
         let stdout = child.stdout.take();
-        let stderr = child.stderr.take().expect("DNF stderr is piped");
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("DNF child process stderr was not piped"))?;
         #[cfg(unix)]
         let forward = {
             use nix::sys::signal::{SigSet, Signal};
@@ -3738,8 +4105,7 @@ impl PackageManager for DnfPackageManager {
         use super::InstalledCatalogObservation as _;
         Box::pin(async move {
             for _ in 0..3 {
-                let (paths, config) =
-                    tokio::task::spawn_blocking(Self::search_repository_paths).await??;
+                let (paths, config) = Self::search_repository_paths().await?;
                 let repos = Self::search_repository_metadata(false).await?;
                 let admitted: Vec<_> = repos
                     .iter()
@@ -3872,26 +4238,17 @@ impl PackageManager for DnfPackageManager {
                     &installed,
                     InstalledAdvisoryMatch::ArchitectureChange,
                 )
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!("Could not associate supplemental Fedora advisories: {error:#}");
-                    BTreeMap::new()
-                });
-                let mut after = self.security_inventory().await?;
+                .await?;
                 let mut before = installed;
-                let identity = |package: &super::types::SecurityPackage| {
-                    (
-                        package.name.clone(),
-                        package.version.clone(),
-                        package.architecture.clone(),
-                    )
-                };
-                before.sort_by_key(identity);
-                after.sort_by_key(identity);
-                anyhow::ensure!(
-                    before == after,
-                    "Installed packages changed during native security audit"
-                );
+                let compare_identity =
+                    |a: &super::types::SecurityPackage, b: &super::types::SecurityPackage| {
+                        (&a.name, &a.version, &a.architecture).cmp(&(
+                            &b.name,
+                            &b.version,
+                            &b.architecture,
+                        ))
+                    };
+                before.sort_by(compare_identity);
                 let mut result = super::dnf_advisory::audit_result(rows)?;
                 result.coverage = super::dnf_advisory::installed_coverage(&before, &affected);
                 for (_, findings) in &mut result.vulnerabilities {
@@ -3911,6 +4268,27 @@ impl PackageManager for DnfPackageManager {
                     supplemental,
                     &possible,
                 )?;
+                crate::core::security::vulnerability::enrich_native_findings(
+                    result
+                        .vulnerabilities
+                        .iter_mut()
+                        .flat_map(|(_, findings)| findings),
+                )
+                .await;
+                // The supplemental CVE lookup can take long enough for another
+                // RPM transaction to finish. Verify the inventory after it returns.
+                let mut after = self.security_inventory().await?;
+                after.sort_by(compare_identity);
+                anyhow::ensure!(
+                    before == after,
+                    "Installed packages changed during native security audit"
+                );
+                result.high_severity = result
+                    .vulnerabilities
+                    .iter()
+                    .flat_map(|(_, findings)| findings)
+                    .filter(|f| f.meets_minimum(crate::core::security::scan::MinimumSeverity::High))
+                    .count();
                 Ok(result)
             }
             .await
@@ -4059,13 +4437,7 @@ impl PackageManager for DnfPackageManager {
             if let Some(pkg) =
                 Self::select_installed_build(&package, matches, InstalledPackage::full_nevra)?
             {
-                return Ok(Some(Package {
-                    name: pkg.identity(),
-                    version: parse_version_or_zero(&format!("{}-{}", pkg.version, pkg.release)),
-                    description: pkg.summary,
-                    source: PackageSource::Official,
-                    installed: true,
-                }));
+                return Ok(Some(pkg.as_package()));
             }
 
             Self::available_info(&package).await
@@ -4606,19 +4978,20 @@ mod tests {
             let mut observed = RpmDatabaseObservation::read(&path).expect("SQLite observation");
             database.execute("CREATE TABLE ObservationNoise (revision INTEGER)", [])?;
             database.execute("INSERT INTO ObservationNoise VALUES (1)", [])?;
-            let current_generation: i64 =
-                observed
+            let (current_generation, observed_version) = {
+                let state = observed.state.lock().unwrap();
+                let current: i64 = state
                     .connection
-                    .lock()
-                    .unwrap()
                     .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+                (current, state.data_version)
+            };
             assert_ne!(
-                current_generation, observed.data_version,
+                current_generation, observed_version,
                 "the content-preserving write must exercise generation invalidation in {mode}"
             );
             // Isolate the generation signal, as with the existing equal-stat
             // commit regression. The installed inventory did not change.
-            observed.identity = RpmDatabaseIdentity::read(&path).expect("current identity");
+            observed.identity = RpmDatabaseIdentity::read(&path)?.expect("current identity");
             assert!(
                 observed.is_current(&path),
                 "unchanged package bytes in {mode}"
@@ -4654,10 +5027,20 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            observed.identity = RpmDatabaseIdentity::read(&path).expect("current identity");
+            observed.identity = RpmDatabaseIdentity::read(&path)?.expect("current identity");
             assert!(!observed.is_current(&path), "must reject changed {change}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn planned_rpm_advisories_allow_noarch_transitions_but_keep_multilib_separate() {
+        assert!(compatible_rpm_architectures("x86_64", "noarch"));
+        assert!(compatible_rpm_architectures("noarch", "x86_64"));
+        assert!(compatible_rpm_architectures("i686", "i686"));
+        assert!(!compatible_rpm_architectures("i686", "x86_64"));
+        assert!(!compatible_rpm_architectures("noarch", "src"));
+        assert!(!compatible_rpm_architectures("nosrc", "noarch"));
     }
 
     #[tokio::test]
@@ -4916,6 +5299,10 @@ mod tests {
             "    old.pkg.i686 1-1\n",
             "    old.pkg.i686 1-1 <unknown>\n",
             "new.pkg.x86_64 2-10 tied\n",
+            "    other.pkg.noarch 1-1 <unknown>\n",
+            "new.pkg.x86_64 0:2-010 equivalent\n",
+            "    other.pkg.noarch 1-1 <unknown>\n",
+            "new.pkg.x86_64 2-9 older\n",
             "    other.pkg.noarch 1-1 <unknown>\n",
         );
         let candidates = DnfPackageManager::parse_replacement_listing(output.as_bytes())?;
@@ -5192,6 +5579,22 @@ mod tests {
         assert_eq!(updates[0].repo, "updates");
         assert_eq!(updates[1].old_version, "1-1");
         assert_eq!(updates[1].new_version, "2-1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_matching_rejects_equivalent_and_older_rpm_versions() -> Result<()> {
+        let installed =
+            DnfPackageManager::parse_versioned_packages(b"lib\tx86_64\t1:2-1\t@System\n")?;
+        for version in ["1:02-01", "1:2~rc-1", "99-1"] {
+            let row = format!("lib\tx86_64\t{version}\tupdates\n");
+            let candidates = DnfPackageManager::parse_versioned_packages(row.as_bytes())?;
+            assert!(
+                DnfPackageManager::match_updates(&installed, &candidates)
+                    .await
+                    .is_err()
+            );
+        }
         Ok(())
     }
 
@@ -6699,10 +7102,12 @@ mod tests {
 
     #[test]
     fn string_arrays_require_every_declared_terminator() {
-        for kind in [8, 9] {
-            let valid = strict_header(&[(1004, kind, 0, 2)], b"first\0second\0");
+        // RPMTAG_REQUIRENAME (1049) is STRING_ARRAY (8); RPMTAG_SUMMARY (1004)
+        // is I18NSTRING (9) per librpm rpmtag.h.
+        for (tag, kind) in [(1049, 8), (rpm_tags::SUMMARY, 9)] {
+            let valid = strict_header(&[(tag, kind, 0, 2)], b"first\0second\0");
             assert!(DnfPackageManager::parse_rpm_header(&valid).is_ok());
-            let missing = strict_header(&[(1004, kind, 0, 2)], b"first\0second");
+            let missing = strict_header(&[(tag, kind, 0, 2)], b"first\0second");
             assert!(DnfPackageManager::parse_rpm_header(&missing).is_err());
             let mut outside = missing;
             outside.push(0);
@@ -6729,7 +7134,13 @@ mod tests {
         assert!(result.is_ok());
 
         let tags = result.unwrap();
-        assert_eq!(tags, HashMap::from([(1000, b"test".as_slice())]));
+        assert_eq!(
+            tags,
+            IdentityTags {
+                name: Some(b"test".as_slice()),
+                ..IdentityTags::default()
+            }
+        );
     }
 
     fn strict_header(entries: &[(u32, u32, i32, u32)], data: &[u8]) -> Vec<u8> {
@@ -6924,7 +7335,7 @@ mod tests {
                 .as_mut()
                 .expect("cached inventory")
                 .observation
-                .identity = RpmDatabaseIdentity::read(&rpm_db_path).expect("database identity");
+                .identity = RpmDatabaseIdentity::read(&rpm_db_path)?.expect("database identity");
             assert!(
                 !manager.is_installed("publicsuffix-list-dafsa").await?,
                 "{journal_mode}"
@@ -7019,7 +7430,7 @@ mod tests {
         let directory = write_packages_db(&[blob.as_slice()]);
         let rpm_db_path = directory.path().join("rpmdb.sqlite");
         let manager = manager_for_database(&rpm_db_path);
-        let mut observed = RpmDatabaseObservation::read(&rpm_db_path);
+        let mut observed = RpmDatabaseObservation::read(&rpm_db_path).ok();
         let packages = DnfPackageManager::read_rpm_sqlite(&rpm_db_path)?;
         let database = Connection::open(&rpm_db_path)?;
         database.execute("DELETE FROM Packages", [])?;
@@ -7027,7 +7438,7 @@ mod tests {
         // Even if metadata fails to reveal a commit between the inventory read
         // and publication, the original observer must reject the old inventory.
         observed.as_mut().expect("database observer").identity =
-            RpmDatabaseIdentity::read(&rpm_db_path).expect("database identity");
+            RpmDatabaseIdentity::read(&rpm_db_path)?.expect("database identity");
         let packages = Arc::new(packages);
         manager.publish_installed_packages(Some(&rpm_db_path), Arc::clone(&packages), observed);
         assert!(manager.cached_installed_packages(&rpm_db_path).is_none());
@@ -7072,7 +7483,7 @@ mod tests {
         let directory = write_packages_db(&[]);
         let rpm_db_path = directory.path().join("rpmdb.sqlite");
         let manager = manager_for_database(&rpm_db_path);
-        let identity = RpmDatabaseObservation::read(&rpm_db_path);
+        let identity = RpmDatabaseObservation::read(&rpm_db_path).ok();
         let packages: Vec<_> = ["x86_64", "i686"]
             .into_iter()
             .map(|architecture| InstalledPackage {
@@ -7158,7 +7569,7 @@ mod tests {
         let directory = write_packages_db(&[]);
         let rpm_db_path = directory.path().join("rpmdb.sqlite");
         let manager = manager_for_database(&rpm_db_path);
-        let identity = RpmDatabaseObservation::read(&rpm_db_path);
+        let identity = RpmDatabaseObservation::read(&rpm_db_path).ok();
         manager.publish_installed_packages(
             Some(&rpm_db_path),
             Arc::new(vec![InstalledPackage {
@@ -7424,10 +7835,402 @@ mod tests {
             assert!(message.contains(needle), "missing {needle:?} in: {message}");
         }
     }
-}
-#[test]
-fn ordinary_rpm_inventory_preserves_epoch() {
-    let package =
-        DnfPackageManager::parse_rpm_qa_line("example\t1.0\t1.fc44\t2\tx86_64\tsummary").unwrap();
-    assert_eq!(package.version, "2:1.0");
+
+    fn rpm_package_header(
+        name: &str,
+        epoch: Option<u32>,
+        version: &str,
+        release: &str,
+        arch: &str,
+        summary: &str,
+    ) -> Vec<u8> {
+        let mut entries = Vec::new();
+        let mut data = Vec::new();
+        for (tag, value) in [
+            (rpm_tags::NAME, name),
+            (rpm_tags::VERSION, version),
+            (rpm_tags::RELEASE, release),
+            (rpm_tags::SUMMARY, summary),
+            (rpm_tags::ARCH, arch),
+        ] {
+            entries.push((tag, 6, i32::try_from(data.len()).unwrap(), 1));
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+        if let Some(epoch) = epoch {
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            entries.push((rpm_tags::EPOCH, 4, i32::try_from(data.len()).unwrap(), 1));
+            data.extend_from_slice(&epoch.to_be_bytes());
+        }
+        strict_header(&entries, &data)
+    }
+
+    #[test]
+    fn coherent_sqlite_snapshot_preserves_repeated_nevra_multilib_install_only_and_epochs()
+    -> Result<()> {
+        let fixtures = [
+            // Multilib pair with non-zero epoch
+            (
+                "glibc",
+                Some(1),
+                "2.41",
+                "1.fc44",
+                "x86_64",
+                "GNU C library",
+            ),
+            ("glibc", Some(1), "2.41", "1.fc44", "i686", "GNU C library"),
+            // Install-only parallel kernel builds (epoch 0 / absent)
+            (
+                "kernel-core",
+                None,
+                "6.14.1",
+                "300.fc44",
+                "x86_64",
+                "Linux kernel",
+            ),
+            (
+                "kernel-core",
+                Some(0),
+                "6.14.2",
+                "300.fc44",
+                "x86_64",
+                "Linux kernel",
+            ),
+            // Repeated NEVRA entries (distinct hnum rows, identical NEVRA)
+            (
+                "dup-tool",
+                Some(2),
+                "1.0.0",
+                "1.fc44",
+                "noarch",
+                "Duplicate NEVRA",
+            ),
+            (
+                "dup-tool",
+                Some(2),
+                "1.0.0",
+                "1.fc44",
+                "noarch",
+                "Duplicate NEVRA",
+            ),
+        ];
+        let blobs: Vec<Vec<u8>> = fixtures
+            .iter()
+            .map(|&(name, epoch, version, release, arch, summary)| {
+                rpm_package_header(name, epoch, version, release, arch, summary)
+            })
+            .collect();
+        let blob_refs: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+        let dir = write_packages_db(&blob_refs);
+        let db_path = dir.path().join("rpmdb.sqlite");
+
+        // Single-transaction read produces both inventory and a matching observation.
+        let (sqlite_pkgs, observation) = RpmDatabaseObservation::read_with_packages(&db_path)?;
+        let observation = observation.context("coherent SQLite observation must be captured")?;
+        assert!(observation.is_current(&db_path));
+
+        // Compare against rpm -qa line parsing for exact parity.
+        let qa_pkgs: Vec<InstalledPackage> = fixtures
+            .iter()
+            .map(|&(name, epoch, version, release, arch, summary)| {
+                let epoch_num = epoch.unwrap_or(0);
+                DnfPackageManager::parse_rpm_qa_line(&format!(
+                    "{name}\t{version}\t{release}\t{epoch_num}\t{arch}\t{summary}"
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        assert_eq!(
+            sqlite_pkgs.len(),
+            6,
+            "repeated NEVRA and install-only rows must not be collapsed"
+        );
+        let project = |pkgs: &[InstalledPackage]| -> Vec<(String, String, String, String)> {
+            pkgs.iter()
+                .map(|p| (p.identity(), p.evr(), p.nevra(), p.full_nevra()))
+                .collect()
+        };
+        assert_eq!(project(&sqlite_pkgs), project(&qa_pkgs));
+
+        assert_eq!(
+            project(&sqlite_pkgs),
+            vec![
+                (
+                    "glibc.x86_64".into(),
+                    "1:2.41-1.fc44".into(),
+                    "glibc-1:2.41-1.fc44.x86_64".into(),
+                    "glibc-1:2.41-1.fc44.x86_64".into(),
+                ),
+                (
+                    "glibc.i686".into(),
+                    "1:2.41-1.fc44".into(),
+                    "glibc-1:2.41-1.fc44.i686".into(),
+                    "glibc-1:2.41-1.fc44.i686".into(),
+                ),
+                (
+                    "kernel-core.x86_64".into(),
+                    "6.14.1-300.fc44".into(),
+                    "kernel-core-6.14.1-300.fc44.x86_64".into(),
+                    "kernel-core-0:6.14.1-300.fc44.x86_64".into(),
+                ),
+                (
+                    "kernel-core.x86_64".into(),
+                    "6.14.2-300.fc44".into(),
+                    "kernel-core-6.14.2-300.fc44.x86_64".into(),
+                    "kernel-core-0:6.14.2-300.fc44.x86_64".into(),
+                ),
+                (
+                    "dup-tool.noarch".into(),
+                    "2:1.0.0-1.fc44".into(),
+                    "dup-tool-2:1.0.0-1.fc44.noarch".into(),
+                    "dup-tool-2:1.0.0-1.fc44.noarch".into(),
+                ),
+                (
+                    "dup-tool.noarch".into(),
+                    "2:1.0.0-1.fc44".into(),
+                    "dup-tool-2:1.0.0-1.fc44.noarch".into(),
+                    "dup-tool-2:1.0.0-1.fc44.noarch".into(),
+                ),
+            ]
+        );
+
+        // Mutating the SQLite database invalidates the coherent observation.
+        let writer = Connection::open(&db_path)?;
+        let extra = rpm_package_header("extra", None, "1.0", "1.fc44", "noarch", "Extra");
+        writer.execute("INSERT INTO Packages (blob) VALUES (?1)", [extra])?;
+        drop(writer);
+        assert!(
+            !observation.is_current(&db_path),
+            "observation must invalidate immediately after a SQLite commit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_rpm_inventory_preserves_epoch() {
+        let package =
+            DnfPackageManager::parse_rpm_qa_line("example\t1.0\t1.fc44\t2\tx86_64\tsummary")
+                .unwrap();
+        assert_eq!(package.version, "2:1.0");
+    }
+
+    #[test]
+    fn proposed_transaction_handles_reason_change_consistently() -> Result<()> {
+        let mixed = br#"{"version":"1.0","rpms":[
+            {"nevra":"app-2:1.0-1.fc44.x86_64","action":"Upgrade"},
+            {"nevra":"dep-0:1.2-1.fc44.noarch","action":"Reason Change"}]}"#;
+        let (inventory, reason_change_only) = DnfPackageManager::parse_proposed_transaction(mixed)?;
+        assert!(!reason_change_only);
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].name, "app");
+        assert_eq!(DnfPackageManager::proposed_inventory(mixed)?, inventory);
+
+        let reason_only = br#"{"version":"1.0","rpms":[
+            {"nevra":"dep-0:1.2-1.fc44.noarch","action":"Reason Change"}]}"#;
+        let (inventory, reason_change_only) =
+            DnfPackageManager::parse_proposed_transaction(reason_only)?;
+        assert!(inventory.is_empty());
+        assert!(reason_change_only);
+
+        let remove_only = br#"{"version":"1.0","rpms":[
+            {"nevra":"dep-0:1.2-1.fc44.noarch","action":"Remove"}]}"#;
+        let (inventory, reason_change_only) =
+            DnfPackageManager::parse_proposed_transaction(remove_only)?;
+        assert!(inventory.is_empty());
+        assert!(!reason_change_only);
+
+        let malformed_reason = br#"{"version":"1.0","rpms":[
+            {"nevra":"broken","action":"Reason Change"}]}"#;
+        assert!(DnfPackageManager::parse_proposed_transaction(malformed_reason).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_changes_ignores_reason_change_and_rejects_invalid_epoch() -> Result<()> {
+        let packages: Vec<NativeTransactionPackage> = serde_json::from_str(
+            r#"[
+                {"nevra":"dep-0:1.2-1.fc44.noarch","action":"Reason Change"},
+                {"nevra":"app-1:2.0-1.fc44.x86_64","action":"Install"}
+            ]"#,
+        )?;
+        let changes = DnfPackageManager::native_changes(&packages)?;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].name, "app");
+        assert_eq!(changes[0].new_version.as_deref(), Some("1:2.0-1.fc44"));
+
+        let bad_epoch = NativeTransactionPackage {
+            nevra: "app-bad:2.0-1.fc44.x86_64".to_owned(),
+            action: "Install".to_owned(),
+        };
+        assert!(DnfPackageManager::native_changes(&[bad_epoch]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selector_validation_rejects_group_specs_and_paths_symmetrically() {
+        for rejected in [
+            "@development-tools",
+            "@group",
+            "pkg@1",
+            "dir/pkg",
+            "pkg/sub",
+            "@group-1:1.0-1.fc44.noarch",
+        ] {
+            assert!(
+                DnfPackageManager::validate_query_selector(rejected).is_err(),
+                "validate_query_selector accepted {rejected:?}"
+            );
+            assert!(
+                DnfPackageManager::validate_package_selectors(&[rejected.to_owned()]).is_err(),
+                "validate_package_selectors accepted {rejected:?}"
+            );
+            assert!(
+                DnfPackageManager::validate_install_selectors(&[rejected.to_owned()]).is_err(),
+                "validate_install_selectors accepted {rejected:?}"
+            );
+            assert!(
+                DnfPackageManager::validate_admission_args(&[
+                    "remove".to_owned(),
+                    "-y".to_owned(),
+                    rejected.to_owned(),
+                ])
+                .is_err(),
+                "validate_admission_args(remove) accepted {rejected:?}"
+            );
+            assert!(
+                DnfPackageManager::validate_admission_args(&[
+                    "install".to_owned(),
+                    "-y".to_owned(),
+                    rejected.to_owned(),
+                ])
+                .is_err(),
+                "validate_admission_args(install) accepted {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rpm_header_rejects_checked_mul_overflow() {
+        // INT64 (type 5) with count = u32::MAX overflows on 32-bit and exceeds
+        // payload on 64-bit; checked_mul must reject cleanly without saturating.
+        let blob = strict_header(&[(2000, 5, 0, u32::MAX)], b"01234567");
+        assert!(DnfPackageManager::parse_rpm_header(&blob).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn advisory_cache_lock_enforces_private_dir_rejects_symlinks_and_serializes_access()
+    -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let root = tempfile::tempdir()?;
+        let cache = root.path().join("dnf-security");
+        let lock = DnfPackageManager::lock_advisory_cache(&cache)?;
+        let meta = cache.symlink_metadata()?;
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(cache.join(".lock"))?;
+        assert!(
+            matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "advisory cache lock must hold an exclusive flock"
+        );
+        drop(lock);
+        second.try_lock()?;
+        drop(second);
+
+        // Overly permissive directory mode is tightened to 0o700.
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755))?;
+        let _lock = DnfPackageManager::lock_advisory_cache(&cache)?;
+        assert_eq!(cache.symlink_metadata()?.mode() & 0o777, 0o700);
+
+        // Symlink cache directory is rejected.
+        let link = root.path().join("symlink-cache");
+        symlink(&cache, &link)?;
+        assert!(DnfPackageManager::lock_advisory_cache(&link).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn supplemental_lookup_output_allows_missing_libdnf5_and_fails_closed_on_integrity_errors() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let output = |code, stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        let missing = output(
+            DnfPackageManager::MISSING_LIBDNF5_EXIT_CODE,
+            b"",
+            b"Install python3-libdnf5 for supplemental Fedora advisory lookups.\n",
+        );
+        assert!(
+            DnfPackageManager::parse_supplemental_lookup_output(&missing)
+                .expect("missing python3-libdnf5 degrades gracefully")
+                .is_empty()
+        );
+        for failing in [
+            output(
+                1,
+                b"",
+                b"RuntimeError: Enabled repositories differ from the refreshed DNF scope\n",
+            ),
+            output(
+                1,
+                b"",
+                b"RuntimeError: Supplemental advisory rows exceed their bound\n",
+            ),
+            output(0, b"not-json", b""),
+            output(0, b"{}", b""),
+        ] {
+            assert!(
+                DnfPackageManager::parse_supplemental_lookup_output(&failing).is_err(),
+                "integrity failure must fail closed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn capture_query_with_stdin_pipes_large_payload_and_handles_early_exit() -> Result<()> {
+        let payload = vec![b'x'; 256 * 1024];
+        let mut echo = tokio::process::Command::new("/bin/sh");
+        echo.args(["-c", "cat"]);
+        let echoed = DnfPackageManager::capture_query_with_stdin(
+            "DNF",
+            echo,
+            Some(&payload),
+            std::time::Duration::from_secs(5),
+            None,
+            false,
+        )
+        .await?;
+        assert!(echoed.status.success());
+        assert_eq!(echoed.stdout.len(), payload.len());
+
+        let mut early_exit = tokio::process::Command::new("/bin/sh");
+        early_exit.args(["-c", "printf 'missing libdnf5\\n' >&2; exit 75"]);
+        let exited = DnfPackageManager::capture_query_with_stdin(
+            "DNF",
+            early_exit,
+            Some(&payload),
+            std::time::Duration::from_secs(5),
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(
+            exited.status.code(),
+            Some(DnfPackageManager::MISSING_LIBDNF5_EXIT_CODE)
+        );
+        assert!(DnfPackageManager::parse_supplemental_lookup_output(&exited)?.is_empty());
+        Ok(())
+    }
 }

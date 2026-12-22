@@ -2,10 +2,13 @@ import { expect, mock, test } from 'bun:test';
 import type * as Workers from '@cloudflare/workers-types/index.ts';
 
 declare const ReadableStream: typeof Workers.ReadableStream;
+
 declare const Response: typeof Workers.Response;
 
 type File = { absolutePath: string; type: 'file' | 'symlink' | 'directory'; size: number };
+
 type Listing = { success: true; count: number; files: File[] };
+
 type Ctx = {
   id: { toString(): string };
   storage: {
@@ -16,20 +19,26 @@ type Ctx = {
   waitUntil(p: Promise<unknown>): void;
   blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
 };
+
 type Env = {
-  BACKUP_BUCKET: { get(key: string): Promise<{ text(): Promise<string> } | null>; put(key: string, body: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown> };
+  BACKUP_BUCKET: { get(key: string): Promise<{ text(): Promise<string> } | null>; put(key: string, body: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<void> };
   CI_WORKFLOW: { get(owner: string): Promise<{ id: string; status(): Promise<{ status: string }> }> };
   listFiles(path: string): Promise<Listing>;
   readFile(path: string): Promise<Workers.ReadableStream<Uint8Array>>;
 };
 
 const report = new TextEncoder().encode('<bad & bytes');
+
 const id = `cl-123-1-${'a'.repeat(40)}`;
+
 const metadataKey = 'omg:runner-metadata';
+
 const teardownKey = 'omg:runner-teardown';
 
 function file(absolutePath: string, size = 0, type: 'file' | 'symlink' | 'directory' = 'file'): File { return { absolutePath, size, type }; }
+
 function listing(...files: File[]): Listing { return { success: true, count: files.length, files }; }
+
 function stream(bytes: Uint8Array): Workers.ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } });
 }
@@ -41,14 +50,20 @@ class Storage {
   private started?: () => void;
   hold(key: string) {
     let release = () => {};
+
     const promise = new Promise<void>((resolve) => { release = resolve; });
     this.gate = { key, release, promise };
+
     return () => { this.gate = undefined; release(); };
   }
   startedPut() { return new Promise<void>((resolve) => { this.started = resolve; }); }
-  async get<T>(key: string) { return this.values.get(key) as T | undefined; }
+  async get<T>(key: string) {
+    // SAFETY: Fixture callers pair each storage key with the same type on put and get.
+    return this.values.get(key) as T | undefined;
+  }
   async put<T>(key: string, value: T) {
     if (this.gate?.key === key) { this.started?.(); await this.gate.promise; }
+
     this.values.set(key, value);
   }
   async setAlarm(at: number) { this.alarms.push(at); }
@@ -60,30 +75,42 @@ class Context implements Ctx {
   private waits: Promise<unknown>[] = [];
   private gate: Promise<unknown> = Promise.resolve();
   waitUntil(p: Promise<unknown>) { this.waits.push(p.then(() => undefined, () => undefined)); }
-  blockConcurrencyWhile<T>(fn: () => Promise<T>) { const r = fn(); this.gate = r.then(() => undefined, () => undefined); return r; }
+  blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+    const r = fn();
+    this.gate = r.then(() => undefined, () => undefined);
+
+    return r;
+  }
   async settle() { await this.gate; await Promise.allSettled(this.waits); }
 }
 
 class Bucket {
   async get(key: string) {
     const stored = this.writes.findLast((write) => write.key === key);
+
     return stored ? { text: async () => new TextDecoder().decode(stored.content) } : null;
   }
   readonly writes: { key: string; content: Uint8Array; contentType?: string }[] = [];
   async put(key: string, body: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }) {
     this.writes.push({ key, content: new Uint8Array(await new Response(body).arrayBuffer()), contentType: options?.httpMetadata?.contentType });
-    return {};
   }
 }
+
 class Workflow {
   status = 'complete';
   beforeStatus?: () => Promise<void>;
   readonly lookups: string[] = [];
   async get(owner: string) {
     this.lookups.push(owner);
-    return { id: owner, status: async () => { await this.beforeStatus?.(); return { status: this.status }; } };
+
+    return { id: owner, status: async () => {
+      await this.beforeStatus?.();
+
+      return { status: this.status };
+    } };
   }
 }
+
 class EnvFixture implements Env {
   readonly bucket = new Bucket();
   readonly workflow = new Workflow();
@@ -101,26 +128,53 @@ class Fake {
   constructor(protected ctx: Ctx, protected env: Env) {}
   protected beforeStart() {}
   configure(...a: unknown[]) { return Promise.resolve(a); }
-  exec(...a: unknown[]) { this.beforeStart(); this.execs.push(a); return Promise.resolve({ exitCode: 0 }); }
-  execWithSessionToken(...a: unknown[]) { this.beforeStart(); this.execs.push(a); return Promise.resolve({ exitCode: 0 }); }
+  exec(...a: unknown[]) {
+    this.beforeStart();
+    this.execs.push(a);
+
+    return Promise.resolve({ exitCode: 0 });
+  }
+  execWithSessionToken(...a: unknown[]) {
+    this.beforeStart();
+    this.execs.push(a);
+
+    return Promise.resolve({ exitCode: 0 });
+  }
   restoreBackup(...a: unknown[]) { return Promise.resolve(a); }
   createBackup(...a: unknown[]) { return Promise.resolve(a); }
-  startProcess(...a: unknown[]) { this.beforeStart(); this.starts.push(a); return Promise.resolve({ exitCode: 0 }); }
+  startProcess(...a: unknown[]) {
+    this.beforeStart();
+    this.starts.push(a);
+
+    return Promise.resolve({ exitCode: 0 });
+  }
   streamProcessLogs(...a: unknown[]) { return Promise.resolve(a); }
   readFileStream(...a: unknown[]) { return Promise.resolve(a); }
   listFiles(path: string) { return this.env.listFiles(path); }
   onStop(...a: unknown[]) { return Promise.resolve(a); }
   onActivityExpired() { return Promise.resolve(); }
-  alarm(...a: unknown[]) { this.delegated.push(a); return Promise.resolve(); }
-  destroy() { this.destroys.push(Date.now()); return Promise.resolve(); }
+  alarm(...a: unknown[]) {
+    this.delegated.push(a);
+
+    return Promise.resolve();
+  }
+  destroy() {
+    this.destroys.push(Date.now());
+
+    return Promise.resolve();
+  }
   readFile(path: string) { return this.env.readFile(path).then((content) => ({ content })); }
 }
 
 mock.module('@cloudflare/ci/worker', () => ({ CiSandbox: Fake }));
+
 const { CiSandbox } = await import('../src/sandbox');
+
 type Harness = InstanceType<typeof CiSandbox> & { starts: unknown[][]; execs: unknown[][]; destroys: number[]; delegated: unknown[][] };
+
 const make = (ctx: Context, env: EnvFixture): Harness => Reflect.construct(CiSandbox, [ctx, env]);
-const alarm = (s: Harness): Promise<void> => Reflect.apply(s.alarm, s, []);
+
+const alarm = (s: Harness): Promise<void> => s.alarm({ isRetry: false, retryCount: 0, scheduledTime: Date.now() });
 
 test('pending metadata write cannot start during destroy', async () => {
   const ctx = new Context(); const env = new EnvFixture(); const s = make(ctx, env); await ctx.settle();
@@ -172,7 +226,14 @@ test('active owner delegates without fencing', async () => {
 test('Rust report fallback retains before destroy', async () => {
   const ctx = new Context(); const env = new EnvFixture(); const s = make(ctx, env); await ctx.settle();
   const run = `${id}-ta-${'b'.repeat(16)}`;
-  env.listFiles = async (path) => path === '/tmp' ? listing(file('/tmp/omg-ci-unit-evidence', 0, 'directory'), file('/tmp/ci-step.out'), file('/tmp/ci-step.err')) : path === '/tmp/omg-ci-unit-evidence' ? listing(file('/tmp/omg-ci-unit-evidence/report.xml', report.length)) : listing();
+  env.listFiles = async (path) => {
+    if (path === '/tmp') return listing(file('/tmp/omg-ci-unit-evidence', 0, 'directory'), file('/tmp/ci-step.out'), file('/tmp/ci-step.err'));
+
+    if (path === '/tmp/omg-ci-unit-evidence') return listing(file('/tmp/omg-ci-unit-evidence/report.xml', report.length));
+
+    return listing();
+  };
+
   env.readFile = async (path) => stream(path.endsWith('report.xml') ? report : new Uint8Array());
   await s.startProcess('true', { env: { OMG_CI_LEAF_STEP: 'rust-portable-tests', OMG_DIAGNOSTIC_RUN_ID: run } });
   expect(ctx.storage.values.get(metadataKey)).toEqual({ reportRunId: run, leafStep: 'rust-portable-tests', diagnosticRunId: run });
@@ -196,8 +257,10 @@ test('owner lookup failure reschedules cleanup without fencing or destroying', a
     const ctx = new Context(); const env = new EnvFixture(); const s = make(ctx, env); await ctx.settle();
     const owner = `${id}-ta-${'b'.repeat(16)}`;
     await ctx.storage.put(metadataKey, { diagnosticRunId: owner, leafStep: 'script-contracts' });
+
     if (mode === 'lookup') env.workflow.get = async () => { throw new Error('private provider detail'); };
     else env.workflow.beforeStatus = async () => { throw new Error('private provider detail'); };
+
     await alarm(s);
     expect(s.destroys).toEqual([]);
     expect(s.delegated).toEqual([]);

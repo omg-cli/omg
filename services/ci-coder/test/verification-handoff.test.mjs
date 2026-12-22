@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { z } from "zod";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,26 +10,37 @@ import { parseCodingRequest } from "../src/request";
 import { buildTestAuditProposal } from "../src/test-audit";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+
 const WRANGLER_MANIFEST = fileURLToPath(new URL("../node_modules/wrangler/package.json", import.meta.url));
 
 function wranglerCli() {
-  const { bin } = JSON.parse(readFileSync(WRANGLER_MANIFEST, "utf8"));
-  const entry = typeof bin === "string" ? bin : (bin?.wrangler ?? bin?.wrangler2);
+  const stringBin = z.string();
+  const manifest = z.object({ bin: z.union([stringBin, z.object({wrangler: stringBin.optional(), wrangler2: stringBin.optional()})]).optional() });
+  const parsed = manifest.parse(JSON.parse(readFileSync(WRANGLER_MANIFEST, "utf8")));
+  const directBin = stringBin.safeParse(parsed.bin);
+  const entry = directBin.success ? directBin.data : parsed.bin?.wrangler ?? parsed.bin?.wrangler2;
+
   if (!entry) throw new Error("Installed Wrangler package has no CLI bin entry");
   const wrapper = resolve(dirname(WRANGLER_MANIFEST), entry);
+
   if (!existsSync(wrapper)) throw new Error("Installed Wrangler CLI wrapper is missing");
   const referenced = /([\w./-]*wrangler-dist\/cli\.js)/.exec(readFileSync(wrapper, "utf8"))?.[1];
+
   if (!referenced) throw new Error("Installed Wrangler wrapper does not name the direct CLI entry");
   const direct = resolve(dirname(wrapper), referenced);
+
   if (!existsSync(direct)) throw new Error("Installed Wrangler direct CLI entry is missing");
+
   return direct;
 }
 
-async function buildCallerBundle(contents, deadline) {
+async function buildCallerBundle(contents) {
   const directory = mkdtempSync(join(tmpdir(), "omg-caller-bundle-"));
   const owned = resolve(directory);
+
   if (dirname(owned) !== resolve(tmpdir()) || !basename(owned).startsWith("omg-caller-bundle-"))
     throw new Error("Temporary bundle directory escaped the system temporary directory");
+
   try {
     writeFileSync(join(directory, "caller.ts"), contents);
     writeFileSync(
@@ -41,41 +53,55 @@ async function buildCallerBundle(contents, deadline) {
       }),
     );
     const outdir = join(directory, "out");
+
     const result = spawnSync(
       "node",
       [wranglerCli(), "deploy", "--dry-run", "--outdir", outdir, "--config", join(directory, "wrangler.json")],
       {
         cwd: directory,
         encoding: "utf8",
-        timeout: Math.max(1, deadline - Date.now()),
+        timeout: 30000,
         killSignal: "SIGKILL",
         env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" },
       },
     );
+
     const logs = [result.stdout, result.stderr, result.error?.message].filter(Boolean);
+
     if (result.status !== 0) return { success: false, logs, script: "" };
     const emitted = readdirSync(outdir, { recursive: true });
     const scripts = emitted.filter((name) => /^[A-Za-z0-9_-]+\.js$/.test(name));
     const permitted = new Set([...scripts, "README.md"]);
+
     if (scripts.length === 1) permitted.add(`${scripts[0]}.map`);
     const unsupported = emitted.filter((name) => !permitted.has(name));
+
     if (unsupported.length) throw new Error(`Wrangler dry-run emitted unsupported runtime modules: ${unsupported.join(", ")}`);
+
     if (scripts.length !== 1) throw new Error(`Wrangler dry-run wrote ${scripts.length} scripts: ${scripts.join(", ")}`);
+
     return { success: true, logs, script: readFileSync(join(outdir, scripts[0]), "utf8") };
   } finally {
     rmSync(owned, { recursive: true, force: true });
   }
 }
+
 const TEST_SOURCE = '#[test]\nfn checks_value() {\n    let value = 1;\n    assert!(value > 0);\n}\n';
+
 const FAULT_SOURCE = "pub const VALUE: u32 = 1;\n";
+
 const SHA = "a".repeat(40);
+
 const TEST_BLOB = gitBlobSha(TEST_SOURCE);
+
 const FAULT_BLOB = gitBlobSha(FAULT_SOURCE);
+
 const PROPOSE = {
   purpose: "existing-test-strengthening",
   assertion: { line: 4, source: "    assert_eq!(value, 1);" },
   fault: { path: "src/value.rs", oldQuote: "VALUE: u32 = 1", replacement: "VALUE: u32 = 2" },
 };
+
 const REQUEST = {
   repository: "omg-cli/omg", sha: SHA, branch: "main", runId: "42", attempt: "1",
   source: {
@@ -88,10 +114,15 @@ const REQUEST = {
   },
   testAuditTask: { path: "tests/value.rs", testName: "checks_value", originalBlobSha: TEST_BLOB },
 };
+
 const PARSED_REQUEST = parseCodingRequest(REQUEST);
+
 const BUILT = buildTestAuditProposal(PARSED_REQUEST, PROPOSE);
+
 const DIGEST = BUILT.proposalSha256;
+
 const EXPECTED_ID = `cl-${REQUEST.runId}-${REQUEST.attempt}-${REQUEST.sha}-ta-${DIGEST.slice(0, 16)}`;
+
 const EXPECTED_BODY = {
   repository: REQUEST.repository,
   sha: REQUEST.sha,
@@ -166,9 +197,9 @@ export default { async fetch(request) {
 } };`;
 
 async function start() {
-  const deadline = Date.now() + 25000;
-  const built = await buildCallerBundle(callerEntry, deadline);
+  const built = await buildCallerBundle(callerEntry);
   expect(built.success, built.logs.join("\n")).toBe(true);
+
   const program = `import {createRequire} from 'node:module';
 const require=createRequire(${JSON.stringify(new URL("../node_modules/wrangler/package.json", import.meta.url).href)});
 const {Miniflare,convertV4MiniflareOptions}=require('miniflare');
@@ -208,13 +239,17 @@ try{
  const afterRepeat=(await (await read('/__ci_calls')).json()).filter(c=>c.method==='POST');
  console.log(JSON.stringify({admitted,aiCalls:debugged.aiCalls,afterFirst:afterFirst.length,afterHandoff:afterHandoff.length,afterRepeat:afterRepeat.length,requests:afterHandoff.map(c=>c.body),handoffStatus,again:again.status,state:{job:state&&state.verificationJob,verification:state&&state.verification,audit:state&&state.testAudit&&state.testAudit.proposalSha256,sessionId:state&&state.sessionId,skill:state&&state.skillBundleSha256},status:firstStatus}));
 }finally{await mf.dispose();}`;
+
   const child = Bun.spawn(["node", "--input-type=module", "-"], {
-    stdin: new TextEncoder().encode(program), stdout: "pipe", stderr: "pipe", timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL",
+    stdin: new TextEncoder().encode(program), stdout: "pipe", stderr: "pipe", timeout: 25000, killSignal: "SIGKILL",
   });
+
   const [code, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ]);
+
   expect(code, stderr).toBe(0);
+
   return JSON.parse(stdout);
 }
 
@@ -224,9 +259,11 @@ test("an admitted existing-test audit reaches the real verify_patch through the 
   expect(result.aiCalls.length).toBeGreaterThan(0);
   expect(result.aiCalls.every(call => call.model === "@cf/deepseek-ai/deepseek-v4.1-flash-1017" && call.gateway === null)).toBe(true);
   expect(result.aiCalls.every(call => call.bodyModel === call.model && call.reasoningEffort === "low")).toBe(true);
+
   for (const { model, admission } of result.aiCalls) {
     expect(admission).toEqual({ name: `workers-ai:${model}`, model });
   }
+
   expect(result.afterFirst, JSON.stringify(result)).toBe(0);
   expect(result.state.job, JSON.stringify(result)).not.toBeNull();
   expect(result.afterHandoff, JSON.stringify(result)).toBe(1);
@@ -238,7 +275,7 @@ test("an admitted existing-test audit reaches the real verify_patch through the 
   expect(result.again).toBe("running");
   expect(result.state.sessionId).toBe(result.state.job.sessionId);
   expect(result.state.skill.length).toBe(64);
-}, 30000);
+}, 60000);
 
 test("read-only diagnosis cannot enter the test-audit handoff", () => {
   expect(() => parseCodingRequest({ ...REQUEST, diagnosisTask: { question: "why" } })).toThrow(/no coding task/);

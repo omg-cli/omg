@@ -30,7 +30,7 @@ flowchart LR
     Backends --> OS[Package databases and registries]
 ```
 
-Simple `omg search` and `omg info` use a direct backend path. Other queries use `omgd` when it is running and the same direct backends when it is not. Prompt counters (`omg ec`, `omg tc`, `omg oc`, `omg uc`) read the 32-byte `omg.status` file beside the daemon socket when that file is fresh. Otherwise they ask the daemon, then the package backend. Reading the snapshot does not start a daemon.
+Prompt counters (`omg ec`, `omg tc`, `omg oc`, `omg uc`) read the 32-byte `omg.status` file beside the daemon socket when that file is fresh. Otherwise they ask the daemon, then the package backend. Reading the snapshot does not start a daemon.
 
 ## Binaries
 
@@ -47,30 +47,7 @@ The daemon keeps package indexes and status caches warm. It refreshes status eve
 
 ## Search
 
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant C as omg
-    participant B as Package backend
-    participant D as omgd
-    U->>C: omg search ripgrep
-    alt simple search
-        C->>B: Direct query
-        B-->>C: Matches
-    else daemon path
-        C->>D: Search over the Unix socket
-        alt cache hit
-            D-->>C: Cached result
-        else cache miss
-            D->>B: Native index and remote sources
-            B-->>D: Matches
-            D-->>C: Ranked result
-        end
-    end
-    C-->>U: Formatted output
-```
-
-On Arch, official and AUR searches run concurrently unless `--no-aur` is set. Debian and Ubuntu use APT. Fedora uses DNF and RPM. macOS uses Homebrew. See [package search](./package-search.md).
+The CLI can ask `omgd` for official package matches, including for a simple query. On a cache miss, the daemon searches its in-memory index. The CLI owns the separate Arch AUR lookup. See the [search implementation](../src/cli/packages/search.rs), [daemon handlers](../src/daemon/handlers.rs) and [package search guide](./package-search.md).
 
 ## Runtime switch
 
@@ -108,11 +85,7 @@ Search indexes are rebuilt from native package databases. They are not durable a
 
 ## IPC
 
-- Transport is a Unix domain socket.
-- Frames are length-delimited.
-- Payloads use bitcode, with a version prefix on every frame.
-
-Requests include search, package info, status, security audit, explicit packages, and health checks. See [IPC](./ipc.md).
+For socket diagnostics, message framing, and supported requests, see the [IPC guide](./ipc.md).
 
 ## Security boundaries
 
@@ -128,12 +101,11 @@ Every five minutes the daemon probes installed runtime versions, refreshes vulne
 
 Fedora status reads current package counts from RPM and DNF. The daemon can reuse advisory coverage while the RPM inventory matches the scanned inventory. `omg status --fast` queries only the installed and explicitly installed counts on Fedora.
 
-On SIGINT or SIGTERM the daemon finishes active client requests, stops workers, stops accepting connections, removes the socket, and exits. Restart it with `omg daemon`. Derived caches fill again as requests arrive.
+On SIGINT or SIGTERM the daemon stops accepting connections and gives workers and active requests 30 seconds to finish. If that deadline expires, it cancels the remaining tasks and reports a shutdown error. Blocking work can outlive the deadline. Restart the daemon with `omg daemon`.
 
 ## Related pages
 
 - [Daemon](./daemon.md)
-- [IPC](./ipc.md)
 - [Cache](./cache.md)
 - [Package search](./package-search.md)
 - [Runtimes](./runtimes.md)

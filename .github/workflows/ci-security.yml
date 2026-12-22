@@ -48,9 +48,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
-            mapfile -t targets < <(
-              git diff --name-only --diff-filter=d "$PR_BASE_SHA"...HEAD -- .github/workflows .github/actions
-            )
+            # A failed diff must fail the audit, even when it produces no paths.
+            paths="$(mktemp)"
+            trap 'rm -f -- "$paths"' EXIT
+            git diff --name-only -z --diff-filter=d "$PR_BASE_SHA"...HEAD -- .github/workflows .github/actions > "$paths"
+            mapfile -d '' -t targets < "$paths"
             if [[ "${#targets[@]}" -eq 0 ]]; then
               echo "No modified workflow/action files to audit."
               exit 0

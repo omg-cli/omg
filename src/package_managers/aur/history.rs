@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::Instant;
 
@@ -31,6 +32,40 @@ struct HistoryLimits {
     show_bytes: u64,
     total_show_bytes: u64,
     git: GitLimits,
+}
+
+async fn read_cat_file_header_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    header: &mut String,
+    deadline: Instant,
+    sha: &str,
+    base: &str,
+) -> Result<usize> {
+    tokio::time::timeout_at(deadline, reader.read_line(header))
+        .await
+        .map_err(|_| anyhow::anyhow!("AUR history metadata read exceeded the duration limit"))?
+        .with_context(|| format!("Failed to read .SRCINFO header at commit {sha} of '{base}'"))
+}
+
+fn parse_cat_file_header<'a>(
+    header: &'a str,
+    sha: &str,
+    base: &str,
+) -> Result<Option<(&'a str, u64)>> {
+    let trimmed = header.trim_end_matches(['\r', '\n']);
+    if trimmed.ends_with(" missing") {
+        return Ok(None);
+    }
+    let mut parts = trimmed.split_ascii_whitespace();
+    let _oid = parts.next();
+    let obj_type = parts
+        .next()
+        .with_context(|| format!("Unexpected git cat-file header at commit {sha} of '{base}'"))?;
+    let size: u64 = parts
+        .next()
+        .and_then(|raw| raw.parse().ok())
+        .with_context(|| format!("Invalid git cat-file object size at commit {sha} of '{base}'"))?;
+    Ok(Some((obj_type, size)))
 }
 
 fn git_command() -> Command {
@@ -129,6 +164,35 @@ async fn checkout_version_with_limits(
         std::str::from_utf8(&log.stdout).context("AUR history contains invalid commit IDs")?;
     let mut total_show_bytes = 0u64;
     let mut matched_sha = None;
+
+    // Stream all .SRCINFO lookups through a single `git cat-file --batch`
+    // process instead of spawning up to 10,000 `git show` subprocesses.
+    let mut cat_file_cmd = git_command();
+    cat_file_cmd
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(directory)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut cat_file = cat_file_cmd
+        .spawn()
+        .context("Failed to start git cat-file for AUR history search")?;
+    let mut cat_stdin = cat_file
+        .stdin
+        .take()
+        .context("Failed to open stdin for git cat-file")?;
+    let mut cat_stdout = BufReader::new(
+        cat_file
+            .stdout
+            .take()
+            .context("Failed to open stdout for git cat-file")?,
+    );
+    let mut header = String::new();
+    let mut blob_buf = Vec::new();
+
     for (index, sha) in shas.lines().enumerate() {
         anyhow::ensure!(
             matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -143,38 +207,57 @@ async fn checkout_version_with_limits(
             .total_show_bytes
             .checked_sub(total_show_bytes)
             .context("AUR history cumulative metadata size overflowed")?;
-        let mut show = git_command();
-        show.arg("-C")
-            .arg(directory)
-            .args(["show", &format!("{sha}:.SRCINFO")]);
-        let show = run_bounded_git(
-            &mut show,
-            directory,
-            GitLimits { stdout_bytes: limits.show_bytes.min(remaining), ..limits.git },
-            deadline,
-        )
+
+        let query = format!("{sha}:.SRCINFO\n");
+        tokio::time::timeout_at(deadline, async {
+            cat_stdin.write_all(query.as_bytes()).await?;
+            cat_stdin.flush().await
+        })
         .await
-        .with_context(|| {
-            format!(
-                "Failed to read .SRCINFO from history within the {}-byte per-file and {}-byte cumulative metadata budgets; restore a cached archive or inspect the repository manually",
-                limits.show_bytes, limits.total_show_bytes
-            )
-        })?;
+        .map_err(|_| anyhow::anyhow!("AUR history metadata read exceeded the duration limit"))?
+        .with_context(|| format!("Failed to query .SRCINFO at commit {sha} of '{base}'"))?;
+
+        header.clear();
+        let read_len =
+            read_cat_file_header_line(&mut cat_stdout, &mut header, deadline, sha, base).await?;
+        anyhow::ensure!(
+            read_len > 0,
+            "Failed to read .SRCINFO at commit {sha} of '{base}': git cat-file exited unexpectedly"
+        );
+        let Some((obj_type, size)) = parse_cat_file_header(&header, sha, base)? else {
+            continue;
+        };
+        if size > limits.show_bytes || size > remaining {
+            anyhow::bail!(
+                "Failed to read .SRCINFO from history within the {}-byte per-file and {}-byte cumulative metadata budgets: stdout exceeded its captured-output limit; restore a cached archive or inspect the repository manually",
+                limits.show_bytes,
+                limits.total_show_bytes
+            );
+        }
         total_show_bytes = total_show_bytes
-            .checked_add(
-                u64::try_from(show.stdout.len())
-                    .context("AUR history metadata length overflowed")?,
-            )
+            .checked_add(size)
             .context("AUR history cumulative metadata size overflowed")?;
-        if !show.status.success() {
+        let payload_len =
+            usize::try_from(size).context("AUR history metadata length overflowed")?;
+        let read_total = payload_len
+            .checked_add(1)
+            .context("AUR history metadata frame length overflowed")?;
+        blob_buf.resize(read_total, 0);
+        tokio::time::timeout_at(deadline, cat_stdout.read_exact(&mut blob_buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("AUR history metadata read exceeded the duration limit"))?
+            .with_context(|| format!("Failed to read .SRCINFO body at commit {sha} of '{base}'"))?;
+        if obj_type != "blob" {
             continue;
         }
-        let content = String::from_utf8_lossy(&show.stdout);
+        let content = String::from_utf8_lossy(&blob_buf[..payload_len]);
         if srcinfo_version(&content).as_deref() == Some(version) {
             matched_sha = Some(sha);
             break;
         }
     }
+    drop(cat_stdin);
+    let _ = cat_file.kill().await;
     let sha = matched_sha.with_context(|| historical_version_not_found_message(base, version))?;
 
     let mut checkout = git_command();
@@ -199,7 +282,9 @@ pub(super) fn historical_version_not_found_message(base: &str, version: &str) ->
     )
 }
 
-/// Extract the first recorded version fields without requiring modern .SRCINFO syntax.
+/// Extract pkgbase version fields from `.SRCINFO` per PKGBUILD(5) / `.SRCINFO`
+/// format: stops at the first `pkgname =` package section, rejects empty
+/// `pkgver`/`pkgrel` values, and treats numeric `epoch == 0` as omitted.
 pub(super) fn srcinfo_version(content: &str) -> Option<String> {
     let mut epoch: Option<&str> = None;
     let mut pkgver: Option<&str> = None;
@@ -209,19 +294,25 @@ pub(super) fn srcinfo_version(content: &str) -> Option<String> {
             continue;
         };
         match key.trim() {
+            "pkgname" => break,
             "epoch" if epoch.is_none() => epoch = Some(value.trim()),
             "pkgver" if pkgver.is_none() => pkgver = Some(value.trim()),
             "pkgrel" if pkgrel.is_none() => pkgrel = Some(value.trim()),
             _ => {}
         }
     }
-    let prefix = epoch
-        .filter(|value| !value.is_empty() && *value != "0")
-        .map_or_else(String::new, |value| format!("{value}:"));
-    match (pkgver, pkgrel) {
-        (Some(v), Some(r)) => Some(format!("{prefix}{v}-{r}")),
-        (Some(v), None) => Some(format!("{prefix}{v}")),
-        _ => None,
+    let pkgver = pkgver.filter(|value| !value.is_empty())?;
+    let prefix = match epoch.filter(|value| !value.is_empty()) {
+        None => String::new(),
+        Some(raw) => match raw.parse::<u64>().ok()? {
+            0 => String::new(),
+            numeric => format!("{numeric}:"),
+        },
+    };
+    match pkgrel {
+        Some("") => None,
+        Some(rel) => Some(format!("{prefix}{pkgver}-{rel}")),
+        None => Some(format!("{prefix}{pkgver}")),
     }
 }
 
@@ -719,6 +810,64 @@ mod tests {
             srcinfo_version("epoch = 0\npkgver = 1.0\npkgrel = 1"),
             Some("1.0-1".to_owned())
         );
+        assert_eq!(
+            srcinfo_version("epoch = 00\npkgver = 1.0\npkgrel = 1"),
+            Some("1.0-1".to_owned())
+        );
+        assert_eq!(
+            srcinfo_version("epoch = invalid\npkgver = 1.0\npkgrel = 1"),
+            None
+        );
+        assert_eq!(srcinfo_version("pkgver = \npkgrel = 1"), None);
+        assert_eq!(srcinfo_version("pkgver = 1.0\npkgrel = "), None);
+        assert_eq!(
+            srcinfo_version("pkgbase = example\npkgname = example\npkgver = 9.0\npkgrel = 1"),
+            None
+        );
         assert_eq!(srcinfo_version("pkgname = example"), None);
+    }
+
+    #[tokio::test]
+    async fn cat_file_header_helpers_report_io_and_format_errors() {
+        assert_eq!(
+            parse_cat_file_header("abc missing\n", "abc", "demo").expect("missing header"),
+            None
+        );
+        assert_eq!(
+            parse_cat_file_header("abc blob 42\n", "abc", "demo").expect("valid blob header"),
+            Some(("blob", 42))
+        );
+        let missing_type =
+            parse_cat_file_header("abc\n", "abc", "demo").expect_err("truncated header must fail");
+        assert!(
+            missing_type
+                .to_string()
+                .contains("Unexpected git cat-file header")
+        );
+        let bad_size = parse_cat_file_header("abc blob nope\n", "abc", "demo")
+            .expect_err("non-numeric size must fail");
+        assert!(
+            bad_size
+                .to_string()
+                .contains("Invalid git cat-file object size")
+        );
+
+        let invalid_utf8: &[u8] = &[0xff, b'\n'];
+        let mut reader = BufReader::new(invalid_utf8);
+        let mut line = String::new();
+        let io_err = read_cat_file_header_line(
+            &mut reader,
+            &mut line,
+            Instant::now() + Duration::from_secs(1),
+            "abc",
+            "demo",
+        )
+        .await
+        .expect_err("invalid UTF-8 header must fail");
+        assert!(
+            io_err
+                .to_string()
+                .contains("Failed to read .SRCINFO header")
+        );
     }
 }

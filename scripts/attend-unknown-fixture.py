@@ -27,8 +27,10 @@ def review_answers(output, offset):
             raise ValueError('Fixture may acknowledge only an identified Unknown-only review')
         if prompt[1] is not None:
             answers.append(b'accept ' + prompt[1] + b'\n')
-        else:
+        elif prompt[2] == b'install-unsafe':
             answers.append(prompt[2] + b'\n')
+        else:
+            raise ValueError('Unexpected confirmation phrase for an Unknown-only review')
         start = end
     if answers:
         offset = end

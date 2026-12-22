@@ -2239,6 +2239,43 @@ fn check_owned_contract(
     stdout: &str,
     stderr: &str,
 ) -> Result<(), String> {
+    if raw == "local:team-compliance-enforce" {
+        let compliance_path = project.path().join("compliance.json");
+        if exit == 0 {
+            return Err(
+                "team-compliance-enforce exited 0 without a local evaluation engine".to_string(),
+            );
+        }
+        if !stderr.contains(
+            "Compliance enforcement requested, but no local compliance evaluation engine exists yet; refusing to report success without evaluation",
+        ) {
+            return Err(format!(
+                "team-compliance-enforce did not explain enforcement refusal on stderr: {stderr}"
+            ));
+        }
+        if compliance_path.symlink_metadata().is_ok() {
+            return Err("team-compliance-enforce published unevaluated evidence".to_string());
+        }
+        return Ok(());
+    }
+    if raw == "local:list-available" {
+        if exit != 0 {
+            return Err(format!("list-available exited with {exit}: {stderr}"));
+        }
+        for expected in [
+            "Available runtimes",
+            "Specify a runtime to list remote releases",
+            "omg list node --available",
+            "omg list python --available",
+        ] {
+            if !stdout.contains(expected) {
+                return Err(format!(
+                    "list-available omitted '{expected}' in stdout: {stdout}"
+                ));
+            }
+        }
+        return Ok(());
+    }
     project.create_file("command.stdout.log", stdout);
     project.create_file("command.stderr.log", stderr);
     let owner = include_str!("../scripts/qemu-inventory.sh")
@@ -3468,7 +3505,7 @@ fn behavior_inventory_runs_in_hermetic_state() {
                     if !result.stdout.contains("⚠ Found 1 potential secrets:")
                         || !result.stdout.contains("  ● 1 MEDIUM")
                         || !result.stdout.contains("  [MEDIUM] Password in project/config.txt:1")
-                        || !result.stdout.contains("      pass**********...7429")
+                        || !result.stdout.contains("      ********")
                         || result.stdout.contains("No secrets detected")
                         || result.stdout.contains("outside.txt")
                         || result.stdout.contains("outsideSecret9031")

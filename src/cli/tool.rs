@@ -19,11 +19,13 @@ use crate::runtimes::npm::ManagedNpm;
 use crate::runtimes::npm::install_reviewed_npm;
 
 pub(crate) const ALLOW_NPM_SCRIPTS_ENV: &str = "OMG_TOOL_DANGEROUSLY_ALLOW_ALL_NPM_SCRIPTS";
+#[cfg(test)]
 const ALLOW_PIP_SDISTS_ENV: &str = "OMG_TOOL_ALLOW_PIP_SDISTS";
 const ALLOW_CARGO_UNLOCKED_ENV: &str = "OMG_TOOL_ALLOW_CARGO_UNLOCKED";
 const ALLOW_HOST_ENV: &str = "OMG_TOOL_ALLOW_HOST_ENV";
 pub(crate) const ALLOW_UNVERIFIED_ENV: &str = "OMG_TOOL_ALLOW_UNVERIFIED";
 const ALLOW_GO_CGO_ENV: &str = "OMG_TOOL_ALLOW_GO_CGO";
+#[cfg(test)]
 const ALLOW_GO_TOOLCHAIN_ENV: &str = "OMG_TOOL_ALLOW_GO_TOOLCHAIN_DOWNLOAD";
 
 #[cfg(unix)]
@@ -103,17 +105,11 @@ pub(crate) fn active_security_overrides(manager: &str, package: &str) -> Vec<&'s
     if manager == "npm" && package_is_allowed(ALLOW_NPM_SCRIPTS_ENV, package) {
         active.push(ALLOW_NPM_SCRIPTS_ENV);
     }
-    if manager == "pip" && package_is_allowed(ALLOW_PIP_SDISTS_ENV, package) {
-        active.push(ALLOW_PIP_SDISTS_ENV);
-    }
     if manager == "cargo" && package_is_allowed(ALLOW_CARGO_UNLOCKED_ENV, package) {
         active.push(ALLOW_CARGO_UNLOCKED_ENV);
     }
     if manager == "go" && package_is_allowed(ALLOW_GO_CGO_ENV, package) {
         active.push(ALLOW_GO_CGO_ENV);
-    }
-    if manager == "go" && package_is_allowed(ALLOW_GO_TOOLCHAIN_ENV, package) {
-        active.push(ALLOW_GO_TOOLCHAIN_ENV);
     }
     if host_environment_is_allowed(manager, package) {
         active.push(ALLOW_HOST_ENV);
@@ -134,14 +130,15 @@ pub(crate) fn write_security_receipt(
     let npm_scripts_disabled =
         (manager == "npm").then(|| !package_is_allowed(ALLOW_NPM_SCRIPTS_ENV, package));
     let npm_signatures_verified = (manager == "npm").then_some(!unverified);
-    let pip_binary_only =
-        (manager == "pip").then(|| !package_is_allowed(ALLOW_PIP_SDISTS_ENV, package));
+    // Hardened pip and go installers unconditionally enforce `--only-binary=:all:`
+    // and `GOTOOLCHAIN=local`; report effective installer settings rather than
+    // unhonored env overrides.
+    let pip_binary_only = (manager == "pip").then_some(true);
     let cargo_locked =
         (manager == "cargo").then(|| !package_is_allowed(ALLOW_CARGO_UNLOCKED_ENV, package));
     let go_checksum_database = (manager == "go").then_some(!host_environment);
     let go_cgo_disabled = (manager == "go").then(|| !package_is_allowed(ALLOW_GO_CGO_ENV, package));
-    let go_local_toolchain_only =
-        (manager == "go").then(|| !package_is_allowed(ALLOW_GO_TOOLCHAIN_ENV, package));
+    let go_local_toolchain_only = (manager == "go").then_some(true);
     let executable_hashes = tool_binary_hashes(staging_dir)?;
     let receipt = serde_json::json!({
         "format_version": 1,
@@ -738,6 +735,8 @@ pub fn installed_tool_names() -> Result<Vec<String>> {
     installed_tool_names_in(&tools_dir)
 }
 
+const MANAGED_SOURCES: [&str; 5] = ["cargo", "npm", "pip", "go", "gem"];
+
 fn installed_tool_names_in(tools_dir: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     let mut legacy_registry_paths = std::collections::HashSet::new();
@@ -760,7 +759,7 @@ fn installed_tool_names_in(tools_dir: &Path) -> Result<Vec<String>> {
         }
     }
 
-    for manager in ["cargo", "npm", "pip", "go", "gem"] {
+    for manager in MANAGED_SOURCES {
         let manager_dir = tools_dir.join(manager);
         let entries = match fs::read_dir(&manager_dir) {
             Ok(entries) => entries,
@@ -916,8 +915,18 @@ pub async fn install(name: &str) -> Result<()> {
             install_managed("npm", name, &install_name, &tools_dir, &bin_dir).await
         }
         Source::Pip => install_managed("pip", name, name, &tools_dir, &bin_dir).await,
-        Source::Go => install_managed("go", name, name, &tools_dir, &bin_dir).await,
+        Source::Go => {
+            let install_name = go_storage_key(name)?;
+            install_managed("go", name, &install_name, &tools_dir, &bin_dir).await
+        }
     }
+}
+
+fn go_storage_key(pkg: &str) -> Result<String> {
+    let module = pkg.rsplit_once('@').map_or(pkg, |(path, _)| path);
+    let key = module.replace('/', "__");
+    crate::core::security::validate_package_name(&key)?;
+    Ok(key)
 }
 
 // Admit at most one managed installation per process, including workers whose
@@ -1015,6 +1024,29 @@ async fn install_managed_with_advisories(
     .context("Managed tool installation worker failed")?
 }
 
+struct StagingDirGuard(Option<PathBuf>);
+
+impl StagingDirGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(error) = fs::remove_dir_all(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %path.display(), %error, "Failed to clean up tool staging directory");
+        }
+    }
+}
+
 fn install_managed_blocking(
     manager: &str,
     pkg: &str,
@@ -1026,9 +1058,10 @@ fn install_managed_blocking(
     runtime_security: &crate::runtimes::security::RuntimeSecurity,
 ) -> Result<()> {
     let install_dir = tools_dir.join(manager).join(install_name);
+    let safe_pkg = style::sanitize_terminal_text(pkg);
     for variable in active_security_overrides(manager, pkg) {
         eprintln!(
-            "{} {variable} weakens install security for {manager}:{pkg}",
+            "{} {variable} weakens install security for {manager}:{safe_pkg}",
             style::warning("Security override:")
         );
     }
@@ -1041,8 +1074,9 @@ fn install_managed_blocking(
         unique_install_suffix()
     ));
     fs::create_dir_all(&staging_dir)?;
+    let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
 
-    let pb = style::spinner(&format!("Installing {pkg} via {manager}..."));
+    let pb = style::spinner(&format!("Installing {safe_pkg} via {manager}..."));
 
     // The closure keeps `?`/`bail!` exits inside `outcome` so the staging
     // directory is always cleaned up on failure.
@@ -1100,29 +1134,76 @@ fn install_managed_blocking(
 
     if let Err(error) = outcome {
         pb.finish_and_clear();
-        let _ = fs::remove_dir_all(&staging_dir);
         return Err(error);
     }
     if let Err(error) = validate_tool_binary_containment(&staging_dir) {
         pb.finish_and_clear();
-        let _ = fs::remove_dir_all(&staging_dir);
         return Err(error);
     }
-    if let Err(error) = relocate_venv_entry_points(&staging_dir, &install_dir) {
+    if manager != "pip"
+        && let Err(error) = relocate_venv_entry_points(&staging_dir, &install_dir)
+    {
         pb.finish_and_clear();
-        let _ = fs::remove_dir_all(&staging_dir);
         return Err(error);
     }
-    if let Err(error) = write_security_receipt(&staging_dir, manager, pkg).and_then(|()| {
-        tool_admission
-            .as_ref()
-            .map_or(Ok(()), |admission| admission.verify(&staging_dir))
-    }) {
+    if tool_admission.is_none()
+        && let Err(error) = write_security_receipt(&staging_dir, manager, pkg)
+    {
         pb.finish_and_clear();
-        let _ = fs::remove_dir_all(&staging_dir);
         return Err(error);
     }
 
+    promote_and_activate_managed_tool(
+        tools_dir,
+        manager,
+        install_name,
+        &install_dir,
+        &staging_dir,
+        bin_dir,
+        has_previous_install,
+        &mut staging_guard,
+        &pb,
+        || {
+            // LINKING PHASE
+            // PEP 405: a venv is identified by a pyvenv.cfg marker next to bin/.
+            // Base interpreter files (python, pip, activate) in a venv are environment
+            // plumbing, not the installed tool's entry points, so don't link them into
+            // the shared bin dir where they would shadow system Python/pip.
+            // https://peps.python.org/pep-0405/
+            let is_venv = install_dir.join("pyvenv.cfg").is_file();
+            npm_admission
+                .as_ref()
+                .map_or(Ok(()), |admission| admission.verify(&install_dir))
+                .and_then(|()| {
+                    tool_admission
+                        .as_ref()
+                        .map_or(Ok(()), |admission| admission.verify(&install_dir))
+                })
+                .and_then(|()| {
+                    let linked = link_binaries(&install_dir, bin_dir, is_venv)?;
+                    anyhow::ensure!(
+                        linked > 0 || !matches!(manager, "go" | "cargo"),
+                        "{manager} produced no executable commands for '{install_name}'"
+                    );
+                    Ok(())
+                })
+        },
+    )
+}
+
+#[expect(clippy::too_many_arguments)] // Transaction boundary shares install paths, guard, progress bar, and activation closure
+fn promote_and_activate_managed_tool(
+    tools_dir: &Path,
+    manager: &str,
+    install_name: &str,
+    install_dir: &Path,
+    staging_dir: &Path,
+    bin_dir: &Path,
+    has_previous_install: bool,
+    staging_guard: &mut StagingDirGuard,
+    pb: &indicatif::ProgressBar,
+    activate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // Keep the backup until shared-bin activation also succeeds. Directory
     // promotion and command linking are one logical transaction.
     let mut backup_dir = None;
@@ -1131,62 +1212,42 @@ fn install_managed_blocking(
             ".{install_name}.backup-{}",
             unique_install_suffix()
         ));
-        fs::rename(&install_dir, &backup).with_context(|| {
-            format!("Failed to move previous install of '{install_name}' aside")
-        })?;
-        if let Err(error) = fs::rename(&staging_dir, &install_dir) {
-            let _ = fs::rename(&backup, &install_dir);
-            let _ = fs::remove_dir_all(&staging_dir);
+        if let Err(error) = promote_staged_install_with(
+            install_dir,
+            staging_dir,
+            &backup,
+            install_name,
+            |from, to| fs::rename(from, to),
+        ) {
             pb.finish_and_clear();
-            return Err(error)
-                .with_context(|| format!("Failed to promote staged install of '{install_name}'"));
+            return Err(error);
         }
+        staging_guard.disarm();
         backup_dir = Some(backup);
-    } else if let Err(error) = fs::rename(&staging_dir, &install_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
+    } else if let Err(error) = fs::rename(staging_dir, install_dir) {
         pb.finish_and_clear();
         return Err(error)
             .with_context(|| format!("Failed to promote staged install of '{install_name}'"));
+    } else {
+        staging_guard.disarm();
     }
 
     pb.finish_and_clear();
-    // LINKING PHASE
-    // PEP 405: a venv is identified by a pyvenv.cfg marker next to bin/.
-    // Base interpreter files (python, pip, activate) in a venv are environment
-    // plumbing, not the installed tool's entry points, so don't link them into
-    // the shared bin dir where they would shadow system Python/pip.
-    // https://peps.python.org/pep-0405/
-    let is_venv = install_dir.join("pyvenv.cfg").is_file();
-    let activation = npm_admission
-        .as_ref()
-        .map_or(Ok(()), |admission| admission.verify(&install_dir))
-        .and_then(|()| {
-            tool_admission
-                .as_ref()
-                .map_or(Ok(()), |admission| admission.verify(&install_dir))
-        })
-        .and_then(|()| link_binaries(&install_dir, bin_dir, is_venv));
-    if let Err(error) = activation {
+    if let Err(error) = activate() {
         let failed_dir = tools_dir.join(manager).join(format!(
             ".{install_name}.failed-{}",
             unique_install_suffix()
         ));
-        fs::rename(&install_dir, &failed_dir)
+        fs::rename(install_dir, &failed_dir)
             .context("Managed tool activation failed and rollback could not move it aside")?;
+        let _failed_guard = StagingDirGuard::new(failed_dir);
         if let Some(backup) = &backup_dir {
-            fs::rename(backup, &install_dir).context(
-                "Managed tool activation failed and the previous version could not be restored",
-            )?;
-            cleanup_broken_managed_links(bin_dir, &install_dir)?;
-            let previous_is_venv = install_dir.join("pyvenv.cfg").is_file();
-            let _ = link_binaries(&install_dir, bin_dir, previous_is_venv);
-        } else {
-            cleanup_broken_managed_links(bin_dir, &install_dir)?;
+            return restore_backup_after_activation_failure(backup, install_dir, bin_dir, error);
         }
-        let _ = fs::remove_dir_all(&failed_dir);
-        return Err(error).context("Failed to activate managed tool; previous version restored");
+        cleanup_broken_managed_links(bin_dir, install_dir)?;
+        return Err(error).context("Failed to activate managed tool");
     }
-    cleanup_broken_managed_links(bin_dir, &install_dir)?;
+    cleanup_broken_managed_links(bin_dir, install_dir)?;
     if let Some(backup) = backup_dir
         && let Err(error) = fs::remove_dir_all(&backup)
     {
@@ -1195,6 +1256,56 @@ fn install_managed_blocking(
 
     println!("  {} Installation successful", style::success("✓"));
     Ok(())
+}
+
+fn promote_staged_install_with(
+    install_dir: &Path,
+    staging_dir: &Path,
+    backup: &Path,
+    install_name: &str,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    if let Err(error) = rename(install_dir, backup) {
+        return Err(error)
+            .with_context(|| format!("Failed to move previous install of '{install_name}' aside"));
+    }
+    if let Err(error) = rename(staging_dir, install_dir) {
+        if let Err(rollback_err) = rename(backup, install_dir) {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to promote staged install of '{install_name}' and failed to restore previous version from '{}': {rollback_err}",
+                    backup.display()
+                )
+            });
+        }
+        return Err(error)
+            .with_context(|| format!("Failed to promote staged install of '{install_name}'"));
+    }
+    Ok(())
+}
+
+fn restore_backup_after_activation_failure(
+    backup: &Path,
+    install_dir: &Path,
+    bin_dir: &Path,
+    error: anyhow::Error,
+) -> Result<()> {
+    fs::rename(backup, install_dir).with_context(|| {
+        format!(
+            "Managed tool activation failed and the previous version could not be restored from '{}'",
+            backup.display()
+        )
+    })?;
+    cleanup_broken_managed_links(bin_dir, install_dir)?;
+    let previous_is_venv = install_dir.join("pyvenv.cfg").is_file();
+    if let Err(relink_err) = link_binaries(install_dir, bin_dir, previous_is_venv) {
+        return Err(error).with_context(|| {
+            format!(
+                "Failed to activate managed tool; previous directory restored, but re-linking binaries failed: {relink_err:#}"
+            )
+        });
+    }
+    Err(error).context("Failed to activate managed tool; previous version restored")
 }
 
 /// Whether an existing shared-bin entry may be replaced by a new link.
@@ -1243,7 +1354,7 @@ fn cleanup_broken_managed_links(bin_dir: &Path, install_dir: &Path) -> Result<()
     Ok(())
 }
 
-fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool) -> Result<()> {
+fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool) -> Result<usize> {
     println!("  {} Linking binaries...", style::dim("→"));
 
     // Find binaries in standard locations within the isolated install dir
@@ -1253,6 +1364,7 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
     let canonical_install = fs::canonicalize(install_dir)?;
 
     let mut linked = 0;
+    let mut collided = 0usize;
 
     for dir in search_dirs {
         if !crate::runtimes::common::is_runtime_payload_dir(&dir) {
@@ -1291,14 +1403,16 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
 
                 let dest = bin_dir.join(filename);
 
+                let safe_filename = style::sanitize_terminal_text(&filename.to_string_lossy());
                 // Remove existing link only if it is one of ours
                 if dest.symlink_metadata().is_ok() {
                     if !is_managed_link(&dest, install_dir) {
                         println!(
                             "    {} Refusing to replace existing command {} (not owned by this tool)",
                             style::warning("⚠"),
-                            filename.to_string_lossy()
+                            safe_filename
                         );
+                        collided += 1;
                         continue;
                     }
                     fs::remove_file(&dest)?;
@@ -1311,29 +1425,26 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
                 std::fs::copy(&path, &dest).context("Failed to copy binary")?;
 
                 // If the tool name matches the binary name, or if we requested a specific tool, print it
-                println!(
-                    "    {} Linked {}",
-                    style::success("+"),
-                    filename.to_string_lossy()
-                );
+                println!("    {} Linked {safe_filename}", style::success("+"));
                 linked += 1;
             }
         }
     }
 
-    if linked == 0 {
-        println!("  {} No binaries found to link!", style::warning("⚠"));
-        // Heuristic failed?
-    } else {
-        println!(
-            "  {} {} binaries available in {}",
-            style::success("✓"),
-            linked,
-            style::info(&bin_dir.to_string_lossy())
+    if linked == 0 && collided > 0 {
+        anyhow::bail!(
+            "No binaries could be linked for tool in {} (all command names collided or no executables found)",
+            install_dir.display()
         );
     }
+    println!(
+        "  {} {} binaries available in {}",
+        style::success("✓"),
+        linked,
+        style::info(&style::sanitize_terminal_text(&bin_dir.to_string_lossy()))
+    );
 
-    Ok(())
+    Ok(linked)
 }
 
 pub fn list() -> Result<()> {
@@ -1349,16 +1460,18 @@ pub fn list() -> Result<()> {
         let entry = entry?;
         let path = entry.path();
         if let Ok(target) = fs::read_link(&path) {
+            let safe_name = style::sanitize_terminal_text(
+                &path
+                    .file_name()
+                    .map(|f| f.to_string_lossy())
+                    .unwrap_or_default(),
+            );
+            let safe_target = style::sanitize_terminal_text(&target.to_string_lossy());
             println!(
                 "  {} {} -> {}",
-                style::package(
-                    &path
-                        .file_name()
-                        .map(|f| f.to_string_lossy())
-                        .unwrap_or_default()
-                ),
+                style::package(&safe_name),
                 style::arrow("points to"),
-                style::dim(&target.to_string_lossy())
+                style::dim(&safe_target)
             );
         }
     }
@@ -1366,12 +1479,16 @@ pub fn list() -> Result<()> {
 }
 
 pub async fn remove(name: &str) -> Result<()> {
+    let (tools_dir, bin_dir) = get_dirs();
+    remove_in(name, &tools_dir, &bin_dir).await
+}
+
+async fn remove_in(name: &str, tools_dir: &Path, bin_dir: &Path) -> Result<()> {
     crate::core::security::validate_package_name(name)?;
 
-    let (tools_dir, bin_dir) = get_dirs();
     let mut candidates = Vec::new();
-    if let Some(entry) = find_registry_entry(name) {
-        let (manager, package, _) = entry?;
+    let registry = installed_registry_entry(tools_dir, name)?;
+    if let Some((manager, package, _)) = registry {
         if manager == "pacman" {
             return crate::cli::packages::remove(&[package.to_string()], false, false, false).await;
         }
@@ -1382,7 +1499,7 @@ pub async fn remove(name: &str) -> Result<()> {
         }
     } else {
         candidates.extend(
-            ["cargo", "npm", "pip", "go", "gem"]
+            MANAGED_SOURCES
                 .into_iter()
                 .map(|manager| (manager, tools_dir.join(manager).join(name))),
         );
@@ -1391,27 +1508,39 @@ pub async fn remove(name: &str) -> Result<()> {
         }
     }
 
-    let mut found = false;
-    let mut removed_installs = Vec::new();
-    for (manager, install_path) in candidates {
-        if crate::runtimes::common::is_runtime_payload_dir(&install_path) {
-            println!(
-                "{} Removing {} from {}...",
-                style::header("OMG"),
-                name,
-                manager
-            );
-            fs::remove_dir_all(&install_path)?;
-            removed_installs.push(install_path);
-            found = true;
-        }
+    let existing: Vec<(&str, PathBuf)> = candidates
+        .into_iter()
+        .filter(|(_, install_path)| crate::runtimes::common::is_runtime_payload_dir(install_path))
+        .collect();
+
+    anyhow::ensure!(
+        !existing.is_empty(),
+        "Tool '{name}' not found in managed storage"
+    );
+    if registry.is_none() && existing.len() > 1 {
+        let managers: Vec<&str> = existing.iter().map(|(m, _)| *m).collect();
+        anyhow::bail!(
+            "Ambiguous tool '{name}' found across multiple managers ({}); refusing to delete all",
+            managers.join(", ")
+        );
     }
 
-    anyhow::ensure!(found, "Tool '{name}' not found in managed storage");
+    let safe_name = style::sanitize_terminal_text(name);
+    let mut removed_installs = Vec::new();
+    for (manager, install_path) in existing {
+        println!(
+            "{} Removing {} from {}...",
+            style::header("OMG"),
+            safe_name,
+            manager
+        );
+        fs::remove_dir_all(&install_path)?;
+        removed_installs.push(install_path);
+    }
 
     // Cleanup symlinks (broken links)
     println!("  {} Cleaning symlinks...", style::dim("→"));
-    match fs::read_dir(&bin_dir) {
+    match fs::read_dir(bin_dir) {
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
@@ -1441,9 +1570,12 @@ pub async fn remove(name: &str) -> Result<()> {
                     println!(
                         "    {} Removed link {}",
                         style::error("-"),
-                        path.file_name()
-                            .map(|f| f.to_string_lossy())
-                            .unwrap_or_default()
+                        style::sanitize_terminal_text(
+                            &path
+                                .file_name()
+                                .map(|f| f.to_string_lossy())
+                                .unwrap_or_default()
+                        )
                     );
                 }
             }
@@ -1459,49 +1591,158 @@ pub async fn remove(name: &str) -> Result<()> {
     Ok(())
 }
 
+// Explicit gem installs can share a name with a registry alias. Never turn a
+// local tool update or removal into a system package operation in that case.
+fn installed_registry_entry(tools_dir: &Path, name: &str) -> Result<Option<RegistryEntry>> {
+    let registry = find_registry_entry(name).transpose()?;
+    let mut installed = None;
+    for manager in MANAGED_SOURCES {
+        let directory = tools_dir.join(manager);
+        let current = directory.join(name);
+        let legacy = registry.is_some_and(|(source, package, _)| {
+            source == manager && package != name && directory.join(package).is_dir()
+        });
+        if current.try_exists()? || legacy {
+            anyhow::ensure!(
+                installed.is_none(),
+                "Ambiguous tool '{name}' found across multiple managers"
+            );
+            installed = Some(manager);
+        }
+    }
+    Ok(registry.filter(|(source, _, _)| installed.is_none_or(|manager| manager == *source)))
+}
+
+fn update_source(tools_dir: &Path, name: &str) -> Result<Option<(String, String)>> {
+    if let Some((manager, package, _)) = installed_registry_entry(tools_dir, name)? {
+        return Ok(Some((manager.to_string(), package.to_string())));
+    }
+    for manager in MANAGED_SOURCES {
+        let receipt_path = tools_dir
+            .join(manager)
+            .join(name)
+            .join(".omg-security-receipt.json");
+        let bytes = match fs::read(&receipt_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to read tool receipt for '{name}' at {}",
+                        receipt_path.display()
+                    )
+                });
+            }
+        };
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "Failed to parse tool receipt for '{name}' at {}",
+                receipt_path.display()
+            )
+        })?;
+        let recorded_manager = receipt["manager"]
+            .as_str()
+            .filter(|m| *m == manager)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Tool receipt for '{name}' has mismatched or missing manager field")
+            })?;
+        let recorded_package = receipt["package"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Tool receipt for '{name}' is missing package field"))?;
+        if manager == "gem" {
+            anyhow::ensure!(
+                gem::parse_request(recorded_package)?.0 == name,
+                "Gem receipt for '{name}' has a mismatched package name"
+            );
+        }
+        return Ok(Some((
+            recorded_manager.to_string(),
+            recorded_package.to_string(),
+        )));
+    }
+    Ok(None)
+}
+
 /// Update an installed tool to latest version
 pub async fn update(name: &str) -> Result<()> {
+    let (tools_dir, bin_dir) = get_dirs();
+    update_in_dirs(name, &tools_dir, &bin_dir, run_install_managed).await
+}
+
+async fn run_install_managed(
+    manager: String,
+    pkg: String,
+    tool: String,
+    tools_dir: PathBuf,
+    bin_dir: PathBuf,
+) -> Result<()> {
+    install_managed(&manager, &pkg, &tool, &tools_dir, &bin_dir).await
+}
+
+async fn update_in_dirs<F, Fut>(
+    name: &str,
+    tools_dir: &Path,
+    bin_dir: &Path,
+    installer: F,
+) -> Result<()>
+where
+    F: Fn(String, String, String, PathBuf, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     // SECURITY: Validate tool name (or 'all')
     if name != "all" {
         crate::core::security::validate_package_name(name)?;
     }
 
-    let (tools_dir, bin_dir) = get_dirs();
-
     if name == "all" {
         println!("{} Updating all tools...\n", style::header("OMG Tool"));
-        let installed = installed_tool_names()?;
+        let installed = installed_tool_names_in(tools_dir)?;
         if installed.is_empty() {
             println!("{}", style::dim("No tools installed."));
             return Ok(());
         }
         let mut failed = Vec::new();
         for tool in installed {
+            let safe_tool = style::sanitize_terminal_text(&tool);
             println!(
                 "\n{} Updating {}...",
                 style::dim("→"),
-                style::package(&tool)
+                style::package(&safe_tool)
             );
-            match find_registry_entry(&tool) {
-                Some(Ok((manager, pkg, _))) => {
-                    if let Err(error) =
-                        install_managed(manager, pkg, &tool, &tools_dir, &bin_dir).await
+            match update_source(tools_dir, &tool) {
+                Ok(Some((manager, pkg))) => {
+                    if let Err(error) = installer(
+                        manager,
+                        pkg,
+                        tool.clone(),
+                        tools_dir.to_path_buf(),
+                        bin_dir.to_path_buf(),
+                    )
+                    .await
                     {
                         println!(
                             "  {}",
-                            style::error(&format!("Failed to update {tool}: {error}"))
+                            style::error(&format!(
+                                "Failed to update {safe_tool}: {}",
+                                style::sanitize_terminal_text(&error.to_string())
+                            ))
                         );
                         failed.push(tool);
                     }
                 }
-                Some(Err(error)) => {
-                    println!("  {}", style::error(&format!("{error}")));
-                    failed.push(tool);
-                }
-                None => {
+                Ok(None) => {
                     println!(
                         "  {}",
-                        style::error(&format!("{tool} is not in the tool registry"))
+                        style::error(&format!(
+                            "{safe_tool} is not in the tool registry and has no recorded custom install receipt; automatic upgrade is not supported"
+                        ))
+                    );
+                    failed.push(tool);
+                }
+                Err(error) => {
+                    println!(
+                        "  {}",
+                        style::error(&style::sanitize_terminal_text(&error.to_string()))
                     );
                     failed.push(tool);
                 }
@@ -1521,18 +1762,25 @@ pub async fn update(name: &str) -> Result<()> {
     println!(
         "{} Updating tool '{}'...",
         style::header("OMG Tool"),
-        style::package(name)
+        style::package(&style::sanitize_terminal_text(name))
     );
 
-    // Find the tool in registry or installed
-    match find_registry_entry(name) {
-        Some(resolved) => {
-            let (manager, pkg, _) = resolved?;
-            install_managed(manager, pkg, name, &tools_dir, &bin_dir).await?;
+    match update_source(tools_dir, name)? {
+        Some((manager, pkg)) => {
+            installer(
+                manager,
+                pkg,
+                name.to_string(),
+                tools_dir.to_path_buf(),
+                bin_dir.to_path_buf(),
+            )
+            .await?;
             println!("\n{}", style::success("Update complete!"));
         }
         None => {
-            anyhow::bail!("Tool '{name}' not found in registry. Cannot determine update source.");
+            anyhow::bail!(
+                "Tool '{name}' is not in the registry and has no recorded custom install receipt; automatic upgrade is not supported."
+            );
         }
     }
 
@@ -1549,7 +1797,7 @@ pub fn search(query: &str) -> Result<()> {
     println!(
         "{} Searching for '{}'...\n",
         style::header("OMG Tool"),
-        query
+        style::sanitize_terminal_text(query)
     );
 
     let query_lower = query.to_lowercase();
@@ -1630,6 +1878,46 @@ pub fn registry() -> Result<()> {
 mod tests {
     use self::install_managed_fixture as install_managed;
     use super::*;
+
+    #[test]
+    fn gem_update_never_switches_to_a_system_alias_or_another_gem() -> Result<()> {
+        let tools = tempfile::tempdir()?;
+        let install = tools.path().join("gem/rg");
+        fs::create_dir_all(install.join("bin"))?;
+        let receipt = install.join(".omg-security-receipt.json");
+        assert!(installed_registry_entry(tools.path(), "rg")?.is_none());
+        assert!(update_source(tools.path(), "rg")?.is_none());
+        fs::write(&receipt, r#"{"manager":"gem","package":"rg@1.0"}"#)?;
+        assert_eq!(
+            update_source(tools.path(), "rg")?,
+            Some(("gem".into(), "rg@1.0".into()))
+        );
+        fs::write(&receipt, r#"{"manager":"gem","package":"other@1.0"}"#)?;
+        assert!(update_source(tools.path(), "rg").is_err());
+        fs::create_dir_all(tools.path().join("npm/rg/bin"))?;
+        assert!(installed_registry_entry(tools.path(), "rg").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gem_update_preserves_the_exact_receipt_version() {
+        let tools = tempfile::tempdir().expect("tempdir");
+        let install = tools.path().join("gem/fixture-gem");
+        fs::create_dir_all(install.join("bin")).expect("gem bin");
+        fs::write(
+            install.join(".omg-security-receipt.json"),
+            r#"{"manager":"gem","package":"fixture-gem@1.2.3"}"#,
+        )
+        .expect("write receipt");
+        assert_eq!(
+            installed_tool_names_in(tools.path()).expect("installed names"),
+            ["fixture-gem"]
+        );
+        assert_eq!(
+            update_source(tools.path(), "fixture-gem").expect("update source"),
+            Some(("gem".into(), "fixture-gem@1.2.3".into()))
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -2159,7 +2447,10 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
             return;
         }
         use std::os::unix::fs::PermissionsExt as _;
-        nix::unistd::setsid().expect("disposable fixture owns a session without a terminal");
+        assert!(matches!(
+            nix::unistd::setsid(),
+            Ok(_) | Err(nix::errno::Errno::EPERM)
+        ));
         let temp = tempfile::tempdir().unwrap();
         let managers = temp.path().join("managers");
         let tools = temp.path().join("tools");
@@ -2827,6 +3118,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn package_exceptions_require_an_exact_comma_delimited_match() {
         temp_env::with_var(
             ALLOW_NPM_SCRIPTS_ENV,
@@ -2872,6 +3164,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn host_environment_exception_is_scoped_to_manager_and_package() {
         temp_env::with_var(ALLOW_HOST_ENV, Some("npm:private-cli"), || {
             assert!(host_environment_is_allowed("npm", "private-cli"));
@@ -2881,6 +3174,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn active_overrides_report_only_the_matching_manager_and_package() {
         temp_env::with_vars(
             [
@@ -2896,13 +3190,10 @@ exit 1
                     active_security_overrides("npm", "reviewed"),
                     vec![ALLOW_NPM_SCRIPTS_ENV, ALLOW_HOST_ENV, ALLOW_UNVERIFIED_ENV]
                 );
-                assert_eq!(
-                    active_security_overrides("pip", "reviewed"),
-                    vec![ALLOW_PIP_SDISTS_ENV]
-                );
+                assert!(active_security_overrides("pip", "reviewed").is_empty());
                 assert_eq!(
                     active_security_overrides("go", "reviewed"),
-                    vec![ALLOW_GO_CGO_ENV, ALLOW_GO_TOOLCHAIN_ENV]
+                    vec![ALLOW_GO_CGO_ENV]
                 );
                 assert!(active_security_overrides("npm", "other").is_empty());
             },
@@ -2910,6 +3201,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::serial]
     fn security_receipt_records_effective_policy() {
         let staging = tempfile::tempdir().expect("staging directory");
         fs::create_dir_all(staging.path().join("bin")).expect("bin directory");
@@ -3067,6 +3359,7 @@ exit 1
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::serial]
     fn secured_commands_close_stdin_and_forbid_new_privileges() {
         let staging = tempfile::tempdir().expect("staging directory");
         let assert_restricted = || {
@@ -3460,6 +3753,237 @@ esac
         assert!(
             !scoped_dir.exists(),
             "scoped npm install directory must be deleted"
+        );
+    }
+
+    #[test]
+    fn staging_guard_and_promotion_rollback_cover_error_branches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, b"x").expect("seed file");
+        drop(StagingDirGuard::new(file));
+
+        let install_dir = dir.path().join("install");
+        let staging_dir = dir.path().join("staging");
+        let backup = dir.path().join("backup");
+
+        let err =
+            promote_staged_install_with(&install_dir, &staging_dir, &backup, "demo", |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            })
+            .expect_err("first rename failure");
+        assert!(err.to_string().contains("move previous install"));
+
+        let mut step = 0usize;
+        let err =
+            promote_staged_install_with(&install_dir, &staging_dir, &backup, "demo", |_, _| {
+                step += 1;
+                if step == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("rename failed"))
+                }
+            })
+            .expect_err("promote + rollback failure");
+        assert!(
+            err.to_string()
+                .contains("failed to restore previous version")
+        );
+
+        let mut step = 0usize;
+        let err =
+            promote_staged_install_with(&install_dir, &staging_dir, &backup, "demo", |_, _| {
+                step += 1;
+                if step == 2 {
+                    Err(std::io::Error::other("promote failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("promote failure with rollback ok");
+        assert!(err.to_string().contains("Failed to promote staged install"));
+
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let err = restore_backup_after_activation_failure(
+            &backup,
+            &install_dir,
+            &bin_dir,
+            anyhow::anyhow!("activation"),
+        )
+        .expect_err("missing backup fails restore");
+        assert!(err.to_string().contains("could not be restored"));
+
+        let ok_backup = dir.path().join("ok-backup");
+        fs::create_dir_all(ok_backup.join("bin")).expect("ok backup");
+        let err = restore_backup_after_activation_failure(
+            &ok_backup,
+            &install_dir,
+            &bin_dir,
+            anyhow::anyhow!("activation"),
+        )
+        .expect_err("restore ok returns activation context");
+        assert!(err.to_string().contains("previous version restored"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let colliding_backup = dir.path().join("colliding-backup");
+            let colliding_install = dir.path().join("colliding-install");
+            fs::create_dir_all(colliding_backup.join("bin")).expect("colliding backup");
+            let exe = colliding_backup.join("bin/clash");
+            fs::write(&exe, b"#!/bin/sh\n").expect("exe");
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::write(bin_dir.join("clash"), b"user-owned").expect("user file");
+            let err = restore_backup_after_activation_failure(
+                &colliding_backup,
+                &colliding_install,
+                &bin_dir,
+                anyhow::anyhow!("activation"),
+            )
+            .expect_err("colliding relink fails");
+            assert!(err.to_string().contains("re-linking binaries failed"));
+        }
+
+        let tx_root = tempfile::tempdir().expect("tx root");
+        let tx_tools = tx_root.path().join("tools");
+        let tx_bin = tx_root.path().join("bin");
+        fs::create_dir_all(tx_tools.join("cargo")).expect("cargo dir");
+        fs::create_dir_all(&tx_bin).expect("tx bin");
+        let tx_install = tx_tools.join("cargo/demo");
+        let tx_staging = tx_tools.join("cargo/.demo.staging-1");
+        fs::create_dir_all(&tx_staging).expect("tx staging");
+        let mut guard1 = StagingDirGuard::new(tx_staging.clone());
+        let pb = indicatif::ProgressBar::hidden();
+        let fail_activate = || anyhow::bail!("activation boom");
+        let err = promote_and_activate_managed_tool(
+            &tx_tools,
+            "cargo",
+            "demo",
+            &tx_install,
+            &tx_staging,
+            &tx_bin,
+            true,
+            &mut guard1,
+            &pb,
+            fail_activate,
+        )
+        .expect_err("missing previous install must fail promotion");
+        assert!(err.to_string().contains("move previous install"));
+
+        fs::create_dir_all(tx_install.join("bin")).expect("prev install");
+        let mut guard2 = StagingDirGuard::new(tx_staging.clone());
+        let err = promote_and_activate_managed_tool(
+            &tx_tools,
+            "cargo",
+            "demo",
+            &tx_install,
+            &tx_staging,
+            &tx_bin,
+            true,
+            &mut guard2,
+            &pb,
+            fail_activate,
+        )
+        .expect_err("activation failure with backup must restore previous version");
+        assert!(err.to_string().contains("previous version restored"));
+        assert!(tx_install.is_dir());
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn remove_rejects_ambiguous_tool_and_update_covers_receipt_and_all_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(tools_dir.join("cargo/dup-tool/bin")).expect("cargo dup");
+        fs::create_dir_all(tools_dir.join("npm/dup-tool/bin")).expect("npm dup");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        let err = remove_in("dup-tool", &tools_dir, &bin_dir)
+            .await
+            .expect_err("ambiguous tool must fail");
+        assert!(err.to_string().contains("Ambiguous tool"));
+        fs::create_dir_all(tools_dir.join("cargo/@acme/cli/bin")).expect("cargo scoped");
+        fs::create_dir_all(tools_dir.join("npm/@acme__cli/bin")).expect("npm scoped");
+        let err = remove_in("@acme/cli", &tools_dir, &bin_dir)
+            .await
+            .expect_err("ambiguous scoped tool across cargo and npm must fail");
+        assert!(err.to_string().contains("refusing to delete all"));
+        assert!(update("no-such-tool-wave2").await.is_err());
+        assert!(
+            run_install_managed(
+                "unknown".into(),
+                "demo".into(),
+                "demo".into(),
+                tools_dir.clone(),
+                bin_dir.clone(),
+            )
+            .await
+            .is_err()
+        );
+
+        let receipt_tools = tempfile::tempdir().expect("receipt tools");
+        let rt = receipt_tools.path();
+        assert_eq!(
+            update_source(rt, "rg").expect("registry entry"),
+            Some(("pacman".into(), "ripgrep".into()))
+        );
+
+        fs::create_dir_all(rt.join("cargo/dir-receipt/.omg-security-receipt.json"))
+            .expect("dir receipt");
+        assert!(update_source(rt, "dir-receipt").is_err());
+
+        fs::create_dir_all(rt.join("cargo/bad-json/bin")).expect("bad json dir");
+        fs::write(
+            rt.join("cargo/bad-json/.omg-security-receipt.json"),
+            b"not-json",
+        )
+        .expect("write bad json");
+        assert!(update_source(rt, "bad-json").is_err());
+
+        fs::create_dir_all(rt.join("cargo/bad-mgr/bin")).expect("bad mgr dir");
+        fs::write(
+            rt.join("cargo/bad-mgr/.omg-security-receipt.json"),
+            br#"{"manager":"npm","package":"x"}"#,
+        )
+        .expect("write bad mgr");
+        assert!(update_source(rt, "bad-mgr").is_err());
+
+        fs::create_dir_all(rt.join("cargo/ok-cargo/bin")).expect("ok cargo dir");
+        fs::write(
+            rt.join("cargo/ok-cargo/.omg-security-receipt.json"),
+            br#"{"manager":"cargo","package":"ok-cargo"}"#,
+        )
+        .expect("write ok cargo");
+        assert_eq!(
+            update_source(rt, "ok-cargo").expect("valid cargo receipt"),
+            Some(("cargo".into(), "ok-cargo".into()))
+        );
+
+        fs::create_dir_all(rt.join("cargo/no-receipt/bin")).expect("no receipt dir");
+
+        let err = update_in_dirs("all", rt, &bin_dir, |_, _, _, _, _| async {
+            anyhow::bail!("synthetic installer failure")
+        })
+        .await
+        .expect_err("update all must fail when tools fail");
+        assert!(err.to_string().contains("Failed to update"));
+
+        let ok_installer = |_, _, _, _, _| async { Ok(()) };
+        update_in_dirs("ok-cargo", rt, &bin_dir, ok_installer)
+            .await
+            .expect("single tool update succeeds");
+
+        let err = update_in_dirs("no-receipt", rt, &bin_dir, ok_installer)
+            .await
+            .expect_err("tool without receipt must fail");
+        assert!(
+            err.to_string()
+                .contains("automatic upgrade is not supported")
         );
     }
 }

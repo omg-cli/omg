@@ -21,6 +21,8 @@ DAEMON = Path('/opt/ci/test-debian-daemon-catalog.py')
 ARTIFACTS = Path('/opt/ci/artifacts')
 CARGO = Path('/opt/ci/Cargo.toml')
 LIMIT = 8 * 1024 * 1024
+JOB_LOG_BUDGET = 6 * 1024 * 1024
+PHASE_LOG_TAIL = 64 * 1024
 BINARY_LIMIT = 256 * 1024 * 1024
 FEATURES = 'debian,pgp,license'
 FLAGS = ['--release', '--no-default-features', '--features', FEATURES, '--locked', '--offline']
@@ -185,11 +187,44 @@ def artifact(file, limit=LIMIT):
     return file.read_bytes()
 
 
+def verified_daemon_state(daemon):
+    state = daemon.get('native_state_unchanged')
+    return (isinstance(state, dict) and '/var/lib/dpkg/status' in state and
+            all(isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) for value in state.values()) and
+            state == daemon.get('native_state_after_shutdown'))
+
+
 def main(sha, build=False):
     receipt = {'schemaVersion': 1, 'accepted': False, 'sourceSha': sha, 'commands': [], 'tests': [],
         'runtimeOnly': not build, 'buildExecutor': 'github-actions-image-build', 'buildSourceSha': sha}
     libtest = None
     environment, child, ready = candidate_environment(), None, False
+    emitted_log_bytes = 0
+
+    def emit_phase_log(label, stream_name, content):
+        nonlocal emitted_log_bytes
+        text = content.decode('utf-8', errors='replace')
+        payload = json.dumps({'event': 'phase-log', 'phase': label, 'stream': stream_name, 'content': text})
+        encoded_size = len(payload.encode('utf-8')) + 1
+        remaining_budget = JOB_LOG_BUDGET - emitted_log_bytes
+        if encoded_size <= remaining_budget:
+            emitted_log_bytes += encoded_size
+            print(payload, flush=True)
+            return
+        tail_chars = min(len(text), max(0, min(PHASE_LOG_TAIL, remaining_budget // 2)))
+        bounded = text[-tail_chars:] if tail_chars > 0 else ''
+        fallback = json.dumps({
+            'event': 'phase-log',
+            'phase': label,
+            'stream': stream_name,
+            'content': bounded,
+            'truncated': True,
+            'originalBytes': len(content),
+        })
+        fallback_size = len(fallback.encode('utf-8')) + 1
+        if fallback_size <= max(0, remaining_budget) + 256:
+            emitted_log_bytes += fallback_size
+            print(fallback, flush=True)
     deadline = time.monotonic() + 2390
     def interrupt(number, frame):
         raise TimeoutError('job deadline or termination signal')
@@ -234,8 +269,7 @@ def main(sha, build=False):
             for name, content in output.items():
                 (REPORTS / f'{label}.{name}').write_bytes(content)
                 row[name + 'Sha256'] = digest(content)
-                print(json.dumps({'event': 'phase-log', 'phase': label, 'stream': name,
-                    'content': content.decode('utf-8', errors='replace')}), flush=True)
+                emit_phase_log(label, name, content)
             receipt['commands'].append(row)
             print(json.dumps({'event': 'phase-end', **row}), flush=True)
             child = None
@@ -326,7 +360,7 @@ def main(sha, build=False):
         require(daemon.get('accepted') is True and daemon.get('source_sha') == sha and daemon.get('native_candidate_count', 0) >= 25000 and
             daemon.get('info_requests_delta') == 2 and daemon.get('shutdown_returncode') == 0 and daemon.get('socket_absent_after_shutdown') is True and
             all(daemon.get(name + '_sha256') == value for name, value in receipt['binaryHashes'].items()) and
-            daemon.get('native_state_unchanged') == daemon.get('native_state_after_shutdown'), 'native daemon proof failed')
+            verified_daemon_state(daemon), 'native daemon proof failed')
         after = json.loads(command(inventory_command, 'inventory-after'))
         require(before == after, 'native package state changed')
         if build:
@@ -344,7 +378,7 @@ def main(sha, build=False):
             except Exception as error:
                 receipt.update(accepted=False, candidateProcessesStopped=False, cleanupError=str(error)[:500])
             daemon_file = WORK / 'home/daemon/receipt.json'
-            if daemon_file.exists() and not daemon_file.is_symlink():
+            if 'daemon' not in receipt and daemon_file.exists() and not daemon_file.is_symlink():
                 try:
                     receipt['daemon'] = json.loads(artifact(daemon_file))
                 except (OSError, ValueError) as error:

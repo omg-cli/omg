@@ -829,21 +829,17 @@ fn test_cli_search_on_debian() {
 #[test]
 fn test_cli_info_debian_package() {
     let result = run_omg_cli(&["info", "apt"]);
-    // Dual-path: with a resolvable package the info pane shows details; without
-    // one the failure names the missing package.
-    assert_runs_without_panic(&result, "info apt");
+    // MockPackageDb::debian_defaults always contains `apt` at version 2.6.1.
+    result.assert_success();
     let combined = result.combined_output();
-    if result.success {
-        assert!(
-            combined.contains("apt") || combined.contains("Version"),
-            "Successful info must show package details: {combined}"
-        );
-    } else {
-        assert!(
-            combined.contains("not found"),
-            "Failed info must name the missing-package cause: {combined}"
-        );
-    }
+    assert!(
+        combined.contains("apt"),
+        "Successful info must show package name 'apt': {combined}"
+    );
+    assert!(
+        combined.contains("2.6.1"),
+        "Successful info must show expected mock version '2.6.1': {combined}"
+    );
 }
 
 #[test]

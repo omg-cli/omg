@@ -21,14 +21,16 @@
 //! uses before falling back to source).
 
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::common::{
-    activate_version_with_linked_binary, begin_staged_install, complete_staged_install,
-    download_with_progress, is_valid_version_dir, normalize_version, parse_sha256_digest,
-    print_already_installed, print_installed, print_using, remove_file_best_effort,
-    uninstall_version, validate_download_filename,
+    activate_version_with_linked_binary_with_lease, begin_download, begin_staged_install,
+    complete_staged_install, download_with_progress, is_valid_version_dir, make_staged_executable,
+    normalize_version, os_release_field, parse_sha256_digest, print_already_installed,
+    print_installed, print_using, remove_file_best_effort, uninstall_version,
+    validate_download_filename,
 };
 use crate::core::http::BoundedResponseExt;
 use crate::{cli::style, core::http::download_client};
@@ -91,16 +93,6 @@ fn map_os_release(distro_id: &str, version_id: &str) -> &'static str {
     }
 }
 
-/// Parse one `ID=`/`VERSION_ID=` field out of os-release content.
-fn os_release_field(content: &str, key: &str) -> String {
-    content
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .find(|(name, _)| name.trim() == key)
-        .map(|(_, value)| value.trim().trim_matches('"').to_string())
-        .unwrap_or_default()
-}
-
 fn compatible_ubuntu_builds(arch: &str) -> &'static [&'static str] {
     if arch == "arm64" {
         &UBUNTU_BUILD_RELEASES[1..]
@@ -130,7 +122,7 @@ fn ubuntu_release(arch: &str) -> Result<&'static str> {
         }
         _ => {}
     }
-    let content = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let content = crate::core::env::distro::read_os_release().unwrap_or_default();
     ubuntu_release_from_os(&content, arch)
 }
 
@@ -148,12 +140,11 @@ fn ubuntu_release_from_os(content: &str, arch: &str) -> Result<&'static str> {
     Ok(mapped)
 }
 
-/// Version index URL for this host.
-fn index_url() -> Result<String> {
-    let (arch, _) = host_arch_tokens()?;
+/// Version index URL for this host using a pre-resolved Ubuntu release.
+fn index_url_for(arch: &str, ubuntu: Option<&str>) -> Result<String> {
     match std::env::consts::OS {
         "linux" => {
-            let release = ubuntu_release(arch)?;
+            let release = ubuntu.context("Missing Ubuntu release for Linux Erlang/OTP index")?;
             Ok(format!(
                 "https://builds.hex.pm/builds/otp/{arch}/ubuntu-{release}/builds.txt"
             ))
@@ -165,19 +156,26 @@ fn index_url() -> Result<String> {
     }
 }
 
-/// asdf parity: hex.pm and erlef name tarballs `OTP-28.2`, so a trailing
-/// `.0` patch is dropped for URL construction (`28.2.0` → `28.2`).
-fn upstream_version(version: &str) -> &str {
-    version.strip_suffix(".0").unwrap_or(version)
+/// Version index URL for this host.
+#[cfg(test)]
+fn index_url() -> Result<String> {
+    let (arch, _) = host_arch_tokens()?;
+    let ubuntu = (std::env::consts::OS == "linux")
+        .then(|| ubuntu_release(arch))
+        .transpose()?;
+    index_url_for(arch, ubuntu)
 }
 
-/// Tarball download URL for one resolved version on this host.
-fn tarball_url(version: &str) -> Result<String> {
-    let (arch, _) = host_arch_tokens()?;
-    let upstream = upstream_version(version);
+/// Allow one extra zero component on either side, including 27.0.0 vs 27.0.
+fn trailing_zero_alias(request: &str, published: &str) -> bool {
+    request.strip_suffix(".0") == Some(published) || published.strip_suffix(".0") == Some(request)
+}
+
+/// Tarball download URL for one resolved version on this host using a pre-resolved Ubuntu release.
+fn tarball_url_for(arch: &str, ubuntu: Option<&str>, upstream: &str) -> Result<String> {
     match std::env::consts::OS {
         "linux" => {
-            let release = ubuntu_release(arch)?;
+            let release = ubuntu.context("Missing Ubuntu release for Linux Erlang/OTP tarball")?;
             Ok(format!(
                 "https://builds.hex.pm/builds/otp/{arch}/ubuntu-{release}/OTP-{upstream}.tar.gz"
             ))
@@ -189,15 +187,36 @@ fn tarball_url(version: &str) -> Result<String> {
     }
 }
 
-/// Whether an upstream `OTP-…` name is a stable release (no release
-/// candidates, no branch snapshots like `maint-27`).
+/// Tarball download URL for one resolved version on this host.
+#[cfg(test)]
+fn tarball_url(upstream: &str) -> Result<String> {
+    let (arch, _) = host_arch_tokens()?;
+    let ubuntu = (std::env::consts::OS == "linux")
+        .then(|| ubuntu_release(arch))
+        .transpose()?;
+    tarball_url_for(arch, ubuntu, upstream)
+}
+
+/// Whether an upstream `OTP-…` name is a stable release matching
+/// `OTP-<Major>.<Minor>[.<Patch>[.<Build>]]` per the Erlang/OTP version scheme
+/// (rejecting `-rc`, `-alpha`, `-beta`, `-dev`, and branch snapshots).
 fn is_stable_release(name: &str) -> bool {
-    name.starts_with("OTP-") && !name.to_ascii_lowercase().contains("-rc")
+    let Some(bare) = name.strip_prefix("OTP-") else {
+        return false;
+    };
+    let mut count = 0usize;
+    for part in bare.split('.') {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    (2..=4).contains(&count)
 }
 
 /// Parse checksum-bearing hex.pm rows; legacy source-commit-only rows cannot verify archives.
 fn parse_builds_txt(text: &str) -> Result<Vec<OtpVersion>> {
-    let mut versions = Vec::new();
+    let mut by_version: BTreeMap<String, String> = BTreeMap::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -212,11 +231,6 @@ fn parse_builds_txt(text: &str) -> Result<Vec<OtpVersion>> {
         }
         let version = name
             .strip_prefix("OTP-")
-            .filter(|bare| {
-                bare.chars()
-                    .next()
-                    .is_some_and(|first| first.is_ascii_digit())
-            })
             .with_context(|| format!("Malformed OTP release name: {name:?}"))?;
         anyhow::ensure!(
             hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -229,63 +243,76 @@ fn parse_builds_txt(text: &str) -> Result<Vec<OtpVersion>> {
         };
         let checksum =
             parse_sha256_digest(archive_hash, "builds.hex.pm builds.txt archive checksum")?;
-        versions.push(OtpVersion {
-            version: version.to_string(),
-            checksum,
-        });
-    }
-    Ok(versions)
-}
-
-/// Parse an erlef `*-apple-darwin.csv` index
-/// (`ref_name,ref,datetime,sha256,openssl,wxwidgets`, header first).
-fn parse_erlef_csv(text: &str) -> Result<Vec<OtpVersion>> {
-    let mut versions = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("ref_name,") {
+        if let Some(previous) = by_version.get(version) {
+            anyhow::ensure!(
+                previous == &checksum,
+                "Conflicting SHA-256 checksums for OTP-{version} in builds.txt"
+            );
             continue;
         }
-        let fields: Vec<&str> = line.split(',').collect();
-        let name = fields.first().copied().unwrap_or("").trim();
-        let hash = fields.get(3).copied().unwrap_or("").trim();
+        by_version.insert(version.to_string(), checksum);
+    }
+    Ok(by_version
+        .into_iter()
+        .map(|(version, checksum)| OtpVersion { version, checksum })
+        .collect())
+}
+
+/// Parse an erlef `*-apple-darwin.csv` index per RFC 4180
+/// (`ref_name,ref,datetime,sha256,openssl,wxwidgets`, header first).
+fn parse_erlef_csv(text: &str) -> Result<Vec<OtpVersion>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .trim(csv::Trim::All)
+        .from_reader(text.as_bytes());
+    let headers = reader
+        .headers()
+        .context("Failed to read erlef otp_builds CSV header")?
+        .clone();
+    let ref_name_idx = headers
+        .iter()
+        .position(|header| header == "ref_name")
+        .context("erlef otp_builds CSV is missing `ref_name` header")?;
+    let sha256_idx = headers
+        .iter()
+        .position(|header| header == "sha256")
+        .context("erlef otp_builds CSV is missing `sha256` header")?;
+
+    let mut by_version: BTreeMap<String, String> = BTreeMap::new();
+    for (index, record) in reader.records().enumerate() {
+        let record =
+            record.with_context(|| format!("Malformed erlef otp_builds CSV row {}", index + 2))?;
+        let name = record.get(ref_name_idx).unwrap_or("").trim();
         if name.is_empty() || !is_stable_release(name) {
             continue;
         }
+        let hash = record.get(sha256_idx).unwrap_or("").trim();
         if hash.is_empty() {
-            anyhow::bail!("CSV row {} ({name}) carries no SHA-256 checksum", index + 1);
+            anyhow::bail!("CSV row {} ({name}) carries no SHA-256 checksum", index + 2);
         }
         let version = name
             .strip_prefix("OTP-")
-            .filter(|bare| {
-                bare.chars()
-                    .next()
-                    .is_some_and(|first| first.is_ascii_digit())
-            })
             .with_context(|| format!("Malformed OTP release name: {name:?}"))?;
         let checksum = parse_sha256_digest(hash, "erlef otp_builds CSV")?;
-        versions.push(OtpVersion {
-            version: version.to_string(),
-            checksum,
-        });
+        if let Some(previous) = by_version.get(version) {
+            anyhow::ensure!(
+                previous == &checksum,
+                "Conflicting SHA-256 checksums for OTP-{version} in erlef otp_builds CSV"
+            );
+            continue;
+        }
+        by_version.insert(version.to_string(), checksum);
     }
-    Ok(versions)
-}
-
-/// Numeric dotted-version comparison (`24.3.4.10` vs `27.0`); non-numeric
-/// components compare as zero so a malformed row can never panic sorting.
-fn version_parts(version: &str) -> Vec<u64> {
-    version
-        .split('.')
-        .map(|part| part.parse().unwrap_or(0))
-        .collect()
+    Ok(by_version
+        .into_iter()
+        .map(|(version, checksum)| OtpVersion { version, checksum })
+        .collect())
 }
 
 /// Sort newest-first for `list_available` and `latest` resolution.
 fn sort_versions_desc(versions: &mut [OtpVersion]) {
     versions.sort_by(|left, right| {
-        version_parts(&right.version)
-            .cmp(&version_parts(&left.version))
+        super::common::version_cmp(&right.version, &left.version)
             .then_with(|| left.version.cmp(&right.version))
     });
 }
@@ -314,9 +341,12 @@ impl ErlangManager {
             .with_context(|| format!("Failed to read Erlang/OTP index from {url}"))
     }
 
-    /// List available upstream releases (newest first).
-    pub async fn list_available(&self) -> Result<Vec<OtpVersion>> {
-        let url = index_url()?;
+    async fn list_available_for(
+        &self,
+        arch: &str,
+        ubuntu: Option<&str>,
+    ) -> Result<Vec<OtpVersion>> {
+        let url = index_url_for(arch, ubuntu)?;
         let text = self.fetch_index(&url).await?;
         let mut versions = match std::env::consts::OS {
             "linux" => parse_builds_txt(&text)?,
@@ -327,59 +357,52 @@ impl ErlangManager {
         Ok(versions)
     }
 
-    /// Resolve `latest` and partial requests (`27`, `27.0`) against the
-    /// upstream list. Exact versions pass through so the installed fast path
-    /// and the existing not-found UX are preserved.
-    pub async fn resolve_alias(&self, alias: &str) -> Result<String> {
-        let alias = normalize_version(alias);
-        if alias == "latest" {
-            let versions = self.list_available().await?;
-            versions
-                .first()
-                .map(|version| version.version.clone())
-                .context("No Erlang/OTP versions found upstream")
-        } else {
-            Ok(alias)
-        }
-    }
-
-    /// Resolve a partial version against the upstream list.
-    async fn resolve_requested_version(&self, version: &str) -> Result<String> {
-        if !super::common::is_partial_version(version) {
-            return Ok(version.to_owned());
-        }
-        let available = self.list_available().await?;
-        let names: Vec<String> = available
-            .iter()
-            .map(|version| version.version.clone())
-            .collect();
-        Ok(super::resolve_version_request(&names, version))
-    }
-
-    /// Find the index checksum for one resolved version.
-    async fn checksum_for_version(&self, version: &str) -> Result<String> {
-        let available = self.list_available().await?;
-        available
-            .into_iter()
-            .find(|candidate| candidate.version == version)
-            .map(|candidate| candidate.checksum)
-            .with_context(|| {
-                format!(
-                    "Version {version} not found for Erlang/OTP. Check available versions with: omg list erlang --available"
-                )
-            })
+    /// List available upstream releases (newest first).
+    pub async fn list_available(&self) -> Result<Vec<OtpVersion>> {
+        let (arch, _) = host_arch_tokens()?;
+        let ubuntu = (std::env::consts::OS == "linux")
+            .then(|| ubuntu_release(arch))
+            .transpose()?;
+        self.list_available_for(arch, ubuntu).await
     }
 
     /// Install Erlang/OTP from a publisher prebuilt tarball.
     pub async fn install(&self, version: &str) -> Result<()> {
-        let version = self.resolve_alias(version).await?;
-        let version = self.resolve_requested_version(&version).await?;
+        let (arch, _) = host_arch_tokens()?;
+        let ubuntu = (std::env::consts::OS == "linux")
+            .then(|| ubuntu_release(arch))
+            .transpose()?;
+        let version = normalize_version(version);
+        // Fetch the publisher index at most once per install, deferring exact requests
+        // until after the already-installed and unoccupied-destination checks.
+        let (version, cached_available) =
+            if version == "latest" || super::common::is_partial_version(&version) {
+                let available = self.list_available_for(arch, ubuntu).await?;
+                let resolved = if version == "latest" {
+                    available
+                        .first()
+                        .map(|release| release.version.clone())
+                        .context("No Erlang/OTP versions found upstream")?
+                } else {
+                    let names: Vec<String> = available
+                        .iter()
+                        .map(|release| release.version.clone())
+                        .collect();
+                    super::resolve_version_request(&names, &version)
+                };
+                (resolved, Some(available))
+            } else {
+                (version, None)
+            };
         crate::core::security::validate_runtime_version(&version)?;
         // This nonblocking filesystem lease owns final-path initialization.
         let _install_lease = super::common::try_lock_runtime_install(&self.versions_dir, &version)?;
         let version_dir = self.versions_dir.join(&version);
 
-        if is_valid_version_dir(&version_dir) && version_dir.join("bin/erl").is_file() {
+        if is_valid_version_dir(&version_dir)
+            && super::common::require_internal_runtime_binary(&version_dir, Path::new("bin/erl"))
+                .is_ok()
+        {
             print_already_installed("Erlang/OTP", &version);
             return self.use_version(&version);
         }
@@ -391,8 +414,26 @@ impl ErlangManager {
             style::caution(&version)
         );
 
-        let checksum = self.checksum_for_version(&version).await?;
-        let url = tarball_url(&version)?;
+        let available = match cached_available {
+            Some(available) => available,
+            None => self.list_available_for(arch, ubuntu).await?,
+        };
+        let entry = available
+            .iter()
+            .find(|candidate| candidate.version == version)
+            .or_else(|| {
+                available
+                    .iter()
+                    .find(|candidate| trailing_zero_alias(&version, &candidate.version))
+            })
+            .cloned()
+            .with_context(|| {
+                format!(
+                    "Version {version} not found for Erlang/OTP. Check available versions with: omg list erlang --available"
+                )
+            })?;
+        let checksum = entry.checksum;
+        let url = tarball_url_for(arch, ubuntu, &entry.version)?;
         let filename = url
             .rsplit('/')
             .next()
@@ -400,17 +441,13 @@ impl ErlangManager {
             .with_context(|| format!("Erlang/OTP URL has no filename: {url}"))?;
         validate_download_filename(filename)?;
 
-        fs::create_dir_all(&self.versions_dir)?;
-
         println!("{} Downloading {filename}...", style::informative("→"));
-        let downloads = tempfile::Builder::new()
-            .prefix(".download-")
-            .tempdir_in(&self.versions_dir)?;
+        let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(filename);
         download_with_progress(self.client, &url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
-        self.publish_download(&download_path, &url, &version)
+        self.publish_download(&download_path, &url, &version, &entry.version)
             .await?;
 
         print_installed("Erlang/OTP", &version);
@@ -419,10 +456,22 @@ impl ErlangManager {
         Ok(())
     }
 
-    async fn publish_download(&self, download_path: &Path, url: &str, version: &str) -> Result<()> {
+    async fn publish_download(
+        &self,
+        download_path: &Path,
+        url: &str,
+        version: &str,
+        published: &str,
+    ) -> Result<()> {
         let version_dir = self.versions_dir.join(version);
         let publisher =
             super::security::record_download("erlang", version, &version_dir, download_path, url)?;
+        // Preserve the user's directory name while querying the publisher's exact OTP release.
+        if published != version {
+            let release = format!("OTP-{published}");
+            let empty = BTreeMap::new();
+            super::security::record_exact_release(&version_dir, published, &release, empty)?;
+        }
         let staging = begin_staged_install(&self.versions_dir)?;
         let staging = super::common::extract_tar_gz_staged(download_path, staging, 1).await?;
         if std::env::consts::OS == "linux" {
@@ -434,7 +483,6 @@ impl ErlangManager {
             self.security
                 .prepare_staged("erlang", version, staging.path(), &version_dir)?;
         complete_staged_install(&staging, &version_dir, version)?;
-        publisher.commit();
         remove_file_best_effort(download_path, "runtime archive");
 
         // OTP's `Install` bakes absolute paths, so it runs after publication
@@ -447,6 +495,7 @@ impl ErlangManager {
                 return Err(error);
             }
         }
+        super::common::require_internal_runtime_binary(&version_dir, Path::new("bin/erl"))?;
         make_staged_executable(&version_dir.join("bin/erl"))?;
         let after_setup =
             self.security
@@ -461,10 +510,11 @@ impl ErlangManager {
             ));
         }
 
-        let _finished =
-            self.security
-                .prepare_staged("erlang", version, &version_dir, &version_dir)?;
+        // Only setup is expected to change the tree. The smoke test must
+        // leave the reviewed installation intact.
+        after_setup.verify(&version_dir)?;
         fs::remove_file(version_dir.join(super::common::INSTALL_PENDING_MARKER))?;
+        publisher.commit();
         Ok(())
     }
 
@@ -472,17 +522,17 @@ impl ErlangManager {
     pub fn use_version(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
-        super::common::require_internal_runtime_binary(
-            &self.versions_dir.join(&version),
-            Path::new("bin/erl"),
-        )?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        let version_dir = self.versions_dir.join(&version);
+        super::common::require_internal_runtime_binary(&version_dir, Path::new("bin/erl"))?;
         let admission = self.security.installed(
             "erlang",
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
-        activate_version_with_linked_binary(&self.versions_dir, &version, Path::new("bin/erl"))?;
+        admission.verify(&version_dir)?;
+        let erl = Path::new("bin/erl");
+        activate_version_with_linked_binary_with_lease(&self.versions_dir, &version, erl, &lease)?;
         print_using(
             "Erlang/OTP",
             &version,
@@ -494,17 +544,17 @@ impl ErlangManager {
     /// Remove an installed version. Refuses the active version.
     pub fn uninstall(&self, version: &str) -> Result<()> {
         let version = normalize_version(version);
+        let _install = super::common::try_lock_runtime_install(&self.versions_dir, &version)?;
         uninstall_version(&self.versions_dir, &version)
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 super::common::impl_runtime_common!(ErlangManager);
 
-/// The staged Linux tree must carry OTP's `Install` script; without it the
-/// install can never complete, so fail before publishing.
+/// The staged Linux tree must carry OTP's `Install` script as a regular file
+/// (never a symlink); without it the install can never complete, so fail before publishing.
 fn require_staged_install_script(script: &Path) -> Result<()> {
-    if script.is_file() {
+    if fs::symlink_metadata(script).is_ok_and(|meta| meta.file_type().is_file()) {
         Ok(())
     } else {
         anyhow::bail!(
@@ -560,29 +610,6 @@ fn cleanup_broken_install(version_dir: &Path) {
             version_dir.display()
         );
     }
-}
-
-/// Ensure the installed `erl` is executable (tarballs may drop modes).
-#[cfg(unix)]
-fn make_staged_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("Failed to inspect staged binary: {}", path.display()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o755);
-    fs::set_permissions(path, permissions).with_context(|| {
-        format!(
-            "Failed to mark staged binary executable: {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Non-Unix staging cannot produce executable binaries; fail at install time.
-#[cfg(not(unix))]
-fn make_staged_executable(_path: &Path) -> Result<()> {
-    anyhow::bail!("Erlang/OTP installs are unsupported on this platform")
 }
 
 #[cfg(test)]
@@ -733,13 +760,18 @@ mod tests {
         manager
             .publish_download(
                 &fixture.archive,
-                "https://builds.hex.pm/builds/otp/amd64/ubuntu-24.04/OTP-27.0.0.tar.gz",
+                "https://builds.hex.pm/builds/otp/amd64/ubuntu-24.04/OTP-27.0.tar.gz",
                 version,
+                "27.0",
             )
             .await?;
         fixture.assert_previous();
         manager.use_version(version)?;
         assert_eq!(manager.current_version().as_deref(), Some(version));
+        let mode = super::super::security::ReviewMode::FreshAttended;
+        let admission = manager.security.installed("erlang", &path, mode)?;
+        let context: serde_json::Value = serde_json::from_str(&admission.identity_context()?)?;
+        assert_eq!(context[0]["version"], "27.0");
         assert_eq!(
             fs::read(backup.join("interrupted-payload"))?,
             b"retained OTP bytes"
@@ -800,6 +832,51 @@ mod tests {
     }
 
     #[test]
+    fn stable_release_enforces_otp_numeric_scheme() {
+        for valid in ["OTP-27.0", "OTP-27.0.1", "OTP-24.3.4.10"] {
+            assert!(is_stable_release(valid), "{valid}");
+        }
+        for invalid in [
+            "OTP-29.0-rc3",
+            "OTP-28.0-alpha1",
+            "OTP-28.0-beta2",
+            "OTP-28.0-dev",
+            "OTP-27",
+            "OTP-1.2.3.4.5",
+            "OTP-27..0",
+            "maint-27",
+            "master",
+        ] {
+            assert!(!is_stable_release(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn erlef_csv_checks_headers_and_rejects_conflicting_duplicates() {
+        let no_header = "OTP-28.5,abc,2026-04-23T13:07:37Z,ded695f1d49c9e251b2afa0205dfdcb8ee16b4432aa1d5ffb38c6ee155bf7f6f,openssl-3,wx-3\n";
+        assert!(parse_erlef_csv(no_header).is_err());
+
+        let conflict = format!(
+            "ref_name,ref,datetime,sha256,openssl,wxwidgets\n\
+             OTP-28.5,abc,2026-04-23T13:07:37Z,{},openssl-3,wx-3\n\
+             OTP-28.5,def,2026-04-24T13:07:37Z,{},openssl-3,wx-3\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        assert!(parse_erlef_csv(&conflict).is_err());
+
+        let identical = format!(
+            "ref_name,ref,datetime,sha256,openssl,wxwidgets\n\
+             \"OTP-28.5\",abc,2026-04-23T13:07:37Z,{0},openssl-3,wx-3\n\
+             OTP-28.5,abc,2026-04-23T13:07:37Z,{0},openssl-3,wx-3\n",
+            "a".repeat(64)
+        );
+        let parsed = parse_erlef_csv(&identical).expect("identical duplicate rows deduplicate");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].version, "28.5");
+    }
+
+    #[test]
     fn os_release_mapping_matches_asdf_behavior() {
         assert_eq!(map_os_release("ubuntu", "26.04"), "26.04");
         assert_eq!(map_os_release("ubuntu", "24.04"), "24.04");
@@ -841,9 +918,9 @@ mod tests {
                     format!("https://builds.hex.pm/builds/otp/{arch}/ubuntu-{release}/builds.txt")
                 );
                 assert_eq!(
-                    tarball_url("28.2.0").expect("supported release resolves a publisher archive"),
+                    tarball_url("27.0").expect("supported release resolves a publisher archive"),
                     format!(
-                        "https://builds.hex.pm/builds/otp/{arch}/ubuntu-{release}/OTP-28.2.tar.gz"
+                        "https://builds.hex.pm/builds/otp/{arch}/ubuntu-{release}/OTP-27.0.tar.gz"
                     )
                 );
             });
@@ -889,11 +966,12 @@ mod tests {
     }
 
     #[test]
-    fn upstream_version_drops_one_trailing_zero() {
-        assert_eq!(upstream_version("28.2.0"), "28.2");
-        assert_eq!(upstream_version("27.1"), "27.1");
-        assert_eq!(upstream_version("27.0"), "27");
-        assert_eq!(upstream_version("24.3.4.10"), "24.3.4.10");
+    fn aliases_differ_by_one_trailing_zero() {
+        assert!(trailing_zero_alias("28.2.0", "28.2"));
+        assert!(trailing_zero_alias("27.0.0", "27.0"));
+        assert!(trailing_zero_alias("27.0", "27.0.0"));
+        assert!(!trailing_zero_alias("27.0.0", "27"));
+        assert!(!trailing_zero_alias("27.0.1", "27.0"));
     }
 
     #[test]
@@ -958,7 +1036,7 @@ mod tests {
         let url = "https://builds.hex.pm/builds/otp/amd64/ubuntu-24.04/OTP-27.0.0.tar.gz";
         assert!(
             manager
-                .publish_download(&fixture.archive, url, "27.0.0")
+                .publish_download(&fixture.archive, url, "27.0.0", "27.0.0")
                 .await
                 .is_err()
         );
@@ -966,7 +1044,7 @@ mod tests {
         fixture.write(b"invalid compressed OTP archive");
         assert!(
             manager
-                .publish_download(&fixture.archive, url, "27.0.0")
+                .publish_download(&fixture.archive, url, "27.0.0", "27.0.0")
                 .await
                 .is_err()
         );
@@ -978,6 +1056,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             "setup-escape",
             "smoke-failure",
+            "smoke-mutation",
             "smoke-escape",
             "success",
         ];
@@ -991,6 +1070,7 @@ mod tests {
             };
             let launcher = match case {
                 "smoke-failure" => b"#!/bin/sh\nexit 23\n".as_slice(),
+                "smoke-mutation" => b"#!/bin/sh\necho changed > \"$HOME/extra-file\"\n".as_slice(),
                 "smoke-escape" => {
                     b"#!/bin/sh\nln -s /bin/sh \"$HOME/escaped-after-smoke\"\n".as_slice()
                 }
@@ -1005,14 +1085,14 @@ mod tests {
                 super::super::security::RuntimeSecurity::fixture()
             };
             let result = manager
-                .publish_download(&fixture.archive, url, "27.0.0")
+                .publish_download(&fixture.archive, url, "27.0.0", "27.0.0")
                 .await;
             if case == "success" {
                 result.expect("publish fully reviewed OTP setup and interpreter");
             } else {
                 let error = result.expect_err("OTP setup or interpreter must not bypass admission");
                 let message = format!("{error:#}");
-                if case == "tamper" {
+                if matches!(case, "tamper" | "smoke-mutation") {
                     assert!(
                         message.contains("Runtime content changed after advisory review"),
                         "{message}"
@@ -1086,5 +1166,81 @@ mod tests {
         fixture.corrupt_identity("27.0.0");
         assert!(manager.use_version("27.0.0").is_err());
         fixture.assert_previous();
+    }
+
+    #[test]
+    fn parse_builds_txt_handles_duplicate_and_conflicting_checksums() -> Result<()> {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let commit = "1".repeat(40);
+        let dup_same = format!(
+            "OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_a}\n\
+             OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_a}\n"
+        );
+        let parsed = parse_builds_txt(&dup_same)?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].version, "27.0");
+
+        let dup_conflict = format!(
+            "OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_a}\n\
+             OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha_b}\n"
+        );
+        assert!(parse_builds_txt(&dup_conflict).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn list_available_and_install_resolution_via_builds_index() -> Result<()> {
+        let sha = "a".repeat(64);
+        let commit = "1".repeat(40);
+        let body = format!(
+            "OTP-27.0 {commit} 2026-09-07T00:50:41Z {sha}\n\
+             OTP-26.2 {commit} 2025-05-01T00:00:00Z {sha}\n"
+        )
+        .into_bytes();
+        let index = reqwest::Url::parse(&index_url()?)?;
+        let path = index.path().to_owned();
+        let fixture = super::super::test_https::HttpsFixture::new(
+            index.host_str().expect("index host"),
+            vec![
+                (path.clone(), body.clone()),
+                (path.clone(), body.clone()),
+                (path.clone(), body.clone()),
+                (path, body),
+            ],
+        )
+        .await?;
+        let versions = tempfile::tempdir()?;
+        for ver in ["27.0", "26.2"] {
+            let dir = versions.path().join(ver);
+            fs::create_dir_all(dir.join("bin"))?;
+            fs::write(dir.join("bin/erl"), b"#!/bin/sh\nexit 0\n")?;
+            super::super::security::fixture_bind_candidate("erlang", ver, &dir, &dir)?;
+        }
+        let manager = ErlangManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+
+        let listed = manager.list_available().await?;
+        assert_eq!(listed[0].version, "27.0");
+        assert_eq!(listed[1].version, "26.2");
+
+        manager.install("latest").await?;
+        assert_eq!(manager.current_version().as_deref(), Some("27.0"));
+
+        manager.install("26").await?;
+        assert_eq!(manager.current_version().as_deref(), Some("26.2"));
+
+        let missing = manager
+            .install("25")
+            .await
+            .expect_err("unmatched partial version must fail after cached lookup");
+        assert!(format!("{missing:#}").contains("not found for Erlang/OTP"));
+
+        assert_eq!(fixture.finish().await?.len(), 4);
+        Ok(())
     }
 }

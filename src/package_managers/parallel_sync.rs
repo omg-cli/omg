@@ -2,51 +2,80 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::os::unix::fs::PermissionsExt;
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 
 use crate::cli::progress::{Accent, Outcome, ProgressTask, TaskKind, TaskSpec};
 use crate::core::{http::download_client, paths};
 
-fn begin_same_dir_temp(dest: &Path) -> Result<(std::fs::File, tempfile::TempPath)> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("Failed to create download directory: {}", parent.display()))?;
-    tempfile::Builder::new()
-        .prefix(".download-")
-        .tempfile_in(parent)
-        .with_context(|| {
-            format!(
-                "Failed to create temporary download in {}",
-                parent.display()
-            )
-        })
-        .map(tempfile::NamedTempFile::into_parts)
+const STAGING_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
+async fn begin_same_dir_temp(dest: &Path) -> Result<(std::fs::File, tempfile::TempPath)> {
+    let parent = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&parent).with_context(|| {
+            format!("Failed to create download directory: {}", parent.display())
+        })?;
+        tempfile::Builder::new()
+            .prefix(".download-")
+            .tempfile_in(&parent)
+            .with_context(|| {
+                format!(
+                    "Failed to create temporary download in {}",
+                    parent.display()
+                )
+            })
+            .map(tempfile::NamedTempFile::into_parts)
+    })
+    .await
+    .context("Temporary download creation task failed")?
 }
 
 async fn persist_same_dir_temp(
-    mut file: File,
+    file: File,
     temporary_path: tempfile::TempPath,
     dest: &Path,
+    modified: Option<SystemTime>,
 ) -> Result<()> {
-    file.flush().await.context("Failed to flush download")?;
-    file.sync_all().await.context("Failed to sync download")?;
-    drop(file);
-    temporary_path
-        .persist(dest)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to persist download at {}", dest.display()))?;
-    crate::core::safe_ops::sync_parent_directory(dest.to_path_buf()).await?;
-    Ok(())
+    let std_file = file.into_std().await;
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if let Some(time) = modified {
+            std_file
+                .set_modified(time)
+                .context("Failed to set database timestamp")?;
+        }
+        drop(std_file);
+        // Ephemeral `.omg-sync-*` staging files do not need per-file or
+        // staging-directory fsyncs; durability is enforced when
+        // `publish_under_lock` atomically renames into the live sync directory.
+        temporary_path
+            .persist(&dest)
+            .map_err(|error| error.error)
+            .with_context(|| format!("Failed to persist download at {}", dest.display()))?;
+        Ok(())
+    })
+    .await
+    .context("Temporary download persistence task failed")?
 }
 
-fn build_signature_url(database_url: &str) -> String {
-    format!("{database_url}.sig")
+fn signature_path_for(database: &Path) -> PathBuf {
+    let mut path = database.as_os_str().to_os_string();
+    path.push(".sig");
+    PathBuf::from(path)
+}
+
+fn append_url_path(url: &str, suffix: &str) -> String {
+    let (path, parameters) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+    format!("{}{suffix}{parameters}", path.trim_end_matches('/'))
 }
 
 const MAX_RETRIES: u32 = 3;
@@ -70,21 +99,14 @@ async fn race_mirrors(client: &Client, urls: &[String]) -> Option<usize> {
         .iter()
         .enumerate()
         .map(|(idx, url)| {
-            let client = client.clone();
-            let url = url.clone();
             Box::pin(async move {
                 let result = tokio::time::timeout(
                     Duration::from_millis(MIRROR_RACE_TIMEOUT_MS),
-                    client.head(&url).send(),
+                    client.head(url).send(),
                 )
                 .await;
                 match result {
-                    Ok(Ok(resp))
-                        if resp.status().is_success()
-                            || resp.status() == reqwest::StatusCode::NOT_MODIFIED =>
-                    {
-                        Some(idx)
-                    }
+                    Ok(Ok(resp)) if resp.status() == reqwest::StatusCode::OK => Some(idx),
                     _ => None,
                 }
             })
@@ -108,6 +130,7 @@ async fn download_response_to_dest(
     dest: &Path,
     byte_limit: u64,
     artifact: &str,
+    progress: Option<&ProgressTask>,
 ) -> Result<()> {
     if let Some(length) = response.content_length() {
         anyhow::ensure!(
@@ -116,10 +139,14 @@ async fn download_response_to_dest(
         );
     }
 
-    let (std_file, temporary_path) = begin_same_dir_temp(dest)?;
-    let mut file = File::from_std(std_file);
+    let (std_file, temporary_path) = begin_same_dir_temp(dest).await?;
+    let mut writer = BufWriter::with_capacity(STAGING_WRITE_BUFFER_BYTES, File::from_std(std_file));
     let mut downloaded = 0_u64;
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         downloaded = downloaded
             .checked_add(u64::try_from(chunk.len()).context("Download chunk is too large")?)
             .with_context(|| format!("{artifact} byte count overflowed"))?;
@@ -127,11 +154,142 @@ async fn download_response_to_dest(
             downloaded <= byte_limit,
             "{artifact} exceeded the {byte_limit}-byte limit"
         );
-        file.write_all(&chunk)
+        writer
+            .write_all(&chunk)
             .await
             .context("Write error during download")?;
+        if let Some(task) = progress {
+            task.set_position(downloaded);
+        }
     }
-    persist_same_dir_temp(file, temporary_path, dest).await
+    anyhow::ensure!(downloaded > 0, "{artifact} was empty");
+    writer.flush().await.context("Failed to flush download")?;
+    let modified = response
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|value| httpdate::parse_http_date(value.to_str().ok()?).ok())
+        .filter(|time| *time <= SystemTime::now());
+    persist_same_dir_temp(writer.into_inner(), temporary_path, dest, modified).await
+}
+
+async fn stage_unchanged_database(live: &Path, staged: &Path, modified: SystemTime) -> Result<()> {
+    // The live entry can change while waiting for a conditional HTTP response.
+    let source = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(live)
+        .await?;
+    let metadata = source.metadata().await?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.modified()? == modified,
+        "Live database changed before staging: {}",
+        live.display()
+    );
+    let mut source = source.take(MAX_SYNC_DB_BYTES + 1);
+    let (std_file, temporary_path) = begin_same_dir_temp(staged).await?;
+    let mut writer = BufWriter::with_capacity(STAGING_WRITE_BUFFER_BYTES, File::from_std(std_file));
+    let copied = tokio::io::copy(&mut source, &mut writer).await?;
+    anyhow::ensure!(
+        copied == metadata.len() && (1..=MAX_SYNC_DB_BYTES).contains(&copied),
+        "Invalid live database length: {copied}"
+    );
+    writer
+        .flush()
+        .await
+        .context("Failed to flush staged database")?;
+    // A 304 must not advance the next If-Modified-Since to the local copy time.
+    persist_same_dir_temp(writer.into_inner(), temporary_path, staged, Some(modified)).await
+}
+
+enum SignatureDownloadOutcome {
+    Ok,
+    Retryable(anyhow::Error),
+    NextMirror(anyhow::Error),
+}
+
+async fn download_database_signature_once(
+    client: &Client,
+    database_url: &str,
+    staged_signature: &Path,
+    live_signature: &Path,
+    siglevel: alpm::SigLevel,
+) -> SignatureDownloadOutcome {
+    match tokio::fs::remove_file(staged_signature).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return SignatureDownloadOutcome::NextMirror(
+                anyhow::Error::new(error).context("Failed to clear a staged database signature"),
+            );
+        }
+    }
+    if !siglevel.contains(alpm::SigLevel::DATABASE) {
+        return SignatureDownloadOutcome::Ok;
+    }
+
+    let signature_url = append_url_path(database_url, ".sig");
+    let safe_url = crate::core::http::redact_url(&signature_url);
+    let response = match client
+        .get(&signature_url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            let error = error.without_url();
+            let retryable = crate::core::http::is_retryable_error(&error);
+            let wrapped = anyhow::Error::new(error).context(format!(
+                "Failed to download database signature from {safe_url}"
+            ));
+            return if retryable {
+                SignatureDownloadOutcome::Retryable(wrapped)
+            } else {
+                SignatureDownloadOutcome::NextMirror(wrapped)
+            };
+        }
+    };
+    if response.status() == reqwest::StatusCode::NOT_FOUND
+        && siglevel.contains(alpm::SigLevel::DATABASE_OPTIONAL)
+    {
+        // A missing optional signature must not downgrade a signed repository.
+        match live_entry_metadata_async(live_signature).await {
+            Ok(None) => return SignatureDownloadOutcome::Ok,
+            Ok(Some(_)) => {
+                return SignatureDownloadOutcome::NextMirror(anyhow::anyhow!(
+                    "Mirror {safe_url} served no database signature, but {} already exists; \
+                     refusing to downgrade this repository to an unsigned database. \
+                     Fix the mirror, or delete that signature file to accept unsigned databases.",
+                    live_signature.display()
+                ));
+            }
+            Err(error) => return SignatureDownloadOutcome::NextMirror(error),
+        }
+    }
+    if crate::core::http::is_retryable_status(response.status()) {
+        return SignatureDownloadOutcome::Retryable(anyhow::anyhow!(
+            "HTTP {} while downloading database signature from {safe_url}",
+            response.status()
+        ));
+    }
+    if response.status() != reqwest::StatusCode::OK {
+        return SignatureDownloadOutcome::NextMirror(anyhow::anyhow!(
+            "HTTP {} while downloading database signature from {safe_url}",
+            response.status()
+        ));
+    }
+    match download_response_to_dest(
+        response,
+        staged_signature,
+        MAX_SYNC_SIGNATURE_BYTES,
+        "Package database signature",
+        None,
+    )
+    .await
+    {
+        Ok(()) => SignatureDownloadOutcome::Ok,
+        Err(error) => SignatureDownloadOutcome::Retryable(error),
+    }
 }
 
 async fn download_database_signature(
@@ -141,103 +299,58 @@ async fn download_database_signature(
     live_signature: &Path,
     siglevel: alpm::SigLevel,
 ) -> Result<()> {
-    match tokio::fs::remove_file(staged_signature).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Failed to clear a staged database signature"),
-    }
-    if !siglevel.contains(alpm::SigLevel::DATABASE) {
-        return Ok(());
-    }
-
-    let signature_url = build_signature_url(database_url);
-    let safe_url = crate::core::http::redact_url(&signature_url);
-    let response = client
-        .get(&signature_url)
-        .send()
+    let mut last_error = None;
+    for retry in 0..MAX_RETRIES {
+        if retry > 0 {
+            let backoff = crate::core::http::retry_backoff(
+                Duration::from_millis(INITIAL_BACKOFF_MS),
+                retry - 1,
+            );
+            tokio::time::sleep(backoff).await;
+        }
+        match download_database_signature_once(
+            client,
+            database_url,
+            staged_signature,
+            live_signature,
+            siglevel,
+        )
         .await
-        .with_context(|| format!("Failed to download database signature from {safe_url}"))?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND
-        && siglevel.contains(alpm::SigLevel::DATABASE_OPTIONAL)
-    {
-        // `DatabaseOptional` allows an unsigned database, but it must never
-        // let a mirror *downgrade* a repository that already carries a
-        // verified signature: a mirror that simply stops serving the .sig
-        // would otherwise be able to strip it and publish an unauthenticated
-        // database (csf sync signature-downgrade class). Treating it as a
-        // mirror failure makes the retry loop try the next mirror, and fails
-        // closed when every mirror omits the signature.
-        anyhow::ensure!(
-            !live_signature.exists(),
-            "Mirror {safe_url} served no database signature, but {} already exists; \
-             refusing to downgrade this repository to an unsigned database. \
-             Fix the mirror, or delete that signature file to accept unsigned databases.",
-            live_signature.display()
-        );
-        return Ok(());
+        {
+            SignatureDownloadOutcome::Ok => return Ok(()),
+            SignatureDownloadOutcome::Retryable(error) => last_error = Some(error),
+            SignatureDownloadOutcome::NextMirror(error) => return Err(error),
+        }
     }
-    anyhow::ensure!(
-        response.status().is_success(),
-        "HTTP {} while downloading database signature from {safe_url}",
-        response.status()
-    );
-    download_response_to_dest(
-        response,
-        staged_signature,
-        MAX_SYNC_SIGNATURE_BYTES,
-        "Package database signature",
-    )
-    .await
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Failed to download database signature")))
 }
 
 async fn download_db(
     client: &Client,
-    urls: Vec<String>,
+    mut urls: Vec<String>,
     staged_dest: &Path,
     staged_signature: &Path,
     live_dest: &Path,
     siglevel: alpm::SigLevel,
     task: &ProgressTask,
 ) -> Result<()> {
-    // The live signature path is the live database path with `.sig` appended,
-    // matching the `signature_destination` naming used when staging.
-    let live_signature = {
-        let mut path = live_dest.as_os_str().to_os_string();
-        path.push(".sig");
-        PathBuf::from(path)
-    };
+    let live_signature = signature_path_for(live_dest);
 
-    let existing_mtime = if live_dest.exists() {
-        tokio::fs::metadata(live_dest)
-            .await
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|d| httpdate::fmt_http_date(std::time::UNIX_EPOCH + d))
-            })
-    } else {
-        None
-    };
+    // Publication replaces the entry itself. Never reuse a symlink target on a 304.
+    let existing_mtime = tokio::fs::symlink_metadata(live_dest)
+        .await
+        .ok()
+        .filter(|meta| meta.is_file() && (1..=MAX_SYNC_DB_BYTES).contains(&meta.len()))
+        .and_then(|meta| meta.modified().ok())
+        .filter(|time| (UNIX_EPOCH..=SystemTime::now()).contains(time));
 
-    let urls = if existing_mtime.is_some() || urls.len() <= 1 {
-        urls
-    } else {
+    if existing_mtime.is_none() && urls.len() > 1 {
         task.set_message("racing mirrors...");
-        if let Some(fastest_idx) = race_mirrors(client, &urls).await {
-            let mut reordered = Vec::with_capacity(urls.len());
-            reordered.push(urls[fastest_idx].clone());
-            for (i, url) in urls.iter().enumerate() {
-                if i != fastest_idx {
-                    reordered.push(url.clone());
-                }
-            }
-            reordered
-        } else {
-            urls
+        let probe_count = urls.len().min(MAX_MIRRORS_PER_REPO);
+        if let Some(fastest_idx) = race_mirrors(client, &urls[..probe_count]).await {
+            urls[..=fastest_idx].rotate_right(1);
         }
-    };
+    }
 
     let mut last_error = None;
 
@@ -257,14 +370,20 @@ async fn download_db(
                 tokio::time::sleep(backoff).await;
             }
 
-            let mut req = client.get(url);
-            if let Some(ref mtime) = existing_mtime {
-                req = req.header(reqwest::header::IF_MODIFIED_SINCE, mtime);
+            let mut req = client
+                .get(url)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if let Some(mtime) = existing_mtime {
+                req = req.header(
+                    reqwest::header::IF_MODIFIED_SINCE,
+                    httpdate::fmt_http_date(mtime),
+                );
             }
 
             let response = match req.send().await {
                 Ok(resp) => resp,
                 Err(e) => {
+                    let e = e.without_url();
                     last_error = Some(anyhow::anyhow!("Failed to connect to {safe_url}: {e}"));
                     if crate::core::http::is_retryable_error(&e) {
                         continue;
@@ -274,7 +393,11 @@ async fn download_db(
             };
 
             if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-                tokio::fs::copy(live_dest, staged_dest)
+                let Some(mtime) = existing_mtime else {
+                    last_error = Some(anyhow::anyhow!("Unexpected HTTP 304 from {safe_url}"));
+                    break;
+                };
+                stage_unchanged_database(live_dest, staged_dest, mtime)
                     .await
                     .with_context(|| {
                         format!("Failed to stage unchanged database {}", live_dest.display())
@@ -294,7 +417,7 @@ async fn download_db(
                     }
                     Err(error) => {
                         last_error = Some(error);
-                        continue;
+                        break;
                     }
                 }
             }
@@ -304,21 +427,20 @@ async fn download_db(
                 continue;
             }
 
-            if !response.status().is_success() {
+            if response.status() != reqwest::StatusCode::OK {
                 last_error = Some(anyhow::anyhow!("HTTP {}: {safe_url}", response.status()));
                 break;
             }
 
-            let total_size = response.content_length().unwrap_or(0);
-            if total_size > 0 {
-                task.set_total(Some(total_size));
-            }
+            task.set_position(0);
+            task.set_total(response.content_length());
 
             if let Err(error) = download_response_to_dest(
                 response,
                 staged_dest,
                 MAX_SYNC_DB_BYTES,
                 "Package database",
+                Some(task),
             )
             .await
             {
@@ -335,7 +457,7 @@ async fn download_db(
             .await
             {
                 last_error = Some(error);
-                continue;
+                break;
             }
 
             task.finish(Outcome::Done);
@@ -440,11 +562,59 @@ fn commit_staged_databases(
     commit_staged_files(&files, failed_downloads, database_root, staging)
 }
 
+type LiveFileStamp = Option<(u64, u64, u64, Option<SystemTime>, i64, i64)>;
+
+fn live_entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Failed to inspect {}", path.display())),
+    }
+}
+
+async fn live_entry_metadata_async(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Failed to inspect {}", path.display())),
+    }
+}
+
+fn observe_live_file_stamps(paths: &[PathBuf]) -> Result<Vec<LiveFileStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    paths
+        .iter()
+        .map(|path| {
+            Ok(live_entry_metadata(path)?.map(|meta| {
+                (
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.modified().ok(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            }))
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn commit_staged_files(
     files: &[StagedFile],
     failed_downloads: usize,
     database_root: &Path,
     staging: &mut tempfile::TempDir,
+) -> Result<()> {
+    commit_staged_files_checked(files, failed_downloads, database_root, staging, None)
+}
+
+fn commit_staged_files_checked(
+    files: &[StagedFile],
+    failed_downloads: usize,
+    database_root: &Path,
+    staging: &mut tempfile::TempDir,
+    expected_live_stamps: Option<&[LiveFileStamp]>,
 ) -> Result<()> {
     anyhow::ensure!(
         failed_downloads == 0,
@@ -466,6 +636,27 @@ fn commit_staged_files(
             database_root.display()
         )
     })?;
+    let publication = publish_under_lock(files, staging, expected_live_stamps);
+    let release = alpm
+        .trans_release()
+        .context("Failed to release package database lock");
+    publication.and(release)
+}
+
+fn publish_under_lock(
+    files: &[StagedFile],
+    staging: &mut tempfile::TempDir,
+    expected_live_stamps: Option<&[LiveFileStamp]>,
+) -> Result<()> {
+    if let Some(expected) = expected_live_stamps {
+        let dest_paths: Vec<PathBuf> = files.iter().map(|f| f.destination.clone()).collect();
+        let current = observe_live_file_stamps(&dest_paths)?;
+        if current != expected {
+            anyhow::bail!(
+                "Package databases changed concurrently while downloading; refusing to publish stale view"
+            );
+        }
+    }
     let mut publications = files
         .iter()
         .map(|file| DatabasePublication {
@@ -605,13 +796,46 @@ fn commit_staged_files(
             );
         }
     }
-    alpm.trans_release()
-        .context("Failed to release package database lock")
+    Ok(())
+}
+
+fn enforce_required_database_signature(
+    mut level: alpm::SigLevel,
+    require_pgp: bool,
+) -> alpm::SigLevel {
+    if require_pgp {
+        level.insert(alpm::SigLevel::DATABASE);
+        level.remove(
+            alpm::SigLevel::DATABASE_OPTIONAL
+                | alpm::SigLevel::DATABASE_MARGINAL_OK
+                | alpm::SigLevel::DATABASE_UNKNOWN_OK
+                | alpm::SigLevel::USE_DEFAULT,
+        );
+    }
+    level
+}
+
+fn effective_database_siglevel(
+    default: alpm::SigLevel,
+    configured: Option<&str>,
+    require_pgp: bool,
+) -> Result<alpm::SigLevel> {
+    let siglevel = crate::package_managers::alpm_ops::repository_siglevel(default, configured)?;
+    Ok(enforce_required_database_signature(siglevel, require_pgp))
 }
 
 fn verify_staged_databases(
     staged_database_root: &Path,
     config: &crate::core::pacman_conf::PacmanConfig,
+) -> Result<()> {
+    let require_pgp = crate::core::security::SecurityPolicy::load_current()?.require_pgp;
+    verify_staged_databases_with_policy(staged_database_root, config, require_pgp)
+}
+
+fn verify_staged_databases_with_policy(
+    staged_database_root: &Path,
+    config: &crate::core::pacman_conf::PacmanConfig,
+    require_pgp: bool,
 ) -> Result<()> {
     let root = paths::pacman_root_result()?;
     let mut alpm = crate::package_managers::alpm_ops::open_alpm_at(&root, staged_database_root)
@@ -623,10 +847,8 @@ fn verify_staged_databases(
         repo.usage
             .contains(crate::core::pacman_conf::RepoUsage::SYNC)
     }) {
-        let siglevel = crate::package_managers::alpm_ops::repository_siglevel(
-            policy.default,
-            repo.sig_level.as_deref(),
-        )?;
+        let siglevel =
+            effective_database_siglevel(policy.default, repo.sig_level.as_deref(), require_pgp)?;
         let database = alpm
             .register_syncdb(repo.name.as_str(), siglevel)
             .with_context(|| format!("Failed to register staged database '{}'", repo.name))?;
@@ -643,19 +865,38 @@ struct StagedRepository {
     signature_destination: PathBuf,
 }
 
-/// Synchronize configured package databases concurrently.
-pub async fn sync_databases_parallel() -> Result<()> {
+struct SyncPreparation {
+    config: crate::core::pacman_conf::PacmanConfig,
+    database_root: PathBuf,
+    initial_live_stamps: Vec<LiveFileStamp>,
+    staging: tempfile::TempDir,
+    staged_database_root: PathBuf,
+    staged_sync_dir: PathBuf,
+    repos_to_sync: Vec<(String, Vec<String>, PathBuf, alpm::SigLevel)>,
+}
+
+fn prepare_sync() -> Result<SyncPreparation> {
     let config = crate::core::pacman_conf::PacmanConfig::parse(paths::pacman_conf_path())
         .context("Failed to load repository servers from pacman.conf")?;
     let repository_urls = repository_database_urls(&config)?;
-
-    // Sync directory (we should already be root at this point)
     let sync_dir = paths::pacman_sync_dir_result()?;
-    if !sync_dir.exists() {
-        tokio::fs::create_dir_all(&sync_dir)
-            .await
-            .with_context(|| format!("Failed to create {}", sync_dir.display()))?;
-    }
+    let database_root = sync_dir
+        .parent()
+        .context("Package sync directory has no database root")?
+        .to_path_buf();
+    std::fs::create_dir_all(&sync_dir)
+        .with_context(|| format!("Failed to create {}", sync_dir.display()))?;
+
+    let initial_live_destinations: Vec<PathBuf> = repository_urls
+        .iter()
+        .flat_map(|(name, _)| {
+            [
+                sync_dir.join(format!("{name}.db")),
+                sync_dir.join(format!("{name}.db.sig")),
+            ]
+        })
+        .collect();
+    let initial_live_stamps = observe_live_file_stamps(&initial_live_destinations)?;
 
     // Download the complete repository set into a same-filesystem staging
     // directory. A failed mirror must not leave a mix of old and new live DBs.
@@ -665,15 +906,12 @@ pub async fn sync_databases_parallel() -> Result<()> {
         .with_context(|| format!("Failed to stage databases in {}", sync_dir.display()))?;
     let staged_database_root = staging.path().join("database-root");
     let staged_sync_dir = staged_database_root.join("sync");
-    tokio::fs::create_dir_all(&staged_sync_dir)
-        .await
+    std::fs::create_dir_all(&staged_sync_dir)
         .context("Failed to create staged pacman sync directory")?;
-
-    // Set up progress lanes
-    let client = download_client().clone();
 
     // Repository names do not imply a mirror source: an enterprise [core]
     // override must never be replaced with the host's global mirrorlist.
+    let require_pgp = crate::core::security::SecurityPolicy::load_current()?.require_pgp;
     let signature_policy = crate::package_managers::alpm_ops::signature_policy(&config)?;
     let repos_to_sync: Vec<(String, Vec<String>, PathBuf, alpm::SigLevel)> = repository_urls
         .into_iter()
@@ -683,42 +921,62 @@ pub async fn sync_databases_parallel() -> Result<()> {
                 .iter()
                 .find(|repo| repo.name == name)
                 .with_context(|| format!("Missing pacman policy for repository '{name}'"))?;
-            let siglevel = crate::package_managers::alpm_ops::repository_siglevel(
+            let siglevel = effective_database_siglevel(
                 signature_policy.default,
                 repo.sig_level.as_deref(),
+                require_pgp,
             )?;
             let destination = sync_dir.join(format!("{name}.db"));
             Ok((name, urls, destination, siglevel))
         })
         .collect::<Result<_>>()?;
 
-    // Create progress lanes
-    let progress_lanes: Vec<ProgressTask> = repos_to_sync
-        .iter()
-        .map(|(name, _, _, _)| {
-            let task = ProgressTask::start(&TaskSpec {
-                label: name.clone(),
-                kind: TaskKind::Bytes { total: None },
-                accent: Accent::Database,
-            });
-            task.set_message("connecting");
-            task
-        })
-        .collect();
+    Ok(SyncPreparation {
+        config,
+        database_root,
+        initial_live_stamps,
+        staging,
+        staged_database_root,
+        staged_sync_dir,
+        repos_to_sync,
+    })
+}
 
+/// Synchronize configured package databases concurrently.
+pub async fn sync_databases_parallel() -> Result<()> {
+    sync_databases_parallel_with_count().await.map(|_| ())
+}
+
+pub(crate) async fn sync_databases_parallel_with_count() -> Result<usize> {
+    let SyncPreparation {
+        config,
+        database_root,
+        initial_live_stamps,
+        staging,
+        staged_database_root,
+        staged_sync_dir,
+        repos_to_sync,
+    } = tokio::task::spawn_blocking(prepare_sync)
+        .await
+        .context("Database sync preparation task failed")??;
+
+    let client = download_client().clone();
     let repos_count = repos_to_sync.len();
     let mut tasks = tokio::task::JoinSet::new();
     let sync_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_REPO_SYNCS));
 
     let mut staged_repositories = Vec::with_capacity(repos_count);
-    for (i, (name, urls, destination, siglevel)) in repos_to_sync.into_iter().enumerate() {
+    for (name, urls, destination, siglevel) in repos_to_sync {
         let client = client.clone();
-        let Some(task) = progress_lanes.get(i).cloned() else {
-            continue;
-        };
+        let task = ProgressTask::start(&TaskSpec {
+            label: name.clone(),
+            kind: TaskKind::Bytes { total: None },
+            accent: Accent::Database,
+        });
+        task.set_message("connecting");
         let staged = staged_sync_dir.join(format!("{name}.db"));
         let staged_signature = staged_sync_dir.join(format!("{name}.db.sig"));
-        let signature_destination = sync_dir.join(format!("{name}.db.sig"));
+        let signature_destination = signature_path_for(&destination);
         staged_repositories.push(StagedRepository {
             database: staged.clone(),
             database_destination: destination.clone(),
@@ -745,7 +1003,6 @@ pub async fn sync_databases_parallel() -> Result<()> {
         });
     }
 
-    // Wait for all downloads
     let mut errors = Vec::with_capacity(repos_count);
     while let Some(result) = tasks.join_next().await {
         match result {
@@ -756,61 +1013,64 @@ pub async fn sync_databases_parallel() -> Result<()> {
     }
 
     crate::cli::modern_ui::clear_live_progress();
-    println!();
+    if crate::cli::modern_ui::output_mode() != crate::cli::modern_ui::OutputMode::Quiet {
+        println!();
+    }
 
-    if errors.is_empty() {
+    let staging = if errors.is_empty() {
         let staged_database_root = staged_database_root.clone();
         let verification_config = config.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            verify_staged_databases(&staged_database_root, &verification_config)
+        let (staging, verification) = tokio::task::spawn_blocking(move || {
+            let verification = verify_staged_databases(&staged_database_root, &verification_config);
+            (staging, verification)
         })
         .await
-        .context("Staged database verification task failed")?
-        {
+        .context("Staged database verification task failed")?;
+        if let Err(error) = verification {
             errors.push(error);
         }
-    }
+        staging
+    } else {
+        staging
+    };
 
     for error in &errors {
         tracing::error!("Sync error: {error}");
     }
-    let staged_files = staged_repositories
-        .into_iter()
-        .flat_map(|repo| {
-            let signature_present = repo.signature.is_file();
-            [
-                StagedFile {
-                    staged: repo.database,
-                    destination: repo.database_destination,
-                    publish: true,
-                },
-                StagedFile {
-                    staged: repo.signature,
-                    destination: repo.signature_destination,
-                    publish: signature_present,
-                },
-            ]
-        })
-        .collect::<Vec<_>>();
-    let database_root = sync_dir
-        .parent()
-        .context("Package sync directory has no database root")?
-        .to_path_buf();
     let failed_downloads = errors.len();
     tokio::task::spawn_blocking(move || {
+        let staged_files = staged_repositories
+            .into_iter()
+            .flat_map(|repo| {
+                let signature_present = repo.signature.is_file();
+                [
+                    StagedFile {
+                        staged: repo.database,
+                        destination: repo.database_destination,
+                        publish: true,
+                    },
+                    StagedFile {
+                        staged: repo.signature,
+                        destination: repo.signature_destination,
+                        publish: signature_present,
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
         let mut staging = staging;
-        let result = commit_staged_files(
+        let result = commit_staged_files_checked(
             &staged_files,
             failed_downloads,
             &database_root,
             &mut staging,
+            Some(&initial_live_stamps),
         );
         crate::package_managers::alpm_direct::clear_alpm_cache();
         result
     })
     .await
     .context("Package database publication task failed")??;
-    Ok(())
+    Ok(repos_count)
 }
 
 fn repository_database_urls(
@@ -839,8 +1099,7 @@ fn repository_database_urls(
             );
             let urls = servers
                 .iter()
-                .take(MAX_MIRRORS_PER_REPO)
-                .map(|server| format!("{server}/{}.db", repo.name))
+                .map(|server| append_url_path(server, &format!("/{}.db", repo.name)))
                 .collect();
             Ok((repo.name.clone(), urls))
         })
@@ -850,6 +1109,72 @@ fn repository_database_urls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unchanged_database_keeps_timestamp_but_replacement_changes_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("core.db");
+        let staged = dir.path().join("staged.db");
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::write(&live, b"database")?;
+        std::fs::File::open(&live)?.set_modified(modified)?;
+        let paths = std::slice::from_ref(&live);
+        let before = observe_live_file_stamps(paths)?;
+        stage_unchanged_database(&live, &staged, modified).await?;
+        assert_eq!(std::fs::read(&staged)?, b"database");
+        assert_eq!(std::fs::metadata(&staged)?.modified()?, modified);
+        std::fs::rename(staged, &live)?;
+        assert_ne!(before, observe_live_file_stamps(paths)?);
+        Ok(())
+    }
+
+    #[test]
+    fn live_stamps_distinguish_absence_from_dangling_links_and_inspection_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let signature = dir.path().join("core.db.sig");
+        let paths = std::slice::from_ref(&signature);
+        assert_eq!(observe_live_file_stamps(paths)?, [None]);
+        std::os::unix::fs::symlink(dir.path().join("missing"), &signature)?;
+        assert!(observe_live_file_stamps(paths)?[0].is_some());
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"data")?;
+        let error = observe_live_file_stamps(&[file.join("core.db")]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unchanged_database_refuses_a_swapped_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("core.db");
+        let staged = dir.path().join("staged.db");
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"unrelated")?;
+        let modified = std::fs::metadata(&target)?.modified()?;
+        std::os::unix::fs::symlink(target, &live)?;
+        let result = stage_unchanged_database(&live, &staged, modified).await;
+        assert!(result.is_err());
+        assert!(!staged.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_live_database_cannot_replace_a_staged_download() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("core.db");
+        let staged = dir.path().join("staged.db");
+        std::fs::write(&live, b"")?;
+        std::fs::write(&staged, b"previous")?;
+        let modified = std::fs::metadata(&live)?.modified()?;
+        let result = stage_unchanged_database(&live, &staged, modified).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(staged)?, b"previous");
+        Ok(())
+    }
 
     #[test]
     fn repository_database_urls_respect_sync_usage() {
@@ -863,6 +1188,46 @@ mod tests {
             urls[0].1,
             ["https://mirror.example/visible/os/x86_64/visible.db"]
         );
+    }
+
+    #[test]
+    fn missing_staged_file_releases_publication_lock() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut staging = tempfile::tempdir_in(root.path())?;
+        let files = [StagedFile {
+            staged: staging.path().join("missing.db"),
+            destination: root.path().join("core.db"),
+            publish: true,
+        }];
+        let error = commit_staged_files(&files, 0, root.path(), &mut staging).unwrap_err();
+        assert!(error.to_string().contains("Missing staged database"));
+        assert!(!root.path().join("db.lck").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_failure_releases_publication_lock() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut staging = tempfile::tempdir_in(root.path())?;
+        let parent = root.path().join("bad-parent");
+        std::fs::write(&parent, b"file")?;
+        let staged = staging.path().join("core.db");
+        std::fs::write(&staged, b"new")?;
+        let files = [StagedFile {
+            staged: staged.clone(),
+            destination: parent.join("core.db"),
+            publish: true,
+        }];
+        let error =
+            commit_staged_files_checked(&files, 0, root.path(), &mut staging, Some(&[None]))
+                .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert!(!root.path().join("db.lck").try_exists()?);
+        assert_eq!(std::fs::read(staged)?, b"new");
+        Ok(())
     }
 
     #[test]
@@ -1175,8 +1540,6 @@ mod tests {
 
     #[test]
     fn published_database_is_world_readable_like_pacman() {
-        use std::os::unix::fs::PermissionsExt;
-
         let mut directory = tempfile::tempdir().expect("database directory");
         let live = directory.path().join("core.db");
         let staged = directory.path().join("core.db.staged");
@@ -1201,6 +1564,16 @@ mod tests {
         );
     }
 
+    fn write_empty_catalog(database: &Path) {
+        let file = std::fs::File::create(database).expect("create valid empty catalog");
+        let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        tar::Builder::new(gzip)
+            .into_inner()
+            .unwrap()
+            .finish()
+            .unwrap();
+    }
+
     #[test]
     fn staged_database_verification_accepts_missing_optional_signature() {
         let directory = tempfile::tempdir().expect("staging root");
@@ -1218,15 +1591,34 @@ mod tests {
         .expect("pacman config");
 
         assert!(verify_staged_databases(&database_root, &config).is_err());
-        let file = std::fs::File::create(&database).expect("create valid empty catalog");
-        let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-        tar::Builder::new(gzip)
-            .into_inner()
-            .unwrap()
-            .finish()
-            .unwrap();
+        write_empty_catalog(&database);
         verify_staged_databases(&database_root, &config)
             .expect("DatabaseOptional must permit an absent detached signature");
+        let enforced = verify_staged_databases_with_policy(&database_root, &config, true)
+            .expect_err("require_pgp must reject an unsigned DatabaseOptional repository");
+        assert!(
+            enforced
+                .to_string()
+                .contains("Staged database verification failed")
+        );
+    }
+
+    #[test]
+    fn require_pgp_enforces_trusted_database_signatures() {
+        let permissive = alpm::SigLevel::DATABASE_OPTIONAL
+            | alpm::SigLevel::DATABASE_MARGINAL_OK
+            | alpm::SigLevel::DATABASE_UNKNOWN_OK
+            | alpm::SigLevel::USE_DEFAULT;
+        assert_eq!(
+            enforce_required_database_signature(permissive, false),
+            permissive
+        );
+        let enforced = enforce_required_database_signature(permissive, true);
+        assert!(enforced.contains(alpm::SigLevel::DATABASE));
+        assert!(!enforced.contains(alpm::SigLevel::DATABASE_OPTIONAL));
+        assert!(!enforced.contains(alpm::SigLevel::DATABASE_MARGINAL_OK));
+        assert!(!enforced.contains(alpm::SigLevel::DATABASE_UNKNOWN_OK));
+        assert!(!enforced.contains(alpm::SigLevel::USE_DEFAULT));
     }
 
     #[test]
@@ -1237,7 +1629,7 @@ mod tests {
         let keyring = directory.path().join("gnupg");
         std::fs::create_dir_all(&sync_dir).expect("staged sync directory");
         std::fs::create_dir_all(&keyring).expect("test keyring directory");
-        std::fs::write(sync_dir.join("core.db"), b"database").expect("staged database");
+        write_empty_catalog(&sync_dir.join("core.db"));
         std::fs::write(sync_dir.join("core.db.sig"), b"not-an-openpgp-signature")
             .expect("invalid detached signature");
         let config = crate::core::pacman_conf::PacmanConfig::parse_str(&format!(
@@ -1258,12 +1650,14 @@ mod tests {
     #[test]
     fn database_signature_url_tracks_database_url() {
         assert_eq!(
-            build_signature_url("https://mirror.example/core/os/x86_64/core.db"),
+            append_url_path("https://mirror.example/core/os/x86_64/core.db", ".sig"),
             "https://mirror.example/core/os/x86_64/core.db.sig"
         );
+        let db = append_url_path("https://backup.example/extra/?id=1", "/extra.db");
+        assert_eq!(db, "https://backup.example/extra/extra.db?id=1");
         assert_eq!(
-            build_signature_url("https://backup.example/extra/extra.db"),
-            "https://backup.example/extra/extra.db.sig"
+            append_url_path(&db, ".sig"),
+            "https://backup.example/extra/extra.db.sig?id=1"
         );
     }
 
@@ -1331,5 +1725,294 @@ mod tests {
         let error =
             repository_database_urls(&config).expect_err("missing repo policy must fail closed");
         assert!(error.to_string().contains("extra"), "{error:#}");
+    }
+
+    async fn spawn_http_script(responses: Vec<&'static str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept test connection");
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write test response");
+            }
+        });
+        format!("http://{addr}/core.db")
+    }
+
+    #[tokio::test]
+    async fn staging_and_live_metadata_error_paths_are_covered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"file")?;
+
+        let mkdir_err = begin_same_dir_temp(&blocker.join("nested/core.db"))
+            .await
+            .expect_err("cannot create directory beneath regular file");
+        assert!(
+            mkdir_err
+                .to_string()
+                .contains("Failed to create download directory")
+        );
+
+        let temp_err = begin_same_dir_temp(Path::new("/proc/core.db"))
+            .await
+            .expect_err("cannot create temp file in procfs root");
+        assert!(
+            temp_err
+                .to_string()
+                .contains("Failed to create temporary download")
+        );
+
+        let live = dir.path().join("core.db");
+        std::fs::write(&live, b"db")?;
+        let wrong_mtime = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let stale_err = stage_unchanged_database(&live, &dir.path().join("staged.db"), wrong_mtime)
+            .await
+            .expect_err("mtime mismatch must fail");
+        assert!(
+            stale_err
+                .to_string()
+                .contains("Live database changed before staging")
+        );
+
+        assert!(
+            live_entry_metadata_async(&dir.path().join("missing"))
+                .await?
+                .is_none()
+        );
+        assert!(live_entry_metadata_async(&live).await?.is_some());
+        let meta_err = live_entry_metadata_async(&blocker.join("child"))
+            .await
+            .expect_err("non-directory parent must fail");
+        assert!(meta_err.to_string().contains("Failed to inspect"));
+
+        let mut staging = tempfile::tempdir_in(dir.path())?;
+        let staged = staging.path().join("core.staged");
+        std::fs::write(&staged, b"new")?;
+        let files = [StagedFile {
+            staged,
+            destination: live,
+            publish: true,
+        }];
+        let concurrent_err =
+            commit_staged_files_checked(&files, 0, dir.path(), &mut staging, Some(&[None]))
+                .expect_err("changed live stamp must abort publication");
+        assert!(concurrent_err.to_string().contains("changed concurrently"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signature_download_outcomes_and_retries_are_covered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = Client::new();
+        let live_sig = dir.path().join("core.db.sig");
+        let staged_dir_sig = dir.path().join("staged-dir.sig");
+        std::fs::create_dir(&staged_dir_sig)?;
+
+        let clear_err = download_database_signature(
+            &client,
+            "http://127.0.0.1:1/core.db",
+            &staged_dir_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("directory at staged signature cannot be cleared");
+        assert!(
+            clear_err
+                .to_string()
+                .contains("Failed to clear a staged database signature")
+        );
+
+        let staged_sig = dir.path().join("core.db.sig.staged");
+        let invalid_url_err = download_database_signature(
+            &client,
+            "not-a-url",
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("invalid URL fails immediately without retrying");
+        assert!(
+            invalid_url_err
+                .to_string()
+                .contains("Failed to download database signature")
+        );
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let closed_addr = closed.local_addr()?;
+        drop(closed);
+        let closed_err = download_database_signature(
+            &client,
+            &format!("http://{closed_addr}/core.db"),
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("refused connection exhausts retries");
+        assert!(
+            closed_err
+                .to_string()
+                .contains("Failed to download database signature")
+        );
+
+        let r404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r503 =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r200_empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let optional = alpm::SigLevel::DATABASE | alpm::SigLevel::DATABASE_OPTIONAL;
+
+        let url_opt_ok = spawn_http_script(vec![r404]).await;
+        download_database_signature(&client, &url_opt_ok, &staged_sig, &live_sig, optional).await?;
+
+        std::fs::write(&live_sig, b"existing-sig")?;
+        let url_downgrade = spawn_http_script(vec![r404]).await;
+        let downgrade_err =
+            download_database_signature(&client, &url_downgrade, &staged_sig, &live_sig, optional)
+                .await
+                .expect_err("existing live signature blocks unsigned downgrade");
+        assert!(downgrade_err.to_string().contains("refusing to downgrade"));
+
+        let blocker = dir.path().join("blocker-sig");
+        std::fs::write(&blocker, b"file")?;
+        let url_bad_meta = spawn_http_script(vec![r404]).await;
+        let meta_err = download_database_signature(
+            &client,
+            &url_bad_meta,
+            &staged_sig,
+            &blocker.join("core.db.sig"),
+            optional,
+        )
+        .await
+        .expect_err("invalid live signature parent fails");
+        assert!(meta_err.to_string().contains("Failed to inspect"));
+
+        let url_503 = spawn_http_script(vec![r503, r503, r503]).await;
+        let retry_status_err = download_database_signature(
+            &client,
+            &url_503,
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("503 exhausts retries");
+        assert!(retry_status_err.to_string().contains("503"));
+
+        let url_403 = spawn_http_script(vec![r403]).await;
+        let forbidden_err = download_database_signature(
+            &client,
+            &url_403,
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("403 advances to next mirror");
+        assert!(forbidden_err.to_string().contains("403"));
+
+        let url_empty = spawn_http_script(vec![r200_empty, r200_empty, r200_empty]).await;
+        let empty_err = download_database_signature(
+            &client,
+            &url_empty,
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await
+        .expect_err("empty signature body exhausts retries");
+        assert!(empty_err.to_string().contains("was empty"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_db_covers_mirror_race_connect_err_304_and_sig_failures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = Client::new();
+        let staged = dir.path().join("staged.db");
+        let staged_sig = dir.path().join("staged.db.sig");
+        let live = dir.path().join("live.db");
+        let task = ProgressTask::start(&TaskSpec {
+            label: "core".to_string(),
+            kind: TaskKind::Bytes { total: None },
+            accent: Accent::Database,
+        });
+
+        let r200_head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let r200_db = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\ndb";
+        let r304 = "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n";
+        let r403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        let mirror_a = spawn_http_script(vec![r200_head, r200_db, r403]).await;
+        let mirror_b = spawn_http_script(vec![r403, r403]).await;
+        let race_err = download_db(
+            &client,
+            vec![mirror_a, mirror_b],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::DATABASE,
+            &task,
+        )
+        .await
+        .expect_err("mirror A sig failure and mirror B 403 both fail");
+        assert!(race_err.to_string().contains("403"));
+
+        let url_unexpected_304 = spawn_http_script(vec![r304]).await;
+        let unexpected_304_err = download_db(
+            &client,
+            vec![url_unexpected_304],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::DATABASE,
+            &task,
+        )
+        .await
+        .expect_err("304 without existing live database must fail");
+        assert!(
+            unexpected_304_err
+                .to_string()
+                .contains("Unexpected HTTP 304")
+        );
+
+        let connect_err = download_db(
+            &client,
+            vec!["not-a-url".to_string()],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::NONE,
+            &task,
+        )
+        .await
+        .expect_err("invalid URL fails to connect");
+        assert!(connect_err.to_string().contains("Failed to connect"));
+
+        std::fs::write(&live, b"db")?;
+        let url_304_sig_fail = spawn_http_script(vec![r304, r403]).await;
+        let sig_304_err = download_db(
+            &client,
+            vec![url_304_sig_fail],
+            &staged,
+            &staged_sig,
+            &live,
+            alpm::SigLevel::DATABASE,
+            &task,
+        )
+        .await
+        .expect_err("304 with failing signature fails");
+        assert!(sig_304_err.to_string().contains("403"));
+        Ok(())
     }
 }

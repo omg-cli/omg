@@ -13,8 +13,8 @@ import re
 import sys
 
 FILES = ["src/core/archive.rs", "src/core/runtime_resolver.rs", "src/core/http.rs",
-         "src/core/security/validation.rs", "src/core/security/policy.rs",
-         "src/core/security/secrets.rs"]
+         "src/core/security/validation.rs", "src/core/security/policy/mod.rs",
+         "src/core/security/policy/license.rs", "src/core/security/secrets.rs"]
 VERSION = "27.1.0"
 COUNTERS = {"CaughtMutant": "caught", "MissedMutant": "missed",
             "Timeout": "timeout", "Unviable": "unviable"}
@@ -30,6 +30,17 @@ def read_json(path):
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise ValueError(f"cannot read {path}: {error}") from error
+
+
+def same_json(left, right):
+    # Dict equality also equates nested JSON true, 1 and 1.0.
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_json(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
+    return left == right
 
 
 def metadata(args, index):
@@ -102,7 +113,7 @@ def verify_phases(outcome, baseline=False):
 
 def check_reports(args):
     directories = sorted(args.directory.glob("*/metadata.json"))
-    require(len(directories) == args.shards, "missing or unexpected shard metadata")
+    require(len(directories) == args.shards > 0, "missing or unexpected shard metadata")
     expected_manifest = None
     seen_shards = set()
     seen_mutants = set()
@@ -113,19 +124,20 @@ def check_reports(args):
         index = meta.get("shard_index")
         require(type(index) is int and 0 <= index < args.shards
                 and index not in seen_shards, "duplicate or invalid shard metadata index")
-        require(directory.name == f"shard-{index}" and meta == metadata(args, index),
+        require(directory.name == f"shard-{index}" and same_json(meta, metadata(args, index)),
                 "shard metadata differs from required directory/source/run/limits")
         seen_shards.add(index)
         manifest = read_json(directory / "expected-mutants.json")
-        expected = records(manifest)
         if expected_manifest is None:
+            expected_names = set(records(manifest))
             expected_manifest = manifest
-        require(manifest == expected_manifest, "full mutant manifests differ across shards")
+        else:
+            require(same_json(manifest, expected_manifest), "full mutant manifests differ across shards")
         width = (len(manifest) + args.shards - 1) // args.shards
         selected = records(manifest[index * width:(index + 1) * width])
         report_dir = directory / "mutants.out"
         reported = records(read_json(report_dir / "mutants.json"))
-        require(reported == selected, "shard mutant manifest differs from complete slice partition")
+        require(same_json(reported, selected), "shard mutant manifest differs from complete slice partition")
         report = read_json(report_dir / "outcomes.json")
         require(report.get("cargo_mutants_version") == VERSION, "cargo-mutants version differs")
         require(report.get("end_time") is not None, "incomplete mutation report (no end_time)")
@@ -147,7 +159,7 @@ def check_reports(args):
                     "unexpected mutant scenario")
             record = scenario["Mutant"]
             name = record.get("name")
-            require(name in selected and record == selected[name] and name not in actual
+            require(name in selected and same_json(record, selected[name]) and name not in actual
                     and name not in seen_mutants, "missing, duplicate, or unexpected mutant outcome")
             verify_phases(outcome)
             actual[name] = record
@@ -166,7 +178,7 @@ def check_reports(args):
                 and type(report.get("success")) is int and report["success"] == 0,
                 "inconsistent total/success counter")
         totals.update(counts)
-    require(seen_mutants == set(records(expected_manifest)), "incomplete aggregate mutant union")
+    require(seen_mutants == expected_names, "incomplete aggregate mutant union")
     viable = totals["caught"] + totals["missed"] + totals["timeout"]
     require(viable > 0, "mutation run tested zero viable mutants")
     score = totals["caught"] * 100 // viable

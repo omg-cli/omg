@@ -55,6 +55,7 @@ EOF
   detect_os() { printf linux; }
   detect_distro() { printf arch; }
   install_binary() { cp "$1" "$2"; }
+  install_binary_pair() { install_binary "$1" "$2" && install_binary "$3" "$4"; }
   IS_SOURCE_INSTALL=true SCRIPT_DIR="$work/project" INSTALL_DIR="$work/installed"
   build_omg
   grep -qx 'fresh omg' "$INSTALL_DIR/omg" || fail 'source installer copied a stale binary'
@@ -178,6 +179,14 @@ export TMPDIR="$scratch/tmp"
 export HOME="$scratch/home"
 mkdir -p "$HOME"
 
+for option in --case --staged-dir --release --distro --apt-abi --family --tier --executor --timeout-seconds --container-engine --evidence-dir; do
+  FAKE_INFO_EXIT=1 FAKE_ENGINE_ARGS="$scratch/empty-option-engine" \
+    assert_rc 2 "$runner" --evidence-dir "$scratch/empty-option-evidence" "$option" ""
+  grep -Fq -- "$option requires a value" "$scratch/command.out" || fail "missing diagnostic for empty $option"
+  [[ ! -e "$scratch/empty-option-evidence" ]] || fail "empty $option created evidence"
+  [[ ! -e "$scratch/empty-option-engine" ]] || fail "empty $option contacted the engine"
+done
+
 assert_rc 2 "$runner" --timeout-seconds 0
 assert_rc 2 "$runner" --timeout-seconds -1
 assert_rc 2 "$runner" --timeout-seconds 1.5
@@ -210,6 +219,13 @@ grep -q '"result":"HARNESS_ERROR"' "$(results_file "$scratch/missing-evidence")"
 
 make_stage "$scratch/valid"
 export FAKE_CONTAINER_STATE="$scratch/container-state"
+make_stage "$scratch/binary"
+binary_archive=omg-v9.9.9-x86_64-linux-arch.tar.gz
+binary_digest=$(sha256sum "$scratch/binary/$binary_archive" | awk '{print $1}')
+printf '%s *%s\n' "$binary_digest" "$binary_archive" > "$scratch/binary/$binary_archive.sha256"
+assert_rc 0 "$runner" "${base_args[@]}" --staged-dir "$scratch/binary" --evidence-dir "$scratch/binary-evidence"
+printf '%s  %s \n' "$binary_digest" "$binary_archive" > "$scratch/binary/$binary_archive.sha256"
+assert_rc 3 "$runner" "${base_args[@]}" --staged-dir "$scratch/binary" --evidence-dir "$scratch/space-evidence"
 if [[ -r /proc/self/status && -x /usr/bin/setpriv ]]; then
   arch_probe="$scratch/arch-mutation-probe"
   arch_bin=omg-v9.9.9-x86_64-linux-arch/omg

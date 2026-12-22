@@ -51,13 +51,20 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## GPL-3.0 Licensed Dependencies (Optional Features)
+## GPL-3.0 / GPL-3.0-or-later Licensed Dependencies (Optional Features)
 
 ### alpm & alpm-sys
 **License:** GPL-3.0
 **Feature:** `arch` (Arch Linux package manager integration)
 
 Used for direct integration with libalpm (Arch Linux Package Manager).
+
+### rust-apt 0.11.3
+**License:** GPL-3.0-or-later
+**Feature:** `debian` (Debian/Ubuntu APT package manager integration)
+**Source:** Vendored bounded-version patch in `vendor/rust-apt-0.11.3` (upstream `https://gitlab.com/volian/rust-apt`)
+
+Used for bindings to `libapt-pkg` on Debian and Ubuntu systems. Its license exception is scoped to `rust-apt` in `deny.toml`.
 
 ---
 
@@ -72,6 +79,17 @@ Used for direct integration with libalpm (Arch Linux Package Manager).
 **Dependency of:** sequoia-openpgp
 
 OpenPGP implementation in Rust. Used as a library dependency without modification.
+
+---
+
+## Apache-2.0 Vendored Cryptographic Dependency (Optional Feature)
+
+### OpenSSL 4.0.3 (`openssl-sys` / `openssl-src 400.0.2+4.0.3`)
+**License:** Apache-2.0
+**Feature:** `pgp` (PGP signature verification via `sequoia-openpgp`)
+**Source:** Pinned via `[patch.crates-io]` to `https://github.com/rust-openssl/rust-openssl` rev `9e94ed8675853c09e98a86ca3bb99a989f12b674` (see `vendor/openssl-sys-vendored-4.md`)
+
+Statically bundled OpenSSL 4.0.3 used as Sequoia's cryptographic backend for portable package-signature verification without a shared system OpenSSL runtime requirement. On Linux, `build.rs` passes `-Wl,--exclude-libs,ALL` to keep vendored OpenSSL symbols private from native libraries linked against system OpenSSL 3.
 
 ---
 
@@ -194,7 +212,7 @@ OMG is licensed under the MIT License, which is compatible with:
 | CC0-1.0 | ✅ Yes | Public domain |
 | MPL-2.0 | ✅ Yes | File-level copyleft |
 | LGPL-2.0+ | ✅ Yes | Library linking allowed |
-| GPL-3.0 | ✅ Yes | Permitted in GPL binaries when optional features are compiled |
+| GPL-3.0 / GPL-3.0-or-later | ✅ Yes | Permitted in GPL binaries when optional features (`arch`, `debian`) are compiled |
 
 ---
 

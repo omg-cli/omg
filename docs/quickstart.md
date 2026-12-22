@@ -8,8 +8,6 @@ description: Choose a runtime for a project, run one of its tasks, and record th
 
 **In plain words:** This page takes you from a finished installation to running a task in one of your own projects. It does not install system packages. It can download Node.js and write an environment record in the project folder.
 
-This page shows you how to use OMG with a Node.js project you already have. You will choose the version of Node.js the project uses, run one of the project's own tasks, and save a record of the environment. You will not install system packages here.
-
 **New to the terminal?** Read [Getting started](./getting-started.md) first. It explains the words used on this page, and [the glossary](./glossary.md) explains anything else.
 
 Two things to know before you start:
@@ -34,7 +32,7 @@ omg --version
 omg --help
 ```
 
-**What you should see:** the first command prints the folder that holds the `omg` program. The second prints a version number. The third prints the list of available commands.
+**What you should see:** the first command prints the path to the installed `omg` executable. The second prints a version number. The third prints the list of available commands.
 
 If the first command prints nothing, or says `not found`, your computer cannot find the program yet. Follow the [installation guide](./installation.md) to fix your `PATH` before continuing. `PATH` is the list of folders your computer searches when you type a program's name; it is explained in [the glossary](./glossary.md).
 
@@ -135,37 +133,6 @@ omg install --dry-run ripgrep
 - If you run `omg install` with no package name, OMG opens an interactive picker instead. It is not a way to install a project's dependencies.
 
 To try a real installation, use a machine you can reinstall, and read [Package management](./packages.md) first. That page explains how removal works on each system and when AUR builds need your review.
-
-## What OMG actually resolved
-
-The steps above are short on purpose. Here is what each one did on your behalf, which is
-what you need when the result is not what you expected.
-
-```bash
-omg which node    # prints the selected Node.js version
-```
-
-- **Runtime selection.** `omg use node 22` resolves a version request against the versions
-  already installed; if the version is missing it downloads the official release, verifies
-  it, extracts it under `versions/node/<version>` in your data directory, and updates the
-  `current` link. `omg which node` then reports the selected version. When a project pin
-  exists (`.node-version`, `.nvmrc`, `package.json`, `.tool-versions`), the shell hook
-  selects the project's installed version when you enter the folder. The hook does not
-  download a missing version.
-- **Task execution.** `omg run build` inspects the current directory, chooses a task
-  runner, and runs that project's command. If several runners define the same task,
-  use `--using <ecosystem>` to choose one or `--all` to run each detected match.
-  Arguments after `--` go to the underlying task. See [task runner](./task-runner.md)
-  for detection rules and precedence.
-- **Environment record.** `omg env capture` probes the registered runtimes and tools,
-  collects the explicitly installed packages from your backend, normalizes both lists, and
-  stores them with a schema version, a timestamp, and a SHA-256 fingerprint in `omg.lock`.
-  `omg env check` recomputes the fingerprint and reports the differences, exiting non-zero
-  when the machine no longer matches the record.
-
-For the mechanisms behind these steps, see [Under the hood](./under-the-hood.md): socket
-framing, cache freshness, backend query paths, the AUR gates, and what the audit chain does
-and does not prove.
 
 ## If something goes wrong
 

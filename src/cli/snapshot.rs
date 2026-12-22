@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::style;
 use crate::core::env::files::{self, Symlinks};
-use crate::core::env::fingerprint::EnvironmentState;
+use crate::core::env::fingerprint::{DriftReport, EnvironmentState};
 use crate::core::paths;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,44 +141,34 @@ pub async fn create(message: Option<String>) -> Result<()> {
     let index_path = index_path();
     let index_content = encode_index(&index, &index_path)?;
 
-    // Save snapshot file. Claim the path with a hard link instead of
-    // `persist` rename: link fails with AlreadyExists when another `create`
-    // wins the race, so the non-overwrite guarantee holds atomically.
-    // The temp file is fully synced before linking, so no torn file lands.
-    {
-        use std::io::Write as _;
-        let dir = snapshots_dir();
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)
-            .with_context(|| format!("Failed to stage snapshot in {}", dir.display()))?;
-        temp.write_all(snapshot_content.as_bytes())
-            .with_context(|| format!("Failed to write snapshot: {}", snapshot_path.display()))?;
-        temp.as_file()
-            .sync_all()
-            .with_context(|| format!("Failed to sync snapshot: {}", snapshot_path.display()))?;
-        match std::fs::hard_link(temp.path(), &snapshot_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it")
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to write snapshot: {}", snapshot_path.display())
-                });
-            }
-        }
-    }
+    // Save snapshot file off the async executor (Tokio blocking guidelines).
+    // Claim the path with a hard link instead of `persist` rename: link fails
+    // with AlreadyExists when another `create` wins the race, so the
+    // non-overwrite guarantee holds atomically. The temp file is fully synced
+    // before linking, so no torn file lands.
+    let dir = snapshots_dir();
+    let snapshot_path_task = snapshot_path.clone();
+    let id_task = id.clone();
+    tokio::task::spawn_blocking(move || {
+        write_snapshot_file_exclusive(&dir, &snapshot_path_task, &id_task, &snapshot_content)
+    })
+    .await
+    .context("Snapshot writer task failed")??;
 
-    save_index(&index_path, index_content).with_context(|| {
-        format!(
-            "Could not confirm the index update for snapshot '{id}'. \
-             Recover the saved snapshot with `omg snapshot restore {id}`"
-        )
-    })?;
+    tokio::task::spawn_blocking(move || save_index(&index_path, index_content))
+        .await
+        .context("Snapshot index writer task failed")?
+        .with_context(|| {
+            format!(
+                "Could not confirm the index update for snapshot '{id}'. \
+                 Recover the saved snapshot with `omg snapshot restore {id}`"
+            )
+        })?;
 
     println!("  {} Snapshot created!", style::positive("✓"));
     println!("  ID: {}", style::accent(&id));
     if let Some(msg) = &message {
-        println!("  Message: {msg}");
+        println!("  Message: {}", style::sanitize_terminal_text(msg));
     }
     println!("  Runtimes: {}", snapshot.state.runtimes.len());
     println!("  Packages: {}", snapshot.state.packages.len());
@@ -189,6 +179,64 @@ pub async fn create(message: Option<String>) -> Result<()> {
     );
 
     Ok(())
+}
+
+fn write_snapshot_file_exclusive(
+    dir: &Path,
+    snapshot_path: &Path,
+    id: &str,
+    snapshot_content: &str,
+) -> Result<()> {
+    use std::io::Write as _;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("Failed to stage snapshot in {}", dir.display()))?;
+    let write_ctx = format!("Failed to write snapshot: {}", snapshot_path.display());
+    temp.write_all(snapshot_content.as_bytes())
+        .context(write_ctx)?;
+    let sync_ctx = format!("Failed to sync snapshot: {}", snapshot_path.display());
+    temp.as_file().sync_all().context(sync_ctx)?;
+    match std::fs::hard_link(temp.path(), snapshot_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it")
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to write snapshot: {}", snapshot_path.display())),
+    }
+}
+
+fn print_extra_runtimes(extra_runtimes: &[String], current: &EnvironmentState) {
+    if !extra_runtimes.is_empty() {
+        println!("  Runtimes retained (not in snapshot):");
+        for runtime in extra_runtimes {
+            let ver = current
+                .runtimes
+                .get(runtime)
+                .map_or("unknown", String::as_str);
+            println!(
+                "    {} {} {}",
+                style::dim("~"),
+                style::sanitize_terminal_text(runtime),
+                style::dim(&style::sanitize_terminal_text(ver))
+            );
+        }
+        println!();
+    }
+}
+
+fn print_already_satisfied(extra_runtimes: &[String]) {
+    if extra_runtimes.is_empty() {
+        println!(
+            "  {} Environment already matches snapshot!",
+            style::positive("✓")
+        );
+    } else {
+        println!(
+            "  {} Snapshot targets are already satisfied ({} extra runtime(s) retained; run 'omg env check' for full drift).",
+            style::positive("✓"),
+            extra_runtimes.len()
+        );
+    }
 }
 
 /// List all snapshots
@@ -223,10 +271,10 @@ pub fn list() -> Result<()> {
 
         println!(
             "  {} {} {} {}",
-            style::accent(&snap.id),
+            style::accent(&style::sanitize_terminal_text(&snap.id)),
             style::dim(&date),
-            style::dim(&short_hash),
-            msg
+            style::dim(&style::sanitize_terminal_text(&short_hash)),
+            style::sanitize_terminal_text(msg)
         );
     }
 
@@ -236,15 +284,30 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
-/// Restore a snapshot
-pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
-    // SECURITY: Validate snapshot ID
+fn validate_snapshot_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.starts_with('-')
+        || id.eq_ignore_ascii_case("index")
         || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')
     {
-        anyhow::bail!("Invalid snapshot ID: {id}");
+        anyhow::bail!("Invalid snapshot ID: {}", style::sanitize_terminal_text(id));
     }
+    Ok(())
+}
+
+fn parse_snapshot(id: &str, content: &str, path: &Path) -> Result<Snapshot> {
+    let snapshot: Snapshot = serde_json::from_str(content)
+        .with_context(|| format!("Failed to parse snapshot: {}", path.display()))?;
+    anyhow::ensure!(
+        snapshot.id == id,
+        "Snapshot '{id}' contains a different snapshot ID"
+    );
+    Ok(snapshot)
+}
+
+/// Restore a snapshot
+pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
+    validate_snapshot_id(id)?;
 
     println!(
         "{} {} snapshot {}\n",
@@ -264,8 +327,7 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
     }
 
     let content = files::read_utf8(&snapshot_path, "snapshot file", Symlinks::Refuse)?;
-    let snapshot: Snapshot = serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse snapshot: {}", snapshot_path.display()))?;
+    let snapshot = parse_snapshot(id, &content, &snapshot_path)?;
     anyhow::ensure!(
         snapshot.state.schema_version <= EnvironmentState::SCHEMA_VERSION,
         "Snapshot '{id}' uses schema {}, which requires a newer omg",
@@ -290,6 +352,7 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
     let current = EnvironmentState::capture()
         .await
         .context("Failed to inspect the current environment for snapshot restore")?;
+    let drift = DriftReport::compare(&snapshot.state, &current);
     let runtime_changes: Vec<_> = snapshot
         .state
         .runtimes
@@ -299,6 +362,7 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
             (current_ver != Some(target_ver)).then_some((runtime, current_ver, target_ver))
         })
         .collect();
+    let extra_runtimes = &drift.extra_runtimes;
 
     let current_pkgs: BTreeSet<_> = current.packages.iter().collect();
     let target_pkgs: BTreeSet<_> = snapshot.state.packages.iter().collect();
@@ -357,11 +421,10 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         println!();
     }
 
+    print_extra_runtimes(extra_runtimes, &current);
+
     if runtime_changes.is_empty() && to_install.is_empty() && to_remove.is_empty() {
-        println!(
-            "  {} Environment already matches snapshot!",
-            style::positive("✓")
-        );
+        print_already_satisfied(extra_runtimes);
         return Ok(());
     }
 
@@ -441,13 +504,7 @@ fn short_hash(hash: &str) -> String {
 
 /// Delete a snapshot
 pub fn delete(id: &str) -> Result<()> {
-    // SECURITY: Validate snapshot ID
-    if id.is_empty()
-        || id.starts_with('-')
-        || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')
-    {
-        anyhow::bail!("Invalid snapshot ID: {id}");
-    }
+    validate_snapshot_id(id)?;
 
     let (_index_lock, mut index) = load_index_for_update()?;
     let snapshot_path = snapshots_dir().join(format!("{id}.json"));
@@ -527,10 +584,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_rejects_empty_and_option_like_snapshot_ids() {
-        assert!(restore("", true, false).await.is_err());
-        assert!(restore("-flag", true, false).await.is_err());
-        assert!(delete("").is_err());
-        assert!(delete("-flag").is_err());
+    async fn invalid_snapshot_ids_are_rejected_before_file_access() {
+        for id in ["", "-flag", "index", "INDEX", "../other"] {
+            let error = restore(id, true, false).await.expect_err("invalid ID");
+            assert_eq!(error.to_string(), format!("Invalid snapshot ID: {id}"));
+        }
+        for id in ["", "-flag"] {
+            let error = delete(id).expect_err("invalid ID");
+            assert_eq!(error.to_string(), format!("Invalid snapshot ID: {id}"));
+        }
+    }
+
+    #[test]
+    fn restore_rejects_swapped_payloads() {
+        let content = r#"{"id":"snap-a","created_at":0,"state":{"runtimes":{},"packages":[],"timestamp":0,"hash":""}}"#;
+        let path = Path::new("snap-a.json");
+        parse_snapshot("snap-a", content, path).expect("matching ID");
+        let error = parse_snapshot("snap-b", content, Path::new("snap-b.json"))
+            .expect_err("wrong snapshot");
+        assert!(error.to_string().contains("different snapshot ID"));
+    }
+
+    #[test]
+    fn write_snapshot_file_exclusive_and_extra_runtime_display_cover_branches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("snap-1.json");
+        write_snapshot_file_exclusive(dir.path(), &dest, "snap-1", "{}").expect("first write");
+        let dup_err = write_snapshot_file_exclusive(dir.path(), &dest, "snap-1", "{}")
+            .expect_err("duplicate must fail");
+        assert!(dup_err.to_string().contains("already exists"));
+
+        let missing_dest = dir.path().join("missing-subdir/snap-2.json");
+        let link_err = write_snapshot_file_exclusive(dir.path(), &missing_dest, "snap-2", "{}")
+            .expect_err("missing subdir must fail");
+        assert!(link_err.to_string().contains("Failed to write snapshot"));
+
+        let current = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::from([(
+                "node".to_string(),
+                "22.0.0".to_string(),
+            )]),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: String::new(),
+        };
+        let extras = vec!["node".to_string(), "python".to_string()];
+        print_extra_runtimes(&extras, &current);
+        print_already_satisfied(&extras);
+        print_already_satisfied(&[]);
     }
 }

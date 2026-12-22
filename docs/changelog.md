@@ -1,14 +1,10 @@
-# Changelog
-
-All notable changes to OMG are documented here.
-
-OMG is the fastest unified package manager for Linux, replacing pacman, yay, nvm, pyenv, rustup, and more with a single tool.
-
-**Performance**: 22x faster searches than pacman, 59-483x faster than apt-cache on Debian/Ubuntu
-**Unified**: System packages + 13 language runtimes and managed tools in one CLI
-**Secure**: Built-in SLSA, PGP, SBOM, and audit logs
-
 ---
+title: Changelog
+sidebar_position: 99
+description: OMG version history and release notes
+---
+
+# Changelog
 
 ## [Unreleased]
 
@@ -471,7 +467,7 @@ clone it again instead, and cover the config-selected vectors in the test.
 
   - Fix CLI aliases and flag discrepancies in cli.md (including install alias 'i' and hook options)
 
-  - Update website links in telemetry, fleet, and tests
+  - Update canonical domain references to getomg.dev in telemetry, fleet, and tests
 
   - Document accurate cache tiers and AUR rollback mechanisms in cache.md and packages.md
 
@@ -545,7 +541,7 @@ modes, fsync, verify path/size snapshot, rename into place, then remove
 
 the source. Symlinks and special files still fail closed.
 
-- **Install**: Update the bootstrap URL and sync the installer to the release bucket
+- **Install**: Point bootstrap at getomg.dev and sync installer to the release bucket
 ### 👷 CI/CD
 
 - **Release**: Verify installer sidecar and stop claiming latest-version early

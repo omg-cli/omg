@@ -33,7 +33,11 @@ SKIP_PARTS = frozenset({'.superpowers'})
 SKIP_FILES = frozenset({'changelog.md'})
 
 ENV_ROOTS = ('src', 'scripts', '.github', 'tests', 'benches', 'fuzz')
-ENV_FILES = ('install.sh', 'Makefile', 'Cargo.toml', 'SECURITY.md', 'CONTRIBUTING.md')
+ENV_FILES = ('install.sh', 'Makefile', 'Cargo.toml')
+ENV_SOURCE_SUFFIXES = frozenset({
+    '.rs', '.c', '.py', '.sh', '.ps1', '.zsh', '.fish', '.toml', '.yml', '.yaml',
+    '.service', '.conf',
+})
 
 
 def kebab(name):
@@ -128,15 +132,19 @@ def parse_enums(lines):
 
 
 
+def checkout_guides(repo):
+    for pattern in ('AGENTS.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'FEDORA-ENGINE.md',
+                    '.github/pull_request_template.md', '.github/ISSUE_TEMPLATE/*.md',
+                    '.pi/skills/**/*.md', 'services/*/skills/**/*.md', '.cursorrules',
+                    '.cursor/rules/**/*.md', '.cursor/rules/**/*.mdc'):
+        yield from repo.glob(pattern)
+
+
 def doc_files(repo):
     """Every markdown file whose command references must resolve."""
     files = [path for path in (repo / 'docs').rglob('*.md')
              if not SKIP_PARTS.intersection(path.parts) and path.name not in SKIP_FILES]
-    for extra in ('README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'FEDORA-ENGINE.md',
-                  'GATE-TEST.md'):
-        candidate = repo / extra
-        if candidate.exists():
-            files.append(candidate)
+    files.extend(checkout_guides(repo))
     return sorted(files)
 
 
@@ -152,22 +160,20 @@ def tokens_for(line):
     parts = body.split()
     if len(parts) < 2:
         return [], []
-    words, options, passthrough = [], [], False
+    words, options = [], []
+    in_command_path = True
     for token in parts[1:]:
-        if token == '--':
-            passthrough = True
-            continue
-        if passthrough:
-            continue
-        if token.startswith('#') and len(token) == 1:
+        if token == '--' or token.startswith(('#', '|', '&', ';')):
             break
         if token.startswith('-'):
-            options.append(token)
+            options.append(token.partition('=')[0])
             continue
-        if (re.match(r'^[A-Z]', token) or token.startswith('<')
-                or any(char in token for char in '|=<>()[]')):
+        if re.fullmatch(r'<[^<>\s]+>', token) or re.match(r'^[A-Z]', token):
+            in_command_path = False
+        elif any(char in token for char in '|;&=<>()[]'):
             break
-        words.append(token)
+        elif in_command_path:
+            words.append(token)
     return words, options
 
 
@@ -223,15 +229,17 @@ def scan_docs(repo, enums):
 
 
 def repo_environment_variables(repo):
-    """Every OMG_* name that exists anywhere in the repository."""
+    """Collect names from implementation, test and automation sources."""
     found = set()
     for root in ENV_ROOTS:
         directory = repo / root
         if not directory.is_dir():
             continue
         for path in directory.rglob('*'):
-            if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+            if path.suffix not in ENV_SOURCE_SUFFIXES or not path.is_file():
                 continue
+            if path == repo / 'scripts/test_docs_alignment.py':
+                continue  # Negative fixtures contain deliberately invented names.
             found.update(re.findall(r'OMG_[A-Z0-9_]{2,}',
                                     path.read_text(encoding='utf-8', errors='ignore')))
     for name in ENV_FILES:

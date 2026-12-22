@@ -71,9 +71,37 @@ Reports separate advisory coverage from findings. Packages whose advisory applic
 
 The default scan reports findings without failing solely because it found them. Use `--fail-on-findings` when a CI job must fail on any finding. This does not make its human-readable output a documented JSON alert interface. `omg audit fix --dry-run` previews available package updates on the Arch backend; an available update is not proof that every advisory is fixed.
 
-## Install-time vulnerability review
+## Check one package before installation
+
+Run `omg audit check <ecosystem> <name> <version>` for a fresh OMG Security assessment. This sends only the specified package coordinates to the hosted advisory index. It does not install the package or upload a manifest.
+
+```sh
+omg audit check npm lodash 4.17.21
+omg audit check crates.io serde 1.0.219 --json
+omg audit check Fedora:44 curl 8.18.0-1.fc44
+```
+
+The command exits successfully only for an explicit `allow` with no findings and no coverage gaps. Warnings, rejections, incomplete assessments and transport failures exit nonzero. An allowed version has no known match in the queried index. It can still have undiscovered issues.
+
+With `--json`, read `allowed`, `assessment.policy_verdict`, `assessment.gaps` and `assessment.findings`. Findings include fixed versions where available, CVE identifiers, exploitation flags and EPSS. A failed lookup may produce no JSON. Check the exit status before using the report in automation.
+
+Use the exact ecosystem name, including a release where applicable, such as `PyPI`, `Go`, `Debian:12` or `Alpine:v3.20`. Arch package transactions use Arch advisories. The standalone lookup does not replace distro-specific transaction checks.
+
+## Automatic checks during installs, updates and audits
 
 OMG checks proposed package versions, developer tools, and managed runtimes before installation or activation. Managed npm, Cargo, Go, and Python tools include their resolved public-registry dependencies.
+
+The same checks run when OMG updates those tools. You do not need to run `omg audit check` first. For supported registry queries, OMG also downloads up to 100 [recent package risks](https://security.getomg.dev/api/v1/packages/recent-risks?limit=100) and compares them locally. The request contains no package list. Only an exact ecosystem, package and version match from the last 24 hours can add a warning for corroborated behavior or a rejection for known malware. A missing version or an identity warning alone cannot trigger either outcome.
+
+Arch uses the Arch advisory snapshot. Fedora uses DNF advisories and RPM identities. During transaction review and audits, OMG looks up the first 12 distinct CVE IDs in those findings at `security.getomg.dev`. It sends only the public CVE IDs. The lookups share a two-second deadline. A published record with a current, complete CISA Known Exploited Vulnerabilities match raises the review priority to critical. The report retains the provider's severity and whether the match was only possible.
+
+Both supplemental lookups are best effort. Missing data cannot clear an existing finding or fill an advisory coverage gap. Audit results preserve OMG Security as the source of index findings and include links to matching CVEs. Upgrade and restart the daemon with the CLI for IPC protocol 9.
+
+Fresh runtime reviews and OSV fallback findings also use the CVE summary lookup. Cached runtime activation retains confirmed matches without a network request. A package response must identify the local index and include a recent evaluation time before it can clear a package. When a batch reaches the result limit, OMG retries smaller groups and keeps findings even if a retry omits them.
+
+For supported pnpm, Yarn Classic, modern Yarn, and Bun project commands through `omg run`, OMG runs a script-suppressed resolution, checks the resulting exact public versions through OMG-CVE, and runs a frozen install after review. Frozen commands can start with the existing lockfile. The resolver can update manifests and locks even if review later refuses activation. Yarn Classic can also write an unbuilt dependency tree. The Node-based pnpm and Yarn resolver phases require a Node runtime that supports its permission flags.
+
+`omg audit scan` includes a separate project report from the selected lockfile. For binary `bun.lockb`, auditing uses an admitted OMG-managed Bun to render a temporary copy. That projection reports incomplete coverage because it omits some Bun metadata. A supported Bun install converts a binary-only lock to text with scripts disabled before reviewing it. OMG sends only public package names and versions. Registry overrides, private entries, unresolved workspace links, and unsupported manager flags can prevent reviewed activation. Arbitrary shell commands and user-defined scripts remain outside project lockfile admission.
 
 For package and ecosystem screening, OMG queries the hosted OMG Advisories batch endpoint (`POST https://advisories.latham.cloud/v2/packages/assess/local`, up to 32 exact `{ ecosystem, name, version }` coordinates per batch, with `Cache-Control: no-cache` on admission checks) and falls back to OSV where needed. Each assessed coordinate receives a machine-readable `policy_verdict` enriched with documented zero-day exploitation evidence (`in_zero_day`), CISA KEV (`in_kev`), EUVD (`in_euvd`), and EPSS (`epss`):
 
@@ -85,7 +113,7 @@ For package and ecosystem screening, OMG queries the hosted OMG Advisories batch
 | `warn_partial` | Incomplete version list or unresolved multi-branch range | Disclosed as Unknown/partial coverage; never silently treated as safe |
 | `allow` | No matching advisory in the current index | Permitted if source, signature, and license policies also pass |
 
-On Debian and Ubuntu, OMG simulates the APT transaction (`apt-get -s install`) before installation so both requested packages and their resolved transitive dependencies enter `PackageReview` (falling back to requested packages with an explicit coverage gap if simulation is unavailable). On macOS, Homebrew installs classify packages as `DistributionPackage` and pass through `PackageReview` with OSV fallback. Native transaction and provider coverage still varies; unresolved sources and incomplete native mappings remain Unknown.
+On Debian and Ubuntu, OMG checks the APT simulation against repository metadata and reviews exact source versions where the publisher can be established. Install local archives separately from repository targets. OMG simulates the staged archives again after review and stops if the plan changed. Local archive contents and the final apt-get resolution still have unknown coverage. Homebrew packages without established provenance also remain unknown.
 
 When a review finds a disclosed vulnerability, OMG displays the affected version and advisory links. To proceed, the terminal owner must type the exact `accept <review-id>` response shown by the prompt. Missing coverage also requires explicit risk acceptance. Blank input, generic `--yes` and unattended execution do not accept either risk. Consent is checked again against the reviewed versions, artifacts, policy and caller before installation; it cannot bypass signature or integrity failures.
 
@@ -99,7 +127,8 @@ Policy grades are ordered `Risk`, `Community`, `Verified`, and `Locked`. Source 
 
 ## Security policy
 
-The local policy is `~/.config/omg/policy.toml`. Inspect it with:
+The local policy file is `policy.toml` beside the settings file shown by
+`omg config path`. Inspect the active policy with the following command.
 
 ```bash
 omg audit policy
@@ -124,7 +153,7 @@ Transaction consent also applies to prepared APT and DNF operations, Homebrew co
 For a fresh Arch admission, declare which configured repositories use Arch Linux Security Tracker coordinates. For example, if these repository names have that meaning in your configuration:
 
 ```toml
-# ~/.config/omg/policy.toml
+# policy.toml in the resolved configuration directory
 advisory_requirement = "fresh_snapshot"
 arch_advisory_repositories = ["core", "extra", "multilib"]
 ```

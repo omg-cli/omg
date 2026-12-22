@@ -3,14 +3,19 @@ set -eu
 
 bash --noprofile --norc -s "${0:A:h}/../src/hooks/completions/bash.sh" <<'BASH'
 set -eu
+stub_dir=$(mktemp -d)
+trap 'rm -rf -- "$stub_dir"' EXIT
+cat > "$stub_dir/omg" <<'STUB'
+#!/usr/bin/env bash
+case "$5" in
+    frfx) printf '%s\n' firefox ;;
+    gt) printf '%s\n' git ;;
+    failure) printf '%s\n' firefox; exit 1 ;;
+esac
+STUB
+chmod +x "$stub_dir/omg"
+PATH="$stub_dir:$PATH"
 source "$1"
-omg() {
-    case "$5" in
-        frfx) printf '%s\n' firefox ;;
-        gt) printf '%s\n' git ;;
-        failure) printf '%s\n' firefox; return 1 ;;
-    esac
-}
 for query in frfx gt unmatched failure; do
     COMP_WORDS=(omg install "$query")
     COMP_CWORD=2
@@ -26,20 +31,21 @@ done
 BASH
 
 fish --no-config -c '
-    source "$argv[1]"
-    function omg
-        switch "$argv[9]"
-            case "omg install ba" "omg --quiet install git ba" "omg remove glibc ba"
-                printf "%s\n" bash.x86_64
-            case "omg use node 22."
-                printf "%s\n" 22.14.0
-            case "omg sy no"
-                printf "%s\n" node
-            case "omg install fa"
-                printf "%s\n" failed-package
-                return 1
-        end
+    set -l stub_dir (mktemp -d)
+    function __omg_cleanup_stub --on-event fish_exit -V stub_dir
+        rm -rf -- "$stub_dir"
     end
+    printf "%s\n" \
+        "#!/usr/bin/env bash" \
+        "case \"\$9\" in" \
+        "    \"omg install ba\"|\"omg --quiet install git ba\"|\"omg remove glibc ba\") printf \"%s\\n\" bash.x86_64 ;;" \
+        "    \"omg use node 22.\") printf \"%s\\n\" 22.14.0 ;;" \
+        "    \"omg sy no\") printf \"%s\\n\" node ;;" \
+        "    \"omg install fa\") printf \"%s\\n\" failed-package; exit 1 ;;" \
+        "esac" > "$stub_dir/omg"
+    chmod +x "$stub_dir/omg"
+    set -gx PATH "$stub_dir" $PATH
+    source "$argv[1]"
     for line in "omg install ba" "omg --quiet install git ba" "omg remove glibc ba"
         set -l suggestions (complete -C "$line")
         contains -- bash.x86_64 $suggestions
@@ -108,25 +114,28 @@ read_until() {
     print -r -u2 -- "$buffer"
     return 1
 }
-mkdir "$fixture/fpath"
+mkdir "$fixture/fpath" "$fixture/bin"
 cp "${0:A:h}/../src/hooks/completions/zsh.zsh" "$fixture/fpath/_omg"
+cat > "$fixture/bin/omg" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$5" >> "$ZDOTDIR/completion-calls"
+case "$5" in
+    frfx) printf '%s\n' firefox ;;
+    gt) printf '%s\n' git ;;
+    failure) printf '%s\n' firefox; exit 1 ;;
+esac
+STUB
+chmod +x "$fixture/bin/omg"
 child_log=/tmp/omg-zsh-child.log
 : > "$child_log"
 cat > "$fixture/.zshrc" <<'RC'
 print -r -- 'child: zshrc start' >> /tmp/omg-zsh-child.log
+path=("$ZDOTDIR/bin" $path)
 fpath=("$ZDOTDIR/fpath" $fpath)
 autoload -Uz compinit
 compinit -i -D
 print -r -- 'child: compinit done' >> /tmp/omg-zsh-child.log
 PROMPT='READY> '
-omg() {
-    print -r -- "$5" >> "$ZDOTDIR/completion-calls"
-    case "$5" in
-        frfx) print -r -- firefox ;;
-        gt) print -r -- git ;;
-        failure) print -r -- firefox; return 1 ;;
-    esac
-}
 capture_buffer() {
     print -r -- "CAPTURE:$BUFFER:END"
     zle redisplay

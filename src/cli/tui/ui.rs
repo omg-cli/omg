@@ -22,11 +22,13 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// Strip terminal control characters and bidirectional overrides before text
 /// enters ratatui's span renderer.
 fn sanitize_control_chars(text: &str) -> Cow<'_, str> {
-    let clean = crate::cli::style::sanitize_terminal_text(text);
-    if clean == text {
+    if text
+        .chars()
+        .all(crate::cli::style::terminal_character_allowed)
+    {
         Cow::Borrowed(text)
     } else {
-        Cow::Owned(clean)
+        Cow::Owned(crate::cli::style::sanitize_terminal_text(text))
     }
 }
 
@@ -63,11 +65,12 @@ fn truncate_width(text: &str, max_width: usize) -> Cow<'_, str> {
 /// Right-pad/truncate `text` to exactly `min_width` display columns.
 #[must_use]
 fn pad_display_width(text: &str, min_width: usize) -> Cow<'_, str> {
-    let width = text.width();
+    let sanitized = sanitize_control_chars(text);
+    let width = sanitized.width();
     if width >= min_width {
         truncate_width(text, min_width)
     } else {
-        Cow::Owned(format!("{}{}", text, " ".repeat(min_width - width)))
+        Cow::Owned(format!("{}{}", sanitized, " ".repeat(min_width - width)))
     }
 }
 
@@ -565,18 +568,26 @@ fn draw_system_info(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
 
-    // Disk info
-    let disk_used_gb = app.system_metrics.disk_usage / 1024 / 1024;
-    let disk_free_gb = app.system_metrics.disk_free / 1024 / 1024;
-    let disk_total = disk_used_gb + disk_free_gb;
-    let disk_percent = (disk_used_gb * 100).checked_div(disk_total).unwrap_or(0) as u16;
+    // Disk info (`disk_usage` and `disk_free` are sampled in KiB)
+    let disk_used_bytes = app.system_metrics.disk_usage.saturating_mul(1024);
+    let disk_free_bytes = app.system_metrics.disk_free.saturating_mul(1024);
+    let disk_total = app
+        .system_metrics
+        .disk_usage
+        .saturating_add(app.system_metrics.disk_free);
+    let disk_percent = app
+        .system_metrics
+        .disk_usage
+        .saturating_mul(100)
+        .checked_div(disk_total)
+        .unwrap_or(0) as u16;
 
     let disk_lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::styled("Used: ", Style::default().fg(colors::FG_MUTED)),
             Span::styled(
-                format!("{disk_used_gb} GB"),
+                format_bytes(disk_used_bytes),
                 Style::default()
                     .fg(colors::ACCENT_BLUE)
                     .add_modifier(Modifier::BOLD),
@@ -585,7 +596,7 @@ fn draw_system_info(f: &mut Frame, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled("Free: ", Style::default().fg(colors::FG_MUTED)),
             Span::styled(
-                format!("{disk_free_gb} GB"),
+                format_bytes(disk_free_bytes),
                 Style::default().fg(colors::ACCENT_GREEN),
             ),
         ]),
@@ -778,12 +789,13 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &App) {
     };
 
     // Search bar with modern styling
+    let sanitized_query = sanitize_control_chars(&app.search_query);
     let search_text = if app.search_mode {
-        format!("  {}▏", app.search_query)
-    } else if app.search_query.is_empty() {
+        format!("  {sanitized_query}▏")
+    } else if sanitized_query.is_empty() {
         "  Type / to search packages...".to_string()
     } else {
-        format!("  {}", app.search_query)
+        format!("  {sanitized_query}")
     };
 
     let search_bar = Paragraph::new(Line::from(vec![Span::styled(
@@ -843,7 +855,7 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &App) {
                 Style::default()
             };
 
-            let source_color = if pkg.repo == "AUR" {
+            let source_color = if pkg.repo.eq_ignore_ascii_case("aur") {
                 colors::ACCENT_MAGENTA
             } else {
                 colors::ACCENT_BLUE
@@ -950,7 +962,7 @@ fn draw_runtimes(f: &mut Frame, area: Rect, app: &App) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{version:<15}"),
+                    format!("{:<15}", sanitize_control_chars(version)),
                     Style::default().fg(colors::ACCENT_GREEN),
                 ),
                 Span::styled("● Active", Style::default().fg(colors::ACCENT_GREEN)),
@@ -1133,9 +1145,8 @@ fn draw_security(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_activity(f: &mut Frame, area: Rect, app: &App) {
     let items: Vec<ListItem> = app
-        .history
+        .activity_entries()
         .iter()
-        .take(20)
         .enumerate()
         .map(|(index, t)| {
             let time = t.timestamp.strftime("%H:%M:%S").to_string();
@@ -1207,7 +1218,10 @@ fn draw_activity(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_team(f: &mut Frame, area: Rect, app: &App) {
     if let Some(status) = &app.team_status {
-        let all_in_sync = status.in_sync_count() == status.members.len();
+        let has_members = !status.members.is_empty();
+        let has_baseline = !status.lock_hash.is_empty();
+        let all_in_sync =
+            has_members && has_baseline && status.in_sync_count() == status.members.len();
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
@@ -1260,13 +1274,19 @@ fn draw_team(f: &mut Frame, area: Rect, app: &App) {
             Line::from(vec![
                 Span::styled("  Status: ", Style::default().fg(colors::FG_MUTED)),
                 Span::styled(
-                    if all_in_sync {
+                    if !has_members {
+                        "No Members Reported"
+                    } else if !has_baseline {
+                        "Activity Only (No Baseline)"
+                    } else if all_in_sync {
                         "All Systems Operational"
                     } else {
                         "Drift Detected"
                     },
                     Style::default().fg(if all_in_sync {
                         colors::ACCENT_GREEN
+                    } else if !has_members || !has_baseline {
+                        colors::FG_MUTED
                     } else {
                         colors::ACCENT_YELLOW
                     }),
@@ -1403,17 +1423,20 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App) {
             ("Enter", "Install"),
             ("Esc", "Cancel search"),
         ],
-        // Hints list only keys with real handlers; dead advertised shortcuts
-        // erode trust (see audit shard 19). Wire a handler before re-adding.
         Tab::Runtimes | Tab::Activity | Tab::Team => &[("q", "Quit"), ("r", "Refresh")],
         Tab::Security => &[("q", "Quit"), ("a", "Audit")],
     };
 
     let mut spans = vec![Span::styled(" ", Style::default())];
-    if let Some(error) = &app.action_error {
+    let status = match (&app.action_error, &app.action_summary) {
+        (Some(error), _) => Some((error, colors::ACCENT_RED)),
+        (_, Some(summary)) => Some((summary, colors::ACCENT_CYAN)),
+        _ => None,
+    };
+    if let Some((message, color)) = status {
         spans.push(Span::styled(
-            format!("{error} "),
-            Style::default().fg(colors::ACCENT_RED),
+            format!("{} ", sanitize_control_chars(message)),
+            Style::default().fg(color),
         ));
         spans.push(Span::styled(
             "│ ",
@@ -1769,9 +1792,12 @@ mod tests {
     }
 
     fn render(tab: Tab, width: u16, height: u16) -> String {
+        render_app(&app_on(tab), width, height)
+    }
+
+    fn render_app(app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
-        let app = app_on(tab);
-        terminal.draw(|frame| draw(frame, &app)).expect("draw tab");
+        terminal.draw(|frame| draw(frame, app)).expect("draw tab");
         terminal
             .backend()
             .buffer()
@@ -1794,8 +1820,7 @@ mod tests {
         }
         #[cfg(not(feature = "arch"))]
         {
-            let _ = raw;
-            crate::package_managers::types::DebVersion::new(raw)
+            crate::package_managers::types::Version::new(raw)
         }
     }
 
@@ -2150,6 +2175,21 @@ mod tests {
     }
 
     #[test]
+    fn audit_result_is_visible_until_replaced_by_a_failure() {
+        let mut app = app_on(Tab::Security);
+        let result = Ok("3 reported vulnerabilities".into());
+        super::super::report_action_result(&mut app, result, "security audit");
+        assert!(render_app(&app, 120, 40).contains("security audit: 3 reported vulnerabilities"));
+
+        let failure = anyhow::anyhow!("unavailable\u{202e}!");
+        super::super::report_action_result(&mut app, Err(failure), "security audit");
+        let status = render_app(&app, 120, 40);
+        assert!(status.contains("security audit failed: unavailable"));
+        assert!(!status.contains('\u{202e}'));
+        assert!(app.action_summary.is_none());
+    }
+
+    #[test]
     fn security_tab_advertises_only_implemented_actions() {
         let rendered = render(Tab::Security, 120, 40);
         assert!(rendered.contains("Run Security Audit"));
@@ -2170,5 +2210,87 @@ mod tests {
             let rendered = render(tab, 24, 8);
             assert!(!rendered.is_empty(), "{tab:?} must produce a frame");
         }
+    }
+
+    #[test]
+    fn search_query_and_disk_usage_render_sanitized_and_formatted() {
+        let mut pkg_app = app_on(Tab::Packages);
+        pkg_app.search_mode = true;
+        pkg_app.search_query = "rg\x1b[31m\u{202e}rep".to_string();
+        let pkg_frame = render_app(&pkg_app, 120, 24);
+        assert!(!pkg_frame.chars().any(char::is_control));
+        assert!(!pkg_frame.contains('\u{202e}'));
+        assert!(pkg_frame.contains("rg[31mrep"));
+
+        let mut dash_app = app_on(Tab::Dashboard);
+        dash_app.system_metrics.disk_usage = 512 * 1024; // 512 MiB in KiB
+        dash_app.system_metrics.disk_free = 1536 * 1024; // 1.5 GiB in KiB
+        let dash_frame = render_app(&dash_app, 140, 40);
+        assert!(dash_frame.contains("512.0 MB"), "{dash_frame}");
+        assert!(dash_frame.contains("1.5 GB"), "{dash_frame}");
+        assert!(dash_frame.contains("25%"), "{dash_frame}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtimes_tab_sanitizes_version_strings() {
+        let mut app = app_on(Tab::Runtimes);
+        app.status = Some(crate::daemon::protocol::StatusResult {
+            total_packages: 0,
+            explicit_packages: 0,
+            orphan_packages: 0,
+            updates_available: 0,
+            security_vulnerabilities: 0,
+            vulnerabilities_scanned: false,
+            security_unknown_packages: None,
+            runtime_versions: vec![("node".to_string(), "22.1.0\x1b[31m\u{202e}evil".to_string())],
+        });
+        let frame = render_app(&app, 120, 24);
+        assert!(!frame.chars().any(char::is_control));
+        assert!(!frame.contains('\u{202e}'));
+        assert!(frame.contains("22.1.0[31mevil"), "{frame}");
+    }
+
+    #[test]
+    fn team_tab_renders_empty_members_and_all_in_sync_status() {
+        let mut empty_app = app_on(Tab::Team);
+        empty_app.team_status = Some(crate::core::env::team::TeamStatus {
+            format_version: crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
+            config: crate::core::env::team::TeamConfig {
+                team_id: "eng/core".to_string(),
+                name: "Core".to_string(),
+                ..Default::default()
+            },
+            lock_hash: String::new(),
+            members: Vec::new(),
+            updated_at: 0,
+        });
+        let empty_frame = render_app(&empty_app, 120, 24);
+        assert!(empty_frame.contains("No Members Reported"), "{empty_frame}");
+
+        let mut synced_app = app_on(Tab::Team);
+        synced_app.team_status = Some(crate::core::env::team::TeamStatus {
+            format_version: crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
+            config: crate::core::env::team::TeamConfig {
+                team_id: "eng/core".to_string(),
+                name: "Core".to_string(),
+                ..Default::default()
+            },
+            lock_hash: "0123456789abcdef".to_string(),
+            members: vec![crate::core::env::team::TeamMember {
+                id: "alice".to_string(),
+                name: "Alice".to_string(),
+                env_hash: "0123456789abcdef".to_string(),
+                last_sync: 0,
+                in_sync: true,
+                drift_summary: None,
+            }],
+            updated_at: 0,
+        });
+        let synced_frame = render_app(&synced_app, 120, 24);
+        assert!(
+            synced_frame.contains("All Systems Operational"),
+            "{synced_frame}"
+        );
     }
 }

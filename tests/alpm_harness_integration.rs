@@ -33,11 +33,12 @@ fn install_conflict_requires_consent_before_security_policy() -> Result<()> {
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
         let mut child = Command::new(binary);
         child.uid(65534).gid(65534).env_remove(CHILD);
-        assert_cmd::Command::from_std(child)
+        let result = assert_cmd::Command::from_std(child)
             .args(["--exact", CASE, "--nocapture"])
             .timeout(Duration::from_secs(45))
             .assert()
             .success();
+        assert!(String::from_utf8_lossy(&result.get_output().stdout).contains("1 passed"));
         return Ok(());
     }
     if let Some(root) = std::env::var_os(CHILD) {
@@ -208,6 +209,44 @@ fn repeated_sync_database_writes_are_rejected() -> Result<()> {
         .expect_err("a repeated database write must not silently truncate the first package");
 
     assert!(error.to_string().contains("already exists"));
+    Ok(())
+}
+
+#[test]
+fn invalid_fixture_paths_leave_sync_database_untouched() -> Result<()> {
+    let harness = AlpmHarness::new()?;
+    let pkg = HarnessPkg::new("ed", "1-1");
+    assert!(harness.add_sync_pkg("../escaped", &pkg).is_err());
+    assert!(!harness.db_path().join("escaped.db").try_exists()?);
+    for invalid in [
+        HarnessPkg::new("../ed", "1-1"),
+        HarnessPkg::new("ed", "../1"),
+    ] {
+        assert!(harness.add_installable_sync_pkg("core", &invalid).is_err());
+    }
+    harness.add_installable_sync_pkg("core", &pkg)?;
+    Ok(())
+}
+
+#[test]
+fn cached_package_preserves_metadata_and_rejects_database_rewrites() -> Result<()> {
+    let harness = AlpmHarness::new()?;
+    harness.add_installable_sync_pkg("core", &HarnessPkg::new("ed", "1.20-1"))?;
+    let error = harness
+        .add_installable_sync_pkg("core", &HarnessPkg::new("other", "1-1"))
+        .expect_err("cached packages must not replace an existing database");
+    assert!(error.to_string().contains("already exists"));
+
+    let alpm = harness.alpm()?;
+    let db = alpm.register_syncdb("core", alpm::SigLevel::NONE)?;
+    let pkg = db.pkg("ed")?;
+    assert_eq!(pkg.desc(), Some("A test package"));
+    let payload = harness
+        .root()
+        .join("var/cache/pacman/pkg/ed-1.20-1-x86_64.pkg.tar.gz");
+    assert_eq!(u64::try_from(pkg.size())?, fs::metadata(payload)?.len());
+    let installed = i64::try_from("#!/bin/sh\necho ed-1.20-1\n".len())?;
+    assert_eq!(pkg.isize(), installed);
     Ok(())
 }
 

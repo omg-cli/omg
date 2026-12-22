@@ -13,9 +13,32 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tempfile::NamedTempFile;
 
-use crate::package_managers::aur_metadata::AurJsonPackage;
 use crate::package_managers::parse_version;
-use crate::package_managers::types::compare_versions;
+use crate::package_managers::types::{Version, compare_versions};
+
+/// Lean deserialization projection for AUR metadata indexing.
+///
+/// Omits `PackageBase`, `Depends`, `MakeDepends`, and `CheckDepends` so
+/// `serde_json` skips them via `IgnoredAny` without allocating.
+#[derive(serde::Deserialize)]
+struct AurIndexJsonPackage {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Version")]
+    version: String,
+    #[serde(rename = "Description")]
+    description: Option<String>,
+    #[serde(rename = "Maintainer")]
+    maintainer: Option<String>,
+    #[serde(rename = "NumVotes")]
+    num_votes: Option<i32>,
+    #[serde(rename = "Popularity")]
+    popularity: Option<f64>,
+    #[serde(rename = "OutOfDate")]
+    out_of_date: Option<i64>,
+    #[serde(rename = "LastModified")]
+    last_modified: Option<i64>,
+}
 
 /// Minimal AUR package metadata stored in the index.
 /// Using rkyv for zero-copy deserialization.
@@ -67,7 +90,7 @@ impl AurIndex {
             "AUR index exceeds size limit"
         );
 
-        let mut bytes = AlignedVec::new();
+        let mut bytes = AlignedVec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
         bytes.extend_from_reader(&mut Read::by_ref(&mut file).take(MAX_AUR_INDEX_BYTES))?;
         let mut extra = [0];
         anyhow::ensure!(file.read(&mut extra)? == 0, "AUR index exceeds size limit");
@@ -75,8 +98,15 @@ impl AurIndex {
         // Validate the archived representation once at open time; `self.bytes`
         // is private and immutable thereafter, so subsequent lookups can use
         // `access_unchecked` without re-validating all ~90k entries.
-        rkyv::access::<rkyv::Archived<AurArchive>, rkyv::rancor::Error>(&index.bytes)
+        let archive = rkyv::access::<rkyv::Archived<AurArchive>, rkyv::rancor::Error>(&index.bytes)
             .map_err(|e| anyhow::anyhow!("Corrupted AUR index: {e}"))?;
+        // Byte validation alone cannot establish the ordering needed by binary search.
+        anyhow::ensure!(
+            archive
+                .entries
+                .is_sorted_by(|a, b| a.name.as_str() < b.name.as_str()),
+            "AUR index package names must be unique and sorted"
+        );
         Ok(index)
     }
 
@@ -105,33 +135,58 @@ impl AurIndex {
 
     /// Search for packages matching a query (substring match in name or description).
     ///
-    /// Case-insensitive comparison reuses a single scratch buffer instead of
-    /// allocating two lowercase copies per entry (the index holds ~90k rows).
+    /// Normalizes the query once, hoists `memchr::memmem::Finder`, and ranks
+    /// exact-name matches ahead of name substring matches and description
+    /// matches before truncating to `limit`, so earlier description matches
+    /// cannot crowd out an exact package name.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&ArchivedAurEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let archive = self.archive();
-        let query_lower = query.to_lowercase();
-        let mut lower_buf = String::new();
+        let query_lower = if query.is_ascii() {
+            query.to_ascii_lowercase()
+        } else {
+            query.to_lowercase()
+        };
+        let query_bytes = query_lower.as_bytes();
+        let finder = memchr::memmem::Finder::new(query_bytes);
+        let mut lower_buf = Vec::new();
+        let mut exact_matches = Vec::new();
+        let mut name_matches = Vec::new();
+        let mut desc_matches = Vec::new();
 
-        archive
-            .entries
-            .iter()
-            .filter(|e| {
-                lower_buf.clear();
-                lower_buf.extend(e.name.as_str().chars().flat_map(char::to_lowercase));
-                if lower_buf.contains(&query_lower) {
-                    return true;
+        for entry in archive.entries.iter() {
+            let name_bytes = lowercase_bytes(entry.name.as_str(), &mut lower_buf);
+            if name_bytes == query_bytes {
+                exact_matches.push(entry);
+            } else if finder.find(name_bytes).is_some() {
+                if name_matches.len() < limit {
+                    name_matches.push(entry);
                 }
-                match e.description.as_ref() {
-                    Some(desc) => {
-                        lower_buf.clear();
-                        lower_buf.extend(desc.as_str().chars().flat_map(char::to_lowercase));
-                        lower_buf.contains(&query_lower)
-                    }
-                    None => false,
+            } else if let Some(desc) = entry.description.as_ref()
+                && desc_matches.len() < limit
+            {
+                let desc_bytes = lowercase_bytes(desc.as_str(), &mut lower_buf);
+                if finder.find(desc_bytes).is_some() {
+                    desc_matches.push(entry);
                 }
-            })
-            .take(limit)
-            .collect()
+            }
+        }
+
+        let mut results = Vec::with_capacity(
+            limit.min(exact_matches.len() + name_matches.len() + desc_matches.len()),
+        );
+        results.extend(exact_matches.into_iter().take(limit));
+        if results.len() < limit {
+            let remaining = limit - results.len();
+            results.extend(name_matches.into_iter().take(remaining));
+        }
+        if results.len() < limit {
+            let remaining = limit - results.len();
+            results.extend(desc_matches.into_iter().take(remaining));
+        }
+        results
     }
 
     /// Batch update check against the index.
@@ -145,50 +200,52 @@ impl AurIndex {
     ///   up-to-date or re-querying everything.
     pub fn updates_for(
         &self,
-        local_pkgs: &[(String, alpm_types::Version)],
-    ) -> (
-        Vec<(String, alpm_types::Version, alpm_types::Version)>,
-        Vec<String>,
-    ) {
+        local_pkgs: &[(String, Version)],
+    ) -> (Vec<(String, Version, Version)>, Vec<String>) {
         let mut updates = Vec::new();
         let mut missing = Vec::new();
-        let archive = self.archive();
-
         for (name, local_version) in local_pkgs {
-            match archive
-                .entries
-                .binary_search_by_key(&name.as_str(), |e: &ArchivedAurEntry| e.name.as_str())
-            {
-                Ok(idx) => {
-                    let entry = &archive.entries[idx];
-                    // A remote version that fails the strict parser must not
-                    // compare as a fabricated 0 (ARCH-R14). Report the name as
-                    // missing so the caller re-checks it through the live RPC
-                    // instead of silently treating the package as current.
-                    let remote_version = parse_version(entry.version.as_str());
-                    match remote_version {
-                        Some(remote_version)
-                            if compare_versions(&remote_version, local_version)
-                                == std::cmp::Ordering::Greater =>
-                        {
-                            updates.push((name.clone(), local_version.clone(), remote_version));
-                        }
-                        Some(_) => {}
-                        None => {
-                            tracing::warn!(
-                                "AUR index entry '{name}' has unparseable version '{}'; rechecking via RPC",
-                                entry.version.as_str()
-                            );
-                            missing.push(name.clone());
-                        }
-                    }
-                }
-                Err(_) => missing.push(name.clone()),
+            let Some(entry) = self.get(name) else {
+                missing.push(name.clone());
+                continue;
+            };
+            // Recheck malformed versions via RPC instead of comparing against zero (ARCH-R14).
+            let raw_version = entry.version.as_str();
+            let Some(remote_version) = parse_version(raw_version) else {
+                tracing::warn!(
+                    "AUR index entry '{name}' has unparseable version '{raw_version}'; rechecking via RPC"
+                );
+                missing.push(name.clone());
+                continue;
+            };
+            if compare_versions(&remote_version, local_version).is_gt() {
+                updates.push((name.clone(), local_version.clone(), remote_version));
             }
         }
 
         (updates, missing)
     }
+}
+
+/// Return lowercased UTF-8 bytes for `text`, borrowing directly when already
+/// lowercase ASCII and avoiding Unicode case-mapping tables for ASCII text.
+fn lowercase_bytes<'a>(text: &'a str, buf: &'a mut Vec<u8>) -> &'a [u8] {
+    if text
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return text.as_bytes();
+    }
+    buf.clear();
+    if text.is_ascii() {
+        buf.extend(text.as_bytes().iter().map(u8::to_ascii_lowercase));
+    } else {
+        let mut utf8 = [0u8; 4];
+        for ch in text.chars().flat_map(char::to_lowercase) {
+            buf.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+        }
+    }
+    buf.as_slice()
 }
 
 /// Build the binary index from the AUR JSON archive
@@ -197,37 +254,22 @@ pub fn build_index(json_path: &Path, output_path: &Path) -> Result<()> {
     let reader = BufReader::new(file);
     let decoder = GzDecoder::new(reader);
 
-    // Parse the JSON array. AUR's metadata is a large array of objects.
-    let mut raw_entries: Vec<AurJsonPackage> = serde_json::from_reader::<_, BoundedPackages>(
+    let mut entries: Vec<AurEntry> = serde_json::from_reader::<_, BoundedPackages>(
         crate::runtimes::common::BudgetedReader::new(decoder, 256 * 1024 * 1024),
     )
     .context("Failed to parse bounded AUR JSON metadata")?
     .0;
 
-    // Sort by name for binary search (critical for zero-copy lookups)
-    raw_entries.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let entries = raw_entries
-        .into_iter()
-        .map(|p| AurEntry {
-            name: p.name,
-            version: p.version,
-            maintainer: p.maintainer,
-            last_modified: p.last_modified,
-            description: p.description,
-            num_votes: p.num_votes.unwrap_or(0),
-            popularity: p.popularity.unwrap_or(0.0),
-            out_of_date: p.out_of_date,
-        })
-        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    anyhow::ensure!(
+        entries.is_sorted_by(|a, b| a.name < b.name),
+        "Duplicate package name in AUR metadata"
+    );
 
     let archive = AurArchive { entries };
-
-    // Serialize to rkyv format
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&archive)
         .map_err(|e| anyhow::anyhow!("Serialization error: {e}"))?;
 
-    // Use a temporary file for atomic update to avoid corrupting the index
     let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp =
         NamedTempFile::new_in(parent).context("Failed to create temporary index file")?;
@@ -243,7 +285,7 @@ pub fn build_index(json_path: &Path, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
-struct BoundedPackages(Vec<AurJsonPackage>);
+struct BoundedPackages(Vec<AurEntry>);
 impl<'de> serde::Deserialize<'de> for BoundedPackages {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -259,7 +301,7 @@ impl<'de> serde::Deserialize<'de> for BoundedPackages {
                 mut seq: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut packages = Vec::new();
-                while let Some(package) = seq.next_element::<AurJsonPackage>()? {
+                while let Some(package) = seq.next_element::<AurIndexJsonPackage>()? {
                     if packages.len() == 250_000
                         || package.name.len() > 256
                         || package
@@ -271,7 +313,16 @@ impl<'de> serde::Deserialize<'de> for BoundedPackages {
                             "AUR metadata exceeds record/field limit",
                         ));
                     }
-                    packages.push(package);
+                    packages.push(AurEntry {
+                        name: package.name,
+                        version: package.version,
+                        maintainer: package.maintainer,
+                        last_modified: package.last_modified,
+                        description: package.description,
+                        num_votes: package.num_votes.unwrap_or(0),
+                        popularity: package.popularity.unwrap_or(0.0),
+                        out_of_date: package.out_of_date,
+                    });
                 }
                 Ok(BoundedPackages(packages))
             }
@@ -286,7 +337,7 @@ mod tests {
 
     /// Strict-parse helper for fixtures: every test version is expected to
     /// parse; failures must never fall back to a fabricated zero.
-    fn v(s: &str) -> alpm_types::Version {
+    fn v(s: &str) -> Version {
         parse_version(s).expect("valid test version")
     }
 
@@ -301,6 +352,45 @@ mod tests {
         build_index(&json_path, &index_path)?;
         let index = AurIndex::open(&index_path)?;
         Ok((temp_dir, index))
+    }
+
+    #[test]
+    fn duplicate_package_versions_cannot_replace_an_index() -> Result<()> {
+        let (directory, _) = open_test_index(r#"[{"Name":"original","Version":"1"}]"#)?;
+        let path = directory.path().join("metadata.rkyv");
+        let source = directory.path().join("duplicate.gz");
+        let mut encoder =
+            flate2::write::GzEncoder::new(File::create(&source)?, flate2::Compression::default());
+        encoder.write_all(br#"[{"Name":"pkg","Version":"1"},{"Name":"pkg","Version":"2"}]"#)?;
+        encoder.finish()?;
+        let error = build_index(&source, &path).expect_err("ambiguous update candidate");
+        assert!(error.to_string().contains("Duplicate package name"));
+        assert!(AurIndex::open(&path)?.get("original").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn index_open_rejects_structurally_valid_out_of_order_entries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("index");
+        let entries = ["z", "a"]
+            .into_iter()
+            .map(|name| AurEntry {
+                name: name.to_owned(),
+                version: "1".to_owned(),
+                maintainer: None,
+                last_modified: None,
+                description: None,
+                num_votes: 0,
+                popularity: 0.0,
+                out_of_date: None,
+            })
+            .collect();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&AurArchive { entries })?;
+        std::fs::write(&path, &bytes[..])?;
+        let error = AurIndex::open(&path).expect_err("binary search needs sorted entries");
+        assert!(error.to_string().contains("unique and sorted"));
+        Ok(())
     }
 
     #[test]
@@ -417,6 +507,53 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name.as_str(), "Another-Pkg");
 
+        Ok(())
+    }
+
+    #[test]
+    fn search_ranks_exact_name_substring_description_and_unicode() -> Result<()> {
+        let data = r#"[
+            {
+                "Name": "alpha-desc",
+                "Version": "1.0",
+                "Description": "mentions FooBar and Übung",
+                "PackageBase": "ignored-base",
+                "Depends": ["dep-a", "dep-b"],
+                "MakeDepends": ["makedep"],
+                "CheckDepends": ["checkdep"],
+                "NumVotes": 3,
+                "Popularity": 1.25
+            },
+            {"Name": "foobar-extra", "Version": "2.0", "Description": "extra"},
+            {"Name": "FooBar", "Version": "3.0", "Description": "exact match"}
+        ]"#;
+        let (_temp_dir, index) = open_test_index(data)?;
+
+        assert!(index.search("foobar", 0).is_empty());
+        assert_eq!(
+            index
+                .search("FOOBAR", 10)
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["FooBar", "foobar-extra", "alpha-desc"]
+        );
+        assert_eq!(
+            index
+                .search("übung", 10)
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha-desc"]
+        );
+        assert_eq!(
+            index
+                .search("ÜBUNG", 10)
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha-desc"]
+        );
         Ok(())
     }
 

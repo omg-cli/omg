@@ -50,7 +50,7 @@ if [[ "${discovered[*]}" != "${expected_sorted[*]}" ]]; then
 fi
 
 for name in "${expected_names[@]}"; do
-  mapfile -t matches < <(find "$artifact_dir" -type f -name "$name" -print)
+  mapfile -d '' -t matches < <(find "$artifact_dir" -type f -name "$name" -print0)
   if [[ ${#matches[@]} -ne 1 ]]; then
     echo "expected exactly one artifact named $name" >&2
     exit 65
@@ -59,22 +59,23 @@ for name in "${expected_names[@]}"; do
 done
 
 sbom="$release_dir/omg-v${version}.cdx.json"
-if [[ ! -s "$sbom" ]] || ! grep -q '"bomFormat"[[:space:]]*:[[:space:]]*"CycloneDX"' "$sbom"; then
+if ! jq -e -s 'length == 1 and (.[0] | type == "object" and .bomFormat == "CycloneDX")' "$sbom" >/dev/null; then
   echo "release SBOM is empty or not CycloneDX JSON" >&2
   exit 65
 fi
 
 for archive in "${archives[@]}"; do
   checksum_file="$release_dir/${archive}.sha256"
-  mapfile -t checksum_lines < "$checksum_file"
-  if [[ ${#checksum_lines[@]} -ne 1 ]]; then
-    echo "checksum sidecar for $archive must contain exactly one entry" >&2
+  # Read to EOF, rejecting embedded NULs. Preserve whitespace in the filename.
+  line=''
+  if IFS= read -r -d '' line < "$checksum_file"; then
+    echo "checksum sidecar for $archive is malformed" >&2
     exit 65
   fi
-
-  read -r digest recorded_name extra <<<"${checksum_lines[0]}"
-  recorded_name="${recorded_name#\*}"
-  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ || "$recorded_name" != "$archive" || -n "${extra:-}" ]]; then
+  line=${line%$'\n'}
+  digest=${line:0:64}
+  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ||
+        ( "$line" != "$digest  $archive" && "$line" != "$digest *$archive" ) ]]; then
     echo "checksum sidecar for $archive is malformed" >&2
     exit 65
   fi

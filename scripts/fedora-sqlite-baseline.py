@@ -394,7 +394,6 @@ def verify_zip_files(archive_path, directory, origin, arch, extra=None):
 
 
 def readmit(directory, policy, arch, revision, context):
-    manifest = SQLITE['document'](directory/'manifest.json')
     if not (directory/'admission.json').exists():
         SQLITE['verify_bundle'](directory, policy, arch, revision)
         return 'same-source-cold'

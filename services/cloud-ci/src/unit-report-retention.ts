@@ -1,10 +1,12 @@
 import type { CiSandbox } from "@cloudflare/ci/worker";
 import type * as Workers from "@cloudflare/workers-types/index.ts";
+import { z } from "zod";
 import { cloudCiChecks } from "../runner/plan.mjs";
 
 type EvidenceSource = Pick<CiSandbox, "listFiles"> & {
   readReport(): Promise<Workers.ReadableStream<Uint8Array>>;
 };
+
 export type RetentionStatus =
   | "saved"
   | "invalid-identity"
@@ -12,10 +14,42 @@ export type RetentionStatus =
   | "unsafe"
   | "oversized"
   | "unavailable";
+
 export const runIdPattern = /^cl-[1-9][0-9]{0,19}-[1-9][0-9]{0,5}-[a-f0-9]{40}(?:-(?:v|ta)-[a-f0-9]{16})?$/;
 
 const baseRunId = (runId: string) => runId.replace(/-(?:v|ta)-[a-f0-9]{16}$/, "");
+
 export const runIdMatchesOwner = (runId: string, owner: string) => baseRunId(runId) === baseRunId(owner);
+
+async function listEvidence(sandbox: EvidenceSource, path: string) {
+  try {
+    const { success, files, count } = await sandbox.listFiles(path);
+
+    if (!success || !Array.isArray(files) || count !== files.length) return undefined;
+
+    // An unidentifiable entry cannot prove that optional evidence is absent.
+    const names = new Set<string>();
+    const childPath = z.string().startsWith(`${path}/`);
+
+    for (const entry of files) {
+      const parsed = childPath.safeParse(entry?.absolutePath);
+
+      if (!parsed.success) return undefined;
+
+      const name = parsed.data.slice(path.length + 1);
+
+      if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0"))
+        return undefined;
+
+      if ((entry.name !== undefined && entry.name !== name) || names.has(name)) return undefined;
+      names.add(name);
+    }
+
+    return files;
+  } catch {
+    return undefined;
+  }
+}
 
 export async function retainUnitReport(
   runId: string,
@@ -24,22 +58,11 @@ export async function retainUnitReport(
 ): Promise<RetentionStatus> {
   if (!runIdPattern.test(runId)) return "invalid-identity";
 
-  let parent: Awaited<ReturnType<EvidenceSource["listFiles"]>>;
+  const parent = await listEvidence(sandbox, "/tmp");
 
-  try {
-    parent = await sandbox.listFiles("/tmp");
-  } catch {
-    return "unavailable";
-  }
+  if (!parent) return "unavailable";
 
-  if (
-    !parent.success ||
-    !Array.isArray(parent.files) ||
-    parent.count !== parent.files.length
-  )
-    return "unavailable";
-
-  const directory = parent.files.find(
+  const directory = parent.find(
     (entry) => entry.absolutePath === "/tmp/omg-ci-unit-evidence",
   );
 
@@ -67,6 +90,7 @@ export async function retainRunnerLog(
     ![...cloudCiChecks, "regression-red-green", "test-audit-four-state", "test-audit-sensitivity"].includes(step) ||
     (stream !== "stdout" && stream !== "stderr")
   ) return "invalid-identity";
+
   return retainFile({
     directory: "/tmp",
     file: `/tmp/ci-step.${stream === "stdout" ? "out" : "err"}`,
@@ -81,11 +105,11 @@ async function retainFile(
   bucket: Pick<R2Bucket, "put">,
 ): Promise<RetentionStatus> {
   try {
-    const listing = await sandbox.listFiles(paths.directory);
+    const listing = await listEvidence(sandbox, paths.directory);
 
-    if (!listing.success) return "unavailable";
+    if (!listing) return "unavailable";
 
-    const file = listing.files.find(
+    const file = listing.find(
       (entry) => entry.absolutePath === paths.file,
     );
 
@@ -96,8 +120,8 @@ async function retainFile(
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 20_000_000)
       return "oversized";
     const source = await sandbox.readReport();
-    const reader = source.getReader();
     const body = new Uint8Array(file.size);
+    const reader = source.getReader();
     let bytes = 0;
 
     try {
@@ -215,7 +239,10 @@ export async function releaseTerminalOwner(options: {
   release?: () => void;
   destroy: () => Promise<void>;
   delegate: () => Promise<void>;
-  warn: (event: Record<string, unknown>) => void;
+  warn: (event: { event: "sandbox_owner_missing" | "sandbox_owner_invalid" }
+    | { event: "sandbox_owner_mismatch"; owner: string; instanceId: string }
+    | { event: "sandbox_owner_changed"; owner: string; durableOwner: string | undefined }
+    | { event: "sandbox_evidence_retention_failed"; owner: string; failures: EvidenceFailure[] }) => void;
 }): Promise<TerminalOwnerResult> {
   const owner = await options.readOwner();
 

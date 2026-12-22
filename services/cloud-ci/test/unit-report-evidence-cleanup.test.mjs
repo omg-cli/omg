@@ -5,6 +5,7 @@ test("evidence cleanup failures are observable and sanitized without masking the
     const warnings = [];
     const original = { status: "missing", bytes: 0 };
     const closed = [];
+
     const result = (() => {
         try {
             return original;
@@ -23,6 +24,7 @@ test("evidence cleanup failures are observable and sanitized without masking the
             });
         }
     })();
+
     expect(result).toBe(original);
     expect(closed).toEqual([4, 5]);
     expect(warnings.map((value) => JSON.parse(value))).toEqual([

@@ -23,7 +23,12 @@ class ImageProvenanceTests(unittest.TestCase):
     def test_current_pins_have_exact_reviewed_policies(self):
         bash = os.environ.get("OMG_TEST_BASH") or shutil.which("bash")
         self.assertIsNotNone(bash)
-        lines = subprocess.check_output([bash, str(ROOT / "scripts/benchmark-qemu.sh"), "--print-pins"], text=True).splitlines()
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "unused-evidence"
+            lines = subprocess.check_output(
+                [bash, str(ROOT / "scripts/benchmark-qemu.sh"), "--print-pins",
+                 "--evidence-dir", str(evidence)], text=True).splitlines()
+            self.assertFalse(evidence.exists(), "listing pins created a run directory")
         self.assertEqual(len(lines), 8)
         for line in lines:
             distro, arch, url, digest, algorithm, _ = line.split("\t")

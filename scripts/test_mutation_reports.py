@@ -12,8 +12,8 @@ SOURCE = "a" * 40
 COUNTERS = {"CaughtMutant": "caught", "MissedMutant": "missed",
             "Timeout": "timeout", "Unviable": "unviable"}
 FILES = ["src/core/archive.rs", "src/core/runtime_resolver.rs", "src/core/http.rs",
-         "src/core/security/validation.rs", "src/core/security/policy.rs",
-         "src/core/security/secrets.rs"]
+         "src/core/security/validation.rs", "src/core/security/policy/mod.rs",
+         "src/core/security/policy/license.rs", "src/core/security/secrets.rs"]
 
 
 def mutant(index):
@@ -161,6 +161,19 @@ class MutationReportsTests(unittest.TestCase):
     def test_previous_sixty_second_receipt_cannot_admit_new_budget(self):
         self.change("shard-0/metadata.json", lambda value: value.update(test_timeout_seconds=60))
         self.assert_rejected("metadata")
+
+    def test_metadata_rejects_numerically_equal_values_of_the_wrong_type(self):
+        path = self.root / "shard-0/metadata.json"
+        original = json.loads(path.read_text())
+        for key, value in (("no_default_features", 1), ("shuffling", 0), ("jobs", 2.0)):
+            with self.subTest(key=key):
+                self.write(path, dict(original, **{key: value}))
+                self.assert_rejected("metadata")
+
+    def test_nested_mutant_positions_must_match_in_type(self):
+        self.change("shard-0/mutants.out/outcomes.json", lambda report:
+                    report["outcomes"][1]["scenario"]["Mutant"]["span"]["start"].update(line=True))
+        self.assert_rejected("unexpected mutant outcome")
 
     def test_metadata_revisions_run_attempt_and_limits_are_bound(self):
         changes = {"source_sha": "b" * 40, "run_id": "124", "run_attempt": "2",

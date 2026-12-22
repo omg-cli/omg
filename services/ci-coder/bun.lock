@@ -5,7 +5,7 @@
     "": {
       "name": "@omg/ci-coder",
       "dependencies": {
-        "@ai-sdk/provider": "4.0.36",
+        "@ai-sdk/provider": "4.0.39",
         "@opencode/plugin": "2.2.6",
         "@opencode/schema": "2.2.6",
         "@opencode/sdk": "2.2.6",
@@ -24,10 +24,11 @@
     },
   },
   "patchedDependencies": {
+    "agents@0.33.0": "patches/agents@0.33.0.patch",
     "gitlab-ai-provider@6.23.1": "patches/gitlab-ai-provider@6.23.1.patch",
   },
   "overrides": {
-    "@effect/platform-node@4.0.6": {
+    "@effect/platform-node@4.1.0": {
       "undici": "8.12.4",
     },
     "@hono/node-server": "2.1.6",
@@ -46,7 +47,7 @@
     "qs": "6.16.2",
   },
   "packages": {
-    "@ai-sdk/provider": ["@ai-sdk/provider@4.0.36", "", { "dependencies": { "json-schema": "^0.4.0" } }, "sha512-GqvWZSZdBelCGughlBdOoupT258rgM3YMbaLAS9WSZJ0vlt8c9vm3My+ZT31mYhiReMCMCF2qF2axnGbILpk1A=="],
+    "@ai-sdk/provider": ["@ai-sdk/provider@4.0.39", "", { "dependencies": { "json-schema": "^0.4.0" } }, "sha512-jRvAhvW23+TeMGVCME2WGejP/TjzyDg7TplUep3t8HcEYnC2/8zqhCy9RRrjjVs1ljcygABZ8pQ21MbCRdF01w=="],
 
     "@ai-sdk/provider-utils": ["@ai-sdk/provider-utils@4.0.62", "", { "dependencies": { "@ai-sdk/provider": "3.0.19", "@standard-schema/spec": "^1.1.0", "eventsource-parser": "^3.0.8", "undici": "^6.28.0" }, "peerDependencies": { "zod": "^3.25.76 || ^4.1.8" } }, "sha512-+FXkZ2e169zASBHP5HAakP0Iai3Eoa8zgh7bnuZExsek3N9HgGt/c7l1Oibdxb79vvsn5Mrg2Sjam80mR6bL8A=="],
 
@@ -1170,7 +1171,7 @@
 
     "@opencode/core/diff": ["diff@8.0.4", "", {}, "sha512-DPi0FmjiSU5EvQV0++GFDOJ9ASQUVFh5kD+OzOnYdi7n3Wpm9hWWGfB/O2blfHcMVTL5WkQXSnRiK9makhrcnw=="],
 
-    "@opencode/core/gray-matter": ["gray-matter@file:vendor/safe-frontmatter", {}],
+    "@opencode/core/gray-matter": ["@omg/safe-frontmatter@file:vendor/safe-frontmatter", { "dependencies": { "yaml": "2.9.1", "zod": "4.6.7" } }],
 
     "@opencode/plugin/@ai-sdk/provider": ["@ai-sdk/provider@3.0.8", "", { "dependencies": { "json-schema": "^0.4.0" } }, "sha512-oGMAgGoQdBXbZqNG0Ze56CHjDZ1IDYOwGYxYjO5KLSlz5HiNQ9udIXsPZ61VWaHGZ5XW/jyjmr6t2xz2jGVwbQ=="],
 

@@ -301,7 +301,16 @@ fn rust_mutations_respect_another_process_lock() -> anyhow::Result<()> {
         toolchain.join(".omg-toolchain.toml"),
         "release = \"1.93.1\"\ncomponents = [\"rustc\"]\ntargets = []\n",
     )?;
-    let lock = std::fs::File::create(versions.join(".mutation.lock"))?;
+    let lock = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(versions.join(".mutation.lock"))?
+    };
     lock.lock()?;
 
     for args in [
@@ -891,7 +900,17 @@ fn rust_stable_pin_refuses_a_concurrent_mutation_without_activation() {
     project.create_file("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"");
     let versions = project.data_dir.path().join("versions/rust");
     std::fs::create_dir_all(&versions).unwrap();
-    let lock = std::fs::File::create(versions.join(".mutation.lock")).unwrap();
+    let lock = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(versions.join(".mutation.lock"))
+            .unwrap()
+    };
     lock.lock().unwrap();
     let result = project.run_with_env(&["use", "rust"], &[("OMG_TEST_COMMAND_TIMEOUT_SECS", "5")]);
     result.assert_failure();

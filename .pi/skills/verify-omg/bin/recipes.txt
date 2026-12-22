@@ -1,0 +1,18 @@
+health-status status
+health-status-fast status --fast
+health-doctor doctor
+health-network doctor --network
+inspect-info info glibc
+inspect-why why glibc
+inspect-size size --tree glibc
+inspect-blame blame glibc
+inspect-history history --json
+runtime-list-installed list node
+runtime-which which node
+runtime-list-available list node --available
+updates-human outdated
+updates-json outdated --json
+search-official search zsh --no-aur --limit 3
+search-detailed search zsh --no-aur --detailed --limit 3
+search-aur search visual-studio-code --limit 5
+search-empty search omg-verification-no-such-package-9f67a4 --no-aur --limit 3

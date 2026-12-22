@@ -44,7 +44,9 @@ const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application
 const runtime = await fetch(new URL("/health", endpoint), {
     headers, redirect: "error", signal: AbortSignal.timeout(30000),
 });
+
 if (!runtime.ok) throw new Error(`Cloudflare CI preflight failed: HTTP ${runtime.status}.`);
+
 admitCloudCiRuntime(await runtime.json());
 
 const start = await fetch(new URL("/runs", endpoint), {
@@ -58,12 +60,14 @@ const start = await fetch(new URL("/runs", endpoint), {
 if (start.status !== 202) throw new Error(`Cloudflare CI start failed: HTTP ${start.status}.`);
 
 const expectedId = `cl-${runId}-${attempt}-${sha}`;
+
 const started = await start.json();
 
 if (started.id !== expectedId || started.sha !== sha)
     throw new Error("Cloudflare CI start identity mismatch.");
 
 const deadline = Date.now() + 60 * 60 * 1000;
+
 let previousStatus;
 
 for (;;) {

@@ -1,13 +1,20 @@
-//! Safe operations library for OMG
+//! Safe filesystem and numeric primitives for OMG.
 //!
-//! Provides safe constructors and utilities for common operations that would otherwise
-//! require `unwrap()` or `expect()`. This module helps eliminate panic-prone patterns
-//! throughout the codebase while maintaining performance and ergonomics.
+//! Provides path syntax validation, atomic file replacement with parent
+//! directory durability, symlink-safe ownership/marker operations, and
+//! bounded `NonZeroU32` construction.
 
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Create a `NonZeroU32` with a default fallback value.
 ///
 /// If both `value` and `default` are zero, falls back to `NonZeroU32::MIN` (1).
@@ -25,12 +32,10 @@ pub fn nonzero_u32_or_default(value: u32, default: u32) -> NonZeroU32 {
 pub fn validate_path_syntax<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
     let path = path.as_ref();
 
-    // Check for empty path
     if path.as_os_str().is_empty() {
         return Err(anyhow::anyhow!("Path cannot be empty"));
     }
 
-    // Check for null bytes
     let Some(path_str) = path.to_str() else {
         return Err(anyhow::anyhow!("Path contains invalid UTF-8"));
     };
@@ -38,7 +43,6 @@ pub fn validate_path_syntax<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
         return Err(anyhow::anyhow!("Path contains null byte"));
     }
 
-    // Return the path as-is (canonicalize() fails for non-existent paths)
     Ok(path.to_path_buf())
 }
 
@@ -53,10 +57,7 @@ pub fn validate_path_syntax<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
 pub fn write_executable(path: &Path, contents: &[u8], overwrite: bool) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
 
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_directory(path);
     std::fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
 
@@ -70,10 +71,10 @@ pub fn write_executable(path: &Path, contents: &[u8], overwrite: bool) -> Result
             parent.display()
         )
     })?;
+    temporary.as_file_mut().write_all(contents)?;
     temporary
         .as_file_mut()
         .set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    temporary.as_file_mut().write_all(contents)?;
     temporary.as_file_mut().sync_all()?;
     temporary
         .persist(path)
@@ -106,10 +107,7 @@ fn write_noclobber(path: &Path, contents: &[u8], mode: u32) -> Result<bool> {
             }
         }
     }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_directory(path);
     // Create with the requested mode (subject to umask), just like create_new.
     // A failed write or file sync only leaves a temporary owned by this guard;
     // never unlink the destination, which could belong to another writer.
@@ -135,10 +133,10 @@ fn write_noclobber(path: &Path, contents: &[u8], mode: u32) -> Result<bool> {
 ///
 /// A path-based `chown` can be raced into following a symlink swapped into
 /// place between a privileged metadata read and the ownership change, which
-/// transfers ownership of an unrelated inode (csf_5eef98bc). Opening with
-/// `O_NOFOLLOW` and applying `fchown` to the descriptor pins the operation to
-/// the exact node at `path`: a swapped-in symlink fails the open instead of
-/// redirecting the ownership change.
+/// transfers ownership of an unrelated inode (CWE-59 / CWE-367). Opening with
+/// `O_NOFOLLOW | O_NONBLOCK` (`open(2)`) and applying `fchown(2)` to the
+/// descriptor pins the operation to the exact node at `path`: a swapped-in
+/// symlink fails the open with `ELOOP` instead of redirecting ownership.
 ///
 /// # Errors
 /// Returns an error when the path is a symlink, cannot be opened, or the
@@ -168,21 +166,18 @@ pub fn fchown_path_no_follow(path: &Path, uid: Option<u32>, gid: Option<u32>) ->
 
 /// Make a persisted file replacement durable by syncing its parent directory.
 pub(crate) fn sync_parent_directory_sync(path: &Path) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .with_context(|| format!("Failed to sync parent directory: {}", parent.display()))
-}
-
-/// Async bridge for [`sync_parent_directory_sync`].
-#[cfg(feature = "arch")]
-pub(crate) async fn sync_parent_directory(path: PathBuf) -> Result<()> {
-    tokio::task::spawn_blocking(move || sync_parent_directory_sync(&path))
-        .await
-        .context("Parent-directory sync task failed")?
+    #[cfg(unix)]
+    {
+        let parent = parent_directory(path);
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .with_context(|| format!("Failed to sync parent directory: {}", parent.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Safe file write with atomic operations
@@ -226,10 +221,7 @@ fn atomic_write_file_sync_inner<P: AsRef<Path>, C: AsRef<[u8]>>(
     private: bool,
 ) -> Result<()> {
     let path = validate_path_syntax(path)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_directory(&path);
     std::fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
 
@@ -274,16 +266,17 @@ fn atomic_write_file_sync_inner<P: AsRef<Path>, C: AsRef<[u8]>>(
 
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("Failed to create temporary file in {}", parent.display()))?;
+    // Keep staging permissions private until the contents are complete.
+    temporary
+        .as_file_mut()
+        .write_all(contents.as_ref())
+        .with_context(|| format!("Failed to write temporary file for {}", path.display()))?;
     if let Some(permissions) = existing_permissions {
         temporary
             .as_file_mut()
             .set_permissions(permissions)
             .with_context(|| format!("Failed to preserve permissions for {}", path.display()))?;
     }
-    temporary
-        .as_file_mut()
-        .write_all(contents.as_ref())
-        .with_context(|| format!("Failed to write temporary file for {}", path.display()))?;
     temporary
         .as_file_mut()
         .sync_all()
@@ -345,6 +338,26 @@ mod tests {
             0o640
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_replaces_shared_mode_and_contents() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TempDir::new()?;
+        let path = directory.path().join("private-export");
+        std::fs::write(&path, b"shared")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+
+        atomic_write_file_sync_private(&path, b"private")?;
+
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&path)?, b"private");
+        Ok(())
     }
 
     #[cfg(unix)]

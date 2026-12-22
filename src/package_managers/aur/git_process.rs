@@ -22,6 +22,14 @@ pub(in crate::package_managers) struct GitLimits {
     pub poll_interval: Duration,
 }
 
+fn read_dir_if_present(path: &Path) -> Result<Option<std::fs::ReadDir>> {
+    match std::fs::read_dir(path) {
+        Ok(dir_entries) => Ok(Some(dir_entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
 fn check_git_staging_budget(path: &Path, limits: GitLimits) -> Result<()> {
     let mut pending = vec![path.to_path_buf()];
     let mut entries = 1usize;
@@ -40,7 +48,7 @@ fn check_git_staging_budget(path: &Path, limits: GitLimits) -> Result<()> {
             limits.staging_entries
         );
         if metadata.is_dir() {
-            for entry in std::fs::read_dir(&path)? {
+            for entry in read_dir_if_present(&path)?.into_iter().flatten() {
                 entries = entries
                     .checked_add(1)
                     .context("AUR Git entry count overflowed")?;
@@ -998,5 +1006,25 @@ mod tests {
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(output.stdout, b"normal");
         assert_eq!(output.stderr, b"missing");
+    }
+
+    #[test]
+    fn read_dir_if_present_handles_missing_and_non_directory_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            read_dir_if_present(temp.path())
+                .expect("existing directory reads")
+                .is_some()
+        );
+        assert!(
+            read_dir_if_present(&temp.path().join("missing"))
+                .expect("missing directory returns Ok(None)")
+                .is_none()
+        );
+        let file = temp.path().join("regular");
+        std::fs::write(&file, b"x").expect("write regular file");
+        let error = read_dir_if_present(&file)
+            .expect_err("reading a regular file as a directory must fail");
+        assert!(error.to_string().contains("Reading "));
     }
 }

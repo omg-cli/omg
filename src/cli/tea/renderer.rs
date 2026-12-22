@@ -215,6 +215,8 @@ mod tests {
                 .card("Title", &["content".to_string()])
                 .expect("card renders");
             let output = String::from_utf8(cursor.into_inner()).expect("UTF-8 output");
+            assert!(output.contains("Title"));
+            assert!(output.contains("content"));
             assert!(!output.contains('\u{1b}'));
         });
     }

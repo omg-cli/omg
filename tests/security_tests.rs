@@ -570,10 +570,29 @@ mod sbom_compliance {
         );
     }
 
+    fn project_with_audit_entry() -> TestProject {
+        use omg_lib::core::security::audit::{AuditEventType, AuditLogger, AuditSeverity};
+
+        let project = TestProject::new();
+        let path = project.data_dir.path().join("audit/audit.jsonl");
+        let mut logger = AuditLogger::new_in(&path).expect("open private audit log");
+        logger
+            .log(
+                AuditEventType::SecurityAudit,
+                AuditSeverity::Info,
+                "fixture",
+                "private audit fixture",
+            )
+            .expect("seed private audit log");
+        project
+    }
+
     #[test]
     fn test_audit_log_is_not_paywalled() {
-        let project = TestProject::new();
+        let project = project_with_audit_entry();
         let result = project.run(&["audit", "log"]);
+        result.assert_success();
+        result.assert_stdout_contains("private audit fixture");
         let output = result.combined_output();
         assert!(
             !output.contains("tier") && !output.contains("/pricing"),
@@ -583,8 +602,10 @@ mod sbom_compliance {
 
     #[test]
     fn test_audit_log_verify_is_not_paywalled() {
-        let project = TestProject::new();
+        let project = project_with_audit_entry();
         let result = project.run(&["audit", "verify"]);
+        result.assert_success();
+        result.assert_stdout_contains("Local audit chain consistency verified");
         let output = result.combined_output();
         assert!(
             !output.contains("tier") && !output.contains("/pricing"),
@@ -1037,9 +1058,16 @@ mod privilege_tests {
     fn test_no_suid_creation() {
         let project = TestProject::new();
         let result = project.run(&["env", "capture"]);
-        // The capture must succeed, otherwise the SUID sweep below proves
-        // nothing about what the tool writes.
         result.assert_success();
+        assert!(
+            project
+                .path()
+                .join("omg.lock")
+                .symlink_metadata()
+                .expect("capture must create omg.lock")
+                .is_file(),
+            "capture must write a regular lockfile"
+        );
 
         // Verify no SUID files were created anywhere in the project tree
         #[cfg(unix)]
@@ -1047,26 +1075,23 @@ mod privilege_tests {
             use std::fs;
             use std::os::unix::fs::PermissionsExt;
 
-            fn collect_files(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
-                let mut files = Vec::new();
-                for entry in fs::read_dir(dir)?.flatten() {
+            fn check_permissions(dir: &std::path::Path) -> std::io::Result<()> {
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
                     let path = entry.path();
-                    if path.is_dir() {
-                        files.extend(collect_files(&path)?);
+                    let meta = entry.metadata()?;
+                    if meta.is_dir() {
+                        check_permissions(&path)?;
                     } else {
-                        files.push(path);
+                        let mode = meta.permissions().mode();
+                        assert!(mode & 0o4000 == 0, "SUID file created: {path:?}");
+                        assert!(mode & 0o2000 == 0, "SGID file created: {path:?}");
                     }
                 }
-                Ok(files)
+                Ok(())
             }
 
-            for path in collect_files(project.path()).expect("walk project directory") {
-                if let Ok(meta) = fs::metadata(&path) {
-                    let mode = meta.permissions().mode();
-                    assert!(mode & 0o4000 == 0, "SUID file created: {path:?}");
-                    assert!(mode & 0o2000 == 0, "SGID file created: {path:?}");
-                }
-            }
+            check_permissions(project.path()).expect("inspect permissions throughout project");
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use ahash::AHashSet;
 use anyhow::{Context, Result};
+use fst::automaton::{Automaton, Str};
 use fst::{IntoStreamer, Map, Streamer};
 use memchr::memmem;
 use rkyv::util::AlignedVec;
@@ -15,6 +16,37 @@ use super::{
 use crate::core::{Package, PackageSource};
 use crate::package_managers::types::parse_version_or_zero;
 
+fn is_archived_pkg_installed(
+    pkg: &rkyv::Archived<super::DebianPackage>,
+    installed_set: &AHashSet<String>,
+) -> bool {
+    let arch = pkg.architecture.as_str();
+    if arch.is_empty() || arch == super::debian_arch() || arch == "all" {
+        installed_set.contains(pkg.name.as_str())
+    } else {
+        installed_set.contains(&format!("{}:{arch}", pkg.name.as_str()))
+    }
+}
+
+pub(super) fn mmap_qualified_search(
+    mmap: &DebianMmapIndex,
+    query: &str,
+    installed_set: &AHashSet<String>,
+) -> Result<Option<Package>> {
+    let hit = if let Some(pkg) = mmap.get(query)? {
+        Some(pkg)
+    } else {
+        let query_lower = query.to_lowercase();
+        if query_lower == query {
+            None
+        } else {
+            mmap.get(&query_lower)?
+        }
+    };
+    Ok(hit
+        .map(|pkg| archived_package_to_package(pkg, is_archived_pkg_installed(pkg, installed_set))))
+}
+
 pub fn search_fast(query: &str) -> Result<Vec<Package>> {
     if crate::core::paths::test_mode() {
         return Ok(vec![Package {
@@ -26,26 +58,36 @@ pub fn search_fast(query: &str) -> Result<Vec<Package>> {
         }]);
     }
 
-    // ULTRA-FAST PATH: FST + mmap (no index loading, no decompression)
-    if !query.is_empty() && !query.contains(':') && ensure_mmap_loaded() {
-        ensure_fst_loaded();
+    // Mmap fast path: qualified `name:arch[:component]` resolves zero-copy via
+    // `DebianMmapIndex::get`; unqualified queries pair the mmap with the FST.
+    if !query.is_empty() && ensure_mmap_loaded() {
         let installed_set = installed_names()?;
-        // Retain the exact checked pair through the search. Do not reacquire
-        // either lock after validation, or reverse the mmap -> FST order.
-        let mmap_guard = crate::core::sync::read_cache(&DEBIAN_MMAP_INDEX);
-        let fst_guard = crate::core::sync::read_cache(&DEBIAN_FST_INDEX);
-        if let Some(mmap) = mmap_guard.as_ref()
-            && let Some(fst_index) = fst_guard.as_ref()
-            && fst_index.mapping == mmap.fst_mapping
-        {
-            fst_index.touch();
-            mmap.touch();
-            return Ok(fst_mmap_search(
-                &fst_index.map,
-                mmap,
-                &query.to_lowercase(),
-                &installed_set,
-            ));
+        if query.contains(':') {
+            let mmap_guard = crate::core::sync::read_cache(&DEBIAN_MMAP_INDEX);
+            if let Some(mmap) = mmap_guard.as_ref() {
+                mmap.touch();
+                if let Some(pkg) = mmap_qualified_search(mmap, query, &installed_set)? {
+                    return Ok(vec![pkg]);
+                }
+            }
+        } else {
+            ensure_fst_loaded();
+            // Retain the exact checked pair through the search. Do not reacquire
+            // either lock after validation, or reverse the mmap -> FST order.
+            let mmap_guard = crate::core::sync::read_cache(&DEBIAN_MMAP_INDEX);
+            let fst_guard = crate::core::sync::read_cache(&DEBIAN_FST_INDEX);
+            if let Some(mmap) = mmap_guard.as_ref()
+                && let Some(fst_index) = fst_guard.as_ref()
+                && fst_index.mapping == mmap.fst_mapping
+            {
+                fst_index.touch();
+                mmap.touch();
+                let matches =
+                    fst_mmap_search(&fst_index.map, mmap, &query.to_lowercase(), &installed_set);
+                if !matches.is_empty() {
+                    return Ok(matches);
+                }
+            }
         }
     }
 
@@ -90,12 +132,10 @@ pub fn search_fast(query: &str) -> Result<Vec<Package>> {
         && guard.fst_mapping == Some(fst_index.mapping)
     {
         fst_index.touch();
-        return Ok(fst_search(
-            &fst_index.map,
-            index,
-            &query_lower,
-            &installed_set,
-        ));
+        let matches = fst_search(&fst_index.map, index, &query_lower, &installed_set);
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
     }
     drop(fst_guard);
 
@@ -109,8 +149,7 @@ pub fn search_fast(query: &str) -> Result<Vec<Package>> {
     ))
 }
 
-/// FST-based search: `O(query_len)` prefix matching
-/// Much faster than full buffer scan for common queries
+/// FST-based exact, prefix, and substring search against the in-memory index.
 #[inline]
 pub(super) fn fst_search(
     fst_map: &Map<AlignedVec>,
@@ -120,23 +159,17 @@ pub(super) fn fst_search(
 ) -> Vec<Package> {
     let query_bytes = query_lower.as_bytes();
 
-    // 1. Try exact match first (fastest - single lookup)
     if let Some(idx) = fst_map.get(query_bytes)
         && let Some(pkg) = index.packages.get(idx as usize)
     {
         return vec![package_with_installed_state(pkg, installed_set)];
     }
 
-    // 2. Prefix search (very fast - early termination)
     let mut prefix_matches = Vec::with_capacity(100);
-    let mut stream = fst_map.range().ge(query_bytes).into_stream();
+    let prefix = Str::new(query_lower).starts_with();
+    let mut stream = fst_map.search(prefix).into_stream();
 
-    while let Some((name_bytes, idx)) = stream.next() {
-        // Early exit when prefix no longer matches
-        if !name_bytes.starts_with(query_bytes) {
-            break;
-        }
-
+    while let Some((_, idx)) = stream.next() {
         if let Some(pkg) = index.packages.get(idx as usize) {
             prefix_matches.push(package_with_installed_state(pkg, installed_set));
         }
@@ -146,19 +179,15 @@ pub(super) fn fst_search(
         }
     }
 
-    // If we found prefix matches, return them
     if !prefix_matches.is_empty() {
         return prefix_matches;
     }
 
-    // 3. Substring search fallback (slower but comprehensive)
-    // Only do this if no prefix matches were found
     let finder = memmem::Finder::new(query_bytes);
     let mut substring_matches = Vec::with_capacity(100);
 
     let mut stream = fst_map.stream().into_stream();
     while let Some((name_bytes, idx)) = stream.next() {
-        // Check if query appears anywhere in the name
         if finder.find(name_bytes).is_some() {
             if let Some(pkg) = index.packages.get(idx as usize) {
                 substring_matches.push(package_with_installed_state(pkg, installed_set));
@@ -173,8 +202,7 @@ pub(super) fn fst_search(
     substring_matches
 }
 
-/// FST+mmap search: completely bypasses `ensure_index_loaded()`
-/// Uses FST for name matching and mmap for zero-copy package details
+/// FST + mmap search bypassing `ensure_index_loaded()`.
 #[inline]
 pub(super) fn fst_mmap_search(
     fst_map: &Map<AlignedVec>,
@@ -183,31 +211,26 @@ pub(super) fn fst_mmap_search(
     installed_set: &AHashSet<String>,
 ) -> Vec<Package> {
     let query_bytes = query_lower.as_bytes();
+    let packages = &mmap.archive().packages;
 
-    // 1. Try exact match first
-    if let Some(_idx) = fst_map.get(query_bytes)
-        && let Ok(Some(pkg)) = mmap.get(query_lower)
+    if let Some(idx) = fst_map.get(query_bytes)
+        && let Some(pkg) = packages.get(idx as usize)
     {
         return vec![archived_package_to_package(
             pkg,
-            installed_set.contains(pkg.name.as_str()),
+            is_archived_pkg_installed(pkg, installed_set),
         )];
     }
 
-    // 2. Prefix search
     let mut results = Vec::with_capacity(100);
-    let mut stream = fst_map.range().ge(query_bytes).into_stream();
+    let prefix = Str::new(query_lower).starts_with();
+    let mut stream = fst_map.search(prefix).into_stream();
 
-    while let Some((name_bytes, _idx)) = stream.next() {
-        if !name_bytes.starts_with(query_bytes) {
-            break;
-        }
-        if let Ok(name_str) = std::str::from_utf8(name_bytes)
-            && let Ok(Some(pkg)) = mmap.get(name_str)
-        {
+    while let Some((_, idx)) = stream.next() {
+        if let Some(pkg) = packages.get(idx as usize) {
             results.push(archived_package_to_package(
                 pkg,
-                installed_set.contains(pkg.name.as_str()),
+                is_archived_pkg_installed(pkg, installed_set),
             ));
         }
         if results.len() >= 100 {
@@ -219,17 +242,15 @@ pub(super) fn fst_mmap_search(
         return results;
     }
 
-    // 3. Substring search fallback
     let finder = memmem::Finder::new(query_bytes);
     let mut stream = fst_map.stream().into_stream();
-    while let Some((name_bytes, _idx)) = stream.next() {
+    while let Some((name_bytes, idx)) = stream.next() {
         if finder.find(name_bytes).is_some()
-            && let Ok(name_str) = std::str::from_utf8(name_bytes)
-            && let Ok(Some(pkg)) = mmap.get(name_str)
+            && let Some(pkg) = packages.get(idx as usize)
         {
             results.push(archived_package_to_package(
                 pkg,
-                installed_set.contains(pkg.name.as_str()),
+                is_archived_pkg_installed(pkg, installed_set),
             ));
         }
         if results.len() >= 100 {
@@ -248,40 +269,49 @@ pub(super) fn simd_search_fallback(
     package_offsets: &[usize],
     installed_set: &AHashSet<String>,
 ) -> Vec<Package> {
+    const MAX_RESULTS: usize = 100;
+
     let finder = memmem::Finder::new(query_lower.as_bytes());
     let mut exact_matches = Vec::with_capacity(4);
     let mut prefix_matches = Vec::with_capacity(32);
-    let mut substring_matches = Vec::with_capacity(128);
-    let mut seen_indices = AHashSet::new();
+    let mut substring_matches = Vec::with_capacity(MAX_RESULTS);
 
-    for match_idx in finder.find_iter(search_buffer) {
+    let mut cursor = 0;
+    while let Some(rel_idx) = finder.find(&search_buffer[cursor..]) {
+        let match_idx = cursor + rel_idx;
         let pkg_idx = match package_offsets.binary_search(&match_idx) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
-        if seen_indices.insert(pkg_idx)
-            && let Some(pkg) = index.packages.get(pkg_idx)
-        {
-            let package = package_with_installed_state(pkg, installed_set);
+        let next_cursor = package_offsets
+            .get(pkg_idx + 1)
+            .copied()
+            .unwrap_or(search_buffer.len());
+        cursor = next_cursor.max(match_idx + 1);
 
-            // Categorize by match type for better relevance
-            let name_lower = package.name.to_lowercase();
+        if let Some(pkg) = index.packages.get(pkg_idx) {
+            let selector = super::DpkgPackageEntry::selector(pkg.name.clone(), &pkg.architecture);
+            let name_lower = selector.to_lowercase();
             if name_lower == query_lower {
-                exact_matches.push(package);
+                exact_matches.push(package_with_installed_state(pkg, installed_set));
+                if exact_matches.len() >= MAX_RESULTS {
+                    break;
+                }
             } else if name_lower.starts_with(query_lower) {
-                prefix_matches.push(package);
-            } else {
-                substring_matches.push(package);
+                if exact_matches.len() + prefix_matches.len() < MAX_RESULTS {
+                    prefix_matches.push(package_with_installed_state(pkg, installed_set));
+                }
+            } else if exact_matches.len() + prefix_matches.len() + substring_matches.len()
+                < MAX_RESULTS
+            {
+                substring_matches.push(package_with_installed_state(pkg, installed_set));
             }
-        }
-        if exact_matches.len() + prefix_matches.len() + substring_matches.len() >= 100 {
-            break;
         }
     }
 
-    // Return results in relevance order: exact > prefix > substring
     exact_matches.extend(prefix_matches);
     exact_matches.extend(substring_matches);
+    exact_matches.truncate(MAX_RESULTS);
     exact_matches
 }
 
@@ -306,7 +336,6 @@ pub fn get_info_fast(name: &str) -> Result<Option<Package>> {
         }));
     }
 
-    // ULTRA-FAST PATH: mmap O(1) lookup (no index loading needed)
     if ensure_mmap_loaded() {
         let mmap_guard = crate::core::sync::read_cache(&DEBIAN_MMAP_INDEX);
         if let Some(ref mmap) = *mmap_guard {

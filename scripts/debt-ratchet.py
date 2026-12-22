@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -39,10 +40,14 @@ EXCLUDE_PARTS = frozenset({
     '.git', '.pi', '.pytest_cache', '__pycache__', 'node_modules', 'target',
     'vendor',
 })
-EXCLUDE_FILES = frozenset({'docs/changelog.md'})
+EXCLUDE_FILES = frozenset({
+    'docs/changelog.md',
+    'docs/benchmarks/agent-instruction-inventory-2026-12-04.tsv',
+})
 ALLOWED_SUFFIXES = frozenset({
-    '.bash', '.cfg', '.conf', '.json', '.md', '.py', '.rs', '.sh', '.toml',
-    '.tsv', '.txt', '.xml', '.yaml', '.yml', '.zsh',
+    '.bash', '.cfg', '.cjs', '.conf', '.cts', '.js', '.json', '.jsx', '.md',
+    '.mjs', '.mts', '.py', '.rs', '.sh', '.toml', '.ts', '.tsv', '.tsx',
+    '.txt', '.xml', '.yaml', '.yml', '.zsh',
 })
 ALLOWED_NAMES = frozenset({'Makefile', 'Dockerfile'})
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -237,37 +242,67 @@ RATCHETS = {
 }
 
 
+def working_paths(root):
+    if any(os.path.lexists(parent / '.git') for parent in (root, *root.parents)):
+        listing = subprocess.run(
+            ['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others',
+             '--exclude-standard', '--', '.'],
+            check=True, capture_output=True, timeout=60,
+        )
+        for name in listing.stdout.split(b'\0'):
+            if name:
+                yield Path(os.fsdecode(name))
+        return
+    for directory, children, files in os.walk(root):
+        parent = Path(directory)
+        children[:] = [name for name in children if name not in EXCLUDE_PARTS]
+        if os.name == 'nt' and hasattr(Path, 'is_junction'):
+            children[:] = [name for name in children if not (parent / name).is_junction()]
+        for name in files:
+            yield (parent / name).relative_to(root)
+
+
 def candidate_files(root):
-    for path in sorted(root.rglob('*')):
-        if not path.is_file() or path.is_symlink():
+    direct_parents = {}
+    for relative in working_paths(root):
+        if relative.anchor or '..' in relative.parts:
+            raise ValueError(f'unexpected path outside scan root: {relative}')
+        if EXCLUDE_PARTS.intersection(relative.parts) or relative.as_posix() in EXCLUDE_FILES:
             continue
-        relative = path.relative_to(root)
-        if EXCLUDE_PARTS & set(relative.parts):
+        if relative.suffix not in ALLOWED_SUFFIXES and relative.name not in ALLOWED_NAMES:
             continue
-        if relative.as_posix() in EXCLUDE_FILES:
-            continue
-        if path.suffix not in ALLOWED_SUFFIXES and path.name not in ALLOWED_NAMES:
+        path = root / relative
+        if path.parent not in direct_parents:
+            try:
+                direct_parents[path.parent] = path.parent.resolve(strict=True) == path.parent
+            except (OSError, RuntimeError):
+                direct_parents[path.parent] = False
+        if not direct_parents[path.parent]:
             continue
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                continue
+            info = path.lstat()
         except OSError:
             continue
-        yield relative
+        if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FILE_BYTES:
+            yield relative
 
 
-def count_matches(root, pattern):
+def count_matches(root, files, pattern):
     counts = {}
-    for relative in candidate_files(root):
+    read_errors = []
+    for relative in files:
         if pattern is count_rust_lint_attributes and relative.suffix != '.rs':
             continue
         try:
             text = (root / relative).read_text(encoding='utf-8')
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as error:
+            read_errors.append(f'{relative.as_posix()}: {error}')
             continue
         found = pattern(text) if callable(pattern) else len(pattern.findall(text))
         if found:
             counts[relative.as_posix()] = found
+    if read_errors:
+        raise ValueError('unreadable debt scan inputs: ' + '; '.join(read_errors))
     return counts
 
 
@@ -436,8 +471,17 @@ def main(argv=None):
 
     failures = []
     summaries = []
+    try:
+        files = list(candidate_files(root))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'configuration error: cannot list debt scan files: {error}', file=sys.stderr)
+        return 4
     for name, pattern in RATCHETS.items():
-        counts = count_matches(root, pattern)
+        try:
+            counts = count_matches(root, files, pattern)
+        except ValueError as error:
+            print(f'configuration error: {error}', file=sys.stderr)
+            return 4
         path = baseline_path(baseline_dir, name)
         baseline = read_baseline(path)
         seeding = baseline is None
@@ -456,6 +500,12 @@ def main(argv=None):
 
         for offender, previous, count in fixed:
             print(f'{name}: improved: {offender} {previous} -> {count}')
+        if args.report:
+            for offender in sorted(set(counts) | set(baseline)):
+                current = counts.get(offender, 0)
+                previous = baseline.get(offender)
+                label = f'baseline {previous}' if previous is not None else 'unlisted'
+                print(f'{name}: report: {offender} = {current} ({label})')
         if args.refresh:
             if seeding:
                 baseline_dir.mkdir(parents=True, exist_ok=True)

@@ -87,7 +87,7 @@ fn report_activation(result: Result<license::StoredLicense>) -> Result<()> {
             println!(
                 "\n{} Link failed: {}",
                 style::maybe_color("✗", |t| t.red().to_string()),
-                e
+                style::sanitize_terminal_text(&e.to_string())
             );
             println!(
                 "\n  Get a dashboard token from your OMG dashboard, then run `omg account link --token-stdin`."

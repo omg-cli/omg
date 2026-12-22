@@ -61,11 +61,14 @@ function fixture() {
 
 test("published regression contract is accepted by the unchanged proposal and verification schemas",()=>{
   const {request,candidate}=fixture();
+
   const context=repairContext(parseCodingRequest({...request,hypothesis:{...candidate,
     candidates:candidate.candidates.map(item=>({...item,proposedFix:null}))},candidateIndex:0}));
+
   expect(context.regressionContract?.path).toBe(`tests/ci-review-${request.sha.slice(0,12)}-1.rs`);
   expect(context.regressionContract?.expectedTestName.pattern).toBe("^[A-Za-z_][A-Za-z0-9_]*$");
   const selected=candidate.candidates[0]!;
+
   if(!selected.proposedFix||!context.regressionContract)throw new Error("Missing repair contract");
   selected.proposedFix.regressionTest.path=context.regressionContract.path;
   const accepted=createCoderProposal(request,candidate);

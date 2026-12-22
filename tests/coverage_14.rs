@@ -190,73 +190,10 @@ fn read_mock_state(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "arch")]
-#[derive(Debug, PartialEq, Eq)]
-struct NativeFixtureEntry {
-    directory: bool,
-    len: u64,
-    modified: std::time::SystemTime,
-    readonly: bool,
-    bytes: Vec<u8>,
-    #[cfg(unix)]
-    identity: (u64, u64, u32, u32, u32, i64, i64, i64, i64),
-}
-
-#[cfg(feature = "arch")]
 fn native_fixture_state(
     root: &std::path::Path,
-) -> std::collections::BTreeMap<std::path::PathBuf, NativeFixtureEntry> {
-    fn visit(
-        root: &std::path::Path,
-        path: &std::path::Path,
-        state: &mut std::collections::BTreeMap<std::path::PathBuf, NativeFixtureEntry>,
-    ) {
-        let metadata = fs::symlink_metadata(path).expect("native fixture metadata");
-        assert!(
-            metadata.is_dir() || metadata.is_file(),
-            "native fixture must contain only real directories/files"
-        );
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt as _;
-            (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.mode(),
-                metadata.uid(),
-                metadata.gid(),
-                metadata.mtime(),
-                metadata.mtime_nsec(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            )
-        };
-        state.insert(
-            path.strip_prefix(root).unwrap().to_path_buf(),
-            NativeFixtureEntry {
-                directory: metadata.is_dir(),
-                len: metadata.len(),
-                modified: metadata
-                    .modified()
-                    .expect("native fixture modification time"),
-                readonly: metadata.permissions().readonly(),
-                bytes: if metadata.is_file() {
-                    fs::read(path).expect("native fixture bytes")
-                } else {
-                    Vec::new()
-                },
-                #[cfg(unix)]
-                identity,
-            },
-        );
-        if metadata.is_dir() {
-            for entry in fs::read_dir(path).expect("native fixture entries") {
-                visit(root, &entry.expect("native fixture entry").path(), state);
-            }
-        }
-    }
-    let mut state = std::collections::BTreeMap::new();
-    visit(root, root, &mut state);
-    state
+) -> std::collections::BTreeMap<std::path::PathBuf, common::FixtureEntry> {
+    common::fixture_snapshot(root).expect("native fixture snapshot")
 }
 
 #[cfg(feature = "arch")]

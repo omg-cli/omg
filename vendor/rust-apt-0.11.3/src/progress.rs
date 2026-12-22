@@ -164,6 +164,16 @@ impl<'a> AcquireProgress<'a> {
 	pub(crate) fn stop(&mut self) { self.inner.stop(&self.status) }
 }
 
+impl Drop for AcquireProgress<'_> {
+	fn drop(&mut self) {
+		if !self.status.is_null() {
+			unsafe {
+				self.status.pin_mut().set_callback(std::ptr::null_mut());
+			}
+		}
+	}
+}
+
 impl Default for AcquireProgress<'_> {
 	fn default() -> Self { Self::apt() }
 }
@@ -339,9 +349,9 @@ impl AptAcquireProgress {
 			self.lastline = term_width
 		}
 
-		print!("\r{}", " ".repeat(self.lastline));
-		print!("\r");
-		stdout().flush().unwrap();
+		let mut out = stdout();
+		let _ = write!(out, "\r{}\r", " ".repeat(self.lastline));
+		let _ = out.flush();
 	}
 }
 
@@ -369,7 +379,11 @@ impl DynAcquireProgress for AptAcquireProgress {
 
 		self.clear_last_line(terminal_content_width());
 
-		println!("\rHit:{} {}", item.owner().id(), item.description());
+		let owner = item.owner();
+		if owner.is_null() {
+			return;
+		}
+		let _ = writeln!(stdout(), "\rHit:{} {}", owner.id(), item.description());
 	}
 
 	/// Called when an Item has started to download
@@ -382,14 +396,18 @@ impl DynAcquireProgress for AptAcquireProgress {
 
 		self.clear_last_line(terminal_content_width());
 
-		let mut string = format!("\rGet:{} {}", item.owner().id(), item.description());
+		let owner = item.owner();
+		if owner.is_null() {
+			return;
+		}
+		let mut string = format!("\rGet:{} {}", owner.id(), item.description());
 
-		let file_size = item.owner().file_size();
+		let file_size = owner.file_size();
 		if file_size != 0 {
-			string.push_str(&format!(" [{}]", unit_str(file_size, NumSys::Decimal)));
+			let _ = write!(string, " [{}]", unit_str(file_size, NumSys::Decimal));
 		}
 
-		println!("{string}");
+		let _ = writeln!(stdout(), "{string}");
 	}
 
 	/// Called when an item is successfully and completely fetched.
@@ -426,14 +444,15 @@ impl DynAcquireProgress for AptAcquireProgress {
 		}
 
 		if owner.fetched_bytes() != 0 {
-			println!(
+			let _ = writeln!(
+				stdout(),
 				"Fetched {} in {} ({}/s)",
 				unit_str(owner.fetched_bytes(), NumSys::Decimal),
 				time_str(owner.elapsed_time()),
 				unit_str(owner.current_cps(), NumSys::Decimal)
 			);
 		} else {
-			println!("Nothing to fetch.");
+			let _ = writeln!(stdout(), "Nothing to fetch.");
 		}
 	}
 
@@ -447,25 +466,29 @@ impl DynAcquireProgress for AptAcquireProgress {
 
 		self.clear_last_line(terminal_content_width());
 
+		let owner = item.owner();
+		if owner.is_null() {
+			return;
+		}
 		let mut show_error = true;
-		let error_text = item.owner().error_text();
-		let desc = format!("{} {}", item.owner().id(), item.description());
+		let error_text = owner.error_text();
+		let desc = format!("{} {}", owner.id(), item.description());
 
-		match item.owner().status() {
+		match owner.status() {
 			ItemState::StatIdle | ItemState::StatDone => {
-				println!("\rIgn: {desc}");
+				let _ = writeln!(stdout(), "\rIgn: {desc}");
 				let key = "Acquire::Progress::Ignore::ShowErrorText";
 				if error_text.is_empty() || self.config.bool(key, false) {
 					show_error = false;
 				}
 			},
 			_ => {
-				println!("\rErr: {desc}");
+				let _ = writeln!(stdout(), "\rErr: {desc}");
 			},
 		}
 
 		if show_error {
-			println!("\r{error_text}");
+			let _ = writeln!(stdout(), "\r{error_text}");
 		}
 	}
 
@@ -500,24 +523,23 @@ impl DynAcquireProgress for AptAcquireProgress {
 		}
 
 		for worker in owner.workers().iter() {
-			let mut work_string = String::new();
-			work_string.push_str(" [");
-
 			let Ok(item) = worker.item() else {
-				if !worker.status().is_empty() {
-					work_string.push_str(&worker.status());
-					work_string.push(']');
-				}
 				continue;
 			};
+			let item_owner = item.owner();
+			if item_owner.is_null() {
+				continue;
+			}
 
-			let id = item.owner().id();
+			let mut work_string = String::from(" [");
+
+			let id = item_owner.id();
 			if id != 0 {
 				let _ = write!(work_string, " {id} ");
 			}
 			work_string.push_str(&item.short_desc());
 
-			let sub = item.owner().active_subprocess();
+			let sub = item_owner.active_subprocess();
 			if !sub.is_empty() {
 				work_string.push(' ');
 				work_string.push_str(&sub);
@@ -526,7 +548,7 @@ impl DynAcquireProgress for AptAcquireProgress {
 			work_string.push(' ');
 			work_string.push_str(&unit_str(worker.current_size(), NumSys::Decimal));
 
-			if worker.total_size() > 0 && !item.owner().complete() {
+			if worker.total_size() > 0 && !item_owner.complete() {
 				let _ = write!(
 					work_string,
 					"/{} {}%",
@@ -563,9 +585,10 @@ impl DynAcquireProgress for AptAcquireProgress {
 		// Push the final eta to the end of the filled string
 		percent_str.push_str(&eta_str);
 
-		// Print and flush stdout
-		print!("{percent_str}");
-		stdout().flush().unwrap();
+		// Print and flush stdout without panicking across the cxx FFI boundary on EPIPE
+		let mut out = stdout();
+		let _ = write!(out, "{percent_str}");
+		let _ = out.flush();
 
 		if self.lastline > percent_str.len() {
 			self.clear_last_line(term_width);
@@ -604,12 +627,11 @@ impl DynInstallProgress for AptInstallProgress {
 		let term_height = terminal_height();
 		let term_width = terminal_width();
 
-		// Save the current cursor position.
-		print!("\x1b7");
+		let mut out = stdout();
 
-		// Go to the progress reporting line.
-		print!("\x1b[{term_height};0f");
-		std::io::stdout().flush().unwrap();
+		// Save the current cursor position and move to the progress reporting line.
+		let _ = write!(out, "\x1b7\x1b[{term_height};0f");
+		let _ = out.flush();
 
 		// Convert the float to a percentage string.
 		let percent = progress_fraction(steps_done, total_steps) as f32;
@@ -618,8 +640,7 @@ impl DynInstallProgress for AptInstallProgress {
 		let percent_padding = match percent_str.len() {
 			1 => "  ",
 			2 => " ",
-			3 => "",
-			_ => unreachable!(),
+			_ => "",
 		};
 
 		percent_str = percent_padding.to_owned() + &percent_str;
@@ -636,30 +657,25 @@ impl DynInstallProgress for AptInstallProgress {
 		const BG_COLOR_RESET: &str = "\x1b[49m";
 		const FG_COLOR_RESET: &str = "\x1b[39m";
 
-		print!("{bg_color}{fg_color}Progress: [{percent_str}%]{BG_COLOR_RESET}{FG_COLOR_RESET} ");
+		let _ = write!(
+			out,
+			"{bg_color}{fg_color}Progress: [{percent_str}%]{BG_COLOR_RESET}{FG_COLOR_RESET} "
+		);
 
 		// The length of "Progress: [100%] ".
 		const PROGRESS_STR_LEN: usize = 17;
 
 		// Print the progress bar.
-		// We should safely be able to convert the `usize`.try_into() into the
-		// `u32` needed by `get_apt_progress_string`, as usize ints only take
-		// up 8 bytes on a 64-bit processor.
 		if let Ok(progress_width) = u32::try_from(term_width.saturating_sub(PROGRESS_STR_LEN)) {
 			if progress_width > 0 {
-				print!("{}", get_apt_progress_string(percent, progress_width));
+				let _ = write!(out, "{}", get_apt_progress_string(percent, progress_width));
 			}
 		}
-		std::io::stdout().flush().unwrap();
+		let _ = out.flush();
 
-		// If this is the last change, remove the progress reporting bar.
-		// if steps_done == total_steps {
-		// print!("{}", " ".repeat(term_width));
-		// print!("\x1b[0;{}r", term_height);
-		// }
-		// Finally, go back to the previous cursor position.
-		print!("\x1b8");
-		std::io::stdout().flush().unwrap();
+		// Restore the previous cursor position.
+		let _ = write!(out, "\x1b8");
+		let _ = out.flush();
 	}
 
 	// TODO: Need to figure out when to use this.

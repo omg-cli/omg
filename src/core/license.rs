@@ -713,11 +713,15 @@ pub fn save_license(license: &StoredLicense) -> Result<()> {
 
 /// Remove stored license
 pub fn remove_license() -> Result<()> {
-    let path = license_path()?;
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    remove_license_at(&license_path()?)
+}
+
+fn remove_license_at(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 
 /// Redact a license key for logging. Only a short prefix of plain-ASCII
@@ -725,13 +729,43 @@ pub fn remove_license() -> Result<()> {
 /// logging can never panic on multi-byte keys or leak their shape.
 fn redact_key(key: &str) -> String {
     match key.get(..8) {
-        Some(prefix) if key.len() > 8 && prefix.is_ascii() => format!("{prefix}..."),
+        Some(prefix) if key.len() > 8 && key.bytes().all(|byte| byte.is_ascii_graphic()) => {
+            format!("{prefix}...")
+        }
         _ => "***".to_string(),
     }
 }
 
+#[cfg(test)]
+static VALIDATE_LICENSE_ENDPOINT_OVERRIDE: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+fn validate_license_endpoint() -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    {
+        let overridden = VALIDATE_LICENSE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(overridden) = overridden {
+            return std::borrow::Cow::Owned(overridden);
+        }
+    }
+    std::borrow::Cow::Borrowed(super::service_api::VALIDATE_LICENSE)
+}
+
 /// Validate a license key with optional user info for team identification
 pub async fn validate_license_with_user(
+    key: &str,
+    user_name: Option<&str>,
+    user_email: Option<&str>,
+) -> Result<LicenseResponse> {
+    let endpoint = validate_license_endpoint();
+    validate_license_at(&endpoint, key, user_name, user_email).await
+}
+
+async fn validate_license_at(
+    endpoint: &str,
     key: &str,
     user_name: Option<&str>,
     user_email: Option<&str>,
@@ -756,7 +790,7 @@ pub async fn validate_license_with_user(
     );
 
     let response = crate::core::http::shared_client()
-        .post(super::service_api::VALIDATE_LICENSE)
+        .post(endpoint)
         .json(&payload)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -776,12 +810,11 @@ pub async fn validate_license_with_user(
     ))?;
 
     // Log only safe fields
+    let has_token = resp.token.is_some();
+    let has_error = resp.error.is_some();
     tracing::debug!(
-        "License API response: valid={}, tier={:?}, has_token={}, error={:?}",
+        "License API response: valid={}, has_token={has_token}, has_error={has_error}",
         resp.valid,
-        resp.tier,
-        resp.token.is_some(),
-        resp.error
     );
 
     // Remote error text is echoed to the terminal by the caller via
@@ -1302,6 +1335,8 @@ mod tests {
         // char boundary (e.g. multi-byte license keys).
         assert_eq!(redact_key("abcdefgh12345678"), "abcdefgh...");
         assert_eq!(redact_key("short"), "***");
+        assert_eq!(redact_key("abcdefghé"), "***");
+        assert_eq!(redact_key("\x1b[31msecret"), "***");
         // 3-byte CJK characters straddling byte 8 must not panic.
         assert_eq!(redact_key("\u{4e2d}\u{65ad}\u{6d4b}\u{8bd5}key"), "***");
         assert_eq!(redact_key("\u{4e2d}\u{65ad}\u{6d4b}key-more"), "***");
@@ -1467,5 +1502,93 @@ mod tests {
         ] {
             assert!(!field.contains('\u{1b}'), "ESC must be stripped: {field}");
         }
+    }
+
+    #[test]
+    fn remove_license_propagates_non_not_found_errors() {
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let license_dir = dir.path().join("license.json");
+        std::fs::create_dir(&license_dir).expect("create directory at license path");
+        assert!(remove_license_at(&license_dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn validate_license_at_sanitizes_remote_error_and_tier() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await.expect("read req");
+            let body =
+                r#"{"valid":false,"tier":"pro\u001b[31m","error":"bad\u001b]52;c;x\u0007key"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write resp");
+        });
+
+        let resp = validate_license_at(
+            &format!("http://{addr}/validate"),
+            "OMG-12345678-SECRET",
+            Some("Alice"),
+            Some("alice@example.com"),
+        )
+        .await
+        .expect("parse validation response");
+        server.await.expect("server done");
+        assert!(!resp.valid);
+        assert!(!resp.tier.expect("tier").contains('\u{1b}'));
+        assert!(!resp.error.expect("error").contains('\u{1b}'));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn validate_license_with_user_delegates_to_endpoint() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.expect("read req");
+            let body = r#"{"valid":true,"tier":"pro","token":"tok"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write resp");
+        });
+
+        *VALIDATE_LICENSE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(format!("http://{addr}/validate"));
+        let resp = validate_license_with_user("OMG-12345678-SECRET", None, None)
+            .await
+            .expect("validate_license_with_user");
+        *VALIDATE_LICENSE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        assert_eq!(
+            validate_license_endpoint().as_ref(),
+            crate::core::service_api::VALIDATE_LICENSE
+        );
+        server.await.expect("server done");
+        assert!(resp.valid);
     }
 }

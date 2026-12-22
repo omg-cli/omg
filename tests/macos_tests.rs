@@ -253,7 +253,21 @@ mod homebrew_integration {
     async fn test_list_updates() -> Result<()> {
         let pm = HomebrewPackageManager::new();
 
-        let _updates = pm.list_updates().await?;
+        let updates = pm.list_updates().await?;
+        let installed = pm.list_installed().await?;
+        let (_, _, _, update_count) = pm.get_status(false).await?;
+        assert_eq!(update_count, updates.len());
+        for update in updates {
+            assert_eq!(update.repo, "homebrew");
+            assert!(
+                installed.iter().any(|pkg| pkg.name == update.name),
+                "update for uninstalled package {}",
+                update.name
+            );
+            assert!(!update.old_version.is_empty());
+            assert!(!update.new_version.is_empty());
+            assert_ne!(update.old_version, update.new_version);
+        }
 
         Ok(())
     }

@@ -43,8 +43,9 @@ approve removal of conflicting packages.
 The remaining Omarchy helpers, migrations and installed package hooks execute
 vendor or administrator code. The pending-migration check refuses known package
 helper references; it does not certify arbitrary shell programs. AUR builds still
-use build tools such as makepkg and compilers. These boundaries are described in
-[the Arch audit](arch-audit-2026-11-11.md).
+use build tools such as makepkg and compilers. The November audit records the
+[helper and migration checks](https://github.com/omg-cli/omg/blob/b30fea266fb21df51f671892000a1b19e37039f3/docs/arch-audit-2026-11-11.md#omarchy-helper-runtime-and-migration-tree)
+and [native package controls](https://github.com/omg-cli/omg/blob/b30fea266fb21df51f671892000a1b19e37039f3/docs/arch-audit-2026-11-11.md#native-omarchy-package-stages-and-signed-refusal-controls).
 
 Read-only checks, dry runs and AUR-only requests retain their narrower native
 scope. For example:

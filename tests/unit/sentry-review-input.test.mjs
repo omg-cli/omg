@@ -3,33 +3,46 @@ import { createHash } from "node:crypto";
 import { collectRuntimeSources, acknowledgeRuntimeSources } from "../../scripts/sentry-review-input.mjs";
 
 const sha = "a".repeat(40);
+
 const content = "pub fn value() -> u8 { 1 }\n";
+
 const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0${content}`).digest("hex");
+
 const event = {
     kind: "sentry-runtime", organization: "omg", projectId: "12", issueId: "34",
     eventId: "b".repeat(32), bodySha256: "c".repeat(64), sourceSha: "d".repeat(40),
     release: "omg@0.1.0", environment: "production", errorTypes: [], frames: [{ path: "src/value.rs", line: 1 }],
 };
+
 const reviewRef = { runId: "123", attempt: "1", sha, controllerRevision: "e".repeat(40) };
 
 function fixture(events = [event], sourceContent = content) {
     const calls = [];
     const sourceBlob = createHash("sha1").update(`blob ${Buffer.byteLength(sourceContent)}\0`).update(sourceContent).digest("hex");
+
     const github = { async request(method, route) {
         if (route.endsWith(`/git/commits/${sha}`)) return { tree: { sha: "e".repeat(40) } };
+
         if (route.includes("/git/trees/")) return { truncated: false, tree: [{ path: "src/value.rs", mode: "100644", type: "blob", sha: sourceBlob, size: Buffer.byteLength(sourceContent) }] };
+
         if (route.endsWith(`/git/blobs/${sourceBlob}`)) return { encoding: "base64", content: Buffer.from(sourceContent).toString("base64") };
         throw new Error(`Unexpected GitHub route ${route}`);
     } };
+
     const fetcher = async (url, options) => {
         calls.push({ url: String(url), options });
+
         return Response.json(String(url).endsWith("/ack") ? { acknowledged: true } : String(url).endsWith("/reserve") ? { activeReview: JSON.parse(options.body).activeReview } : { events, cursor: null });
     };
+
     const request = async (url, token, body) => {
         const response = await fetcher(url, { headers: { authorization: `Bearer ${token}` }, redirect: "error", body });
+
         if (!response.ok) throw new Error("Service unavailable");
+
         return response.json();
     };
+
     return { github, fetcher, request, calls, sha, reviewRef, endpoint: "https://omg-cloud-ci.latham.workers.dev/", token: "private-test-token" };
 }
 
@@ -73,6 +86,7 @@ test("runtime acknowledgment names only the durably stored review and exact even
 test("empty runtime queue does not query source or admit fabricated evidence", async () => {
     const input = fixture([]);
     input.github.request = async () => { throw new Error("No source lookup is needed"); };
+
     const result = await collectRuntimeSources(input);
     expect(result.entries).toEqual([]);
     expect(result.runtimeEvents).toEqual([]);
@@ -99,10 +113,12 @@ test("unknown release attribution remains explicit and can produce a reproducibl
 
 test("oversized owned source is held before strict collection and cannot poison the pending queue", async () => {
     let outcome;
+
     try {
         const result = await collectRuntimeSources(fixture([event], "x".repeat(256 * 1024 + 1)));
         outcome = { entries: result.entries, held: result.unreviewedPaths };
     } catch (error) { outcome = { error: error.name }; }
+
     expect(outcome).toEqual({ entries: [], held: [{ path: "src/value.rs", reason: "source-byte-budget-exceeded" }] });
 });
 
@@ -120,8 +136,10 @@ test("unreadable runtime source has a held reason while provider failures still 
         expect(result.entries).toEqual([]);
         expect(result.unreviewedPaths).toEqual([{ path: "src/value.rs", reason }]);
     }
+
     const unavailable = fixture();
     unavailable.github.request = async () => { throw new Error("Provider unavailable"); };
+
     await expect(collectRuntimeSources(unavailable)).rejects.toThrow("Provider unavailable");
 });
 
@@ -130,8 +148,10 @@ test("runtime work reserves its durable owner before reading any source", async 
     const original = input.github.request;
     input.github.request = (...args) => {
         expect(input.calls.some((call) => call.url.endsWith("/reserve"))).toBe(true);
+
         return original(...args);
     };
+
     await collectRuntimeSources(input);
     expect(JSON.parse(input.calls[1].options.body)).toEqual({ bodySha256: event.bodySha256, activeReview: reviewRef, expectedActiveReview: null });
 });
@@ -140,6 +160,7 @@ test("an existing runtime owner is replayed rather than replaced by a fresh no-f
     const activeReview = { ...reviewRef, runId: "999" };
     const input = fixture([{ ...event, activeReview }]);
     input.github.request = async () => { throw new Error("Existing work must not be reinferred"); };
+
     const result = await collectRuntimeSources(input);
     expect(result.replayRef).toEqual(activeReview);
     expect(result.entries).toEqual([]);
@@ -177,6 +198,7 @@ test("running or mismatched original attempts retain the reservation and provide
         expect(result.replayRef.runId).toBe("999");
         expect(input.calls.some((call) => call.url.endsWith("/reserve"))).toBe(false);
     }
+
     const unavailable = fixture([{ ...event, activeReview: { ...reviewRef, runId: "999" } }]);
     const originalRequest = unavailable.request;
     unavailable.request = (url, ...args) => String(url).includes("/review-records/")
@@ -187,12 +209,14 @@ test("running or mismatched original attempts retain the reservation and provide
 
 test("format-block recovery requires explicit no-inference proof and the exact terminal original attempt", async () => {
     const activeReview = { ...reviewRef, runId: "999" };
+
     const report = { repository: "omg-cli/omg", branch: "main", sha,
         controllerRevision: activeReview.controllerRevision, status: "format-blocked",
         formatting: { status: "blocked" }, sourceRange: { intake: "sentry-runtime" }, publishRequested: true,
         modelInferencePerformed: false, nativeVerificationPerformed: false,
         publications: [], batches: [], candidateOutcomes: [], readPaths: [],
         runtimeEvents: [{ projectId: event.projectId, eventId: event.eventId, bodySha256: event.bodySha256 }] };
+
     for (const [change, attempt, expectedRecovery] of [
         [{}, {}, true], [{}, { status: "in_progress" }, false], [{}, { run_attempt: 2 }, false],
         [{ publications: [{ verified: true }] }, {}, false], [{ modelInferencePerformed: true }, {}, false],

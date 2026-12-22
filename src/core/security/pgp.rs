@@ -13,6 +13,7 @@ use openpgp::crypto::hash::Context;
 use openpgp::parse::Parse;
 use openpgp::parse::{PacketParser, PacketParserResult};
 use openpgp::policy::{HashAlgoSecurity, Policy, StandardPolicy};
+use openpgp::types::RevocationStatus;
 use sequoia_openpgp as openpgp;
 use thiserror::Error;
 
@@ -120,11 +121,29 @@ fn system_keyring_path() -> Option<&'static str> {
             Some("/usr/share/keyrings/debian-archive-keyring.gpg")
         }
         crate::core::env::distro::Distro::Fedora => Some("/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora"),
-        crate::core::env::distro::Distro::Arch | crate::core::env::distro::Distro::Unknown => {
-            Some("/usr/share/pacman/keyrings/archlinux.gpg")
-        }
-        crate::core::env::distro::Distro::MacOS => None,
+        crate::core::env::distro::Distro::Arch => Some("/usr/share/pacman/keyrings/archlinux.gpg"),
+        // Fail closed on unknown distros instead of trusting another distro's keyring (CWE-295).
+        crate::core::env::distro::Distro::MacOS | crate::core::env::distro::Distro::Unknown => None,
     }
+}
+
+/// Open a regular file without following symlinks or blocking on FIFOs (CWE-59 / CWE-400).
+fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 impl PgpVerifier {
@@ -146,18 +165,22 @@ impl PgpVerifier {
         }
     }
 
-    /// Load certificates from a keyring file. Missing, empty, and unreadable
-    /// keyrings are errors — they are not treated as an empty trusted set.
+    /// Load certificates from a keyring file. Missing, empty, unreadable,
+    /// symlinked, or secret-key-bearing keyrings are rejected (RFC 9580 / CWE-295).
     pub fn from_keyring(path: impl AsRef<Path>) -> Result<Self, PgpError> {
         let path = path.as_ref();
         let path_str = path.display().to_string();
-        if !path.exists() {
-            return Err(PgpError::KeyringMissing { path: path_str });
-        }
-
-        let mut file = std::fs::File::open(path).map_err(|source| PgpError::KeyringOpen {
-            path: path_str.clone(),
-            source,
+        let mut file = open_regular_nofollow(path).map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
+                PgpError::KeyringMissing {
+                    path: path_str.clone(),
+                }
+            } else {
+                PgpError::KeyringOpen {
+                    path: path_str.clone(),
+                    source,
+                }
+            }
         })?;
         let parser =
             CertParser::from_reader(&mut file).map_err(|source| PgpError::KeyringParse {
@@ -173,6 +196,9 @@ impl PgpVerifier {
                 })?;
         if certs.is_empty() {
             return Err(PgpError::KeyringEmpty { path: path_str });
+        }
+        if certs.iter().any(Cert::is_tsk) {
+            return Err(PgpError::PublicKeyBundleRejected);
         }
 
         Ok(Self {
@@ -262,7 +288,6 @@ impl PgpVerifier {
         use openpgp::parse::stream::{
             MessageLayer, MessageStructure, VerificationHelper, VerifierBuilder,
         };
-        use openpgp::types::RevocationStatus;
 
         struct Helper<'a>(&'a PgpVerifier);
         impl VerificationHelper for Helper<'_> {
@@ -355,12 +380,12 @@ impl PgpVerifier {
     pub fn verify_detached(&self, file_path: &Path, sig_path: &Path) -> Result<(), PgpError> {
         let path = file_path.display().to_string();
         let mut data_file =
-            std::fs::File::open(file_path).map_err(|source| PgpError::PackageOpen {
+            open_regular_nofollow(file_path).map_err(|source| PgpError::PackageOpen {
                 path: path.clone(),
                 source,
             })?;
         let mut sig_file =
-            std::fs::File::open(sig_path).map_err(|source| PgpError::SignatureOpen {
+            open_regular_nofollow(sig_path).map_err(|source| PgpError::SignatureOpen {
                 path: sig_path.display().to_string(),
                 source,
             })?;
@@ -381,12 +406,14 @@ impl PgpVerifier {
             })?;
             ppr = next;
             if let Packet::Signature(sig) = &packet {
-                let mut hasher = match Self::signature_hasher(sig) {
-                    Ok(hasher) => hasher,
+                let Some((mut hasher, candidate_certs)) = (match self.prepare_signature(sig) {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         hash_error.get_or_insert(error);
                         continue;
                     }
+                }) else {
+                    continue;
                 };
                 data_file
                     .seek(io::SeekFrom::Start(0))
@@ -401,7 +428,7 @@ impl PgpVerifier {
                     }
                 })?;
 
-                if self.matches_any_trusted_cert(sig, &hasher) {
+                if self.verify_signature_hash(sig, &hasher, &candidate_certs) {
                     return Ok(());
                 }
             }
@@ -421,14 +448,15 @@ impl PgpVerifier {
 
         while let PacketParserResult::Some(pp) = ppr {
             if let Packet::Signature(sig) = &pp.packet {
-                match Self::signature_hasher(sig) {
-                    Ok(mut hasher) => {
+                match self.prepare_signature(sig) {
+                    Ok(Some((mut hasher, candidate_certs))) => {
                         hasher.update(data);
 
-                        if self.matches_any_trusted_cert(sig, &hasher) {
+                        if self.verify_signature_hash(sig, &hasher, &candidate_certs) {
                             return Ok(());
                         }
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         hash_error.get_or_insert(error);
                     }
@@ -464,41 +492,79 @@ impl PgpVerifier {
         Ok(hasher)
     }
 
-    /// Try `sig` against every signing-capable key of every cert that
-    /// plausibly issued it. Shared by [`Self::verify_detached`] and
-    /// [`Self::verify_memory`]; returns true on the first successful check.
-    fn matches_any_trusted_cert(&self, sig: &openpgp::packet::Signature, hasher: &Context) -> bool {
+    /// Pre-filter signature liveness, trusted issuer handles, hash context, and
+    /// OpenPGP policy BEFORE hashing the package file, eliminating full-file
+    /// re-hash DoS from bogus signature packets (RFC 9580 / CWE-400).
+    fn prepare_signature(
+        &self,
+        sig: &openpgp::packet::Signature,
+    ) -> Result<Option<(Context, Vec<usize>)>, PgpError> {
         if sig
             .signature_alive(None, Some(std::time::Duration::ZERO))
             .is_err()
         {
-            return false;
+            return Ok(None);
         }
+        let candidate_certs = self.matching_trusted_certs(sig);
+        if candidate_certs.is_empty() {
+            return Ok(None);
+        }
+        let hasher = Self::signature_hasher(sig)?;
         if self
             .policy
             .signature(sig, HashAlgoSecurity::CollisionResistance)
             .is_err()
         {
-            return false;
+            return Ok(None);
         }
+        Ok(Some((hasher, candidate_certs)))
+    }
 
+    /// Return indices of alive, non-revoked trusted certificates with at least
+    /// one signing-capable key that plausibly issued `sig`.
+    fn matching_trusted_certs(&self, sig: &openpgp::packet::Signature) -> Vec<usize> {
         let issuers = sig.get_issuers();
-        for cert in &self.certs {
-            let relevant_cert = issuers.is_empty()
-                || issuers
-                    .iter()
-                    .any(|issuer| cert.keys().any(|k| k.key().key_handle().aliases(issuer)));
-            if !relevant_cert {
-                continue;
-            }
+        self.certs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cert)| {
+                let relevant_cert = issuers.is_empty()
+                    || issuers
+                        .iter()
+                        .any(|issuer| cert.keys().any(|k| k.key().key_handle().aliases(issuer)));
+                if !relevant_cert {
+                    return None;
+                }
+                // A signing subkey can outlive its issuing certificate.
+                let current = cert.with_policy(&self.policy, None).ok()?;
+                if current.alive().is_err()
+                    || matches!(current.revocation_status(), RevocationStatus::Revoked(_))
+                {
+                    return None;
+                }
+                current
+                    .keys()
+                    .alive()
+                    .revoked(false)
+                    .for_signing()
+                    .next()
+                    .map(|_| index)
+            })
+            .collect()
+    }
 
-            for key in cert
-                .keys()
-                .with_policy(&self.policy, None)
-                .alive()
-                .revoked(false)
-                .for_signing()
-            {
+    /// Verify `sig` over the computed `hasher` against pre-filtered trusted certs.
+    fn verify_signature_hash(
+        &self,
+        sig: &openpgp::packet::Signature,
+        hasher: &Context,
+        candidate_certs: &[usize],
+    ) -> bool {
+        for &index in candidate_certs {
+            let Ok(current) = self.certs[index].with_policy(&self.policy, None) else {
+                continue;
+            };
+            for key in current.keys().alive().revoked(false).for_signing() {
                 if sig.verify_hash(key.key(), hasher.clone()).is_ok() {
                     return true;
                 }
@@ -585,13 +651,14 @@ pub(crate) mod tests {
     }
 
     fn signed_fixture(hash: openpgp::types::HashAlgorithm) -> (PgpVerifier, Vec<u8>) {
-        signed_fixture_at(
+        let (verifier, signature, _) = signed_fixture_at(
             hash,
             std::time::SystemTime::now(),
             std::time::Duration::from_hours(1),
             openpgp::cert::CipherSuite::Cv25519,
             openpgp::Profile::RFC4880,
-        )
+        );
+        (verifier, signature)
     }
 
     fn signed_fixture_at(
@@ -600,13 +667,13 @@ pub(crate) mod tests {
         validity: std::time::Duration,
         suite: openpgp::cert::CipherSuite,
         profile: openpgp::Profile,
-    ) -> (PgpVerifier, Vec<u8>) {
+    ) -> (PgpVerifier, Vec<u8>, openpgp::packet::Signature) {
         use openpgp::cert::prelude::CertBuilder;
         use openpgp::packet::signature::SignatureBuilder;
         use openpgp::serialize::Serialize as _;
         use openpgp::types::SignatureType;
 
-        let (cert, _) = CertBuilder::general_purpose(Some("omg-test@example.invalid"))
+        let (cert, revocation) = CertBuilder::general_purpose(Some("omg-test@example.invalid"))
             .set_cipher_suite(suite)
             .set_profile(profile)
             .expect("certificate profile")
@@ -643,7 +710,28 @@ pub(crate) mod tests {
                 certs: vec![cert.strip_secret_key_material()],
             },
             serialized,
+            revocation,
         )
+    }
+
+    #[test]
+    fn detached_signature_rejected_after_issuer_revocation() {
+        let (mut verifier, signature, revocation) = signed_fixture_at(
+            openpgp::types::HashAlgorithm::SHA256,
+            std::time::SystemTime::now(),
+            std::time::Duration::from_hours(1),
+            openpgp::cert::CipherSuite::Cv25519,
+            openpgp::Profile::RFC4880,
+        );
+        verifier.verify_memory(b"test data", &signature).unwrap();
+        let cert = verifier.certs.pop().unwrap();
+        verifier
+            .certs
+            .push(cert.insert_packets([revocation]).unwrap().0);
+        assert!(matches!(
+            verifier.verify_memory(b"test data", &signature),
+            Err(PgpError::NoValidSignature)
+        ));
     }
 
     #[test]
@@ -1147,7 +1235,7 @@ pub(crate) mod tests {
             (CipherSuite::MLDSA65_Ed25519, RFC9580),
             (CipherSuite::MLDSA87_Ed448, RFC9580),
         ] {
-            let (verifier, signature) = signed_fixture_at(
+            let (verifier, signature, _) = signed_fixture_at(
                 HashAlgorithm::SHA512,
                 std::time::SystemTime::now(),
                 std::time::Duration::from_hours(1),
@@ -1198,7 +1286,7 @@ pub(crate) mod tests {
             now - std::time::Duration::from_hours(1),
             now + std::time::Duration::from_hours(1),
         ] {
-            let (verifier, signature) = signed_fixture_at(
+            let (verifier, signature, _) = signed_fixture_at(
                 openpgp::types::HashAlgorithm::SHA256,
                 created,
                 std::time::Duration::from_mins(1),
@@ -1419,7 +1507,7 @@ pub(crate) mod tests {
             .verify_detached(pkg.path(), sig.path())
             .expect("valid second signature must verify from file");
 
-        // A truncated trailing packet after a valid first packet surfaces SignatureParse.
+        // A truncated packet after the unsupported signature surfaces SignatureParse.
         let mut truncated_tail = bad_packet;
         truncated_tail.extend_from_slice(&[0xC2, 0xFF]);
         let mut truncated_sig = NamedTempFile::new().unwrap();
@@ -1429,5 +1517,108 @@ pub(crate) mod tests {
             verifier.verify_detached(pkg.path(), truncated_sig.path()),
             Err(PgpError::SignatureParse { .. })
         ));
+    }
+
+    #[test]
+    fn from_keyring_rejects_secret_key_material() {
+        use openpgp::cert::prelude::CertBuilder;
+        use openpgp::serialize::Serialize as _;
+
+        let (secret, _) = CertBuilder::general_purpose(Some("tsk@example.invalid"))
+            .generate()
+            .unwrap();
+        let mut keyring = NamedTempFile::new().unwrap();
+        secret.as_tsk().serialize(&mut keyring).unwrap();
+        keyring.flush().unwrap();
+        let err = expect_pgp_err(
+            PgpVerifier::from_keyring(keyring.path()),
+            "keyring containing secret key material must be rejected",
+        );
+        assert!(
+            matches!(err, PgpError::PublicKeyBundleRejected),
+            "got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_detached_and_from_keyring_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.bin");
+        std::fs::write(&target, b"data").unwrap();
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(matches!(
+            PgpVerifier::from_keyring(&link),
+            Err(PgpError::KeyringOpen { .. })
+        ));
+        let verifier = PgpVerifier::empty();
+        assert!(matches!(
+            verifier.verify_detached(&link, &target),
+            Err(PgpError::PackageOpen { .. })
+        ));
+        assert!(matches!(
+            verifier.verify_detached(&target, &link),
+            Err(PgpError::SignatureOpen { .. })
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn system_keyring_path_and_open_regular_nofollow_cover_distros_and_directories() {
+        for (distro, expected) in [
+            ("arch", Some("/usr/share/pacman/keyrings/archlinux.gpg")),
+            ("macos", None),
+            ("unknown", None),
+        ] {
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", Some("1")),
+                    ("OMG_TEST_DISTRO", Some(distro)),
+                ],
+                || {
+                    assert_eq!(system_keyring_path(), expected);
+                },
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = open_regular_nofollow(dir.path()).expect_err("directory must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn verify_signature_hash_skips_cert_rejected_by_policy() {
+        use openpgp::cert::prelude::CertBuilder;
+        use openpgp::packet::signature::SignatureBuilder;
+        use openpgp::types::{HashAlgorithm, SignatureType};
+
+        let (cert, _) = CertBuilder::general_purpose(Some("bare@example.invalid"))
+            .generate()
+            .expect("generate cert");
+        let public = cert.clone().strip_secret_key_material();
+        let bare = openpgp::Cert::from_packets(std::iter::once(openpgp::Packet::PublicKey(
+            public.primary_key().key().clone(),
+        )))
+        .expect("bare cert without self-signature");
+        let mut signer = cert
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .expect("secret key")
+            .into_keypair()
+            .expect("keypair");
+        let sig = SignatureBuilder::new(SignatureType::Binary)
+            .set_hash_algo(HashAlgorithm::SHA256)
+            .sign_message(&mut signer, b"payload")
+            .expect("sign message");
+        let hasher = PgpVerifier::signature_hasher(&sig).expect("hasher");
+        let verifier = PgpVerifier {
+            certs: vec![bare],
+            policy: StandardPolicy::new(),
+        };
+        assert!(!verifier.verify_signature_hash(&sig, &hasher, &[0]));
     }
 }

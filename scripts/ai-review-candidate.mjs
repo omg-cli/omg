@@ -6,6 +6,7 @@ import { runtimeEvidenceSchema } from "../services/ci-inspector/src/runtime-evid
 import { findingKey, proposalSchema, sha256, REVIEW_REPOSITORY } from "./ai-review-publication.mjs";
 
 const text = (limit) => Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(limit));
+
 const sha40 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
 
 const positive = Schema.Number.check(
@@ -97,9 +98,11 @@ export function adaptReviewCandidate({
 }) {
     const input = parse(inputSchema, rawInput);
     const review = parse(reviewSchema, rawReview);
+
     for (const evidence of input.runtimeEvidence ?? []) runtimeEvidenceSchema.parse(evidence);
 
     const paths = input.sourceFiles.map((file) => file.path);
+
     if (input.auditPaths) {
         if (input.changedPaths.length || input.diff !== "" ||
             new Set(input.auditPaths).size !== input.auditPaths.length ||
@@ -140,6 +143,7 @@ export function adaptReviewCandidate({
     const candidate = review.candidates[candidateIndex];
 
     const reviewPaths = input.auditPaths ?? input.changedPaths;
+
     if (!candidate.evidence.some((item) => reviewPaths.includes(item.path)))
         throw new Error("Finding must cite changed or audited source.");
 
@@ -267,10 +271,12 @@ export async function collectCandidateSources({ github, sha, paths, onHeld }) {
             onHeld(path, "nonregular-source");
             continue;
         }
+
         if (onHeld && Number.isSafeInteger(entry.size) && entry.size > REVIEW_SOURCE_BYTES) {
             onHeld(path, "source-byte-budget-exceeded");
             continue;
         }
+
         if (entry.mode !== "100644" || entry.type !== "blob")
             throw new Error("Review source must be a regular blob.");
         parse(sha40, entry.sha);
@@ -282,12 +288,15 @@ export async function collectCandidateSources({ github, sha, paths, onHeld }) {
         );
 
         const bytes = Buffer.from(content.content, "base64");
+
         if (bytes.length > REVIEW_SOURCE_BYTES || bytes.includes(0)) {
             if (!onHeld) throw new Error("Review source exceeds the byte budget or contains NUL");
             onHeld(path, bytes.length > REVIEW_SOURCE_BYTES ? "source-byte-budget-exceeded" : "binary-source");
             continue;
         }
+
         let decoded;
+
         try {
             decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         } catch (error) {

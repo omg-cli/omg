@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 test("actual pipeline retries consumed streamed logs after a transient R2 failure", async () => {
     const pipeline = fileURLToPath(new URL("../src/pipeline.ts", import.meta.url));
+
     const source = `
 import assert from 'node:assert/strict';
 import { CI } from ${JSON.stringify(pipeline)};
@@ -79,6 +80,7 @@ export default {async fetch(request,env){
     return Response.json({mode,error:String(error),receipt:receipt?await receipt.json():null,failures},{status:500});
   }
 }};`;
+
     const built = await Bun.build({
         entrypoints: ["fixture:entry"], target: "browser", external: ["node:*"],
         plugins: [{ name: "explicit Workflow invocation fixture", setup(build) {
@@ -93,9 +95,11 @@ export default {async fetch(request,env){
             }));
         } }],
     });
+
     expect(built.success, built.logs.join("\n")).toBe(true);
     const worker = await built.outputs[0].text();
     const modes = ["stdout", "stderr", "report", "inline", "permanent", "parallel-failure"];
+
     const program = `import {createRequire} from 'node:module';
 const require=createRequire(${JSON.stringify(new URL("../node_modules/wrangler/package.json", import.meta.url).href)});
 const {Miniflare,convertV4MiniflareOptions}=require('miniflare');
@@ -103,16 +107,23 @@ const mf=new Miniflare(convertV4MiniflareOptions({modules:true,compatibilityDate
 let timer;
 const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Workerd preservation fixture exceeded 20 seconds')),20_000);});
 try{const results=await Promise.race([deadline,(async()=>{const results=[];for(const mode of ${JSON.stringify(modes)}){const response=await mf.dispatchFetch('https://fixture.invalid/'+mode);results.push({mode,status:response.status,body:await response.json()});}return results;})()]);console.log(JSON.stringify(results));}finally{clearTimeout(timer);await mf.dispose();}`;
+
     const child = Bun.spawn(["node", "--input-type=module", "-"], {
         stdin: new TextEncoder().encode(program), stdout: "pipe", stderr: "pipe",
         timeout: 25_000, killSignal: "SIGKILL",
     });
+
     const [code, output, errors] = await Promise.all([
         child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
     ]);
+
     expect(code, errors).toBe(0);
     const results = JSON.parse(output);
+    expect(results.map((result) => result.mode)).toEqual(modes);
+
     for (const result of results) {
+        expect(result.body.mode).toBe(result.mode);
+
         if (result.mode === "permanent") {
             expect(result.status).toBe(500);
             expect(result.body.receipt.conclusion).toBe("failure");

@@ -39,17 +39,21 @@ def main():
                 expected=(b"fixture-runtime", b"CVE-2021-23337", b"https://www.cve.org/"),
             )
         if case in ("interrupt", "terminate", "hangup"):
-            assert code == -{"interrupt": signal.SIGINT, "terminate": signal.SIGTERM,
-                             "hangup": signal.SIGHUP}[case], (case, code, transcript)
-        else:
-            assert code == 0 and b"test result: ok. 1 passed; 0 failed; 0 ignored;" in transcript, (case, code, transcript)
+            expected = -{"interrupt": signal.SIGINT, "terminate": signal.SIGTERM,
+                         "hangup": signal.SIGHUP}[case]
+            if code != expected:
+                raise AssertionError((case, code, transcript))
+        elif code != 0 or b"test result: ok. 1 passed; 0 failed; 0 ignored;" not in transcript:
+            raise AssertionError((case, code, transcript))
         if case == "split-accept":
             label = b"fixture transaction progress"
             before, prompt, after = transcript.partition(b"(default: cancel): ")
             # macOS may echo VEOF and backspaces between the split writes.
             waiting, answer, _ = after.partition(b"ceed")
-            assert prompt and answer and label in before, (case, transcript)
-            assert label not in waiting, ("progress redrew over the security prompt", transcript)
+            if not (prompt and answer and label in before):
+                raise AssertionError((case, transcript))
+            if label in waiting:
+                raise AssertionError(("progress redrew over the security prompt", transcript))
     print(json.dumps({"passed": len(cases)}))
 
 

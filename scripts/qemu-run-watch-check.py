@@ -4,11 +4,13 @@
 import argparse
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import pty
 import select
 import signal
+import stat
 import sys
 import time
 
@@ -25,12 +27,34 @@ class WatchFailure(Exception):
 
 
 def marker_count(path):
-    if not path.exists() or path.is_symlink():
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return 0
-    lines = path.read_text(encoding="utf-8").splitlines()
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise WatchFailure("watch task marker is not a regular file")
+        lines = stream.read(2 * (len(MARKER_LINE) + 1) + 1).splitlines()
     if any(line != MARKER_LINE for line in lines):
         raise WatchFailure("watch task marker contains unexpected data")
     return len(lines)
+
+
+def edit_trigger(trigger, original):
+    # The watcher has already run a task in the fixture. Never truncate a
+    # replacement file or follow a redirected src directory.
+    directory = os.open(trigger.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(trigger.name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "wb") as stream:
+            current = os.fstat(fd)
+            if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                    or not os.path.samestat(original, current)):
+                raise WatchFailure("watch trigger was replaced")
+            stream.truncate(0)
+            stream.write(b"changed once\n")
+    finally:
+        os.close(directory)
 
 
 def run(binary, fixture, phase_timeout=20.0, quiet_seconds=8.0,
@@ -41,8 +65,12 @@ def run(binary, fixture, phase_timeout=20.0, quiet_seconds=8.0,
     receipt = fixture / "watch-evidence.json"
     if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
         raise WatchFailure("watch binary is unavailable")
-    if not trigger.is_file() or trigger.is_symlink() or marker.exists() or receipt.exists():
+    if (trigger.parent.is_symlink() or not trigger.is_file() or trigger.is_symlink()
+            or any(path.exists() or path.is_symlink() for path in (marker, receipt))):
         raise WatchFailure("watch fixture is not clean")
+    original = trigger.stat()
+    if original.st_nlink != 1 or original.st_size != len(b"initial\n") or trigger.read_bytes() != b"initial\n":
+        raise WatchFailure("watch trigger is not pristine")
 
     child, master = pty.fork()
     if child == 0:
@@ -76,6 +104,8 @@ def run(binary, fixture, phase_timeout=20.0, quiet_seconds=8.0,
                     raise
                 chunk = b""
             output.extend(chunk)
+            if b"Task failed:" in output:
+                raise WatchFailure("watch task reported failure")
         return bytes(output)
 
     def wait_until(label, predicate, seconds):
@@ -97,7 +127,7 @@ def run(binary, fixture, phase_timeout=20.0, quiet_seconds=8.0,
             content = poll()
             if status is not None or marker_count(marker) != expected_count:
                 raise WatchFailure(f"watch process changed during {label}")
-            if content.count(RERUN) > (0 if expected_count == 1 else 1):
+            if content.count(RERUN) != expected_count - 1 or content.count(TASK_OUTPUT) != expected_count:
                 raise WatchFailure(f"watch process reran during {label}")
 
     try:
@@ -105,7 +135,7 @@ def run(binary, fixture, phase_timeout=20.0, quiet_seconds=8.0,
                    READY in content and content.count(TASK_OUTPUT) == 1 and count == 1,
                    phase_timeout)
         quiet("pre-edit quiet interval", 1)
-        trigger.write_text("changed once\n", encoding="utf-8")
+        edit_trigger(trigger, original)
         wait_until("source-edit rerun", lambda content, count:
                    RERUN in content and content.count(TASK_OUTPUT) == 2 and count == 2,
                    min(phase_timeout, rerun_timeout))
@@ -119,8 +149,6 @@ def run(binary, fixture, phase_timeout=20.0, quiet_seconds=8.0,
             or os.WIFEXITED(status) and os.WEXITSTATUS(status) == 130
         ):
             raise WatchFailure("watch process did not stop after Ctrl+C")
-        if marker_count(marker) != 2:
-            raise WatchFailure("watch task changed during shutdown")
         # The direct watcher may exit 130 while a task or helper it launched
         # remains in its PTY process group. Give ordinary shutdown a moment,
         # then refuse to claim Ctrl+C cleaned up a surviving child.
@@ -129,14 +157,24 @@ def run(binary, fixture, phase_timeout=20.0, quiet_seconds=8.0,
             time.sleep(0.05)
         if group_exists():
             raise WatchFailure("watch subprocesses remained after Ctrl+C")
-        receipt.write_text(json.dumps({
-            "schema_version": 1,
-            "initial_runs": 1,
-            "runs_after_edit": 2,
-            "readiness_seen": True,
-            "rerun_seen": True,
-            "ctrl_c_stopped": True,
-        }, sort_keys=True) + "\n", encoding="utf-8")
+        # waitpid may report exit while the PTY still holds several reads of output.
+        while True:
+            previous = len(output)
+            poll()
+            if len(output) == previous:
+                break
+        if (marker_count(marker) != 2 or output.count(RERUN) != 1
+                or output.count(TASK_OUTPUT) != 2 or output.splitlines().count(TASK_OUTPUT) != 2):
+            raise WatchFailure("watch task changed during shutdown")
+        with receipt.open("x", encoding="utf-8") as evidence:
+            evidence.write(json.dumps({
+                "schema_version": 1,
+                "initial_runs": 1,
+                "runs_after_edit": 2,
+                "readiness_seen": True,
+                "rerun_seen": True,
+                "ctrl_c_stopped": True,
+            }, sort_keys=True) + "\n")
         sys.stdout.buffer.write(output)
         return 0
     except WatchFailure:
@@ -176,9 +214,9 @@ def main():
     parser.add_argument("--shutdown-timeout", type=float, default=5.0)
     parser.add_argument("--rerun-timeout", type=float, default=4.0)
     args = parser.parse_args()
-    if min(args.phase_timeout, args.quiet_seconds, args.shutdown_timeout,
-           args.rerun_timeout) <= 0:
-        parser.error("timeouts must be positive")
+    durations = (args.phase_timeout, args.quiet_seconds, args.shutdown_timeout, args.rerun_timeout)
+    if not all(math.isfinite(seconds) and seconds > 0 for seconds in durations):
+        parser.error("timeouts must be finite and positive")
     try:
         return run(args.binary, args.fixture, args.phase_timeout,
                    args.quiet_seconds, args.shutdown_timeout, args.rerun_timeout)

@@ -2,6 +2,7 @@ import { createTestAuditProposal } from "../services/ci-coder/src/test-audit.ts"
 import { proposalDigest } from "./ai-review-publication.mjs";
 import { operationIdentity } from "../services/ci-coder/src/request.ts";
 import { Schema } from "effect";
+import { codingPolicySha256, instructionManifest, instructionProfile } from "../services/ci-coder/src/instruction-profiles.ts";
 
 export async function readCoderNoRepairDiagnostic(readHistory,request) {
     try {return coderNoRepairDiagnostic(await readHistory(),request);}
@@ -14,8 +15,10 @@ export function coderNoRepairDiagnostic(response,request) {
         id:Schema.Literal(operationIdentity(request)),status:Schema.Literal("done"),
         diagnosisHistory:Schema.Array(Schema.Struct({id:Schema.String,text:Schema.Array(Schema.String)})),
     }))({id:response.id,status:response.status,diagnosisHistory:response.diagnosisHistory});
+
     const conclusion=history.diagnosisHistory.map(message=>message.text.join("\n")).filter(text=>text.trim()).at(-1);
     const omitted=conclusion!==undefined&&Buffer.byteLength(conclusion,"utf8")>8000;
+
     return {operationId:history.id,scope:"Unverified agent conclusion, not test or repair proof",
         agentConclusion:omitted?null:conclusion??null,
         omissionReason:omitted?"Complete message exceeds the 8000-byte diagnostic summary budget; opt-in history retains it":null};
@@ -24,7 +27,7 @@ export function coderNoRepairDiagnostic(response,request) {
 export function coderEndpoint(config) {
     if (
         config.endpoint !== "https://omg-ci-coder.latham.workers.dev/" ||
-        !/^[a-f0-9]{64}$/.test(config.bundleSha256)
+        config.bundleSha256 !== codingPolicySha256
     )
         throw new Error("Trusted coding endpoint and mandatory skill bundle are required.");
 
@@ -43,19 +46,24 @@ export function admitCoderResult(response, request, policy) {
     const runtime = response.runtime;
     const state = response.result;
     const delivery = response.skillsDelivery;
+    const profile = instructionProfile(request);
+    const contentSha256 = instructionManifest[profile];
 
     if (
         !runtime ||
         !state ||
         !delivery ||
-        !/^[a-f0-9]{64}$/.test(policy.bundleSha256) ||
+        policy.bundleSha256 !== codingPolicySha256 ||
         runtime.bundleSha256 !== policy.bundleSha256 ||
+        runtime.profile !== profile ||
+        runtime.instructionSha256 !== contentSha256 ||
         runtime.imageDigest !== policy.imageDigest ||
         runtime.verifierRevision !== policy.verifierRevision ||
         runtime.model !== "@cf/deepseek-ai/deepseek-v4.1-flash-1017" ||
         runtime.reasoningEffort !== "low" ||
-        delivery.bundleSha256 !== policy.bundleSha256 ||
-        state.skillBundleSha256 !== policy.bundleSha256 ||
+        delivery.profile !== profile ||
+        delivery.bundleSha256 !== contentSha256 ||
+        state.skillBundleSha256 !== contentSha256 ||
         !Schema.is(Schema.String)(delivery.sessionId) ||
         !delivery.sessionId ||
         state.sessionId !== delivery.sessionId ||
@@ -81,6 +89,7 @@ export function admitCoderResult(response, request, policy) {
         const digest = audit.proposalSha256;
         const id = `cl-${request.runId}-${request.attempt}-${request.sha}-ta-${digest.slice(0,16)}`;
         const continuationId = `cv-${request.runId}-${request.attempt}-${request.sha}-${digest.slice(0,16)}`;
+
         if (state.testAudit.proposalSha256 !== digest ||
             response.initialOperation?.operationId !== response.id || !["done","unanswered"].includes(response.initialOperation?.status) ||
             response.continuation?.operationId !== continuationId || response.continuation.parentOperationId !== response.id ||
@@ -90,13 +99,18 @@ export function admitCoderResult(response, request, policy) {
             state.verificationJob?.id !== id || state.verificationJob.proposalSha256 !== digest ||
             state.verificationJob.sessionId !== state.sessionId || state.verificationJob.continuationId !== continuationId)
             throw new Error("Existing-test audit lacks its exact completed verification continuation.");
+
         if (state.verificationJob.status === "failed")
             throw new Error(`Existing-test audit verification failed for the exact proposal: ${state.verificationJob.reason}`);
+
         if (state.verificationJob.status !== "verified" || state.verification?.proposalSha256 !== digest || state.verification.id !== id)
             throw new Error("Existing-test audit lacks its exact completed verification continuation.");
+
         return {...audit,readPaths:[...new Set(state.reads.map(read=>read.path))]};
     }
+
     if (request.testAuditTask && state.proposal) throw new Error("Existing-test task cannot export a production repair.");
+
     if (!state.proposal) return null;
     const adapted = state.proposal;
     const digest = proposalDigest(adapted.proposal);
@@ -113,6 +127,7 @@ export function admitCoderResult(response, request, policy) {
     const continuation = response.continuation;
     const job = state.verificationJob;
     const verificationId = `cl-${request.runId}-${request.attempt}-${request.sha}-v-${digest.slice(0, 16)}`;
+
     if (
         response.initialOperation?.operationId !== response.id ||
         !["done", "unanswered"].includes(response.initialOperation?.status) ||
@@ -130,8 +145,10 @@ export function admitCoderResult(response, request, policy) {
         throw new Error(
             "Coding verification continuation was not completed for the original session.",
         );
+
     if (job.status === "failed")
         throw new Error(`Coding verification failed for the exact proposal: ${job.reason}`);
+
     if (
         job.status !== "verified" ||
         state.verification?.proposalSha256 !== digest ||

@@ -1,4 +1,11 @@
 //! Typed, Charm-inspired progress lanes.
+#![cfg_attr(
+    not(all(feature = "arch", feature = "debian-pure")),
+    allow(
+        dead_code,
+        reason = "some lane variants and helpers are feature-gated to Arch/Debian backends"
+    )
+)]
 //!
 //! Every unit of work is a [`ProgressTask`] created from a [`TaskSpec`]. Lanes
 //! join the process-wide registry owned by [`crate::cli::modern_ui`], so an
@@ -20,10 +27,6 @@ use crate::cli::style;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskKind {
     /// Indeterminate work with no figures beyond the label and message.
-    #[cfg_attr(
-        not(feature = "arch"),
-        allow(dead_code, reason = "ALPM download lane is Arch-only")
-    )]
     Spinner,
     /// Byte-oriented work. The total may arrive after the lane starts, so a
     /// pending lane renders as a spinner until the total is known.
@@ -36,10 +39,6 @@ pub(crate) enum TaskKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accent {
     Network,
-    #[cfg_attr(
-        not(feature = "arch"),
-        allow(dead_code, reason = "constructed by the Arch database-sync lane")
-    )]
     Database,
     System,
 }
@@ -148,7 +147,7 @@ fn spinner_base(template: &str) -> ProgressStyle {
 #[derive(Debug)]
 struct Inner {
     bar: Mutex<Option<ProgressBar>>,
-    label: Mutex<String>,
+    label: String,
     accent: Accent,
     mode: OutputMode,
     started: Instant,
@@ -222,7 +221,7 @@ impl ProgressTask {
         Self {
             inner: Arc::new(Inner {
                 bar: Mutex::new(Some(bar)),
-                label: Mutex::new(label),
+                label,
                 accent: spec.accent,
                 mode,
                 started: Instant::now(),
@@ -242,7 +241,9 @@ impl ProgressTask {
     /// Set or promote the total of a byte lane. A lane created without a total
     /// switches from the pending spinner to a determinate meter here.
     pub(crate) fn set_total(&self, total: Option<u64>) {
-        let Some(total) = total else { return };
+        let Some(total) = total.filter(|&size| size > 0) else {
+            return;
+        };
         let bar_guard = lock_bar(&self.inner);
         let Some(bar) = bar_guard.as_ref() else {
             return;
@@ -288,28 +289,20 @@ impl ProgressTask {
         if self.inner.mode == OutputMode::Quiet {
             return;
         }
-        let label = self.lock_label().clone();
         let elapsed = modern_ui::format_duration(self.inner.started.elapsed());
-        modern_ui::emit_or_defer(result_line(outcome, &label, &elapsed));
-    }
-
-    fn lock_label(&self) -> MutexGuard<'_, String> {
-        self.inner
-            .label
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        modern_ui::emit_or_defer(result_line(outcome, &self.inner.label, &elapsed));
     }
 }
 
-impl Drop for ProgressTask {
+impl Drop for Inner {
     fn drop(&mut self) {
-        // Only the last surviving clone clears the lane; earlier drops belong
-        // to workers that handed the lane off.
-        if Arc::strong_count(&self.inner) != 1 {
-            return;
-        }
-        let taken = lock_bar(&self.inner).take();
-        if let Some(bar) = taken {
+        // Arc runs this once even when the last workers drop concurrently.
+        if let Some(bar) = self
+            .bar
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             bar.finish_and_clear();
         }
     }
@@ -372,6 +365,8 @@ mod tests {
         let task = ProgressTask::start(&spec("db", TaskKind::Bytes { total: Some(10) }));
         let bar = lock_bar(&task.inner).clone().expect("lane exists");
         assert!(bar.is_hidden());
+        assert_eq!(bar.length(), Some(10));
+        assert_eq!(bar.prefix(), "db");
         modern_ui::configure_output(0, false);
     }
 
@@ -383,7 +378,7 @@ mod tests {
             "core\x1b]0;pwn\u{202e}db",
             TaskKind::Bytes { total: None },
         ));
-        let label = task.lock_label().clone();
+        let label = &task.inner.label;
         assert_eq!(label, "core]0;pwndb");
         assert!(!label.contains('\u{1b}'));
 
@@ -401,7 +396,10 @@ mod tests {
         let bar = lock_bar(&task.inner).clone().expect("lane exists");
         assert!(bar.length().is_none());
 
+        task.set_total(Some(0));
+        assert_eq!(bar.length(), None);
         task.set_total(Some(100));
+        task.set_total(Some(0));
         assert_eq!(bar.length(), Some(100));
         task.set_position(40);
         assert_eq!(bar.position(), 40);
@@ -461,7 +459,12 @@ mod tests {
         drop(clone);
         assert!(!bar.is_finished(), "a surviving clone keeps the lane alive");
 
+        // Keep the backing allocation alive past the last handle's destructor,
+        // as can happen between concurrent handle drops and Arc decrements.
+        let owner = Arc::clone(&task.inner);
         drop(task);
+        assert!(!bar.is_finished());
+        drop(owner);
         assert!(bar.is_finished(), "the last drop clears the lane");
         modern_ui::configure_output(0, false);
     }

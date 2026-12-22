@@ -11,6 +11,26 @@ pub(crate) trait ReviewedTool {
     fn verify(&self, prefix: &Path) -> Result<()>;
 }
 
+pub(super) fn managed_versions(tools_dir: &Path, runtime: &str) -> Result<PathBuf> {
+    let data_root = tools_dir
+        .parent()
+        .context("Tools directory has no OMG data root")?
+        .canonicalize()?;
+    let versions_root = data_root.join("versions");
+    ensure!(
+        std::fs::symlink_metadata(&versions_root)?.is_dir()
+            && versions_root.canonicalize()?.parent() == Some(data_root.as_path()),
+        "Managed runtime versions escape the OMG data root"
+    );
+    let versions = versions_root.join(runtime);
+    ensure!(
+        std::fs::symlink_metadata(&versions)?.is_dir()
+            && versions.canonicalize()?.parent() == Some(versions_root.as_path()),
+        "Managed {runtime} versions escape the OMG versions tree"
+    );
+    Ok(versions)
+}
+
 pub(crate) struct ManagedRuntime {
     runtime: String,
     versions: PathBuf,
@@ -30,22 +50,7 @@ impl ManagedRuntime {
             matches!(runtime, "rust" | "go" | "python" | "ruby"),
             "Unsupported package-manager runtime: {runtime}"
         );
-        let data_root = tools_dir
-            .parent()
-            .context("Tools directory has no OMG data root")?
-            .canonicalize()?;
-        let versions_root = data_root.join("versions");
-        ensure!(
-            std::fs::symlink_metadata(&versions_root)?.is_dir()
-                && versions_root.canonicalize()?.parent() == Some(data_root.as_path()),
-            "Managed runtime versions escape the OMG data root"
-        );
-        let versions = versions_root.join(runtime);
-        ensure!(
-            std::fs::symlink_metadata(&versions)?.is_dir()
-                && versions.canonicalize()?.parent() == Some(versions_root.as_path()),
-            "Managed {runtime} versions escape the OMG versions tree"
-        );
+        let versions = managed_versions(tools_dir, runtime)?;
         let lease = try_lock_runtime_use(&versions)?;
         let version = get_current_version(&versions).with_context(|| {
             format!(
@@ -67,17 +72,14 @@ impl ManagedRuntime {
             admission,
             _lease: lease,
         };
-        selected.verify()?;
+        // `security.installed` already verified the runtime tree under the
+        // shared use lease (flock(2)); only re-check selection here instead of
+        // hashing the tree twice back-to-back.
+        selected.verify_selection()?;
         Ok(selected)
     }
 
-    pub(crate) fn root(&self) -> Result<PathBuf> {
-        self.verify()?;
-        Ok(self.root.clone())
-    }
-
-    pub(crate) fn bin(&self) -> Result<PathBuf> {
-        self.verify()?;
+    fn bin_dir(&self) -> Result<PathBuf> {
         let bin = self.root.join("bin").canonicalize()?;
         ensure!(
             bin.starts_with(&self.root) && bin.is_dir(),
@@ -93,7 +95,7 @@ impl ManagedRuntime {
             matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
             "Managed command must be a single executable name"
         );
-        let command = self.bin()?.join(name).canonicalize()?;
+        let command = self.bin_dir()?.join(name).canonicalize()?;
         ensure!(
             command.starts_with(&self.root),
             "Managed {} command escapes its runtime",
@@ -113,22 +115,28 @@ impl ManagedRuntime {
         Ok(command)
     }
 
-    pub(crate) fn verify(&self) -> Result<()> {
+    fn verify_selection(&self) -> Result<()> {
         ensure!(
             get_current_version(&self.versions).as_deref() == Some(self.version.as_str())
                 && self.versions.join(&self.version).canonicalize()? == self.root,
             "Selected managed {} changed after advisory review",
             self.runtime
         );
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.verify_selection()?;
         self.admission.verify(&self.root)
     }
 
     pub(crate) fn identity_context(&self) -> Result<String> {
-        let root = self.root()?;
+        self.verify_selection()?;
+        // The admission rechecks the installed tree when it builds its identity.
         Ok(serde_json::json!({
             "runtime": self.runtime,
             "version": self.version,
-            "root": root,
+            "root": self.root,
             "admission": self.admission.identity_context()?,
         })
         .to_string())
@@ -180,7 +188,7 @@ mod tests {
         let tools = owner.path().join("tools");
         let first = ManagedRuntime::open("rust", &tools, &RuntimeSecurity::fixture())?;
         let second = ManagedRuntime::open("rust", &tools, &RuntimeSecurity::fixture())?;
-        assert_eq!(first.root()?, root.canonicalize()?);
+        assert_eq!(first.root, root.canonicalize()?);
         assert_eq!(
             first.command_path("cargo")?,
             root.join("bin/cargo").canonicalize()?
@@ -219,6 +227,7 @@ mod tests {
         );
         fs::write(root.join("lib/implementation"), b"changed implementation")?;
         assert!(managed.verify().is_err());
+        assert!(managed.identity_context().is_err());
         fs::write(
             root.join("lib/implementation"),
             b"controlled implementation",
@@ -227,6 +236,7 @@ mod tests {
         managed.verify()?;
         fs::remove_file(root.parent().unwrap().join("current"))?;
         assert!(managed.command_path("go").is_err());
+        assert!(managed.identity_context().is_err());
         Ok(())
     }
 

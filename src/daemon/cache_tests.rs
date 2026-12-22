@@ -12,19 +12,14 @@ fn test_cache_basic_ops() {
         source: crate::daemon::protocol::WirePackageSource::Official,
     };
 
-    // Insert
     cache.insert_arc("query".to_string(), Arc::new(vec![pkg]));
 
-    // Get
     let res = cache.get("query").unwrap();
     assert_eq!(res.len(), 1);
     assert_eq!(res[0].name, "test");
 
-    // Flush Moka's pending accounting before asserting the public statistic.
-    cache.sync();
     assert_eq!(cache.stats().size, 1);
 
-    // Clear
     cache.clear();
     assert!(cache.get("query").is_none());
 }
@@ -61,6 +56,31 @@ fn test_cache_miss_handling() {
         cached.as_ref().map(|info| info.version.as_str()),
         Some("1.0")
     );
+}
+
+#[test]
+fn reserved_search_storage_counts_toward_the_byte_limit() {
+    let cache = PackageCache::new(1, 60);
+    let capacity = CACHE_BYTES_PER_CONFIGURED_ENTRY / std::mem::size_of::<PackageInfo>() + 1;
+    cache.insert_arc("empty".into(), Arc::new(Vec::with_capacity(capacity)));
+    let mut query = String::with_capacity(CACHE_BYTES_PER_CONFIGURED_ENTRY + 1);
+    query.push('q');
+    cache.insert_debian_arc(query, Arc::new(Vec::new()));
+    cache.sync();
+    assert!(cache.get("empty").is_none());
+    assert!(cache.get_debian("q").is_none());
+}
+
+#[test]
+fn count_only_refresh_retires_an_old_explicit_list() {
+    let cache = PackageCache::new(10, 60);
+    cache.update_explicit(vec!["old".into()]);
+    assert_eq!(cache.stats().size, 1);
+    assert_eq!(cache.get_explicit_count(), Some(1));
+    cache.update_explicit_count(2);
+    assert_eq!(cache.stats().size, 1);
+    assert!(cache.get_explicit().is_none());
+    assert_eq!(cache.get_explicit_count(), Some(2));
 }
 
 #[test]
@@ -143,9 +163,14 @@ fn test_system_status_cache() {
 }
 
 fn populated_cache(ttl_secs: u64, status_ttl_secs: u64) -> PackageCache {
+    let cache = PackageCache::new_with_ttls(10, ttl_secs, status_ttl_secs);
+    populate_cache(&cache);
+    cache
+}
+
+fn populate_cache(cache: &PackageCache) {
     use crate::daemon::protocol::WirePackageSource;
 
-    let cache = PackageCache::new_with_ttls(10, ttl_secs, status_ttl_secs);
     cache.insert_arc(
         "search".to_string(),
         Arc::new(vec![
@@ -197,7 +222,15 @@ fn populated_cache(ttl_secs: u64, status_ttl_secs: u64) -> PackageCache {
     }));
     cache.update_explicit(vec!["alpha".to_string(), "beta".to_string()]);
     cache.sync();
-    cache
+}
+
+#[test]
+fn zero_capacity_disables_package_caches_but_preserves_status() {
+    let cache = PackageCache::new(0, 60);
+    populate_cache(&cache);
+    assert_general_empty(&cache);
+    assert_status_payloads(&cache);
+    assert_eq!(cache.stats().size, 2);
 }
 
 fn assert_general_payloads(cache: &PackageCache) {
@@ -323,7 +356,7 @@ fn clear_removes_every_populated_cache_domain() {
     let cache = populated_cache(60, 60);
     assert_general_payloads(&cache);
     assert_status_payloads(&cache);
-    assert_eq!(cache.stats().size, 7);
+    assert_eq!(cache.stats().size, 6);
 
     cache.clear();
 

@@ -1,3 +1,5 @@
+use anyhow::Context;
+
 use super::*;
 use crate::core::security::vulnerability::VulnerabilityScanner;
 use crate::daemon::{protocol, server};

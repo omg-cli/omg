@@ -114,6 +114,7 @@ class ContractAdmission(unittest.TestCase):
         report = COVERAGE.admit(manifest, surfaces, receipts, provenance, required)
         admission = (provenance, report, required)
         aggregate = COVERAGE.aggregate_admissions(manifest, [admission])
+        self.assertEqual(aggregate['manifest_sha256'], report['manifest_sha256'])
         self.assertEqual(aggregate['contracts'], {'supported': 1, 'selected': 1, 'passed': 1})
         self.assertEqual(aggregate['behavioral_progress']['covered'], 1)
         self.assertTrue(aggregate['behavioral_progress']['target_met'])
@@ -444,6 +445,37 @@ class ContractAdmission(unittest.TestCase):
         self.assertEqual(result['lanes'], ['native-cli-fixture', 'native-parser'])
         self.assertEqual(result['run_attempt'], 1)
 
+    def test_completed_reports_cannot_be_reassigned_to_new_provenance(self):
+        for field, value in (('run_id', 'new-run'), ('run_attempt', 2),
+                             ('recipe_sha256', 'e' * 64), ('features', ['other'])):
+            with self.subTest(field=field):
+                manifest, admissions = self.admitted_native_owner_pair()
+                for provenance, _, _ in admissions:
+                    provenance[field] = value
+                with self.assertRaises(ValueError):
+                    COVERAGE.aggregate_admissions(manifest, admissions)
+
+    def test_completed_report_keeps_its_original_binary_identity(self):
+        manifest, admissions = self.admitted_native_owner_pair()
+        admissions[0][0]['binaries']['omg'] = 'e' * 64
+        with self.assertRaises(ValueError):
+            COVERAGE.aggregate_admissions(manifest, admissions)
+
+    def test_native_union_uses_the_policy_that_admitted_the_reports(self):
+        for change in ('test ID', 'assertion', 'inventory review'):
+            with self.subTest(change=change):
+                manifest, admissions = self.admitted_native_owner_pair()
+                contract = manifest['contracts'][0]
+                if change == 'test ID':
+                    contract['tests'][0]['id'] = 'replacement-test'
+                elif change == 'assertion':
+                    contract['assertions']['state'].append('verified-extra-state')
+                    contract['tests'][0]['assertions'].append('verified-extra-state')
+                else:
+                    manifest['behavioral_inventory_reviewed'] = False
+                with self.assertRaisesRegex(ValueError, 'policy'):
+                    COVERAGE.aggregate_admissions(manifest, admissions)
+
     def test_mixed_run_attempt_rejected(self):
         self.assert_native_owner_mismatch_rejected('run_attempt', 2)
 
@@ -478,8 +510,9 @@ class StrictEvidenceReader(unittest.TestCase):
                 COVERAGE.read_json(path)
 
     def test_duplicate_keys_and_nonfinite_numbers_are_rejected(self):
-        for value in ('{"result":"FAIL","result":"PASS"}', '{"duration":NaN}'):
-            with tempfile.TemporaryDirectory() as directory:
+        for value in ('{"result":"FAIL","result":"PASS"}', '{"duration":NaN}',
+                      '{"nested":[1e999]}', '{"nested":[-1e999]}'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'evidence.json'
                 path.write_text(value)
                 with self.assertRaises(ValueError):

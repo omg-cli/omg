@@ -209,8 +209,8 @@ async fn test_get_status() {
 
     let (total, explicit, orphans, updates) = service.get_status(false).await.unwrap();
 
-    // Verify counts match the mock setup
-    assert_eq!(total, 4); // firefox, git, pacman, vim
+    // Verify counts match the mock setup (2 installed packages: git, pacman)
+    assert_eq!(total, 2);
     assert_eq!(explicit, 2); // pacman, git are installed by default
     assert_eq!(orphans, 0);
     assert_eq!(updates, 0); // no updates configured
@@ -309,10 +309,10 @@ async fn test_concurrent_operations() {
         results.iter().map(|p| &p.name).collect::<Vec<_>>()
     );
 
-    // get_status: with_defaults has 4 packages, 2 installed (git, pacman),
+    // get_status: with_defaults has 2 installed packages (git, pacman),
     // 0 orphans, 0 pending updates
     let status = status_result.expect("concurrent status should succeed");
-    assert_eq!(status, (4, 2, 0, 0), "unexpected status counts");
+    assert_eq!(status, (2, 2, 0, 0), "unexpected status counts");
 
     // info("firefox"): the defaults fixture registers firefox 122.0-1
     let info = info_result.expect("concurrent info should succeed");

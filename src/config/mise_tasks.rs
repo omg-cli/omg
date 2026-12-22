@@ -19,9 +19,28 @@ pub(crate) struct NativeTask {
 
 impl NativeTask {
     pub fn script(&self) -> String {
+        #[cfg(unix)]
+        const SHELL: &str = "/bin/sh";
+        #[cfg(not(unix))]
+        const SHELL: &str = "sh";
+
         self.runs
             .iter()
-            .map(|run| format!("{{\n{run}\n}}"))
+            .map(|run| {
+                if run.lines().all(|line| {
+                    let line = line.trim();
+                    line.is_empty() || line.starts_with('#')
+                }) {
+                    ":".to_owned()
+                } else {
+                    // Execute each step in its own single-quoted `sh -c`
+                    // invocation preserving `$0` and `"$@"` so no step syntax
+                    // (such as `}; evil; {` or `set +e`) can break out of the
+                    // `&&` short-circuit chain.
+                    let quoted = crate::hooks::posix_single_quoted(run);
+                    format!("{SHELL} -c {quoted} \"$0\" \"$@\"")
+                }
+            })
             .collect::<Vec<_>>()
             .join(" && ")
     }
@@ -82,7 +101,15 @@ fn parse_task(name: &str, spec: &toml::Value, document: &Document) -> Result<Opt
                 !value.contains("{{") && !value.contains("{%") && !value.starts_with('~'),
                 "Task dir templates and home expansion are not supported"
             );
-            document.root.join(value)
+            let dir_path = std::path::Path::new(value);
+            ensure!(
+                !dir_path.is_absolute()
+                    && !dir_path
+                        .components()
+                        .any(|component| component == std::path::Component::ParentDir),
+                "Task dir must be a relative path within the project root without '..'"
+            );
+            document.root.join(dir_path)
         } else {
             document.root.clone()
         };
@@ -251,5 +278,48 @@ mod tests {
         assert!(parse(&docs).is_ok());
         let (_root, docs) = fixture("[tasks.build]\nrun='true'\n[ tasks.build.env._ ]\nbogus='no'");
         assert!(parse(&docs).is_err());
+    }
+
+    #[test]
+    fn task_dir_rejects_absolute_and_parent_traversal_paths() {
+        for bad_dir in ["/etc", "/tmp/evil", "../outside", "sub/../../escape"] {
+            let (_root, docs) = fixture(&format!("[tasks.bad]\nrun='true'\ndir='{bad_dir}'\n"));
+            let err = parse(&docs).expect_err(&format!("accepted unsafe task dir {bad_dir:?}"));
+            assert!(
+                format!("{err:#}").contains("relative path"),
+                "unexpected error for {bad_dir:?}: {err:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_step_script_prevents_brace_breakout_and_stops_on_failure() {
+        let (root, docs) =
+            fixture("[tasks.breakout]\nrun = ['false }; touch pwned; {', 'touch after_failure']\n");
+        let tasks = parse(&docs).unwrap();
+        let script = tasks["breakout"].script();
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &script, "breakout"])
+            .current_dir(root.path())
+            .status()
+            .expect("run sh");
+        assert!(!status.success(), "malformed step must fail");
+        assert!(
+            !root.path().join("pwned").exists(),
+            "brace breakout must not execute"
+        );
+        assert!(
+            !root.path().join("after_failure").exists(),
+            "subsequent step must not execute after failure"
+        );
+    }
+
+    #[test]
+    fn comment_only_step_emits_posix_noop() {
+        let (_root, docs) =
+            fixture("[tasks.noop]\nrun = [\"# comment only\\n   \", \"echo ok\"]\n");
+        let tasks = parse(&docs).unwrap();
+        assert!(tasks["noop"].script().starts_with(": && "));
     }
 }

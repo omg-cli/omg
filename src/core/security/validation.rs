@@ -131,7 +131,7 @@ pub fn validate_debian_package_specs(specs: &[String]) -> Result<(), ValidationE
     Ok(())
 }
 
-fn validate_debian_package_selector(name: &str) -> Result<(), ValidationError> {
+pub fn validate_debian_package_selector(name: &str) -> Result<(), ValidationError> {
     if name.len() > MAX_PACKAGE_NAME_LENGTH {
         return Err(ValidationError::PackageNameTooLong {
             max: MAX_PACKAGE_NAME_LENGTH,
@@ -191,19 +191,25 @@ pub fn validate_image_ref(image: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Check if a string is a valid local package file path
-///
-/// Local package files are allowed to bypass normal package name validation
-/// because they are paths to actual .pkg.tar.* files on disk.
+fn has_safe_archive_path_chars(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 4096
+        && !name.contains('\0')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(crate::cli::style::terminal_character_allowed)
+}
+
+/// Recognize an absolute Arch archive path without accessing the filesystem.
 #[must_use]
 pub fn is_local_package_file(name: &str) -> bool {
-    // Must be an absolute path
-    if !name.starts_with('/') {
+    if !name.starts_with('/') || !has_safe_archive_path_chars(name) {
         return false;
     }
 
     // Must end with a valid package extension
-    let valid_extensions = [
+    const VALID_EXTENSIONS: [&str; 5] = [
         ".pkg.tar.zst",
         ".pkg.tar.xz",
         ".pkg.tar.gz",
@@ -211,16 +217,7 @@ pub fn is_local_package_file(name: &str) -> bool {
         ".pkg.tar",
     ];
 
-    if !valid_extensions.iter().any(|ext| name.ends_with(ext)) {
-        return false;
-    }
-
-    // Must not contain path traversal
-    if name.contains("..") {
-        return false;
-    }
-
-    true
+    VALID_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
 }
 
 /// Return whether `name` is a local Debian package archive path.
@@ -232,8 +229,18 @@ pub fn is_local_debian_package_file(name: &str) -> bool {
         Some(extension) if extension.eq_ignore_ascii_case("deb")
             || extension.eq_ignore_ascii_case("ddeb")
     ) && !name.starts_with('-')
-        && !name.contains("..")
-        && !name.contains('\0')
+        && has_safe_archive_path_chars(name)
+}
+
+#[cfg(unix)]
+fn canonicalize_local_archive_with(
+    input: &std::path::Path,
+    safe_path: &str,
+    canonicalize: impl FnOnce(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> anyhow::Result<std::path::PathBuf> {
+    canonicalize(input).map_err(|error| {
+        anyhow::anyhow!("Cannot resolve local package archive {safe_path}: {error}")
+    })
 }
 
 /// Resolve a local package archive through an ownership and mode boundary.
@@ -247,21 +254,23 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
     use std::os::unix::fs::MetadataExt;
 
     anyhow::ensure!(supported, "not a supported local package archive path");
+    let safe_path = crate::cli::style::sanitize_terminal_text(path);
     let input = std::path::Path::new(path);
-    let link_metadata = std::fs::symlink_metadata(input)
-        .map_err(|error| anyhow::anyhow!("Cannot inspect local package archive {path}: {error}"))?;
+    let link_metadata = std::fs::symlink_metadata(input).map_err(|error| {
+        anyhow::anyhow!("Cannot inspect local package archive {safe_path}: {error}")
+    })?;
     anyhow::ensure!(
         !link_metadata.file_type().is_symlink(),
-        "local package archive must not be a symlink: {path}"
+        "local package archive must not be a symlink: {safe_path}"
     );
 
-    let canonical = std::fs::canonicalize(input)
-        .map_err(|error| anyhow::anyhow!("Cannot resolve local package archive {path}: {error}"))?;
+    let canonical =
+        canonicalize_local_archive_with(input, &safe_path, |p| std::fs::canonicalize(p))?;
     let metadata = std::fs::metadata(&canonical)?;
     anyhow::ensure!(
         metadata.is_file(),
         "local package archive is not a regular file: {}",
-        canonical.display()
+        crate::cli::style::sanitize_terminal_text(&canonical.display().to_string())
     );
 
     let invoking_uid = crate::core::privilege::invoking_uid()?;
@@ -302,16 +311,11 @@ pub fn validate_local_debian_package_file(path: &str) -> anyhow::Result<std::pat
     validate_local_archive_file(path, is_local_debian_package_file(path))
 }
 
-/// Validates a package name or local package file path
-///
-/// Accepts either a valid package name OR an existing local package file.
+/// Check package name or archive path syntax without checking file existence.
 pub fn validate_package_name_or_file(name: &str) -> Result<(), ValidationError> {
-    // Allow local package files
     if is_local_package_file(name) {
         return Ok(());
     }
-
-    // Otherwise validate as package name
     validate_package_name(name)
 }
 
@@ -755,6 +759,16 @@ mod tests {
     }
 
     #[test]
+    fn local_archive_paths_reject_embedded_null_bytes() {
+        let arch = "/tmp/pkg\0.pkg.tar.zst";
+        let debian = "/tmp/pkg\0.deb";
+        assert!(!is_local_package_file(arch));
+        assert!(!is_local_debian_package_file(debian));
+        assert!(validate_package_name_or_file(arch).is_err());
+        assert!(validate_debian_package_name_or_file(debian).is_err());
+    }
+
+    #[test]
     fn debian_package_file_validation_accepts_supported_path_shapes() {
         assert!(is_local_debian_package_file("./package.deb"));
         assert!(is_local_debian_package_file("/tmp/package.ddeb"));
@@ -826,6 +840,42 @@ mod tests {
         assert_eq!(
             validate_runtime_version("--flag"),
             Err(ValidationError::VersionInvalidChar { character: '-' })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_local_package_file_rejects_missing_and_non_regular_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.pkg.tar.zst");
+        let err = validate_local_package_file(missing.to_str().expect("utf8"))
+            .expect_err("missing archive must fail");
+        assert!(
+            err.to_string()
+                .contains("Cannot inspect local package archive")
+        );
+
+        let fake_dir = dir.path().join("dir.pkg.tar.zst");
+        std::fs::create_dir(&fake_dir).expect("create dir");
+        let err = validate_local_package_file(fake_dir.to_str().expect("utf8"))
+            .expect_err("directory archive must fail");
+        assert!(err.to_string().contains("is not a regular file"));
+
+        let canon_err = canonicalize_local_archive_with(
+            std::path::Path::new("vanished.pkg.tar.zst"),
+            "vanished.pkg.tar.zst",
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "vanished",
+                ))
+            },
+        )
+        .expect_err("canonicalize failure must propagate");
+        assert!(
+            canon_err
+                .to_string()
+                .contains("Cannot resolve local package archive")
         );
     }
 }

@@ -8,19 +8,28 @@ import {collectRustRepairContext} from "../../scripts/rust-repair-context.mjs";
 
 async function fixture(run) {
     const directory = await mkdtemp(path.join(tmpdir(), "omg-rust-context-"));
+
     const git = (...args) => execFileSync("git", ["-c", "maintenance.auto=false", "-c", "gc.auto=0", ...args],
         {cwd:directory,encoding:"utf8",windowsHide:true,stdio:["pipe","pipe","pipe"]}).trim();
-    const commit = () => {git("add", ".");git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","context");return git("rev-parse","HEAD");};
+
+    const commit = () => {git("add", ".");git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","context");
+
+return git("rev-parse","HEAD");};
+
     try {
         git("init");
         await mkdir(path.join(directory,"src/core/env"),{recursive:true});
+
         const files = {"Cargo.toml":'[package]\nname="fixture"\nversion="0.0.0"\n[lib]\nname="fixture_api"\n',
             "src/lib.rs":"pub mod core;\n", "src/core/mod.rs":"pub mod env;\n",
             "src/core/env/mod.rs":"pub mod team;\n", "src/core/env/team.rs":"pub struct Workspace;\n"};
+
         for(const [file,content] of Object.entries(files))await writeFile(path.join(directory,file),content);
         const sha=commit(), target="src/core/env/team.rs";
+
         const source={repository:"omg-cli/omg",sha,branch:"main",changedPaths:[],auditPaths:[target],diff:"",ciFailures:[],
             sourceFiles:[{path:target,blobSha:git("rev-parse",`${sha}:${target}`),content:files[target]}]};
+
         await run({directory,git,commit,files,source});
     } finally {
         assert.equal(path.dirname(directory),tmpdir());
@@ -57,7 +66,9 @@ test("Rust context rejects oversized blobs and does not attach Cargo context to 
     await writeFile(path.join(directory,"Cargo.toml"),"x".repeat(256*1024+1));
     const sha=commit();
     await assert.rejects(collectRustRepairContext({source:{...source,sha},directory}),/budget/i);
+
     const other={...source,changedPaths:["src/value.js"],auditPaths:undefined,
         sourceFiles:[{...source.sourceFiles[0],path:"src/value.js"}]};
+
     assert.deepEqual(await collectRustRepairContext({source:other,directory}),[]);
 }));

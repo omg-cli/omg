@@ -117,6 +117,7 @@ pub struct App {
     pub search_results: Vec<crate::package_managers::SyncPackage>,
     pub search_error: Option<String>,
     pub action_error: Option<String>,
+    pub(super) action_summary: Option<String>,
 
     // System metrics
     pub system_metrics: SystemMetrics,
@@ -173,6 +174,7 @@ impl App {
             search_results: Vec::new(),
             search_error: None,
             action_error: None,
+            action_summary: None,
             system_metrics: SystemMetrics::default(),
             last_update: Instant::now(),
             prev_cpu_sample: None,
@@ -232,6 +234,20 @@ impl App {
         crate::core::history::HistoryManager::load_recent_existing(50)
     }
 
+    pub(super) fn activity_entries(&self) -> &[Transaction] {
+        &self.history[..self.history.len().min(20)]
+    }
+
+    pub(super) fn apply_history(&mut self, history: Vec<Transaction>) {
+        self.history = history;
+        self.history_loaded = true;
+        if self.current_tab == Tab::Activity {
+            self.selected_index = self
+                .selected_index
+                .min(self.activity_entries().len().saturating_sub(1));
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) async fn fetch_daemon_status() -> (bool, Option<StatusResult>) {
         #[cfg(feature = "fedora")]
@@ -270,11 +286,28 @@ impl App {
     }
 
     pub(crate) async fn fetch_remote_team_status() -> Option<TeamStatus> {
-        let license = crate::core::license::load_license()?;
-        if !license.is_token_valid() {
+        Self::fetch_remote_team_status_with(
+            crate::core::license::load_license,
+            crate::core::license::StoredLicense::is_token_valid,
+            crate::core::license::fetch_team_members,
+        )
+        .await
+    }
+
+    async fn fetch_remote_team_status_with<F, Fut>(
+        load_license: impl FnOnce() -> Option<crate::core::license::StoredLicense>,
+        is_valid: impl FnOnce(&crate::core::license::StoredLicense) -> bool,
+        fetch_members: F,
+    ) -> Option<TeamStatus>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<crate::core::license::TeamMember>>>,
+    {
+        let license = load_license()?;
+        if !is_valid(&license) {
             return None;
         }
-        let members = crate::core::license::fetch_team_members().await.ok()?;
+        let members = fetch_members().await.ok()?;
         Some(crate::core::env::team::TeamStatus {
             format_version: crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
             config: crate::core::env::team::TeamConfig {
@@ -290,12 +323,21 @@ impl App {
                     name: member.hostname.unwrap_or_else(|| "Unknown".to_string()),
                     env_hash: String::new(),
                     last_sync: crate::cli::parse_timestamp_opt(&member.last_seen_at).unwrap_or(0),
-                    in_sync: member.is_active,
-                    drift_summary: None,
+                    // Fleet presence alone does not verify environment lock parity.
+                    in_sync: false,
+                    drift_summary: Some(Self::fleet_member_drift_summary(member.is_active)),
                 })
                 .collect(),
             updated_at: jiff::Timestamp::now().as_second(),
         })
+    }
+
+    fn fleet_member_drift_summary(is_active: bool) -> String {
+        if is_active {
+            "Active (env unverified)".to_string()
+        } else {
+            "Inactive".to_string()
+        }
     }
 
     fn update_system_metrics(&mut self) {
@@ -520,9 +562,14 @@ impl App {
 
     pub async fn run_security_audit() -> Result<usize> {
         let audit = crate::cli::security::security_audit_result().await?;
+        Self::audit_findings(&audit)
+    }
+
+    fn audit_findings(audit: &crate::core::security::scan::SecurityAuditResult) -> Result<usize> {
         if let Some(warning) = crate::cli::security::audit_coverage_warning(&audit.coverage) {
+            // The one-line status bar clips the detailed coverage warning.
             anyhow::bail!(
-                "{warning} Reported findings: {}",
+                "Reported findings: {}. Coverage incomplete. {warning}",
                 audit.total_vulnerabilities
             );
         }
@@ -599,7 +646,6 @@ impl App {
                     // mistake a cancelled search for a committed one.
                     self.search_mode = false;
                     self.search_query.clear();
-                    self.search_results.clear();
                     self.note_query_change();
                 }
                 KeyCode::Enter => {
@@ -644,7 +690,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 let max = match self.current_tab {
                     Tab::Packages => self.search_results.len().saturating_sub(1),
-                    Tab::Activity => self.history.len().min(20).saturating_sub(1),
+                    Tab::Activity => self.activity_entries().len().saturating_sub(1),
                     _ => 0,
                 };
                 if self.selected_index < max {
@@ -656,9 +702,6 @@ impl App {
             KeyCode::Char('/') if self.current_tab == Tab::Packages => {
                 self.search_mode = true;
                 self.search_query.clear();
-                self.search_results.clear();
-                self.search_error = None;
-                self.selected_index = 0;
                 self.note_query_change();
             }
             KeyCode::Esc => {
@@ -668,8 +711,8 @@ impl App {
                 if self.enter_requests_confirmation()
                     && let Some(package) = self.search_results.get(self.selected_index)
                 {
-                    self.pending_confirmation =
-                        Some(ConfirmationAction::InstallPackage(package.name.clone()));
+                    let name = package.name.clone();
+                    self.request_confirmation(ConfirmationAction::InstallPackage(name));
                 }
             }
 
@@ -747,6 +790,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_audit_keeps_count_and_coverage_in_narrow_status_bar() {
+        let audit = crate::core::security::scan::SecurityAuditResult {
+            coverage: crate::core::security::scan::AuditCoverage::Unreported,
+            total_vulnerabilities: 7,
+            high_severity: 0,
+            vulnerabilities: Vec::new(),
+        };
+        let result = App::audit_findings(&audit).map(|count| count.to_string());
+        let mut app = test_app();
+        super::super::report_action_result(&mut app, result, "security audit");
+        let status = app.action_error.expect("missing coverage must fail");
+        let visible: String = status.chars().take(79).collect();
+        assert!(visible.contains("Reported findings: 7. Coverage incomplete"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1119,6 +1178,22 @@ mod tests {
         }
 
         assert_eq!(app.selected_index, 19);
+
+        app.apply_history(app.history[..3].to_vec());
+        assert_eq!(app.selected_index, 2);
+        app.apply_history(Vec::new());
+        assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn late_history_refresh_preserves_package_selection() {
+        let mut app = test_app();
+        app.current_tab = Tab::Packages;
+        app.selected_index = 3;
+        app.history_loaded = false;
+        app.apply_history(Vec::new());
+        assert!(app.history_loaded);
+        assert_eq!(app.selected_index, 3);
     }
 
     #[test]
@@ -1153,5 +1228,83 @@ short: 1 2 3
             App::parse_netdev_stats(sample),
             (123_456_789_012 + 1000, 55_555_555_555 + 2000)
         );
+    }
+
+    #[test]
+    fn fleet_member_drift_summary_distinguishes_active_and_inactive() {
+        assert_eq!(
+            App::fleet_member_drift_summary(true),
+            "Active (env unverified)"
+        );
+        assert_eq!(App::fleet_member_drift_summary(false), "Inactive");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fetch_remote_team_status_maps_fleet_members_and_rejects_invalid_tokens() {
+        async fn empty_members() -> Result<Vec<crate::core::license::TeamMember>> {
+            Ok(Vec::new())
+        }
+
+        let _ = App::fetch_remote_team_status().await;
+
+        let license = crate::core::license::StoredLicense {
+            key: "OMG-TEST".to_string(),
+            tier: "team".to_string(),
+            features: Vec::new(),
+            customer: Some("Acme".to_string()),
+            expires_at: None,
+            validated_at: 0,
+            token: None,
+            machine_id: None,
+        };
+        assert!(
+            App::fetch_remote_team_status_with(|| Some(license.clone()), |_| false, empty_members)
+                .await
+                .is_none()
+        );
+        assert!(
+            App::fetch_remote_team_status_with(|| Some(license.clone()), |_| true, empty_members)
+                .await
+                .expect("empty fleet status")
+                .members
+                .is_empty()
+        );
+
+        let status = App::fetch_remote_team_status_with(
+            || Some(license),
+            |_| true,
+            || async {
+                Ok(vec![
+                    crate::core::license::TeamMember {
+                        machine_id: "m1".to_string(),
+                        hostname: Some("workstation".to_string()),
+                        os: None,
+                        arch: None,
+                        omg_version: None,
+                        last_seen_at: "2026-01-01T00:00:00Z".to_string(),
+                        is_active: true,
+                    },
+                    crate::core::license::TeamMember {
+                        machine_id: "m2".to_string(),
+                        hostname: None,
+                        os: None,
+                        arch: None,
+                        omg_version: None,
+                        last_seen_at: String::new(),
+                        is_active: false,
+                    },
+                ])
+            },
+        )
+        .await
+        .expect("remote team status");
+        assert_eq!(status.config.name, "Acme Fleet");
+        assert_eq!(status.members.len(), 2);
+        assert_eq!(
+            status.members[0].drift_summary.as_deref(),
+            Some("Active (env unverified)")
+        );
+        assert_eq!(status.members[1].drift_summary.as_deref(), Some("Inactive"));
     }
 }

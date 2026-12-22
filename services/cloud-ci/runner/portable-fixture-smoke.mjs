@@ -5,17 +5,25 @@ import path from "node:path";
 import { preparePortable, portableOptions } from "/opt/omg-ci/portable-process.mjs";
 
 assert.equal(process.platform, "linux");
+
 assert.equal(process.getuid(), 0);
+
 const workspace = await mkdtemp("/tmp/omg-portable-fixtures-");
+
 const home = path.join(workspace, "home");
+
 const tracked = ["Cargo.toml", "src/lib.rs", "docs/guide.md", "scripts/probe.py"];
+
 try {
     await mkdir(path.join(workspace, "src"));
+
     for (const file of tracked) {
         await mkdir(path.dirname(path.join(workspace, file)), { recursive: true });
         await writeFile(path.join(workspace, file), "preserved source");
     }
+
     const context = preparePortable(workspace, tracked, { home, protectedRoots: ["/opt/omg-ci"] });
+
     const program = `
         import assert from 'node:assert/strict';
         import {mkdtempSync,writeFileSync,unlinkSync,renameSync,chmodSync,statSync,rmSync} from 'node:fs';
@@ -47,14 +55,18 @@ try {
         assert.equal(statSync(workspace).uid,0);
         assert.equal(statSync(workspace).mode&0o7777,0o1777);
     `;
+
     const result = spawnSync(process.execPath, ["--input-type=module", "-e", program], {
         ...portableOptions(workspace, home), encoding: "utf8", timeout: 10000,
     });
+
     assert.equal(result.status, 0, result.error?.message ?? result.stderr);
     context.assertSource();
+
     const extra = spawnSync(process.execPath, ["--input-type=module", "-e",
         "import {writeFileSync} from 'node:fs'; writeFileSync('build.rs', 'leftover compilation configuration');"],
         { ...portableOptions(workspace, home), encoding: "utf8", timeout: 10000 });
+
     assert.equal(extra.status, 0, extra.stderr);
     assert.throws(() => context.assertSource(), /Portable command added an unexpected root file/);
     console.log("Candidate-owned relative fixtures work; tracked source cannot be changed or replaced");

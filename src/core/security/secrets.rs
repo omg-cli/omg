@@ -1,7 +1,4 @@
-//! Secret detection using regex patterns and entropy analysis
-//!
-//! Scans files and content for accidentally committed secrets like API keys,
-//! tokens, private keys, and credentials across 19 secret types.
+//! Regex-based detection of accidentally committed credentials.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -36,6 +33,7 @@ pub enum SecretType {
     DigitalOceanToken,
     GoogleOAuth,
     OpenAiKey,
+    AnthropicKey,
 }
 
 impl std::fmt::Display for SecretType {
@@ -62,6 +60,7 @@ impl std::fmt::Display for SecretType {
             Self::DigitalOceanToken => write!(f, "DigitalOcean Token"),
             Self::GoogleOAuth => write!(f, "Google OAuth Credential"),
             Self::OpenAiKey => write!(f, "OpenAI API Key"),
+            Self::AnthropicKey => write!(f, "Anthropic API Key"),
         }
     }
 }
@@ -128,7 +127,7 @@ fn compile_pattern(pattern: &str) -> Regex {
 }
 
 static RE_AWS_ACCESS_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"(AKIA[0-9A-Z]{16})"));
+    LazyLock::new(|| compile_pattern(r"((?:AKIA|ASIA)[0-9A-Z]{16})"));
 static RE_AWS_SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| {
     compile_pattern(
         r#"(?i)aws[_-]?secret[_-]?access[_-]?key['"]?\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})"#,
@@ -141,15 +140,20 @@ static RE_GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_GITLAB_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| compile_pattern(r"(glpat-[a-zA-Z0-9\-]{20,})"));
-static RE_SLACK_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*)"));
+static RE_SLACK_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    compile_pattern(
+        r"(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-zA-Z0-9]+)",
+    )
+});
 static RE_SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
     compile_pattern(
         r"https://hooks\.slack\.com/services/T[a-zA-Z0-9_]+/B[a-zA-Z0-9_]+/[a-zA-Z0-9_]+",
     )
 });
 static RE_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(r"-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")
+    compile_pattern(
+        r"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
+    )
 });
 static RE_JWT: LazyLock<Regex> =
     LazyLock::new(|| compile_pattern(r"eyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*"));
@@ -159,8 +163,11 @@ static RE_GOOGLE_OAUTH: LazyLock<Regex> =
     LazyLock::new(|| compile_pattern(r"(ya29\.[a-zA-Z0-9_\-]{25,}|GOCSPX-[a-zA-Z0-9_\-]{16,})"));
 static RE_OPENAI_KEY: LazyLock<Regex> =
     LazyLock::new(|| compile_pattern(r"sk-(proj-[a-zA-Z0-9_\-]{20,}|[a-zA-Z0-9]{48})"));
+static RE_ANTHROPIC_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    compile_pattern(r"sk-ant-(?:api[0-9]{2}-|admin[0-9]{2}-)?[a-zA-Z0-9_\-]{20,}")
+});
 static RE_STRIPE_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"(sk_live_[0-9a-zA-Z]{24}|rk_live_[0-9a-zA-Z]{24})"));
+    LazyLock::new(|| compile_pattern(r"((?:sk|rk)_live_[0-9a-zA-Z]{24,}|whsec_[0-9a-zA-Z]{24,})"));
 static RE_TWILIO_KEY: LazyLock<Regex> = LazyLock::new(|| compile_pattern(r"SK[0-9a-fA-F]{32}"));
 static RE_SENDGRID_KEY: LazyLock<Regex> =
     LazyLock::new(|| compile_pattern(r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}"));
@@ -176,15 +183,14 @@ static RE_HEROKU_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_DIGITALOCEAN_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| compile_pattern(r"dop_v1_[a-f0-9]{64}"));
-static RE_GENERIC_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(r#"(?i)(api[_-]?key|apikey)['"]?\s*[:=]\s*['"]?([a-zA-Z0-9_-]{20,})"#)
-});
+static RE_GENERIC_API_KEY: LazyLock<Regex> =
+    LazyLock::new(|| compile_pattern(r#"(?i)api[_-]?key['"]?\s*[:=]\s*['"]?([a-zA-Z0-9_-]{20,})"#));
 static RE_GENERIC_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
     compile_pattern(r#"(?i)(password|passwd|pwd)['"]?\s*[:=]\s*['"]?([^\s'"]{8,})"#)
 });
 
 /// Static list of all secret patterns.
-static PATTERNS: [SecretPattern; 21] = [
+static PATTERNS: [SecretPattern; 22] = [
     secret_pattern!(AwsAccessKey, RE_AWS_ACCESS_KEY, Critical),
     secret_pattern!(AwsSecretKey, RE_AWS_SECRET_KEY, Critical),
     secret_pattern!(GithubToken, RE_GITHUB_TOKEN, Critical),
@@ -196,16 +202,85 @@ static PATTERNS: [SecretPattern; 21] = [
     secret_pattern!(GoogleApiKey, RE_GOOGLE_API_KEY, High),
     secret_pattern!(GoogleOAuth, RE_GOOGLE_OAUTH, Critical),
     secret_pattern!(OpenAiKey, RE_OPENAI_KEY, Critical),
+    secret_pattern!(AnthropicKey, RE_ANTHROPIC_KEY, Critical),
     secret_pattern!(StripeKey, RE_STRIPE_KEY, Critical),
     secret_pattern!(TwilioKey, RE_TWILIO_KEY, High),
     secret_pattern!(SendgridKey, RE_SENDGRID_KEY, High),
-    secret_pattern!(NpmToken, RE_NPM_TOKEN, High),
-    secret_pattern!(PypiToken, RE_PYPI_TOKEN, High),
-    secret_pattern!(DockerHubToken, RE_DOCKER_HUB_TOKEN, High),
+    secret_pattern!(NpmToken, RE_NPM_TOKEN, Critical),
+    secret_pattern!(PypiToken, RE_PYPI_TOKEN, Critical),
+    secret_pattern!(DockerHubToken, RE_DOCKER_HUB_TOKEN, Critical),
     secret_pattern!(HerokuApiKey, RE_HEROKU_API_KEY, High),
-    secret_pattern!(DigitalOceanToken, RE_DIGITALOCEAN_TOKEN, High),
+    secret_pattern!(DigitalOceanToken, RE_DIGITALOCEAN_TOKEN, Critical),
     secret_pattern!(GenericApiKey, RE_GENERIC_API_KEY, Medium),
     secret_pattern!(GenericPassword, RE_GENERIC_PASSWORD, Medium),
+];
+
+const BINARY_KEYSTORE_EXTENSIONS: &[&str] = &[".p12", ".pfx", ".keystore"];
+
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
+
+const SCANNABLE_EXTENSIONS: &[&str] = &[
+    "rs",
+    "py",
+    "js",
+    "ts",
+    "jsx",
+    "tsx",
+    "go",
+    "rb",
+    "java",
+    "kt",
+    "c",
+    "cpp",
+    "h",
+    "hpp",
+    "cs",
+    "php",
+    "sh",
+    "bash",
+    "zsh",
+    "yaml",
+    "yml",
+    "json",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "config",
+    "env",
+    "properties",
+    "xml",
+    "md",
+    "txt",
+];
+
+const SENSITIVE_FILES: &[&str] = &[
+    ".env",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "credentials",
+    "secrets",
+    "config",
+];
+
+const KEY_MATERIAL: &[&str] = &[
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".keystore",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
 ];
 
 static PATTERN_SET: LazyLock<RegexSet> = LazyLock::new(|| {
@@ -282,6 +357,26 @@ impl SecretScanner {
         {
             return Err(SecretError::UnsupportedFileType { path: path_str });
         }
+        // Binary keystore containers (.p12/.pfx/.keystore) are non-UTF-8 by
+        // definition; flag them directly as private-key material instead of
+        // aborting the directory scan with an InvalidData UTF-8 error.
+        let lower_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if BINARY_KEYSTORE_EXTENSIONS
+            .iter()
+            .any(|ext| lower_name.ends_with(ext))
+        {
+            return Ok(vec![SecretFinding {
+                secret_type: SecretType::PrivateKey,
+                file_path: path_str,
+                line_number: 1,
+                redacted: "[BINARY KEYSTORE]".to_string(),
+                severity: SecretSeverity::Critical,
+            }]);
+        }
         let mut content = String::new();
         let bytes_read = file
             .take(Self::MAX_FILE_BYTES + 1)
@@ -326,7 +421,12 @@ impl SecretScanner {
                         secret_type: pattern.secret_type.clone(),
                         file_path: source.to_string(),
                         line_number: line_num + 1,
-                        redacted: Self::redact(matched),
+                        redacted: if pattern.secret_type == SecretType::GenericPassword {
+                            // Never leak prefix or trailing plaintext characters of a password.
+                            "********".to_string()
+                        } else {
+                            Self::redact(matched)
+                        },
                         severity: pattern.severity,
                     });
                 }
@@ -345,9 +445,20 @@ impl SecretScanner {
         &self,
         path: P,
     ) -> Result<Vec<SecretFinding>, SecretError> {
+        // The root has no parent DirEntry to apply the traversal's symlink check.
+        let path = path.as_ref().components().as_path();
+        let metadata = std::fs::symlink_metadata(path).map_err(|source| SecretError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if metadata.is_symlink() {
+            return Err(SecretError::Read {
+                path: path.display().to_string(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "symlinked scan root"),
+            });
+        }
         let mut findings = Vec::new();
-
-        self.scan_directory_recursive(path.as_ref(), &mut findings, 0)?;
+        self.scan_directory_recursive(path, &mut findings, 0)?;
 
         Ok(findings)
     }
@@ -397,17 +508,7 @@ impl SecretScanner {
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
 
-                if [
-                    "node_modules",
-                    ".git",
-                    "target",
-                    "vendor",
-                    "__pycache__",
-                    ".venv",
-                    "venv",
-                ]
-                .contains(&dir_name)
-                {
+                if SKIP_DIRS.contains(&dir_name) {
                     continue;
                 }
 
@@ -423,89 +524,40 @@ impl SecretScanner {
     /// Check if a file should be scanned
     fn is_scannable_file(path: &Path) -> bool {
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let file_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
 
-        let scannable_extensions = [
-            "rs",
-            "py",
-            "js",
-            "ts",
-            "jsx",
-            "tsx",
-            "go",
-            "rb",
-            "java",
-            "kt",
-            "c",
-            "cpp",
-            "h",
-            "hpp",
-            "cs",
-            "php",
-            "sh",
-            "bash",
-            "zsh",
-            "yaml",
-            "yml",
-            "json",
-            "toml",
-            "ini",
-            "cfg",
-            "conf",
-            "config",
-            "env",
-            "properties",
-            "xml",
-            "md",
-            "txt",
-        ];
-
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-        // Check for dotfiles that might contain secrets
-        let sensitive_files = [
-            ".env",
-            ".env.local",
-            ".env.production",
-            ".env.development",
-            ".npmrc",
-            ".pypirc",
-            ".netrc",
-            ".gitconfig",
-            "credentials",
-            "secrets",
-            "config",
-        ];
-
-        // Classic key-material files: often extensionless (.pem/.key DO get
-        // extensions but id_rsa does not) and previously invisible to the
-        // scanner (audit F3).
-        let key_material = [
-            ".pem",
-            ".key",
-            ".p12",
-            ".pfx",
-            ".keystore",
-            "id_rsa",
-            "id_ed25519",
-            "id_ecdsa",
-        ];
-
-        scannable_extensions.contains(&extension)
-            || sensitive_files.iter().any(|f| file_name.contains(f))
-            || key_material.iter().any(|f| file_name.ends_with(f))
+        SCANNABLE_EXTENSIONS
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+            || SENSITIVE_FILES.iter().any(|f| file_name.contains(f))
+            || KEY_MATERIAL.iter().any(|f| file_name.ends_with(f))
     }
 
     /// Check if the captured secret value looks like a placeholder.
     ///
     /// Placeholder detection must be conservative: generic words such as
     /// `test` or `123` appear inside real credentials all the time, so they
-    /// are only skipped when they equal the whole value. Structural template
-    /// markers (`<`, `${`, `{{`) and explicit `your_`/`my_` prefixes remain
-    /// substring/prefix checks because they cannot occur in legitimate key
-    /// material emitted by any provider covered by [`PATTERNS`].
+    /// are only skipped when they equal the whole value. A password can
+    /// contain template punctuation (e.g. `<x>REAL<y>`), so require a single
+    /// balanced wrapper with no embedded delimiters.
     fn is_placeholder(value: &str) -> bool {
-        const TEMPLATE_MARKERS: [&str; 3] = ["<", "${", "{{"];
-        if TEMPLATE_MARKERS.iter().any(|marker| value.contains(marker)) {
+        let is_single_wrapped = value
+            .strip_prefix('<')
+            .and_then(|inner| inner.strip_suffix('>'))
+            .is_some_and(|inner| !inner.is_empty() && !inner.contains(['<', '>']))
+            || value
+                .strip_prefix("${")
+                .and_then(|inner| inner.strip_suffix('}'))
+                .is_some_and(|inner| !inner.is_empty() && !inner.contains(['{', '}']))
+            || value
+                .strip_prefix("{{")
+                .and_then(|inner| inner.strip_suffix("}}"))
+                .is_some_and(|inner| !inner.is_empty() && !inner.contains(['{', '}']));
+        if is_single_wrapped {
             return true;
         }
 
@@ -662,16 +714,50 @@ mod tests {
     #[test]
     fn unrelated_armor_is_not_a_private_key() {
         let scanner = SecretScanner::new();
-        for label in [
-            "PUBLIC KEY",
-            "CERTIFICATE",
-            "ENCRYPTED PUBLIC KEY",
-            "PGP PRIVATE KEY BLOCK",
-        ] {
+        for label in ["PUBLIC KEY", "CERTIFICATE", "ENCRYPTED PUBLIC KEY"] {
             let content = format!("-----BEGIN {label}-----\ninert\n-----END {label}-----");
             assert!(
                 scanner.scan_content(&content, "fixture.pem").is_empty(),
                 "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn pgp_private_key_block_and_registry_tokens_are_critical() {
+        let scanner = SecretScanner::new();
+        let pgp =
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\ninert\n-----END PGP PRIVATE KEY BLOCK-----";
+        let findings = scanner.scan_content(pgp, "key.asc");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].secret_type, SecretType::PrivateKey);
+        assert_eq!(findings[0].severity, SecretSeverity::Critical);
+
+        let npm_token = format!("{}{}", "npm_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let pypi_token = format!(
+            "{}{}",
+            "pypi-AgEIcHlwaS5vcmc",
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        );
+        let docker_token = format!("{}{}", "dckr_pat_", "0123456789abcdefghijklmnopq");
+        let do_token = format!(
+            "{}{}",
+            "dop_v1_", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        let token_cases = [
+            (npm_token.as_str(), SecretType::NpmToken),
+            (pypi_token.as_str(), SecretType::PypiToken),
+            (docker_token.as_str(), SecretType::DockerHubToken),
+            (do_token.as_str(), SecretType::DigitalOceanToken),
+        ];
+        for (token, expected_type) in token_cases {
+            let findings = scanner.scan_content(token, ".env");
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.secret_type == expected_type
+                        && f.severity == SecretSeverity::Critical),
+                "expected Critical {expected_type:?} for {token}"
             );
         }
     }
@@ -707,18 +793,10 @@ mod tests {
     }
 
     #[test]
-    fn test_placeholder_ignored() {
-        let scanner = SecretScanner::new();
-        assert_eq!(
-            scanner
-                .scan_content("apikey = 'abcd1234test567890efgh'", "config.py")
-                .len(),
-            1
-        );
-        let content = "api_key = 'your_api_key_here'\napi_key = 'your_api_key_here_0000'";
-        let findings = scanner.scan_content(content, "config.py");
-
-        assert!(findings.is_empty(), "Should ignore placeholder values");
+    fn password_label_does_not_count_toward_redaction_length() {
+        let findings = SecretScanner::new().scan_content("password='паролями'", "config.py");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].redacted, "********");
     }
 
     #[test]
@@ -731,15 +809,10 @@ mod tests {
             1
         );
         for prefix in ["your_", "my_", "example_", "sample_", "placeholder_"] {
-            let content = format!("api_key = '{prefix}api_key_here'");
-            assert!(
-                scanner.scan_content(&content, "config.py").is_empty(),
-                "{prefix}"
-            );
             let content = format!("api_key = '{prefix}api_key_here_0000'");
             assert!(
                 scanner.scan_content(&content, "config.py").is_empty(),
-                "{prefix} long value"
+                "{prefix}"
             );
         }
     }
@@ -748,7 +821,14 @@ mod tests {
     fn scan_directory_selects_source_sensitive_and_key_files() {
         let temp = tempfile::TempDir::new().unwrap();
         let marker = concat!("-----BEGIN ", "RSA PRIVATE KEY-----\n");
-        let selected = ["module.rs", ".npmrc", "id_ed25519"];
+        let selected = [
+            "module.rs",
+            ".npmrc",
+            "id_ed25519",
+            "KEY.PEM",
+            ".ENV",
+            "app.YML",
+        ];
         for name in selected.into_iter().chain(["image.png"]) {
             std::fs::write(temp.path().join(name), marker).unwrap();
         }
@@ -866,6 +946,19 @@ mod tests {
         assert!(matches!(error, SecretError::FileTooLarge { .. }));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scan_directory_rejects_symlinked_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(temp.path(), &link).unwrap();
+        assert!(matches!(
+            SecretScanner::new().scan_directory(link),
+            Err(SecretError::Read { source, .. }) if source.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn scan_directory_survives_symlink_cycles() {
         // Regression: `entry_path.is_dir()` follows symlinks, so a cyclic
@@ -914,6 +1007,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn scan_directory_skips_symlinked_files_without_error() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -945,21 +1039,17 @@ mod tests {
     }
 
     #[test]
-    fn exact_placeholder_values_are_still_skipped() {
+    fn password_placeholders_are_distinct_from_embedded_punctuation() {
         let scanner = SecretScanner::new();
-        assert_eq!(
-            scanner
-                .scan_content("apikey = 'abcd1234test567890efgh'", "config.py")
-                .len(),
-            1
-        );
-        let content = "api_key = 'YOUR_API_KEY_HERE'\napi_key = example\npassword = placeholder";
-        let findings = scanner.scan_content(content, "config.py");
-
-        assert!(
-            findings.is_empty(),
-            "exact placeholder values must be skipped"
-        );
+        for value in ["placeholder", "<PASSWORD>", "${PASSWORD}", "{{PASSWORD}}"] {
+            let content = format!(
+                "password = '{value}'\npassword = 'Q7!w{value}9e'\npassword = '{value}Q7!w9e'"
+            );
+            let findings = scanner.scan_content(&content, "config.py");
+            assert_eq!(findings.len(), 2, "{value}");
+            assert_eq!(findings[0].line_number, 2, "{value}");
+            assert_eq!(findings[1].line_number, 3, "{value}");
+        }
     }
 
     #[test]
@@ -1020,5 +1110,67 @@ mod tests {
             .filter(|f| matches!(f.secret_type, SecretType::AwsAccessKey))
             .count();
         assert_eq!(aws_count, 2, "both AWS keys on one line must be detected");
+    }
+
+    #[test]
+    fn modern_token_prefixes_and_wrapper_bypass_are_detected() {
+        let scanner = SecretScanner::new();
+        let slack_app = format!(
+            "slack_app = '{}{}'",
+            "xapp-1-", "A0123456789-1234567890123-abcdef0123456789abcdef0123456789"
+        );
+        let anthropic = format!(
+            "anthropic = '{}{}'",
+            "sk-ant-api03-", "abcdefghijklmnopqrstuvwxyz0123456789"
+        );
+        let stripe_wh = format!("stripe_wh = '{}{}'", "whsec_", "0123456789abcdefghijklmnop");
+        let stripe_long = format!(
+            "stripe_long = '{}{}'",
+            "sk_live_", "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        );
+        let cases = [
+            ("aws_sts = 'ASIA0123456789ABCDEF'", SecretType::AwsAccessKey),
+            (slack_app.as_str(), SecretType::SlackToken),
+            (anthropic.as_str(), SecretType::AnthropicKey),
+            (stripe_wh.as_str(), SecretType::StripeKey),
+            (stripe_long.as_str(), SecretType::StripeKey),
+            (
+                "password = '<x>REAL_SECRET<y>'",
+                SecretType::GenericPassword,
+            ),
+            (
+                "password = '${a}REAL_SECRET${b}'",
+                SecretType::GenericPassword,
+            ),
+            (
+                "password = '{{a}}REAL_SECRET{{b}}'",
+                SecretType::GenericPassword,
+            ),
+        ];
+        for (line, expected) in cases {
+            let findings = scanner.scan_content(line, ".env");
+            assert!(
+                findings.iter().any(|f| f.secret_type == expected),
+                "expected {expected:?} for {line}"
+            );
+        }
+        assert_eq!(SecretType::AnthropicKey.to_string(), "Anthropic API Key");
+    }
+
+    #[test]
+    fn binary_keystore_containers_are_flagged_without_utf8_failure() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let binary_payload = [0x30_u8, 0x82, 0xff, 0xfe, 0x00, 0x01];
+        for name in ["cert.p12", "bundle.pfx", "signing.keystore"] {
+            std::fs::write(temp.path().join(name), binary_payload).unwrap();
+        }
+        let findings = SecretScanner::new().scan_directory(temp.path()).unwrap();
+        assert_eq!(findings.len(), 3);
+        for finding in findings {
+            assert_eq!(finding.secret_type, SecretType::PrivateKey);
+            assert_eq!(finding.severity, SecretSeverity::Critical);
+            assert_eq!(finding.redacted, "[BINARY KEYSTORE]");
+            assert_eq!(finding.line_number, 1);
+        }
     }
 }

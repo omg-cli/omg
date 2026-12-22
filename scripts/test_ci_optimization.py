@@ -203,7 +203,8 @@ class OptimizationContracts(unittest.TestCase):
 
             expected = ['--revision', 'install --cwd services/cloud-ci --frozen-lockfile --ignore-scripts',
                 'install --cwd services/ci-inspector --frozen-lockfile --ignore-scripts',
-                'run --cwd services/ci-inspector check', 'run --cwd services/ci-inspector test']
+                'run --cwd services/ci-inspector check', 'run --cwd services/ci-inspector test',
+                'run --cwd services/ci-inspector build']
             for kind, checkout, payload, receipt in (
                 ('pull_request', merge, pr_event(), f'base={base} head={head} tested={merge} tree={tree}'),
                 ('push', head, {'after': head}, f'base={head} head={head} tested={head} tree={tree}'),
@@ -920,9 +921,12 @@ git() { printf '%040d\\n' 1; }
         lcov = text.split('      - name: Preserve LCOV evidence\n', 1)[1].split('\n      - ', 1)[0]
         retention = []
         for block in (lcov, artifact):
-            values = re.findall(r'(?m)^          retention-days: ([0-9]+)$', block)
+            values = re.findall(
+                r'(?m)^          retention-days: (?:([0-9]+)|\$\{\{[^}]*\|\|\s*([0-9]+)\s*\}\})$',
+                block,
+            )
             self.assertEqual(len(values), 1, 'paired reports require explicit bounded retention')
-            retention.append(int(values[0]))
+            retention.append(int(values[0][0] or values[0][1]))
         self.assertGreater(retention[0], 0)
         self.assertGreaterEqual(retention[1], retention[0], 'region evidence must outlive the LCOV evidence it accompanies')
         self.assertIn('if-no-files-found: error', artifact)

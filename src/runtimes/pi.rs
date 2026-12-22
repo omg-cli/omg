@@ -3,8 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, ensure};
 
@@ -14,6 +12,12 @@ use super::security::{ReviewMode, RuntimeSecurity};
 use crate::core::security::vulnerability::{VulnerabilityScanner, VulnerabilitySource};
 
 const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
+
+fn validate_pi_version(version: &str) -> Result<()> {
+    crate::core::security::validate_runtime_version(version)?;
+    semver::Version::parse(version).context("Pi requires an exact npm version")?;
+    Ok(())
+}
 
 pub(crate) struct PiManager {
     versions_dir: PathBuf,
@@ -30,7 +34,7 @@ impl PiManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_paths(versions_dir: PathBuf, _unused_ambient_npm: PathBuf) -> Self {
         Self {
             versions_dir,
@@ -42,13 +46,13 @@ impl PiManager {
     /// The blocking owner retains staging, child processes and both mutation
     /// leases even when its asynchronous caller is cancelled.
     pub async fn install(&self, version: &str) -> Result<()> {
-        crate::core::security::validate_runtime_version(version)?;
+        let version = common::normalize_version(version);
+        validate_pi_version(&version)?;
         let owner = Self {
             versions_dir: self.versions_dir.clone(),
             advisories: self.advisories.clone(),
             security: self.security.clone(),
         };
-        let version = version.to_owned();
         tokio::task::spawn_blocking(move || owner.install_owned(&version))
             .await
             .context("Pi installation worker failed")?
@@ -103,9 +107,10 @@ impl PiManager {
     }
 
     pub fn use_version(&self, version: &str) -> Result<()> {
-        crate::core::security::validate_runtime_version(version)?;
+        let version = common::normalize_version(version);
+        validate_pi_version(&version)?;
         let lease = common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
-        self.select_owned(version, &lease)
+        self.select_owned(&version, &lease)
     }
 
     fn select_owned(&self, version: &str, lease: &common::RuntimeLease) -> Result<()> {
@@ -116,6 +121,7 @@ impl PiManager {
                 .security
                 .installed("pi", &prefix, ReviewMode::CachedOnly)?;
             let reviewed = cached_installed_npm(
+                "pi",
                 &format!("{PI_PACKAGE}@{version}"),
                 &prefix,
                 &self.tools_dir()?,
@@ -173,7 +179,8 @@ impl PiManager {
     }
 
     pub fn uninstall(&self, version: &str) -> Result<()> {
-        common::uninstall_version(&self.versions_dir, version)
+        let version = common::normalize_version(version);
+        common::uninstall_version(&self.versions_dir, &version)
     }
 }
 
@@ -240,14 +247,14 @@ fn write_launcher(prefix: &Path, destination: &Path, entrypoint: &Path, node: &P
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Default)]
 struct TestAdvisories {
     vulnerable: bool,
-    reads: AtomicUsize,
+    requests: std::sync::Mutex<Vec<Vec<crate::package_managers::types::SecurityPackage>>>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl VulnerabilitySource for TestAdvisories {
     fn assess_packages<'a>(
         &'a self,
@@ -264,7 +271,10 @@ impl VulnerabilitySource for TestAdvisories {
                 + 'a,
         >,
     > {
-        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.requests
+            .lock()
+            .expect("Pi advisory requests")
+            .push(packages.to_vec());
         Box::pin(async move {
             Ok(packages
                 .iter()
@@ -306,7 +316,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
     #[cfg(unix)]
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[cfg(unix)]
     #[derive(Default)]
@@ -501,6 +511,11 @@ esac
             error.downcast_ref::<ValidationError>(),
             Some(&ValidationError::VersionInvalidChar { character: '/' })
         );
+        for selector in ["latest", "0.83", "0.83.x"] {
+            assert!(manager.install(selector).await.is_err());
+            assert!(manager.use_version(selector).is_err());
+        }
+        assert!(validate_pi_version("0.83.0-rc.1").is_ok());
         assert!(!manager.versions_dir.exists());
         Ok(())
     }
@@ -614,11 +629,29 @@ esac
         let npm = fake_npm(temp.path(), "0.83.0", true)?;
         managed_node(temp.path(), &npm)?;
         let mut manager = PiManager::with_paths(temp.path().join("versions/pi"), npm);
-        manager.advisories = Arc::new(TestAdvisories {
+        let advisories = Arc::new(TestAdvisories {
             vulnerable: true,
             ..TestAdvisories::default()
         });
+        manager.advisories = advisories.clone();
         assert!(manager.install("0.83.0").await.is_err());
+        let requests = advisories.requests.lock().expect("Pi advisory requests");
+        assert_eq!(requests.len(), 1);
+        let mut identities = requests[0]
+            .iter()
+            .map(|package| {
+                assert_eq!(
+                    package.origin,
+                    crate::package_managers::types::SecurityOrigin::NpmRegistry
+                );
+                (package.name.as_str(), package.version.as_str())
+            })
+            .collect::<Vec<_>>();
+        identities.sort_unstable();
+        assert_eq!(
+            identities,
+            [(PI_PACKAGE, "0.83.0"), ("pi-fixture-dependency", "1.0.0")]
+        );
         assert_eq!(fs::read_to_string(temp.path().join("phases"))?, "install\n");
         assert!(!manager.versions_dir.join("0.83.0").exists());
         Ok(())
@@ -652,6 +685,7 @@ esac
         ) {
             return Ok(());
         }
+        crate::runtimes::common::detach_test_session();
         use crate::core::security::vulnerability::{
             AssessmentUse, PackageAssessment, PackageCoverage, VulnerabilityError,
         };
@@ -722,7 +756,11 @@ esac
             Some("@earendil-works/pi-coding-agent@0.83.0"),
             || manager.use_version("0.83.0"),
         );
-        assert!(result.is_err());
+        let error = result.expect_err("unattended selection must refuse unknown Pi coverage");
+        assert!(
+            format!("{error:#}").contains("requires an attended controlling terminal"),
+            "{error:#}"
+        );
         assert!(
             source.pi_reads.load(Ordering::SeqCst) > previous_reads,
             "changed dependency evidence must force the actual fresh Pi admission path"
@@ -798,9 +836,14 @@ esac
         manager.advisories = advisories.clone();
         manager.security = RuntimeSecurity::with_source(evidence.clone());
         manager.install("0.83.0").await?;
-        let package_reads = advisories.reads.load(Ordering::SeqCst);
+        let package_reads = advisories
+            .requests
+            .lock()
+            .expect("Pi advisory requests")
+            .len();
         let runtime_reads = evidence.reads.load(Ordering::SeqCst);
-        assert!(package_reads > 0 && runtime_reads > 0);
+        assert!(package_reads > 0);
+        assert_eq!(evidence.pi_reads.load(Ordering::SeqCst), 1);
         let receipt_path = manager
             .versions_dir
             .join("0.83.0/.omg-npm-advisory-review.json");
@@ -813,7 +856,14 @@ esac
         .expect("mark signature auditing as unavailable in the cache reuse fixture");
         manager.install("0.83.0").await?;
         manager.use_version("0.83.0")?;
-        assert_eq!(advisories.reads.load(Ordering::SeqCst), package_reads);
+        assert_eq!(
+            advisories
+                .requests
+                .lock()
+                .expect("Pi advisory requests")
+                .len(),
+            package_reads
+        );
         assert_eq!(evidence.reads.load(Ordering::SeqCst), runtime_reads);
         assert_eq!(manager.current_version().as_deref(), Some("0.83.0"));
         assert_eq!(

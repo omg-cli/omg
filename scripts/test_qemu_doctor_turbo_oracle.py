@@ -2,7 +2,6 @@
 import contextlib
 import importlib.util
 import io
-import os
 from pathlib import Path
 import subprocess
 import tempfile

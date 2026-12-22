@@ -4,6 +4,7 @@
 #include <apt-pkg/install-progress.h>
 #include <apt-pkg/pkgsystem.h>
 #include <apt-pkg/version.h>
+#include <cstddef>
 #include <cstdint>
 #include <sstream>
 #include <string>
@@ -24,9 +25,12 @@ inline void handle_errors() {
 
 /// Handle the situation where a string is null and return a result to rust
 inline const char* handle_str(const char* str) {
-	if (!str || !strcmp(str, "")) { throw std::runtime_error("&str doesn't exist"); }
+	if (!str || *str == '\0') { throw std::runtime_error("&str doesn't exist"); }
 	return str;
 }
+
+/// Convert a nullable C string to a `rust::Str`, returning `""` on null.
+inline str safe_str(const char* value) { return value != nullptr ? str(value) : str(); }
 
 /// Check if a string exists and return a Result to rust
 inline String handle_string(std::string string) {
@@ -41,6 +45,9 @@ inline String handle_string(std::string string) {
 /// Compare two package version strings.
 inline i32 cmp_versions(str ver1, str ver2) {
 	if (!_system) { pkgInitSystem(*_config, _system); }
+	if (!_system || !_system->VS) {
+		throw std::runtime_error("APT packaging system version comparator is unavailable.");
+	}
 
 	// APT's numeric fragment loops can inspect the byte at the end pointer.
 	// Rust slices need not end at a NUL, so provide owned terminated copies.
@@ -61,6 +68,8 @@ inline String quote_string(str string, String bad) {
 
 /// Lock the APT lockfile.
 inline void apt_lock() {
+	if (!_system) { pkgInitSystem(*_config, _system); }
+	if (!_system) { throw std::runtime_error("APT packaging system is unavailable."); }
 	_system->Lock();
 	handle_errors();
 }
@@ -70,11 +79,14 @@ inline void apt_unlock() {
 	// This can only throw an error that says "Not Locked"
 	// By setting NoErrors true, this will return false instead
 	// This is largely irrelevant and will be a void function
+	if (!_system) { return; }
 	_system->UnLock(true);
 }
 
 /// Lock the Dpkg lockfile.
 inline void apt_lock_inner() {
+	if (!_system) { pkgInitSystem(*_config, _system); }
+	if (!_system) { throw std::runtime_error("APT packaging system is unavailable."); }
 	_system->LockInner();
 	handle_errors();
 }
@@ -82,8 +94,9 @@ inline void apt_lock_inner() {
 /// Unlock the Dpkg lockfile.
 inline void apt_unlock_inner() {
 	// UnlockInner can not throw an error and always returns true.
+	if (!_system) { return; }
 	_system->UnLockInner();
 }
 
 /// Check if the lockfile is locked.
-inline bool apt_is_locked() { return _system->IsLocked(); }
+inline bool apt_is_locked() { return _system != nullptr && _system->IsLocked(); }

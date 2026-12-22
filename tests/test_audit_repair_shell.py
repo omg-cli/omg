@@ -30,7 +30,7 @@ class AuditShellRepairs(unittest.TestCase):
                              "\n" + stubs + '\nbenchmark_install yay fixture')
 
     def test_bash_prompt_preserves_existing_interrupt_trap(self):
-        hook = (ROOT / "src/hooks/mod.rs").read_text().split('const BASH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
+        hook = (ROOT / "src/hooks/templates.rs").read_text().split('const BASH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
         code = re.search(r"^_omg_hook\(\) \{\n.*?^\}", hook, re.M | re.S).group()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "omg"
@@ -46,7 +46,7 @@ after=$(trap -p INT)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def zsh_trap_check(self, trap_setup, snapshot):
-        hook = (ROOT / "src/hooks/mod.rs").read_text().split('const ZSH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
+        hook = (ROOT / "src/hooks/templates.rs").read_text().split('const ZSH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
         code = re.search(r"^_omg_hook\(\) \{\n.*?^\}", hook, re.M | re.S).group()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "omg"
@@ -107,6 +107,145 @@ bc() { printf '1.25\\n'; }
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(rc.read_text(), original)
             self.assertNotIn("Removed OMG integration", result.stdout)
+
+    def test_verification_paths_require_a_distinct_run_directory(self):
+        helper = Path(".pi/skills/verify-omg/bin/verify-omg")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / helper
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / helper, script)
+            for run_id in (".", "..", "run.1"):
+                with self.subTest(run_id=run_id):
+                    result = subprocess.run(
+                        ["bash", str(script), "paths"], text=True, capture_output=True,
+                        env={**os.environ, "HOME": directory, "OMG_VERIFY_RUN_ID": run_id},
+                        timeout=10)
+                    self.assertEqual(result.returncode, 0 if run_id == "run.1" else 2)
+                    if run_id == "run.1":
+                        self.assertTrue((root / ".cache/omg-verification/run.1/data").is_dir())
+
+    def test_outdated_json_drive_validates_stdout_and_retains_diagnostics(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+set -eu
+assert_read_only_command() { :; }
+prepare_run() { :; }
+require_fresh_binary() { :; }
+sandbox_dir() { echo "$FIXTURE"; }
+evidence_dir() { echo "$FIXTURE"; }
+source_digest() { echo fixture; }
+host_pacman_db_fingerprint() { echo fixture; }
+run_omg() { echo diagnostic >&2; printf '%s' "$PAYLOAD"; return "$CLI_STATUS"; }
+""" + function(helper, "drive") + "\ndrive updates-json -- outdated --json"
+            for payload, cli_status, expected in [
+                ('[]', 0, 0),
+                ('[{"name":"foo","current_version":"1","new_version":"2"}]', 0, 0),
+                ('[{"name":"foo","new_version":2}]', 0, 1),
+                ('[{"name":"x","current_version":"1","new_version":"2","extra":NaN}]', 0, 1),
+                ('{}', 0, 1), ('[] []', 0, 1), ('malformed', 7, 7),
+            ]:
+                with self.subTest(payload=payload, cli_status=cli_status):
+                    result = self.run_bash(script, REPO_ROOT=str(ROOT), OMG_BIN="/bin/true",
+                                           SCRIPT_DIR=str((ROOT / helper).parent), FIXTURE=directory,
+                                           PAYLOAD=payload, CLI_STATUS=str(cli_status))
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertIn("diagnostic", result.stdout)
+                    self.assertIn(payload, result.stdout)
+
+    def test_drive_rejects_invalid_evidence_labels_before_creating_state(self):
+        helper = Path(".pi/skills/verify-omg/bin/verify-omg")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / helper
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / helper, script)
+            for label in ("", "nested/file", "bad\nlabel"):
+                result = subprocess.run(
+                    ["bash", str(script), "drive", label, "--", "status"], capture_output=True,
+                    env={**os.environ, "HOME": directory, "OMG_VERIFY_RUN_ID": "fixture"})
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse((root / ".cache").exists())
+
+    def test_named_recipes_use_the_existing_read_only_drive(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        for label, args in [("inspect-size", "size --tree glibc"),
+                            ("search-official", "search zsh --no-aur --limit 3"),
+                            ("updates-json", "outdated --json")]:
+            script = function(helper, "recipe") + '\ndrive() { printf "%s\\n" "$@"; }\nrecipe "$LABEL"'
+            result = self.run_bash(script, LABEL=label, SCRIPT_DIR=str((ROOT / helper).parent))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [label, "--", *args.split()])
+        script = function(helper, "recipe") + '\ndrive() { exit 99; }\nrecipe nonexistent'
+        self.assertEqual(self.run_bash(script, SCRIPT_DIR=str((ROOT / helper).parent)).returncode, 2)
+
+    def test_named_recipes_enable_their_output_checks(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        script = function(helper, "recipe") + """
+drive() { printf '%s' "$recipe_check"; }
+recipe "$LABEL"
+"""
+        for label in ("runtime-list-available", "runtime-list-installed", "search-detailed"):
+            with self.subTest(label=label):
+                result = self.run_bash(script, LABEL=label, SCRIPT_DIR=str((ROOT / helper).parent))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, label)
+
+    def test_repeated_drive_retains_each_transcript_within_the_same_second(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+set -eu
+assert_read_only_command() { :; }
+prepare_run() { :; }
+require_fresh_binary() { :; }
+sandbox_dir() { echo "$FIXTURE"; }
+evidence_dir() { echo "$FIXTURE"; }
+source_digest() { echo fixture; }
+host_pacman_db_fingerprint() { echo fixture; }
+date() { echo 20261204T000000Z; }
+run_omg() { echo "$OBSERVATION"; }
+""" + function(helper, "drive") + """
+OBSERVATION=first drive sample -- status
+OBSERVATION=second drive sample -- status
+"""
+            result = self.run_bash(script, REPO_ROOT=str(ROOT), OMG_BIN="/bin/true", FIXTURE=directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipts = [p.read_text() for p in Path(directory).glob("*-sample.txt")]
+            self.assertEqual(len(receipts), 2)
+            for observation in ("first", "second"):
+                self.assertEqual(sum(f"\n{observation}\n" in receipt for receipt in receipts), 1)
+
+    @unittest.skipUnless(os.name == "posix" and Path("/proc/self/uid_map").exists()
+                         and os.geteuid() == 0, "requires Linux root")
+    def test_verifier_refuses_host_root_before_executing_omg(self):
+        if Path("/proc/self/uid_map").read_text().split() != ["0", "0", "4294967295"]:
+            self.skipTest("already in a user namespace")
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        script = ('sandbox_dir() { echo /tmp; }\n' + function(helper, "require_isolated_state")
+                  + "\n" + function(helper, "run_omg") + "\nrun_omg status")
+        result = self.run_bash(script, OMG_BIN="/bin/echo")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("status", result.stdout)
+
+    def test_doctor_accepts_a_target_directory_with_spaces(self):
+        helper = ".pi/skills/verify-omg/bin/verify-omg"
+        with tempfile.TemporaryDirectory(prefix="omg verification ") as directory:
+            root = Path(directory)
+            binary = root / "omg"
+            binary.write_text('#!/bin/sh\ncase "$1" in\n--version) echo "omg 1.0.0";;\n'
+                              'doctor) echo "health check completed";;\n*) exit 1;;\nesac\n')
+            binary.chmod(0o755)
+            result = self.run_bash(
+                'set -eu\nprepare_run() { :; }\nrequire_fresh_binary() { :; }\n'
+                'expected_version() { echo 1.0.0; }\nsource_digest() { echo fixture; }\n'
+                'sandbox_dir() { echo "$FIXTURE"; }\nevidence_dir() { echo "$FIXTURE"; }\n'
+                + 'require_isolated_state() { :; }\n' + function(helper, "run_omg")
+                + "\n" + function(helper, "doctor") + "\ndoctor",
+                REPO_ROOT=str(ROOT), OMG_BIN=str(binary), FIXTURE=directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("health check completed", (root / "doctor.txt").read_text())
 
     def test_verify_rejects_newer_vendored_build_input(self):
         with tempfile.TemporaryDirectory() as directory:

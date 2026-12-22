@@ -1,22 +1,23 @@
 //! Pure Rust Pacman Database Parser
 //!
-//! Direct parsing of /var/lib/pacman/sync/*.db and /var/lib/pacman/local/
-//! without libalpm. Provides <1ms cached lookups via rkyv memory-mapping.
+//! Direct parsing of `/var/lib/pacman/sync/*.db` and `/var/lib/pacman/local/`
+//! without libalpm, backed by in-memory `RwLock` caches with `bitcode`
+//! on-disk snapshots validated against directory metadata epochs.
 
 mod db;
 
 pub(crate) use db::{
-    compile_package_patterns, get_potential_aur_package_records, parse_sync_db_package,
-    read_local_package, read_local_package_at,
+    NativeLocalDbHealth, check_native_local_db_health, compile_package_patterns,
+    get_potential_aur_package_records, parse_local_db, parse_sync_db_package, read_local_package,
+    read_local_package_at,
 };
 
 #[cfg(test)]
 pub(crate) use db::check_local_db_health;
-pub(crate) use db::{NativeLocalDbHealth, check_native_local_db_health};
-pub use db::{UnsatisfiedDependency, unsatisfied_local_dependencies};
 
 pub use db::{
     AlpmCatalogEpoch, CachedUpdate, LocalDbEpoch, LocalDbPackage, SyncDbEpoch, SyncDbPackage,
-    check_updates_cached, get_counts_fast, get_detailed_packages, get_explicit_count,
-    get_local_package, get_sync_package, invalidate_caches, list_local_cached,
+    UnsatisfiedDependency, check_updates_cached, get_counts_fast, get_detailed_packages,
+    get_explicit_count, get_local_package, get_sync_package, has_local_package, invalidate_caches,
+    list_local_cached,
 };

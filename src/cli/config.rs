@@ -7,7 +7,6 @@ use dialoguer::Confirm;
 
 use crate::cli::style;
 use crate::config::Settings;
-use crate::core::paths;
 
 /// Get a configuration value
 pub fn get(key: &str) -> Result<()> {
@@ -55,7 +54,6 @@ pub fn set(key: &str, value: &str) -> Result<()> {
         }
         "aur.build_concurrency" => {
             let concurrency: usize = value.parse().context("Invalid number")?;
-            // Security: same rule as Settings::load enforces on the file.
             crate::config::validate_build_concurrency(concurrency)?;
             settings.aur.build_concurrency = concurrency;
         }
@@ -87,7 +85,16 @@ pub fn set(key: &str, value: &str) -> Result<()> {
     }
 
     settings.save()?;
-    println!("{} Set {} = {}", style::success("✓"), key, value);
+    if key == "telemetry.enabled" && !settings.telemetry_enabled {
+        crate::core::telemetry::purge_persisted_queue()
+            .context("Failed to purge queued telemetry after disabling telemetry")?;
+    }
+    println!(
+        "{} Set {} = {}",
+        style::success("✓"),
+        key,
+        style::sanitize_terminal_text(value)
+    );
     Ok(())
 }
 
@@ -103,14 +110,18 @@ pub fn list() -> Result<()> {
     println!(
         "    {} = {}",
         style::info("data_dir"),
-        settings.data_dir.display()
+        style::sanitize_terminal_text(&settings.data_dir.display().to_string())
     );
     println!(
         "    {} = {}",
         style::info("socket"),
-        settings.socket_path.display()
+        style::sanitize_terminal_text(&settings.socket_path.display().to_string())
     );
-    println!("    {} = {}", style::info("config_file"), config_path());
+    println!(
+        "    {} = {}",
+        style::info("config_file"),
+        style::sanitize_terminal_text(&Settings::config_path()?.display().to_string())
+    );
 
     // General settings
     println!();
@@ -151,7 +162,11 @@ pub fn list() -> Result<()> {
     println!(
         "    {} = {}",
         style::info("aur.makeflags"),
-        settings.aur.makeflags.as_deref().unwrap_or("(not set)")
+        settings
+            .aur
+            .makeflags
+            .as_deref()
+            .map_or_else(|| "(not set)".to_string(), style::sanitize_terminal_text)
     );
 
     println!();
@@ -163,35 +178,33 @@ pub fn validate() -> Result<()> {
     println!("{} Validating configuration...", style::info("→"));
     println!();
 
-    let config_file = config_path();
+    let config_file = Settings::config_path()?;
     let mut issues = 0;
 
-    // Check if config file exists
-    if !std::path::Path::new(&config_file)
-        .try_exists()
-        .context("Failed to inspect configuration file")?
-    {
+    let safe_config_file = style::sanitize_terminal_text(&config_file.display().to_string());
+    // Use the same bounded, no-follow reader as Settings::load() so dangling
+    // symlinks, non-regular files, and oversized configs are rejected rather
+    // than misclassified as missing.
+    let Some(content) =
+        Settings::read_config_file(&config_file).context("Configuration validation failed")?
+    else {
         println!(
             "  {} No config file found (using defaults)",
             style::dim("•")
         );
-        println!("    Path: {config_file}");
+        println!("    Path: {safe_config_file}");
         println!();
         println!(
             "{} Configuration is valid (using defaults)",
             style::success("✓")
         );
         return Ok(());
-    }
+    };
 
     println!(
-        "  {} Found config file: {}",
+        "  {} Found config file: {safe_config_file}",
         style::success("✓"),
-        config_file
     );
-
-    // Try to parse the config
-    let content = std::fs::read_to_string(&config_file)?;
 
     // Check TOML syntax
     match toml::from_str::<toml::Value>(&content) {
@@ -199,7 +212,11 @@ pub fn validate() -> Result<()> {
             println!("  {} TOML syntax is valid", style::success("✓"));
         }
         Err(e) => {
-            println!("  {} TOML syntax error: {}", style::error("✗"), e);
+            println!(
+                "  {} TOML syntax error: {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&e.to_string())
+            );
             issues += 1;
         }
     }
@@ -228,9 +245,9 @@ pub fn validate() -> Result<()> {
         }
         Err(e) => {
             println!(
-                "  {} Failed to load configuration: {:#}",
+                "  {} Failed to load configuration: {}",
                 style::error("✗"),
-                e
+                style::sanitize_terminal_text(&format!("{e:#}"))
             );
             return Err(e).context("Configuration validation failed");
         }
@@ -250,7 +267,7 @@ pub fn validate() -> Result<()> {
                 "  {} Config file has loose permissions ({perm_str})",
                 style::warning("⚠")
             );
-            println!("    Consider running: chmod 600 {config_file}");
+            println!("    Consider running: chmod 600 {safe_config_file}");
             issues += 1;
         } else {
             println!("  {} File permissions are secure", style::success("✓"));
@@ -270,15 +287,13 @@ pub fn validate() -> Result<()> {
 
 /// Reset configuration to defaults
 pub fn reset(yes: bool) -> Result<()> {
-    let config_file = config_path();
-
-    if !std::path::Path::new(&config_file)
-        .try_exists()
-        .context("Failed to inspect configuration file")?
-    {
+    let config_file = Settings::config_path()?;
+    let Some(original) =
+        Settings::read_config_file(&config_file).context("Failed to inspect configuration file")?
+    else {
         println!("{} No config file exists", style::dim("•"));
         return Ok(());
-    }
+    };
 
     if !yes {
         let confirm = Confirm::new()
@@ -293,18 +308,26 @@ pub fn reset(yes: bool) -> Result<()> {
     }
 
     let _write_lock = Settings::write_lock()?;
-    let backup_path = format!("{config_file}.backup");
+    reset_if_unchanged(&config_file, &original)
+}
+
+fn reset_if_unchanged(config_file: &std::path::Path, original: &str) -> Result<()> {
+    if Settings::read_config_file(config_file)?.as_deref() != Some(original) {
+        anyhow::bail!("Configuration changed during reset. Review the file and retry.");
+    }
+    let backup_path = config_file.with_extension("toml.backup");
     // Replace the backup entry atomically; copying into an existing symlink or
     // hard link would overwrite an unrelated file. Backups remain owner-only.
-    crate::core::safe_ops::atomic_write_file_sync_private(
-        &backup_path,
-        std::fs::read(&config_file).context("Failed to read configuration for backup")?,
-    )
-    .context("Failed to back up configuration")?;
-    println!("  {} Created backup at {backup_path}", style::dim("•"));
+    crate::core::safe_ops::atomic_write_file_sync_private(&backup_path, original)
+        .context("Failed to back up configuration")?;
+    println!(
+        "  {} Created backup at {}",
+        style::dim("•"),
+        style::sanitize_terminal_text(&backup_path.display().to_string())
+    );
 
     crate::core::safe_ops::atomic_write_file_sync_private(
-        &config_file,
+        config_file,
         toml::to_string_pretty(&Settings::default())?,
     )
     .context("Failed to reset configuration")?;
@@ -315,16 +338,8 @@ pub fn reset(yes: bool) -> Result<()> {
 
 /// Show configuration file path
 pub fn path() -> Result<()> {
-    println!("{}", config_path());
+    println!("{}", Settings::config_path()?.display());
     Ok(())
-}
-
-/// Get the configuration file path
-fn config_path() -> String {
-    paths::config_dir()
-        .join("config.toml")
-        .display()
-        .to_string()
 }
 
 /// Validate a configuration key
@@ -346,5 +361,21 @@ fn validate_value(value: &str) -> Result<()> {
     if value.len() > 1024 {
         anyhow::bail!("Configuration value too long");
     }
+    Ok(())
+}
+
+#[test]
+fn reset_preserves_intervening_edits_and_previous_backup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let backup = dir.path().join("config.toml.backup");
+    std::fs::write(&config, "edited")?;
+    std::fs::write(&backup, "previous")?;
+    assert!(reset_if_unchanged(&config, "original").is_err());
+    assert_eq!(std::fs::read_to_string(&config)?, "edited");
+    std::fs::remove_file(&config)?;
+    assert!(reset_if_unchanged(&config, "original").is_err());
+    assert!(!config.exists());
+    assert_eq!(std::fs::read_to_string(backup)?, "previous");
     Ok(())
 }

@@ -10,11 +10,13 @@ Checks:
 6. Value enum options (e.g. stack, severity, frameworks)
 7. All inline and block `omg ...` command invocations against src/cli/args.rs
 """
+import importlib.util
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
-import importlib.util
+from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -24,39 +26,12 @@ SPEC = importlib.util.spec_from_file_location(
 ALIGNMENT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ALIGNMENT)
 
-ROOT_CONFIG_KEYS = frozenset({"telemetry_enabled", "aur"})
-AUR_CONFIG_KEYS = frozenset([
-    "security_profile",
-    "build_method",
-    "build_concurrency",
-    "review_pkgbuild",
-    "secure_makepkg",
-    "allow_unsafe_builds",
-    "allow_network",
-    "use_metadata_archive",
-    "metadata_cache_ttl_secs",
-    "makeflags",
-    "pkgdest",
-    "srcdest",
-    "cache_builds",
-    "enable_ccache",
-    "ccache_dir",
-    "enable_sccache",
-    "sccache_dir",
-])
-MAX_BUILD_CONCURRENCY = 8
-
-def get_md_files(repo):
-    files = list((repo / "docs").rglob("*.md")) + [
-        repo / f for f in [
-            "README.md", "CONTRIBUTING.md", "SECURITY.md", "TODO.md",
-            "FEDORA-ENGINE.md", "GATE-TEST.md", "WAVE12-BLOCKERS.md"
-        ] if (repo / f).exists()
-    ]
+def get_md_files(repo, *, include_plans=False):
+    files = [*(repo / "docs").rglob("*.md"), *ALIGNMENT.checkout_guides(repo)]
     # Filter out superpowers and internal review / changelog
     return [
         p for p in files
-        if not any(part in p.parts for part in ("superpowers", ".superpowers"))
+        if (include_plans or not any(part in p.relative_to(repo).parts for part in ("superpowers", ".superpowers")))
         and p.name not in ("changelog.md",)
     ]
 
@@ -72,54 +47,105 @@ def read_documents(repo, paths, findings):
         yield path, content
 
 
+def check_script_examples(repo):
+    guide = repo / "scripts" / "README.md"
+    findings = []
+    executable = None
+    if (repo / ".git").exists():
+        listing = subprocess.run(["git", "ls-files", "--stage", "-z", "--", "scripts"],
+                                 cwd=repo, capture_output=True, check=False)
+        if listing.returncode:
+            return ["scripts/README.md: cannot read Git executable modes"]
+        executable = {os.fsdecode(entry.split(b"\t", 1)[1]) for entry in listing.stdout.split(b"\0")
+                      if entry.startswith(b"100755 ") and b" 0\t" in entry}
+    command = re.compile(r"(?:^\s*|`)(?:[A-Za-z_][A-Za-z0-9_]*=[^\s`]+\s+)*\./(scripts/[\w./-]+\.sh)\b")
+    for _, content in read_documents(repo, [guide], findings):
+        for lineno, line in enumerate(content.splitlines(), 1):
+            for name in command.findall(line):
+                path = repo / name
+                can_run = name in executable if executable is not None else os.access(path, os.X_OK)
+                if not path.is_file() or not can_run:
+                    findings.append(f"scripts/README.md:{lineno}: direct invocation requires executable {name}")
+    return findings
+
+
+def outside_fences(content):
+    fence = ""
+    for lineno, line in enumerate(content.splitlines(), 1):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+        else:
+            yield lineno, line
+
+
+def markdown_headings(lines):
+    headings = set()
+    next_suffix = {}
+    for _, line in lines:
+        match = re.match(r"^ {0,3}#{1,6}[ \t]+(.+)$", line)
+        if match:
+            text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", match[1].strip())
+            slug = re.sub(r"[^\w\s-]", "", text.lower())
+            base = re.sub(r"[\s_]+", "-", slug).strip("-")
+            anchor = base
+            if anchor in headings:
+                suffix = next_suffix.get(base, 1)
+                while f"{base}-{suffix}" in headings:
+                    suffix += 1
+                anchor = f"{base}-{suffix}"
+                next_suffix[base] = suffix + 1
+            headings.add(anchor)
+    return headings
+
+
 def check_broken_links(repo):
     broken = []
-    documents = list(read_documents(repo, get_md_files(repo), broken))
+    pages = set(get_md_files(repo, include_plans=True))
+    for pattern in ("*.md", "scripts/README.md", "examples/README.md", "tests/**/README.md",
+                    "services/*/*.md", "services/*/patches/*.md"):
+        pages.update(repo.glob(pattern))
+    documents = [(path, list(outside_fences(content)))
+                 for path, content in read_documents(repo, sorted(pages), broken)]
 
-    file_headings = {}
-    for path, content in documents:
-        headings = set()
-        for line in content.splitlines():
-            m = re.match(r"^#+\s+(.+)$", line)
-            if m:
-                text = m.group(1).strip()
-                text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
-                slug = text.lower()
-                slug = re.sub(r"[^\w\s-]", "", slug)
-                slug = re.sub(r"[\s_]+", "-", slug).strip("-")
-                headings.add(slug)
-        file_headings[path.resolve()] = headings
+    file_headings = {path.resolve(): markdown_headings(lines) for path, lines in documents}
+    link_regex = re.compile(r'\[[^\]]+\]\((?:<([^>]+)>|([^)]+))\)')
 
-    link_regex = re.compile(r'\[([^\]]+)\]\(([^)]+)\)')
-
-    for path, content in documents:
+    for path, lines in documents:
         rel = path.relative_to(repo).as_posix()
-        for lineno, line in enumerate(content.splitlines(), 1):
+        for lineno, line in lines:
             for match in link_regex.finditer(line):
-                target = match.group(2).strip()
+                target = (match[1] or match[2]).strip()
                 if target.startswith(("http://", "https://", "mailto:")):
                     continue
                 if target.startswith("#"):
-                    anchor = target[1:].split("?")[0]
+                    anchor = unquote(target[1:])
                     if anchor and anchor not in file_headings.get(path.resolve(), set()):
                         broken.append(f"{rel}:{lineno}: broken local anchor #{anchor}")
                     continue
                 
                 parts = target.split("#", 1)
-                file_part = parts[0].split("?")[0]
-                anchor_part = parts[1] if len(parts) > 1 else None
+                file_part = unquote(parts[0].split("?")[0])
+                anchor_part = unquote(parts[1]) if len(parts) > 1 else None
                 
                 if not file_part:
+                    continue
+                if "\x00" in file_part:
+                    broken.append(f"{rel}:{lineno}: invalid null byte in file link '{target}'")
                     continue
 
                 target_path = (path.parent / file_part).resolve()
                 if not target_path.exists():
-                    # Check if it's a known placeholder in template
-                    if "documentation-style.md" in rel and "related.md" in target:
-                        continue
                     broken.append(f"{rel}:{lineno}: broken file link '{target}' -> {target_path}")
-                elif anchor_part and target_path in file_headings:
-                    if anchor_part not in file_headings[target_path]:
+                elif anchor_part:
+                    if (target_path not in file_headings and target_path.suffix.lower() == ".md"
+                            and target_path.is_relative_to(repo.resolve()) and target_path.is_file()):
+                        for _, content in read_documents(repo.resolve(), [target_path], broken):
+                            file_headings[target_path] = markdown_headings(outside_fences(content))
+                    if target_path in file_headings and anchor_part not in file_headings[target_path]:
                         broken.append(f"{rel}:{lineno}: anchor #{anchor_part} not found in {file_part}")
                         
     return broken
@@ -148,25 +174,50 @@ def check_forbidden_patterns(repo):
 
 def check_config_keys(repo):
     findings = []
-    # Check config keys in docs/ and examples/
-    files_to_check = get_md_files(repo) + [repo / "examples" / "config.toml"]
+    settings_path = repo / "src/config/settings.rs"
+    try:
+        source = settings_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        return [f"src/config/settings.rs: cannot read: {error}"]
+    fields = re.search(r"^pub struct AurBuildSettings\s*\{(.*?)^\}", source, re.MULTILINE | re.DOTALL)
+    limit = re.search(r"^pub\(crate\) const MAX_BUILD_CONCURRENCY: usize = ([0-9_]+);", source, re.MULTILINE)
+    if not fields or not limit:
+        return ["src/config/settings.rs: cannot identify AUR settings or concurrency limit"]
+    if re.search(r"^\s*#\[serde", fields[1], re.MULTILINE):
+        return ["src/config/settings.rs: review AUR field serialization for the documentation audit"]
+    aur_keys = set(re.findall(r"^\s*pub (\w+):", fields[1], re.MULTILINE))
+    max_concurrency = int(limit[1])
+    example = repo / "examples" / "config.toml"
+    files_to_check = get_md_files(repo) + [example]
     for path, content in read_documents(repo, files_to_check, findings):
         rel = path.relative_to(repo).as_posix()
         
-        # Check for build_concurrency > 8
+        active_table = comment_table = ""
         for lineno, line in enumerate(content.splitlines(), 1):
-            m = re.search(r'build_concurrency\s*=\s*(\d+)', line)
+            if path == example:
+                commented = line.lstrip().startswith("#")
+                entry = line.lstrip().removeprefix("#").strip()
+                table = re.fullmatch(r"\[([\w.-]+)\](?:\s*#.*)?", entry)
+                if table:
+                    comment_table = table[1]
+                    if not commented:
+                        active_table = table[1]
+                elif (comment_table if commented else active_table) == "aur":
+                    key = re.match(r"([\w-]+)\s*=", entry)
+                    if key and key[1] not in aur_keys:
+                        findings.append(f"{rel}:{lineno}: unknown configuration key aur.{key[1]}")
+            m = re.search(r'\bbuild_concurrency\s*=\s*([+-]?\d+(?:_\d+)*)\b', line)
             if m:
                 val = int(m.group(1))
-                if val > MAX_BUILD_CONCURRENCY:
-                    findings.append(f"{rel}:{lineno}: aur.build_concurrency = {val} exceeds MAX_BUILD_CONCURRENCY ({MAX_BUILD_CONCURRENCY})")
+                if not 1 <= val <= max_concurrency:
+                    findings.append(f"{rel}:{lineno}: aur.build_concurrency = {val} outside 1..{max_concurrency}")
             
             # Check aur.<key>
             for m in re.finditer(r'(?:`aur\.([a-z_]+)`|\baur\.([a-z_]+)\b(?!\.(?:md|rs|org|archlinux)))', line):
                 key = m.group(1) or m.group(2)
                 if key in ('md', 'rs', 'archlinux'):
                     continue
-                if key not in AUR_CONFIG_KEYS:
+                if key not in aur_keys:
                     findings.append(f"{rel}:{lineno}: unknown configuration key aur.{key}")
 
     return findings
@@ -260,6 +311,7 @@ def main():
     print("AUDIT 4: Command References (inline and code blocks)")
     print("=" * 60)
     cmd_issues = check_all_command_references(REPO_ROOT)
+    cmd_issues.extend(check_script_examples(REPO_ROOT))
     print(f"Command reference issues: {len(cmd_issues)}")
     for c in cmd_issues:
         print(" ", c)

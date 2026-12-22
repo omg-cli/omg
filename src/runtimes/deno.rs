@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::common::{
-    GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version, begin_download,
+    GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version_with_lease, begin_download,
     begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
     normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
     require_regular_file, validate_download_filename, version_cmp,
@@ -18,19 +18,19 @@ use crate::{cli::style, core::http::download_client};
 
 const DENO_API_URL: &str = "https://api.github.com/repos/denoland/deno/releases";
 
-/// Bounded listing window: one page of the 30 newest releases is far more
-/// than any `latest` or partial-version resolution needs.
+/// Bounded listing window: one page of the 30 newest releases for the recent list.
 const DENO_LIST_PER_PAGE: u32 = 30;
 const DENO_LIST_MAX_PAGES: u32 = 1;
 
 /// Upper bound for the official checksum sidecar text asset.
-const MAX_CHECKSUM_SIDECAR_BYTES: u64 = 64 * 1024;
+const MAX_CHECKSUM_SIDECAR_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone)]
-pub(crate) struct DenoVersion {
-    pub(crate) version: String,
-    pub(crate) prerelease: bool,
-}
+pub(crate) type DenoVersion = super::common::ReleaseVersion;
+
+use super::common::{
+    pick_latest_stable_release as pick_latest_stable,
+    stable_release_names as available_version_names,
+};
 
 pub(crate) struct DenoManager {
     security: super::security::RuntimeSecurity,
@@ -109,13 +109,14 @@ impl DenoManager {
             version
         );
         let release = self.release_metadata(&version).await?;
+        anyhow::ensure!(
+            release.tag_name == format!("v{version}"),
+            "Deno release metadata does not match the requested version"
+        );
         let zip_asset = select_deno_asset(&release.assets, &filename)?;
         validate_download_filename(&zip_asset.name)?;
-        let url = zip_asset
-            .browser_download_url
-            .clone()
-            .context("Deno vendor ZIP has no browser download URL")?;
-        let checksum = self.checksum_for_asset(&release, &filename).await?;
+        let url = deno_asset_url(zip_asset, &release.tag_name)?;
+        let checksum = Self::checksum_for_asset(&release, &filename).await?;
 
         println!(
             "{} Downloading Deno v{}...",
@@ -124,11 +125,10 @@ impl DenoManager {
         );
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(&filename);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(self.client, url, &download_path, &checksum).await?;
 
         println!("{} Extracting...", style::informative("→"));
-        self.publish_download(&download_path, &url, &version)
-            .await?;
+        self.publish_download(&download_path, url, &version).await?;
 
         print_installed("Deno", &version);
         self.use_version(&version)?;
@@ -176,7 +176,7 @@ impl DenoManager {
     /// Resolve the SHA-256 checksum for the vendor ZIP: prefer the GitHub
     /// asset digest, falling back (bounded) to the official
     /// `{filename}.sha256sum` asset for older releases without digests.
-    async fn checksum_for_asset(&self, release: &GithubRelease, filename: &str) -> Result<String> {
+    async fn checksum_for_asset(release: &GithubRelease, filename: &str) -> Result<String> {
         let asset = select_deno_asset(&release.assets, filename)?;
         if let Some(digest) = asset.digest.as_deref() {
             return parse_sha256_digest(digest, "GitHub Deno release");
@@ -184,11 +184,8 @@ impl DenoManager {
 
         let sidecar = select_deno_asset(&release.assets, &format!("{filename}.sha256sum"))
             .context("Deno release has neither an asset digest nor a checksum sidecar")?;
-        let url = sidecar
-            .browser_download_url
-            .as_deref()
-            .context("Deno checksum sidecar has no browser download URL")?;
-        fetch_checksum_sidecar(self.client, url, filename).await
+        let url = deno_asset_url(sidecar, &release.tag_name)?;
+        fetch_checksum_sidecar(url, filename).await
     }
 
     /// Resolve a partial version request (`2`, `2.9`) to the newest matching
@@ -202,11 +199,10 @@ impl DenoManager {
         if !crate::runtimes::common::is_partial_version(version) {
             return Ok(version.to_owned());
         }
-        let available = self.list_available().await?;
-        Ok(crate::runtimes::resolve_version_request(
-            &available_version_names(&available),
-            version,
-        ))
+        let releases = fetch_github_releases(self.client, DENO_API_URL, 30, 10, |_| false).await?;
+        let available = parse_deno_versions(releases);
+        super::common::resolve_partial_version(&available_version_names(&available), version)
+            .with_context(|| format!("No matching stable Deno release found for {version}"))
     }
 
     pub fn use_version(&self, version: &str) -> Result<()> {
@@ -215,14 +211,16 @@ impl DenoManager {
         // then exposes the whole `<version>/bin` directory through the
         // current link, so sibling tools pass through without shims.
         crate::core::security::validate_runtime_version(&version)?;
-        super::common::require_regular_file(&self.versions_dir.join(&version).join("bin/deno"))?;
+        let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        let version_dir = self.versions_dir.join(&version);
+        super::common::require_regular_file(&version_dir.join("bin/deno"))?;
         let admission = self.security.installed(
             "deno",
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
-        activate_version(&self.versions_dir, &version, Path::new("bin/deno"))?;
+        admission.verify(&version_dir)?;
+        activate_version_with_lease(&self.versions_dir, &version, Path::new("bin/deno"), &lease)?;
         print_using("Deno", &version, &self.versions_dir.join("current/bin"));
         Ok(())
     }
@@ -233,7 +231,6 @@ impl DenoManager {
     }
 }
 
-// Generate common runtime manager methods (list_installed, current_version)
 crate::runtimes::common::impl_runtime_common!(DenoManager);
 
 /// Map a host OS/architecture pair to an official Deno release triple.
@@ -262,11 +259,7 @@ fn deno_target() -> Result<&'static str> {
 ///
 /// The sidecar is a `sha256sum`-style manifest (`<hex>  <filename>`); only
 /// the line naming the vendor ZIP may contribute a digest.
-async fn fetch_checksum_sidecar(
-    _client: &reqwest::Client,
-    url: &str,
-    filename: &str,
-) -> Result<String> {
+async fn fetch_checksum_sidecar(url: &str, filename: &str) -> Result<String> {
     let source = crate::core::http::redact_url(url);
     let response = crate::core::http::fetch_public_download_with_timeout(
         url,
@@ -279,40 +272,39 @@ async fn fetch_checksum_sidecar(
     .map_err(reqwest::Error::without_url)
     .with_context(|| format!("Deno checksum sidecar request failed: {source}"))?;
 
-    let length = response.content_length().unwrap_or(0);
-    anyhow::ensure!(
-        length <= MAX_CHECKSUM_SIDECAR_BYTES,
-        "Deno checksum sidecar declares {length} bytes, exceeding the \
-         {MAX_CHECKSUM_SIDECAR_BYTES}-byte limit"
-    );
-
-    use futures::StreamExt as _;
-
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.with_context(|| format!("Failed to read Deno checksum sidecar: {source}"))?;
-        let next_len = body
-            .len()
-            .checked_add(chunk.len())
-            .context("Deno checksum sidecar size overflow")?;
-        anyhow::ensure!(
-            u64::try_from(next_len).context("Deno checksum sidecar length is unsupported")?
-                <= MAX_CHECKSUM_SIDECAR_BYTES,
-            "Deno checksum sidecar exceeds the {MAX_CHECKSUM_SIDECAR_BYTES}-byte limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
+    let body =
+        crate::core::http::bounded_metadata_body_with_limit(response, MAX_CHECKSUM_SIDECAR_BYTES)
+            .await
+            .map_err(|error| match error.downcast::<reqwest::Error>() {
+                Ok(reqwest_error) => anyhow::Error::new(reqwest_error.without_url()),
+                Err(other) => other,
+            })
+            .with_context(|| format!("Failed to read Deno checksum sidecar: {source}"))?;
     let text = std::str::from_utf8(&body)
         .with_context(|| format!("Deno checksum sidecar is not UTF-8: {source}"))?;
-    let digest_line = text
-        .lines()
-        .find(|line| line.split_whitespace().nth(1) == Some(filename))
-        .ok_or_else(|| {
-            anyhow::anyhow!("Checksum not found for {filename} in the official sidecar")
-        })?;
-    parse_sha256_digest(digest_line, &source)
+    let mut matches = text.lines().filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let name = parts.next()?;
+        (name == filename && parts.next().is_none()).then_some(digest)
+    });
+    let digest = matches.next().ok_or_else(|| {
+        anyhow::anyhow!("Checksum not found for {filename} in the official sidecar")
+    })?;
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "Duplicate checksum entries found for {filename} in the official sidecar"
+    );
+    parse_sha256_digest(digest, &source)
+}
+
+fn deno_asset_url<'a>(asset: &'a GithubAsset, tag: &str) -> Result<&'a str> {
+    let url = asset
+        .browser_download_url
+        .as_deref()
+        .context("Deno asset has no browser download URL")?;
+    super::common::ensure_github_asset_url(url, "denoland/deno", tag, &asset.name)?;
+    Ok(url)
 }
 
 /// Select one release asset by exact vendor filename.
@@ -336,35 +328,17 @@ fn parse_deno_versions(releases: Vec<GithubRelease>) -> Vec<DenoVersion> {
         .into_iter()
         .filter_map(|release| {
             let version = normalize_version(&release.tag_name);
-            semver::Version::parse(&version)
-                .is_ok()
-                .then_some(DenoVersion {
-                    version,
-                    prerelease: release.prerelease,
-                })
+            let parsed = semver::Version::parse(&version).ok()?;
+            Some(DenoVersion {
+                version,
+                prerelease: release.prerelease || !parsed.pre.is_empty(),
+            })
         })
         .collect();
     // The GitHub API orders rows by creation date, not by version; sort so
     // "latest" and listing output are deterministic.
     versions.sort_by(|a, b| version_cmp(&b.version, &a.version));
     versions
-}
-
-/// Pick the newest non-prerelease version, so `latest` never pins an RC.
-fn pick_latest_stable(versions: Vec<DenoVersion>) -> Option<String> {
-    versions
-        .into_iter()
-        .find(|version| !version.prerelease)
-        .map(|version| version.version)
-}
-
-/// Flatten Deno releases into stable version numbers for partial resolution.
-fn available_version_names(versions: &[DenoVersion]) -> Vec<String> {
-    versions
-        .iter()
-        .filter(|version| !version.prerelease)
-        .map(|version| version.version.clone())
-        .collect()
 }
 
 #[cfg(test)]
@@ -453,7 +427,6 @@ mod tests {
     #[tokio::test]
     async fn checksum_sidecar_rejects_plain_http_before_request() {
         let error = fetch_checksum_sidecar(
-            download_client(),
             "http://192.0.2.1/checksums.sha256sum?token=sidecar_query_secret#sidecar_fragment_secret",
             "deno.zip",
         )
@@ -582,6 +555,18 @@ mod tests {
             ("utf8", "200 OK", vec![255], 1),
             ("body", "200 OK", b"partial".to_vec(), 100),
             (
+                "oversized",
+                "200 OK",
+                vec![b'a'; MAX_CHECKSUM_SIDECAR_BYTES + 1],
+                MAX_CHECKSUM_SIDECAR_BYTES + 1,
+            ),
+            (
+                "missing",
+                "200 OK",
+                format!("{valid_digest}  other.zip\n").into_bytes(),
+                76,
+            ),
+            (
                 "valid",
                 "200 OK",
                 format!("{valid_digest}  deno.zip\n").into_bytes(),
@@ -608,10 +593,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (server, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(
-                    server,
-                    fetch_checksum_sidecar(download_client(), &url, "deno.zip")
-                )
+                tokio::join!(server, fetch_checksum_sidecar(&url, "deno.zip"))
             })
             .await?;
             server?;
@@ -718,6 +700,7 @@ mod tests {
     #[test]
     fn latest_alias_never_picks_a_prerelease() {
         let versions = parse_deno_versions(vec![
+            release("v2.3.0-beta.1", false),
             release("v2.2.0-rc.1", true),
             release("v2.1.4", false),
             release("v2.1.0", false),
@@ -754,6 +737,32 @@ mod tests {
             crate::runtimes::common::resolve_partial_version(&names, "3"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_requested_version_fetches_github_releases_for_partial_requests() -> Result<()>
+    {
+        let body = serde_json::to_vec(&serde_json::json!([
+            {"tag_name": "v2.2.0-rc.1", "prerelease": true, "assets": []},
+            {"tag_name": "v2.1.7", "prerelease": false, "assets": []},
+            {"tag_name": "v2.1.4", "prerelease": false, "assets": []}
+        ]))?;
+        let path = "/repos/denoland/deno/releases?per_page=30&page=1";
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(path.into(), body.clone()), (path.into(), body)],
+        )
+        .await?;
+        let versions = tempfile::tempdir()?;
+        let manager = DenoManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            versions_dir: versions.path().to_path_buf(),
+            client: Box::leak(Box::new(fixture.client(true)?)),
+        };
+        assert_eq!(manager.resolve_requested_version("2.1").await?, "2.1.7");
+        assert!(manager.resolve_requested_version("9.9").await.is_err());
+        assert_eq!(fixture.finish().await?.len(), 2);
+        Ok(())
     }
 
     #[test]
@@ -806,6 +815,20 @@ mod tests {
         assert_eq!(deno_triple("freebsd", "x86_64"), None);
         assert_eq!(deno_triple("linux", "riscv64"), None);
         assert_eq!(deno_triple("", ""), None);
+    }
+
+    #[test]
+    fn deno_assets_must_belong_to_the_reviewed_release() {
+        for name in ["deno.zip", "deno.zip.sha256sum"] {
+            let mut file = asset(name);
+            file.browser_download_url = Some(format!(
+                "https://github.com/denoland/deno/releases/download/v2.3.4/{name}"
+            ));
+            assert!(deno_asset_url(&file, "v2.3.4").is_ok());
+            assert!(deno_asset_url(&file, "v2.3.5").is_err());
+            file.browser_download_url = Some(format!("https://example.org/{name}"));
+            assert!(deno_asset_url(&file, "v2.3.4").is_err());
+        }
     }
 
     #[test]
@@ -969,7 +992,23 @@ mod tests {
         std::os::unix::fs::symlink("1.0.0", fixture.versions.join("current"))
             .expect("restore prior selection");
         fixture.corrupt_identity("2.3.4");
-        assert!(manager.use_version("2.3.4").is_err());
+        let lease = super::super::common::try_lock_runtime_use(&fixture.versions)
+            .expect("hold the selected runtime in use");
+        let busy = manager
+            .install("2.3.4")
+            .await
+            .expect_err("active use must block review");
+        assert!(busy.to_string().contains("active use"), "{busy:#}");
+        fixture.assert_previous();
+        drop(lease);
+        let error = manager
+            .install("2.3.4")
+            .await
+            .expect_err("reject invalid installed identity");
+        assert!(
+            format!("{error:#}").contains("Invalid runtime publisher identity"),
+            "{error:#}"
+        );
         fixture.assert_previous();
     }
 }

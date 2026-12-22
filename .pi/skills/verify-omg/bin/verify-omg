@@ -7,6 +7,7 @@ TARGET_DIR=${CARGO_TARGET_DIR:-"$HOME/.cache/build-targets/omg-verification"}
 OMG_BIN="$TARGET_DIR/debug/omg"
 SANDBOX_BASE="$HOME/.cache/omg-verification"
 EVIDENCE_BASE="$REPO_ROOT/.pi/verification-evidence/omg"
+recipe_check=''
 
 usage() {
   cat <<'USAGE'
@@ -14,11 +15,15 @@ Usage:
   verify-omg build
   OMG_VERIFY_RUN_ID=<id> verify-omg doctor
   OMG_VERIFY_RUN_ID=<id> verify-omg drive <feature-id> -- <omg args...>
+  verify-omg recipe                         List verification commands
+  OMG_VERIFY_RUN_ID=<id> verify-omg recipe <feature-id>
   OMG_VERIFY_RUN_ID=<id> verify-omg paths
   OMG_VERIFY_RUN_ID=<id> verify-omg cleanup
 
 Only read-only OMG commands are accepted by `drive`. Evidence is retained under
 .pi/verification-evidence/omg/<id>; cleanup removes only disposable run state.
+Drive as your normal user. Namespace-root verification needs private disposable
+mounts at /var/lib and /var/cache. Confirm those mounts belong to the run.
 USAGE
 }
 
@@ -27,8 +32,8 @@ require_run_id() {
     echo "error: set OMG_VERIFY_RUN_ID to a unique value" >&2
     exit 2
   fi
-  if [[ ! $OMG_VERIFY_RUN_ID =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "error: OMG_VERIFY_RUN_ID may contain only letters, digits, '.', '_' and '-'" >&2
+  if [[ ! $OMG_VERIFY_RUN_ID =~ ^[A-Za-z0-9._-]+$ || $OMG_VERIFY_RUN_ID == "." || $OMG_VERIFY_RUN_ID == ".." ]]; then
+    echo "error: choose a run directory name using letters, digits, '.', '_' or '-'" >&2
     exit 2
   fi
 }
@@ -84,7 +89,19 @@ prepare_run() {
   mkdir -p "$sandbox/data" "$sandbox/cache" "$sandbox/config" "$evidence"
 }
 
+require_isolated_state() {
+  if (( EUID != 0 )); then return; fi
+  if [[ ! -r /proc/self/uid_map ]] ||
+     ! awk 'NF == 3 && $1 == 0 && $3 < 4294967295 { mapped=1 } END { exit !mapped }' /proc/self/uid_map ||
+     [[ $(findmnt -rn --mountpoint /var/lib -o PROPAGATION) != private ||
+        $(findmnt -rn --mountpoint /var/cache -o PROPAGATION) != private ]]; then
+    echo "error: use an unprivileged account or a user namespace with private disposable mounts at /var/lib and /var/cache" >&2
+    return 2
+  fi
+}
+
 run_omg() {
+  require_isolated_state || return $?
   local sandbox
   sandbox=$(sandbox_dir)
   env \
@@ -144,7 +161,7 @@ doctor() {
 
   local expected actual evidence transcript raw status
   expected=$(expected_version)
-  actual=$($OMG_BIN --version)
+  actual=$("$OMG_BIN" --version)
   evidence=$(evidence_dir)
   transcript="$evidence/doctor.txt"
   raw="$(sandbox_dir)/doctor.raw"
@@ -194,21 +211,41 @@ drive() {
   fi
 
   local feature=$1
+  if [[ ! $feature =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "error: feature ID must be a nonempty filename label" >&2
+    exit 2
+  fi
   shift 2
   assert_read_only_command "$1"
   prepare_run
   require_fresh_binary
 
-  local evidence transcript raw status stamp db_before db_after
+  local evidence transcript raw status stamp db_before db_after diagnostics='' proof_status=0
+  local -a validator=()
   evidence=$(evidence_dir)
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  transcript="$evidence/${stamp}-${feature}.txt"
-  raw="$(sandbox_dir)/drive.raw"
+  transcript=$(mktemp --suffix="-$feature.txt" "$evidence/$stamp-XXXXXXXX")
+  raw=$(mktemp "$(sandbox_dir)/drive-XXXXXXXX")
   db_before=$(host_pacman_db_fingerprint)
 
+  if [[ $1 == outdated && " ${*:2} " == *" --json "* ]]; then
+    validator=(python3 "$SCRIPT_DIR/validate-outdated.py")
+  elif [[ -n ${recipe_check:-} ]]; then
+    validator=(python3 "$SCRIPT_DIR/validate-recipe.py" "$recipe_check")
+  fi
   set +e
-  run_omg "$@" >"$raw" 2>&1
-  status=$?
+  if (( ${#validator[@]} )); then
+    diagnostics="$raw.stderr"
+    run_omg "$@" >"$raw" 2>"$diagnostics"
+    status=$?
+    if [[ $status == 0 ]]; then
+      "${validator[@]}" <"$raw" 2>>"$diagnostics"
+      proof_status=$?
+    fi
+  else
+    run_omg "$@" >"$raw" 2>&1
+    status=$?
+  fi
   set -e
   db_after=$(host_pacman_db_fingerprint)
 
@@ -223,16 +260,51 @@ drive() {
     printf 'sandbox: %s\n' "$(sandbox_dir)"
     printf 'host_pacman_db_before: %s\n' "$db_before"
     printf 'host_pacman_db_after: %s\n' "$db_after"
-    printf '%s\n' '--- stdout+stderr ---'
-    cat "$raw"
+    if [[ -n $diagnostics ]]; then
+      printf '%s\n' '--- stdout ---'
+      cat "$raw"
+      printf '\n%s\n' '--- stderr and validation diagnostics ---'
+      cat "$diagnostics"
+      printf 'validation_exit: %s\n' "$([[ $status == 0 ]] && echo "$proof_status" || echo skipped)"
+    else
+      printf '%s\n' '--- stdout+stderr ---'
+      cat "$raw"
+    fi
     printf '%s\n' "--- exit: $status ---"
   } | tee "$transcript"
   rm -f "$raw"
+  if [[ -n $diagnostics ]]; then rm -f "$diagnostics"; fi
   if [[ $db_before != "$db_after" ]]; then
     echo "error: host pacman database changed while driving a read-only command" >&2
     return 1
   fi
-  return "$status"
+  if [[ $status != 0 ]]; then return "$status"; fi
+  return "$proof_status"
+}
+
+recipe() {
+  local catalog="$SCRIPT_DIR/recipes.txt" name
+  local recipe_check=''
+  local -a arguments
+  if [[ $# == 0 ]]; then
+    cat "$catalog"
+    return
+  fi
+  if [[ $# == 1 ]]; then
+    while read -r -a arguments; do
+      name=${arguments[0]}
+      if [[ $1 == "$name" ]]; then
+        case $name in
+          inspect-history|runtime-list-available|runtime-list-installed|search-official|search-detailed|search-aur|search-empty)
+            recipe_check=$name ;;
+        esac
+        drive "$name" -- "${arguments[@]:1}"
+        return
+      fi
+    done < "$catalog"
+  fi
+  echo "error: choose one feature ID from 'verify-omg recipe'" >&2
+  return 2
 }
 
 show_paths() {
@@ -269,6 +341,10 @@ case ${1:-} in
   drive)
     shift
     drive "$@"
+    ;;
+  recipe)
+    shift
+    recipe "$@"
     ;;
   paths)
     shift

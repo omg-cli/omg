@@ -1,8 +1,4 @@
-//! Streaming print CLI chrome.
-//!
-//! Density follows Clack (one rail, one accent, no boxes). Colors follow the
-//! current Omarchy `colors.toml` when present. Phase words are gradients, not
-//! a Charm pink bar.
+//! Terminal progress and status output.
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use owo_colors::OwoColorize;
@@ -26,31 +22,38 @@ pub enum OutputMode {
     Verbose,
 }
 
-static OUTPUT_MODE: AtomicU8 = AtomicU8::new(1);
+static OUTPUT_MODE: AtomicU8 = AtomicU8::new(OutputMode::Plain as u8);
 /// Process-wide registry for every live progress lane. Attaching lanes here
 /// (instead of leaving them standalone) lets [`quiesce_terminal`] hide the
 /// whole family at once when an interactive prompt such as a PKGBUILD review
 /// or an ALPM dialog must own the terminal.
 static PROGRESS_REGISTRY: OnceLock<MultiProgress> = OnceLock::new();
-/// Refcount of active [`TerminalQuiesceGuard`]s; transitions run under the
-/// lock so the draw target flips exactly once per 0->1 and N->0 boundary.
-static QUIESCE_COUNT: Mutex<usize> = Mutex::new(0);
-/// Final lines rendered while quiesced, replayed in FIFO order when the last
-/// guard drops.
-static DEFERRED_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn lock_quiesce_count() -> MutexGuard<'static, usize> {
-    QUIESCE_COUNT.lock().unwrap_or_else(PoisonError::into_inner)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputStream {
+    Stdout,
+    Stderr,
 }
 
-fn lock_deferred_lines() -> MutexGuard<'static, Vec<String>> {
-    DEFERRED_LINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+struct DeferredLine {
+    stream: OutputStream,
+    line: String,
 }
 
-fn quiesce_active() -> bool {
-    *lock_quiesce_count() > 0
+struct QuiesceState {
+    count: usize,
+    deferred: Vec<DeferredLine>,
+}
+
+/// Refcount of active [`TerminalQuiesceGuard`]s and the FIFO queue of final
+/// lines rendered while quiesced, protected under one mutex so a line can
+/// never be enqueued after the final guard has already drained the queue.
+static QUIESCE_STATE: Mutex<QuiesceState> = Mutex::new(QuiesceState {
+    count: 0,
+    deferred: Vec::new(),
+});
+
+fn lock_quiesce_state() -> MutexGuard<'static, QuiesceState> {
+    QUIESCE_STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn hide_progress(progress: &MultiProgress) {
@@ -60,8 +63,12 @@ fn hide_progress(progress: &MultiProgress) {
 
 /// Hide leftover live bar rows after a finished parallel batch, then restore
 /// stderr drawing in interactive mode so later Checking spinners can attach.
-#[cfg_attr(not(feature = "arch"), allow(dead_code))]
+#[cfg(feature = "arch")]
 pub(crate) fn clear_live_progress() {
+    let state = lock_quiesce_state();
+    if state.count > 0 {
+        return;
+    }
     let progress = progress_registry();
     hide_progress(progress);
     if output_mode() == OutputMode::Interactive {
@@ -77,9 +84,9 @@ pub(crate) fn clear_live_progress() {
 /// redrawn spinner.
 #[must_use]
 pub fn quiesce_terminal() -> TerminalQuiesceGuard {
-    let mut count = lock_quiesce_count();
-    *count += 1;
-    if *count == 1 {
+    let mut state = lock_quiesce_state();
+    state.count += 1;
+    if state.count == 1 {
         hide_progress(progress_registry());
     }
     TerminalQuiesceGuard { _private: () }
@@ -93,15 +100,22 @@ pub struct TerminalQuiesceGuard {
 
 impl Drop for TerminalQuiesceGuard {
     fn drop(&mut self) {
-        let mut count = lock_quiesce_count();
-        *count -= 1;
-        if *count == 0 {
-            if output_mode() == OutputMode::Interactive {
-                progress_registry().set_draw_target(ProgressDrawTarget::stderr());
+        let flushed = {
+            let mut state = lock_quiesce_state();
+            state.count = state.count.saturating_sub(1);
+            if state.count == 0 {
+                if output_mode() == OutputMode::Interactive {
+                    progress_registry().set_draw_target(ProgressDrawTarget::stderr());
+                }
+                std::mem::take(&mut state.deferred)
+            } else {
+                Vec::new()
             }
-            let mut deferred = lock_deferred_lines();
-            for line in deferred.drain(..) {
-                println!("{line}");
+        };
+        for entry in flushed {
+            match entry.stream {
+                OutputStream::Stdout => println!("{}", entry.line),
+                OutputStream::Stderr => eprintln!("{}", entry.line),
             }
         }
     }
@@ -122,32 +136,46 @@ fn progress_registry() -> &'static MultiProgress {
 /// joins the registry. Leaving stderr attached draws one copy of the spinner
 /// as a standalone bar and a second copy through `MultiProgress`.
 pub(crate) fn register_spinner(bar: ProgressBar) -> ProgressBar {
-    if output_mode() != OutputMode::Interactive {
-        return ProgressBar::hidden();
-    }
     bar.set_draw_target(ProgressDrawTarget::hidden());
+    if output_mode() != OutputMode::Interactive {
+        return bar;
+    }
     progress_registry().add(bar)
 }
 
-/// Print `line`, or buffer it while a terminal quiesce is active.
+/// Print `line` to `stream`, or buffer it while a terminal quiesce is active.
 ///
 /// Visible interactive progress suspends live spinners for the write;
-/// hidden draw targets use plain output so messages remain visible.
-pub(crate) fn emit_or_defer(line: String) {
-    if quiesce_active() {
-        lock_deferred_lines().push(line);
-        return;
+/// hidden draw targets write directly to the tagged stream so warnings and
+/// errors always reach `stderr` even when piped, plain, or quiesced.
+pub(crate) fn emit_or_defer_to(stream: OutputStream, line: String) {
+    {
+        let mut state = lock_quiesce_state();
+        if state.count > 0 {
+            state.deferred.push(DeferredLine { stream, line });
+            return;
+        }
     }
     if output_mode() == OutputMode::Interactive && !progress_registry().is_hidden() {
-        let _ = progress_registry().println(&line);
+        match stream {
+            OutputStream::Stdout => {
+                let _ = progress_registry().println(&line);
+            }
+            OutputStream::Stderr => {
+                progress_registry().suspend(|| eprintln!("{line}"));
+            }
+        }
     } else {
-        println!("{line}");
+        match stream {
+            OutputStream::Stdout => println!("{line}"),
+            OutputStream::Stderr => eprintln!("{line}"),
+        }
     }
 }
 
-/// Buffer `line` for replay when the terminal quiesce ends.
-fn defer_line(line: String) {
-    lock_deferred_lines().push(line);
+/// Print `line` to `stdout`, or buffer it while a terminal quiesce is active.
+pub(crate) fn emit_or_defer(line: String) {
+    emit_or_defer_to(OutputStream::Stdout, line);
 }
 
 const fn output_mode_for(verbose: u8, quiet: bool, terminal: bool) -> OutputMode {
@@ -240,9 +268,10 @@ impl Drop for AurBuildProgress {
 #[must_use]
 #[expect(clippy::expect_used)]
 pub fn aur_build_progress(package: &str, log_path: &Path) -> AurBuildProgress {
-    // Package names reach lane prefixes rendered raw onto the terminal.
+    // Package names and log paths reach raw terminal lines and lane prefixes.
     let package = crate::cli::style::sanitize_terminal_text(package);
     let package = package.as_str();
+    let log_display = crate::cli::style::sanitize_terminal_text(&log_path.display().to_string());
     let mode = output_mode();
     let progress = match mode {
         OutputMode::Interactive => {
@@ -264,17 +293,11 @@ pub fn aur_build_progress(package: &str, log_path: &Path) -> AurBuildProgress {
             Some(progress)
         }
         OutputMode::Verbose => {
-            println!(
-                "  Building {package} (verbose output; log: {})",
-                log_path.display()
-            );
+            println!("  Building {package} (verbose output; log: {log_display})");
             None
         }
         OutputMode::Plain => {
-            println!(
-                "  + Building {package} from AUR (log: {})",
-                log_path.display()
-            );
+            println!("  + Building {package} from AUR (log: {log_display})");
             None
         }
         OutputMode::Quiet => None,
@@ -365,6 +388,7 @@ pub fn print_finished_step(phase: &str, result: &str) {
 
 /// Finish spinner with info message
 pub fn finish_info(pb: &ProgressBar, msg: &str) {
+    let msg = crate::cli::style::sanitize_terminal_text(msg);
     let message = if crate::cli::style::colors_enabled() {
         format!("{} {}", "·".blue(), msg.dimmed())
     } else {
@@ -483,14 +507,21 @@ pub fn print_success(msg: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
+    let msg = crate::cli::style::sanitize_terminal_multiline(msg);
     let line = if crate::cli::style::colors_enabled() {
         format!("  {} {}", "✓".green().bold(), msg.bold())
     } else {
         format!("  ✓ {msg}")
     };
-    if quiesce_active() {
-        defer_line(line);
-        return;
+    {
+        let mut state = lock_quiesce_state();
+        if state.count > 0 {
+            state.deferred.push(DeferredLine {
+                stream: OutputStream::Stdout,
+                line,
+            });
+            return;
+        }
     }
     println!();
     println!("{line}");
@@ -502,6 +533,7 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
+    let msg = crate::cli::style::sanitize_terminal_multiline(msg);
     println!();
     if crate::cli::style::colors_enabled() {
         println!("  {} {}", "✓".green().bold(), msg.bold());
@@ -512,6 +544,7 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
     // Show up to 10 packages, then summarize
     let show_limit = 10;
     for pkg in packages.iter().take(show_limit) {
+        let pkg = crate::cli::style::sanitize_terminal_text(pkg);
         if crate::cli::style::colors_enabled() {
             println!("    {} {}", "·".dimmed(), pkg.cyan());
         } else {
@@ -533,24 +566,26 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
     println!();
 }
 
-/// Error state - clean X with message
+/// Error state - clean X with message (routed to `stderr`).
 pub fn print_error(msg: &str) {
+    let msg = crate::cli::style::sanitize_terminal_multiline(msg);
     let line = if crate::cli::style::colors_enabled() {
         format!("\n  {} {}\n", "✗".red().bold(), msg)
     } else {
         format!("\n  ✗ {msg}\n")
     };
-    emit_or_defer(line);
+    emit_or_defer_to(OutputStream::Stderr, line);
 }
 
-/// Warning state - subtle warning indicator
+/// Warning state - subtle warning indicator (routed to `stderr`).
 pub fn print_warning(msg: &str) {
+    let msg = crate::cli::style::sanitize_terminal_multiline(msg);
     let line = if crate::cli::style::colors_enabled() {
         format!("\n  {} {}\n", "!".yellow().bold(), msg)
     } else {
         format!("\n  ! {msg}\n")
     };
-    emit_or_defer(line);
+    emit_or_defer_to(OutputStream::Stderr, line);
 }
 
 /// Info message - neutral informational
@@ -558,6 +593,7 @@ pub fn print_info(msg: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
+    let msg = crate::cli::style::sanitize_terminal_multiline(msg);
     let line = if crate::cli::style::colors_enabled() {
         format!("  {} {}", "·".blue(), msg.dimmed())
     } else {
@@ -565,10 +601,6 @@ pub fn print_info(msg: &str) {
     };
     emit_or_defer(line);
 }
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// PACKAGE OPERATIONS
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // UPDATE OPERATIONS
@@ -608,8 +640,14 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
     println!();
 
     // Group by source
-    let official_count = updates.iter().filter(|u| u.repo != "AUR").count();
-    let aur_count = updates.iter().filter(|u| u.repo == "AUR").count();
+    let official_count = updates
+        .iter()
+        .filter(|u| !u.repo.eq_ignore_ascii_case("aur"))
+        .count();
+    let aur_count = updates
+        .iter()
+        .filter(|u| u.repo.eq_ignore_ascii_case("aur"))
+        .count();
 
     if official_count > 0 {
         if crate::cli::style::colors_enabled() {
@@ -646,7 +684,7 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
         let repo = crate::cli::style::sanitize_terminal_text(&update.repo);
 
         if crate::cli::style::colors_enabled() {
-            let repo_badge = if update.repo == "AUR" {
+            let repo_badge = if update.repo.eq_ignore_ascii_case("aur") {
                 "aur".magenta().to_string()
             } else {
                 repo.as_str().dimmed().to_string()
@@ -683,6 +721,9 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
 
 /// Print "up to date" status
 pub fn print_up_to_date() {
+    if output_mode() == OutputMode::Quiet {
+        return;
+    }
     println!();
     if crate::cli::style::colors_enabled() {
         println!(
@@ -736,10 +777,6 @@ pub fn print_aur_build_phase(phase: &str, package: &str) {
         println!("  · {phase} {package}");
     }
 }
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// TIMING & STATS
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -865,6 +902,11 @@ pub(crate) mod tests {
         print_error("fixture operation error");
         print_info("fixture operation information");
         let guard = quiesce_terminal();
+        #[cfg(feature = "arch")]
+        {
+            clear_live_progress();
+            assert!(progress_registry().is_hidden());
+        }
         print_warning("fixture deferred warning");
         println!("fixture prompt released");
         drop(guard);
@@ -1065,8 +1107,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn phase_header_uses_a_bar_instead_of_emoji() {
-        let text = phase_header_text("Install", "3 packages");
+        let raw = phase_header_text("Install", "3 packages");
+        let text = console::strip_ansi_codes(&raw);
         assert!(!text.contains('📦'));
         assert!(text.contains("Install"));
         assert!(text.contains("3 packages"));
@@ -1074,8 +1118,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn update_check_header_still_says_checking_for_updates() {
-        let text = phase_header_text("Update", "Checking for updates");
+        let raw = phase_header_text("Update", "Checking for updates");
+        let text = console::strip_ansi_codes(&raw);
         assert!(text.contains("Checking for updates"));
     }
 
@@ -1087,6 +1133,74 @@ pub(crate) mod tests {
             assert_eq!(line, "  |  AUR  foo]0;pwn  1.0-1");
             assert!(!line.contains('\n'));
             assert!(!line.contains("User-submitted"));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn deferred_warnings_and_errors_tag_stderr_and_sanitize_controls() {
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            configure_output(0, false);
+            let guard = quiesce_terminal();
+            print_info("ok\x1b[31m");
+            print_warning("warn\u{202e}\x07");
+            print_error("err\x1b]0;pwn\x07");
+            {
+                let state = lock_quiesce_state();
+                assert_eq!(state.deferred.len(), 3);
+                assert_eq!(state.deferred[0].stream, OutputStream::Stdout);
+                assert!(state.deferred[0].line.contains("ok[31m"));
+                assert!(!state.deferred[0].line.contains('\u{1b}'));
+                assert_eq!(state.deferred[1].stream, OutputStream::Stderr);
+                assert!(!state.deferred[1].line.contains('\u{202e}'));
+                assert!(!state.deferred[1].line.contains('\u{07}'));
+                assert_eq!(state.deferred[2].stream, OutputStream::Stderr);
+                assert!(!state.deferred[2].line.contains('\u{1b}'));
+                assert!(!state.deferred[2].line.contains('\u{07}'));
+            }
+            drop(guard);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn nested_quiesce_defers_success_and_covers_verbose_quiet_and_colored_summary() {
+        temp_env::with_vars([("CLICOLOR_FORCE", Some("1")), ("NO_COLOR", None)], || {
+            configure_output(0, false);
+            let outer = quiesce_terminal();
+            let inner = quiesce_terminal();
+            print_success("deferred ok");
+            drop(inner);
+            {
+                let state = lock_quiesce_state();
+                assert_eq!(state.count, 1);
+                assert_eq!(state.deferred.len(), 1);
+            }
+            drop(outer);
+
+            configure_output(1, false);
+            let _aur = aur_build_progress("demo-pkg", std::path::Path::new("/tmp/demo-pkg.log"));
+            let updates = vec![
+                crate::package_managers::types::UpdateInfo {
+                    name: "yay-bin".to_string(),
+                    architecture: None,
+                    old_version: "1.0-1".to_string(),
+                    new_version: "2.0-1".to_string(),
+                    repo: "aur".to_string(),
+                },
+                crate::package_managers::types::UpdateInfo {
+                    name: "ripgrep".to_string(),
+                    architecture: None,
+                    old_version: "14.0-1".to_string(),
+                    new_version: "14.1-1".to_string(),
+                    repo: "extra".to_string(),
+                },
+            ];
+            print_update_summary(&updates);
+
+            configure_output(0, true);
+            print_up_to_date();
+            configure_output(0, false);
         });
     }
 }

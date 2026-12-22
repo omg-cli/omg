@@ -37,5 +37,8 @@ paths = ['''^\.github/workflows/ci\.yml$''']
 description = "Synthetic positive-control input for SecretScanner tests"
 condition = "AND"
 regexTarget = "line"
-regexes = ['''^\s*\.scan_content\(\"apikey = 'abcd1234test567890efgh'\", \"config\.py\"\)\s*$''']
+regexes = [
+  '''^\s*\.scan_content\(\"apikey = 'abcd1234test567890efgh'\", \"config\.py\"\)\s*$''',
+  '''^\s*let content = \"apikey = 'abcd1234test567890efgh'\";\s*$''',
+]
 paths = ['''^src/core/security/secrets\.rs$''']

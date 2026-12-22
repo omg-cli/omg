@@ -41,12 +41,136 @@ pub(crate) fn create_alpm_handle() -> Result<Alpm> {
     let mut alpm = open_default_alpm().context("Failed to initialize ALPM handle")?;
     let config = crate::core::pacman_conf::PacmanConfig::parse(paths::pacman_conf_path())
         .context("Failed to load repositories from pacman.conf")?;
-    crate::package_managers::alpm_ops::configure_signature_policy(&mut alpm, &config)?;
+    let security_policy = crate::core::security::SecurityPolicy::load_current()?;
+    crate::package_managers::alpm_ops::configure_signature_policy_with(
+        &mut alpm,
+        &config,
+        &security_policy,
+    )?;
     crate::package_managers::alpm_ops::configure_package_filters(&mut alpm, &config)?;
-    crate::package_managers::alpm_ops::register_configured_syncdbs(&alpm, &config)
-        .context("Failed to register the complete pacman repository set")?;
+    crate::package_managers::alpm_ops::register_configured_syncdbs_with(
+        &alpm,
+        &config,
+        &security_policy,
+    )
+    .context("Failed to register the complete pacman repository set")?;
 
     Ok(alpm)
+}
+
+fn validated_local_pkgs(handle: &Alpm) -> Result<alpm::AlpmList<'_, &alpm::Package>> {
+    let localdb = handle.localdb();
+    let pkgs = localdb.pkgs();
+    localdb
+        .is_valid()
+        .context("Invalid native local database")?;
+    Ok(pkgs)
+}
+
+enum DepDemand<'a> {
+    /// At least two distinct installed packages unconditionally depend on this
+    /// name, so every installed package matching or providing it has another
+    /// dependent.
+    AnyMultiple,
+    /// At most one unconditional dependent plus any version-constrained
+    /// dependents.
+    Entries {
+        unconditional_owner: Option<&'a str>,
+        constrained: Vec<(&'a str, &'a alpm::Dep)>,
+    },
+}
+
+impl<'a> DepDemand<'a> {
+    fn record(&mut self, owner: &'a str, dep: &'a alpm::Dep) {
+        let Self::Entries {
+            unconditional_owner,
+            constrained,
+        } = self
+        else {
+            return;
+        };
+        if matches!(dep.depmodver(), alpm::DepModVer::Any) {
+            match *unconditional_owner {
+                None => *unconditional_owner = Some(owner),
+                Some(prev) if prev != owner => *self = Self::AnyMultiple,
+                Some(_) => {}
+            }
+        } else {
+            constrained.push((owner, dep));
+        }
+    }
+
+    fn is_required_by_other(&self, pkg_name: &str, candidate_version: Option<&alpm::Ver>) -> bool {
+        match self {
+            Self::AnyMultiple => true,
+            Self::Entries {
+                unconditional_owner,
+                constrained,
+            } => {
+                unconditional_owner.is_some_and(|owner| owner != pkg_name)
+                    || constrained.iter().any(|&(owner, dep)| {
+                        owner != pkg_name && dep_matches_version(dep, candidate_version)
+                    })
+            }
+        }
+    }
+}
+
+fn dep_matches_version(dep: &alpm::Dep, candidate_version: Option<&alpm::Ver>) -> bool {
+    match (dep.depmodver(), candidate_version) {
+        (alpm::DepModVer::Any, _) => true,
+        (_, None) => false,
+        (alpm::DepModVer::Eq(ver), Some(cand)) => alpm::vercmp(cand.as_str(), ver.as_str()).is_eq(),
+        (alpm::DepModVer::Ge(ver), Some(cand)) => {
+            !alpm::vercmp(cand.as_str(), ver.as_str()).is_lt()
+        }
+        (alpm::DepModVer::Le(ver), Some(cand)) => {
+            !alpm::vercmp(cand.as_str(), ver.as_str()).is_gt()
+        }
+        (alpm::DepModVer::Gt(ver), Some(cand)) => alpm::vercmp(cand.as_str(), ver.as_str()).is_gt(),
+        (alpm::DepModVer::Lt(ver), Some(cand)) => alpm::vercmp(cand.as_str(), ver.as_str()).is_lt(),
+    }
+}
+
+/// Build an O(N + E) reverse-demand index over all installed packages'
+/// `depends` and `optdepends`, avoiding libalpm's O(N^2) per-package
+/// `required_by()` / `optional_for()` scans.
+fn build_dependency_demands<'a>(
+    pkgs: alpm::AlpmList<'a, &'a alpm::Package>,
+) -> ahash::AHashMap<&'a str, DepDemand<'a>> {
+    let mut demands: ahash::AHashMap<&'a str, DepDemand<'a>> =
+        ahash::AHashMap::with_capacity(pkgs.len());
+    for pkg in pkgs {
+        let owner = pkg.name();
+        for dep in pkg.depends().into_iter().chain(pkg.optdepends()) {
+            demands
+                .entry(dep.name())
+                .or_insert_with(|| DepDemand::Entries {
+                    unconditional_owner: None,
+                    constrained: Vec::new(),
+                })
+                .record(owner, dep);
+        }
+    }
+    demands
+}
+
+fn is_required_by_installed(
+    demands: &ahash::AHashMap<&str, DepDemand<'_>>,
+    pkg: &alpm::Package,
+) -> bool {
+    let name = pkg.name();
+    if demands
+        .get(name)
+        .is_some_and(|demand| demand.is_required_by_other(name, Some(pkg.version())))
+    {
+        return true;
+    }
+    pkg.provides().into_iter().any(|prov| {
+        demands
+            .get(prov.name())
+            .is_some_and(|demand| demand.is_required_by_other(name, prov.version()))
+    })
 }
 
 fn refresh_cached_handle(cached: &mut Option<CachedAlpm>, current_software: u64) -> Result<()> {
@@ -80,6 +204,20 @@ pub fn with_handle<F, R>(f: F) -> Result<R>
 where
     F: FnOnce(&Alpm) -> Result<R>,
 {
+    with_cached_handle(|cached| f(&cached.handle))
+}
+
+pub(crate) fn with_stable_handle<R>(f: impl FnOnce(&Alpm) -> Result<R>) -> Result<R> {
+    with_cached_handle(|cached| {
+        let result = f(&cached.handle)?;
+        cached
+            .disk_epoch
+            .ensure_unchanged(pacman_db::AlpmCatalogEpoch::observe()?)?;
+        Ok(result)
+    })
+}
+
+fn with_cached_handle<R>(f: impl FnOnce(&CachedAlpm) -> Result<R>) -> Result<R> {
     ALPM_HANDLE.with(|cell| {
         let current_epoch = CACHE_EPOCH.load(Ordering::Acquire);
         let mut maybe_handle = cell
@@ -87,11 +225,10 @@ where
             .context("Nested ALPM handle access is not supported")?;
         refresh_cached_handle(&mut maybe_handle, current_epoch)?;
 
-        let handle = &maybe_handle
+        let cached = maybe_handle
             .as_ref()
-            .context("ALPM handle initialization failed")?
-            .handle;
-        f(handle)
+            .context("ALPM handle initialization failed")?;
+        f(cached)
     })
 }
 
@@ -104,10 +241,15 @@ pub fn clear_alpm_cache() {
     CACHE_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// Search sync databases (available packages) - FAST (<10ms)
+/// Search available packages in repositories enabled for search.
 pub fn search_sync(query: &str) -> Result<Vec<SyncPackage>> {
-    with_handle(|handle| {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_stable_handle(|handle| {
         let mut results = Vec::with_capacity(64);
+        let _ = validated_local_pkgs(handle)?;
+        let local = handle.localdb();
 
         for db in handle.syncdbs() {
             if !db.usage()?.contains(alpm::Usage::SEARCH) {
@@ -118,10 +260,9 @@ pub fn search_sync(query: &str) -> Result<Vec<SyncPackage>> {
                 if contains_ignore_case(pkg.name(), query)
                     || pkg.desc().is_some_and(|d| contains_ignore_case(d, query))
                 {
-                    let installed = handle.localdb().pkg(pkg.name()).is_ok();
+                    let installed = local.pkg(pkg.name()).is_ok();
 
-                    // A version that fails the strict parser must not compare
-                    // as a fabricated 0 (ARCH-R14); skip the entry visibly.
+                    // Skip entries whose version fails strict ALPM parsing.
                     let Some(version) = parse_version(pkg.version()) else {
                         tracing::warn!(
                             "Skipping sync package '{}' with unparseable version '{}'",
@@ -136,7 +277,8 @@ pub fn search_sync(query: &str) -> Result<Vec<SyncPackage>> {
                         version,
                         description: pkg.desc().unwrap_or("").to_string(),
                         repo: db.name().to_string(),
-                        download_size: pkg.download_size(),
+                        // Transaction download totals are unset during search.
+                        download_size: pkg.size(),
                         installed,
                     });
                 }
@@ -183,14 +325,24 @@ pub fn get_package_info(name: &str) -> Result<Option<PackageInfo>> {
 
 /// Preserve native ALPM identities and license metadata for security exports.
 pub fn security_inventory() -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
-    with_handle(|handle| {
-        handle
-            .localdb()
-            .pkgs()
+    with_stable_handle(|handle| {
+        let packages = validated_local_pkgs(handle)?;
+        let local = pacman_db::parse_local_db(&paths::pacman_local_dir_result()?)?;
+        anyhow::ensure!(
+            packages.len() == local.len(),
+            "Native ALPM inventory is incomplete"
+        );
+        packages
             .iter()
             .map(|package| {
                 let name = package.name().to_owned();
                 let version = package.version().to_string();
+                anyhow::ensure!(
+                    local.get(&name).is_some_and(|entry| {
+                        entry.version.to_string() == version.strip_prefix("0:").unwrap_or(&version)
+                    }),
+                    "Native ALPM inventory disagrees with local metadata for '{name}'"
+                );
                 let architecture = package
                     .arch()
                     .context("Installed ALPM package lacks architecture")?
@@ -213,16 +365,15 @@ pub fn security_inventory() -> Result<Vec<crate::package_managers::types::Securi
     })
 }
 
-/// List all installed packages - INSTANT
+/// List all installed packages.
 pub fn list_installed_fast() -> Result<Vec<LocalPackage>> {
-    with_handle(|handle| {
-        let localdb = handle.localdb();
-        let pkg_count = localdb.pkgs().len();
+    with_stable_handle(|handle| {
+        let pkgs = validated_local_pkgs(handle)?;
+        let pkg_count = pkgs.len();
 
         let mut results = Vec::with_capacity(pkg_count);
-        results.extend(localdb.pkgs().iter().filter_map(|pkg| {
-            // A version that fails the strict parser must not compare as a
-            // fabricated 0 (ARCH-R14); skip the entry visibly.
+        results.extend(pkgs.iter().filter_map(|pkg| {
+            // Skip entries whose version fails strict ALPM parsing.
             let Some(version) = parse_version(pkg.version()) else {
                 tracing::warn!(
                     "Skipping installed package '{}' with unparseable version '{}'",
@@ -248,22 +399,32 @@ pub fn list_installed_fast() -> Result<Vec<LocalPackage>> {
     })
 }
 
-/// List explicitly installed packages - INSTANT
+/// List explicitly installed packages.
 pub fn list_explicit_fast() -> Result<Vec<String>> {
-    // Prefer cached local DB parsing for speed (works in normal mode too)
-    if let Ok(packages) = pacman_db::list_local_cached() {
-        let results: Vec<String> = packages
-            .into_iter()
-            .filter(|pkg| pkg.explicit)
-            .map(|pkg| pkg.name)
-            .collect();
-        return Ok(results);
+    list_explicit_with_cache(pacman_db::list_local_cached())
+}
+
+fn list_explicit_with_cache(cached: Result<Vec<pacman_db::LocalDbPackage>>) -> Result<Vec<String>> {
+    match cached {
+        Ok(packages) => {
+            let results: Vec<String> = packages
+                .into_iter()
+                .filter(|pkg| pkg.explicit)
+                .map(|pkg| pkg.name)
+                .collect();
+            return Ok(results);
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Failed to read cached local pacman database for explicit packages; falling back to native libalpm"
+            );
+        }
     }
 
-    with_handle(|handle| {
-        let results: Vec<String> = handle
-            .localdb()
-            .pkgs()
+    with_stable_handle(|handle| {
+        let pkgs = validated_local_pkgs(handle)?;
+        let results: Vec<String> = pkgs
             .iter()
             .filter(|pkg| pkg.reason() == PackageReason::Explicit)
             .map(|pkg| pkg.name().to_string())
@@ -273,20 +434,17 @@ pub fn list_explicit_fast() -> Result<Vec<String>> {
     })
 }
 
-/// List orphan packages - INSTANT
+/// List orphan packages (`pacman -Qdt` semantics) in a single O(N + E) pass.
 pub fn list_orphans_fast() -> Result<Vec<String>> {
-    with_handle(|handle| {
-        let results = handle
-            .localdb()
-            .pkgs()
+    with_stable_handle(|handle| {
+        let pkgs = validated_local_pkgs(handle)?;
+        let demands = build_dependency_demands(pkgs);
+        let results = pkgs
             .iter()
-            // Canonical orphan rule (`types::is_orphan_package`, `pacman -Qdt` semantics):
-            // a dependency that is neither directly required nor optionally required
-            // by any currently installed package.
             .filter(|pkg| {
                 is_orphan_package(
                     pkg.reason() == PackageReason::Explicit,
-                    pkg.required_by().is_empty() && pkg.optional_for().is_empty(),
+                    !is_required_by_installed(&demands, pkg),
                 )
             })
             .map(|pkg| pkg.name().to_string())
@@ -296,21 +454,17 @@ pub fn list_orphans_fast() -> Result<Vec<String>> {
     })
 }
 
-/// List installed packages with license information - for compliance scanning
+/// List installed packages with license information for compliance scanning.
 pub fn list_installed_with_licenses() -> Result<Vec<(String, String, String)>> {
-    with_handle(|handle| {
-        let pkgs = handle.localdb().pkgs();
+    with_stable_handle(|handle| {
+        let pkgs = validated_local_pkgs(handle)?;
         let mut results = Vec::with_capacity(pkgs.len());
         results.extend(pkgs.iter().map(|pkg| {
             let licenses = pkg.licenses();
             let license_str = if licenses.is_empty() {
                 "Unknown".to_string()
             } else {
-                licenses
-                    .iter()
-                    .map(std::string::ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                licenses.into_iter().collect::<Vec<_>>().join(", ")
             };
             (
                 pkg.name().to_string(),
@@ -323,34 +477,30 @@ pub fn list_installed_with_licenses() -> Result<Vec<(String, String, String)>> {
     })
 }
 
-/// Check if a package has an available update
+/// Check if a package has an available update.
 pub fn has_update(package: &str) -> Result<bool> {
     Ok(pacman_db::check_updates_cached()?
         .iter()
         .any(|update| update.name == package))
 }
 
-/// Check if package is installed - FAST (cached local db, no libalpm init)
+/// Check whether a package is installed using the cached local database.
 #[inline]
 pub fn is_installed_fast(name: &str) -> Result<bool> {
     pacman_db::get_local_package(name).map(|package| package.is_some())
 }
 
-/// Get counts - INSTANT (<1ms, single pass over packages)
+/// Return the total, explicit and orphan package counts in O(N + E) time.
 pub fn get_counts() -> Result<(usize, usize, usize)> {
-    with_handle(|handle| {
-        let pkgs = handle.localdb().pkgs();
+    with_stable_handle(|handle| {
+        let pkgs = validated_local_pkgs(handle)?;
         let total = pkgs.len();
+        let demands = build_dependency_demands(pkgs);
 
-        // Single-pass counting for cache efficiency; orphans follow the
-        // canonical rule (`types::is_orphan_package`, `pacman -Qdt` semantics).
         let (explicit, orphans) = pkgs.iter().fold((0, 0), |(mut exp, mut orp), pkg| {
             if pkg.reason() == PackageReason::Explicit {
                 exp += 1;
-            } else if is_orphan_package(
-                false,
-                pkg.required_by().is_empty() && pkg.optional_for().is_empty(),
-            ) {
+            } else if is_orphan_package(false, !is_required_by_installed(&demands, pkg)) {
                 orp += 1;
             }
             (exp, orp)
@@ -360,28 +510,26 @@ pub fn get_counts() -> Result<(usize, usize, usize)> {
     })
 }
 
-/// Get explicit count only - INSTANT (<500µs, optimized for count-only queries)
-/// This is faster than `list_explicit_fast` when you only need the count
+/// Count explicitly installed packages without collecting their names.
 #[inline]
 pub fn get_explicit_count_fast() -> Result<usize> {
-    with_handle(|handle| {
-        Ok(handle
-            .localdb()
-            .pkgs()
+    with_stable_handle(|handle| {
+        let pkgs = validated_local_pkgs(handle)?;
+        Ok(pkgs
             .iter()
             .filter(|p| p.reason() == PackageReason::Explicit)
             .count())
     })
 }
 
-/// List all known package names (local + sync) for completion - FAST
+/// List local and searchable repository package names for completion.
 #[inline]
 pub fn list_all_package_names() -> Result<Vec<String>> {
-    with_handle(|handle| {
-        let localdb = handle.localdb();
-        let mut names = ahash::AHashSet::with_capacity(localdb.pkgs().len());
+    with_stable_handle(|handle| {
+        let local_pkgs = validated_local_pkgs(handle)?;
+        let mut names = ahash::AHashSet::with_capacity(local_pkgs.len());
 
-        for pkg in localdb.pkgs() {
+        for pkg in local_pkgs {
             names.insert(pkg.name().to_string());
         }
 
@@ -396,7 +544,7 @@ pub fn list_all_package_names() -> Result<Vec<String>> {
         }
 
         let mut result: Vec<String> = names.into_iter().collect();
-        result.sort();
+        result.sort_unstable();
         Ok(result)
     })
 }
@@ -872,6 +1020,9 @@ mod tests {
                 pacman_db::invalidate_caches().expect("invalidate private metadata caches");
                 let rust = pacman_db::get_sync_package("linux").unwrap().unwrap();
                 assert_eq!((rust.csize, rust.isize), (4096, 65536));
+                let search = search_sync("linux").unwrap();
+                assert_eq!(search.len(), 1);
+                assert_eq!(search[0].download_size, 4096);
                 let direct = get_package_info("linux").unwrap().unwrap();
                 let shared = with_handle(|handle| {
                     super::super::alpm_ops::get_pkg_info_from_db(handle, "linux")
@@ -1215,9 +1366,7 @@ mod tests {
                 stringify!(search_sync_returns_results)
             ),
             || {
-                let result = search_sync("linux");
-                assert!(result.is_ok());
-                let packages = result.unwrap();
+                let packages = search_sync("linux").expect("search should succeed");
                 assert_eq!(packages.len(), 1);
                 assert_eq!(packages[0].name, "linux");
                 assert_eq!(packages[0].repo, "core");
@@ -1244,9 +1393,13 @@ mod tests {
 
     #[test]
     fn get_package_info_returns_none_for_nonexistent() {
-        let result = get_package_info("this-package-definitely-does-not-exist-12345");
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(get_package_info_returns_none_for_nonexistent)
+            ),
+            || assert!(get_package_info("missing").unwrap().is_none()),
+        );
     }
 
     #[test]
@@ -1258,13 +1411,10 @@ mod tests {
             ),
             || {
                 let packages = list_installed_fast().expect("list should succeed");
-                assert!(!packages.is_empty(), "should have installed packages");
                 assert_eq!(packages.len(), 1);
                 assert_eq!(packages[0].name, "pacman");
-                assert!(
-                    packages.iter().any(|p| p.name == "pacman"),
-                    "pacman should be installed"
-                );
+                assert_eq!(packages[0].reason, "explicit");
+                assert_eq!(packages[0].description, "fixture package manager");
             },
         );
     }
@@ -1278,7 +1428,6 @@ mod tests {
             ),
             || {
                 let packages = list_explicit_fast().expect("list should succeed");
-                assert!(!packages.is_empty(), "should have explicit packages");
                 assert_eq!(packages, ["pacman"]);
             },
         );
@@ -1286,8 +1435,75 @@ mod tests {
 
     #[test]
     fn list_orphans_fast_succeeds() {
-        let result = list_orphans_fast();
-        assert!(result.is_ok());
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(list_orphans_fast_succeeds)
+            ),
+            || {
+                let local = paths::pacman_db_dir_result().unwrap().join("local");
+                let desc = local.join("pacman-1.0-1/desc");
+                let original = std::fs::read_to_string(&desc).unwrap();
+                std::fs::write(
+                    &desc,
+                    original + "\n%DEPENDS%\nrequired\n\n%OPTDEPENDS%\noptional: extra feature\n\n",
+                )
+                .unwrap();
+                for name in ["required", "optional", "unused"] {
+                    let dir = local.join(format!("{name}-1.0-1"));
+                    std::fs::create_dir(&dir).unwrap();
+                    std::fs::write(
+                        dir.join("desc"),
+                        format!("%NAME%\n{name}\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n1\n\n"),
+                    )
+                    .unwrap();
+                }
+                assert_eq!(list_orphans_fast().unwrap(), ["unused"]);
+                assert_eq!(get_counts().unwrap(), (4, 1, 1));
+                assert_eq!(list_explicit_fast().unwrap(), ["pacman"]);
+            },
+        );
+    }
+
+    #[test]
+    fn orphan_scan_handles_versioned_provides_and_self_dependencies() {
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(orphan_scan_handles_versioned_provides_and_self_dependencies)
+            ),
+            || {
+                let local = paths::pacman_db_dir_result().unwrap().join("local");
+                let desc = local.join("pacman-1.0-1/desc");
+                let original = std::fs::read_to_string(&desc).unwrap();
+                std::fs::write(
+                    &desc,
+                    original
+                        + "\n%DEPENDS%\nvirt-ok>=2.0\nvirt-mismatch>=3.0\n\n%OPTDEPENDS%\nopt-virt: optional feature\n\n",
+                )
+                .unwrap();
+                for (name, extra) in [
+                    ("prov-ok", "%PROVIDES%\nvirt-ok=2.1\n\n"),
+                    ("prov-old", "%PROVIDES%\nvirt-mismatch=1.0\n\n"),
+                    ("prov-opt", "%PROVIDES%\nopt-virt\n\n"),
+                    ("self-dep", "%DEPENDS%\nself-dep\n\n"),
+                ] {
+                    let dir = local.join(format!("{name}-1.0-1"));
+                    std::fs::create_dir(&dir).unwrap();
+                    std::fs::write(
+                        dir.join("desc"),
+                        format!(
+                            "%NAME%\n{name}\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n1\n\n{extra}"
+                        ),
+                    )
+                    .unwrap();
+                }
+                let mut orphans = list_orphans_fast().unwrap();
+                orphans.sort_unstable();
+                assert_eq!(orphans, ["prov-old", "self-dep"]);
+                assert_eq!(get_counts().unwrap(), (5, 1, 2));
+            },
+        );
     }
 
     #[test]
@@ -1302,19 +1518,22 @@ mod tests {
                     is_installed_fast("pacman").expect("query should succeed"),
                     "pacman should be installed"
                 );
-                assert!(
-                    !is_installed_fast("this-package-definitely-does-not-exist-12345")
-                        .expect("query should succeed")
-                );
             },
         );
     }
 
     #[test]
     fn is_installed_fast_rejects_nonexistent() {
-        let result = is_installed_fast("this-package-definitely-does-not-exist-12345");
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(is_installed_fast_rejects_nonexistent)
+            ),
+            || {
+                assert!(!is_installed_fast("linux").unwrap(), "sync-only package");
+                assert!(!is_installed_fast("missing").unwrap());
+            },
+        );
     }
 
     #[test]
@@ -1326,9 +1545,6 @@ mod tests {
             ),
             || {
                 let (total, explicit, orphans) = get_counts().expect("counts should succeed");
-                assert!(total > 0, "should have installed packages");
-                assert!(explicit > 0, "should have explicit packages");
-                assert!(explicit <= total, "explicit should be <= total");
                 assert_eq!((total, explicit, orphans), (1, 1, 0));
             },
         );
@@ -1343,10 +1559,6 @@ mod tests {
             ),
             || {
                 let names = list_all_package_names().expect("names should succeed");
-                assert!(!names.is_empty());
-                assert!(names.contains(&"pacman".to_string()));
-                let is_sorted = names.windows(2).all(|w| w[0] <= w[1]);
-                assert!(is_sorted, "package names should be sorted");
                 assert_eq!(names, ["linux", "pacman"]);
             },
         );
@@ -1360,18 +1572,21 @@ mod tests {
                 stringify!(local_packages_have_valid_fields)
             ),
             || {
-                let packages = list_installed_fast().expect("list should succeed");
+                let desc = paths::pacman_db_dir_result()
+                    .unwrap()
+                    .join("local/pacman-1.0-1/desc");
+                let original = std::fs::read_to_string(&desc).unwrap();
+                std::fs::write(
+                    &desc,
+                    original.replace("%REASON%\n0", "%REASON%\n1")
+                        + "\n%SIZE%\n4096\n\n%LICENSE%\nMIT\nISC\n\n",
+                )
+                .unwrap();
+                let packages = list_installed_fast().unwrap();
                 assert_eq!(packages.len(), 1);
-                assert_eq!(packages[0].name, "pacman");
-                assert_eq!(packages[0].reason, "explicit");
-
-                for pkg in packages.iter().take(5) {
-                    assert!(!pkg.name.is_empty(), "package name should not be empty");
-                    assert!(
-                        pkg.reason == "explicit" || pkg.reason == "dependency",
-                        "reason should be explicit or dependency"
-                    );
-                }
+                assert_eq!(packages[0].reason, "dependency");
+                assert_eq!(packages[0].install_size, 4096);
+                assert_eq!(packages[0].licenses, ["MIT", "ISC"]);
             },
         );
     }
@@ -1592,13 +1807,79 @@ mod tests {
                 stringify!(sync_results_carry_repo_names)
             ),
             || {
+                let database = paths::pacman_db_dir_result().unwrap();
+                write_sync_fixture(&database, "extra", &[("linux", "6.2.0-1", "")]).unwrap();
+                let config = paths::pacman_conf_path();
+                let original = std::fs::read_to_string(&config).unwrap();
+                std::fs::write(
+                    config,
+                    original + "[extra]\nServer = https://example.invalid/$repo/os/$arch\n",
+                )
+                .unwrap();
                 let packages = search_sync("linux").expect("search should succeed");
-                assert_eq!(packages.len(), 1);
-                assert_eq!(packages[0].name, "linux");
-                assert_eq!(packages[0].repo, "core");
-                for pkg in packages.iter().take(5) {
-                    assert!(!pkg.repo.is_empty(), "repo should not be empty");
-                }
+                let identities: Vec<_> = packages
+                    .iter()
+                    .map(|pkg| (pkg.repo.as_str(), pkg.name.as_str()))
+                    .collect();
+                assert_eq!(identities, [("core", "linux"), ("extra", "linux")]);
+            },
+        );
+    }
+
+    #[test]
+    fn dep_demand_and_version_comparisons_cover_all_operators() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("db");
+        let local = db.join("local");
+        std::fs::create_dir_all(local.join("app-1.0-1")).unwrap();
+        std::fs::create_dir_all(local.join("cand-2.0-1")).unwrap();
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+        std::fs::write(
+            local.join("app-1.0-1/desc"),
+            "%NAME%\napp\n\n%VERSION%\n1.0-1\n\n%DEPENDS%\ndep-any\ndep-any\ndep-eq=2.0-1\ndep-ge>=2.0-1\ndep-le<=2.0-1\ndep-gt>1.0-1\ndep-lt<3.0-1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("cand-2.0-1/desc"),
+            "%NAME%\ncand\n\n%VERSION%\n2.0-1\n",
+        )
+        .unwrap();
+        let handle =
+            Alpm::new(dir.path().to_str().unwrap(), db.to_str().unwrap()).expect("ALPM handle");
+        let pkgs = handle.localdb().pkgs();
+        let demands = build_dependency_demands(pkgs);
+        assert!(demands.contains_key("dep-any"));
+
+        let cand_ver = handle.localdb().pkg("cand").unwrap().version();
+        let app = handle.localdb().pkg("app").unwrap();
+        let deps: Vec<_> = app.depends().into_iter().collect();
+        assert!(dep_matches_version(deps[0], None));
+        assert!(!dep_matches_version(deps[2], None));
+        assert!(dep_matches_version(deps[2], Some(cand_ver)));
+        assert!(dep_matches_version(deps[3], Some(cand_ver)));
+        assert!(dep_matches_version(deps[4], Some(cand_ver)));
+        assert!(dep_matches_version(deps[5], Some(cand_ver)));
+        assert!(dep_matches_version(deps[6], Some(cand_ver)));
+    }
+
+    #[test]
+    fn empty_search_explicit_count_and_local_cache_fallback() {
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(empty_search_explicit_count_and_local_cache_fallback)
+            ),
+            || {
+                assert!(search_sync("").expect("empty query").is_empty());
+                assert_eq!(get_explicit_count_fast().expect("explicit count"), 1);
+                assert_eq!(
+                    list_explicit_fast().expect("cached explicit"),
+                    vec!["pacman"]
+                );
+                let explicit =
+                    list_explicit_with_cache(Err(anyhow::anyhow!("simulated local cache error")))
+                        .expect("fallback to native libalpm");
+                assert_eq!(explicit, vec!["pacman"]);
             },
         );
     }

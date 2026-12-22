@@ -30,7 +30,6 @@ struct Report {
 struct ReportItem {
     download_info: Download,
     metadata: Metadata,
-    #[serde(default)]
     is_direct: bool,
     #[serde(default)]
     requested: bool,
@@ -229,6 +228,13 @@ fn pip(
         .arg(cache);
     Ok(command)
 }
+// Python's email-style metadata headers are case-insensitive.
+fn header<'a>(line: &'a str, field: &str) -> Option<&'a str> {
+    let (key, value) = line.split_once(':')?;
+    key.eq_ignore_ascii_case(field)
+        .then(|| value.trim_start_matches([' ', '\t']))
+}
+
 fn inspect_wheel(path: &Path, wheel: &Wheel) -> Result<()> {
     use std::io::Read as _;
     let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
@@ -258,15 +264,15 @@ fn inspect_wheel(path: &Path, wheel: &Wheel) -> Result<()> {
     let mut in_requires_dist = false;
     for line in metadata.lines().take_while(|line| !line.is_empty()) {
         if !(line.starts_with(' ') || line.starts_with('\t')) {
-            in_requires_dist = line.starts_with("Requires-Dist:");
+            in_requires_dist = header(line, "Requires-Dist").is_some();
         }
-        if let Some(value) = line.strip_prefix("Name: ") {
+        if let Some(value) = header(line, "Name") {
             ensure!(
                 name.replace(normalized(value)?).is_none(),
                 "Wheel metadata repeats its package name"
             );
         }
-        if let Some(value) = line.strip_prefix("Version: ") {
+        if let Some(value) = header(line, "Version") {
             ensure!(
                 found_version.replace(value.to_owned()).is_none(),
                 "Wheel metadata repeats its version"
@@ -364,13 +370,13 @@ fn installed_distributions(prefix: &Path) -> Result<BTreeMap<String, String>> {
             let mut name = None;
             let mut exact = None;
             for line in metadata.lines().take_while(|line| !line.is_empty()) {
-                if let Some(value) = line.strip_prefix("Name: ") {
+                if let Some(value) = header(line, "Name") {
                     ensure!(
                         name.replace(normalized(value)?).is_none(),
                         "Python installed metadata repeats its name"
                     );
                 }
-                if let Some(value) = line.strip_prefix("Version: ") {
+                if let Some(value) = header(line, "Version") {
                     version(value)?;
                     ensure!(
                         exact.replace(value.to_owned()).is_none(),
@@ -619,6 +625,7 @@ pub(super) fn install_reviewed_with_downloader(
             "--only-binary=:all:",
             "--no-index",
             "--no-deps",
+            "--force-reinstall",
             "--require-hashes",
             "--find-links",
         ])
@@ -694,12 +701,40 @@ mod tests {
     #[test]
     fn pip_report_preserves_complete_exact_wheel_versions_and_hashes() -> Result<()> {
         let item = |name: &str, url: &str, requested: bool| serde_json::json!({"metadata":{"name":name,"version":"1.2.3"},"requested":requested,"is_direct":false,"download_info":{"url":url,"archive_info":{"hashes":{"sha256":"a".repeat(64)}}}});
-        let data = serde_json::json!({"version":"1","install":[item("Fixture_Tool","https://files.pythonhosted.org/packages/fixture_tool-1.2.3-py3-none-any.whl",true),item("dependency","https://private.example/dependency-1.2.3-py3-none-any.whl",false)]});
-        let (wheels, gaps) = report(&serde_json::to_vec(&data)?, Some("fixture-tool"))?;
-        assert_eq!(wheels.len(), 2);
-        assert_eq!(gaps.len(), 1);
-        assert_eq!(inventory(&wheels)[0].origin, SecurityOrigin::Unknown);
-        assert!(report(&serde_json::to_vec(&data)?, Some("other-tool")).is_err());
+        let mut direct = item(
+            "direct",
+            "https://files.pythonhosted.org/packages/direct-1.2.3-py3-none-any.whl",
+            false,
+        );
+        direct["is_direct"] = serde_json::json!(true);
+        let data = serde_json::to_vec(&serde_json::json!({"version":"1","install":[
+            item("Fixture_Tool","https://files.pythonhosted.org/packages/fixture_tool-1.2.3-py3-none-any.whl",true),
+            item("dependency","https://private.example/dependency-1.2.3-py3-none-any.whl",false),
+            direct
+        ]}))?;
+        let (wheels, gaps) = report(&data, Some("fixture-tool@1.2.3"))?;
+        assert_eq!(gaps.len(), 2);
+        assert!(wheels.iter().all(|wheel| wheel.sha256 == "a".repeat(64)));
+        let packages = inventory(&wheels);
+        assert_eq!(
+            packages
+                .iter()
+                .map(|row| (row.name.as_str(), row.version.as_str(), &row.origin))
+                .collect::<Vec<_>>(),
+            [
+                ("dependency", "1.2.3", &SecurityOrigin::Unknown),
+                ("direct", "1.2.3", &SecurityOrigin::Unknown),
+                ("fixture-tool", "1.2.3", &SecurityOrigin::PyPiRegistry),
+            ]
+        );
+        assert!(report(&data, Some("other-tool")).is_err());
+        assert!(report(&data, Some("fixture-tool@1.2.4")).is_err());
+        let mut missing_origin: serde_json::Value = serde_json::from_slice(&data)?;
+        missing_origin["install"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_direct");
+        assert!(report(&serde_json::to_vec(&missing_origin)?, Some("fixture-tool")).is_err());
         assert_eq!(normalized("Foo...BAR___baz")?, "foo-bar-baz");
         Ok(())
     }
@@ -716,6 +751,11 @@ mod tests {
             valid.replace("Name: fixture", "Name: different"),
             valid.replace("Version: 1.2.3", "Version: 9.9.9"),
             valid.replace("Name: fixture", "Name: fixture\nName: fixture"),
+            valid.replace("Name: fixture", "Name: fixture\nnAmE:\tother"),
+            valid.replace(
+                "Requires-Dist: dependency (>=1)",
+                "requires-dist: dependency\n\t@ https://private.example/dependency.whl",
+            ),
             valid.replace(
                 "Requires-Dist: dependency (>=1)",
                 "Requires-Dist: dependency @ https://private.example/dependency.whl",
@@ -751,6 +791,8 @@ mod tests {
             BTreeMap::from([("fixture".into(), "1.2.3".into())])
         );
         fs::write(&metadata, b"Name: fixture\nName: other\nVersion: 1.2.3\n\n")?;
+        assert!(installed_distributions(owner.path()).is_err());
+        fs::write(&metadata, b"Name: fixture\nVersion: 1.2.3\nVERSION:9\n\n")?;
         assert!(installed_distributions(owner.path()).is_err());
         Ok(())
     }
@@ -861,10 +903,19 @@ mod tests {
         assert_eq!(distributions.len(), 3);
         assert_eq!(distributions.get("pip").map(String::as_str), Some("24.0"));
         let seen = source.seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
         assert!(
             seen.iter()
-                .any(|row| row.name == "pip" && row.version == "24.0")
+                .all(|row| row.origin == SecurityOrigin::PyPiRegistry)
+        );
+        assert_eq!(
+            seen.iter()
+                .map(|row| (row.name.as_str(), row.version.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("fixture-dependency", "1.2.3"),
+                ("fixture-tool", "1.2.3"),
+                ("pip", "24.0")
+            ]
         );
         assert_eq!(
             fs::read_to_string(data.join("phases"))?,

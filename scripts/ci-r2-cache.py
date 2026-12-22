@@ -22,7 +22,13 @@ import uuid
 
 # cc-rs only inherits RUSTC_WRAPPER for known executable names such as sccache.
 COMPILER_WRAPPER = Path(__file__).resolve().with_name('ci-compiler') / 'sccache'
-PROBE_CWD = Path('/tmp/omg-r2-read-probe-v1')
+CACHE_SEED_CONTRACT = json.loads(
+    (Path(__file__).resolve().parent.parent / 'services' / 'ci-artifacts' / 'cache-seed-contract.json')
+    .read_text(encoding='utf-8')
+)
+CACHE_SEED_FIELDS = frozenset(CACHE_SEED_CONTRACT['fields'])
+PROBE_TARGET = CACHE_SEED_CONTRACT['target']
+PROBE_CWD = Path(CACHE_SEED_CONTRACT['cwd'])
 PROBE_SOURCE = b'pub const OMG_R2_READ_PROBE: u64 = 0x525f325f7631;\n'
 PROBE_ARGS = ['--crate-name', 'omg_r2_read_probe_v1', '--crate-type', 'rlib', '--edition=2024',
               '--emit=link', '-C', 'opt-level=0', '--out-dir', 'out', 'probe.rs']
@@ -154,9 +160,9 @@ def probe_environment(env):
 def probe_recipe(env, run=subprocess.run):
     compiler = run(['rustc', '-vV'], env=probe_environment(env), check=True, timeout=10,
                    capture_output=True, text=True).stdout
-    if 'host: x86_64-unknown-linux-gnu\n' not in compiler:
+    if f'host: {PROBE_TARGET}\n' not in compiler:
         raise ValueError('unsupported probe compiler target')
-    recipe = dict(compilerIdentityDigest=hash_bytes(compiler.encode()), target='x86_64-unknown-linux-gnu',
+    recipe = dict(compilerIdentityDigest=hash_bytes(compiler.encode()), target=PROBE_TARGET,
                   cwd=str(PROBE_CWD), sourceDigest=hash_bytes(PROBE_SOURCE), argumentsDigest=hash_bytes(canonical(PROBE_ARGS)))
     return dict(recipe, recipeDigest=hash_bytes(canonical(recipe)))
 
@@ -291,7 +297,8 @@ def admitted_response(value, env, recipe, now):
              'region', 'prefix', 'mode', 'expiresAt', 'policyVersion', 'admitted', 'seed'}
     if not isinstance(value, dict) or set(value) != names:
         raise ValueError('invalid credential schema')
-    if (value['schemaVersion'] != 1 or value['mode'] != 'READ_ONLY' or value['prefix'] != 'portable-v1/'
+    if (type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or value['mode'] != 'READ_ONLY' or value['prefix'] != 'portable-v1/'
             or value['bucket'] != 'omg-ci-compiler-cache' or value['region'] != 'auto'
             or value['endpoint'] != f'https://{env["OMG_R2_CACHE_ACCOUNT_ID"]}.r2.cloudflarestorage.com'
             or value['policyVersion'] != 'portable-read-v1' or type(value['expiresAt']) is not int
@@ -302,17 +309,16 @@ def admitted_response(value, env, recipe, now):
     admitted = dict(repositoryId='1133413326', runId=env['GITHUB_RUN_ID'],
                     runAttempt=int(env['GITHUB_RUN_ATTEMPT']), sourceSha=env['GITHUB_SHA'],
                     pullRequest=int(env['GITHUB_REF'].split('/')[2]))
-    if value['admitted'] != admitted:
+    if canonical(value['admitted']) != canonical(admitted):
         raise ValueError('wrong consumer identity')
     seed = value['seed']
-    expected = set(recipe) | {'schemaVersion', 'outputDigest', 'outputBytes', 'producerSourceSha',
-                              'producerRunId', 'producerAttempt'}
-    if (not isinstance(seed, dict) or set(seed) != expected or seed['schemaVersion'] != 1
+    if (not isinstance(seed, dict) or set(seed) != CACHE_SEED_FIELDS
+            or type(seed['schemaVersion']) is not int or seed['schemaVersion'] != CACHE_SEED_CONTRACT['schemaVersion']
             or any(seed[name] != expected_value for name, expected_value in recipe.items())
             or not isinstance(seed['outputDigest'], str) or not re.fullmatch(r'[a-f0-9]{64}', seed['outputDigest'])
-            or type(seed['outputBytes']) is not int or not 0 < seed['outputBytes'] <= 1024 * 1024
-            or not re.fullmatch(r'[a-f0-9]{40}', str(seed['producerSourceSha']))
-            or not re.fullmatch(r'[1-9][0-9]{0,19}', str(seed['producerRunId']))
+            or type(seed['outputBytes']) is not int or not 0 < seed['outputBytes'] <= CACHE_SEED_CONTRACT['maxOutputBytes']
+            or not isinstance(seed['producerSourceSha'], str) or not re.fullmatch(r'[a-f0-9]{40}', seed['producerSourceSha'])
+            or not isinstance(seed['producerRunId'], str) or not re.fullmatch(r'[1-9][0-9]{0,19}', seed['producerRunId'])
             or type(seed['producerAttempt']) is not int or seed['producerAttempt'] < 1):
         raise ValueError('wrong seeded recipe')
     for name in ('accessKeyId', 'secretAccessKey', 'sessionToken'):

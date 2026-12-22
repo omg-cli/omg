@@ -51,29 +51,65 @@ fn digest(file: &mut File) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// Validate that an opened regular file is owned by root or the invoking user
+/// and is not group- or world-writable (CWE-295 / CWE-732).
+fn validate_file_trust(file: &File, invoking_uid: u32, label: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        (metadata.uid() == 0 || metadata.uid() == invoking_uid) && metadata.mode() & 0o022 == 0,
+        "Untrusted {label} ownership or permissions"
+    );
+    Ok(())
+}
+
+/// Open a local path without following symlinks or blocking on FIFOs (CWE-59 / CWE-400).
+fn open_nofollow_nonblock(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+}
+
 #[cfg(target_os = "linux")]
 fn sealed_copy(mut source: File) -> Result<(File, String)> {
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    let metadata = source.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Package input must be a regular file");
     anyhow::ensure!(
-        source.metadata()?.is_file(),
-        "Package input must be a regular file"
+        metadata.len() <= MAX_ARCHIVE_BYTES,
+        "Package exceeds snapshot size limit"
     );
     let mut file = File::from(memfd_create(
         "omg-package",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?);
-    let bytes = std::io::copy(&mut (&mut source).take(MAX_ARCHIVE_BYTES + 1), &mut file)?;
-    anyhow::ensure!(
-        bytes <= MAX_ARCHIVE_BYTES,
-        "Package exceeds snapshot size limit"
-    );
+    // Stream-hash inline during the copy to avoid a second multi-GiB read pass (CWE-400).
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(count as u64);
+        anyhow::ensure!(
+            total_bytes <= MAX_ARCHIVE_BYTES,
+            "Package exceeds snapshot size limit"
+        );
+        let chunk = &buffer[..count];
+        hash.update(chunk);
+        file.write_all(chunk)?;
+    }
     file.flush()?;
     fcntl_add_seals(
         &file,
         SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
     )?;
-    let hash = digest(&mut file)?;
-    Ok((file, hash))
+    file.rewind()?;
+    Ok((file, hex::encode(hash.finalize())))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -83,8 +119,7 @@ fn sealed_copy(_source: File) -> Result<(File, String)> {
 
 impl ArchiveSnapshot {
     pub fn capture(path: &Path) -> Result<Self> {
-        if let Some(mut snapshot) = Self::from_handoff(&path.to_string_lossy())? {
-            snapshot.file.rewind()?;
+        if let Some(snapshot) = Self::from_handoff(&path.to_string_lossy())? {
             return Ok(snapshot);
         }
         let text = path.to_str().context("Package path is not UTF-8")?;
@@ -99,25 +134,16 @@ impl ArchiveSnapshot {
             .context("Invalid package filename")?
             .to_owned();
         // Validate the opened file, not just an earlier stat of its pathname.
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let source = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&canonical)?;
-        let metadata = source.metadata()?;
         let invoking_uid = crate::core::privilege::invoking_uid()?;
-        anyhow::ensure!(
-            (metadata.uid() == 0 || metadata.uid() == invoking_uid) && metadata.mode() & 0o022 == 0,
-            "Untrusted package file ownership or permissions"
-        );
+        let source = open_nofollow_nonblock(&canonical)?;
+        validate_file_trust(&source, invoking_uid, "package file")?;
         let (file, digest) = sealed_copy(source)?;
         let signature_path = PathBuf::from(format!("{}.sig", canonical.display()));
-        let signature = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&signature_path)
-        {
-            Ok(source) => Some(sealed_copy(source)?),
+        let signature = match open_nofollow_nonblock(&signature_path) {
+            Ok(source) => {
+                validate_file_trust(&source, invoking_uid, "package signature file")?;
+                Some(sealed_copy(source)?)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
@@ -144,7 +170,9 @@ impl ArchiveSnapshot {
     }
 
     pub fn reader(&self) -> Result<File> {
-        Ok(File::open(self.path())?)
+        let mut cloned = self.file.try_clone()?;
+        cloned.rewind()?;
+        Ok(cloned)
     }
 
     /// Re-hash the sealed descriptor so callers can bind parsed metadata to
@@ -205,7 +233,7 @@ impl ArchiveSnapshot {
             name: fields[4].to_owned(),
             digest: fields[2].to_owned(),
             signature,
-            original: handoff_original(value).unwrap_or(fields[4]).to_owned(),
+            original: original_field(fields[4], fields.get(5).copied()).to_owned(),
         }))
     }
 }
@@ -216,12 +244,13 @@ impl ArchiveSnapshot {
 /// unreadable. Returns the original path when present, else the basename.
 pub fn handoff_original(value: &str) -> Option<&str> {
     let rest = value.strip_prefix(PREFIX)?;
-    let fields: Vec<_> = rest.splitn(6, '/').collect();
-    if fields.len() == 6 && !fields[5].is_empty() && fields[5] != "." && fields[5] != ".." {
-        Some(fields[5])
-    } else {
-        fields.get(4).copied()
-    }
+    let mut fields = rest.splitn(6, '/');
+    Some(original_field(fields.nth(4)?, fields.next()))
+}
+
+fn original_field<'a>(name: &'a str, path: Option<&'a str>) -> &'a str {
+    path.filter(|value| !matches!(*value, "" | "." | ".."))
+        .unwrap_or(name)
 }
 
 fn open_sealed(pid: u32, fd: u32, expected: &str) -> Result<File> {
@@ -247,12 +276,13 @@ fn open_sealed(pid: u32, fd: u32, expected: &str) -> Result<File> {
             "Package handoff is not immutable"
         );
     }
+    let metadata = file.metadata()?;
     anyhow::ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= MAX_ARCHIVE_BYTES,
+        metadata.is_file() && metadata.len() <= MAX_ARCHIVE_BYTES,
         "Package handoff exceeds size limit"
     );
     anyhow::ensure!(
-        digest(&mut file)? == expected,
+        digest(&mut file)?.eq_ignore_ascii_case(expected),
         "Package changed after approval"
     );
     Ok(file)
@@ -373,6 +403,7 @@ mod tests {
         snapshot.verify_sha256(&snapshot.digest)?;
         assert!(snapshot.verify_sha256(&"0".repeat(64)).is_err());
         std::fs::write(&path, b"hostile")?;
+        std::fs::write(path.with_added_extension("sig"), b"changed signature")?;
         let replacement = dir.path().join("replacement");
         std::fs::write(&replacement, b"replaced")?;
         std::fs::rename(replacement, &path)?;
@@ -429,6 +460,15 @@ mod tests {
         );
         let recovered = ArchiveSnapshot::from_handoff(&descriptor)?.unwrap();
         assert_eq!(recovered.original, path.to_string_lossy());
+        let legacy = descriptor
+            .strip_suffix(&snapshot.original)
+            .context("missing recorded archive path")?;
+        for placeholder in ["", ".", ".."] {
+            let token = format!("{legacy}{placeholder}");
+            assert_eq!(handoff_original(&token), Some(snapshot.name()));
+            let recovered = ArchiveSnapshot::from_handoff(&token)?.context("missing snapshot")?;
+            assert_eq!(recovered.original, snapshot.name());
+        }
         Ok(())
     }
 
@@ -466,5 +506,32 @@ mod tests {
             "foo.pkg.tar.zst"
         );
         assert_eq!(display_target("foo.pkg.tar.zst"), "foo.pkg.tar.zst");
+    }
+
+    #[test]
+    fn open_sealed_accepts_uppercase_hex_and_capture_rejects_writable_signature() -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = dir.path().join("example.pkg.tar.zst");
+        let mut input = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        input.write_all(b"approved")?;
+        let snapshot = ArchiveSnapshot::capture(&path)?;
+        let upper = snapshot
+            .handoff()
+            .replace(&snapshot.digest, &snapshot.digest.to_ascii_uppercase());
+        assert!(ArchiveSnapshot::from_handoff(&upper)?.is_some());
+
+        let sig_path = path.with_added_extension("sig");
+        std::fs::write(&sig_path, b"sig")?;
+        std::fs::set_permissions(&sig_path, std::fs::Permissions::from_mode(0o666))?;
+        assert!(ArchiveSnapshot::capture(&path).is_err());
+        Ok(())
     }
 }

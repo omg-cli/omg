@@ -26,11 +26,16 @@ pub fn can_write_pacman_db() -> bool {
 /// Returns `true` when the hint was shown.
 #[cfg(target_os = "linux")]
 pub fn maybe_show_turbo_hint() -> bool {
-    if is_elevated() || crate::core::privilege::is_root() {
+    if crate::core::privilege::is_root()
+        || crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet
+    {
         return false;
     }
 
-    let hint_file = crate::core::paths::data_dir().join(".turbo_hint_shown");
+    let Ok(data_dir) = crate::core::paths::ensure_data_dir() else {
+        return false;
+    };
+    let hint_file = data_dir.join(".turbo_hint_shown");
     match crate::core::safe_ops::create_private_marker(&hint_file, b"1") {
         Ok(true) => {}
         Ok(false) | Err(_) => return false,
@@ -85,5 +90,31 @@ mod tests {
     #[test]
     fn direct_package_database_access_is_root_only() {
         assert_eq!(can_write_pacman_db(), crate::core::privilege::is_root());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn quiet_mode_suppresses_turbo_hint_without_consuming_marker() {
+        let dir = tempfile::tempdir().expect("temp data dir");
+        crate::cli::modern_ui::configure_output(0, true);
+        temp_env::with_var("OMG_DATA_DIR", Some(dir.path().as_os_str()), || {
+            assert!(!maybe_show_turbo_hint());
+            assert!(!dir.path().join(".turbo_hint_shown").exists());
+        });
+        crate::cli::modern_ui::configure_output(0, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn turbo_hint_returns_false_when_data_dir_cannot_be_created() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").expect("create blocking file");
+        crate::cli::modern_ui::configure_output(0, false);
+        temp_env::with_var("OMG_DATA_DIR", Some(blocker.as_os_str()), || {
+            assert!(!maybe_show_turbo_hint());
+        });
     }
 }

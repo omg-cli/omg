@@ -108,6 +108,7 @@ class UbuntuAptSetup(unittest.TestCase):
                         'keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg': keyring}
         script = 'PATH="$(cd "$FIXTURE_TOOLS" && pwd):$PATH"\n' + SETUP.read_text(encoding='utf-8')
         for assignment, destination in replacements.items():
+            self.assertEqual(script.splitlines().count(assignment), 1, assignment)
             script = script.replace(assignment, assignment.split('=', 1)[0] + '=' +
                                     "'" + destination.as_posix() + "'")
         return dict(script=script, env=env, source=source, mirror=mirror, ca=ca_path,
@@ -179,7 +180,8 @@ class UbuntuAptSetup(unittest.TestCase):
                                          source.read_text(), count=1, flags=re.M))
                 before = {name: f[name].read_bytes() for name in ('source', 'mirror')}
                 result = self.execute(f)
-                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('Ubuntu archive source definition failed validation', result.stderr)
                 self.assertEqual(self.commands(f), [])
                 self.assertEqual({name: f[name].read_bytes() for name in before}, before)
 
@@ -200,7 +202,12 @@ class UbuntuAptSetup(unittest.TestCase):
                     f['source'].write_text(f['source'].read_text() + 'Trusted: yes\n')
                 before = f['source'].read_bytes()
                 result = self.execute(f, **values)
-                self.assertNotEqual(result.returncode, 0)
+                expected = {
+                    'distro': 'Unsupported Ubuntu archive identity',
+                    'arch': 'Unsupported Ubuntu archive architecture',
+                }.get(change, 'Ubuntu archive source definition failed validation')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected, result.stderr)
                 self.assertEqual(self.commands(f), [])
                 self.assertEqual(f['source'].read_bytes(), before)
 
@@ -228,7 +235,8 @@ class UbuntuAptSetup(unittest.TestCase):
             f['keyring'].unlink()
             original = f['source'].read_bytes()
             result = self.execute(f)
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('Ubuntu archive keyring must be a nonempty regular file', result.stderr)
             self.assertEqual(self.commands(f), [])
             self.assertEqual(f['source'].read_bytes(), original)
 
@@ -275,8 +283,12 @@ class UbuntuAptSetup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             f = self.fixture(Path(tmp), ca=False)
             result = self.execute(f, OMIT_CA='1')
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(len(self.commands(f)), 2)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            commands = self.commands(f)
+            self.assertEqual(len(commands), 2)
+            self.assertTrue(commands[0].endswith(' update'))
+            self.assertIn(' install -y --no-install-recommends ca-certificates', commands[1])
+            self.assertFalse(f['ca'].exists())
             self.assertEqual(self.mirrors(f), ['archive-http', 'archive-http'])
 
     def test_composite_wrapper_uses_translated_whole_action_path(self):

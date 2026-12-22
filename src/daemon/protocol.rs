@@ -12,7 +12,7 @@ pub use crate::package_managers::types::UpdateInfo as UpdateEntry;
 /// Every frame is `[u32 LE version][bitcode payload]`. Peers reject frames
 /// whose version differs instead of attempting a decode that could
 /// silently mis-map same-shaped variants.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Frame layout error for [`encode_frame`] / [`split_frame`].
 #[derive(Debug, thiserror::Error)]
@@ -158,6 +158,7 @@ impl Request {
                 | Self::Explicit { .. }
                 | Self::ExplicitCount { .. }
                 | Self::SecurityAudit { .. }
+                | Self::ListUpdates { .. }
         )
     }
 
@@ -259,6 +260,9 @@ enum BinaryAdvisoryProvenance<T> {
     Osv {
         ecosystem: T,
     },
+    OmgSecurity {
+        ecosystem: T,
+    },
     NativeDnf,
     RuntimeSnapshot {
         runtime: T,
@@ -300,6 +304,11 @@ fn serialize_security_audit<S: serde::Serializer>(
                     AdvisoryProvenance::Osv { ecosystem } => BinaryAdvisoryProvenance::Osv {
                         ecosystem: ecosystem.as_str(),
                     },
+                    AdvisoryProvenance::OmgSecurity { ecosystem } => {
+                        BinaryAdvisoryProvenance::OmgSecurity {
+                            ecosystem: ecosystem.as_str(),
+                        }
+                    }
                     AdvisoryProvenance::NativeDnf => BinaryAdvisoryProvenance::NativeDnf,
                     AdvisoryProvenance::RuntimeSnapshot {
                         runtime,
@@ -364,6 +373,9 @@ fn deserialize_security_audit<'de, D: serde::Deserializer<'de>>(
                     },
                     BinaryAdvisoryProvenance::Osv { ecosystem } => {
                         AdvisoryProvenance::Osv { ecosystem }
+                    }
+                    BinaryAdvisoryProvenance::OmgSecurity { ecosystem } => {
+                        AdvisoryProvenance::OmgSecurity { ecosystem }
                     }
                     BinaryAdvisoryProvenance::NativeDnf => AdvisoryProvenance::NativeDnf,
                     BinaryAdvisoryProvenance::RuntimeSnapshot {
@@ -547,23 +559,8 @@ pub(crate) const DNF_SYSTEM_REPO: &str = "@System";
 
 pub use crate::core::security::scan::{SecurityAuditResult, Vulnerability};
 
-/// System metrics snapshot
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetricsSnapshot {
-    pub requests_total: u64,
-    pub requests_failed: u64,
-    pub rate_limit_hits: u64,
-    pub validation_failures: u64,
-    pub active_connections: i64,
-    pub security_audit_requests: u64,
-    pub bytes_received: u64,
-    pub bytes_sent: u64,
-    pub cache_hits: u64,
-    pub cache_misses: u64,
-    pub search_requests: u64,
-    pub info_requests: u64,
-    pub status_requests: u64,
-}
+/// System metrics snapshot (shared with `core::metrics::MetricsSnapshot`)
+pub use crate::core::metrics::MetricsSnapshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthStatus {
@@ -593,16 +590,16 @@ pub const MAX_FRAME_SIZE: usize = 10 * 1024 * 1024;
 /// Write a length-delimited frame: big-endian `u32` length prefix + payload.
 ///
 /// # Errors
-/// Returns `InvalidInput` if the payload exceeds `u32::MAX`, or propagates
+/// Returns `InvalidInput` if the payload exceeds [`MAX_FRAME_SIZE`], or propagates
 /// the underlying I/O error.
 pub fn write_frame<W: std::io::Write>(writer: &mut W, payload: &[u8]) -> std::io::Result<()> {
-    let len = u32::try_from(payload.len()).map_err(|_| {
-        std::io::Error::new(
+    if payload.len() > MAX_FRAME_SIZE {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "payload too large for protocol framing",
-        )
-    })?;
-    // Single write: one syscall, no interleaving risk on a shared socket.
+        ));
+    }
+    let len = u32::try_from(payload.len()).map_err(std::io::Error::other)?;
     let mut buf = Vec::with_capacity(4 + payload.len());
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(payload);
@@ -611,10 +608,18 @@ pub fn write_frame<W: std::io::Write>(writer: &mut W, payload: &[u8]) -> std::io
 
 /// Read a length-delimited frame written by [`write_frame`].
 ///
+/// Allocates incrementally via `Read::take(len).read_to_end` instead of an
+/// upfront `vec![0u8; len]` so a hostile 4-byte length prefix claiming
+/// [`MAX_FRAME_SIZE`] followed by immediate EOF cannot force a 10 MiB
+/// allocation (Rust Performance Book: Heap Allocations).
+///
 /// # Errors
 /// Returns `InvalidData` if the announced length exceeds [`MAX_FRAME_SIZE`],
-/// or propagates the underlying I/O error.
+/// `UnexpectedEof` if the stream ends before `len` bytes arrive, or propagates
+/// the underlying I/O error.
 pub fn read_frame<R: std::io::Read>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -624,14 +629,45 @@ pub fn read_frame<R: std::io::Read>(reader: &mut R) -> std::io::Result<Vec<u8>> 
             format!("frame length {len} exceeds maximum {MAX_FRAME_SIZE}"),
         ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
+    let mut payload = Vec::with_capacity(len.min(4096));
+    let read = reader.by_ref().take(len as u64).read_to_end(&mut payload)?;
+    if read != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("truncated frame: expected {len} bytes, got {read}"),
+        ));
+    }
     Ok(payload)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_frame_is_rejected_before_writing_the_prefix() {
+        let mut wire = Vec::new();
+        let error = write_frame(&mut wire, &vec![0; MAX_FRAME_SIZE + 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn read_frame_handles_roundtrip_and_truncated_max_length_header() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, b"hello daemon").unwrap();
+        let mut cursor = std::io::Cursor::new(wire);
+        assert_eq!(read_frame(&mut cursor).unwrap(), b"hello daemon");
+
+        // Spoofed MAX_FRAME_SIZE header followed by immediate EOF must fail
+        // with UnexpectedEof without allocating 10 MiB upfront.
+        let spoofed = u32::try_from(MAX_FRAME_SIZE)
+            .expect("MAX_FRAME_SIZE fits u32")
+            .to_be_bytes();
+        let mut cursor = std::io::Cursor::new(spoofed);
+        let error = read_frame(&mut cursor).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn update_architectures_survive_the_versioned_wire_format() {
@@ -715,7 +751,7 @@ mod tests {
             }
             .reads_arch_sync_catalog()
         );
-        assert!(!Request::ListUpdates { id: 1 }.reads_arch_sync_catalog());
+        assert!(Request::ListUpdates { id: 1 }.reads_arch_sync_catalog());
         assert!(Request::Status { id: 1 }.reads_arch_sync_catalog());
         assert!(Request::Explicit { id: 1 }.reads_arch_sync_catalog());
         assert!(Request::ExplicitCount { id: 1 }.reads_arch_sync_catalog());
@@ -776,6 +812,20 @@ mod tests {
             Err(FrameError::VersionMismatch {
                 peer: 3,
                 ours: PROTOCOL_VERSION
+            })
+        ));
+    }
+
+    #[test]
+    fn pre_omg_security_provenance_frames_are_rejected_before_decode() {
+        // Version 8 used the new OmgSecurity discriminant for NativeDnf.
+        let mut frame = 8u32.to_le_bytes().to_vec();
+        frame.extend_from_slice(b"invalid audit payload");
+        assert!(matches!(
+            split_frame(&frame),
+            Err(FrameError::VersionMismatch {
+                peer: 8,
+                ours: PROTOCOL_VERSION,
             })
         ));
     }
@@ -900,6 +950,9 @@ mod tests {
                     AdvisoryProvenance::Osv {
                         ecosystem: "Debian:12".into(),
                     },
+                    AdvisoryProvenance::OmgSecurity {
+                        ecosystem: "npm".into(),
+                    },
                     AdvisoryProvenance::NativeDnf,
                     AdvisoryProvenance::RuntimeSnapshot {
                         runtime: "node".into(),
@@ -928,7 +981,10 @@ mod tests {
         assert_eq!(json["coverage"]["status"], "reported");
         assert_eq!(json["coverage"]["sources"][0]["kind"], "arch_snapshot");
         assert_eq!(json["coverage"]["sources"][1]["kind"], "osv");
-        assert_eq!(json["coverage"]["sources"][2]["kind"], "native_dnf");
+        assert_eq!(json["coverage"]["sources"][2]["kind"], "omg_security");
+        assert_eq!(json["coverage"]["sources"][2]["ecosystem"], "npm");
+        assert_eq!(json["coverage"]["sources"][3]["kind"], "native_dnf");
+        assert_eq!(json["coverage"]["sources"][4]["kind"], "runtime_snapshot");
         assert_eq!(
             json["vulnerabilities"][0][1][0]["applicability"],
             "possible"

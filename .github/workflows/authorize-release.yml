@@ -63,8 +63,13 @@ jobs:
           fi
 
           if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
-            echo "Tag $TAG already exists; bump Cargo.toml to cut a new alpha"
-            exit 0
+            if release_json=$(gh release view "$TAG" --json isDraft,tagName 2>/dev/null) \
+               && jq -e --arg tag "$TAG" '.isDraft == false and .tagName == $tag' <<< "$release_json" >/dev/null; then
+              echo "Tag $TAG already has a published release; bump Cargo.toml to cut a new release"
+              exit 0
+            fi
+            echo "::error::Tag $TAG already exists on origin without a published GitHub Release. Preserve the immutable tag and recover publication via release.yml --ref $TAG."
+            exit 1
           fi
 
           # Version tags are immutable. Verify the required workflows and all

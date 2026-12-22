@@ -338,7 +338,22 @@ impl HistoryManager {
         changes: Vec<PackageChange>,
         operation_result: Result<()>,
     ) -> Result<()> {
-        if let Err(audit_error) = crate::core::security::audit::record_operation(
+        self.finish_operation_with_audit(
+            transaction_type,
+            changes,
+            operation_result,
+            crate::core::security::audit::record_operation,
+        )
+    }
+
+    fn finish_operation_with_audit(
+        &self,
+        transaction_type: TransactionType,
+        changes: Vec<PackageChange>,
+        operation_result: Result<()>,
+        record_audit: impl FnOnce(&str, &[String], &str) -> Result<()>,
+    ) -> Result<()> {
+        let audit_result = record_audit(
             &transaction_type.to_string(),
             &changes
                 .iter()
@@ -349,31 +364,36 @@ impl HistoryManager {
             } else {
                 "failed"
             },
-        ) {
-            return Err(match operation_result {
-                Ok(()) => {
-                    audit_error.context("Package operation finished but audit persistence failed")
-                }
-                Err(operation_error) => audit_error.context(format!(
-                    "Package operation failed: {operation_error:#}; audit persistence failed"
-                )),
-            });
-        }
-        if crate::core::privilege::parent_owns_history() {
-            return operation_result;
-        }
-        let history_result = self
-            .add_transaction(transaction_type, changes, operation_result.is_ok())
-            .context("Failed to persist package operation history");
+        );
+        let history_result = if crate::core::privilege::parent_owns_history() {
+            Ok(())
+        } else {
+            self.add_transaction(transaction_type, changes, operation_result.is_ok())
+                .context("Failed to persist package operation history")
+        };
 
-        match (operation_result, history_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(operation_error), Ok(())) => Err(operation_error),
-            (Ok(()), Err(history_error)) => Err(history_error
-                .context("Package operation succeeded but its history could not be persisted")),
-            (Err(operation_error), Err(history_error)) => Err(anyhow::anyhow!(
-                "Package operation failed: {operation_error}; history persistence also failed: {history_error}"
+        match (operation_result, audit_result, history_result) {
+            (Ok(()), Ok(()), Ok(())) => Ok(()),
+            (Err(operation_error), Ok(()), Ok(())) => Err(operation_error),
+            (Ok(()), Err(audit_error), Ok(())) => Err(audit_error.context(
+                "Package operation succeeded and history was saved, but audit persistence failed",
             )),
+            (Ok(()), Ok(()), Err(history_error)) => Err(history_error
+                .context("Package operation succeeded but its history could not be persisted")),
+            (Ok(()), Err(audit_error), Err(history_error)) => Err(audit_error.context(format!(
+                "Package operation succeeded, but history persistence failed ({history_error:#}) and audit persistence failed"
+            ))),
+            (Err(operation_error), Err(audit_error), Ok(())) => Err(audit_error.context(format!(
+                "Package operation failed ({operation_error:#}); audit persistence failed"
+            ))),
+            (Err(operation_error), Ok(()), Err(history_error)) => Err(anyhow::anyhow!(
+                "Package operation failed ({operation_error:#}); history persistence also failed ({history_error:#})"
+            )),
+            (Err(operation_error), Err(audit_error), Err(history_error)) => {
+                Err(audit_error.context(format!(
+                    "Package operation failed ({operation_error:#}); history persistence failed ({history_error:#}) and audit persistence failed"
+                )))
+            }
         }
     }
 
@@ -417,23 +437,30 @@ impl HistoryManager {
             success,
         });
 
-        if history.len() > MAX_HISTORY_TRANSACTIONS {
+        let archived_end_offset = if history.len() > MAX_HISTORY_TRANSACTIONS {
             // Retired entries move to a sibling JSONL archive instead of
             // vanishing: rollback plans and audits can still read them,
             // and a full history is never silently truncated.
             let retiring = history.len() - LIVE_HISTORY_AFTER_RETIREMENT;
-            self.archive_drained(&history[..retiring])?;
+            let end_offset = self.archive_drained(&history[..retiring])?;
             drop(history.drain(..retiring));
+            Some(end_offset)
+        } else {
+            None
+        };
+        self.save_locked(&history)?;
+        if let Some(end_offset) = archived_end_offset {
+            self.write_archive_marker(end_offset)?;
         }
-        self.save_locked(&history)
+        Ok(())
     }
 
     /// Append retired transactions to the `<log>.archive.jsonl` file, one
     /// JSON object per line. Runs inside the history lock, so the archive
     /// preserves global append order and can finish an interrupted retirement.
-    fn archive_drained(&self, drained: &[Transaction]) -> Result<()> {
+    fn archive_drained(&self, drained: &[Transaction]) -> Result<u64> {
         if drained.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut pending = std::collections::HashMap::with_capacity(drained.len());
         for transaction in drained {
@@ -466,22 +493,36 @@ impl HistoryManager {
             "History archive must be a regular file: {}",
             archive_path.display()
         );
-        for transaction in serde_json::Deserializer::from_reader(std::io::BufReader::new(&archive))
-            .into_iter::<Transaction>()
-        {
-            let transaction = transaction.with_context(|| {
-                format!(
-                    "Failed to validate history archive at {}; original file retained for recovery",
-                    archive_path.display()
-                )
-            })?;
-            if let Some((retiring, already_archived)) = pending.get_mut(transaction.id.as_str()) {
-                anyhow::ensure!(
-                    *retiring == &transaction,
-                    "Conflicting history records for transaction {}; original files retained for recovery",
-                    transaction.id
-                );
-                *already_archived = true;
+        // Only scan the uncommitted tail beyond the last durable completion
+        // marker. When the marker equals the current file length, the previous
+        // retirement completed cleanly and no rescan is needed.
+        let scan_offset = self
+            .read_archive_marker()
+            .filter(|&offset| offset <= metadata.len())
+            .unwrap_or(0);
+        if scan_offset < metadata.len() {
+            archive
+                .seek(std::io::SeekFrom::Start(scan_offset))
+                .context("Failed to seek history archive")?;
+            for transaction in
+                serde_json::Deserializer::from_reader(std::io::BufReader::new(&archive))
+                    .into_iter::<Transaction>()
+            {
+                let transaction = transaction.with_context(|| {
+                    format!(
+                        "Failed to validate history archive at {}; original file retained for recovery",
+                        archive_path.display()
+                    )
+                })?;
+                if let Some((retiring, already_archived)) = pending.get_mut(transaction.id.as_str())
+                {
+                    anyhow::ensure!(
+                        *retiring == &transaction,
+                        "Conflicting history records for transaction {}; original files retained for recovery",
+                        transaction.id
+                    );
+                    *already_archived = true;
+                }
             }
         }
         let mut content = Vec::new();
@@ -529,19 +570,47 @@ impl HistoryManager {
             .sync_all()
             .context("Failed to sync retired history before replacing the live log")?;
         crate::core::safe_ops::sync_parent_directory_sync(&archive_path)?;
+        Ok(metadata.len() + content.len() as u64)
+    }
+
+    fn archive_marker_path(&self) -> PathBuf {
+        self.log_path.with_added_extension("archive.marker")
+    }
+
+    fn read_archive_marker(&self) -> Option<u64> {
+        use std::io::Read as _;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        let file = options.open(self.archive_marker_path()).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        // At most 20 decimal digits and a newline. Invalid markers require a full scan.
+        let mut marker = String::new();
+        file.take(22).read_to_string(&mut marker).ok()?;
+        let digits = marker.strip_suffix('\n').unwrap_or(&marker);
+        if digits.len() > 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    }
+
+    fn write_archive_marker(&self, offset: u64) -> Result<()> {
+        crate::core::safe_ops::atomic_write_file_sync(
+            self.archive_marker_path(),
+            format!("{offset}\n").into_bytes(),
+        )?;
         Ok(())
     }
 
     /// Sibling of the live history file holding every retired transaction.
     fn archive_path(&self) -> PathBuf {
-        let file_name = self.log_path.file_name().map_or_else(
-            || "history.json".to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        match self.log_path.parent() {
-            Some(parent) => parent.join(format!("{file_name}.archive.jsonl")),
-            None => PathBuf::from(format!("{file_name}.archive.jsonl")),
-        }
+        self.log_path.with_added_extension("archive.jsonl")
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -550,6 +619,22 @@ impl HistoryManager {
 
     fn with_history_lock<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock_path = self.lock_path();
+        #[cfg(not(unix))]
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "Refusing to open symlinked history lock: {}",
+                    lock_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to inspect history lock: {}", lock_path.display())
+                });
+            }
+        }
         let mut options = fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -579,6 +664,40 @@ impl HistoryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_marker_accepts_only_bounded_decimal_offsets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = HistoryManager::new_in(dir.path().join("history.json"))?;
+        history.write_archive_marker(u64::MAX)?;
+        assert_eq!(history.read_archive_marker(), Some(u64::MAX));
+        for invalid in ["+42\n", "000000000000000000042", "42\n\n"] {
+            fs::write(history.archive_marker_path(), invalid)?;
+            assert_eq!(history.read_archive_marker(), None);
+        }
+        fs::remove_file(history.archive_marker_path())?;
+        fs::create_dir(history.archive_marker_path())?;
+        assert!(history.write_archive_marker(7).is_err());
+        Ok(())
+    }
+
+    // macOS APFS enforces valid UTF-8 filenames and rejects raw non-UTF-8 bytes with EILSEQ.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_paths_preserve_non_utf8_names_and_ignore_symlink_markers() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt as _, fs::symlink};
+
+        let dir = tempfile::tempdir()?;
+        let first = HistoryManager::new_in(dir.path().join(OsStr::from_bytes(b"a\xff")))?;
+        let second = HistoryManager::new_in(dir.path().join(OsStr::from_bytes(b"a\xfe")))?;
+        assert_ne!(first.archive_path(), second.archive_path());
+        fs::write(first.archive_marker_path(), "42\n")?;
+        assert_eq!(first.read_archive_marker(), Some(42));
+        symlink(first.archive_marker_path(), second.archive_marker_path())?;
+        assert_eq!(second.read_archive_marker(), None);
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1169,10 +1288,12 @@ mod tests {
     #[serial_test::serial(history_ownership)]
     fn finish_operation_persists_failed_mutations_and_returns_the_operation_error() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let manager = HistoryManager::new_in(directory.path().join("history.json"))?;
+        let history_path = directory.path().join("history.json");
+        let audit_path = directory.path().join("audit.jsonl");
+        let manager = HistoryManager::new_in(history_path.clone())?;
 
         let error = manager
-            .finish_operation(
+            .finish_operation_with_audit(
                 TransactionType::Install,
                 vec![PackageChange {
                     architecture: None,
@@ -1182,10 +1303,21 @@ mod tests {
                     source: "official".to_string(),
                 }],
                 Err(anyhow::anyhow!("backend failed")),
+                |op, targets, outcome| {
+                    fs::write(
+                        &audit_path,
+                        format!("{op}:{}:{outcome}\n", targets.join(",")),
+                    )
+                    .expect("write audit fixture");
+                    Ok(())
+                },
             )
             .expect_err("operation failure must be returned");
 
         assert!(error.to_string().contains("backend failed"));
+        assert!(history_path.starts_with(directory.path()));
+        assert!(audit_path.starts_with(directory.path()));
+        assert!(audit_path.exists());
         let history = manager.load()?;
         assert_eq!(history.len(), 1);
         assert!(!history[0].success);
@@ -1427,6 +1559,53 @@ mod tests {
         assert_eq!(loaded[0].id, transaction.id);
         assert_eq!(loaded[0].changes[0].name, "example");
         assert!(loaded[0].success);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_operation_error_combinations_and_archive_edge_cases() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let log_path = directory.path().join("history.json");
+        let manager = HistoryManager::new_in(&log_path)?;
+
+        // Empty drained slice returns Ok(0) immediately.
+        assert_eq!(manager.archive_drained(&[])?, 0);
+
+        // Directory at archive marker path is ignored as non-regular file.
+        std::fs::create_dir(manager.archive_marker_path())?;
+        assert!(manager.read_archive_marker().is_none());
+
+        // (Ok, Err(audit), Ok(history))
+        let err = manager
+            .finish_operation_with_audit(TransactionType::Install, vec![], Ok(()), |_, _, _| {
+                Err(anyhow::anyhow!("audit down"))
+            })
+            .expect_err("audit failure must surface");
+        assert!(err.to_string().contains("audit persistence failed"));
+
+        // Make history path a directory so history persistence fails too.
+        let bad_dir = directory.path().join("bad-history");
+        std::fs::create_dir(&bad_dir)?;
+        let bad_manager = HistoryManager::new_in(&bad_dir)?;
+
+        // (Ok, Err(audit), Err(history))
+        let err = bad_manager
+            .finish_operation_with_audit(TransactionType::Install, vec![], Ok(()), |_, _, _| {
+                Err(anyhow::anyhow!("audit down"))
+            })
+            .expect_err("both audit and history failure");
+        assert!(err.to_string().contains("history persistence failed"));
+
+        // (Err(op), Err(audit), Err(history))
+        let err = bad_manager
+            .finish_operation_with_audit(
+                TransactionType::Install,
+                vec![],
+                Err(anyhow::anyhow!("op failed")),
+                |_, _, _| Err(anyhow::anyhow!("audit down")),
+            )
+            .expect_err("all three failures");
+        assert!(err.to_string().contains("Package operation failed"));
         Ok(())
     }
 }

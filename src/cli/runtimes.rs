@@ -117,13 +117,27 @@ impl_runtime_install_use!(
 );
 
 /// Use an already-installed version, or install it first if missing.
-async fn install_or_use<M: RuntimeInstallUse + Sync>(mgr: &M, version: &str) -> Result<()> {
-    let installed = mgr
-        .list_installed()
-        .context("Failed to list installed runtime versions")?;
-    if installed.iter().any(|v| v == version) {
-        mgr.use_version(version)?;
-    } else {
+/// Synchronous directory listing and activation run on a blocking worker so
+/// tree hashing and advisory verification never block the async executor.
+async fn install_or_use<M: RuntimeInstallUse + Send + Sync + 'static>(
+    mgr: M,
+    version: &str,
+) -> Result<()> {
+    let version_owned = version.to_string();
+    let (mgr, already_used) = tokio::task::spawn_blocking(move || -> Result<(M, bool)> {
+        let installed = mgr
+            .list_installed()
+            .context("Failed to list installed runtime versions")?;
+        if installed.iter().any(|v| v == &version_owned) {
+            mgr.use_version(&version_owned)?;
+            Ok((mgr, true))
+        } else {
+            Ok((mgr, false))
+        }
+    })
+    .await
+    .context("Runtime selection worker failed")??;
+    if !already_used {
         mgr.install(version).await?;
     }
     Ok(())
@@ -143,6 +157,11 @@ fn canonical_runtime_name(runtime: &str) -> String {
 }
 
 fn validate_requested_version(runtime: &str, version: &str) -> Result<()> {
+    // Check the component the manager receives as well as the original pin.
+    // Removing the tag prefix can expose a reserved name or a path component.
+    if !matches!(runtime, "rust" | "java") && version.starts_with('v') {
+        crate::core::security::validate_runtime_version(strip_version_prefix(version))?;
+    }
     let version = if runtime == "node" {
         version.strip_prefix("lts/").unwrap_or(version)
     } else {
@@ -203,52 +222,55 @@ async fn select_version(runtime: &str, version: Option<&str>, restoring: bool) -
 
     match runtime.as_str() {
         "node" => {
-            install_or_use(&NodeManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(NodeManager::new(), strip_version_prefix(&version)).await?;
         }
         "python" => {
-            install_or_use(&PythonManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(PythonManager::new(), strip_version_prefix(&version)).await?;
         }
         "rust" => {
-            // Rust manager handles toolchains internally; always delegates to install
-            RustManager::new().install(&version).await?;
+            if restoring {
+                RustManager::new().restore(&version).await?;
+            } else {
+                RustManager::new().install(&version).await?;
+            }
         }
         "go" => {
-            install_or_use(&GoManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(GoManager::new(), strip_version_prefix(&version)).await?;
         }
         "ruby" => {
-            install_or_use(&RubyManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(RubyManager::new(), strip_version_prefix(&version)).await?;
         }
         "java" => {
-            install_or_use(&JavaManager::new(), &version).await?;
+            install_or_use(JavaManager::new(), &version).await?;
         }
         "bun" => {
-            install_or_use(&BunManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(BunManager::new(), strip_version_prefix(&version)).await?;
         }
         "pi" => {
-            install_or_use(&PiManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(PiManager::new(), strip_version_prefix(&version)).await?;
         }
         "deno" => {
-            install_or_use(&DenoManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(DenoManager::new(), strip_version_prefix(&version)).await?;
         }
         "zig" => {
-            install_or_use(&ZigManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(ZigManager::new(), strip_version_prefix(&version)).await?;
         }
         "dotnet" => {
-            install_or_use(&DotnetManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(DotnetManager::new(), strip_version_prefix(&version)).await?;
         }
         "erlang" => {
-            install_or_use(&ErlangManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(ErlangManager::new(), strip_version_prefix(&version)).await?;
         }
         "php" => {
             let manager = PhpManager::new();
             if restoring {
-                install_or_use(&manager, strip_version_prefix(&version)).await?;
+                install_or_use(manager, strip_version_prefix(&version)).await?;
             } else {
                 manager.install(strip_version_prefix(&version)).await?;
             }
         }
         "swift" => {
-            install_or_use(&SwiftManager::new(), strip_version_prefix(&version)).await?;
+            install_or_use(SwiftManager::new(), strip_version_prefix(&version)).await?;
         }
         other => {
             let Some(manager) = GenericToolManager::for_name(other) else {
@@ -257,7 +279,7 @@ async fn select_version(runtime: &str, version: Option<&str>, restoring: bool) -
                     known_runtimes().unwrap_or_default().join(", ")
                 );
             };
-            install_or_use(&manager, strip_version_prefix(&version)).await?;
+            install_or_use(manager, strip_version_prefix(&version)).await?;
         }
     }
 
@@ -271,25 +293,31 @@ pub fn uninstall_version(runtime: &str, version: &str) -> Result<()> {
     crate::core::security::validate_package_name(runtime)?;
     let runtime = canonical_runtime_name(runtime);
     crate::core::security::validate_runtime_version(version)?;
+    let normalized = strip_version_prefix(version);
+    crate::core::security::validate_runtime_version(normalized)?;
+    anyhow::ensure!(
+        !normalized.starts_with(['v', 'V']),
+        "Invalid runtime version '{version}': repeated version prefix"
+    );
 
     ui::print_header("OMG", &format!("Removing {runtime} version {version}"));
     ui::print_spacer();
 
     match runtime.as_str() {
-        "node" => NodeManager::new().uninstall(strip_version_prefix(version))?,
-        "python" => PythonManager::new().uninstall(strip_version_prefix(version))?,
+        "node" => NodeManager::new().uninstall(normalized)?,
+        "python" => PythonManager::new().uninstall(normalized)?,
         "rust" => RustManager::new().uninstall(version)?,
-        "go" => GoManager::new().uninstall(strip_version_prefix(version))?,
-        "ruby" => RubyManager::new().uninstall(strip_version_prefix(version))?,
+        "go" => GoManager::new().uninstall(normalized)?,
+        "ruby" => RubyManager::new().uninstall(normalized)?,
         "java" => JavaManager::new().uninstall(version)?,
-        "bun" => BunManager::new().uninstall(strip_version_prefix(version))?,
-        "pi" => PiManager::new().uninstall(strip_version_prefix(version))?,
-        "deno" => DenoManager::new().uninstall(strip_version_prefix(version))?,
-        "zig" => ZigManager::new().uninstall(strip_version_prefix(version))?,
-        "dotnet" => DotnetManager::new().uninstall(strip_version_prefix(version))?,
-        "erlang" => ErlangManager::new().uninstall(strip_version_prefix(version))?,
-        "php" => PhpManager::new().uninstall(strip_version_prefix(version))?,
-        "swift" => SwiftManager::new().uninstall(strip_version_prefix(version))?,
+        "bun" => BunManager::new().uninstall(normalized)?,
+        "pi" => PiManager::new().uninstall(normalized)?,
+        "deno" => DenoManager::new().uninstall(normalized)?,
+        "zig" => ZigManager::new().uninstall(normalized)?,
+        "dotnet" => DotnetManager::new().uninstall(normalized)?,
+        "erlang" => ErlangManager::new().uninstall(normalized)?,
+        "php" => PhpManager::new().uninstall(normalized)?,
+        "swift" => SwiftManager::new().uninstall(normalized)?,
         other => {
             let Some(manager) = GenericToolManager::for_name(other) else {
                 anyhow::bail!(
@@ -322,6 +350,10 @@ fn print_installed_versions(installed: Vec<String>, current: Option<&str>) {
     }
 }
 
+fn remote_listing_command(runtime: &str) -> Option<String> {
+    (runtime != "pi").then(|| format!("omg list {runtime} --available"))
+}
+
 fn print_listed_versions(
     runtime: &str,
     installed: Result<Vec<String>>,
@@ -330,9 +362,13 @@ fn print_listed_versions(
     let installed =
         installed.with_context(|| format!("Failed to list installed {runtime} versions"))?;
     if installed.is_empty() {
-        ui::print_info(format!(
-            "No installed versions. Run `omg list {runtime} --available` to see available versions."
-        ));
+        if let Some(command) = remote_listing_command(runtime) {
+            ui::print_info(format!(
+                "No installed versions. Run `{command}` to see available versions."
+            ));
+        } else {
+            ui::print_info("No installed versions. Use `omg use pi <exact-version>`.");
+        }
     } else {
         print_installed_versions(installed, current);
     }
@@ -432,64 +468,19 @@ pub async fn list_versions(runtime: Option<&str>, available: bool, json: bool) -
     }
 
     let Some(rt) = runtime else {
-        // List all installed runtimes (parallel probe)
-        ui::print_header("OMG", "Installed runtime versions");
+        // Without a runtime argument, list the supported runtimes that can be
+        // queried for remote releases instead of probing local installations.
+        ui::print_header("OMG", "Available runtimes");
         ui::print_spacer();
-
-        let (
-            node_res,
-            py_res,
-            rust_res,
-            go_res,
-            ruby_res,
-            java_res,
-            bun_res,
-            pi_res,
-            deno_res,
-            zig_res,
-            dotnet_res,
-            erlang_res,
-            php_res,
-            swift_res,
-        ) = tokio::join!(
-            tokio::task::spawn_blocking(|| NodeManager::new().current_version()),
-            tokio::task::spawn_blocking(|| PythonManager::new().current_version()),
-            tokio::task::spawn_blocking(|| RustManager::new().current_version()),
-            tokio::task::spawn_blocking(|| GoManager::new().current_version()),
-            tokio::task::spawn_blocking(|| RubyManager::new().current_version()),
-            tokio::task::spawn_blocking(|| JavaManager::new().current_version()),
-            tokio::task::spawn_blocking(|| BunManager::new().current_version()),
-            tokio::task::spawn_blocking(|| PiManager::new().current_version()),
-            tokio::task::spawn_blocking(|| DenoManager::new().current_version()),
-            tokio::task::spawn_blocking(|| ZigManager::new().current_version()),
-            tokio::task::spawn_blocking(|| DotnetManager::new().current_version()),
-            tokio::task::spawn_blocking(|| ErlangManager::new().current_version()),
-            tokio::task::spawn_blocking(|| PhpManager::new().current_version()),
-            tokio::task::spawn_blocking(|| SwiftManager::new().current_version()),
+        println!(
+            "{} Specify a runtime to list remote releases (for example: `omg list node --available`):",
+            style::informative("→")
         );
-
-        for (name, res) in [
-            ("Node.js", node_res),
-            ("Python", py_res),
-            ("Rust", rust_res),
-            ("Go", go_res),
-            ("Ruby", ruby_res),
-            ("Java", java_res),
-            ("Bun", bun_res),
-            ("Pi", pi_res),
-            ("Deno", deno_res),
-            ("Zig", zig_res),
-            (".NET", dotnet_res),
-            ("Erlang/OTP", erlang_res),
-            ("PHP", php_res),
-            ("Swift", swift_res),
-        ] {
-            let version = res.with_context(|| format!("Failed to inspect {name} versions"))?;
-            if let Some(v) = version {
-                ui::print_list_item(name, Some(&v));
+        for name in known_runtimes()? {
+            if let Some(command) = remote_listing_command(&name) {
+                ui::print_list_item(&name, Some(&command));
             }
         }
-
         ui::print_spacer();
         return Ok(());
     };
@@ -497,7 +488,6 @@ pub async fn list_versions(runtime: Option<&str>, available: bool, json: bool) -
     ui::print_header("OMG", &format!("{rt} versions"));
     ui::print_spacer();
 
-    // `!available` already returned above, so all arms here list remote versions
     match canonical_runtime_name(rt).as_str() {
         "node" => {
             let mgr = NodeManager::new();
@@ -654,6 +644,15 @@ mod tests {
     use super::{canonical_runtime_name, validate_requested_version};
 
     #[test]
+    fn remote_listing_skips_pi_and_supports_registry_tools() {
+        assert_eq!(super::remote_listing_command("pi"), None);
+        assert_eq!(
+            super::remote_listing_command("ripgrep").as_deref(),
+            Some("omg list ripgrep --available")
+        );
+    }
+
+    #[test]
     fn active_versions_snapshot_preserves_nearest_pins_and_rereads_changes()
     -> Result<(), anyhow::Error> {
         let root = tempfile::tempdir()?;
@@ -717,6 +716,16 @@ mod tests {
         assert!(!versions.iter().any(|(runtime, _)| runtime == "go"));
         assert!(!versions.iter().any(|(runtime, _)| runtime == "zig"));
         Ok(())
+    }
+
+    #[test]
+    fn prefixed_versions_cannot_hide_reserved_components() {
+        for version in ["v", "v.", "v..", "vCuRrEnT", "v--help"] {
+            assert!(validate_requested_version("node", version).is_err());
+            assert!(super::validate_restore_version("golang", version).is_err());
+            assert!(super::validate_restore_version("ripgrep", version).is_err());
+        }
+        assert!(validate_requested_version("node", "v22.0.0").is_ok());
     }
 
     #[test]
@@ -934,5 +943,11 @@ mod tests {
         // Uninstalled registry tools still resolve to a (empty) version entry.
         let entry = super::installed_json_entry("ripgrep").expect("probe must succeed");
         assert!(entry.is_some(), "registry tools need a JSON entry");
+    }
+
+    #[test]
+    fn print_listed_versions_handles_empty_pi_runtime() {
+        super::print_listed_versions("pi", Ok(Vec::new()), None)
+            .expect("empty pi listing must succeed");
     }
 }

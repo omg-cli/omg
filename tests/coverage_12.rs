@@ -70,6 +70,7 @@ impl FakeRuntime {
             [
                 ("PATH", Some(shadowed.as_str())),
                 (FAKE_LOG_ENV, Some(self.log_path.to_str().unwrap())),
+                ("OMG_TEST_MODE", Some("1")),
             ],
             || f(self),
         )

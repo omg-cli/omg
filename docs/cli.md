@@ -102,7 +102,7 @@ command unless the parser disables a version flag for that command.
 | `omg ci init <provider>` | Generate CI for `github`, `gitlab`, or `circleci`; `--advanced` adds a Rust dependency audit and SBOM, requiring a Cargo project. `validate` and `cache` have no additional options. |
 | `omg migrate export` / `import <manifest>` | Export accepts `--output`/`-o`; import accepts `--dry-run`. |
 | `omg team init <team-id>` | `--name`/`-n`. `roles list`, `golden-path list`, and `golden-path delete <name>` have no additional options. |
-| `omg team golden-path create <name>` | `--node`, `--python`, and `--packages`. `compliance` accepts `--export` and `--enforce`; `activity` accepts `--days`/`-d`. |
+| `omg team golden-path create <name>` | `--node`, `--python`, and `--packages` (comma-separated names). `compliance` accepts `--export` and `--enforce`; `activity` accepts `--days`/`-d`. |
 | `omg container run <image> [-- <command...>]` | `--name`/`-n`, `--detach`/`-d`, `--interactive`/`-i`, `--env`/`-e` (repeatable `KEY=VALUE`), `--volume` (repeatable `HOST:CONTAINER`), and `--workdir`/`-w`. |
 | `omg container shell` | `--image`/`-i`, `--workdir`/`-w`, repeatable `--env`/`-e`, and repeatable `--volume`; the default image is `ubuntu:24.04`. |
 | `omg container build` | `--dockerfile`/`-f`, `--tag`/`-t`, `--no-cache`, repeatable `--build-arg`, and `--target`. `list`, `images`, `pull <image>`, `stop <container>`, and `exec <container> [-- <command...>]` have no additional options. |
@@ -588,9 +588,9 @@ omg use <runtime> [version]
 | `bun` | `bunjs` | `.bun-version` |
 | `python` | `python3` | `.python-version` |
 | `go` | `golang` | `.go-version` |
-| `rust` | `rustlang` | `rust-toolchain.toml` |
+| `rust` | `rustlang` | `rust-toolchain`, `rust-toolchain.toml` |
 | `ruby` | | `.ruby-version` |
-| `java` | | `.java-version` |
+| `java` | `jdk`, `openjdk` | `.java-version` |
 | `pi` | | `.tool-versions` |
 | `deno` | | `.deno-version`, `.dvmrc` |
 | `zig` | `ziglang` | `.zig-version` |
@@ -1104,7 +1104,7 @@ omg run build,test,lint --parallel
 **JavaScript Package Manager Priority:**
 
 1. `packageManager` field in package.json
-2. Lockfile detection: `bun.lockb` → `pnpm-lock.yaml` → `yarn.lock` → `package-lock.json`
+2. Lockfile detection in order of precedence is Bun (`bun.lock` or `bun.lockb`), pnpm (`pnpm-lock.yaml`), Yarn (`yarn.lock`), and npm (`package-lock.json` or `npm-shrinkwrap.json`).
 3. Default: bun (if available) → npm
 
 ---
@@ -1193,28 +1193,10 @@ omg tool search docker
 omg tool registry
 ```
 
-**Tool Registry:**
-
-OMG includes a curated registry of **54 GitHub-release tools**. The exact
-registry names in `src/runtimes/tool_registry.rs` are:
-
-```text
-ripgrep fd bat eza fzf zoxide starship just task jq yq gh lazygit delta
-neovim helix zellij helm k9s terraform opentofu vault consul minikube kind
-kustomize tilt skaffold lazydocker glow pandoc shellcheck shfmt hadolint
-actionlint hyperfine tokei dust duf procs ruff uv fnm protoc terragrunt packer
-dive golangci-lint delve stylua kotlin scala elixir ghcup
-```
-
-The registry is separate from the 13 language runtimes and the Pi coding harness. Together they
-make 68 registered runtime/tool names, but each publisher may expose only
-some operating systems or architectures.
-
-**Tool Resolution:**
-
-1. Check the built-in registry for optimal source
-2. Fall back to interactive selection if not in registry
-3. Install to isolated `~/.local/share/omg/tools/`
+Use `omg tool registry` to see each tool's registry name and package manager.
+For example, `jq` uses Pacman and `prettier` uses npm. When a name is absent
+from the registry, an interactive shell lets you choose a source. For
+versioned GitHub-release tools, see [omg use](#omg-use).
 
 **Secure tool installs:**
 
@@ -1246,18 +1228,17 @@ into the user's home. Cargo receives an isolated `CARGO_HOME` and cannot delegat
 Git fetching to a host CLI. pip configuration files are disabled explicitly so
 global `extra-index-url` settings cannot reintroduce dependency confusion.
 
-Some legitimate tools or private registries need a narrower policy. Exceptions
-are comma-separated exact package names and apply only to the current command:
+An exception matches the package name the selected manager receives. For
+example, the registry alias `rg` resolves to the Pacman package `ripgrep`.
+Set an exception only for the installation that needs it.
 
-```bash
-OMG_TOOL_DANGEROUSLY_ALLOW_ALL_NPM_SCRIPTS="@scope/reviewed-cli" omg tool install reviewed-cli
-OMG_TOOL_ALLOW_PIP_SDISTS="reviewed-cli" omg tool install reviewed-cli
-OMG_TOOL_ALLOW_CARGO_UNLOCKED="reviewed-cli" omg tool install reviewed-cli
-OMG_TOOL_ALLOW_HOST_ENV="npm:@company/private-cli" omg tool install private-cli
-OMG_TOOL_ALLOW_UNVERIFIED="npm:@company/private-cli" omg tool install private-cli
-OMG_TOOL_ALLOW_GO_CGO="reviewed-cli" omg tool install reviewed-cli
-OMG_TOOL_ALLOW_GO_TOOLCHAIN_DOWNLOAD="reviewed-cli" omg tool install reviewed-cli
-```
+| Exception | Value for one reviewed package |
+| --- | --- |
+| `OMG_TOOL_DANGEROUSLY_ALLOW_ALL_NPM_SCRIPTS` | npm package name, including its scope |
+| `OMG_TOOL_ALLOW_PIP_SDISTS` | pip package name |
+| `OMG_TOOL_ALLOW_CARGO_UNLOCKED` | Cargo crate name |
+| `OMG_TOOL_ALLOW_HOST_ENV`, `OMG_TOOL_ALLOW_UNVERIFIED` | `manager:package` |
+| `OMG_TOOL_ALLOW_GO_CGO`, `OMG_TOOL_ALLOW_GO_TOOLCHAIN_DOWNLOAD` | Go package path |
 
 OMG prints a `Security override:` warning for every matching exception before
 the package manager starts. Treat an unexpected warning as a reason to stop and
@@ -1394,7 +1375,7 @@ omg self-update [OPTIONS] [aliases: up]
 
 - **Paired Binary Updates**: Installs `omg` and `omgd` from the same verified release archive. Both files are staged before replacement; failures restore the previous files. Each replacement is atomic, but the pair is not one atomic filesystem transaction.
 - **Progress Tracking**: Real-time progress bar showing download speed and estimated time remaining.
-- **Verification**: Automatically verifies the signature of the downloaded binary before installation.
+- **Verification**: Verifies the release archive’s SHA-256 checksum and, by default, its GitHub build attestation before extracting the binaries.
 
 Archives missing either binary are rejected before installation. Restart any running daemon after updating to load the new code; replacing its executable does not restart it. For the systemd user service, run `systemctl --user restart omgd.service`. Otherwise stop the existing daemon through the mechanism used to launch it, then run `omg daemon`. An update that reports a rollback problem identifies retained recovery files and must not be treated as successful.
 
@@ -1554,6 +1535,8 @@ omg env <SUBCOMMAND>
 | ------------ | ------------- |
 | `capture` | Capture current state to `omg.lock` |
 | `check` | Check for drift against `omg.lock` |
+| `export` | Export `omg.lock` to a portable format |
+| `plan` | Preview changes needed to match `omg.lock` |
 | `share` | Share via GitHub Gist |
 | `sync <url>` | Sync from a shared Gist |
 
@@ -1570,8 +1553,8 @@ omg env check
 # never store a literal token in shell history or startup files)
 omg env share
 
-# Sync from shared environment
-omg env sync https://gist.github.com/user/abc123
+# Sync from shared environment (32-character hex Gist ID placeholder)
+omg env sync https://gist.github.com/user/0123456789abcdef0123456789abcdef
 ```
 
 ---
@@ -1593,7 +1576,7 @@ omg team <SUBCOMMAND>
 | `init <team-id>` | Initialize team workspace |
 | `join <url>` | Join existing team |
 | `status` | Show team sync status |
-| `push` | Push local environment to team |
+| `push` | Update local team lockfile (and optionally commit); push to remote separately (see [Team workflow](./team.md)) |
 | `pull` | Pull team environment |
 | `members` | List team members |
 | `dashboard` | Interactive team TUI |
@@ -1608,13 +1591,13 @@ omg team <SUBCOMMAND>
 # Initialize team workspace
 omg team init mycompany/frontend --name "Frontend Team"
 
-# Join existing team (gist.github.com URL with a Gist ID)
-omg team join https://gist.github.com/mycompany/abc123def456
+# Join existing team (gist.github.com URL with a valid Gist ID)
+omg team join https://gist.github.com/mycompany/0123456789abcdef0123456789abcdef
 
 # Check status
 omg team status
 
-# Push changes
+# Update local team lockfile (publish to remote separately via git push; see docs/team.md)
 omg team push
 
 # Pull updates
@@ -1624,10 +1607,10 @@ omg team pull
 omg team members
 
 # Create golden path template
-omg team golden-path create frontend-setup --node 20 --packages "eslint prettier"
+omg team golden-path create frontend-setup --node 20 --packages eslint,prettier
 
-# Check compliance and export a report file
-omg team compliance --export compliance-report.json
+# Check compliance status
+omg team compliance
 
 # View activity
 omg team activity --days 30
@@ -1725,6 +1708,8 @@ omg ci validate
 omg ci cache
 ```
 
+> **Security note:** Cache only rebuildable cache paths (such as `$OMG_CACHE_DIR` / `$XDG_CACHE_HOME/omg`). Explicitly exclude user data directories, account identity/license material, and command history from shared CI caches.
+
 **Generated config:** GitHub Actions checks for `gh`, downloads the official OMG installer from the release tag matching the generating CLI, and pins `OMG_VERSION` to that tag. The installer verifies the release archive checksum and GitHub build attestation. GitLab and CircleCI expect OMG to be installed by the runner operator; their preflight checks that the binary exists and runs `--version`, but does not verify provenance. Build those runner images from a release whose provenance you verified separately. All templates check `omg.lock` when present, then run `omg run build` and `omg run test`. The advanced Rust-only security job also runs `cargo audit` and creates CycloneDX Cargo-dependency SBOMs with `cargo-cyclonedx --all`, collecting every workspace member's output in the `security-sboms` artifact. These include transitive dependencies for the runner's host target and the project's default Cargo features; they do not describe packages installed on the CI runner or all target and feature combinations.
 
 ---
@@ -1788,8 +1773,7 @@ omg fleet status
 
 **Status shows:**
 
-- Compliance percentage
-- Machines by state (compliant, drifted, offline)
+- Recent fleet activity and machine summary (not live verified compliance or cross-machine environment comparison)
 - Team breakdown
 
 ---
@@ -1912,7 +1896,7 @@ omg dash [aliases: d]
 | ----- | -------- |
 | `q` | Quit |
 | `r` | Refresh |
-| `/` | Search packages |
+| `/` | Search on the Packages tab |
 | `Tab` | Switch view |
 
 ---
@@ -2017,7 +2001,7 @@ omgd --socket /path/to/socket  # Custom socket path
 
 ## Prompt counters
 
-Prompt counters and hot-path queries run through the main `omg` binary without starting the full async runtime.
+Run these commands from a shell prompt to print package counts. The backend determines whether a counter can use cached data.
 
 ```bash
 omg <subcommand>
@@ -2031,21 +2015,6 @@ omg <subcommand>
 - `oc`: orphan count
 
 These counters have no universal latency guarantee.
-
-**Hot-path commands:**
-
-- `status`: system status
-- `search` / `s`: package search
-- `install` / `i`: package installation
-- `remove` / `r`: package removal
-- `update` / `u`: package update
-- `sync` / `sy`: database sync
-- `info`: package details
-- `list` / `ls`: list runtimes
-- `dash` / `d`: terminal dashboard
-- `self-update` / `up`: update CLI and daemon binaries together
-
-Execution paths and costs depend on the backend and daemon availability.
 
 **Examples:**
 
@@ -2064,7 +2033,7 @@ omg info vim
 
 ## Global Options
 
-These options work with all commands:
+The parser accepts these global options. Output support varies by command.
 
 | Option | Short | Description |
 | -------- | ------- | ------------- |
@@ -2072,7 +2041,7 @@ These options work with all commands:
 | `--version` | `-V` | Show version |
 | `--verbose` | `-v` | Increase verbosity; repeat (`-vv`) for more detail, also streams package build output live |
 | `--quiet` | `-q` | Suppress non-essential output (command results still print) |
-| `--json` | | Output in JSON format (for scripting). Implies quiet output: stdout carries pure JSON while diagnostics go to stderr |
+| `--json` | | Request JSON and quiet output. Check the command's documented output before parsing stdout |
 | `--all-commands` | | Show all commands including advanced ones |
 
 ---

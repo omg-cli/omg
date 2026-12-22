@@ -18,6 +18,7 @@ const start = Schema.Struct({
 export const parseCloudCiRequest = Schema.decodeUnknownSync(start);
 
 export const cloudCiChecks = expectedCloudChecks("refs/heads/main");
+
 export const cloudCiPlanSha256 = createHash("sha256").update(planIdentity).digest("hex");
 
 export class CloudCiEngineFailure extends Error {
@@ -43,12 +44,16 @@ export async function verifyCloudCiObjects(receipt, load) {
         ...(receipt.verificationReports ?? []),
         ...(receipt.testAuditReports ?? []),
     ];
+
     for (const object of objects) {
         const response = await load(object.key);
+
         if (!response.ok || !response.body)
             throw new Error(`Cloudflare CI evidence unavailable: ${object.key}.`);
         const hash = createHash("sha256");
+
         for await (const chunk of response.body) hash.update(chunk);
+
         if (hash.digest("hex") !== object.sha256)
             throw new Error(`Cloudflare CI evidence hash mismatch: ${object.key}.`);
     }
@@ -121,6 +126,7 @@ export function verifyCloudCiReceipt(receipt, expected, policy) {
 
     if (policy.proposalSha256 !== undefined && !/^[a-f0-9]{64}$/.test(policy.proposalSha256))
         throw new Error("Cloudflare CI proposal identity is invalid.");
+
     if (policy.testAuditSha256 !== undefined && (!/^[a-f0-9]{64}$/.test(policy.testAuditSha256) || policy.proposalSha256))
         throw new Error("Cloudflare CI audit identity is invalid.");
     const id = `cl-${request.runId}-${request.attempt}-${request.sha}${policy.testAuditSha256 ? `-ta-${policy.testAuditSha256.slice(0, 16)}` : policy.proposalSha256 ? `-v-${policy.proposalSha256.slice(0, 16)}` : ""}`;
@@ -150,12 +156,14 @@ export function verifyCloudCiReceipt(receipt, expected, policy) {
     const verificationNames = policy.proposalSha256
         ? ["regression-baseline.json", "regression-patched.json"]
         : [];
+
     if (
         receipt.verificationReports.length !== verificationNames.length ||
         new Set(receipt.verificationReports.map((report) => report.name)).size !==
             verificationNames.length ||
         receipt.verificationReports.some((report) => {
             const role = report.name === "regression-baseline.json" ? "baseline" : "patched";
+
             return (
                 !verificationNames.includes(report.name) ||
                 report.key !== `reports/${id}/${report.name}` ||

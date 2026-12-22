@@ -257,7 +257,20 @@ fn run_with_fixture_env<T>(
                 Some(std::ffi::OsStr::new("127.0.0.1,localhost")),
             ),
         ],
-        f,
+        || {
+            // Privileged callers ignore environment overrides. Never sync host catalogs.
+            assert_eq!(
+                omg_lib::core::paths::pacman_conf_path(),
+                fixture.conf_path,
+                "run the mock mirror tests as an unprivileged user"
+            );
+            assert_eq!(
+                omg_lib::core::paths::pacman_sync_dir_result().expect("resolve fixture sync path"),
+                fixture.sync_dir,
+                "refusing to write outside the mock sync directory"
+            );
+            f()
+        },
     )
 }
 
@@ -372,6 +385,10 @@ fn all_404_sync_fails_naming_failed_db_count_without_writing_files() {
     server.assert_request("attempted GET core.db", |r| {
         r.method == "GET" && r.path == core_path
     });
+    let extra_path = format!("/extra/os/{}/extra.db", arch());
+    server.assert_request("attempted GET extra.db", |r| {
+        r.method == "GET" && r.path == extra_path
+    });
 
     // No partial or placeholder database files may be written on failure.
     let written: Vec<_> = std::fs::read_dir(&fixture.sync_dir)
@@ -399,7 +416,13 @@ fn existing_db_sends_if_modified_since_and_304_preserves_cached_file() {
 
     let fixture = make_fixture(&["core"]);
     let cached_bytes = catalog("fixture-cached");
-    std::fs::write(fixture.sync_dir.join("core.db"), &cached_bytes).expect("seed cached core.db");
+    let cached_path = fixture.sync_dir.join("core.db");
+    std::fs::write(&cached_path, &cached_bytes).expect("seed cached core.db");
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::open(&cached_path)
+        .expect("open cached database")
+        .set_modified(modified)
+        .expect("set cached database mtime");
 
     let core_path = format!("/core/os/{}/core.db", arch());
 
@@ -422,16 +445,20 @@ fn existing_db_sends_if_modified_since_and_304_preserves_cached_file() {
     );
 
     // The conditional request must carry the local file's mtime.
+    let expected_date = httpdate::fmt_http_date(modified);
     server.assert_request("GET core.db with If-Modified-Since", |r| {
         r.method == "GET"
             && r.path == core_path
-            && r.if_modified_since
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
+            && r.if_modified_since.as_deref() == Some(expected_date.as_str())
     });
 
     // Success came from the cache: the file must be untouched.
-    let after = std::fs::read(fixture.sync_dir.join("core.db")).expect("core.db still present");
+    let after = std::fs::read(&cached_path).expect("core.db still present");
+    assert_eq!(
+        cached_path.metadata().unwrap().modified().unwrap(),
+        modified,
+        "304 must preserve the timestamp for the next conditional request"
+    );
     assert_eq!(
         after, cached_bytes,
         "cached core.db must not be rewritten on 304"

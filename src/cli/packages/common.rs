@@ -68,8 +68,6 @@ pub(crate) async fn try_daemon_list_updates() -> Option<Vec<UpdateInfo>> {
 /// invariant established in `sync_db.rs`). Daemon absence is normal; a
 /// connected daemon that rejects the refresh is a consistency failure and is
 /// reported.
-// Visible to the Arch update lane: after `pm.sync()` the daemon still
-// serves its frozen pre-sync snapshot until this refresh swaps it.
 #[cfg(unix)]
 pub(crate) async fn refresh_daemon_index_after_sync() -> Result<()> {
     match DaemonClient::connect().await {
@@ -156,9 +154,12 @@ pub(crate) async fn update_official_only(
     no_sync: bool,
     mode: UpdateMode,
 ) -> Result<()> {
-    let pm = crate::package_managers::get_package_manager()?;
+    let backend = crate::package_managers::resolve_backend()?;
+    let pm = crate::package_managers::manager_for(backend)?;
+    // The mock Fedora manager also reports "dnf". Only a live backend may
+    // preview or apply a transaction through the system DNF executable.
     #[cfg(feature = "fedora")]
-    let fedora = pm.name() == "dnf";
+    let fedora = backend == crate::package_managers::Backend::Fedora;
     #[cfg(feature = "fedora")]
     let cached_fedora_upgrade =
         matches!(mode, UpdateMode::Turbo) || matches!(mode, UpdateMode::Standard) && no_sync;
@@ -202,7 +203,7 @@ pub(crate) async fn update_official_only(
         // The elevated DNF planner uses the system cache, which may have
         // different updates from the caller's read-only preview.
         crate::cli::modern_ui::print_info("DNF will plan the upgrade using the system cache.");
-        if confirm_proceed_with_upgrade(yes).await? {
+        if confirm_upgrade(yes, console::user_attended()).await? {
             apply_fedora_upgrade(true, "System DNF cache").await?;
         }
         return Ok(());
@@ -235,7 +236,7 @@ pub(crate) async fn update_official_only(
         let preview = crate::package_managers::DnfPackageManager::preview_cached_upgrade().await?;
         if preview.has_changes {
             print_dnf_preview(&preview);
-            if !dry_run && !check_only && confirm_proceed_with_upgrade(yes).await? {
+            if !dry_run && !check_only && confirm_upgrade(yes, console::user_attended()).await? {
                 apply_fedora_upgrade(cached_fedora_upgrade, "DNF upgrade plan").await?;
             }
             return Ok(());
@@ -270,7 +271,7 @@ pub(crate) async fn update_official_only(
         return Ok(());
     }
 
-    if !confirm_proceed_with_upgrade(yes).await? {
+    if !confirm_upgrade(yes, console::user_attended()).await? {
         return Ok(());
     }
 
@@ -331,14 +332,13 @@ async fn apply_fedora_upgrade(cached: bool, detail: &str) -> Result<()> {
     Ok(())
 }
 
-async fn confirm_proceed_with_upgrade(yes: bool) -> Result<bool> {
+/// Confirm a system upgrade unless `--yes` was supplied, honoring the caller's
+/// effective terminal attendance (e.g. outer TTY state across an Omarchy PTY).
+pub(crate) async fn confirm_upgrade(yes: bool, attended: bool) -> Result<bool> {
     if yes {
         return Ok(true);
     }
-    anyhow::ensure!(
-        console::user_attended(),
-        "Use --yes for non-interactive updates"
-    );
+    anyhow::ensure!(attended, "Use --yes for non-interactive updates");
     println!();
     let confirmed = tokio::task::spawn_blocking(|| {
         dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
@@ -402,8 +402,7 @@ async fn confirm_attended(prompt: String, yes: bool, action: &'static str) -> Re
 /// Confirm destructive cleanup unless the caller supplied `--yes`.
 ///
 /// Fails closed on non-TTY so scripts must pass `--yes`.
-/// Only compiled where the cleanup call site in `clean.rs` is live.
-#[cfg(any(feature = "arch", feature = "debian", not(feature = "debian-pure")))]
+#[cfg(any(feature = "arch", feature = "debian", test))]
 pub(crate) async fn confirm_cleanup(yes: bool) -> Result<bool> {
     confirm_attended("Proceed with cleanup?".to_string(), yes, "cleanup").await
 }
@@ -473,7 +472,9 @@ mod tests {
         use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
         const CASE: &str = "cli::packages::common::tests::daemon_update_probe_preserves_multilib_identity_over_a_private_socket";
-        if crate::core::testing::run_isolated_test(CASE) {
+        if crate::core::testing::run_isolated_test(CASE)
+            || crate::config::Settings::rerun_test_unprivileged(CASE)
+        {
             return Ok(());
         }
         let directory = tempfile::Builder::new()
@@ -574,11 +575,23 @@ mod tests {
 
     #[test]
     fn no_sync_official_update_runs_with_a_backend_without_cached_admission() -> Result<()> {
+        const NAME: &str = "cli::packages::common::tests::no_sync_official_update_runs_with_a_backend_without_cached_admission";
+        verify_mock_update(NAME, "debian", "curl")
+    }
+
+    #[cfg(feature = "fedora")]
+    #[test]
+    fn mock_dnf_update_uses_only_the_fixture_database() -> Result<()> {
+        const NAME: &str =
+            "cli::packages::common::tests::mock_dnf_update_uses_only_the_fixture_database";
+        verify_mock_update(NAME, "fedora", "git")
+    }
+
+    fn verify_mock_update(test_name: &str, distro: &str, package: &str) -> Result<()> {
         use crate::package_managers::{Backend, PackageManager, mock::MockPackageManager};
         use anyhow::Context;
 
-        const NAME: &str = "cli::packages::common::tests::no_sync_official_update_runs_with_a_backend_without_cached_admission";
-        if crate::core::testing::run_isolated_test(NAME) {
+        if crate::core::testing::run_isolated_test(test_name) {
             return Ok(());
         }
         let fixture = tempfile::tempdir()?;
@@ -586,22 +599,27 @@ mod tests {
         temp_env::with_vars(
             [
                 ("OMG_TEST_MODE", Some("1")),
-                ("OMG_TEST_DISTRO", Some("debian")),
+                ("OMG_TEST_DISTRO", Some(distro)),
                 ("OMG_DISABLE_DAEMON", Some("1")),
                 ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
                 ("OMG_DATA_DIR", Some(data)),
             ],
             || {
                 assert_eq!(crate::package_managers::resolve_backend()?, Backend::Mock);
-                let manager = MockPackageManager::new_in("debian", fixture.path());
-                manager.set_installed_version("curl", "1.0.0")?;
-                manager.set_available_version("curl", "2.0.0")?;
+                let manager = MockPackageManager::new_in(distro, fixture.path());
+                manager.set_installed_version(package, "1.0.0")?;
+                manager.set_available_version(package, "2.0.0")?;
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
                     .block_on(async {
                         assert_eq!(manager.list_updates().await?.len(), 1);
-                        update_official_only(false, true, false, true, UpdateMode::Standard).await
+                        update_official_only(false, true, false, true, UpdateMode::Standard)
+                            .await?;
+                        assert!(manager.list_updates().await?.is_empty());
+                        let installed = manager.removal_plan(&[package.to_owned()]).await?;
+                        assert_eq!(installed[0].version, "2.0.0");
+                        Ok(())
                     })
             },
         )
@@ -627,10 +645,12 @@ mod tests {
     #[tokio::test]
     #[cfg(any(feature = "debian", feature = "debian-pure", not(feature = "arch")))]
     async fn update_path_refreshes_daemon_index_before_probing_its_update_list() {
-        use crate::package_managers::PackageManager;
         use std::sync::{Arc, Mutex};
 
-        let pm = crate::package_managers::mock::MockPackageManager::new("arch");
+        let fixture = tempfile::tempdir().expect("isolated mock state");
+        let pm = crate::package_managers::mock::MockPackageManager::new_in("arch", fixture.path());
+        pm.set_installed_version("curl", "1.0").expect("installed");
+        pm.set_available_version("curl", "2.0").expect("available");
         let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
         let refresh_order = Arc::clone(&order);
@@ -650,12 +670,10 @@ mod tests {
         .await
         .expect("post-sync update sequence must succeed");
 
-        let direct = pm.list_updates().await.expect("mock list_updates");
-        assert_eq!(
-            updates.len(),
-            direct.len(),
-            "fallback must query the package manager"
-        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].name, "curl");
+        assert_eq!(updates[0].old_version, "1.0");
+        assert_eq!(updates[0].new_version, "2.0");
         assert_eq!(
             *order.lock().expect("order lock"),
             vec!["refresh", "probe"],
@@ -772,7 +790,6 @@ mod tests {
         assert!(error.to_string().contains("Use --yes"));
     }
 
-    #[cfg(any(feature = "arch", not(feature = "debian-pure")))]
     #[tokio::test]
     async fn cleanup_confirmation_is_skipped_with_yes_without_prompting() {
         // `--yes` must resolve without touching the TTY so scripts and the

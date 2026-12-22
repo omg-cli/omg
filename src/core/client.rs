@@ -5,7 +5,6 @@
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::core::paths;
@@ -44,25 +43,114 @@ pub fn validate_socket_with_context(socket_path: &std::path::Path) -> Result<()>
     })
 }
 
-/// Poll until the daemon answers a ping or attempts run out. The daemon
-/// needs time to build its in-memory index and bind the socket.
+/// Poll until the daemon answers a ping or the overall budget expires. The
+/// daemon needs time to build its in-memory index and bind the socket.
 pub fn wait_for_daemon_ready(
     socket_path: &std::path::Path,
     attempts: u32,
     interval: Duration,
 ) -> bool {
+    if attempts == 0 {
+        return false;
+    }
+    let total_budget = interval.saturating_mul(attempts).max(interval);
+    let deadline = std::time::Instant::now() + total_budget;
     for attempt in 0..attempts {
-        if attempt > 0 {
-            std::thread::sleep(interval);
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        if socket_path.exists()
-            && let Ok(mut client) = SyncDaemonClient::acquire_at(socket_path, REQUEST_TIMEOUT)
+        if attempt > 0 {
+            std::thread::sleep(interval.min(remaining));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !remaining.is_zero()
+            && socket_path.exists()
+            && let Ok(mut client) = SyncDaemonClient::acquire_at(socket_path, remaining)
             && client.ping().is_ok()
         {
             return true;
         }
     }
     false
+}
+
+/// Verify kernel-attested daemon peer UID (`unix(7)` / `SO_PEERCRED`) matches
+/// our effective UID so neither sync nor async clients talk to another user's socket.
+fn verify_daemon_peer_uid(peer_uid: std::io::Result<u32>, expected_uid: u32) -> Result<()> {
+    let peer_uid = peer_uid.context("Failed to verify daemon peer credentials")?;
+    anyhow::ensure!(
+        peer_uid == expected_uid,
+        "Refusing daemon socket owned by unexpected UID {peer_uid} (expected {expected_uid})"
+    );
+    Ok(())
+}
+
+/// Read kernel-attested peer UID from a connected synchronous Unix stream
+/// via Linux `SO_PEERCRED` (`unix(7)`).
+#[cfg(target_os = "linux")]
+fn sync_stream_peer_uid(stream: &SyncUnixStream) -> std::io::Result<u32> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let mut cred = nix::libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<nix::libc::ucred>() as nix::libc::socklen_t;
+    // SAFETY: `stream` owns a valid Unix socket fd; `cred` is a valid, aligned
+    // `libc::ucred` writable for `len` bytes, and `len` is initialized to
+    // `size_of::<ucred>()` per getsockopt(2) / unix(7).
+    #[expect(
+        unsafe_code,
+        reason = "std::os::unix::net::UnixStream::peer_cred is unstable; Linux SO_PEERCRED requires getsockopt(2)"
+    )]
+    let rc = unsafe {
+        nix::libc::getsockopt(
+            stream.as_raw_fd(),
+            nix::libc::SOL_SOCKET,
+            nix::libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast::<nix::libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    parse_peer_cred_result(rc, len, cred.uid)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_peer_cred_result(
+    rc: nix::libc::c_int,
+    len: nix::libc::socklen_t,
+    uid: u32,
+) -> std::io::Result<u32> {
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<nix::libc::ucred>() {
+        return Err(std::io::Error::other(format!(
+            "SO_PEERCRED returned unexpected credential length {len}"
+        )));
+    }
+    Ok(uid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_stream_peer_uid(stream: &SyncUnixStream) -> std::io::Result<u32> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let mut euid: nix::libc::uid_t = 0;
+    let mut egid: nix::libc::gid_t = 0;
+    // SAFETY: `stream` owns a valid Unix socket fd; `euid` and `egid` are valid
+    // writable out-pointers for getpeereid(3).
+    #[expect(
+        unsafe_code,
+        reason = "std::os::unix::net::UnixStream has no stable peer_cred; BSD/macOS uses getpeereid(3)"
+    )]
+    let rc = unsafe { nix::libc::getpeereid(stream.as_raw_fd(), &raw mut euid, &raw mut egid) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(euid)
 }
 
 /// Create a new sync connection to the daemon at a specific socket path.
@@ -75,6 +163,9 @@ fn connect_sync_stream_at(
     validate_socket_with_context(socket_path)?;
     let stream = SyncUnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to daemon at {}", socket_path.display()))?;
+
+    let expected_uid = nix::unistd::geteuid().as_raw();
+    verify_daemon_peer_uid(sync_stream_peer_uid(&stream), expected_uid)?;
 
     stream
         .set_read_timeout(Some(timeout))
@@ -105,7 +196,13 @@ pub fn default_socket_path() -> PathBuf {
 /// ```
 pub struct DaemonClient {
     framed: Option<Framed<UnixStream, LengthDelimitedCodec>>,
-    request_id: AtomicU64,
+    request_id: u64,
+}
+
+fn next_id(counter: &mut u64) -> u64 {
+    let id = *counter;
+    *counter = id.wrapping_add(1);
+    id
 }
 
 fn is_truthy_env_value(value: &str) -> bool {
@@ -140,18 +237,27 @@ impl DaemonClient {
         if Self::daemon_disabled() {
             anyhow::bail!("Daemon disabled by environment");
         }
+        Self::connect_socket(socket_path).await
+    }
+
+    /// Connect directly to a daemon socket without consulting `OMG_DISABLE_DAEMON`
+    /// or `OMG_TEST_MODE`. Used by `omgd` startup to probe whether a pre-lock
+    /// legacy daemon is still serving the socket before treating it as stale.
+    pub async fn probe_socket(socket_path: PathBuf) -> Result<Self> {
+        Self::connect_socket(socket_path).await
+    }
+
+    async fn connect_socket(socket_path: PathBuf) -> Result<Self> {
         validate_socket_with_context(&socket_path)?;
         tracing::debug!("Connecting to daemon at {:?}", socket_path);
 
-        const MAX_CONNECT_RETRIES: u32 = 2;
-        // Indexed by `attempt`; `attempt < MAX_CONNECT_RETRIES == len()`
-        // whenever a sleep happens, so indexing is in-bounds.
-        const CONNECT_BACKOFF_MS: &[u64] = &[25, 50];
-
-        let mut attempt: u32 = 0;
+        const CONNECT_BACKOFF_MS: [u64; 2] = [25, 50];
+        let mut attempt = 0;
         loop {
             match UnixStream::connect(&socket_path).await {
                 Ok(stream) => {
+                    let expected_uid = nix::unistd::geteuid().as_raw();
+                    verify_daemon_peer_uid(stream.peer_cred().map(|c| c.uid()), expected_uid)?;
                     if attempt > 0 {
                         tracing::debug!("Connected to daemon after {} retries", attempt);
                     } else {
@@ -165,7 +271,7 @@ impl DaemonClient {
                     );
                     return Ok(Self {
                         framed: Some(framed),
-                        request_id: AtomicU64::new(1),
+                        request_id: 1,
                     });
                 }
                 Err(e) => {
@@ -173,8 +279,8 @@ impl DaemonClient {
                         e.kind(),
                         std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
                     );
-                    if !retryable || attempt >= MAX_CONNECT_RETRIES {
-                        let suffix = if attempt >= MAX_CONNECT_RETRIES {
+                    if !retryable || attempt >= CONNECT_BACKOFF_MS.len() {
+                        let suffix = if attempt >= CONNECT_BACKOFF_MS.len() {
                             " after retries"
                         } else {
                             ""
@@ -185,7 +291,7 @@ impl DaemonClient {
                         )));
                     }
 
-                    let backoff_ms = CONNECT_BACKOFF_MS[attempt as usize];
+                    let backoff_ms = CONNECT_BACKOFF_MS[attempt];
                     tracing::debug!(
                         "Connect attempt {} failed ({}), retrying in {}ms",
                         attempt + 1,
@@ -203,10 +309,6 @@ impl DaemonClient {
     pub async fn call(&mut self, request: Request) -> Result<ResponseResult> {
         let id = request.id();
 
-        // Encode and send (versioned frame). The send shares the same timeout
-        // budget as the read: a wedged daemon that stops draining its socket
-        // would otherwise block us indefinitely once the OS send buffer fills.
-        // See https://docs.rs/tokio/latest/tokio/time/fn.timeout.html
         let request_bytes =
             crate::daemon::protocol::encode_frame(&request).context("Failed to encode request")?;
         // The in-flight call owns the stream so cancellation also closes it.
@@ -214,12 +316,12 @@ impl DaemonClient {
         let mut framed = self.framed.take().ok_or_else(|| {
             anyhow::anyhow!("Daemon connection interrupted; reconnect before another request")
         })?;
-        tokio::time::timeout(REQUEST_TIMEOUT, framed.send(request_bytes.into()))
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        tokio::time::timeout_at(deadline, framed.send(request_bytes.into()))
             .await
             .context("Timed out sending request to daemon")??;
 
-        // Read and decode response (version-checked)
-        let response_bytes = tokio::time::timeout(REQUEST_TIMEOUT, framed.next())
+        let response_bytes = tokio::time::timeout_at(deadline, framed.next())
             .await
             .context("Timed out waiting for daemon response")?
             .ok_or_else(|| anyhow::anyhow!("Daemon disconnected"))??;
@@ -230,14 +332,14 @@ impl DaemonClient {
 
     /// Ping the daemon
     pub async fn ping(&mut self) -> Result<String> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self.call(Request::Ping { id }).await?;
         extract_response(response, id, as_ping)
     }
 
     /// Search for packages
     pub async fn search(&mut self, query: &str, limit: Option<usize>) -> Result<SearchResult> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self
             .call(Request::Search {
                 id,
@@ -250,7 +352,7 @@ impl DaemonClient {
 
     /// Get package info
     pub async fn info(&mut self, package: &str) -> Result<DetailedPackageInfo> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self
             .call(Request::Info {
                 id,
@@ -262,14 +364,14 @@ impl DaemonClient {
 
     /// List available package updates via daemon (uses hot ALPM worker)
     pub async fn list_updates(&mut self) -> Result<Vec<UpdateEntry>> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self.call(Request::ListUpdates { id }).await?;
         extract_response(response, id, as_updates)
     }
 
     /// Rebuild the daemon's immutable package index after a database sync.
     pub async fn refresh_index(&mut self) -> Result<usize> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         match self.call(Request::RefreshIndex { id }).await? {
             ResponseResult::IndexRefreshed { packages } => Ok(packages),
             other => anyhow::bail!("Unexpected response to RefreshIndex request {id}: {other:?}"),
@@ -278,7 +380,7 @@ impl DaemonClient {
 
     /// Trigger a security audit
     pub async fn security_audit(&mut self) -> Result<SecurityAuditResult> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self.call(Request::SecurityAudit { id }).await?;
         let result = extract_response(response, id, as_audit)?;
         result.validate().context("Invalid daemon security audit")?;
@@ -287,7 +389,7 @@ impl DaemonClient {
 
     /// Get fuzzy suggestions for a package name
     pub async fn suggest(&mut self, query: &str, limit: Option<usize>) -> Result<Vec<String>> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self
             .call(Request::Suggest {
                 id,
@@ -296,6 +398,15 @@ impl DaemonClient {
             })
             .await?;
         extract_response(response, id, as_suggest)
+    }
+
+    /// Fetch live daemon metrics snapshot
+    pub async fn metrics(&mut self) -> Result<crate::daemon::protocol::MetricsSnapshot> {
+        let id = next_id(&mut self.request_id);
+        match self.call(Request::Metrics { id }).await? {
+            ResponseResult::Metrics(snapshot) => Ok(snapshot),
+            other => anyhow::bail!("Unexpected response to Metrics request {id}: {other:?}"),
+        }
     }
 }
 
@@ -427,7 +538,7 @@ fn sync_roundtrip(stream: &mut SyncUnixStream, request: &Request) -> Result<Resp
 /// Synchronous client for non-async contexts
 pub struct SyncDaemonClient {
     stream: Option<SyncUnixStream>,
-    request_id: AtomicU64,
+    request_id: u64,
 }
 
 impl SyncDaemonClient {
@@ -448,7 +559,7 @@ impl SyncDaemonClient {
         }
         Ok(Self {
             stream: Some(connect_sync_stream_at(socket_path, timeout)?),
-            request_id: AtomicU64::new(1),
+            request_id: 1,
         })
     }
 
@@ -466,14 +577,14 @@ impl SyncDaemonClient {
 
     /// Ping the daemon without an async runtime.
     pub fn ping(&mut self) -> Result<String> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self.call(&Request::Ping { id })?;
         extract_response(response, id, as_ping)
     }
 
     /// Get package info
     pub fn info(&mut self, package: &str) -> Result<DetailedPackageInfo> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self.call(&Request::Info {
             id,
             package: package.to_string(),
@@ -483,7 +594,7 @@ impl SyncDaemonClient {
 
     /// Search packages
     pub fn search(&mut self, query: &str, limit: Option<usize>) -> Result<SearchResult> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self.call(&Request::Search {
             id,
             query: query.to_string(),
@@ -494,7 +605,7 @@ impl SyncDaemonClient {
 
     /// Get system status
     pub fn status(&mut self) -> Result<StatusResult> {
-        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_id(&mut self.request_id);
         let response = self.call(&Request::Status { id })?;
         extract_response(response, id, as_status)
     }
@@ -559,7 +670,7 @@ mod tests {
                     client,
                     super::LengthDelimitedCodec::new(),
                 )),
-                request_id: super::AtomicU64::new(1),
+                request_id: 1,
             },
             super::Framed::new(server, super::LengthDelimitedCodec::new()),
         )
@@ -587,7 +698,7 @@ mod tests {
         (
             super::SyncDaemonClient {
                 stream: Some(client),
-                request_id: super::AtomicU64::new(1),
+                request_id: 1,
             },
             server,
         )
@@ -761,6 +872,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn slow_send_uses_part_of_the_reply_timeout() {
+        use super::StreamExt;
+        let (mut client, mut server) = stream_pair();
+        let mut call = Box::pin(client.call(super::Request::Search {
+            id: 100,
+            query: "x".repeat(super::MAX_FRAME_SIZE / 2),
+            limit: None,
+        }));
+        assert!(futures::poll!(&mut call).is_pending());
+        tokio::time::advance(super::REQUEST_TIMEOUT / 2).await;
+        tokio::time::resume();
+        tokio::select! {
+            received = server.next() => { received.unwrap().unwrap(); }
+            result = &mut call => panic!("request completed before its reply: {result:?}"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(super::REQUEST_TIMEOUT / 2).await;
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), call)
+            .await
+            .expect("the reply should have timed out with the original request")
+            .unwrap_err();
+        assert!(error.to_string().contains("Timed out waiting"), "{error:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn interrupted_stream_cancelled_partial_send_refuses_reuse() {
         let (mut client, server) = stream_pair();
         {
@@ -907,5 +1043,165 @@ mod tests {
             },
         );
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn verify_daemon_peer_uid_rejects_mismatch_and_io_error() {
+        assert!(super::verify_daemon_peer_uid(Ok(1000), 1000).is_ok());
+
+        let mismatch = super::verify_daemon_peer_uid(Ok(1001), 1000).unwrap_err();
+        assert!(
+            mismatch
+                .to_string()
+                .contains("unexpected UID 1001 (expected 1000)"),
+            "{mismatch:#}"
+        );
+
+        let io_err = super::verify_daemon_peer_uid(
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            1000,
+        )
+        .unwrap_err();
+        assert!(
+            io_err
+                .to_string()
+                .contains("Failed to verify daemon peer credentials"),
+            "{io_err:#}"
+        );
+    }
+
+    #[test]
+    fn sync_stream_peer_uid_reads_current_euid() {
+        let (client, _server) = super::SyncUnixStream::pair().expect("unix stream pair");
+        let uid = super::sync_stream_peer_uid(&client).expect("SO_PEERCRED / getpeereid");
+        assert_eq!(uid, nix::unistd::geteuid().as_raw());
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn probe_socket_ignores_omg_disable_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restrict socket dir");
+        let socket_path = dir.path().join("legacy.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket_path).expect("bind unix socket");
+
+        let previous = std::env::var_os("OMG_DISABLE_DAEMON");
+        // SAFETY: serialized by #[serial_test::serial]; restored before return.
+        #[expect(unsafe_code, reason = "serialized test toggles OMG_DISABLE_DAEMON")]
+        unsafe {
+            std::env::set_var("OMG_DISABLE_DAEMON", "1");
+        }
+        let disabled_err = super::DaemonClient::connect_to(socket_path.clone()).await;
+        let probe_ok = super::DaemonClient::probe_socket(socket_path).await;
+        #[expect(unsafe_code, reason = "serialized test restores OMG_DISABLE_DAEMON")]
+        unsafe {
+            match previous {
+                Some(val) => std::env::set_var("OMG_DISABLE_DAEMON", val),
+                None => std::env::remove_var("OMG_DISABLE_DAEMON"),
+            }
+        }
+
+        assert!(disabled_err.is_err());
+        assert!(probe_ok.is_ok());
+    }
+
+    #[test]
+    fn wait_for_daemon_ready_handles_zero_attempts_and_zero_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sock = dir.path().join("absent.sock");
+        assert!(!super::wait_for_daemon_ready(
+            &sock,
+            0,
+            std::time::Duration::from_millis(1)
+        ));
+        assert!(!super::wait_for_daemon_ready(
+            &sock,
+            2,
+            std::time::Duration::ZERO
+        ));
+    }
+
+    #[tokio::test]
+    async fn daemon_client_search_suggest_and_metrics_roundtrip() {
+        use super::{SinkExt, StreamExt};
+
+        let (mut client, mut server) = stream_pair();
+        let responder = async move {
+            let expected = [
+                super::ResponseResult::Search(super::SearchResult {
+                    packages: vec![],
+                    total: 0,
+                }),
+                super::ResponseResult::Suggest(vec!["ripgrep".to_string()]),
+                super::ResponseResult::Metrics(crate::daemon::protocol::MetricsSnapshot {
+                    requests_total: 3,
+                    requests_failed: 0,
+                    rate_limit_hits: 0,
+                    validation_failures: 0,
+                    active_connections: 1,
+                    security_audit_requests: 0,
+                    bytes_received: 10,
+                    bytes_sent: 10,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                    search_requests: 1,
+                    info_requests: 0,
+                    status_requests: 0,
+                }),
+                super::ResponseResult::Ping("wrong".to_string()),
+                super::ResponseResult::IndexRefreshed { packages: 42 },
+            ];
+            for (index, result) in expected.into_iter().enumerate() {
+                let frame = server.next().await.expect("frame").expect("bytes");
+                let (_, payload) = crate::daemon::protocol::split_frame(&frame).expect("split");
+                let _request: super::Request = bitcode::deserialize(payload).expect("deserialize");
+                let response = crate::daemon::protocol::encode_frame(&super::Response::Success {
+                    id: (index as u64) + 1,
+                    result,
+                })
+                .expect("encode");
+                server.send(response.into()).await.expect("send");
+            }
+        };
+
+        let requester = async move {
+            let search = client.search("ripgrep", Some(5)).await.expect("search");
+            assert_eq!(search.total, 0);
+            let suggestions = client.suggest("rg", Some(5)).await.expect("suggest");
+            assert_eq!(suggestions, vec!["ripgrep"]);
+            let metrics = client.metrics().await.expect("metrics");
+            assert_eq!(metrics.requests_total, 3);
+            assert!(client.metrics().await.is_err());
+            assert_eq!(client.refresh_index().await.expect("refresh"), 42);
+        };
+
+        tokio::join!(requester, responder);
+    }
+
+    #[test]
+    fn wait_for_socket_ready_and_peer_cred_error_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!super::wait_for_daemon_ready(
+            &dir.path().join("missing.sock"),
+            2,
+            std::time::Duration::ZERO,
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(super::parse_peer_cred_result(-1, 0, 0).is_err());
+            assert!(super::parse_peer_cred_result(0, 0, 0).is_err());
+            assert_eq!(
+                super::parse_peer_cred_result(
+                    0,
+                    std::mem::size_of::<nix::libc::ucred>() as nix::libc::socklen_t,
+                    1000,
+                )
+                .expect("valid cred"),
+                1000
+            );
+        }
     }
 }

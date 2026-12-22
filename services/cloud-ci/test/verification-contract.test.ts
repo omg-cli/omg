@@ -9,6 +9,7 @@ import {
 } from "../src/contract";
 
 const sha = "a".repeat(40);
+
 const key = "b".repeat(64);
 
 const regression = {

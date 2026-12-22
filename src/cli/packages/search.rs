@@ -21,68 +21,65 @@ fn group_base(name: &str) -> Option<&str> {
 /// Order display packages so the user sees intent first: exact name, name
 /// prefix, whole-word hits, fuzzy hits, then plain substring hits.
 /// Language packs sink below same-tier real packages.
+///
+/// Returns the precomputed lowercase package names aligned 1:1 with `packages`
+/// so downstream grouping does not recompute `to_lowercase()`.
 fn rank_display_packages(
     query: &str,
     packages: &mut Vec<DisplayPackage>,
     name_kind: SearchNameKind,
-) {
+) -> Vec<String> {
     let mut ranker = SearchRanker::new(query);
     let owned = std::mem::take(packages);
     let mut scored: Vec<_> = owned
         .into_iter()
         .map(|pkg| {
             let name_lower = pkg.name.to_lowercase();
-            let kind = if PackageSource::from_label(&pkg.source) == Some(PackageSource::Official) {
-                name_kind
-            } else {
-                SearchNameKind::Literal
-            };
-            (ranker.score(&name_lower, kind), pkg)
+            let kind = pkg.name_kind(name_kind);
+            (ranker.score(&name_lower, kind), pkg, name_lower)
         })
         .collect();
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    packages.extend(scored.into_iter().map(|(_, pkg)| pkg));
+    let mut names_lower = Vec::with_capacity(scored.len());
+    for (_, pkg, name_lower) in scored {
+        packages.push(pkg);
+        names_lower.push(name_lower);
+    }
+    names_lower
 }
 
-/// Collapse language-pack floods into one row per base package. The row
-/// keeps the first hit's version and source and reports the pack count.
+/// Collapse language packs into one row per base package and source.
 /// An explicit langpack query is never grouped: asking for a pack by name
 /// must show that pack, not its base row.
-fn group_langpacks(query: &str, packages: Vec<DisplayPackage>) -> Vec<DisplayPackage> {
+fn group_langpacks(
+    query: &str,
+    packages: Vec<DisplayPackage>,
+    names_lower: &[String],
+    name_kind: SearchNameKind,
+) -> Vec<DisplayPackage> {
+    debug_assert_eq!(packages.len(), names_lower.len());
     let query_lower = query.to_lowercase();
     let mut grouped: Vec<DisplayPackage> = Vec::with_capacity(packages.len());
-    let mut pending: Option<(String, DisplayPackage)> = None;
-    let flush = |grouped: &mut Vec<DisplayPackage>,
-                 pending: &mut Option<(String, DisplayPackage)>| {
-        if let Some((_, first)) = pending.take() {
-            grouped.push(first);
-        }
-    };
-    for pkg in packages {
-        // The user named this exact pack: leave its row alone.
-        if pkg.name.to_lowercase() == query_lower {
-            flush(&mut grouped, &mut pending);
-            grouped.push(pkg);
-            continue;
-        }
-        let base = group_base(&pkg.name).map(str::to_string);
-        let matches = match (&pending, &base) {
-            (Some((pending_base, _)), Some(base)) => pending_base == base,
-            _ => false,
-        };
-        if matches {
-            if let Some((_, first)) = pending.as_mut() {
-                first.extra_language_packs += 1;
+    let mut positions = std::collections::HashMap::<String, Vec<(String, usize)>>::new();
+    for (pkg, name_lower) in packages.into_iter().zip(names_lower) {
+        if let Some(base) = group_base(&pkg.name)
+            && pkg
+                .name_kind(name_kind)
+                .exact_key(&query_lower, name_lower)
+                .is_none()
+        {
+            if let Some(entries) = positions.get_mut(base) {
+                if let Some((_, index)) = entries.iter().find(|(source, _)| source == &pkg.source) {
+                    grouped[*index].extra_language_packs += 1;
+                    continue;
+                }
+                entries.push((pkg.source.clone(), grouped.len()));
+            } else {
+                positions.insert(base.to_owned(), vec![(pkg.source.clone(), grouped.len())]);
             }
-            continue;
         }
-        flush(&mut grouped, &mut pending);
-        match base {
-            Some(base) => pending = Some((base, pkg)),
-            None => grouped.push(pkg),
-        }
+        grouped.push(pkg);
     }
-    flush(&mut grouped, &mut pending);
     grouped
 }
 
@@ -95,11 +92,12 @@ fn present_search_results(
     limit: usize,
     backend: Backend,
 ) -> Vec<DisplayPackage> {
-    rank_display_packages(query, &mut packages, SearchNameKind::from_backend(backend));
+    let name_kind = SearchNameKind::from_backend(backend);
+    let names_lower = rank_display_packages(query, &mut packages, name_kind);
     if !json {
-        packages = group_langpacks(query, packages);
+        packages = group_langpacks(query, packages, &names_lower, name_kind);
     }
-    truncate_search_results(&mut packages, limit);
+    packages.truncate(limit);
     if let Some(label) = super::common::dnf_search_label(backend) {
         for package in &mut packages {
             if PackageSource::from_label(&package.source) == Some(PackageSource::Official) {
@@ -135,6 +133,14 @@ struct DisplayPackage {
 }
 
 impl DisplayPackage {
+    fn name_kind(&self, backend_kind: SearchNameKind) -> SearchNameKind {
+        if PackageSource::from_label(&self.source) == Some(PackageSource::Official) {
+            backend_kind
+        } else {
+            SearchNameKind::Literal
+        }
+    }
+
     fn display_name(&self) -> std::borrow::Cow<'_, str> {
         if self.extra_language_packs == 0 {
             return std::borrow::Cow::Borrowed(&self.name);
@@ -213,6 +219,51 @@ fn should_search_aur(query: &str, backend: Backend, no_aur: bool) -> Result<bool
     Ok(include)
 }
 
+fn warn_aur_search_unavailable(json: bool) {
+    if !json && crate::cli::modern_ui::output_mode() != crate::cli::modern_ui::OutputMode::Quiet {
+        eprintln!("AUR search unavailable. Showing official repository matches.");
+    }
+}
+
+async fn maybe_run_async_picker(
+    offer: bool,
+    packages: &[DisplayPackage],
+    pick: impl FnOnce(&[(String, String)]) -> Result<Option<String>> + Send + 'static,
+) -> Result<Option<String>> {
+    if !offer {
+        return Ok(None);
+    }
+    let entries = picker_entries(packages);
+    tokio::task::spawn_blocking(move || pick(&entries))
+        .await
+        .context("Package selection prompt task failed")?
+}
+
+#[cfg(unix)]
+fn info_after_fast_miss_blocking(target: String) -> Result<()> {
+    crate::cli::tea::run_blocking_future(async move { super::info_after_fast_miss(&target).await })
+        .and_then(std::convert::identity)
+}
+
+#[cfg(unix)]
+fn show_picked_package_details(
+    name: &str,
+    sync_lookup: impl FnOnce(&str) -> Result<bool>,
+    async_fallback: impl FnOnce(String) -> Result<()>,
+) {
+    let details = match sync_lookup(name) {
+        Ok(true) => Ok(()),
+        Ok(false) => async_fallback(name.to_owned()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = details {
+        eprintln!(
+            "Failed to show package details: {}",
+            style::sanitize_terminal_diagnostic(&format!("{error:#}"))
+        );
+    }
+}
+
 async fn search_internal(
     query: &str,
     detailed: bool,
@@ -224,7 +275,7 @@ async fn search_internal(
     let backend = crate::package_managers::resolve_backend()?;
     let include_aur = should_search_aur(query, backend, no_aur)?;
 
-    let official_search = async { search_official_packages(query, limit).await };
+    let official_search = search_official_packages(query, limit);
 
     let aur_search = async {
         if !include_aur {
@@ -245,7 +296,7 @@ async fn search_internal(
     let aur_packages = match aur_result {
         Ok(packages) => packages,
         Err(error) if !display_packages.is_empty() => {
-            eprintln!("AUR search unavailable. Showing official repository matches.");
+            warn_aur_search_unavailable(json);
             tracing::debug!(%error, "AUR search failed");
             Vec::new()
         }
@@ -280,43 +331,23 @@ async fn search_internal(
         return Ok(());
     }
 
-    let mut stdout = std::io::BufWriter::new(std::io::stdout());
-    writeln!(
-        stdout,
-        "{}",
-        crate::cli::modern_ui::phase_header_text("Search", query)
+    write_search_results(
+        std::io::BufWriter::new(std::io::stdout()),
+        query,
+        &display_packages,
+        total_matches,
     )?;
 
-    for pkg in display_packages.iter().take(limit) {
-        write_package_line(&mut stdout, pkg)?;
-    }
+    run_picker_and_show_info(should_offer_picker(json), &display_packages, pick_package).await
+}
 
-    if total_matches > limit {
-        writeln!(
-            stdout,
-            "  {}",
-            style::dim(&format!("(+{} more packages...)", total_matches - limit))
-        )?;
-    }
-
-    writeln!(stdout)?;
-    stdout.flush()?;
-    drop(stdout);
-
-    if should_offer_picker(json) {
-        // The picker performs blocking TTY reads; keep it off the async
-        // executor the same way the install suggestion picker does.
-        let entries: Vec<(String, String)> = display_packages
-            .iter()
-            .take(limit)
-            .map(|pkg| (pkg.name.clone(), picker_label(pkg)))
-            .collect();
-        let picked = tokio::task::spawn_blocking(move || pick_package(&entries))
-            .await
-            .unwrap_or(None);
-        if let Some(name) = picked {
-            super::info_with_json(&name, false).await?;
-        }
+async fn run_picker_and_show_info(
+    offer_picker: bool,
+    display_packages: &[DisplayPackage],
+    picker: fn(&[(String, String)]) -> Result<Option<String>>,
+) -> Result<()> {
+    if let Some(name) = maybe_run_async_picker(offer_picker, display_packages, picker).await? {
+        super::info_with_json(&name, false).await?;
     }
 
     Ok(())
@@ -339,24 +370,51 @@ fn picker_label(pkg: &DisplayPackage) -> String {
 }
 
 /// Blocking TTY selection over preformatted `(name, label)` entries.
-/// Returns the chosen package name, or `None` on Esc, error, or empty input.
-fn pick_package(entries: &[(String, String)]) -> Option<String> {
+/// Returns the chosen package name, `Ok(None)` on Esc/q or empty input, or
+/// `Err` if reading from the terminal fails.
+fn pick_package(entries: &[(String, String)]) -> Result<Option<String>> {
     if entries.is_empty() {
-        return None;
+        return Ok(None);
     }
     let labels: Vec<&str> = entries.iter().map(|(_, label)| label.as_str()).collect();
-    dialoguer::Select::with_theme(&ui::prompt_theme())
+    let selection = dialoguer::Select::with_theme(&ui::prompt_theme())
         .with_prompt("Select a package for details")
         .default(0)
         .items(&labels)
         .interact_opt()
-        .ok()
-        .flatten()
-        .and_then(|index| entries.get(index).map(|(name, _)| name.clone()))
+        .context("Failed to read package selection from terminal")?;
+    Ok(selection.and_then(|index| entries.get(index).map(|(name, _)| name.clone())))
 }
 
-fn truncate_search_results(packages: &mut Vec<DisplayPackage>, limit: usize) {
-    packages.truncate(limit);
+fn picker_entries(packages: &[DisplayPackage]) -> Vec<(String, String)> {
+    packages
+        .iter()
+        .map(|pkg| (pkg.name.clone(), picker_label(pkg)))
+        .collect()
+}
+
+fn write_search_results(
+    mut out: impl Write,
+    query: &str,
+    packages: &[DisplayPackage],
+    total: usize,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{}",
+        crate::cli::modern_ui::phase_header_text("Search", query)
+    )?;
+    let mut remaining = total.saturating_sub(packages.len());
+    for pkg in packages {
+        write_package_line(&mut out, pkg)?;
+        remaining = remaining.saturating_sub(pkg.extra_language_packs);
+    }
+    if remaining > 0 {
+        let more = style::dim(&format!("(+{remaining} more packages...)"));
+        writeln!(out, "  {more}")?;
+    }
+    writeln!(out)?;
+    out.flush()
 }
 
 async fn search_official_packages(
@@ -438,12 +496,7 @@ pub fn search_sync_cli_with_limit(
     let backend = crate::package_managers::resolve_backend()?;
 
     // Fast path: official-only search via sync client (zero runtime overhead).
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return search_sync_official_only(query, limit, backend);
-    }
-
-    if no_aur || backend != crate::package_managers::Backend::Arch {
+    if no_aur || backend != Backend::Arch {
         return search_sync_official_only(query, limit, backend);
     }
 
@@ -497,48 +550,18 @@ fn search_sync_official_only(query: &str, limit: usize, backend: Backend) -> Res
             .collect();
         packages = present_search_results(query, packages, false, limit, backend);
 
-        let mut stdout = std::io::BufWriter::new(std::io::stdout());
-        writeln!(
-            stdout,
-            "{}",
-            crate::cli::modern_ui::phase_header_text("Search", query)
+        write_search_results(
+            std::io::BufWriter::new(std::io::stdout()),
+            query,
+            &packages,
+            res.total,
         )?;
-
-        for pkg in packages.iter().take(limit) {
-            write_package_line(&mut stdout, pkg)?;
-        }
-
-        if res.total > limit {
-            writeln!(
-                stdout,
-                "  {}",
-                style::dim(&format!("(+{} more packages...)", res.total - limit))
-            )?;
-        }
-
-        writeln!(stdout)?;
-        stdout.flush()?;
-        drop(stdout);
 
         // Keep the synchronous detail path when the daemon can still answer.
         if should_offer_picker(false) {
-            let entries: Vec<(String, String)> = packages
-                .iter()
-                .take(limit)
-                .map(|pkg| (pkg.name.clone(), picker_label(pkg)))
-                .collect();
-            if let Some(name) = pick_package(&entries)
-                && !matches!(super::info_sync(&name), Ok(true))
-            {
-                let details = crate::cli::tea::run_blocking_future(async move {
-                    super::info_after_fast_miss(&name).await
-                });
-                if let Err(error) = details.and_then(std::convert::identity) {
-                    eprintln!(
-                        "Failed to show package details: {}",
-                        style::sanitize_terminal_diagnostic(&format!("{error:#}"))
-                    );
-                }
+            let entries = picker_entries(&packages);
+            if let Some(name) = pick_package(&entries)? {
+                show_picked_package_details(&name, super::info_sync, info_after_fast_miss_blocking);
             }
         }
         Ok(true)
@@ -813,23 +836,93 @@ mod tests {
 
     #[test]
     fn output_limit_applies_before_json_serialization() {
-        let mut packages = (0..3)
-            .map(|index| DisplayPackage {
-                name: format!("package-{index}"),
-                version: "1".to_string(),
-                description: String::new(),
-                source: "official".to_string(),
-                votes: None,
-                popularity: None,
-                maintainer: None,
-                out_of_date: None,
-                extra_language_packs: 0,
-            })
-            .collect::<Vec<_>>();
-
-        truncate_search_results(&mut packages, 2);
+        let packages = present_search_results(
+            "package",
+            (0..3).map(|i| display(&format!("package-{i}"))).collect(),
+            true,
+            2,
+            Backend::Arch,
+        );
         let json = serde_json::to_value(&packages).expect("serialize search results");
         assert_eq!(json.as_array().map(Vec::len), Some(2));
+    }
+
+    fn group_langpacks_for_test(
+        query: &str,
+        packages: Vec<DisplayPackage>,
+        name_kind: SearchNameKind,
+    ) -> Vec<DisplayPackage> {
+        let names_lower: Vec<String> = packages.iter().map(|p| p.name.to_lowercase()).collect();
+        group_langpacks(query, packages, &names_lower, name_kind)
+    }
+
+    #[test]
+    fn search_footer_excludes_packs_already_counted_in_a_group() -> Result<()> {
+        let rows = group_langpacks_for_test(
+            "app",
+            vec![display("app-i18n-fr"), display("app-i18n-es")],
+            SearchNameKind::Literal,
+        );
+        let mut output = Vec::new();
+        write_search_results(&mut output, "app", &rows, 5)?;
+        assert!(String::from_utf8(output)?.contains("(+3 more packages...)"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_helpers_cover_aur_warning_picker_details_and_write_errors() {
+        struct FailAfter(usize);
+        impl std::io::Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::other("broken pipe"));
+                }
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let pick_git = |_: &[(String, String)]| Ok(Some("git".into()));
+
+        warn_aur_search_unavailable(false);
+        warn_aur_search_unavailable(true);
+
+        let skipped = maybe_run_async_picker(false, &[display("git")], pick_git)
+            .await
+            .expect("skipped picker");
+        assert_eq!(skipped, None);
+
+        let picked = maybe_run_async_picker(true, &[display("git")], pick_git)
+            .await
+            .expect("picker task ok");
+        assert_eq!(picked.as_deref(), Some("git"));
+        assert!(
+            maybe_run_async_picker(true, &[], |_| Err(anyhow::anyhow!("tty err")))
+                .await
+                .is_err()
+        );
+
+        for fail_at in 0..8 {
+            let _ = write_search_results(FailAfter(fail_at), "app", &[display("app")], 5);
+        }
+        write_search_results(FailAfter(100), "app", &[display("app")], 5).expect("writer flush");
+
+        #[cfg(unix)]
+        {
+            let ok_async = |_: String| Ok(());
+            show_picked_package_details("git", |_| Ok(true), ok_async);
+            show_picked_package_details("git", |_| Ok(false), ok_async);
+            show_picked_package_details("git", |_| Ok(false), |_| Err(anyhow::anyhow!("miss")));
+            show_picked_package_details("git", |_| Err(anyhow::anyhow!("sync err")), ok_async);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn info_after_fast_miss_blocking_rejects_invalid_selector() {
+        assert!(info_after_fast_miss_blocking("invalid picker name".into()).is_err());
     }
 
     #[test]
@@ -891,11 +984,14 @@ mod tests {
     }
 
     #[test]
-    fn picker_returns_none_without_a_terminal() {
+    fn picker_propagates_terminal_errors_and_handles_empty_entries() {
         let entries = vec![("firefox".to_string(), "firefox 1 (Official)".to_string())];
-        assert_eq!(pick_package(&[]), None);
+        assert_eq!(pick_package(&[]).expect("empty entries"), None);
         if !console::user_attended() {
-            assert_eq!(pick_package(&entries), None);
+            assert!(
+                pick_package(&entries).is_err(),
+                "terminal IO errors from interact_opt must not be silently swallowed"
+            );
         }
     }
 
@@ -907,7 +1003,7 @@ mod tests {
             display("firefox-developer-edition-i18n-an"),
             display("firefox-developer-edition-i18n-ar"),
         ];
-        let grouped = group_langpacks("firefox", packages);
+        let grouped = group_langpacks_for_test("firefox", packages, SearchNameKind::Literal);
         assert_eq!(grouped.len(), 2);
         let name = "firefox-developer-edition-i18n-af";
         assert_eq!(grouped[1].name, name);
@@ -919,16 +1015,68 @@ mod tests {
     }
 
     #[test]
+    fn langpacks_keep_aur_and_official_picker_entries_separate() {
+        let mut aur = display("app-i18n-fr");
+        aur.source = "AUR".to_string();
+        let grouped = group_langpacks_for_test(
+            "app",
+            vec![display("app-i18n-es"), aur],
+            SearchNameKind::Literal,
+        );
+        let entries = picker_entries(&grouped);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].0, "app-i18n-fr");
+        assert!(entries[1].1.contains("AUR"));
+    }
+
+    #[test]
+    fn language_pack_groups_survive_interleaved_search_ranks() {
+        let mut packages = vec![
+            display("firefox-i18n-fr"),
+            display("thunderbird-i18n-fr"),
+            display("firefox-i18n-fur"),
+            display("thunderbird-i18n-fur"),
+        ];
+        let names_lower = rank_display_packages("fr", &mut packages, SearchNameKind::Literal);
+        let grouped = group_langpacks("fr", packages, &names_lower, SearchNameKind::Literal);
+        let rows: Vec<_> = grouped
+            .iter()
+            .map(|pkg| (pkg.name.as_str(), pkg.extra_language_packs))
+            .collect();
+        assert_eq!(rows, [("firefox-i18n-fr", 1), ("thunderbird-i18n-fr", 1)]);
+    }
+
+    #[test]
     fn explicit_langpack_query_keeps_its_row() {
         let packages = vec![
             display("firefox"),
             display("firefox-i18n-af"),
             display("firefox-i18n-an"),
         ];
-        let grouped = group_langpacks("firefox-i18n-af", packages);
+        let grouped =
+            group_langpacks_for_test("firefox-i18n-af", packages, SearchNameKind::Literal);
         let names: Vec<&str> = grouped.iter().map(|pkg| pkg.name.as_str()).collect();
-        assert!(names.contains(&"firefox-i18n-af"));
-        assert!(names.iter().all(|name| !name.contains("language packs")));
+        assert_eq!(names, ["firefox", "firefox-i18n-af", "firefox-i18n-an"]);
+        assert!(grouped.iter().all(|pkg| pkg.extra_language_packs == 0));
+    }
+
+    #[test]
+    fn explicit_rpm_langpack_basename_keeps_each_architecture_selectable() {
+        let rows = fedora_presentation(
+            "APP-i18n-fr",
+            vec![
+                display("app-i18n-fr.x86_64"),
+                display("app-i18n-fr.i686"),
+                display("app-i18n-es.noarch"),
+            ],
+            false,
+            2,
+        );
+        let entries = picker_entries(&rows);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "app-i18n-fr.i686");
+        assert_eq!(entries[1].0, "app-i18n-fr.x86_64");
+        assert!(rows.iter().all(|pkg| pkg.extra_language_packs == 0));
     }
 
     #[test]
@@ -968,7 +1116,7 @@ mod tests {
     fn test_display_package_from_package() {
         let pkg = Package {
             name: "firefox".to_string(),
-            version: alpm_types::Version::from(
+            version: crate::package_managers::types::Version::from(
                 "123.0-1".parse::<alpm_types::FullVersion>().unwrap(),
             ),
             description: "Fast web browser".to_string(),
@@ -1307,6 +1455,66 @@ mod tests {
         );
         for (i, row) in actual.iter().skip(1).enumerate() {
             assert_eq!(row.name, format!("zzztree-i18n-aa{i:04}.noarch"));
+        }
+    }
+
+    struct FailAfterWrites {
+        remaining_ok: usize,
+    }
+
+    impl Write for FailAfterWrites {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining_ok == 0 {
+                return Err(std::io::Error::other("write failed"));
+            }
+            self.remaining_ok -= 1;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn picker_show_info_and_write_search_results_remaining_error_are_covered() {
+        let pkg = DisplayPackage {
+            name: "git".into(),
+            version: "2.45.0".into(),
+            description: "Version control".into(),
+            source: "Official".into(),
+            votes: None,
+            popularity: None,
+            maintainer: None,
+            out_of_date: None,
+            extra_language_packs: 0,
+        };
+        let dir = tempfile::tempdir().expect("search tempdir");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("search picker runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8"))),
+            ],
+            || {
+                rt.block_on(run_picker_and_show_info(
+                    true,
+                    std::slice::from_ref(&pkg),
+                    |entries| Ok(entries.first().map(|(name, _)| name.clone())),
+                ))
+                .expect("picked package info succeeds in mock mode");
+            },
+        );
+        for remaining_ok in 0..20 {
+            let mut writer = FailAfterWrites { remaining_ok };
+            let _ = write_search_results(&mut writer, "git", std::slice::from_ref(&pkg), 10);
+            writer.flush().expect("flush");
         }
     }
 }

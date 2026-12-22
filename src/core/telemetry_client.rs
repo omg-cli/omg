@@ -3,8 +3,8 @@
 //! Sends persisted telemetry batches to the API with a cancellation-safe
 //! circuit breaker. Queueing and retry persistence live in `core::telemetry`;
 //! this module owns only the network boundary and wire payloads.
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -13,23 +13,9 @@ use crate::core::license::get_machine_id;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-// Circuit breaker constants
-const CIRCUIT_FAILURE_THRESHOLD: u32 = 5; // Open circuit after 5 consecutive failures
-const CIRCUIT_OPEN_DURATION_SECS: u64 = 300; // Stay open for 5 minutes (300s)
-
-/// Circuit breaker states: 0 = Closed, 1 = Open, 2 = Half-Open
-static CIRCUIT_STATE: AtomicU32 = AtomicU32::new(0);
-
-/// Consecutive failure count for circuit breaker
-static FAILURE_COUNT: AtomicU32 = AtomicU32::new(0);
-
-/// Single-flight flag for half-open probes: only one request may probe the
-/// recovering endpoint at a time; all others stay queued while it is in
-/// flight (otherwise every queued event would probe concurrently).
-static HALF_OPEN_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-/// Timestamp of last failure (Unix epoch seconds as u64)
-static LAST_FAILURE: AtomicU64 = AtomicU64::new(0);
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
+const CIRCUIT_OPEN_DURATION: Duration = Duration::from_mins(5);
+static CIRCUIT: Mutex<CircuitState> = Mutex::new(CircuitState::Closed(0));
 
 /// Command-level telemetry event
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,193 +115,160 @@ impl TelemetryPayload {
     /// Create a new telemetry payload
     #[must_use]
     pub fn new(event: TelemetryEvent) -> Self {
-        let license = crate::core::license::load_license();
+        Self::with_fingerprint(event, license_fingerprint())
+    }
 
+    fn with_fingerprint(event: TelemetryEvent, license_key: Option<String>) -> Self {
         Self {
             event,
-            timestamp: jiff::Timestamp::now()
-                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-                .to_string(),
+            timestamp: crate::core::telemetry::now_iso8601_ms(),
             machine_id: get_machine_id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-            license_key: license.map(|l| {
-                use sha2::Digest as _;
-                hex::encode(sha2::Sha256::digest(l.key.as_bytes()))[..16].to_string()
-            }),
+            license_key,
         }
     }
 }
 
-/// Circuit breaker state machine
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn license_fingerprint() -> Option<String> {
+    use sha2::Digest as _;
+    crate::core::license::load_license()
+        .map(|license| hex::encode(&sha2::Sha256::digest(license.key.as_bytes())[..8]))
+}
+
+#[derive(Debug, Clone, Copy)]
 enum CircuitState {
-    Closed = 0,
-    Open = 1,
-    HalfOpen = 2,
+    Closed(u32),
+    Open(Instant),
+    HalfOpen,
 }
 
-impl From<u32> for CircuitState {
-    fn from(value: u32) -> Self {
-        match value {
-            1 => CircuitState::Open,
-            2 => CircuitState::HalfOpen,
-            _ => CircuitState::Closed, // 0 or invalid values default to Closed
-        }
-    }
+/// Holds the probe slot across await points without holding the mutex.
+struct RequestPermit<'a> {
+    circuit: &'a Mutex<CircuitState>,
+    probe_since: Option<Instant>,
 }
 
-/// Check circuit breaker state and update if needed
-///
-/// Returns the observed state plus, when THIS call performed the
-/// open→half-open transition, a [`HalfOpenProbeGuard`] claiming the
-/// single-flight probe slot. The caller must keep the guard alive for the
-/// duration of the probe request: dropping it (including via task
-/// cancellation at an await point) releases the slot so the breaker can try
-/// again instead of latching Open forever.
-fn check_circuit_breaker() -> (CircuitState, Option<HalfOpenProbeGuard>) {
-    let current_state = CircuitState::from(CIRCUIT_STATE.load(Ordering::Relaxed));
-
-    match current_state {
-        CircuitState::Closed => (CircuitState::Closed, None),
-        CircuitState::Open => {
-            // Check if enough time has passed to try again (half-open)
-            let last_failure = LAST_FAILURE.load(Ordering::Relaxed);
-            let now = jiff::Timestamp::now().as_second() as u64;
-
-            if now.saturating_sub(last_failure) >= CIRCUIT_OPEN_DURATION_SECS {
-                // Transition to half-open with single-flight semantics: the
-                // first caller wins the probe slot; concurrent callers stay
-                // queued until the probe resolves (record_success/failure)
-                // or is cancelled (guard drop).
-                if HALF_OPEN_PROBE_IN_FLIGHT
-                    .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    // Relaxed is sufficient here: the latch itself is the
-                    // single-flight primitive (the CAS provides the mutual
-                    // exclusion); no other data is published through it.
-                    CIRCUIT_STATE.store(CircuitState::HalfOpen as u32, Ordering::Relaxed);
-                    tracing::debug!("Circuit breaker transitioning to half-open state");
-                    (CircuitState::HalfOpen, Some(HalfOpenProbeGuard))
-                } else {
-                    (CircuitState::Open, None)
-                }
-            } else {
-                (CircuitState::Open, None)
+impl<'a> RequestPermit<'a> {
+    fn acquire(circuit: &'a Mutex<CircuitState>, now: Instant) -> Result<Self> {
+        let mut state = circuit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let probe_since = match *state {
+            CircuitState::Closed(_) => None,
+            CircuitState::Open(since)
+                if now.saturating_duration_since(since) >= CIRCUIT_OPEN_DURATION =>
+            {
+                *state = CircuitState::HalfOpen;
+                Some(since)
             }
-        }
-        CircuitState::HalfOpen => (CircuitState::HalfOpen, None),
+            CircuitState::Open(_) | CircuitState::HalfOpen => {
+                anyhow::bail!("Telemetry circuit breaker is open")
+            }
+        };
+        Ok(Self {
+            circuit,
+            probe_since,
+        })
+    }
+
+    fn finish(mut self, success: bool, now: Instant) {
+        let mut state = self
+            .circuit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failures = match (*state, self.probe_since.take()) {
+            (CircuitState::Closed(count), None) => count,
+            (CircuitState::HalfOpen, Some(_)) => CIRCUIT_FAILURE_THRESHOLD,
+            // A request started before the breaker opened cannot resolve its probe.
+            _ => return,
+        };
+        *state = if success {
+            CircuitState::Closed(0)
+        } else if failures + 1 >= CIRCUIT_FAILURE_THRESHOLD {
+            CircuitState::Open(now)
+        } else {
+            CircuitState::Closed(failures + 1)
+        };
     }
 }
 
-/// RAII claim on the half-open single-flight probe slot.
-///
-/// Releasing via `Drop` guarantees the slot frees even when the probe future
-/// is cancelled or times out, which previously left the breaker latched Open
-/// until process exit.
-struct HalfOpenProbeGuard;
-
-impl Drop for HalfOpenProbeGuard {
+impl Drop for RequestPermit<'_> {
     fn drop(&mut self) {
-        // If the probe is still unresolved (cancelled at an await point),
-        // return the breaker to Open and release the single-flight slot.
-        // When the probe completed first, record_success/record_failure
-        // already updated the state and released the slot; dropping the
-        // guard afterwards must not clobber a subsequent probe's claim.
-        if CircuitState::from(CIRCUIT_STATE.load(Ordering::Relaxed)) == CircuitState::HalfOpen {
-            CIRCUIT_STATE.store(CircuitState::Open as u32, Ordering::Relaxed);
-            HALF_OPEN_PROBE_IN_FLIGHT.store(false, Ordering::Relaxed);
+        if let Some(since) = self.probe_since {
+            // Cancellation restores the expired cooldown so a new probe can run.
+            *self
+                .circuit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = CircuitState::Open(since);
         }
-    }
-}
-
-/// Whether a caller may cross the network boundary in the observed state.
-/// A half-open request is allowed only for the caller that owns the single
-/// probe slot.
-const fn circuit_allows_request(state: CircuitState, owns_probe_slot: bool) -> bool {
-    matches!(state, CircuitState::Closed)
-        || (matches!(state, CircuitState::HalfOpen) && owns_probe_slot)
-}
-
-/// Record a successful request (reset circuit breaker)
-fn record_success() {
-    FAILURE_COUNT.store(0, Ordering::Relaxed);
-    CIRCUIT_STATE.store(CircuitState::Closed as u32, Ordering::Relaxed);
-    HALF_OPEN_PROBE_IN_FLIGHT.store(false, Ordering::Relaxed);
-    tracing::debug!("Circuit breaker reset to closed state");
-}
-
-/// Record a failed request (increment failure count, possibly open circuit)
-fn record_failure() {
-    let failures = FAILURE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    let now = jiff::Timestamp::now().as_second() as u64;
-    LAST_FAILURE.store(now, Ordering::Relaxed);
-    // Any in-flight half-open probe has now resolved (as a failure).
-    HALF_OPEN_PROBE_IN_FLIGHT.store(false, Ordering::Relaxed);
-
-    if failures >= CIRCUIT_FAILURE_THRESHOLD {
-        CIRCUIT_STATE.store(CircuitState::Open as u32, Ordering::Relaxed);
-        tracing::debug!("Circuit breaker opened after {failures} consecutive failures");
-    } else {
-        tracing::debug!("Circuit breaker failure count: {failures}/{CIRCUIT_FAILURE_THRESHOLD}");
     }
 }
 
 /// Send batched telemetry events with circuit breaker support
 pub async fn send_batch(events: Vec<TelemetryEvent>) -> Result<()> {
-    if !crate::core::telemetry::is_enhanced_telemetry_enabled() || events.is_empty() {
+    send_batch_if(
+        crate::core::telemetry::is_enhanced_telemetry_enabled(),
+        events,
+    )
+    .await
+}
+
+async fn send_batch_if(enabled: bool, events: Vec<TelemetryEvent>) -> Result<()> {
+    if !enabled || events.is_empty() {
         return Ok(());
     }
+    send_batch_to(super::service_api::CLI_BATCH, &CIRCUIT, events).await
+}
 
-    // Check circuit breaker state; hold any won probe-slot guard across the
-    // batch request so cancellation cannot leak the latch.
-    let (circuit_state, probe_guard) = check_circuit_breaker();
-
-    if !circuit_allows_request(circuit_state, probe_guard.is_some()) {
-        anyhow::bail!("Telemetry circuit breaker is {circuit_state:?}");
-    }
-    // Keep the half-open claim alive across the request. Its Drop releases
-    // the single-flight slot if this future is cancelled at the await point.
-    let _probe_guard = probe_guard;
-
-    let payloads: Vec<TelemetryPayload> = events.into_iter().map(TelemetryPayload::new).collect();
+async fn send_batch_to(
+    endpoint: &str,
+    circuit: &Mutex<CircuitState>,
+    events: Vec<TelemetryEvent>,
+) -> Result<()> {
+    let permit = RequestPermit::acquire(circuit, Instant::now())?;
+    let fingerprint = license_fingerprint();
+    let payloads = events
+        .into_iter()
+        .map(|event| TelemetryPayload::with_fingerprint(event, fingerprint.clone()))
+        .collect();
 
     let batch = BatchPayload {
         events: payloads,
-        batch_timestamp: jiff::Timestamp::now()
-            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string(),
+        batch_timestamp: crate::core::telemetry::now_iso8601_ms(),
         machine_id: get_machine_id(),
     };
 
     let client = crate::core::http::shared_client();
 
     let response = client
-        .post(super::service_api::CLI_BATCH)
+        .post(endpoint)
         .json(&batch)
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await;
 
+    permit.finish(
+        response
+            .as_ref()
+            .is_ok_and(|resp| resp.status().is_success()),
+        Instant::now(),
+    );
     match response {
         Ok(resp) if resp.status().is_success() => {
             tracing::debug!(
                 "Telemetry batch sent successfully ({} events)",
                 batch.events.len()
             );
-            record_success();
             Ok(())
         }
         Ok(resp) => {
             let status = resp.status();
             tracing::debug!("Telemetry batch failed with status: {status}");
-            record_failure();
             anyhow::bail!("Telemetry batch rejected with status {status}")
         }
         Err(error) => {
             tracing::debug!("Telemetry batch send error: {error}");
-            record_failure();
             Err(error.into())
         }
     }
@@ -350,12 +303,16 @@ mod tests {
             backend: Some("arch".to_string()),
         };
 
-        let json = serde_json::to_string(&event).expect("serialization should succeed");
-        assert!(json.contains("search"));
-        assert!(json.contains("arch"));
-        assert!(!json.contains("result_count"));
-        assert!(!json.contains("packages"));
-        assert!(!json.contains("error"));
+        assert_eq!(
+            serde_json::to_value(TelemetryEvent::Command(event)).expect("command serializes"),
+            serde_json::json!({
+                "type": "command",
+                "command": "search",
+                "duration_ms": 50,
+                "success": true,
+                "backend": "arch"
+            })
+        );
     }
 
     #[test]
@@ -369,97 +326,99 @@ mod tests {
             duration_secs: None,
         };
 
-        let json = serde_json::to_string(&event).expect("serialization should succeed");
-        assert!(json.contains("test-session-123"));
-        assert!(json.contains("start"));
+        assert_eq!(
+            serde_json::to_value(TelemetryEvent::Session(event)).expect("session serializes"),
+            serde_json::json!({
+                "type": "session",
+                "session_id": "test-session-123",
+                "event_type": "start",
+                "start_time": "2024-01-01T00:00:00.000Z"
+            })
+        );
     }
 
     #[test]
-    fn circuit_permit_requires_ownership_in_half_open_state() {
-        assert!(circuit_allows_request(CircuitState::Closed, false));
-        assert!(circuit_allows_request(CircuitState::Closed, true));
-        assert!(!circuit_allows_request(CircuitState::Open, false));
-        assert!(!circuit_allows_request(CircuitState::Open, true));
-        assert!(!circuit_allows_request(CircuitState::HalfOpen, false));
-        assert!(circuit_allows_request(CircuitState::HalfOpen, true));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn circuit_breaker_state_transitions_match_threshold() {
-        // Reset state
-        CIRCUIT_STATE.store(CircuitState::Closed as u32, Ordering::Relaxed);
-        FAILURE_COUNT.store(0, Ordering::Relaxed);
-
-        // Initially closed
-        assert_eq!(check_circuit_breaker().0, CircuitState::Closed);
-
-        // Record failures to open circuit
-        for i in 1..=CIRCUIT_FAILURE_THRESHOLD {
-            record_failure();
-            if i < CIRCUIT_FAILURE_THRESHOLD {
-                assert_eq!(check_circuit_breaker().0, CircuitState::Closed);
-            } else {
-                assert_eq!(check_circuit_breaker().0, CircuitState::Open);
-            }
+    fn late_responses_cannot_release_a_probe_and_cancellation_allows_retry() {
+        let circuit = Mutex::new(CircuitState::Closed(0));
+        let now = Instant::now();
+        let late = RequestPermit::acquire(&circuit, now).expect("initial request");
+        for _ in 0..CIRCUIT_FAILURE_THRESHOLD {
+            RequestPermit::acquire(&circuit, now)
+                .expect("below threshold")
+                .finish(false, now);
         }
+        assert!(RequestPermit::acquire(&circuit, now).is_err());
 
-        // Circuit should stay open
-        assert_eq!(check_circuit_breaker().0, CircuitState::Open);
+        let retry = now + CIRCUIT_OPEN_DURATION;
+        let probe = RequestPermit::acquire(&circuit, retry).expect("cooldown elapsed");
+        late.finish(true, retry);
+        assert!(RequestPermit::acquire(&circuit, retry).is_err());
+        drop(probe);
+        RequestPermit::acquire(&circuit, retry)
+            .expect("cancelled probe")
+            .finish(false, retry);
+        assert!(RequestPermit::acquire(&circuit, retry).is_err());
 
-        // Success should reset circuit
-        record_success();
-        assert_eq!(check_circuit_breaker().0, CircuitState::Closed);
-        assert_eq!(FAILURE_COUNT.load(Ordering::Relaxed), 0);
+        let recovery = retry + CIRCUIT_OPEN_DURATION;
+        RequestPermit::acquire(&circuit, recovery)
+            .expect("second cooldown elapsed")
+            .finish(true, recovery);
+        assert!(RequestPermit::acquire(&circuit, recovery).is_ok());
     }
 
-    #[test]
+    #[tokio::test]
+    async fn send_batch_to_delivers_payload_and_records_circuit_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for status in ["200 OK", "500 Internal Server Error"] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.expect("read req");
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("write resp");
+            }
+        });
+
+        let circuit = Mutex::new(CircuitState::Closed(0));
+        let event = TelemetryEvent::Command(CommandEvent {
+            command: "search".to_string(),
+            duration_ms: 12,
+            success: true,
+            backend: Some("alpm".to_string()),
+        });
+        let url = format!("http://{addr}/batch");
+        send_batch_to(&url, &circuit, vec![event.clone()])
+            .await
+            .expect("200 OK batch");
+        assert!(send_batch_to(&url, &circuit, vec![event]).await.is_err());
+        server.await.expect("server done");
+    }
+
     #[serial_test::serial]
-    fn half_open_probe_slot_is_released_when_the_probe_future_is_cancelled() {
-        // Regression for the wave-4 M1 leak: a probe future dropped at the
-        // flush-budget timeout used to leave HALF_OPEN_PROBE_IN_FLIGHT set
-        // forever, latching the breaker Open until process exit.
-        reset_circuit_breaker_for_test();
-
-        // Force the breaker open with a just-expired cooldown.
-        CIRCUIT_STATE.store(CircuitState::Open as u32, Ordering::Relaxed);
-        FAILURE_COUNT.store(CIRCUIT_FAILURE_THRESHOLD, Ordering::Relaxed);
-        LAST_FAILURE.store(
-            u64::try_from(jiff::Timestamp::now().as_second())
-                .unwrap_or(0)
-                .saturating_sub(CIRCUIT_OPEN_DURATION_SECS),
-            Ordering::Relaxed,
-        );
-        HALF_OPEN_PROBE_IN_FLIGHT.store(false, Ordering::Relaxed);
-
-        // The send path wins the single-flight slot and holds the guard.
-        let (state, guard) = check_circuit_breaker();
-        assert_eq!(state, CircuitState::HalfOpen);
-        assert!(guard.is_some(), "transitioning caller must claim the slot");
-        assert!(HALF_OPEN_PROBE_IN_FLIGHT.load(Ordering::Relaxed));
-
-        // Simulate cancellation: the probe future is dropped before
-        // record_success/record_failure can run. The guard's Drop must clear
-        // the latch so the breaker can try again.
-        drop(guard);
-        assert!(
-            !HALF_OPEN_PROBE_IN_FLIGHT.load(Ordering::Relaxed),
-            "cancelled probe must release the half-open latch"
-        );
-
-        // A subsequent caller can win the slot again instead of seeing Open.
-        let (state_after, guard_after) = check_circuit_breaker();
-        assert_eq!(state_after, CircuitState::HalfOpen);
-        assert!(guard_after.is_some());
-
-        // Clean up for other serial tests.
-        reset_circuit_breaker_for_test();
-    }
-
-    /// Restore the shared breaker to Closed with an empty failure history.
-    fn reset_circuit_breaker_for_test() {
-        CIRCUIT_STATE.store(CircuitState::Closed as u32, Ordering::Relaxed);
-        FAILURE_COUNT.store(0, Ordering::Relaxed);
-        HALF_OPEN_PROBE_IN_FLIGHT.store(false, Ordering::Relaxed);
+    #[tokio::test]
+    async fn send_batch_if_respects_open_global_circuit_without_network() {
+        *CIRCUIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            CircuitState::Open(Instant::now());
+        let event = TelemetryEvent::Command(CommandEvent {
+            command: "status".to_string(),
+            duration_ms: 1,
+            success: true,
+            backend: None,
+        });
+        let result = send_batch_if(true, vec![event]).await;
+        *CIRCUIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CircuitState::Closed(0);
+        assert!(result.is_err());
     }
 }

@@ -21,7 +21,7 @@ fn parse_env_vars(env: &[String]) -> Result<Vec<(String, String)>> {
                 anyhow::anyhow!("Invalid environment variable '{e}': expected KEY=VALUE")
             })?;
             if key.is_empty() {
-                anyhow::bail!("Invalid environment variable '{e}': empty KEY");
+                anyhow::bail!("Invalid environment variable: empty KEY");
             }
             Ok((key.to_string(), value.to_string()))
         })
@@ -36,12 +36,14 @@ fn parse_volumes(volumes: &[String]) -> Result<Vec<(String, String)>> {
     volumes
         .iter()
         .map(|v| {
-            let parts: Vec<&str> = v.split(':').collect();
-            match parts.as_slice() {
-                [host, container] if !host.is_empty() && !container.is_empty() => {
-                    Ok(((*host).to_string(), (*container).to_string()))
+            let mut parts = v.split(':');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(host), Some(container), None)
+                    if !host.is_empty() && !container.is_empty() =>
+                {
+                    Ok((host.to_string(), container.to_string()))
                 }
-                [_, _, mode, ..] => Err(anyhow::anyhow!(
+                (_, _, Some(mode)) => Err(anyhow::anyhow!(
                     "Volume mount options ('{mode}') are not supported in '{v}'"
                 )),
                 _ => Err(anyhow::anyhow!(
@@ -63,11 +65,10 @@ fn validate_container_ref(kind: &str, value: &str) -> Result<()> {
         _ => crate::core::security::validate_package_name(value).is_ok(),
     };
     if !valid {
-        execute_cmd(crate::cli::components::Components::error_with_suggestion(
+        return execute_cmd(crate::cli::components::Components::error_with_suggestion(
             format!("Invalid {kind} name"),
             "Names must match the expected character allowlist",
-        ))?;
-        anyhow::bail!("Invalid {kind} name");
+        ));
     }
     Ok(())
 }
@@ -192,6 +193,87 @@ fn pinned_dockerfile(
     Ok(verified.content)
 }
 
+fn format_running_container_summary(
+    containers: &[crate::core::container::ContainerInfo],
+) -> Vec<String> {
+    containers
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {} ({})",
+                "•",
+                crate::cli::style::sanitize_terminal_text(&c.name),
+                crate::cli::style::sanitize_terminal_text(&c.image)
+            )
+        })
+        .collect()
+}
+
+fn check_container_exit_code(exit_code: i32) -> Result<()> {
+    if exit_code != 0 {
+        // Propagate exit status through ProcessExit so bin/omg.rs::finish
+        // flushes pending audit events and telemetry instead of terminating
+        // immediately via std::process::exit.
+        return Err(crate::cli::ProcessExit(exit_code).into());
+    }
+    Ok(())
+}
+
+fn dockerfile_not_found_error(dockerfile_path: &std::path::Path) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+    let error_msg = format!(
+        "Dockerfile not found: {}",
+        crate::cli::style::sanitize_terminal_text(&dockerfile_path.display().to_string())
+    );
+    execute_cmd(Components::error_with_suggestion(
+        &error_msg,
+        "Use -f/--dockerfile to specify a path",
+    ))
+}
+
+fn format_container_list_rows(containers: &[crate::core::container::ContainerInfo]) -> Vec<String> {
+    containers
+        .iter()
+        .map(|c| {
+            let safe_id: String = crate::cli::style::sanitize_terminal_text(&c.id)
+                .chars()
+                .take(12)
+                .collect();
+            format!(
+                "{:<12} {:<20} {:<25} {}",
+                safe_id,
+                crate::cli::style::sanitize_terminal_text(&c.name),
+                crate::cli::style::sanitize_terminal_text(&c.image),
+                crate::cli::style::sanitize_terminal_text(&c.status)
+            )
+        })
+        .collect()
+}
+
+fn format_image_list_rows(images: &[crate::core::container::ImageInfo]) -> Vec<String> {
+    images
+        .iter()
+        .map(|img| {
+            let safe_id: String = crate::cli::style::sanitize_terminal_text(&img.id)
+                .chars()
+                .take(12)
+                .collect();
+            format!(
+                "{:<30} {:<15} {:<12} {}",
+                crate::cli::style::sanitize_terminal_text(&img.repository),
+                crate::cli::style::sanitize_terminal_text(&img.tag),
+                safe_id,
+                crate::cli::style::sanitize_terminal_text(&img.size)
+            )
+        })
+        .collect()
+}
+
+fn is_interactive_stdio() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Show container runtime status
 pub fn status() -> Result<()> {
     use crate::cli::packages::execute_cmd;
@@ -203,10 +285,7 @@ pub fn status() -> Result<()> {
         // List running containers
         match manager.list_running() {
             Ok(containers) if !containers.is_empty() => {
-                let container_list: Vec<String> = containers
-                    .iter()
-                    .map(|c| format!("{} {} ({})", "•", c.name, c.image))
-                    .collect();
+                let container_list = format_running_container_summary(&containers);
 
                 Cmd::batch([
                     Cmd::header("Container Status", format!("Runtime: {runtime_str}")),
@@ -254,11 +333,10 @@ pub fn run(
             || n.chars()
                 .any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
     {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "Invalid container name",
             "Container names must be alphanumeric with hyphens or underscores only",
-        ))?;
-        anyhow::bail!("Invalid container name");
+        ));
     }
 
     // Parse user inputs before emitting any UI so malformed env/volume
@@ -275,7 +353,7 @@ pub fn run(
     let config = ContainerConfig {
         image: image.to_string(),
         name,
-        interactive: interactive || !detach,
+        interactive: interactive && !detach,
         rm: !detach,
         env: env_pairs,
         volumes: volume_pairs,
@@ -291,11 +369,7 @@ pub fn run(
         manager.run(&config, &cmd_refs)?
     };
 
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
-
-    Ok(())
+    check_container_exit_code(exit_code)
 }
 
 /// Start an interactive shell in a container
@@ -306,6 +380,10 @@ pub fn shell(
     volumes: &[String],
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
+
+    if let Some(ref img) = image {
+        validate_container_ref("image", img)?;
+    }
 
     let manager = ContainerManager::new()?;
     let cwd = std::env::current_dir()?;
@@ -331,9 +409,11 @@ pub fn shell(
         config.workdir = workdir;
     }
 
+    let safe_image = crate::cli::style::sanitize_terminal_text(&config.image);
+    let safe_cwd = crate::cli::style::sanitize_terminal_text(&cwd.display().to_string());
     let mut details = vec![
-        format!("Image: {}", config.image),
-        format!("Mount: {} → /app", cwd.display()),
+        format!("Image: {safe_image}"),
+        format!("Mount: {safe_cwd} → /app"),
     ];
 
     if !config.env.is_empty() {
@@ -344,17 +424,13 @@ pub fn shell(
     }
 
     execute_cmd(Cmd::batch([
-        Components::loading(format!("Starting shell in {} container...", config.image)),
+        Components::loading(format!("Starting shell in {safe_image} container...")),
         Cmd::card("Container Configuration", details),
     ]))?;
 
     let exit_code = manager.shell(&config)?;
 
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
-
-    Ok(())
+    check_container_exit_code(exit_code)
 }
 
 /// Build a container image
@@ -367,22 +443,25 @@ pub fn build(
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    // SECURITY: Validate tag and paths
-    if tag.chars().any(|c| c.is_control() || c == ';') {
-        execute_cmd(Components::error_with_suggestion(
+    // Reject control, bidi, invisible formatting chars (ECMA-48 / Unicode TR36 /
+    // CVE-2021-42574) and shell separators in container tags.
+    if tag.is_empty()
+        || tag
+            .chars()
+            .any(|c| !crate::cli::style::terminal_character_allowed(c) || c == ';')
+    {
+        return execute_cmd(Components::error_with_suggestion(
             "Invalid tag name",
-            "Tags must not contain control characters or semicolons",
-        ))?;
-        anyhow::bail!("Invalid tag name");
+            "Tags must not be empty or contain control, bidi/invisible characters, or semicolons",
+        ));
     }
     if let Some(ref df) = dockerfile
         && let Err(e) = crate::core::security::validate_relative_path(df)
     {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "Invalid Dockerfile path",
             format!("Path validation failed: {e}"),
-        ))?;
-        return Err(e.into());
+        ));
     }
 
     let manager = ContainerManager::new()?;
@@ -394,17 +473,15 @@ pub fn build(
     );
 
     if !dockerfile_path.exists() {
-        let error_msg = format!("Dockerfile not found: {}", dockerfile_path.display());
-        execute_cmd(Components::error_with_suggestion(
-            &error_msg,
-            "Use -f/--dockerfile to specify a path",
-        ))?;
-        anyhow::bail!("{error_msg}");
+        return dockerfile_not_found_error(&dockerfile_path);
     }
 
+    let safe_tag = crate::cli::style::sanitize_terminal_text(tag);
+    let safe_dockerfile =
+        crate::cli::style::sanitize_terminal_text(&dockerfile_path.display().to_string());
     let mut build_details = vec![
-        format!("Tag: {}", tag),
-        format!("Dockerfile: {}", dockerfile_path.display()),
+        format!("Tag: {safe_tag}"),
+        format!("Dockerfile: {safe_dockerfile}"),
     ];
 
     if no_cache {
@@ -412,11 +489,14 @@ pub fn build(
     }
 
     if let Some(t) = target {
-        build_details.push(format!("Target: {t}"));
+        build_details.push(format!(
+            "Target: {}",
+            crate::cli::style::sanitize_terminal_text(t)
+        ));
     }
 
     execute_cmd(Cmd::batch([
-        Components::loading(format!("Building image: {tag}")),
+        Components::loading(format!("Building image: {safe_tag}")),
         Cmd::card("Build Configuration", build_details),
     ]))?;
 
@@ -430,7 +510,7 @@ pub fn build(
     )?;
 
     execute_cmd(Components::complete(format!(
-        "Image {tag} built successfully"
+        "Image {safe_tag} built successfully"
     )))?;
 
     Ok(())
@@ -452,18 +532,7 @@ pub fn list() -> Result<()> {
         return Ok(());
     }
 
-    let container_list: Vec<String> = containers
-        .iter()
-        .map(|c| {
-            format!(
-                "{:<12} {:<20} {:<25} {}",
-                &c.id[..12.min(c.id.len())],
-                c.name,
-                c.image,
-                c.status
-            )
-        })
-        .collect();
+    let container_list = format_container_list_rows(&containers);
 
     execute_cmd(Cmd::batch([
         Cmd::header(
@@ -493,18 +562,7 @@ pub fn images() -> Result<()> {
         return Ok(());
     }
 
-    let image_list: Vec<String> = images
-        .iter()
-        .map(|img| {
-            format!(
-                "{:<30} {:<15} {:<12} {}",
-                img.repository,
-                img.tag,
-                &img.id[..12.min(img.id.len())],
-                img.size
-            )
-        })
-        .collect();
+    let image_list = format_image_list_rows(&images);
 
     execute_cmd(Cmd::batch([
         Cmd::header(
@@ -565,13 +623,10 @@ pub fn exec(container: &str, command: &[String]) -> Result<()> {
     let manager = ContainerManager::new()?;
 
     let cmd_refs: Vec<&str> = command.iter().map(String::as_str).collect();
-    let exit_code = manager.exec(container, &cmd_refs, true)?;
+    let interactive = is_interactive_stdio();
+    let exit_code = manager.exec(container, &cmd_refs, interactive)?;
 
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
-
-    Ok(())
+    check_container_exit_code(exit_code)
 }
 
 /// Generate a Dockerfile for the current project
@@ -604,11 +659,10 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
     let dockerfile_path = cwd.join("Dockerfile.omg");
 
     if dockerfile_path.exists() {
-        execute_cmd(Components::error_with_suggestion(
+        return execute_cmd(Components::error_with_suggestion(
             "Dockerfile.omg already exists",
             "Remove it first or use a different name",
-        ))?;
-        anyhow::bail!("Dockerfile.omg already exists");
+        ));
     }
 
     let requested_base = base_image.unwrap_or_else(|| "ubuntu:24.04".to_string());
@@ -616,8 +670,8 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
 
     let runtimes = project_container_runtimes(&cwd)?;
 
-    let manager = ContainerManager::new()
-        .unwrap_or_else(|_| ContainerManager::with_runtime(ContainerRuntime::Docker));
+    // Dockerfile generation is pure; avoid probing container engines.
+    let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
 
     let runtime_refs: Vec<(&str, &str)> = runtimes
         .iter()
@@ -631,16 +685,22 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
 
     create_new_dockerfile(&dockerfile_path, dockerfile.as_bytes())?;
 
-    let mut details = vec![format!("Base image: {}", base)];
+    let mut details = vec![format!(
+        "Base image: {}",
+        crate::cli::style::sanitize_terminal_text(&base)
+    )];
     if !runtimes.is_empty() {
         details.push("Detected runtimes:".to_string());
         for (rt, ver) in &runtimes {
             let request = if ver == "system" {
-                "distribution default (no version pin)"
+                "distribution default (no version pin)".to_string()
             } else {
-                ver.as_str()
+                crate::cli::style::sanitize_terminal_text(ver)
             };
-            details.push(format!("  • {rt}: {request}"));
+            details.push(format!(
+                "  • {}: {request}",
+                crate::cli::style::sanitize_terminal_text(rt)
+            ));
         }
     }
 
@@ -676,14 +736,34 @@ fn project_container_runtimes(cwd: &std::path::Path) -> Result<Vec<(String, Stri
     Ok(runtimes.into_iter().collect())
 }
 
+fn cleanup_failed_dockerfile_write(
+    file: std::fs::File,
+    path: &std::path::Path,
+    err: std::io::Error,
+) -> anyhow::Error {
+    drop(file);
+    let _ = std::fs::remove_file(path);
+    err.into()
+}
+
 fn create_new_dockerfile(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+    create_new_dockerfile_with(path, |file| {
+        file.write_all(contents).and_then(|()| file.sync_all())
+    })
+}
+
+fn create_new_dockerfile_with(
+    path: &std::path::Path,
+    write_and_sync: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .with_context(|| format!("Refusing to overwrite existing {}", path.display()))?;
-    file.write_all(contents)?;
-    file.sync_all()?;
+    if let Err(err) = write_and_sync(&mut file) {
+        return Err(cleanup_failed_dockerfile_write(file, path, err));
+    }
     Ok(())
 }
 
@@ -794,6 +874,7 @@ mod tests {
         let err =
             parse_env_vars(&["=novalue".to_string()]).expect_err("empty keys must be rejected");
         assert!(err.to_string().contains("empty KEY"), "got: {err}");
+        assert!(!err.to_string().contains("novalue"));
     }
 
     #[test]
@@ -835,6 +916,30 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            shell(Some("evil;rm".to_string()), None, &[], &[]).is_err(),
+            "shell() must validate image references before probing container runtimes"
+        );
+        assert!(
+            shell(
+                Some("ubuntu:24.04".to_string()),
+                None,
+                &["INVALID_ENV".to_string()],
+                &[],
+            )
+            .is_err(),
+            "shell() must reject malformed env after validating a good image"
+        );
+        assert!(
+            shell(None, None, &["INVALID_ENV".to_string()], &[]).is_err(),
+            "shell() without an image override must still reject malformed env"
+        );
+        for bad_tag in ["", "app\u{202e}tag", "app\u{200b}tag", "app;rm"] {
+            assert!(
+                build(None, bad_tag, false, &[], &None).is_err(),
+                "build() must reject invalid tag {bad_tag:?}"
+            );
+        }
     }
 
     /// Go tarball digests come from go.dev's published release metadata,
@@ -892,5 +997,111 @@ mod tests {
             .build()
             .expect("script request");
         assert_eq!(request.url().as_str(), "https://sh.rustup.rs/");
+    }
+
+    #[test]
+    fn container_formatting_exit_codes_validation_and_cleanup_helpers_cover_branches() {
+        let containers = vec![crate::core::container::ContainerInfo {
+            id: "0123456789abcdef9999".to_string(),
+            name: "web\x1b[31m".to_string(),
+            image: "nginx:latest".to_string(),
+            status: "Up 2m".to_string(),
+        }];
+        let summary = format_running_container_summary(&containers);
+        assert!(summary[0].contains("web[31m"));
+        let rows = format_container_list_rows(&containers);
+        assert!(rows[0].contains("0123456789ab"));
+
+        let images = vec![crate::core::container::ImageInfo {
+            id: "fedcba9876543210".to_string(),
+            repository: "alpine\x1b[31m".to_string(),
+            tag: "3.20".to_string(),
+            size: "7MB".to_string(),
+        }];
+        let img_rows = format_image_list_rows(&images);
+        assert!(img_rows[0].contains("alpine[31m"));
+
+        check_container_exit_code(0).expect("zero exit is ok");
+        let exit_err = check_container_exit_code(7).expect_err("nonzero exit must fail");
+        assert_eq!(
+            exit_err.downcast_ref::<crate::cli::ProcessExit>(),
+            Some(&crate::cli::ProcessExit(7))
+        );
+
+        let _ = is_interactive_stdio();
+
+        assert!(shell(Some("bad;img".to_string()), None, &[], &[]).is_err());
+        assert!(
+            build(
+                Some("../Dockerfile".to_string()),
+                "app:latest",
+                false,
+                &[],
+                &None,
+            )
+            .is_err()
+        );
+        assert!(dockerfile_not_found_error(std::path::Path::new("missing/Dockerfile")).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Dockerfile");
+        let file = std::fs::File::create(&path).expect("create file");
+        let err = cleanup_failed_dockerfile_write(file, &path, std::io::Error::other("write fail"));
+        assert!(err.to_string().contains("write fail"));
+        assert!(!path.exists());
+
+        let write_fail_path = dir.path().join("Dockerfile.fail");
+        let write_err =
+            create_new_dockerfile_with(&write_fail_path, |_| Err(std::io::Error::other("disk")))
+                .expect_err("failed write must clean up file");
+        assert!(write_err.to_string().contains("disk"));
+        assert!(!write_fail_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn container_commands_dispatch_with_fake_runtime() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_podman = dir.path().join("podman");
+        std::fs::write(
+            &fake_podman,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               --version) echo 'podman 5.0.0'; exit 0 ;;\n\
+               ps) printf '0123456789abcdef\\tweb\\tnginx:latest\\tUp 2m\\n'; exit 0 ;;\n\
+               images) printf 'alpine\\t3.20\\tfedcba9876543210\\t7MB\\n'; exit 0 ;;\n\
+               *) exit 0 ;;\n\
+             esac\n",
+        )
+        .expect("write fake podman");
+        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake podman");
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("PATH", Some(dir.path().to_str().expect("utf8 path"))),
+            ],
+            || {
+                status().expect("status");
+                list().expect("list");
+                images().expect("images");
+                exec("web", &["echo".to_string()]).expect("exec");
+                shell(Some("alpine:3.20".to_string()), None, &[], &[]).expect("shell");
+                assert!(
+                    build(
+                        Some("definitely-missing-dockerfile.omg".to_string()),
+                        "app:latest",
+                        false,
+                        &[],
+                        &None,
+                    )
+                    .is_err()
+                );
+            },
+        );
     }
 }

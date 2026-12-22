@@ -6,6 +6,7 @@ import { inventoryRustInputs, rustInputRoots } from "../runner/frozen-rust-input
 
 test("compiler-input inventory covers dependencies and executable bytes while excluding scratch", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "omg-frozen-inputs-"));
+
     try {
         for (const directory of rustInputRoots) await mkdir(path.join(root, directory), { recursive: true });
         await writeFile(path.join(root, "target/executable"), "compiled");

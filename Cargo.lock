@@ -3570,6 +3570,7 @@ dependencies = [
  "flate2",
  "fst",
  "futures",
+ "glob",
  "governor",
  "hex",
  "home",

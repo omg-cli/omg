@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def emitted_hook(shell, status_file):
-    source = (ROOT / "src/hooks/mod.rs").read_text()
+    source = (ROOT / "src/hooks/templates.rs").read_text()
     marker = f"const {shell.upper()}_HOOK: &str = r"
     raw = source.split(marker, 1)[1]
     if raw.startswith('#"'):
@@ -257,6 +257,18 @@ omg-total-count
                 events = root / "events"
                 self.assertEqual(events.read_text() if events.exists() else "", "cli-fallback\n" if valid else "")
 
+    def test_bash_registers_once_alongside_similarly_named_prompt_commands(self):
+        for assignment in ("PROMPT_COMMAND=my_omg_hook", "PROMPT_COMMAND=(my_omg_hook)"):
+            with self.subTest(assignment=assignment), tempfile.TemporaryDirectory() as tmp:
+                output = self.run_shell("bash", assignment + '''
+source "$HOOK"
+source "$HOOK"
+_omg_hook() { echo omg; }
+my_omg_hook() { echo user; }
+for command in "${PROMPT_COMMAND[@]}"; do eval "$command"; done
+''', Path(tmp))
+                self.assertEqual(output.splitlines(), ["omg", "user"])
+
     def test_bash_keeps_real_virtualenv_and_user_path(self):
         self.preserves_venv("bash")
 
@@ -291,6 +303,37 @@ omg-explicit-count
             self.assertEqual(self.run_shell("zsh", script, root).splitlines(),
                              ["45", "123", "6", "7", "1", "0", "0", "0", "0", "73"])
             self.assertEqual((root / "events").read_text(), "cli-fallback\n")
+
+    def test_zsh_refreshes_after_clock_moves_behind_last_prompt_read(self):
+        self.shell("zsh")
+        with tempfile.TemporaryDirectory(prefix="omg-hook-clock-") as directory:
+            root = Path(directory)
+            for name, count in (("status", 123), ("updated", 456)):
+                (root / name).write_bytes(struct.pack("<IB3xIIIIQ", 1330464595, 1,
+                                                      count, 45, 6, 7, int(time.time())))
+            script = '''. "$HOOK"
+omg-tc
+_OMG_CACHE_TIME=$(( EPOCHSECONDS + 3600 ))
+/bin/cp "$HOME/updated" "$HOME/status"
+_omg_refresh_cache
+omg-tc
+'''
+            self.assertEqual(self.run_shell("zsh", script, root).splitlines(), ["123", "456"])
+
+    def test_zsh_prompt_counts_preserve_the_users_field_separator(self):
+        with tempfile.TemporaryDirectory(prefix="omg-hook-ifs-") as directory:
+            root = Path(directory)
+            (root / "status").write_bytes(struct.pack("<IB3xIIIIQ", 1330464595, 1,
+                                                      123, 45, 6, 7, int(time.time())))
+            script = '''. "$HOOK"
+IFS=:
+_OMG_CACHE_TIME=0
+_omg_refresh_cache
+omg-tc; omg-ec; omg-oc; omg-uc
+printf '%s\\n' "$IFS"
+'''
+            self.assertEqual(self.run_shell("zsh", script, root).splitlines(),
+                             ["123", "45", "6", "7", ":"])
 
     def test_actual_cli_refuses_unreviewed_runtime_path(self):
         binary = os.environ.get("OMG_HOOK_TEST_BINARY")

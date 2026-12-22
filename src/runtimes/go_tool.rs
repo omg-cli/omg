@@ -7,7 +7,7 @@ use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,7 +38,12 @@ fn modules(bytes: &[u8]) -> Result<Vec<Module>> {
 }
 fn module_path(path: &str) -> bool {
     path.len() <= 1024
-        && path.split('/').count() >= 2
+        && !path.starts_with('-')
+        && !path.contains("...")
+        && (path.contains('/')
+            || path
+                .split_once('.')
+                .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty()))
         && path.split('/').all(|part| {
             !part.is_empty()
                 && part != "."
@@ -60,15 +65,17 @@ fn exact(version: &str) -> Result<()> {
     );
     Ok(())
 }
-pub(crate) fn validate_request(request: &str) -> Result<()> {
-    let (package, query) = request
-        .rsplit_once('@')
-        .map_or((request, "latest"), |(path, version)| (path, version));
+fn selector(request: &str) -> Result<(&str, &str)> {
+    let (package, query) = request.rsplit_once('@').unwrap_or((request, "latest"));
     ensure!(
         module_path(package) && (query == "latest" || exact(query).is_ok()),
         "Expected a Go package with an exact version or latest"
     );
-    Ok(())
+    Ok((package, query))
+}
+
+pub(crate) fn validate_request(request: &str) -> Result<()> {
+    selector(request).map(|_| ())
 }
 fn checksum(value: &str) -> Result<()> {
     ensure!(
@@ -189,6 +196,29 @@ fn command(
     Ok(command)
 }
 
+/// Classify `go list -m` proxy failures that indicate a missing module path.
+///
+/// Per the Go Module Proxy Protocol (<https://go.dev/ref/mod#goproxy-protocol>),
+/// HTTP 404 (`Not Found`) and 410 (`Gone`) signal that the candidate path is not
+/// a module root, allowing the lookup loop to walk up to the parent path.
+fn is_go_proxy_not_found(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    message.split_whitespace().any(|word| {
+        let token = word.trim_matches(|c: char| matches!(c, ':' | ',' | '(' | ')'));
+        token.len() == 3
+            && token
+                .parse::<u16>()
+                .ok()
+                .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+                .is_some_and(|status| {
+                    matches!(
+                        status,
+                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+                    )
+                })
+    })
+}
+
 pub(crate) fn install_reviewed(
     request: &str,
     staging: &Path,
@@ -201,13 +231,7 @@ pub(crate) fn install_reviewed(
         !crate::cli::tool::host_environment_is_allowed("go", request),
         "Private Go configuration cannot establish a public frozen module graph"
     );
-    let (package, query) = request
-        .rsplit_once('@')
-        .map_or((request, "latest"), |(path, version)| (path, version));
-    ensure!(
-        module_path(package) && (query == "latest" || exact(query).is_ok()),
-        "Expected a Go package with an exact version or latest"
-    );
+    let (package, query) = selector(request)?;
     let runtime = ManagedRuntime::open("go", tools, security)?;
     let owner = tempfile::Builder::new()
         .prefix(".go-review-")
@@ -227,15 +251,17 @@ pub(crate) fn install_reviewed(
             Ok(bytes) => {
                 let module: Module = serde_json::from_slice(&bytes)?;
                 ensure!(
-                    module.path == candidate && module.error.is_none(),
+                    module.path == candidate
+                        && module.error.is_none()
+                        && module.replace.is_none()
+                        && !module.main,
                     "Go proxy returned a different module"
                 );
                 selected = Some(module);
                 break;
             }
             Err(error) => {
-                let message = format!("{error:#}");
-                if !message.contains("404") && !message.contains("410") {
+                if !is_go_proxy_not_found(&error) {
                     return Err(error);
                 }
                 let Some((parent, _)) = candidate
@@ -255,6 +281,10 @@ pub(crate) fn install_reviewed(
         .as_deref()
         .context("Go proxy omitted its exact version")?;
     exact(version)?;
+    ensure!(
+        query == "latest" || query == version,
+        "Go proxy changed the requested exact version"
+    );
     let mut download = command(&runtime, staging, request, work, &plan, false)?;
     download
         .args(["mod", "download", "-json"])
@@ -268,6 +298,8 @@ pub(crate) fn install_reviewed(
         downloaded.len() == 1
             && downloaded[0].path == selected.path
             && downloaded[0].version.as_deref() == Some(version)
+            && downloaded[0].replace.is_none()
+            && !downloaded[0].main
             && downloaded[0].error.is_none(),
         "Go root download changed the selected module"
     );
@@ -368,11 +400,10 @@ pub(crate) fn install_reviewed(
     let graph_bytes = artifacts::run(list, "Go complete frozen module graph", false)?;
     let graph_modules = modules(&graph_bytes)?;
     let mut inventory = BTreeMap::new();
-    let mut graph_ids = BTreeSet::new();
-    let mut downloaded_ids = BTreeSet::new();
+    let mut pending_dependencies = BTreeMap::new();
     let mut proofs = Vec::new();
     inventory.insert(
-        (selected.path.clone(), version.to_owned()),
+        selected.path.as_str(),
         SecurityPackage {
             origin: SecurityOrigin::GoModule,
             name: selected.path.clone(),
@@ -385,7 +416,10 @@ pub(crate) fn install_reviewed(
     );
     for module in &dependencies {
         ensure!(
-            module.error.is_none() && module.replace.is_none() && module_path(&module.path),
+            module.error.is_none()
+                && module.replace.is_none()
+                && !module.main
+                && module_path(&module.path),
             "Go module graph includes an unresolved or replaced source"
         );
         let exact_version = module
@@ -413,13 +447,15 @@ pub(crate) fn install_reviewed(
             "Go dependency escaped its checksum-verified cache"
         );
         verify_module_files(&directory, &module.path, exact_version, sum)?;
-        let key = (module.path.clone(), exact_version.to_owned());
         ensure!(
-            downloaded_ids.insert(key.clone()),
-            "Go graph has duplicate dependency identities"
+            module.path != selected.path
+                && pending_dependencies
+                    .insert(module.path.as_str(), (module, directory))
+                    .is_none(),
+            "Go download repeats a module path"
         );
         inventory.insert(
-            key,
+            module.path.as_str(),
             SecurityPackage {
                 origin: SecurityOrigin::GoModule,
                 name: module.path.clone(),
@@ -432,6 +468,7 @@ pub(crate) fn install_reviewed(
         );
         proofs.push(serde_json::json!({"module":module.path,"version":exact_version,"sum":sum,"go_mod_sum":mod_sum}));
     }
+    let mut saw_main = false;
     for module in graph_modules {
         ensure!(
             module.error.is_none() && module.replace.is_none(),
@@ -439,21 +476,42 @@ pub(crate) fn install_reviewed(
         );
         if module.main {
             ensure!(
-                module.path == selected.path,
-                "Go selected a different main module"
+                !saw_main
+                    && module.path == selected.path
+                    && module
+                        .version
+                        .as_deref()
+                        .is_none_or(|listed| listed == version),
+                "Go selected a different or duplicate main module"
             );
+            if let Some(directory) = module.dir {
+                ensure!(
+                    directory.canonicalize()? == project.canonicalize()?,
+                    "Go selected an unreviewed main module directory"
+                );
+            }
+            saw_main = true;
             continue;
         }
-        let version = module
-            .version
-            .context("Go graph dependency has no version")?;
+        let (download, directory) = pending_dependencies
+            .remove(module.path.as_str())
+            .context("Go build graph dependency does not match a unique download")?;
         ensure!(
-            graph_ids.insert((module.path, version)),
-            "Go graph repeats a module identity"
+            module.version == download.version
+                && (module.sum.is_none() || module.sum == download.sum)
+                && (module.go_mod_sum.is_none() || module.go_mod_sum == download.go_mod_sum),
+            "Go build graph dependency does not match a unique download"
         );
+        if let Some(listed) = module.dir {
+            ensure!(
+                listed.canonicalize()? == directory,
+                "Go build graph selected an unreviewed dependency directory"
+            );
+        }
     }
+    ensure!(saw_main, "Go build graph omitted the main module");
     ensure!(
-        graph_ids == downloaded_ids,
+        pending_dependencies.is_empty(),
         "Go downloaded inventory does not match the complete build graph"
     );
     let mut verify = command(&runtime, staging, request, work, &project, true)?;
@@ -531,6 +589,8 @@ mod tests {
         assert_ne!(rows[0].path, "example.com/tool/cmd/cli");
         checksum(rows[0].sum.as_deref().unwrap())?;
         assert!(checksum("h1:not-a-checksum").is_err());
+        assert!(module_path("example.com"));
+        assert!(!module_path("fmt"));
         assert!(!module_path("example.com/../local"));
         assert!(exact("v1.2.3-0.20260910120000-0123456789ab").is_ok());
         Ok(())
@@ -571,15 +631,21 @@ mod tests {
         if crate::core::testing::run_isolated_test(NAME) {
             return Ok(());
         }
-        nix::unistd::setsid()?;
+        crate::runtimes::common::detach_test_session();
         for fault in [
             "not-found",
+            "version-mismatch",
             "download-json",
             "root-checksum",
             "manifest-checksum",
             "source-mutation",
             "manifest-json",
             "dependency-download",
+            "missing-main",
+            "duplicate-main",
+            "main-version",
+            "dependency-checksum",
+            "dependency-version",
             "replacement",
         ] {
             let script = match fault {
@@ -588,6 +654,11 @@ mod tests {
                 "manifest-checksum" => fixtures::GO.replace("\"GoModSum\":\"h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"", "\"GoModSum\":\"h1:invalid\""),
                 "manifest-json" => fixtures::GO.replace("'mod edit') printf '{\"Module\":{\"Path\":\"example.com/tool\"},\"Replace\":[]}' ;;", "'mod edit') printf 'invalid manifest JSON' ;;"),
                 "dependency-download" => fixtures::GO.replace("if [ \"$4\" = 'all' ]; then", "if [ \"$4\" = 'all' ]; then printf 'dependency transport unavailable' >&2; exit 1;"),
+                "missing-main" => fixtures::GO.replace(r#"{"Path":"example.com/tool","Main":true}\n"#, ""),
+                "duplicate-main" => fixtures::GO.replace(r#"{"Path":"example.com/tool","Main":true}"#, r#"{"Path":"example.com/tool","Main":true}\n{"Path":"example.com/tool","Main":true}"#),
+                "dependency-version" => fixtures::GO.replace(r#""Version":"v2.3.4"}"#, r#""Version":"v2.3.5"}"#),
+                "main-version" => fixtures::GO.replace(r#""Main":true}"#, r#""Main":true,"Version":"v1.0.0"}"#),
+                "dependency-checksum" => fixtures::GO.replace(r#""Version":"v2.3.4"}"#, r#""Version":"v2.3.4","Sum":"h1:different"}"#),
                 "replacement" => fixtures::GO.replace("\"Replace\":[]", "\"Replace\":[{\"New\":{\"Path\":\"./private\"}}]"),
                 _ => fixtures::GO.to_owned(),
             };
@@ -610,7 +681,11 @@ mod tests {
                 ..Default::default()
             });
             let result = install_reviewed(
-                "example.com/tool@v1.2.3",
+                if fault == "version-mismatch" {
+                    "example.com/tool@v1.2.4"
+                } else {
+                    "example.com/tool@v1.2.3"
+                },
                 &stage,
                 &destination,
                 &owner.path().join("tools"),
@@ -621,8 +696,25 @@ mod tests {
                 .err()
                 .context(format!("Go {fault} failure was admitted"))?;
             let error = format!("{error:#}");
+            match fault {
+                "missing-main" => assert!(error.contains("omitted the main module"), "{error}"),
+                "duplicate-main" | "main-version" => {
+                    assert!(error.contains("duplicate main module"), "{error}");
+                }
+                "dependency-version" | "dependency-checksum" => assert!(
+                    error.contains("does not match a unique download"),
+                    "{error}"
+                ),
+                _ => {}
+            }
             if fault == "not-found" {
                 assert!(error.contains("no exact public module identity"), "{error}");
+            }
+            if fault == "version-mismatch" {
+                assert!(
+                    error.contains("changed the requested exact version"),
+                    "{error}"
+                );
             }
             if fault == "replacement" {
                 assert!(
@@ -700,12 +792,64 @@ mod tests {
             "example.com/tool@branch",
             "example.com/tool@1.2.3",
             "example.com/../tool",
+            "example.com/tool/...",
+            "example.com/tool/cmd...",
+            "-example.com/tool",
             "example.com/tool;sh",
         ] {
             assert!(validate_request(request).is_err(), "{request}");
         }
         assert!(modules(b" ").is_err());
         assert!(modules(br#"{"Path":"example.com/tool"}garbage"#).is_err());
+    }
+
+    #[test]
+    fn go_proxy_not_found_checks_structured_http_status_tokens() {
+        assert!(is_go_proxy_not_found(&anyhow::anyhow!(
+            "reading https://proxy.golang.org/example.com/a/@v/v1.0.0.info: 404 Not Found"
+        )));
+        assert!(is_go_proxy_not_found(&anyhow::anyhow!(
+            "Go public module metadata failed: 410 module not found"
+        )));
+        assert!(!is_go_proxy_not_found(&anyhow::anyhow!(
+            "go: example.com/tool@v1.404.0: network unreachable"
+        )));
+        assert!(!is_go_proxy_not_found(&anyhow::anyhow!(
+            "dial tcp 127.0.0.1:4040: connection refused"
+        )));
+        assert!(!is_go_proxy_not_found(&anyhow::anyhow!(
+            "commit dead404beef failed with 500 Internal Server Error"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_owner_verifies_listed_main_and_dependency_directories() -> Result<()> {
+        use crate::runtimes::tool_artifacts::tests as fixtures;
+        let script = fixtures::GO.replace(
+            r#"'list -mod=readonly') printf '{"Path":"example.com/tool","Main":true}\n{"Path":"example.com/dependency","Version":"v2.3.4"}' ;;"#,
+            r#"'list -mod=readonly') printf '{"Path":"example.com/tool","Main":true,"Dir":"%s"}\n{"Path":"example.com/dependency","Version":"v2.3.4","Dir":"%s/dependency"}' "$PWD" "$GOMODCACHE" ;;"#,
+        );
+        let (owner, data, stage) = fixtures::fixture("go", "go", &script)?;
+        fixtures::go_source(&data, "root", "example.com/tool", "v1.2.3")?;
+        fixtures::go_source(&data, "dependency", "example.com/dependency", "v2.3.4")?;
+        let destination = fixtures::previous(owner.path(), "go")?;
+        let source = Arc::new(fixtures::TransitiveFinding {
+            no_findings: true,
+            ..Default::default()
+        });
+        let capability = install_reviewed(
+            "example.com/tool@v1.2.3",
+            &stage,
+            &destination,
+            &owner.path().join("tools"),
+            source,
+            &crate::runtimes::security::RuntimeSecurity::fixture(),
+        )
+        .expect("reviewed Go tool install");
+        capability.verify(&stage)?;
+        assert!(data.join("MATERIALIZED").is_dir());
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -1,6 +1,7 @@
 //! `omg fleet` - Multi-machine fleet management (Enterprise)
 
 use crate::cli::components::Components;
+use crate::cli::style::sanitize_terminal_text;
 use crate::cli::tea::Cmd;
 use crate::cli::{CliContext, FleetCommands, LocalCommandRunner};
 use crate::core::license;
@@ -24,15 +25,10 @@ pub async fn status(_ctx: &CliContext) -> Result<()> {
 fn fleet_status_view(members: &[license::TeamMember]) -> Cmd<()> {
     let total_machines = members.len();
     let now = jiff::Timestamp::now().as_second();
-    let one_day: i64 = 24 * 60 * 60;
-
-    let active_machines = members.iter().filter(|m| m.is_active).count();
+    let (active_machines, machine_list) = active_machine_list(members);
     let online_machines = members
         .iter()
-        .filter(|m| {
-            crate::cli::parse_timestamp_opt(&m.last_seen_at)
-                .is_some_and(|ts| now.saturating_sub(ts) < one_day)
-        })
+        .filter(|m| online_in_last_day(&m.last_seen_at, now))
         .count();
 
     let online_pct = if total_machines > 0 {
@@ -57,19 +53,6 @@ fn fleet_status_view(members: &[license::TeamMember]) -> Cmd<()> {
         ),
     ];
 
-    let mut machine_list = vec![];
-    for m in members.iter().filter(|m| m.is_active).take(10) {
-        let hostname = m.hostname.as_deref().unwrap_or(&m.machine_id);
-        let os = m.os.as_deref().unwrap_or("unknown");
-        let ver = m.omg_version.as_deref().unwrap_or("?");
-        machine_list.push(format!("{} {:<20} {:<10} v{}", "💻", hostname, os, ver));
-    }
-
-    let remaining_active = remaining_active_machine_count(active_machines, machine_list.len());
-    if remaining_active > 0 {
-        machine_list.push(format!("... and {remaining_active} more"));
-    }
-
     Cmd::batch([
         Cmd::header(
             "Fleet Status",
@@ -87,8 +70,26 @@ fn fleet_status_view(members: &[license::TeamMember]) -> Cmd<()> {
     ])
 }
 
-fn remaining_active_machine_count(active: usize, shown: usize) -> usize {
-    active.saturating_sub(shown)
+fn online_in_last_day(last_seen: &str, now: i64) -> bool {
+    crate::cli::parse_timestamp_opt(last_seen)
+        .is_some_and(|ts| (0..86_400).contains(&now.saturating_sub(ts)))
+}
+
+fn active_machine_list(members: &[license::TeamMember]) -> (usize, Vec<String>) {
+    let mut active = members.iter().filter(|m| m.is_active);
+    let mut rows = Vec::new();
+    for m in active.by_ref().take(10) {
+        let hostname = sanitize_terminal_text(m.hostname.as_deref().unwrap_or(&m.machine_id));
+        let os = sanitize_terminal_text(m.os.as_deref().unwrap_or("unknown"));
+        let ver = sanitize_terminal_text(m.omg_version.as_deref().unwrap_or("?"));
+        rows.push(format!("💻 {hostname:<20} {os:<10} v{ver}"));
+    }
+    let remaining = active.count();
+    let total = rows.len() + remaining;
+    if remaining > 0 {
+        rows.push(format!("... and {remaining} more"));
+    }
+    (total, rows)
 }
 
 fn generate_health_bar(pct: f32) -> String {
@@ -99,7 +100,17 @@ fn generate_health_bar(pct: f32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::cli::tea::{Cmd, View};
+
+    #[test]
+    fn online_window_excludes_future_and_day_old_timestamps() {
+        let now = 86_400;
+        assert!(!online_in_last_day("1970-01-01T00:00:00Z", now));
+        assert!(online_in_last_day("1970-01-01T00:00:01Z", now));
+        assert!(online_in_last_day("1970-01-02T00:00:00Z", now));
+        assert!(!online_in_last_day("1970-01-02T00:00:01Z", now));
+    }
 
     #[test]
     fn empty_fleet_has_a_management_link_on_the_canonical_site() {
@@ -115,11 +126,23 @@ mod tests {
 
     #[test]
     fn active_machine_overflow_excludes_inactive_members() {
-        let active_machines = 12usize;
-        let shown_active_machines = 10usize;
-        assert_eq!(
-            super::remaining_active_machine_count(active_machines, shown_active_machines),
-            2
-        );
+        let members: Vec<_> = (0..24)
+            .map(|i| license::TeamMember {
+                machine_id: format!("host-{i}\n"),
+                hostname: None,
+                os: Some("Linux\x1b".into()),
+                arch: None,
+                omg_version: Some("1\r".into()),
+                last_seen_at: String::new(),
+                is_active: i % 2 == 1,
+            })
+            .collect();
+        let (total, rows) = active_machine_list(&members);
+        assert_eq!(total, 12);
+        assert_eq!(rows.len(), 11);
+        assert!(rows[0].starts_with("💻 host-1 "));
+        assert!(rows[9].starts_with("💻 host-19 "));
+        assert_eq!(rows[10], "... and 2 more");
+        assert!(rows.iter().all(|row| !row.chars().any(char::is_control)));
     }
 }

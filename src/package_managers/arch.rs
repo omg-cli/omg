@@ -6,7 +6,6 @@ use anyhow::Result as AnyhowResult;
 use crate::core::{Package, PackageSource, can_write_pacman_db, privilege};
 use crate::package_managers::{
     TransactionKind, get_system_status, invalidate_caches, traits::PackageManager,
-    types::VersionDisplay,
 };
 
 #[doc(hidden)]
@@ -408,7 +407,10 @@ where
         // has richer change metadata and AUR handling); the child must stay silent
         // to avoid double entries. System-upgrade delegations (fullupdate /
         // turboupdate) carry no packages and the child is their only recorder.
-        if matches!(command, "install" | "install-plan" | "remove" | "sync") {
+        if matches!(
+            command,
+            "install" | "install-plan" | "remove" | "sync" | "update"
+        ) {
             args.push(privilege::FLOW_PARENT_RECORDS);
         }
         privilege::run_privileged_child(&args).await
@@ -487,15 +489,8 @@ impl PackageManager for ArchPackageManager {
                     operation.assessments().to_vec(),
                 );
                 let mut after = self.security_inventory().await?;
-                let identity = |package: &super::types::SecurityPackage| {
-                    (
-                        package.name.clone(),
-                        package.version.clone(),
-                        package.architecture.clone(),
-                    )
-                };
-                before.sort_by_key(identity);
-                after.sort_by_key(identity);
+                before.sort_unstable_by(cmp_security_package_identity);
+                after.sort_unstable_by(cmp_security_package_identity);
                 anyhow::ensure!(
                     before == after,
                     "Installed packages changed during native security audit"
@@ -533,9 +528,7 @@ impl PackageManager for ArchPackageManager {
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Vec<Package>>> + Send + '_>> {
         let query = query.to_string();
         Box::pin(async move {
-            // Offload ALPM search to blocking thread
             tokio::task::spawn_blocking(move || {
-                // Direct ALPM search is handled by search_sync in alpm_direct.rs
                 let results = crate::package_managers::search_sync(&query)?;
                 Ok(results
                     .into_iter()
@@ -613,40 +606,17 @@ impl PackageManager for ArchPackageManager {
 
     fn update(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
         Box::pin(async move {
-            run_privileged_operation("update", &[], &[], || async {
-                tracing::info!(
-                    "{} Starting full system upgrade...",
-                    crate::cli::style::runtime("OMG")
-                );
-                run_alpm_transaction(Vec::new(), TransactionKind::SystemUpgrade).await
-            })
-            .await
+            run_privileged_operation("update", &[], &[], run_system_upgrade_transaction).await
         })
     }
 
     fn sync(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
         Box::pin(async move {
-            let sync_start = std::time::Instant::now();
-            run_privileged_operation("sync", &[], &[], || async {
-                crate::package_managers::sync_databases_parallel().await?;
-                Ok(())
+            LAST_SYNCED_REPOS.store(0, std::sync::atomic::Ordering::Relaxed);
+            sync_with_runner(|| {
+                run_privileged_operation("sync", &[], &[], run_parallel_sync_and_record)
             })
-            .await?;
-            let repo_count = crate::core::pacman_conf::PacmanConfig::parse(
-                crate::core::paths::pacman_conf_path(),
-            )
-            .map_or(0, |config| config.repos.len());
-            let sync_elapsed = sync_start.elapsed();
-            let detail = if repo_count > 0 {
-                format!(
-                    "{repo_count} repositories in {:.2}s",
-                    sync_elapsed.as_secs_f64()
-                )
-            } else {
-                format!("in {:.2}s", sync_elapsed.as_secs_f64())
-            };
-            crate::cli::modern_ui::print_finished_step("Synced", &detail);
-            Ok(())
+            .await
         })
     }
 
@@ -657,10 +627,8 @@ impl PackageManager for ArchPackageManager {
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Option<Package>>> + Send + '_>> {
         let package = package.to_string();
         Box::pin(async move {
-            // SECURITY: Validate package name
             crate::core::security::validate_package_name(&package)?;
 
-            // Try direct ALPM info
             let info = tokio::task::spawn_blocking(move || {
                 crate::package_managers::get_package_info(&package)
             })
@@ -684,8 +652,6 @@ impl PackageManager for ArchPackageManager {
         &self,
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Vec<Package>>> + Send + '_>> {
         Box::pin(async move {
-            // Direct ALPM list
-            // Offload to blocking thread
             tokio::task::spawn_blocking(move || {
                 let pkgs = crate::package_managers::list_installed_fast()?;
                 Ok(pkgs
@@ -759,8 +725,70 @@ impl PackageManager for ArchPackageManager {
     }
 }
 
+fn cmp_security_package_identity(
+    a: &super::types::SecurityPackage,
+    b: &super::types::SecurityPackage,
+) -> std::cmp::Ordering {
+    (&a.name, &a.version, &a.architecture).cmp(&(&b.name, &b.version, &b.architecture))
+}
+
+async fn run_system_upgrade_transaction() -> AnyhowResult<()> {
+    tracing::info!("Starting full system upgrade");
+    run_alpm_transaction(Vec::new(), TransactionKind::SystemUpgrade).await
+}
+
+static LAST_SYNCED_REPOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+async fn run_parallel_sync_and_record() -> AnyhowResult<()> {
+    record_sync_step(
+        &LAST_SYNCED_REPOS,
+        super::parallel_sync::sync_databases_parallel_with_count,
+    )
+    .await
+}
+
+async fn sync_with_runner<F, Fut>(run_sync: F) -> AnyhowResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AnyhowResult<()>>,
+{
+    let sync_start = std::time::Instant::now();
+    run_sync().await?;
+    finish_sync_step(
+        sync_start,
+        LAST_SYNCED_REPOS.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    Ok(())
+}
+
+async fn record_sync_step<F, Fut>(
+    synced_repos: &std::sync::atomic::AtomicUsize,
+    sync_fn: F,
+) -> AnyhowResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AnyhowResult<usize>>,
+{
+    let count = sync_fn().await?;
+    synced_repos.store(count, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+fn finish_sync_step(sync_start: std::time::Instant, repo_count: usize) {
+    let sync_elapsed = sync_start.elapsed();
+    let detail = if repo_count > 0 {
+        format!(
+            "{repo_count} repositories in {:.2}s",
+            sync_elapsed.as_secs_f64()
+        )
+    } else {
+        format!("in {:.2}s", sync_elapsed.as_secs_f64())
+    };
+    crate::cli::modern_ui::print_finished_step("Synced", &detail);
+}
+
 pub async fn list_orphans() -> AnyhowResult<Vec<String>> {
-    crate::package_managers::list_orphans_direct()
+    tokio::task::spawn_blocking(crate::package_managers::list_orphans_direct).await?
 }
 
 fn orphan_history_change(
@@ -776,39 +804,44 @@ fn orphan_history_change(
     }
 }
 
+async fn collect_orphan_removal_changes(
+    orphans: &[String],
+) -> AnyhowResult<Vec<crate::core::history::PackageChange>> {
+    let count = orphans.len();
+    tracing::info!(orphan_count = count, "Found orphan packages to remove");
+    for pkg in orphans {
+        let safe_pkg = crate::cli::style::sanitize_terminal_text(pkg);
+        tracing::info!(package = %safe_pkg, "Removing orphan package");
+    }
+
+    let history_packages = orphans.to_vec();
+    tokio::task::spawn_blocking(move || -> AnyhowResult<Vec<_>> {
+        super::alpm_direct::with_handle(|handle| {
+            let localdb = handle.localdb();
+            Ok(history_packages
+                .into_iter()
+                .map(|name| {
+                    let old_version = localdb
+                        .pkg(name.as_str())
+                        .ok()
+                        .map(|pkg| pkg.version().to_string());
+                    orphan_history_change(name, old_version)
+                })
+                .collect())
+        })
+    })
+    .await?
+}
+
 pub async fn remove_orphans() -> AnyhowResult<()> {
     let orphans = list_orphans().await?;
     if orphans.is_empty() {
-        tracing::info!(
-            "{} No orphan packages to remove.",
-            crate::cli::style::positive("✓")
-        );
+        tracing::info!("No orphan packages to remove");
         return Ok(());
     }
 
-    let count = orphans.len();
-    tracing::info!(
-        "{} Found {count} orphan package(s):",
-        crate::cli::style::runtime("OMG")
-    );
-    for pkg in &orphans {
-        tracing::info!("  {} {}", crate::cli::style::dim("→"), pkg);
-    }
-
     let history = crate::core::history::HistoryManager::new()?;
-    let history_packages = orphans.clone();
-    let changes = tokio::task::spawn_blocking(move || {
-        history_packages
-            .into_iter()
-            .map(|name| {
-                let old_version = crate::package_managers::get_package_info(&name)?
-                    .filter(|info| info.installed)
-                    .map(|info| info.version.version_string());
-                Ok(orphan_history_change(name, old_version))
-            })
-            .collect::<AnyhowResult<Vec<_>>>()
-    })
-    .await??;
+    let changes = collect_orphan_removal_changes(&orphans).await?;
 
     // Reuse the standard privileged-operation path so non-root users get the
     // same sudo elevation as install/remove instead of a raw ALPM failure.
@@ -844,6 +877,145 @@ pub async fn is_installed(package: &str) -> AnyhowResult<bool> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn security_package_identity_comparator_orders_by_name_version_and_arch() {
+        let make = |name: &str, version: &str, arch: Option<&str>| {
+            crate::package_managers::types::SecurityPackage {
+                origin: crate::package_managers::types::SecurityOrigin::Unknown,
+                name: name.to_owned(),
+                version: version.to_owned(),
+                advisory_source: None,
+                architecture: arch.map(str::to_owned),
+                description: String::new(),
+                licenses: Vec::new(),
+            }
+        };
+        let a = make("alpha", "1.0-1", Some("x86_64"));
+        let b = make("beta", "1.0-1", Some("x86_64"));
+        let a_v2 = make("alpha", "2.0-1", Some("x86_64"));
+        assert_eq!(
+            cmp_security_package_identity(&a, &b),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_security_package_identity(&a_v2, &a),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            cmp_security_package_identity(&a, &a),
+            std::cmp::Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn sync_step_helpers_record_count_and_format_summary() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        runtime
+            .block_on(record_sync_step(&counter, || async { Ok(3) }))
+            .expect("sync step succeeds");
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let start = std::time::Instant::now();
+        finish_sync_step(start, 3);
+        finish_sync_step(start, 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn orphan_helpers_and_upgrade_entry_work_against_private_alpm() {
+        let dir = tempfile::tempdir().expect("temp arch fixture");
+        let root = dir.path().join("root");
+        let db = root.join("var/lib/pacman");
+        let local = db.join("local");
+        let sync = db.join("sync");
+        std::fs::create_dir_all(local.join("pacman-1.0-1")).expect("local pacman dir");
+        std::fs::create_dir_all(&sync).expect("sync dir");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
+        std::fs::write(
+            local.join("pacman-1.0-1/desc"),
+            "%NAME%\npacman\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
+        )
+        .expect("pacman desc");
+        let conf = dir.path().join("pacman.conf");
+        std::fs::write(&conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        crate::core::paths::set_test_overrides(Some(root.clone()), Some(db.clone()));
+        super::super::clear_alpm_cache();
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None),
+                ("OMG_PACMAN_CONF", Some(conf.as_os_str())),
+                ("OMG_PACMAN_LOCAL_DIR", None),
+                ("OMG_PACMAN_SYNC_DIR", None),
+                ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
+                ("PATH", Some(std::ffi::OsStr::new(""))),
+            ],
+            || {
+                assert!(
+                    runtime
+                        .block_on(list_orphans())
+                        .expect("list_orphans")
+                        .is_empty()
+                );
+                runtime
+                    .block_on(remove_orphans())
+                    .expect("remove_orphans no-op when empty");
+                let changes = runtime
+                    .block_on(collect_orphan_removal_changes(&[
+                        "pacman".to_owned(),
+                        "absent-pkg".to_owned(),
+                    ]))
+                    .expect("collect_orphan_removal_changes");
+                assert_eq!(changes.len(), 2);
+                assert_eq!(changes[0].old_version.as_deref(), Some("1.0-1"));
+                assert_eq!(changes[1].old_version, None);
+                assert!(runtime.block_on(run_system_upgrade_transaction()).is_err());
+
+                runtime
+                    .block_on(sync_with_runner(|| async {
+                        LAST_SYNCED_REPOS.store(2, std::sync::atomic::Ordering::Relaxed);
+                        Ok(())
+                    }))
+                    .expect("sync_with_runner succeeds");
+
+                // Add an orphan + stale db.lck so remove_orphans executes
+                // collect_orphan_removal_changes and fails cleanly under both
+                // root (stale db.lck) and non-root (empty PATH -> no sudo).
+                let unused = local.join("unused-1.0-1");
+                std::fs::create_dir_all(&unused).expect("unused orphan dir");
+                std::fs::write(
+                    unused.join("desc"),
+                    "%NAME%\nunused\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n1\n\n",
+                )
+                .expect("unused desc");
+                std::fs::write(db.join("db.lck"), b"").expect("stale lock");
+                super::super::clear_alpm_cache();
+                assert!(runtime.block_on(remove_orphans()).is_err());
+
+                // Regular file as db path forces ENOTDIR before any network/host I/O
+                // (when root) while empty PATH prevents sudo (when non-root).
+                let not_a_dir = dir.path().join("db-is-file");
+                std::fs::write(&not_a_dir, b"x").expect("write marker file");
+                crate::core::paths::set_test_overrides(Some(root.clone()), Some(not_a_dir));
+                super::super::clear_alpm_cache();
+                assert!(runtime.block_on(run_parallel_sync_and_record()).is_err());
+                let manager = ArchPackageManager::new();
+                assert!(runtime.block_on(manager.update()).is_err());
+                assert!(runtime.block_on(manager.sync()).is_err());
+            },
+        );
+        crate::core::paths::reset_test_overrides();
+        super::super::clear_alpm_cache();
+    }
 
     pub(crate) fn native_audit_verifies_existing_advisory_fixture(
         root: &std::path::Path,

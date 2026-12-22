@@ -11,7 +11,9 @@ use rpm_version::Evr;
 fn split(value: &str) -> (&str, &str, Option<&str>) {
     let (epoch, rest) = value
         .split_once(':')
-        .filter(|(prefix, _)| prefix.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|(prefix, _)| {
+            !prefix.is_empty() && prefix.bytes().all(|byte| byte.is_ascii_digit())
+        })
         .unwrap_or(("0", value));
     let (version, release) = rest
         .rsplit_once('-')
@@ -19,7 +21,10 @@ fn split(value: &str) -> (&str, &str, Option<&str>) {
     (epoch, version, release)
 }
 
-fn compare_pair(left: &str, right: &str) -> Ordering {
+pub(in crate::package_managers) fn compare_pair(left: &str, right: &str) -> Ordering {
+    if left == right {
+        return Ordering::Equal;
+    }
     let (le, lv, lr) = split(left);
     let (re, rv, rr) = split(right);
     match (lr, rr) {
@@ -27,6 +32,55 @@ fn compare_pair(left: &str, right: &str) -> Ordering {
         _ => Evr::new(le, lv, "")
             .cmp(&Evr::new(re, rv, ""))
             .then_with(|| lr.is_some().cmp(&rr.is_some())),
+    }
+}
+
+pub(in crate::package_managers) fn hash_value<H: std::hash::Hasher>(value: &str, state: &mut H) {
+    use std::hash::Hash as _;
+
+    fn hash_segment<H: std::hash::Hasher>(segment: &str, state: &mut H) {
+        let bytes = segment.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'~' {
+                1_u8.hash(state);
+                i += 1;
+            } else if b == b'^' {
+                2_u8.hash(state);
+                i += 1;
+            } else if b.is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let run = &bytes[start..i];
+                let trimmed = run
+                    .iter()
+                    .position(|&c| c != b'0')
+                    .map_or(&b"0"[..], |pos| &run[pos..]);
+                3_u8.hash(state);
+                trimmed.hash(state);
+            } else if b.is_ascii_alphabetic() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                4_u8.hash(state);
+                bytes[start..i].hash(state);
+            } else {
+                i += 1;
+            }
+        }
+        0_u8.hash(state);
+    }
+
+    let (epoch, version, release) = split(value);
+    epoch.trim_start_matches('0').hash(state);
+    hash_segment(version, state);
+    release.is_some().hash(state);
+    if let Some(release) = release {
+        hash_segment(release, state);
     }
 }
 
@@ -103,6 +157,79 @@ mod tests {
             assert_eq!(super::compare_pair(a, b), order);
             assert_eq!(super::compare_pair(b, a), order.reverse());
         }
+    }
+
+    #[test]
+    fn rpm_hash_is_consistent_with_evr_equality_and_separates_epoch_zero_versions() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher as _;
+
+        let hash_of = |v: &str| {
+            let mut hasher = DefaultHasher::new();
+            super::hash_value(v, &mut hasher);
+            hasher.finish()
+        };
+
+        let samples = [
+            "1.0",
+            "0:1.0",
+            "1.0-1",
+            "0:1.0-1",
+            "1.0-01",
+            "1.0-..",
+            "1.0-",
+            "1.0^git3-1",
+            "1.0~rc2-1",
+            "2.0-1.fc44",
+            "a:1",
+            "a.1",
+            "1:1.0-1",
+            "001:1.0-1",
+        ];
+        for a in samples {
+            for b in samples {
+                if super::compare_pair(a, b).is_eq() {
+                    assert_eq!(
+                        hash_of(a),
+                        hash_of(b),
+                        "equal EVRs must hash equally: {a} vs {b}"
+                    );
+                }
+            }
+        }
+        assert_ne!(
+            hash_of("1.0-1"),
+            hash_of("2.0-1.fc44"),
+            "distinct epoch-0 RPM versions must not collapse into one hash bucket"
+        );
+    }
+
+    #[test]
+    fn epoch_above_u32_max_orders_and_hashes_without_truncation() {
+        use std::cmp::Ordering::{Equal, Greater};
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher as _;
+
+        let hash_of = |v: &str| {
+            let mut hasher = DefaultHasher::new();
+            super::hash_value(v, &mut hasher);
+            hasher.finish()
+        };
+
+        let overflow_epoch = "4294967296:1-1"; // u32::MAX + 1
+        for (other, expected) in [
+            ("4294967295:1-1", Greater),
+            ("0:1-1", Greater),
+            ("1-1", Greater),
+            ("04294967296:1-1", Equal),
+        ] {
+            assert_eq!(super::compare_pair(overflow_epoch, other), expected);
+            assert_eq!(
+                super::compare_pair(other, overflow_epoch),
+                expected.reverse()
+            );
+        }
+        assert_eq!(hash_of(overflow_epoch), hash_of("04294967296:1-1"));
     }
 
     #[tokio::test]

@@ -193,9 +193,23 @@ jobs:
             distros=$(jq -c --arg partition "$PARTITION" 'map(select(if $partition == "fedora" then . == "fedora" else . != "fedora" end))' <<< "$distros")
             arm_distros='[]'
           fi
-          printf 'build-x64=%s\n' "$(jq -c --argjson distros "$distros" 'map(select(.distro as $distro | $distros | index($distro)))' <<< "$BUILD_X64")" >> "$GITHUB_OUTPUT"
-          printf 'build-arm64=%s\n' "$(jq -c --argjson distros "$arm_distros" 'map(select(.distro as $distro | $distros | index($distro)))' <<< "$BUILD_ARM64")" >> "$GITHUB_OUTPUT"
-          printf 'lanes=%s\n' "$(jq -c --argjson distros "$distros" '. + [{distro:"ubuntu",image:"unused",features:"debian,pgp,license",setup:"true"}] | map(select(.distro as $distro | $distros | index($distro)))' <<< "$BUILD_X64")" >> "$GITHUB_OUTPUT"
+          select_recipes='map(select(.distro as $name | $distros | index($name)))'
+          build_x64=$(jq -ce --argjson distros "$distros" "$select_recipes" <<< "$BUILD_X64")
+          build_arm64=$(jq -ce --argjson distros "$arm_distros" "$select_recipes" <<< "$BUILD_ARM64")
+          lanes=$(jq -ce --argjson distros "$distros" '
+            if $distros | index("ubuntu") then
+              . + [{distro:"ubuntu",image:"unused",features:"debian,pgp,license",setup:"true"}]
+            else . end' <<< "$build_x64")
+          if ! jq -e --argjson wanted "$distros" '(map(.distro) | sort) == ($wanted | sort)' <<< "$lanes" >/dev/null; then
+            echo '::error::QEMU x64 lane recipes do not match the selected distros'
+            exit 1
+          fi
+          if [[ "$arm64" == true ]] && ! jq -e --argjson wanted "$arm_distros" \
+            '(map(.distro) | sort) == (($wanted - ["ubuntu"]) | sort)' <<< "$build_arm64" >/dev/null; then
+            echo '::error::QEMU arm64 build recipes do not match the selected distros'
+            exit 1
+          fi
+          printf 'build-x64=%s\nbuild-arm64=%s\nlanes=%s\n' "$build_x64" "$build_arm64" "$lanes" >> "$GITHUB_OUTPUT"
           if [[ "$STAGED" == true ]]; then
             VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
             tag="v$VERSION"
@@ -276,7 +290,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.prepare.outputs.build-arm64) }}
     container:
-      image: ${{ matrix.image }}
+      image: ${{ matrix.image }} # zizmor: ignore[unpinned-images] -- every build-arm64 image is pinned by @sha256 digest in prepare
     steps:
       - name: Setup environment
         run: ${{ matrix.setup }}

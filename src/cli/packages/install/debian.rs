@@ -5,52 +5,125 @@ use crate::package_managers::{VersionDisplay, get_package_manager};
 
 use super::enforce_install_policy;
 
-/// Parse `Inst <name> [<old>] (<version> ... [<arch>])` lines from
-/// `apt-get -s install` into exact `SecurityPackage` coordinates covering
-/// both requested packages and their resolved transitive APT dependencies.
-pub(crate) fn parse_apt_simulation_inventory(
-    stdout: &str,
-) -> Vec<crate::package_managers::types::SecurityPackage> {
-    let mut inventory = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for line in stdout.lines() {
-        let Some(rest) = line.strip_prefix("Inst ") else {
-            continue;
-        };
-        let rest = rest.trim();
-        let Some(raw_name) = rest.split_whitespace().next() else {
-            continue;
-        };
-        let name = raw_name.split_once(':').map_or(raw_name, |(base, _)| base);
-        let Some((_, after_open)) = rest.split_once('(') else {
-            continue;
-        };
-        let Some(raw_version) = after_open.split_whitespace().next() else {
-            continue;
-        };
-        let version = raw_version.trim_end_matches(')');
-        if name.is_empty() || version.is_empty() {
+use crate::package_managers::apt::parse_apt_simulation_inventory;
+
+const MAX_DEB_CONTROL_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DEB_CONTROL_TAR_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DEB_CONTROL_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Extract and validate the `Package:` control field from a Debian control file.
+fn parse_deb_control_package_name(control: &str) -> Result<String> {
+    let mut package_name: Option<String> = None;
+    for line in control.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
             continue;
         }
-        let architecture = after_open
-            .rsplit_once('[')
-            .and_then(|(_, tail)| tail.split_once(']'))
-            .map(|(arch, _)| arch.trim().to_string())
-            .filter(|arch| !arch.is_empty());
-        if !seen.insert((name.to_string(), version.to_string())) {
+        let Some((field, value)) = line.split_once(':') else {
             continue;
+        };
+        if field.trim().eq_ignore_ascii_case("Package") {
+            anyhow::ensure!(
+                package_name.is_none(),
+                "Debian control file contains duplicate Package fields"
+            );
+            let name = value.trim();
+            anyhow::ensure!(
+                !name.is_empty(),
+                "Debian control file has an empty Package field"
+            );
+            crate::core::security::validation::validate_debian_package_selector(name)
+                .map_err(anyhow::Error::from)
+                .with_context(|| format!("Invalid Package field in Debian control file: {name}"))?;
+            package_name = Some(name.to_owned());
         }
-        inventory.push(crate::package_managers::types::SecurityPackage {
-            name: name.to_string(),
-            version: version.to_string(),
-            description: String::new(),
-            origin: crate::package_managers::types::SecurityOrigin::DistributionPackage,
-            architecture,
-            advisory_source: None,
-            licenses: Vec::new(),
-        });
     }
-    inventory
+    package_name.context("Debian control file is missing required Package field")
+}
+
+fn read_control_from_tar<R: std::io::Read>(reader: R) -> Result<String> {
+    use std::io::Read as _;
+
+    let mut archive = tar::Archive::new(reader.take(MAX_DEB_CONTROL_TAR_BYTES));
+    for entry in archive
+        .entries()
+        .context("Failed to read Debian control tar archive")?
+    {
+        let entry = entry.context("Failed to read entry from Debian control tar archive")?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .context("Invalid path in Debian control tar archive")?;
+        let text = path.to_string_lossy();
+        let normalized = text.strip_prefix("./").unwrap_or(&text);
+        if normalized == "control" {
+            let mut contents = String::new();
+            entry
+                .take(MAX_DEB_CONTROL_FILE_BYTES + 1)
+                .read_to_string(&mut contents)
+                .context("Failed to read control file from Debian archive")?;
+            anyhow::ensure!(
+                contents.len() as u64 <= MAX_DEB_CONTROL_FILE_BYTES,
+                "Debian control file exceeds maximum size limit"
+            );
+            return parse_deb_control_package_name(&contents);
+        }
+    }
+    anyhow::bail!("Debian control archive is missing its control file")
+}
+
+/// Read the authoritative `Package:` name from a local `.deb` archive so
+/// renaming the `.deb` file cannot bypass `banned_packages` policy rules.
+fn extract_deb_package_name(path: &std::path::Path) -> Result<String> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open local Debian package: {}", path.display()))?;
+    let mut archive = ar::Archive::new(file);
+    while let Some(entry) = archive.next_entry() {
+        let entry = entry.context("Failed to read Debian .deb ar archive entry")?;
+        let name = String::from_utf8_lossy(entry.header().identifier())
+            .trim_end_matches('/')
+            .to_owned();
+        if !name.starts_with("control.tar") {
+            continue;
+        }
+        anyhow::ensure!(
+            entry.header().size() <= MAX_DEB_CONTROL_MEMBER_BYTES,
+            "Debian control member {name} exceeds size limit"
+        );
+        return match name.as_str() {
+            "control.tar" => read_control_from_tar(entry),
+            "control.tar.gz" => read_control_from_tar(flate2::read::GzDecoder::new(entry)),
+            "control.tar.xz" => {
+                read_control_from_tar(lzma_rust2::XzReader::new_mem_limit(entry, true, 64 * 1024))
+            }
+            "control.tar.zst" | "control.tar.zstd" => {
+                let decoder = ruzstd::decoding::StreamingDecoder::new(entry).map_err(|error| {
+                    anyhow::anyhow!("Failed to decode zstd control tar: {error}")
+                })?;
+                read_control_from_tar(decoder)
+            }
+            _ => anyhow::bail!("Unsupported Debian control archive compression: {name}"),
+        };
+    }
+    anyhow::bail!(
+        "Local Debian package {} is missing its control.tar member",
+        path.display()
+    )
+}
+
+/// Filter repository install targets that require APT simulation and review,
+/// excluding local `.deb` files (which are staged and reviewed by the native
+/// backend) so mixing `.deb` files never skips review for repository targets.
+fn repo_targets_for_review(install_targets: &[String]) -> Vec<String> {
+    install_targets
+        .iter()
+        .filter(|target| !crate::core::security::is_local_debian_package_file(target))
+        .cloned()
+        .collect()
 }
 
 fn resolve_apt_review_inventory(
@@ -62,12 +135,15 @@ fn resolve_apt_review_inventory(
 ) {
     match sim_stdout {
         Some(stdout) => {
-            let parsed = parse_apt_simulation_inventory(stdout);
-            if parsed.is_empty() {
-                (fallback_inventory, Vec::new())
-            } else {
-                (parsed, Vec::new())
+            let (mut parsed, incomplete) = parse_apt_simulation_inventory(stdout);
+            let mut gaps = Vec::new();
+            if incomplete {
+                gaps.push("APT simulation contained unreadable install records".to_owned());
             }
+            if parsed.is_empty() {
+                parsed = fallback_inventory;
+            }
+            (parsed, gaps)
         }
         None => (
             fallback_inventory,
@@ -101,7 +177,6 @@ async fn review_apt_inventory(
     .await?;
     Ok(())
 }
-
 pub async fn install(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     let pm = get_package_manager()?;
@@ -112,8 +187,13 @@ pub async fn install(packages: &[String]) -> Result<()> {
     let mut fallback_inventory = Vec::with_capacity(packages.len());
     for package in packages {
         if crate::core::security::is_local_debian_package_file(package) {
+            let deb_path = std::path::PathBuf::from(package);
+            let control_name =
+                tokio::task::spawn_blocking(move || extract_deb_package_name(&deb_path))
+                    .await
+                    .context("Debian archive inspection task failed")??;
             policy.check_package(
-                package,
+                &control_name,
                 false,
                 None,
                 crate::core::security::SecurityGrade::Community,
@@ -126,8 +206,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
             .map_or((package.as_str(), None), |(name, version)| {
                 (name, Some(version))
             });
-        #[cfg(feature = "debian")]
-        let selected = if crate::core::paths::test_mode() {
+        let (selected_name, selected_version) = if crate::core::paths::test_mode() {
             let info = pm
                 .info(name)
                 .await?
@@ -147,15 +226,6 @@ pub async fn install(packages: &[String]) -> Result<()> {
             .with_context(|| format!("No installable APT candidate for: {package}"))?;
             (info.name, info.version)
         };
-        #[cfg(not(feature = "debian"))]
-        let selected = {
-            let info = pm
-                .info(name)
-                .await?
-                .with_context(|| format!("Package not found: {name}"))?;
-            (info.name, info.version)
-        };
-        let (selected_name, selected_version) = selected;
         if crate::core::paths::test_mode() {
             enforce_install_policy(
                 &policy,
@@ -177,17 +247,26 @@ pub async fn install(packages: &[String]) -> Result<()> {
                 licenses: Vec::new(),
             });
         }
+        let pinned_name = if name.contains(':') {
+            name
+        } else {
+            selected_name.as_str()
+        };
         install_targets.push(
             if crate::core::paths::test_mode() || requested_version.is_some() {
                 package.clone()
             } else {
-                format!("{selected_name}={selected_version}")
+                format!("{pinned_name}={selected_version}")
             },
         );
     }
 
-    if !crate::core::paths::test_mode() && !fallback_inventory.is_empty() {
-        let sim_targets = install_targets.clone();
+    // Local archives are simulated and reviewed after staging in the native
+    // backend, but repository targets in a mixed invocation must still go
+    // through APT simulation and advisory review.
+    let repo_targets = repo_targets_for_review(&install_targets);
+    if !crate::core::paths::test_mode() && !repo_targets.is_empty() {
+        let sim_targets = repo_targets.clone();
         let sim_stdout = tokio::task::spawn_blocking(move || {
             crate::core::privilege::system_command("apt-get").and_then(|mut cmd| {
                 cmd.args(["-s", "install", "--"])
@@ -203,10 +282,15 @@ pub async fn install(packages: &[String]) -> Result<()> {
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
         let (inventory, gaps) =
             resolve_apt_review_inventory(sim_stdout.as_deref(), fallback_inventory);
+        let inventory = tokio::task::spawn_blocking(move || {
+            crate::package_managers::apt::resolve_simulation_sources(inventory)
+        })
+        .await
+        .context("APT source lookup failed")??;
         review_apt_inventory(
             &policy,
             &vulnerability_scanner,
-            &install_targets,
+            &repo_targets,
             &inventory,
             &gaps,
         )
@@ -249,7 +333,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn install_dry_run(packages: &[String]) -> Result<()> {
+pub async fn install_dry_run(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     if crate::core::paths::test_mode() {
         return install_dry_run_fixture(packages);
@@ -257,11 +341,17 @@ pub fn install_dry_run(packages: &[String]) -> Result<()> {
 
     // Preview the same APT transaction that the live backend requests. The
     // index resolver cannot reproduce preferences, backports, or custom pins.
-    let output = crate::core::privilege::system_command("apt-get")?
-        .args(["-s", "install", "--"])
-        .args(packages)
-        .output()
-        .context("Failed to simulate APT install")?;
+    let sim_packages = packages.to_vec();
+    let output = tokio::task::spawn_blocking(move || {
+        crate::core::privilege::system_command("apt-get").and_then(|mut cmd| {
+            cmd.args(["-s", "install", "--"])
+                .args(&sim_packages)
+                .output()
+                .context("Failed to simulate APT install")
+        })
+    })
+    .await
+    .context("APT dry-run simulation task failed")??;
     if !output.status.success() {
         anyhow::bail!(
             "APT install simulation failed: {}",
@@ -270,7 +360,9 @@ pub fn install_dry_run(packages: &[String]) -> Result<()> {
     }
 
     modern_ui::print_phase_header("📋", "Install Preview", "dry run");
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        println!("{}", style::sanitize_terminal_text(line));
+    }
     println!(
         "  {} {} No changes will be made (dry run)",
         style::info("ℹ"),
@@ -366,11 +458,96 @@ fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_apt_simulation_inventory, resolve_apt_review_inventory, review_apt_inventory,
+        extract_deb_package_name, parse_apt_simulation_inventory, parse_deb_control_package_name,
+        repo_targets_for_review, resolve_apt_review_inventory, review_apt_inventory,
     };
     use crate::core::security::policy::{AdvisoryRequirement, SecurityPolicy};
     use crate::core::security::vulnerability::VulnerabilityScanner;
     use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
+
+    fn write_test_deb(path: &std::path::Path, control_contents: &str) -> anyhow::Result<()> {
+        let mut tar_bytes = Vec::new();
+        {
+            let encoder =
+                flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+            let mut tar_builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(control_contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            tar_builder.append_data(&mut header, "./control", control_contents.as_bytes())?;
+            tar_builder.into_inner()?.finish()?;
+        }
+        let file = std::fs::File::create(path)?;
+        let mut ar_builder = ar::Builder::new(file);
+        let debian_binary = b"2.0\n";
+        let mut header = ar::Header::new(b"debian-binary".to_vec(), debian_binary.len() as u64);
+        header.set_mode(0o644);
+        ar_builder.append(&header, &debian_binary[..])?;
+        let mut control_header =
+            ar::Header::new(b"control.tar.gz".to_vec(), tar_bytes.len() as u64);
+        control_header.set_mode(0o644);
+        ar_builder.append(&control_header, tar_bytes.as_slice())?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_deb_policy_check_uses_control_package_name_not_filename() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let renamed = dir.path().join("harmless-utility.deb");
+        write_test_deb(
+            &renamed,
+            "Package: banned-evil\nVersion: 1.0-1\nArchitecture: amd64\n",
+        )?;
+
+        let extracted = extract_deb_package_name(&renamed)?;
+        assert_eq!(extracted, "banned-evil");
+
+        let policy = SecurityPolicy {
+            banned_packages: vec!["banned-evil".to_owned()],
+            ..SecurityPolicy::default()
+        };
+        let err = policy
+            .check_package(
+                &extracted,
+                false,
+                None,
+                crate::core::security::SecurityGrade::Community,
+            )
+            .expect_err("renaming a .deb file must not bypass banned_packages");
+        assert!(err.to_string().contains("banned-evil"), "{err:#}");
+
+        assert!(parse_deb_control_package_name("Version: 1.0\n").is_err());
+        assert!(parse_deb_control_package_name("Package: a\nPackage: b\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_local_deb_and_repo_targets_still_select_repo_targets_for_review() {
+        let mixed = vec![
+            "./local-pkg.deb".to_owned(),
+            "curl=8.5.0-2".to_owned(),
+            "/tmp/other.deb".to_owned(),
+            "jq=1.7.1-3".to_owned(),
+        ];
+        assert_eq!(
+            repo_targets_for_review(&mixed),
+            vec!["curl=8.5.0-2".to_owned(), "jq=1.7.1-3".to_owned()]
+        );
+        assert!(repo_targets_for_review(&["./only-local.deb".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn apt_inventory_ignores_trailing_breakage_and_keeps_multiarch_variants() {
+        let (inventory, incomplete) = parse_apt_simulation_inventory(
+            "Inst foo (1 stable [amd64]) [bar:amd64]\nInst foo:i386 (1 stable) [bar:amd64]",
+        );
+        assert_eq!(inventory.len(), 2);
+        assert!(!incomplete);
+        assert_eq!(inventory[0].architecture.as_deref(), Some("amd64"));
+        assert_eq!(inventory[1].architecture.as_deref(), Some("i386"));
+    }
 
     #[test]
     fn parse_apt_simulation_inventory_extracts_installs_upgrades_and_transitive_deps() {
@@ -386,7 +563,8 @@ Inst curl [7.81.0-1ubuntu1.13] (7.81.0-1ubuntu1.14 Ubuntu:22.04/jammy-security [
 Inst curl [7.81.0-1ubuntu1.13] (7.81.0-1ubuntu1.14 Ubuntu:22.04/jammy-security [amd64])
 Conf libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
 ";
-        let inventory = parse_apt_simulation_inventory(output);
+        let (inventory, incomplete) = parse_apt_simulation_inventory(output);
+        assert!(incomplete);
         assert_eq!(inventory.len(), 3);
         assert_eq!(inventory[0].name, "libonig5");
         assert_eq!(inventory[0].version, "6.9.9-1build1");
@@ -398,6 +576,17 @@ Conf libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
 
         assert_eq!(inventory[2].name, "curl");
         assert_eq!(inventory[2].version, "7.81.0-1ubuntu1.14");
+    }
+
+    #[test]
+    fn partial_apt_simulation_keeps_findings_and_marks_coverage_incomplete() {
+        let (inventory, gaps) = resolve_apt_review_inventory(
+            Some("Inst broken\nInst dependency (1 vendor (stable) [amd64])"),
+            vec![],
+        );
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].architecture.as_deref(), Some("amd64"));
+        assert_eq!(gaps.len(), 1);
     }
 
     #[test]

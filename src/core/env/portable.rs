@@ -177,13 +177,14 @@ pub fn from_snapshot(
     };
     let content =
         toml::to_string_pretty(&project).context("Cannot serialize environment manifest")?;
-    // Apply the same bounds and identifier rules as a handwritten manifest.
-    plan(&content, source_target)?;
-    Ok(format!(
+    let content = format!(
         "# Starter intent from omg.lock; review before use.\n\
          # Source platform is user-declared; package versions are not captured.\n\
          # Other platforms require explicit mappings. No dotfiles or secrets exported.\n\n{content}"
-    ))
+    );
+    // The header counts toward the same size limit as the manifest body.
+    plan(&content, source_target)?;
+    Ok(content)
 }
 
 #[cfg(test)]
@@ -206,6 +207,16 @@ mod tests {
         assert!(destination.packages.is_empty());
         assert_eq!(destination.unmapped_tools, vec!["git"]);
         assert_eq!(destination.runtimes["node"], "22.1.0");
+    }
+
+    #[test]
+    fn snapshot_size_limit_includes_the_export_header() {
+        let runtimes = (0..1806)
+            .map(|i| (format!("runtime{i:04}"), "1".repeat(128)))
+            .collect();
+        let error = super::from_snapshot(runtimes, vec![], "arch-x86_64")
+            .expect_err("the header pushes this snapshot over 256 KiB");
+        assert_eq!(error.to_string(), "Environment manifest exceeds 256 KiB");
     }
 
     #[test]

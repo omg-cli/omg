@@ -29,15 +29,7 @@ pub mod modern_ui;
 pub mod new;
 pub mod outdated;
 pub mod packages;
-/// Progress-lane UI toolkit. Its API only has callers under package-backend
-/// features, so backend-less combos would flag every lane constructor as
-/// dead code; silence exactly that case instead of sprinkling per-item
-/// gates (or per-item allows) across the module. Backend combos lint this
-/// module normally.
-#[cfg_attr(
-    not(any(feature = "arch", feature = "debian", feature = "debian-pure")),
-    allow(dead_code)
-)]
+/// Progress-lane UI toolkit.
 pub(crate) mod progress;
 pub mod run;
 pub mod runtimes;
@@ -61,7 +53,7 @@ pub use args::AccountCommands;
 pub use args::{
     AuditCommands, CiCommands, Cli, Commands, ComplianceFramework, ConfigCommands,
     ContainerCommands, EnterpriseCommands, EnterprisePolicyCommands, EnterpriseReportType,
-    EnvCommands, FleetCommands, GoldenPathCommands, HooksCommands, MigrateCommands,
+    EnvCommands, FleetCommands, GoldenPathCommands, HookShellKind, HooksCommands, MigrateCommands,
     PrivacyCommands, ShellKind, SlsaCertificateIdentity, SnapshotCommands, TeamCommands,
     TeamRoleCommands, ToolCommands, TransactionTypeFilter, WorkspaceCommands,
 };
@@ -126,6 +118,21 @@ pub struct CliContext {
     pub json: bool,
 }
 
+/// Explicit process exit code returned by child-delegating commands.
+///
+/// Allows `bin/omg.rs::finish()` to flush pending audit events and telemetry
+/// before exiting with the requested status code (clig.dev, POSIX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessExit(pub i32);
+
+impl std::fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "process exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for ProcessExit {}
+
 /// Execute a CLI command using process-local terminal state.
 #[allow(
     async_fn_in_trait,
@@ -171,5 +178,15 @@ mod tests {
         assert!(local_reverse_deps(&handle, "unrelated").is_empty());
         assert!(local_reverse_deps(&handle, "consumer").is_empty());
         assert!(local_reverse_deps(&handle, "not-installed").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod process_exit_tests {
+    use super::ProcessExit;
+
+    #[test]
+    fn process_exit_display_formats_status_code() {
+        assert_eq!(ProcessExit(42).to_string(), "process exited with status 42");
     }
 }

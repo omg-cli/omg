@@ -2,10 +2,13 @@ import { expect, mock, test } from 'bun:test';
 import type * as Workers from '@cloudflare/workers-types/index.ts';
 
 declare const ReadableStream: typeof Workers.ReadableStream;
+
 declare const Response: typeof Workers.Response;
 
 type File = { absolutePath: string; type: 'file' | 'symlink'; size: number };
-type Listing = { success: true; files: File[] };
+
+type Listing = { success: true; count: number; files: File[] };
+
 type Ctx = {
   id: { toString(): string };
   storage: {
@@ -16,33 +19,45 @@ type Ctx = {
   waitUntil(p: Promise<unknown>): void;
   blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
 };
+
 type Env = {
-  BACKUP_BUCKET: { get(key: string): Promise<{ text(): Promise<string> } | null>; put(key: string, body: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown> };
+  BACKUP_BUCKET: { get(key: string): Promise<{ text(): Promise<string> } | null>; put(key: string, body: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<void> };
   CI_WORKFLOW: { get(owner: string): Promise<{ id: string; status(): Promise<{ status: string }> }> };
   listFiles(path: string): Promise<Listing>;
   readFile(path: string): Promise<Workers.ReadableStream<Uint8Array>>;
 };
 
 const id = `cl-123-1-${'a'.repeat(40)}`;
+
 const metadataKey = 'omg:runner-metadata';
+
 const teardownKey = 'omg:runner-teardown';
 
 function file(absolutePath: string, size = 0, type: 'file' | 'symlink' = 'file'): File { return { absolutePath, size, type }; }
-function listing(...files: File[]): Listing { return { success: true, files }; }
+
+function listing(...files: File[]): Listing { return { success: true, count: files.length, files }; }
+
 function stream(bytes: Uint8Array): Workers.ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } });
 }
+
 type Deferred = { promise: Promise<void>; resolve: () => void };
+
 function deferred(): Deferred {
   let resolve = () => {};
+
   const promise = new Promise<void>((done) => { resolve = done; });
+
   return { promise, resolve };
 }
 
 class Storage {
   readonly values = new Map<string, unknown>();
   readonly alarms: number[] = [];
-  async get<T>(key: string) { return this.values.get(key) as T | undefined; }
+  async get<T>(key: string) {
+    // SAFETY: Fixture callers pair each storage key with the same type on put and get.
+    return this.values.get(key) as T | undefined;
+  }
   async put<T>(key: string, value: T) { this.values.set(key, value); }
   async setAlarm(at: number) { this.alarms.push(at); }
 }
@@ -53,25 +68,32 @@ class Context implements Ctx {
   private waits: Promise<unknown>[] = [];
   private gate: Promise<unknown> = Promise.resolve();
   waitUntil(p: Promise<unknown>) { this.waits.push(p.then(() => undefined, () => undefined)); }
-  blockConcurrencyWhile<T>(fn: () => Promise<T>) { const r = fn(); this.gate = r.then(() => undefined, () => undefined); return r; }
+  blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+    const r = fn();
+    this.gate = r.then(() => undefined, () => undefined);
+
+    return r;
+  }
   async settle() { await this.gate; await Promise.allSettled(this.waits); }
 }
 
 class Bucket {
   async get(key: string) {
     const stored = this.writes.findLast((write) => write.key === key);
+
     return stored ? { text: async () => new TextDecoder().decode(stored.content) } : null;
   }
   readonly writes: { key: string; content: Uint8Array; contentType?: string }[] = [];
   async put(key: string, body: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }) {
     this.writes.push({ key, content: new Uint8Array(await new Response(body).arrayBuffer()), contentType: options?.httpMetadata?.contentType });
-    return {};
   }
 }
+
 class Workflow {
   status = 'complete';
   async get(owner: string) { return { id: owner, status: async () => ({ status: this.status }) }; }
 }
+
 class EnvFixture implements Env {
   readonly bucket = new Bucket();
   readonly workflow = new Workflow();
@@ -97,11 +119,14 @@ class Fake {
   configure(...a: unknown[]) { return Promise.resolve(a); }
   private async resolveExecution() {
     this.resolveStarted?.resolve();
+
     if (this.resolveGate) await this.resolveGate.promise;
+
     return { sessionId: 'default' };
   }
   async exec(...a: unknown[]) {
     await this.resolveExecution();
+
     return this.execWithSession(String(a[0]));
   }
   async execWithSessionToken(...a: unknown[]) {
@@ -110,6 +135,7 @@ class Fake {
   private async execWithSession(command: string) {
     this.assertExecutionAllowed();
     this.commands.push(command);
+
     return { exitCode: 0 };
   }
   restoreBackup(...a: unknown[]) { return Promise.resolve(a); }
@@ -119,6 +145,7 @@ class Fake {
     this.assertExecutionAllowed();
     this.processes.push(String(a[0]));
     this.starts.push(a);
+
     return { exitCode: 0 };
   }
   streamProcessLogs(...a: unknown[]) { return Promise.resolve(a); }
@@ -126,13 +153,23 @@ class Fake {
   listFiles(path: string) { return this.env.listFiles(path); }
   onStop(...a: unknown[]) { return Promise.resolve(a); }
   onActivityExpired() { return Promise.resolve(); }
-  alarm(...a: unknown[]) { this.delegated.push(a); return Promise.resolve(); }
-  destroy() { this.destroys.push(Date.now()); return Promise.resolve(); }
+  alarm(...a: unknown[]) {
+    this.delegated.push(a);
+
+    return Promise.resolve();
+  }
+  destroy() {
+    this.destroys.push(Date.now());
+
+    return Promise.resolve();
+  }
   readFile(path: string) { return this.env.readFile(path).then((content) => ({ content })); }
 }
 
 mock.module('@cloudflare/ci/worker', () => ({ CiSandbox: Fake }));
+
 const { CiSandbox } = await import('../src/sandbox');
+
 type Harness = InstanceType<typeof CiSandbox> & {
   commands: string[];
   processes: string[];
@@ -143,8 +180,10 @@ type Harness = InstanceType<typeof CiSandbox> & {
   resolveGate?: Deferred;
   resolveStarted?: Deferred;
 };
+
 const make = (ctx: Context, env: EnvFixture): Harness => Reflect.construct(CiSandbox, [ctx, env]);
-const alarm = (s: Harness): Promise<void> => Reflect.apply(s.alarm, s, []);
+
+const alarm = (s: Harness): Promise<void> => s.alarm({ isRetry: false, retryCount: 0, scheduledTime: Date.now() });
 
 test('fenced running container rejects exec, explicit-session exec, and startProcess at admission', async () => {
   const ctx = new Context();
@@ -225,8 +264,10 @@ test('retention reads evidence after the durable fence and then destroys', async
   let sawFence = false;
   env.listFiles = async (path) => {
     sawFence ||= ctx.storage.values.get(teardownKey) === true;
+
     return path === '/tmp' ? listing(file('/tmp/ci-step.out', 3), file('/tmp/ci-step.err', 3)) : listing();
   };
+
   env.readFile = async () => stream(new Uint8Array([1, 2, 3]));
   env.workflow.status = 'complete';
   await alarm(s);
@@ -246,6 +287,7 @@ for (const explicitSession of [false, true]) {
     const sandbox = make(ctx, env);
     await ctx.settle();
     const options = { env: { OMG_CI_LEAF_STEP: 'rust-portable-tests', OMG_REPORT_RUN_ID: id, OMG_DIAGNOSTIC_RUN_ID: id } };
+
     if (explicitSession) await sandbox.execWithSessionToken('trusted command', 'session-1', options);
     else await sandbox.exec('trusted command', options);
     expect(ctx.storage.values.get(metadataKey)).toEqual({ reportRunId: id, diagnosticRunId: id, leafStep: 'rust-portable-tests' });

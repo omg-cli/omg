@@ -482,37 +482,8 @@ mod runtime_management {
         "node", "python", "go", "rust", "ruby", "java", "bun", "deno",
     ];
 
-    #[test]
-    fn test_list_all_runtimes() {
-        let project = TestProject::new();
-        seed_installed(&project, "node", &["20.9.0", "20.10.0"]);
-        seed_installed(&project, "python", &["3.9.0", "3.12.0"]);
-
-        let result = project.run_with_env(&["list"], &[("NO_COLOR", "1")]);
-        result.assert_success();
-        result.assert_stdout_contains("runtime versions");
-        assert_eq!(
-            installed_rows(&result.stdout),
-            [
-                "• node 20.10.0",
-                "• node 20.9.0",
-                "• python 3.12.0",
-                "• python 3.9.0",
-            ]
-        );
-    }
-
-    #[test]
-    fn test_list_installed_node() {
-        let project = TestProject::new();
-        seed_installed(&project, "node", &["20.9.0", "20.10.0"]);
-        seed_installed(&project, "python", &["3.9.0", "3.12.0"]);
-
-        let result = project.run_with_env(&["list", "node"], &[("NO_COLOR", "1")]);
-        result.assert_success();
-        result.assert_stdout_contains("node versions");
-        assert_eq!(installed_rows(&result.stdout), ["• 20.10.0", "• 20.9.0"]);
-    }
+    // test_list_all_runtimes and test_list_installed_node are covered by
+    // tests/e2e_runtime_management.rs (test_list_all_runtimes and test_list_specific_runtime).
 
     #[test]
     fn test_list_installed_python() {

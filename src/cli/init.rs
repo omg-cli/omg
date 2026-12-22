@@ -331,6 +331,10 @@ fn apply_telemetry_config(stdout: &mut io::Stdout, enabled: bool) -> Result<()> 
     settings
         .save()
         .context("Failed to persist telemetry configuration")?;
+    if !enabled {
+        crate::core::telemetry::purge_persisted_queue()
+            .context("Failed to purge queued telemetry after disabling telemetry")?;
+    }
     let status = if enabled { "enabled" } else { "disabled" };
     execute!(
         stdout,
@@ -638,7 +642,60 @@ fn select_build_recommendation(
     applies.then_some(recommendation)
 }
 
+fn apply_build_config_to_settings(settings: &mut Settings, config: &BuildRecommendation) {
+    if !config.makeflags.is_empty() {
+        settings.aur.makeflags = Some(config.makeflags.clone());
+    }
+    settings.aur.enable_ccache = config.enable_ccache;
+    settings.aur.enable_sccache = config.enable_sccache;
+    // Respect hardened AUR security profile: do not disable secure_makepkg
+    // when the active profile requires it.
+    let allow_disable_secure_makepkg =
+        settings.aur.security_profile != crate::config::AurSecurityProfile::Hardened;
+    settings.aur.secure_makepkg = !(config.disable_secure_makepkg && allow_disable_secure_makepkg);
+    settings.aur.build_concurrency = config.build_concurrency;
+}
+
+fn report_build_settings_save_result(
+    stdout: &mut impl io::Write,
+    result: Result<()>,
+) -> Result<()> {
+    if let Err(e) = result {
+        execute!(
+            stdout,
+            SetForegroundColor(Color::Yellow),
+            Print(format!(" (failed: {e})\n")),
+            ResetColor
+        )?;
+        return Err(e).context("Failed to save build settings");
+    }
+    execute!(
+        stdout,
+        SetForegroundColor(Color::Green),
+        Print(" ✓\n"),
+        ResetColor
+    )?;
+    Ok(())
+}
+
 fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> Result<()> {
+    apply_build_config_with(
+        stdout,
+        config,
+        || {
+            let _write_lock = Settings::write_lock()?;
+            Settings::load().context("Failed to load OMG settings")
+        },
+        Settings::save,
+    )
+}
+
+fn apply_build_config_with(
+    stdout: &mut impl io::Write,
+    config: &BuildRecommendation,
+    load: impl FnOnce() -> Result<Settings>,
+    save: impl FnOnce(&Settings) -> Result<()>,
+) -> Result<()> {
     execute!(
         stdout,
         Print("  "),
@@ -648,34 +705,9 @@ fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> 
         Print(" Applying build settings...")
     )?;
 
-    let _write_lock = Settings::write_lock()?;
-    let mut settings = Settings::load().context("Failed to load OMG settings")?;
-
-    if !config.makeflags.is_empty() {
-        settings.aur.makeflags = Some(config.makeflags.clone());
-    }
-    settings.aur.enable_ccache = config.enable_ccache;
-    settings.aur.enable_sccache = config.enable_sccache;
-    settings.aur.secure_makepkg = !config.disable_secure_makepkg;
-    settings.aur.build_concurrency = config.build_concurrency;
-
-    if let Err(e) = settings.save() {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Yellow),
-            Print(format!(" (failed: {e})\n")),
-            ResetColor
-        )?;
-    } else {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Green),
-            Print(" ✓\n"),
-            ResetColor
-        )?;
-    }
-
-    Ok(())
+    let mut settings = load()?;
+    apply_build_config_to_settings(&mut settings, config);
+    report_build_settings_save_result(stdout, save(&settings))
 }
 
 fn confirm_env_capture(stdout: &mut io::Stdout) -> Result<bool> {
@@ -756,6 +788,20 @@ pub(crate) fn shell_from_env() -> Option<Shell> {
     parse_shell_path(&std::env::var("SHELL").ok()?)
 }
 
+/// Whether shell rc content contains an active (uncommented) `omg hook` invocation.
+fn content_has_active_hook(content: &str, shell: Shell) -> bool {
+    let invocation = format!("omg hook {}", shell.name());
+    content.lines().any(|line| {
+        let command = line.split_once('#').map_or(line, |(code, _)| code);
+        command.match_indices(&invocation).any(|(index, _)| {
+            let before = &command[..index];
+            let after = &command[index + invocation.len()..];
+            (before.is_empty() || before.ends_with(['(', ' ', '\t', '/', ';', '&']))
+                && (after.is_empty() || after.starts_with([')', ' ', '\t', '|', ';']))
+        })
+    })
+}
+
 /// Whether `shell`'s rc file already contains the OMG hook line.
 ///
 /// Used by `omg init` for idempotent installs and by `omg doctor` to verify
@@ -765,7 +811,7 @@ pub(crate) fn shell_rc_has_hook(shell: Shell) -> bool {
         .ok()
         .and_then(|path| read_optional_shell_rc(&path.to_string_lossy()).ok())
         .flatten()
-        .is_some_and(|content| content.contains("omg hook"))
+        .is_some_and(|content| content_has_active_hook(&content, shell))
 }
 
 fn ensure_shell_config_parent(config_path: &Path) -> Result<()> {
@@ -794,7 +840,7 @@ fn install_shell_hook(stdout: &mut io::Stdout, shell: Shell, start_daemon: bool)
     write!(stdout, " Installing {} hook...", shell.name())?;
 
     if let Some(content) = read_optional_shell_rc(&config_path.to_string_lossy())?
-        && content.contains("omg hook")
+        && content_has_active_hook(&content, shell)
     {
         writeln!(stdout, " (already installed)")?;
         return Ok(());
@@ -983,22 +1029,40 @@ async fn capture_environment(stdout: &mut io::Stdout) -> Result<()> {
     write!(stdout, " Capturing environment...")?;
     stdout.flush()?;
 
-    // Use the existing env capture function
-    match crate::core::env::fingerprint::EnvironmentState::capture().await {
+    if std::path::Path::new("omg.lock").exists() {
+        write!(stdout, " ")?;
+        write_styled(stdout, Color::Green, "✓")?;
+        writeln!(stdout, " (preserved existing omg.lock)")?;
+        return Ok(());
+    }
+
+    report_env_capture_result(
+        stdout,
+        std::path::Path::new("omg.lock"),
+        crate::core::env::fingerprint::EnvironmentState::capture().await,
+    )
+}
+
+fn report_env_capture_result(
+    stdout: &mut io::Stdout,
+    lock_path: &std::path::Path,
+    result: Result<crate::core::env::fingerprint::EnvironmentState>,
+) -> Result<()> {
+    match result {
         Ok(state) => {
-            if let Err(e) = state.save("omg.lock") {
-                writeln!(stdout, " (failed: {e})")?;
-            } else {
-                write!(stdout, " ")?;
-                write_styled(stdout, Color::Green, "✓")?;
-                writeln!(stdout)?;
-            }
+            state
+                .save(lock_path)
+                .context("Failed to write environment baseline omg.lock")?;
+            write!(stdout, " ")?;
+            write_styled(stdout, Color::Green, "✓")?;
+            writeln!(stdout)?;
         }
         Err(e) => {
+            write!(stdout, " ")?;
+            write_styled(stdout, Color::Yellow, "⚠")?;
             writeln!(stdout, " (skipped: {e})")?;
         }
     }
-
     Ok(())
 }
 
@@ -1047,6 +1111,23 @@ fn print_completion(stdout: &mut io::Stdout, state: &WizardState) -> Result<()> 
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_hook_detection_distinguishes_commands_and_shells() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            assert!(content_has_active_hook(&shell.hook_command(), shell));
+        }
+        for line in [
+            "omg hooks status",
+            "omg hook-env",
+            "export X=1 # omg hook bash",
+            "eval \"$(other-omg hook bash)\"",
+            "eval \"$(omg hook bashful)\"",
+            &Shell::Zsh.hook_command(),
+        ] {
+            assert!(!content_has_active_hook(line, Shell::Bash), "{line}");
+        }
+    }
 
     #[test]
     fn macos_init_skips_linux_aur_hardware_detection() {
@@ -1348,5 +1429,78 @@ mod tests {
                 .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied)),
             "production must retain the permission denial: {error:#}"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn init_helpers_cover_daemon_skip_build_profile_save_and_env_capture() {
+        let mut stdout = io::stdout();
+        configure_daemon_startup(&mut stdout, DaemonStartup::Manual)
+            .await
+            .expect("manual daemon");
+
+        let mut hardened = Settings::default();
+        hardened.aur.security_profile = crate::config::AurSecurityProfile::Hardened;
+        let cfg = BuildRecommendation {
+            makeflags: "-j4".to_string(),
+            enable_ccache: true,
+            enable_sccache: false,
+            disable_secure_makepkg: true,
+            build_concurrency: 2,
+            explanation: Vec::new(),
+        };
+        apply_build_config_to_settings(&mut hardened, &cfg);
+        assert!(hardened.aur.secure_makepkg);
+
+        let mut standard = Settings::default();
+        standard.aur.security_profile = crate::config::AurSecurityProfile::Standard;
+        apply_build_config_to_settings(&mut standard, &cfg);
+        assert!(!standard.aur.secure_makepkg);
+
+        let mut buf = Vec::new();
+        report_build_settings_save_result(&mut buf, Ok(())).expect("ok save");
+        let err = report_build_settings_save_result(&mut buf, Err(anyhow::anyhow!("disk full")))
+            .expect_err("failed save");
+        assert!(err.to_string().contains("Failed to save build settings"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = dir.path().join("omg.lock");
+        let state = crate::core::env::fingerprint::EnvironmentState {
+            schema_version: crate::core::env::fingerprint::EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: String::new(),
+        };
+        report_env_capture_result(&mut stdout, &lock, Ok(state)).expect("ok capture");
+        assert!(lock.is_file());
+        report_env_capture_result(&mut stdout, &lock, Err(anyhow::anyhow!("unavailable")))
+            .expect("skipped capture");
+
+        let mut stdout2 = io::stdout();
+        let mut out_buf = Vec::new();
+        let load_default = || Ok(Settings::default());
+        let save_noop = |_: &Settings| Ok(());
+        apply_build_config_with(&mut out_buf, &cfg, load_default, save_noop)
+            .expect("apply build config");
+        assert!(apply_build_config_with(&mut FailWriter, &cfg, load_default, save_noop).is_err());
+        assert!(report_build_settings_save_result(&mut FailWriter, Ok(())).is_err());
+        io::Write::flush(&mut FailWriter).expect("flush");
+
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        temp_env::with_var("OMG_CONFIG_DIR", Some(cfg_dir.path()), || {
+            apply_build_config(&mut stdout2, &cfg).expect("apply build config to isolated dir");
+        });
+        let _ = run_interactive(true, true).await;
+    }
+
+    struct FailWriter;
+    impl io::Write for FailWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write failed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }

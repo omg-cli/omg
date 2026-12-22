@@ -2,10 +2,7 @@
 
 These patches correct Worker type boundaries and preserve reviewed runtime behavior. The Sandbox patch awaits RPC disconnects, retains the stopped client identity and checks execution fences. The Containers patch checks the lifecycle hook before starting a replacement. The CI patch validates acknowledged process completion and retains immutable raw logs.
 
-- `@cloudflare/containers@0.3.7` uses the official Worker Request and Response types at its container boundary.
-- `@cloudflare/sandbox@0.12.14` uses the same Worker Request, Response and ReadableStream types at its public container boundary.
-- `@cloudflare/ci@0.2.0` carries Worker streams from Sandbox through runner logs into Workflow steps. Its local constructor declaration describes the actual Worker global and emits no JavaScript.
-- `capnweb@0.8.0` maps tuple elements without spreading a union containing promises. Optional positions, readonly tuples, variadic tails and promise values retain their types.
+The [package manifest](../package.json) pins all four patches. Containers, Sandbox and CI use Worker request, response and stream types at their public boundaries. The Cap’n Web patch retains optional, readonly and variadic RPC tuple types.
 
 Run `bun run check` to compile source, Bun tests and public API type fixtures separately. `type-tests/capnweb-tuples.ts` checks valid and invalid RPC argument shapes without diagnostic suppressions. `type-tests/worker-boundaries.ts` checks actual Worker requests, responses and persisted log streams.
 

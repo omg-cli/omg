@@ -148,6 +148,7 @@ reqwest = { version = "0.13.1", features = [
 httpdate = "1.0.3"
 
 # Filesystem
+glob = "0.3.4"
 tokio-util = { version = "0.7.18", features = ["io", "codec", "rt"] }
 
 # Archives + compression (zlib-rs = pure Rust SIMD-accelerated zlib, ~2x faster than miniz_oxide)
@@ -165,7 +166,7 @@ lzma-rust2 = { version = "0.21.0", default-features = false, features = ["std", 
 regex = "1.12.2"
 shell-words = { version = "1.1.1", optional = true }
 rpm-version = { version = "=0.5.2", optional = true }
-ruzstd = "0.9.0" # Pure Rust zstd decoder (replaces zstd)
+ruzstd = "0.9.0" # Pure Rust zstd decoder
 
 # Git operations - using command-line git (always available on Arch)
 
@@ -174,12 +175,11 @@ zerocopy = { version = "0.8", features = ["derive"] }
 dashmap = "6.1.0"
 moka = { version = "0.12", features = ["sync"] }
 memchr = "2.7" # SIMD-accelerated string search
-memmap2 = "0.9.11"
 mimalloc = { version = "0.1", default-features = false, features = [
   "v3",
 ] } # v3: lock-free, lower memory
-rustc-hash = "2.1" # FxHash - faster non-cryptographic hashing
-fst = "0.4" # Finite State Transducer for O(1) search
+rustc-hash = { version = "2.1", optional = true } # FxHash - faster non-cryptographic hashing (debian_db)
+fst = { version = "0.4", optional = true } # Finite State Transducer for O(1) search (debian_db)
 
 # Logging
 tracing = "0.1.44"
@@ -222,10 +222,6 @@ nix = { version = "0.31", features = ["fs", "signal", "term", "user"] }
 
 # Date & Time
 jiff = { version = "0.2.21", features = ["serde"] }
-
-# Random number generation (for jitter)
-
-# Database (PURE RUST embedded DB - replaces LMDB)
 
 # Direct libalpm bindings (for transactions - install/remove/upgrade)
 alpm = { version = "5.0.2", optional = true }
@@ -302,6 +298,7 @@ rusqlite = { version = "0.41.1", features = [
 cvss = "2.2.0"
 
 [dev-dependencies]
+memmap2 = "0.9.11" # Used by tests/coverage_18.rs and benches/io_bench.rs
 nix = { version = "0.31", features = ["sched"] }
 stats_alloc = "=0.1.10" # Allocation regression instrumentation; no runtime dependency.
 syn = { version = "2.0", features = ["full", "visit"] } # Parse source-audit item boundaries.
@@ -395,27 +392,27 @@ opt-level = 2
 default = ["arch", "license", "pgp"]
 arch = [
   "dep:bzip2",
-  "alpm",
-  "alpm-types",
-  "alpm-srcinfo",
-  "alpm-db",
-  "alpm-mtree",
-  "alpm-repo-db",
+  "dep:alpm",
+  "dep:alpm-types",
+  "dep:alpm-srcinfo",
+  "dep:alpm-db",
+  "dep:alpm-mtree",
+  "dep:alpm-repo-db",
   "nix/feature",
 ]
 # Optional PGP verification of package signatures (sequoia-openpgp).
 # Built against the MSRV pinned in rust-toolchain.toml / package.rust-version.
-pgp = ["sequoia-openpgp", "dep:openssl-sys"]
+pgp = ["dep:sequoia-openpgp", "dep:openssl-sys"]
 
 # Debian/Ubuntu support - unified feature
 # Requires libapt-pkg-dev: `apt install libapt-pkg-dev`
-debian = ["ar", "rust-apt"]
+debian = ["dep:ar", "dep:fst", "dep:rust-apt", "dep:rustc-hash"]
 
 # Pure Rust Debian support (no FFI, no system dependencies) - for testing/indexing
-debian-pure = ["ar"]
+debian-pure = ["dep:ar", "dep:fst", "dep:rustc-hash"]
 
 # Rust RPM version ordering and bundled SQLite. Keep RPM and DNF for system operations.
-fedora = ["dep:rpm-version", "rusqlite", "serde_json/raw_value", "dep:shell-words"]
+fedora = ["dep:rpm-version", "dep:rusqlite", "serde_json/raw_value", "dep:shell-words"]
 
 # macOS/Homebrew support.
 macos = []
@@ -425,14 +422,14 @@ license = [
 docker_tests = [] # Enable tests that require running as root (e.g. in Docker)
 
 # ============================================================================
-# Lint Configuration (Rust 1.93 / Edition 2024)
+# Lint Configuration (Rust 1.95 / Edition 2024)
 # ============================================================================
 [lints.rust]
 # Kept at "warn" instead of "forbid": src/ contains a small amount of reviewed
-# unsafe (memmap2 Mmap::map in package_managers/debian_db/db.rs and similar
-# zero-copy read paths). Each site carries a SAFETY contract; raising to
-# "forbid" requires isolating that unsafe behind a dedicated low-level module
-# (RUST-CODING-STANDARDS §7) and is tracked for a source-scope wave.
+# unsafe (e.g., POSIX/libc FFI calls such as signal setup and process controls).
+# Each site carries a SAFETY contract; raising to "forbid" requires isolating
+# that unsafe behind a dedicated low-level module (RUST-CODING-STANDARDS §7)
+# and is tracked for a source-scope wave.
 unsafe_code = "warn"
 
 [lints.clippy]
@@ -450,12 +447,12 @@ unimplemented = "warn" # Track unimplemented code paths
 # Note: unwrap/expect warnings disabled - too noisy for CLI with 48+ legitimate uses
 # Note: print_stdout/stderr disabled - CLI tool intentionally uses println!
 
-# Rust 1.93 / Edition 2024 optimization lints
-missing_const_for_fn = "warn" # Find const fn opportunities
+# Rust 1.95 / Edition 2024 optimization lints
 redundant_clone = "warn"       # Detect unnecessary clones
 large_enum_variant = "warn"    # Warn on >200 byte enum variants
 
 # Project-specific allowances (with justification)
+missing_const_for_fn = "allow"        # Nursery lint; many flagged fns cannot be const in practice
 module_name_repetitions = "allow"     # e.g., PackageManager in package_managers module
 too_many_arguments = "allow"          # CLI functions legitimately need many args
 too_many_lines = "allow"              # CLI and package-manager functions are inherently long
