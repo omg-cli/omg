@@ -3,7 +3,7 @@
 //! Verifies detached and inline PGP signatures for package integrity,
 //! supports keyring management, and validates against trusted keys.
 
-use std::io::{self, Cursor, Seek};
+use std::io::{self, Cursor};
 use std::path::Path;
 
 use openpgp::Cert;
@@ -377,20 +377,61 @@ impl PgpVerifier {
     }
 
     /// Verify a file against a detached signature using the loaded keyring.
+    ///
+    /// Bounds detached signature size and packet count and streams `file_path`
+    /// in a single pass across all candidate signature hashers so a crafted
+    /// multi-packet `.sig` file cannot trigger O(N * file_size) re-hash DoS
+    /// (CWE-400).
     pub fn verify_detached(&self, file_path: &Path, sig_path: &Path) -> Result<(), PgpError> {
+        use std::io::Read as _;
+        const MAX_DETACHED_SIG_BYTES: u64 = 256 * 1024;
+        const MAX_DETACHED_SIG_PACKETS: usize = 16;
+
         let path = file_path.display().to_string();
         let mut data_file =
             open_regular_nofollow(file_path).map_err(|source| PgpError::PackageOpen {
                 path: path.clone(),
                 source,
             })?;
-        let mut sig_file =
+        let sig_file =
             open_regular_nofollow(sig_path).map_err(|source| PgpError::SignatureOpen {
                 path: sig_path.display().to_string(),
                 source,
             })?;
+        let sig_meta = sig_file
+            .metadata()
+            .map_err(|source| PgpError::SignatureOpen {
+                path: sig_path.display().to_string(),
+                source,
+            })?;
+        if sig_meta.len() > MAX_DETACHED_SIG_BYTES {
+            return Err(PgpError::SignatureOpen {
+                path: sig_path.display().to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Detached signature exceeds 256 KiB limit",
+                ),
+            });
+        }
+        let mut bounded_sig = sig_file.take(MAX_DETACHED_SIG_BYTES + 1);
+        let mut sig_bytes = Vec::new();
+        bounded_sig
+            .read_to_end(&mut sig_bytes)
+            .map_err(|source| PgpError::SignatureOpen {
+                path: sig_path.display().to_string(),
+                source,
+            })?;
+        if sig_bytes.len() as u64 > MAX_DETACHED_SIG_BYTES {
+            return Err(PgpError::SignatureOpen {
+                path: sig_path.display().to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Detached signature exceeds 256 KiB limit",
+                ),
+            });
+        }
 
-        let mut ppr = PacketParser::from_reader(&mut sig_file).map_err(|source| {
+        let mut ppr = PacketParser::from_reader(Cursor::new(&sig_bytes)).map_err(|source| {
             PgpError::SignatureParse {
                 path: sig_path.display().to_string(),
                 source: source.into(),
@@ -398,6 +439,8 @@ impl PgpVerifier {
         })?;
 
         let mut hash_error: Option<PgpError> = None;
+        let mut prepared = Vec::new();
+        let mut sig_packets_seen = 0usize;
 
         while let PacketParserResult::Some(pp) = ppr {
             let (packet, next) = pp.next().map_err(|source| PgpError::SignatureParse {
@@ -405,32 +448,52 @@ impl PgpVerifier {
                 source: source.into(),
             })?;
             ppr = next;
-            if let Packet::Signature(sig) = &packet {
-                let Some((mut hasher, candidate_certs)) = (match self.prepare_signature(sig) {
-                    Ok(prepared) => prepared,
+            if let Packet::Signature(sig) = packet {
+                sig_packets_seen += 1;
+                if sig_packets_seen > MAX_DETACHED_SIG_PACKETS {
+                    return Err(PgpError::SignatureParse {
+                        path: sig_path.display().to_string(),
+                        source: anyhow::anyhow!(
+                            "Detached signature exceeds {MAX_DETACHED_SIG_PACKETS}-packet limit"
+                        )
+                        .into(),
+                    });
+                }
+                match self.prepare_signature(&sig) {
+                    Ok(Some((hasher, candidate_certs))) => {
+                        prepared.push((sig, hasher, candidate_certs));
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         hash_error.get_or_insert(error);
-                        continue;
                     }
-                }) else {
-                    continue;
-                };
-                data_file
-                    .seek(io::SeekFrom::Start(0))
-                    .map_err(|source| PgpError::PackageRead {
-                        path: path.clone(),
-                        source,
-                    })?;
-                std::io::copy(&mut data_file, &mut hasher).map_err(|source| {
-                    PgpError::PackageRead {
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
-
-                if self.verify_signature_hash(sig, &hasher, &candidate_certs) {
-                    return Ok(());
                 }
+            }
+        }
+
+        if prepared.is_empty() {
+            return Err(hash_error.unwrap_or(PgpError::NoValidSignature));
+        }
+
+        let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+        loop {
+            let read = data_file
+                .read(&mut buf)
+                .map_err(|source| PgpError::PackageRead {
+                    path: path.clone(),
+                    source,
+                })?;
+            if read == 0 {
+                break;
+            }
+            for (_, hasher, _) in &mut prepared {
+                hasher.update(&buf[..read]);
+            }
+        }
+
+        for (sig, hasher, candidate_certs) in &prepared {
+            if self.verify_signature_hash(sig, hasher, candidate_certs) {
+                return Ok(());
             }
         }
 
@@ -439,15 +502,33 @@ impl PgpVerifier {
 
     /// Verify data against a detached signature (memory-based)
     pub fn verify_memory(&self, data: &[u8], signature: &[u8]) -> Result<(), PgpError> {
+        const MAX_DETACHED_SIG_BYTES: usize = 256 * 1024;
+        const MAX_DETACHED_SIG_PACKETS: usize = 16;
+
+        if signature.len() > MAX_DETACHED_SIG_BYTES {
+            return Err(PgpError::SignatureBytesParse {
+                source: anyhow::anyhow!("Detached signature exceeds 256 KiB limit").into(),
+            });
+        }
         let mut ppr = PacketParser::from_reader(Cursor::new(signature)).map_err(|source| {
             PgpError::SignatureBytesParse {
                 source: source.into(),
             }
         })?;
         let mut hash_error: Option<PgpError> = None;
+        let mut sig_packets_seen = 0usize;
 
         while let PacketParserResult::Some(pp) = ppr {
             if let Packet::Signature(sig) = &pp.packet {
+                sig_packets_seen += 1;
+                if sig_packets_seen > MAX_DETACHED_SIG_PACKETS {
+                    return Err(PgpError::SignatureBytesParse {
+                        source: anyhow::anyhow!(
+                            "Detached signature exceeds {MAX_DETACHED_SIG_PACKETS}-packet limit"
+                        )
+                        .into(),
+                    });
+                }
                 match self.prepare_signature(sig) {
                     Ok(Some((mut hasher, candidate_certs))) => {
                         hasher.update(data);
@@ -1620,5 +1701,37 @@ pub(crate) mod tests {
             policy: StandardPolicy::new(),
         };
         assert!(!verifier.verify_signature_hash(&sig, &hasher, &[0]));
+
+        // Detached signature amplification bounds: reject >256 KiB and >16 packets.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_path = dir.path().join("pkg.tar");
+        std::fs::write(&data_path, b"payload").expect("write data");
+        let oversized_sig = dir.path().join("huge.sig");
+        std::fs::write(&oversized_sig, vec![0u8; 256 * 1024 + 1]).expect("write huge sig");
+        assert!(matches!(
+            verifier.verify_detached(&data_path, &oversized_sig),
+            Err(PgpError::SignatureOpen { .. })
+        ));
+        assert!(matches!(
+            verifier.verify_memory(b"payload", &vec![0u8; 256 * 1024 + 1]),
+            Err(PgpError::SignatureBytesParse { .. })
+        ));
+
+        let mut many_sigs = Vec::new();
+        use openpgp::serialize::Marshal as _;
+        let sig_pkt = openpgp::Packet::Signature(sig);
+        for _ in 0..17 {
+            sig_pkt.serialize(&mut many_sigs).expect("serialize sig");
+        }
+        let many_sig_path = dir.path().join("many.sig");
+        std::fs::write(&many_sig_path, &many_sigs).expect("write many sigs");
+        assert!(matches!(
+            verifier.verify_detached(&data_path, &many_sig_path),
+            Err(PgpError::SignatureParse { .. })
+        ));
+        assert!(matches!(
+            verifier.verify_memory(b"payload", &many_sigs),
+            Err(PgpError::SignatureBytesParse { .. })
+        ));
     }
 }

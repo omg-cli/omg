@@ -41,6 +41,68 @@ fn read_bounded_policy_bytes(reader: impl Read) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
+#[cfg(unix)]
+fn verify_policy_metadata_for_root(
+    path: &Path,
+    file_metadata: &fs::Metadata,
+    expected_uid: u32,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let perm_denied = |msg: String| io::Error::new(io::ErrorKind::PermissionDenied, msg);
+    let file_uid = file_metadata.uid();
+    let file_mode = file_metadata.mode();
+    let owner_ok = file_uid == 0 || file_uid == expected_uid;
+    let mode_ok = if file_uid == 0 {
+        file_mode & 0o022 == 0
+    } else {
+        file_mode & 0o002 == 0
+    };
+    if !owner_ok || !mode_ok {
+        return Err(perm_denied(format!(
+            "Security policy has untrusted ownership or permissions: {}",
+            path.display()
+        )));
+    }
+
+    // Walk every ancestor directory from the parent up to `/` using symlink_metadata
+    // so a symlink or unprivileged-writable parent directory cannot redirect root's
+    // policy read (CWE-59 / CWE-732). Sticky root-owned temporary roots (e.g. /tmp)
+    // remain permitted for isolated test fixtures.
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(perm_denied(format!(
+                "Security policy parent directory must not be a symlink: {}",
+                dir.display()
+            )));
+        }
+        let dir_uid = meta.uid();
+        let dir_mode = meta.mode();
+        let is_sticky_root_dir = dir_uid == 0 && (dir_mode & 0o1000 != 0);
+        if !is_sticky_root_dir {
+            let dir_owner_ok = dir_uid == 0 || dir_uid == expected_uid;
+            let dir_mode_ok = if dir_uid == 0 {
+                dir_mode & 0o022 == 0
+            } else {
+                dir_mode & 0o002 == 0
+            };
+            if !dir_owner_ok || !dir_mode_ok {
+                return Err(perm_denied(format!(
+                    "Security policy parent directory has untrusted ownership or permissions: {}",
+                    dir.display()
+                )));
+            }
+        }
+        current = dir.parent();
+    }
+    Ok(())
+}
+
 fn read_policy_file(path: &Path) -> io::Result<String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -53,6 +115,12 @@ fn read_policy_file(path: &Path) -> io::Result<String> {
             io::ErrorKind::InvalidData,
             "Security policy must be a regular file",
         ));
+    }
+    #[cfg(unix)]
+    if crate::core::is_root() {
+        let expected_uid = crate::core::privilege::invoking_uid()
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+        verify_policy_metadata_for_root(path, &metadata, expected_uid)?;
     }
     if metadata.len() > MAX_POLICY_BYTES {
         return Err(io::Error::new(
@@ -264,8 +332,8 @@ pub fn inherit_policy(argument: &str) -> anyhow::Result<()> {
 /// that matches it exactly. A parent policy loaded from a custom
 /// `OMG_CONFIG_DIR` cannot be authenticated across sudo and fails closed.
 fn validate_inherited_policy(policy: &SecurityPolicy) -> anyhow::Result<()> {
-    let trusted =
-        SecurityPolicy::load_optional(crate::core::paths::config_dir().join("policy.toml"))?;
+    let config_dir = crate::core::paths::trusted_config_dir()?;
+    let trusted = SecurityPolicy::load_optional(config_dir.join("policy.toml"))?;
     anyhow::ensure!(
         policy == &trusted,
         "Inherited elevation policy does not match the invoking user's trusted policy file; \
@@ -278,10 +346,14 @@ fn explicit_policy_exists_with(slot: &std::sync::OnceLock<SecurityPolicy>) -> bo
     if slot.get().is_some() {
         return true;
     }
+    let Ok(config_dir) = paths::trusted_config_dir() else {
+        // Fail closed: force callers into SecurityPolicy::load_default() which surfaces the error.
+        return true;
+    };
     // Use symlink_metadata so dangling symlinks or inaccessible entries fail
     // closed through SecurityPolicy::load_default() rather than looking absent.
     !matches!(
-        fs::symlink_metadata(paths::config_dir().join("policy.toml")),
+        fs::symlink_metadata(config_dir.join("policy.toml")),
         Err(error) if error.kind() == io::ErrorKind::NotFound
     )
 }
@@ -292,7 +364,8 @@ pub fn explicit_policy_exists() -> bool {
 
 pub fn policy_handoff() -> anyhow::Result<Option<String>> {
     if !explicit_policy_exists() {
-        reject_legacy_security_file(&paths::config_dir().join("config.toml"))?;
+        let config_dir = paths::trusted_config_dir()?;
+        reject_legacy_security_file(&config_dir.join("config.toml"))?;
         return Ok(None);
     }
     let bytes = serde_json::to_vec(&SecurityPolicy::load_default()?)?;
@@ -358,11 +431,16 @@ impl SecurityPolicy {
         if let Some(policy) = slot.get() {
             return Ok(policy.clone());
         }
-        Self::load_optional(paths::config_dir().join("policy.toml"))
+        let config_dir = paths::trusted_config_dir().map_err(|err| PolicyError::Read {
+            path: paths::ROOT_CONFIG_DIR.to_owned(),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()),
+        })?;
+        Self::load_optional(config_dir.join("policy.toml"))
     }
 
     pub(crate) fn load_current() -> anyhow::Result<Self> {
-        let current = Self::load_optional(paths::config_dir().join("policy.toml"))?;
+        let config_dir = paths::trusted_config_dir()?;
+        let current = Self::load_optional(config_dir.join("policy.toml"))?;
         if let Some(inherited) = INHERITED_POLICY.get() {
             anyhow::ensure!(
                 inherited == &current,
@@ -607,6 +685,52 @@ mod mod_coverage_tests {
         assert_eq!(
             SecurityPolicy::load_default_with(&slot).expect("load inherited"),
             trusted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_policy_metadata_for_root_rejects_symlinks_wrong_owner_and_writable_modes() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("cfg");
+        fs::create_dir(&sub).expect("mkdir cfg");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).expect("chmod cfg");
+        let policy_path = sub.join("policy.toml");
+        fs::write(&policy_path, "minimum_grade = 'Community'\n").expect("write policy");
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).expect("chmod policy");
+        let meta = fs::metadata(&policy_path).expect("meta");
+        let owner_uid = meta.uid();
+
+        // Matching owner with private permissions succeeds.
+        verify_policy_metadata_for_root(&policy_path, &meta, owner_uid).expect("trusted policy");
+
+        // Mismatched expected owner (unless file is root-owned) fails.
+        let wrong_uid = owner_uid.wrapping_add(1);
+        assert_eq!(
+            verify_policy_metadata_for_root(&policy_path, &meta, wrong_uid).is_ok(),
+            owner_uid == 0
+        );
+
+        // World-writable policy file fails.
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o666)).expect("chmod 666");
+        let bad_meta = fs::metadata(&policy_path).expect("bad meta");
+        assert!(verify_policy_metadata_for_root(&policy_path, &bad_meta, owner_uid).is_err());
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).expect("restore 600");
+
+        // World-writable parent directory fails.
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).expect("chmod dir 777");
+        let ok_meta = fs::metadata(&policy_path).expect("ok meta");
+        assert!(verify_policy_metadata_for_root(&policy_path, &ok_meta, owner_uid).is_err());
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).expect("restore dir 700");
+
+        // Symlink ancestor directory fails.
+        let link_dir = dir.path().join("link-cfg");
+        std::os::unix::fs::symlink(&sub, &link_dir).expect("symlink dir");
+        assert!(
+            verify_policy_metadata_for_root(&link_dir.join("policy.toml"), &ok_meta, owner_uid)
+                .is_err()
         );
     }
 }

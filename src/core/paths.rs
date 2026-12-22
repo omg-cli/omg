@@ -92,33 +92,56 @@ fn fallback_home_dir() -> PathBuf {
     home::home_dir().unwrap_or_else(|| PathBuf::from("/var/empty"))
 }
 
-fn elevated_user_home() -> Option<PathBuf> {
-    if !crate::core::is_root() {
-        return None;
-    }
-    elevated_home_from(
-        std::env::var("SUDO_USER").ok().as_deref(),
-        std::env::var("DOAS_USER").ok().as_deref(),
-    )
-}
+/// System-wide root configuration directory used when running as root without
+/// a validated invoking user (`SUDO_USER`/`DOAS_USER`). Root must never read
+/// caller-controlled `XDG_CONFIG_HOME` or `HOME`.
+pub const ROOT_CONFIG_DIR: &str = "/etc/omg";
 
-fn elevated_home_from(sudo_user: Option<&str>, doas_user: Option<&str>) -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        elevated_home_from_lookup(sudo_user, doas_user, |user| {
-            nix::unistd::User::from_name(user)
-                .ok()
-                .flatten()
-                .map(|entry| entry.dir)
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (sudo_user, doas_user);
-        None
+fn read_utf8_env(var: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var_os(var) {
+        None => Ok(None),
+        Some(value) => value
+            .into_string()
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("{var} is not valid UTF-8")),
     }
 }
 
+fn resolve_config_dir_with(
+    is_root: bool,
+    env_config_dir: Option<PathBuf>,
+    sudo_user: anyhow::Result<Option<String>>,
+    doas_user: anyhow::Result<Option<String>>,
+    lookup: impl FnOnce(&str) -> Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    if is_root {
+        let sudo = sudo_user?;
+        let doas = doas_user?;
+        let Some(user) =
+            crate::core::privilege::resolve_invoking_user(sudo.as_deref(), doas.as_deref())?
+        else {
+            return Ok(PathBuf::from(ROOT_CONFIG_DIR));
+        };
+        let home = lookup(user)
+            .ok_or_else(|| anyhow::anyhow!("Invoking account '{user}' does not exist"))?;
+        return Ok(home.join(".config/omg"));
+    }
+    if let Some(dir) = env_config_dir {
+        if dir.is_absolute() {
+            return Ok(dir);
+        }
+        tracing::warn!(
+            "Ignoring relative OMG_CONFIG_DIR {}: must be an absolute path; using defaults",
+            dir.display()
+        );
+    }
+    Ok(dirs::config_dir().map_or_else(
+        || fallback_home_dir().join(".config/omg"),
+        |d| d.join("omg"),
+    ))
+}
+
+#[cfg(test)]
 fn elevated_home_from_lookup(
     sudo_user: Option<&str>,
     doas_user: Option<&str>,
@@ -251,31 +274,54 @@ pub fn daemon_data_dir() -> PathBuf {
     })
 }
 
-/// Config directory (default: XDG config dir/omg or ~/.config/omg).
+/// Checked config directory resolution.
+///
+/// When running as root, never honors `OMG_CONFIG_DIR`, `XDG_CONFIG_HOME`, or
+/// `HOME`: resolves the validated `SUDO_USER`/`DOAS_USER` home directory from
+/// the system account database, defaults to [`ROOT_CONFIG_DIR`] (`/etc/omg`)
+/// when invoked directly as root (`su`, `pkexec`, `run0`, root shell), and
+/// fails closed if `SUDO_USER`/`DOAS_USER` is malformed, conflicting, or absent
+/// from the system account database.
+pub(crate) fn trusted_config_dir() -> anyhow::Result<PathBuf> {
+    let is_root = crate::core::is_root();
+    let env_config_dir = (!is_root).then(|| env_path("OMG_CONFIG_DIR")).flatten();
+    let sudo_user = if is_root {
+        read_utf8_env("SUDO_USER")
+    } else {
+        Ok(None)
+    };
+    let doas_user = if is_root {
+        read_utf8_env("DOAS_USER")
+    } else {
+        Ok(None)
+    };
+    resolve_config_dir_with(is_root, env_config_dir, sudo_user, doas_user, |user| {
+        #[cfg(unix)]
+        {
+            nix::unistd::User::from_name(user)
+                .ok()
+                .flatten()
+                .map(|entry| entry.dir)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = user;
+            None
+        }
+    })
+}
+
+/// Config directory (default: `/etc/omg` for root without `SUDO_USER`/`DOAS_USER`,
+/// otherwise XDG config dir/omg or ~/.config/omg).
 ///
 /// A relative `OMG_CONFIG_DIR` is rejected (warn + default fallback), mirroring
 /// the absolute-path requirement enforced by `pacman_root_result`: persistent
 /// state must never depend on the caller's current directory.
+/// When running as root, caller-controlled `XDG_CONFIG_HOME` and `HOME` are
+/// never consulted; any identity-resolution failure defaults to `/etc/omg`.
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = env_path("OMG_CONFIG_DIR") {
-        if dir.is_absolute() {
-            return dir;
-        }
-        tracing::warn!(
-            "Ignoring relative OMG_CONFIG_DIR {}: must be an absolute path; using defaults",
-            dir.display()
-        );
-    }
-    elevated_user_home().map_or_else(
-        || {
-            dirs::config_dir().map_or_else(
-                || fallback_home_dir().join(".config/omg"),
-                |d| d.join("omg"),
-            )
-        },
-        |home| home.join(".config/omg"),
-    )
+    trusted_config_dir().unwrap_or_else(|_| PathBuf::from(ROOT_CONFIG_DIR))
 }
 
 /// Effective-user cache directory. Root does not consume the invoking user's cache.
@@ -913,6 +959,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn elevated_home_uses_the_account_database() {
         let lookup = |user: &str| Some(PathBuf::from(format!("/var/home/{user}")));
         assert_eq!(
@@ -945,6 +992,110 @@ mod tests {
             elevated_home_from_lookup(Some("alice"), Some("alice"), lookup),
             Some(PathBuf::from("/var/home/alice"))
         );
+
+        // Root config_dir resolution never consults XDG_CONFIG_HOME or HOME:
+        // direct root defaults to /etc/omg, valid invoking user uses account DB,
+        // and invalid/conflicting/missing/non-UTF-8 invoking user fails closed.
+        temp_env::with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some("/tmp/attacker-xdg")),
+                ("HOME", Some("/tmp/attacker-home")),
+            ],
+            || {
+                assert_eq!(
+                    resolve_config_dir_with(
+                        true,
+                        Some(PathBuf::from("/tmp/attacker-omg")),
+                        Ok(None),
+                        Ok(None),
+                        lookup,
+                    )
+                    .expect("direct root defaults to /etc/omg"),
+                    PathBuf::from(ROOT_CONFIG_DIR)
+                );
+                assert_eq!(
+                    resolve_config_dir_with(
+                        true,
+                        None,
+                        Ok(Some("alice".to_owned())),
+                        Ok(None),
+                        lookup,
+                    )
+                    .expect("validated sudo user resolves from passwd"),
+                    PathBuf::from("/var/home/alice/.config/omg")
+                );
+                assert!(
+                    resolve_config_dir_with(
+                        true,
+                        None,
+                        Ok(Some("alice".to_owned())),
+                        Ok(Some("bob".to_owned())),
+                        lookup,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    resolve_config_dir_with(
+                        true,
+                        None,
+                        Err(anyhow::anyhow!("bad utf8")),
+                        Ok(None),
+                        lookup
+                    )
+                    .is_err()
+                );
+                assert!(
+                    resolve_config_dir_with(
+                        true,
+                        None,
+                        Ok(Some("missing".to_owned())),
+                        Ok(None),
+                        |_| None,
+                    )
+                    .is_err()
+                );
+                assert_eq!(
+                    resolve_config_dir_with(
+                        false,
+                        Some(PathBuf::from("/tmp/user-omg")),
+                        Ok(None),
+                        Ok(None),
+                        lookup,
+                    )
+                    .expect("unprivileged absolute OMG_CONFIG_DIR"),
+                    PathBuf::from("/tmp/user-omg")
+                );
+                assert_eq!(
+                    resolve_config_dir_with(
+                        false,
+                        Some(PathBuf::from("relative/omg")),
+                        Ok(None),
+                        Ok(None),
+                        lookup,
+                    )
+                    .expect("unprivileged relative OMG_CONFIG_DIR falls back"),
+                    PathBuf::from("/tmp/attacker-xdg/omg")
+                );
+            },
+        );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+            let invalid_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+            temp_env::with_var("OMG_TEST_NONUTF8_VAR", Some(invalid_utf8), || {
+                assert!(read_utf8_env("OMG_TEST_NONUTF8_VAR").is_err());
+            });
+            temp_env::with_var("OMG_TEST_NONUTF8_VAR", Some("ok"), || {
+                assert_eq!(
+                    read_utf8_env("OMG_TEST_NONUTF8_VAR").unwrap().as_deref(),
+                    Some("ok")
+                );
+            });
+            temp_env::with_var_unset("OMG_TEST_NONUTF8_VAR", || {
+                assert_eq!(read_utf8_env("OMG_TEST_NONUTF8_VAR").unwrap(), None);
+            });
+        }
     }
 
     #[test]

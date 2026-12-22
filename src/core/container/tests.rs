@@ -155,18 +155,34 @@ fn generated_recipe_requires_unknown_review_even_with_generic_yes() {
                 );
             }
             fs::write(project.join("Dockerfile"), "FROM scratch\n").expect("user-supplied recipe");
-            manager
-                .build_with_options(
-                    Path::new("Dockerfile"),
-                    "fixture:custom",
-                    &project,
-                    false,
-                    &[],
-                    None,
-                )
-                .expect(
-                    "custom Dockerfile retains its existing explicit-policy and builder contract",
-                );
+            // Without OMG_TEST_MODE=1, custom Dockerfile must refuse PATH-hijacked docker (High #5).
+            assert!(
+                manager
+                    .build_with_options(
+                        Path::new("Dockerfile"),
+                        "fixture:custom",
+                        &project,
+                        false,
+                        &[],
+                        None,
+                    )
+                    .is_err()
+            );
+            assert!(!marker.exists());
+            temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                manager
+                    .build_with_options(
+                        Path::new("Dockerfile"),
+                        "fixture:custom",
+                        &project,
+                        false,
+                        &[],
+                        None,
+                    )
+                    .expect(
+                        "custom Dockerfile retains its existing explicit-policy and builder contract",
+                    );
+            });
             assert!(marker.exists());
             assert_eq!(
                 fs::read_to_string(owner.path().join("argv")).expect("custom builder argv"),

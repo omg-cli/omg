@@ -68,20 +68,56 @@ fn parse_cat_file_header<'a>(
     Ok(Some((obj_type, size)))
 }
 
-fn git_command() -> Command {
-    let mut command = Command::new("git");
-    command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+fn git_command_for(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
     command
 }
 
-fn history_log_command(directory: &Path, records: usize) -> Command {
-    let mut command = git_command();
+fn resolve_git_program() -> Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        crate::core::privilege::root_controlled_program_path("git")
+            .context("git is required for AUR version rollback")
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::path::PathBuf::from("git"))
+    }
+}
+
+#[cfg(test)]
+fn git_command() -> Result<Command> {
+    Ok(git_command_for(&resolve_git_program()?))
+}
+
+fn history_log_command_for(program: &Path, directory: &Path, records: usize) -> Command {
+    let mut command = git_command_for(program);
     command
         .arg("-C")
         .arg(directory)
         .args(["log", "--no-show-signature", "--format=%H"])
         .arg(format!("--max-count={records}"));
     command
+}
+
+#[cfg(test)]
+fn history_log_command(directory: &Path, records: usize) -> Result<Command> {
+    Ok(history_log_command_for(
+        &resolve_git_program()?,
+        directory,
+        records,
+    ))
 }
 
 fn stderr_text(output: &std::process::Output) -> String {
@@ -113,7 +149,20 @@ async fn checkout_version_with_limits(
     limits: HistoryLimits,
     deadline: Instant,
 ) -> Result<()> {
-    let mut clone = git_command();
+    let git = resolve_git_program()?;
+    checkout_version_with_program(&git, url, directory, base, version, limits, deadline).await
+}
+
+async fn checkout_version_with_program(
+    git_program: &Path,
+    url: &str,
+    directory: &Path,
+    base: &str,
+    version: &str,
+    limits: HistoryLimits,
+    deadline: Instant,
+) -> Result<()> {
+    let mut clone = git_command_for(git_program);
     clone
         .args(["clone", "--filter=blob:none", "--", url])
         .arg(directory);
@@ -143,7 +192,7 @@ async fn checkout_version_with_limits(
         .ok()
         .and_then(|count| count.checked_mul(65))
         .context("AUR history log limit overflowed")?;
-    let mut log = history_log_command(directory, log_records);
+    let mut log = history_log_command_for(git_program, directory, log_records);
     let log = run_bounded_git(
         &mut log,
         directory,
@@ -167,7 +216,7 @@ async fn checkout_version_with_limits(
 
     // Stream all .SRCINFO lookups through a single `git cat-file --batch`
     // process instead of spawning up to 10,000 `git show` subprocesses.
-    let mut cat_file_cmd = git_command();
+    let mut cat_file_cmd = git_command_for(git_program);
     cat_file_cmd
         .env("LC_ALL", "C")
         .arg("-C")
@@ -260,7 +309,7 @@ async fn checkout_version_with_limits(
     let _ = cat_file.kill().await;
     let sha = matched_sha.with_context(|| historical_version_not_found_message(base, version))?;
 
-    let mut checkout = git_command();
+    let mut checkout = git_command_for(git_program);
     checkout
         .arg("-C")
         .arg(directory)
@@ -433,36 +482,34 @@ mod tests {
 
     #[test]
     fn missing_git_reports_the_required_tool_without_creating_a_checkout() {
-        const TEST: &str = "package_managers::aur::history::tests::missing_git_reports_the_required_tool_without_creating_a_checkout";
-        if crate::core::testing::run_isolated_test(TEST) {
-            return;
-        }
-        let empty_path = tempfile::tempdir().expect("private empty executable path");
+        let missing_dir = tempfile::tempdir().expect("private empty executable path");
+        let missing_git = missing_dir.path().join("git");
         let checkout = tempfile::tempdir().expect("owned missing-tool checkout");
-        temp_env::with_var("PATH", Some(empty_path.path()), || {
-            let error = tokio::runtime::Runtime::new()
-                .expect("private history runtime")
-                .block_on(checkout_version(
-                    "/unused-local-history",
-                    checkout.path(),
-                    "example",
-                    "1.0-1",
-                ))
-                .expect_err("rollback cannot continue without Git");
-            assert!(
-                error
-                    .to_string()
-                    .contains("git is required for AUR version rollback"),
-                "{error:#}"
-            );
-            assert_eq!(
-                error
-                    .downcast_ref::<std::io::Error>()
-                    .map(std::io::Error::kind),
-                Some(std::io::ErrorKind::NotFound),
-                "the missing executable cause must remain available to callers"
-            );
-        });
+        let error = tokio::runtime::Runtime::new()
+            .expect("private history runtime")
+            .block_on(checkout_version_with_program(
+                &missing_git,
+                "/unused-local-history",
+                checkout.path(),
+                "example",
+                "1.0-1",
+                HISTORY_LIMITS,
+                Instant::now() + HISTORY_DURATION,
+            ))
+            .expect_err("rollback cannot continue without Git");
+        assert!(
+            error
+                .to_string()
+                .contains("git is required for AUR version rollback"),
+            "{error:#}"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound),
+            "the missing executable cause must remain available to callers"
+        );
         assert_eq!(
             std::fs::read_dir(checkout.path())
                 .expect("checkout inventory")
@@ -472,13 +519,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn history_checkout_refuses_to_overwrite_untracked_content() {
         use std::os::unix::fs::PermissionsExt;
 
-        const TEST: &str = "package_managers::aur::history::tests::history_checkout_refuses_to_overwrite_untracked_content";
-        if crate::core::testing::run_isolated_test(TEST) {
-            return;
-        }
         let repository = tempfile::tempdir().expect("private historical repository");
         git(
             repository.path(),
@@ -493,40 +537,37 @@ mod tests {
         std::fs::remove_file(repository.path().join("historical-only"))
             .expect("retire historical-only path from current tree");
         commit(repository.path(), Some("2.0"), "current marker");
-        let actual_git = which::which("git").expect("real Git fixture executable");
+        let actual_git = resolve_git_program().expect("real Git fixture executable");
         let programs = tempfile::tempdir().expect("private Git wrapper directory");
         let wrapper = programs.path().join("git");
         std::fs::write(
             &wrapper,
-            "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$3\" = checkout ]; then\n  printf 'preserve untracked content' > \"$2/historical-only\"\nfi\nexec \"$OMG_HISTORY_REAL_GIT\" \"$@\"\n",
+            "#!/bin/sh\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -C ]; then repo=\"$arg\"; fi\n  if [ \"$arg\" = checkout ] && [ -n \"$repo\" ]; then\n    printf 'preserve untracked content' > \"$repo/historical-only\"\n  fi\n  prev=\"$arg\"\ndone\nexec \"$OMG_HISTORY_REAL_GIT\" \"$@\"\n",
         )
         .expect("private conflict-injection wrapper");
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
             .expect("private executable mode");
         let checkout = tempfile::tempdir().expect("owned conflicting checkout");
-        temp_env::with_vars(
-            [
-                ("PATH", Some(programs.path().as_os_str())),
-                ("OMG_HISTORY_REAL_GIT", Some(actual_git.as_os_str())),
-            ],
-            || {
-                let error = tokio::runtime::Runtime::new()
-                    .expect("private history runtime")
-                    .block_on(checkout_version(
-                        fixture_url(repository.path()),
-                        checkout.path(),
-                        "example",
-                        "1.0-1",
-                    ))
-                    .expect_err("historical checkout must refuse the real Git file conflict");
-                let diagnostic = error.to_string();
-                assert!(
-                    diagnostic.contains("Failed to checkout commit"),
-                    "{diagnostic}"
-                );
-                assert!(diagnostic.contains("historical-only"), "{diagnostic}");
-            },
-        );
+        temp_env::with_var("OMG_HISTORY_REAL_GIT", Some(actual_git.as_os_str()), || {
+            let error = tokio::runtime::Runtime::new()
+                .expect("private history runtime")
+                .block_on(checkout_version_with_program(
+                    &wrapper,
+                    fixture_url(repository.path()),
+                    checkout.path(),
+                    "example",
+                    "1.0-1",
+                    HISTORY_LIMITS,
+                    Instant::now() + HISTORY_DURATION,
+                ))
+                .expect_err("historical checkout must refuse the real Git file conflict");
+            let diagnostic = error.to_string();
+            assert!(
+                diagnostic.contains("Failed to checkout commit"),
+                "{diagnostic}"
+            );
+            assert!(diagnostic.contains("historical-only"), "{diagnostic}");
+        });
         assert_eq!(
             std::fs::read_to_string(checkout.path().join("historical-only"))
                 .expect("preserved untracked file"),
@@ -588,12 +629,12 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
             .expect("private status program mode");
 
-        let mut ordinary = git_command();
+        let mut ordinary = git_command().expect("git command");
         ordinary
             .arg("-C")
             .arg(repository.path())
             .args(["log", "--format=%H", "--max-count=1"]);
-        let mut protected = history_log_command(repository.path(), 1);
+        let mut protected = history_log_command(repository.path(), 1).expect("history log command");
         for command in [&mut ordinary, &mut protected] {
             command
                 .env("GIT_CONFIG_NOSYSTEM", "1")

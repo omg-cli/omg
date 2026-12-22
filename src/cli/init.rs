@@ -977,10 +977,34 @@ fn systemd_exec_start_line(omgd_path: Option<&Path>) -> String {
     )
 }
 
+fn write_systemd_unit_safely(service_dir: &Path, service_content: &str) -> Result<()> {
+    std::fs::create_dir_all(service_dir)?;
+    let dir_meta = std::fs::symlink_metadata(service_dir)?;
+    anyhow::ensure!(
+        !dir_meta.file_type().is_symlink() && dir_meta.file_type().is_dir(),
+        "Refusing symlinked systemd unit directory: {}",
+        service_dir.display()
+    );
+    let unit_path = service_dir.join("omgd.service");
+    match std::fs::symlink_metadata(&unit_path) {
+        Ok(meta) => anyhow::ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            "Refusing symlink or non-regular systemd unit file: {}",
+            unit_path.display()
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(service_dir)?;
+    temp.as_file_mut().write_all(service_content.as_bytes())?;
+    temp.as_file_mut().sync_all()?;
+    temp.persist(&unit_path).map_err(|err| err.error)?;
+    Ok(())
+}
+
 fn create_systemd_service() -> Result<()> {
     let home = std::env::var("HOME")?;
-    let service_dir = format!("{home}/.config/systemd/user");
-    std::fs::create_dir_all(&service_dir)?;
+    let service_dir = PathBuf::from(&home).join(".config/systemd/user");
 
     // Pin ExecStart to the omgd shipped next to this omg; fall back to the
     // historical %h/.local/bin location when it cannot be resolved.
@@ -1002,9 +1026,15 @@ WantedBy=default.target
 "
     );
 
-    std::fs::write(format!("{service_dir}/omgd.service"), service_content)?;
+    write_systemd_unit_safely(&service_dir, &service_content)?;
 
-    let reload = Command::new("systemctl")
+    #[cfg(unix)]
+    let systemctl = crate::core::privilege::root_controlled_program_path("systemctl")
+        .context("Failed to locate root-controlled systemctl binary")?;
+    #[cfg(not(unix))]
+    let systemctl = PathBuf::from("systemctl");
+
+    let reload = Command::new(&systemctl)
         .args(["--user", "daemon-reload", "--"])
         .status()
         .context("Failed to run systemctl --user daemon-reload")?;
@@ -1012,7 +1042,7 @@ WantedBy=default.target
         anyhow::bail!("systemctl --user daemon-reload failed with {reload}");
     }
 
-    let enable = Command::new("systemctl")
+    let enable = Command::new(&systemctl)
         .args(["--user", "enable", "--now", "--", "omgd.service"])
         .status()
         .context("Failed to enable the omgd systemd user service")?;
@@ -1179,6 +1209,26 @@ mod tests {
         assert_eq!(line, format!("ExecStart={}", systemd_quote_exec_path(path)));
         assert!(!systemd_exec_start_line(None).contains("--foreground"));
         assert!(!line.contains("--foreground"));
+
+        // Symlink-safe systemd unit write succeeds on regular paths and rejects symlink targets.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit_dir = dir.path().join("user");
+        write_systemd_unit_safely(&unit_dir, "[Unit]\n").expect("fresh write");
+        write_systemd_unit_safely(&unit_dir, "[Unit]\nDescription=updated\n")
+            .expect("replace regular unit");
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside");
+            std::fs::write(&target, "keep").expect("write outside");
+            let link_dir = dir.path().join("link-dir");
+            std::os::unix::fs::symlink(&unit_dir, &link_dir).expect("symlink dir");
+            assert!(write_systemd_unit_safely(&link_dir, "[Unit]\n").is_err());
+            let unit_file = unit_dir.join("omgd.service");
+            std::fs::remove_file(&unit_file).expect("rm unit");
+            std::os::unix::fs::symlink(&target, &unit_file).expect("symlink unit");
+            assert!(write_systemd_unit_safely(&unit_dir, "[Unit]\n").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        }
     }
 
     #[test]

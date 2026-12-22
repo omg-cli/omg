@@ -4000,7 +4000,8 @@ mod tests {
         let policy = crate::core::security::SecurityPolicy::load_current()?;
         anyhow::ensure!(
             policy == crate::core::security::SecurityPolicy::default()
-                && crate::core::paths::config_dir() == std::path::Path::new("/root/.config/omg"),
+                && crate::core::paths::config_dir()
+                    == std::path::Path::new(crate::core::paths::ROOT_CONFIG_DIR),
             "native consent fixture requires its empty private root configuration"
         );
         let fixture = RepositoryFixture::new()?;

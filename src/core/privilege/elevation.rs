@@ -1,150 +1,55 @@
 //! Root-controlled program lookup, environment scrubbing, and sudo re-execution.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::{ELEVATED_MARKER, FLOW_PARENT_RECORDS, SYSTEM_PATH, get_yes_flag};
 
-/// Environment variables stripped from every sudo child. One list so a new
-/// scrub variable cannot be added in one elevation path and missed in another.
-pub(super) const PRIVILEGED_ENV_SCRUB: &[&str] = &[
-    // Package-manager configuration can define root-executed transaction hooks.
-    "APT_CONFIG",
-    "DPKG_ROOT",
-    "DPKG_ADMINDIR",
-    "RPM_CONFIGDIR",
-    "DNF0",
-    "DNF1",
-    "DNF2",
-    "DNF3",
-    "DNF4",
-    "DNF5",
-    "DNF6",
-    "DNF7",
-    "DNF8",
-    "DNF9",
-    "OMG_PACMAN_CONF",
-    "OMG_PACMAN_ROOT",
-    "OMG_PACMAN_DB_DIR",
-    "OMG_PACMAN_SYNC_DIR",
-    "OMG_PACMAN_LOCAL_DIR",
-    "OMG_PACMAN_CACHE_DIR",
-    "OMG_PACMAN_CACHE_ROOT_DIR",
-    "OMG_PACMAN_MIRRORLIST",
-    // State and configuration redirection: a root child must resolve its
-    // config, policy, data, cache and socket locations itself, never from the
-    // caller's environment. `paths::env_path` also refuses these for root, so
-    // this list covers paths that read the environment directly.
-    "OMG_CONFIG_DIR",
-    "OMG_DATA_DIR",
-    "OMG_CACHE_DIR",
-    "OMG_DAEMON_DATA_DIR",
-    "OMG_SOCKET_PATH",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR",
-    // Diagnostic sinks and trust-policy overrides that must not be selectable
-    // by the caller of a privileged operation.
-    "OMG_SENTRY_DSN",
-    "OMG_SELF_UPDATE_ALLOW_UNVERIFIED_PROVENANCE",
-    // TLS trust anchors and the egress path. reqwest reads these on its own
-    // (rustls-native-certs honours SSL_CERT_FILE/SSL_CERT_DIR; hyper-util reads
-    // the proxy variables), so a permissive sudoers env_keep would otherwise
-    // let the caller choose which CA root trusts or which proxy it talks to.
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "CURL_CA_BUNDLE",
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "https_proxy",
-    "http_proxy",
-    "all_proxy",
-    "no_proxy",
-    // Force terminal-based password prompt, never GUI askpass
-    "SUDO_ASKPASS",
-    "SSH_ASKPASS",
-    "SSH_ASKPASS_REQUIRE",
-    // Invoking-user spoofing vector: sudo sets SUDO_USER itself, so an
-    // inherited DOAS_USER must never be smuggled into a sudo child.
-    "DOAS_USER",
-    // Cargo build environment
-    "CARGO_PRIMARY_PACKAGE",
-    "CARGO_MANIFEST_DIR",
-    "CARGO_TARGET_DIR",
-    "CARGO_PKG_NAME",
-    "CARGO_PKG_VERSION",
-    "OUT_DIR",
-    // Library injection vectors (Linux)
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DEBUG",
-    // Library injection vectors (macOS dyld; sudo strips these by default,
-    // but a permissive sudoers env_keep must not smuggle them into root)
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    "DYLD_FALLBACK_FRAMEWORK_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    // Script execution vectors (CWE-250 / CWE-426)
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-    "RUBYLIB",
-    "RUBYOPT",
-    "PERL5LIB",
-    "PERL5OPT",
-    "PERLLIB",
-    "NODE_PATH",
-    "NODE_OPTIONS",
-    // Shell startup and parsing vectors: sourced or honored by non-interactive
-    // sh/bash/zsh, which is how package maintainer scripts run as root.
-    "BASH_ENV",
-    "ENV",
-    "PS4",
-    "CDPATH",
-    "IFS",
-    "GLOBIGNORE",
-    "ZDOTDIR",
-    "SHELLOPTS",
-    "BASHOPTS",
-];
+fn is_safe_term_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/'))
+}
 
-/// Dynamic environment variable prefixes that cannot be enumerated statically
-/// (CWE-250):
-/// - `DNF_VAR_*`: DNF repository files interpolate arbitrary `DNF_VAR_*` names.
-/// - `LD_*` / `DYLD_*`: Linux glibc / macOS dyld dynamic linker controls.
-/// - `BASH_FUNC_*`: exported bash functions inherited across exec.
+fn is_safe_locale_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// Reset a privileged child's environment to a minimal, strictly validated
+/// allowlist (`PATH=SYSTEM_PATH`, plus validated `TERM`, `LANG`, and `LC_ALL`).
 ///
-/// Operates on raw encoded bytes so non-UTF-8 keys are still removed.
-fn dangerous_prefixed_env_names() -> Vec<OsString> {
-    const PREFIXES: &[&[u8]] = &[b"DNF_VAR_", b"LD_", b"DYLD_", b"BASH_FUNC_"];
-    std::env::vars_os()
-        .filter_map(|(name, _)| {
-            let bytes = name.as_encoded_bytes();
-            PREFIXES
-                .iter()
-                .any(|prefix| bytes.starts_with(prefix))
-                .then_some(name)
-        })
-        .collect()
-}
-
+/// Replaces the previous denylist so OpenSSL (`OPENSSL_CONF`, `OPENSSL_ENGINES`,
+/// `OPENSSL_MODULES`), glibc (`GLIBC_TUNABLES`, `GCONV_PATH`), GPG (`GNUPGHOME`),
+/// `HOME`/`SUDO_HOME`, `GIT_SSH_COMMAND`, `RPM_POPTEXEC_PATH`, linker controls,
+/// and shell startup vectors can never be smuggled into root children even under
+/// permissive sudoers `env_keep`/`SETENV` rules (CWE-250 / CWE-426).
 pub(crate) fn scrub_std_env(command: &mut std::process::Command) {
+    command.env_clear();
     command.env("PATH", SYSTEM_PATH);
-    for name in PRIVILEGED_ENV_SCRUB {
-        command.env_remove(name);
+    if let Ok(term) = std::env::var("TERM")
+        && is_safe_term_value(&term)
+    {
+        command.env("TERM", term);
     }
-    for name in dangerous_prefixed_env_names() {
-        command.env_remove(name);
+    for name in ["LANG", "LC_ALL"] {
+        if let Ok(val) = std::env::var(name)
+            && is_safe_locale_value(&val)
+        {
+            command.env(name, val);
+        }
     }
 }
 
-/// Strip [`PRIVILEGED_ENV_SCRUB`] from a sudo command builder.
+/// Apply the strict minimal allowlist to a tokio sudo command builder.
 fn scrub_privileged_env(command: &mut tokio::process::Command) {
     scrub_std_env(command.as_std_mut());
 }

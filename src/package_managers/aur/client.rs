@@ -1131,14 +1131,192 @@ fn configure_sandbox_resolver_at(command: &mut Command, resolver_config: &Path) 
     Ok(())
 }
 
+fn is_safe_sandbox_home(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path.to_string_lossy().chars().any(char::is_control)
+    {
+        return false;
+    }
+    !matches!(
+        path.to_str(),
+        Some(
+            "/" | "/usr"
+                | "/etc"
+                | "/lib"
+                | "/lib64"
+                | "/bin"
+                | "/sbin"
+                | "/dev"
+                | "/proc"
+                | "/tmp"
+                | "/var"
+                | "/run"
+        )
+    )
+}
+
+fn sanitize_sandbox_home(candidate: Option<PathBuf>, user: &str) -> PathBuf {
+    if let Some(path) = candidate
+        && is_safe_sandbox_home(&path)
+    {
+        return path;
+    }
+    let fallback = PathBuf::from(format!("/home/{user}"));
+    if is_safe_sandbox_home(&fallback) {
+        fallback
+    } else {
+        PathBuf::from("/tmp/aur-home")
+    }
+}
+
 fn build_identity() -> (String, PathBuf) {
     let user =
         build_user().unwrap_or_else(|| whoami::username().unwrap_or_else(|_| "nobody".into()));
-    let home = std::env::var_os("SUDO_HOME")
-        .map(PathBuf::from)
-        .or_else(home::home_dir)
-        .unwrap_or_else(|| PathBuf::from(format!("/home/{user}")));
+    // Never trust caller-supplied SUDO_HOME for `bwrap --tmpfs`: resolve from
+    // the system account database and reject system mount roots.
+    let account_home = nix::unistd::User::from_name(&user)
+        .ok()
+        .flatten()
+        .map(|entry| entry.dir);
+    let candidate =
+        account_home.or_else(|| (!crate::core::is_root()).then(home::home_dir).flatten());
+    let home = sanitize_sandbox_home(candidate, &user);
     (user, home)
+}
+
+/// Build a classic BPF (`struct sock_filter[]`) seccomp filter for Linux
+/// `bwrap --seccomp <fd>` that validates the audit architecture and denies
+/// high-risk kernel/container-escape syscalls (`io_uring_*`, `bpf`,
+/// `userfaultfd`, `ptrace`, `unshare`, `setns`, `mount`, `kexec_*`, `keyctl`,
+/// module loading) with `EPERM` while permitting standard build toolchains.
+#[cfg(target_os = "linux")]
+fn build_sandbox_seccomp_bpf_for(arch: &str) -> Option<Vec<u8>> {
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+    const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
+
+    const X86_64_DENY: &[u32] = &[
+        101, // ptrace
+        103, // syslog
+        155, // pivot_root
+        163, // acct
+        165, // mount
+        166, // umount2
+        167, // swapon
+        168, // swapoff
+        169, // reboot
+        175, // init_module
+        176, // delete_module
+        179, // quotactl
+        246, // kexec_load
+        248, // add_key
+        249, // request_key
+        250, // keyctl
+        272, // unshare
+        298, // perf_event_open
+        304, // open_by_handle_at
+        308, // setns
+        310, // process_vm_readv
+        311, // process_vm_writev
+        313, // finit_module
+        320, // kexec_file_load
+        321, // bpf
+        323, // userfaultfd
+        425, // io_uring_setup
+        426, // io_uring_enter
+        427, // io_uring_register
+    ];
+    const AARCH64_DENY: &[u32] = &[
+        39,  // umount2
+        40,  // mount
+        41,  // pivot_root
+        60,  // quotactl
+        89,  // acct
+        97,  // unshare
+        104, // kexec_load
+        105, // init_module
+        106, // delete_module
+        116, // syslog
+        117, // ptrace
+        142, // reboot
+        217, // add_key
+        218, // request_key
+        219, // keyctl
+        224, // swapon
+        225, // swapoff
+        241, // perf_event_open
+        265, // open_by_handle_at
+        268, // setns
+        270, // process_vm_readv
+        271, // process_vm_writev
+        273, // finit_module
+        280, // bpf
+        282, // userfaultfd
+        294, // kexec_file_load
+        425, // io_uring_setup
+        426, // io_uring_enter
+        427, // io_uring_register
+    ];
+
+    let (expected_arch, deny_list): (u32, &[u32]) = match arch {
+        "x86_64" => (AUDIT_ARCH_X86_64, X86_64_DENY),
+        "aarch64" => (AUDIT_ARCH_AARCH64, AARCH64_DENY),
+        _ => return None,
+    };
+
+    let push_insn = |out: &mut Vec<u8>, code: u16, jt: u8, jf: u8, k: u32| {
+        out.extend_from_slice(&code.to_ne_bytes());
+        out.push(jt);
+        out.push(jf);
+        out.extend_from_slice(&k.to_ne_bytes());
+    };
+
+    let mut out = Vec::with_capacity((deny_list.len() + 6) * 8);
+    // Load seccomp_data.arch (offset 4); reject mismatched ABI.
+    push_insn(&mut out, BPF_LD_W_ABS, 0, 0, 4);
+    push_insn(&mut out, BPF_JMP_JEQ_K, 1, 0, expected_arch);
+    push_insn(&mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM);
+    // Load seccomp_data.nr (offset 0) and jump to DENY on any blocked syscall.
+    push_insn(&mut out, BPF_LD_W_ABS, 0, 0, 0);
+    let n = deny_list.len();
+    for (idx, &nr) in deny_list.iter().enumerate() {
+        let jt = u8::try_from(n - idx).ok()?;
+        push_insn(&mut out, BPF_JMP_JEQ_K, jt, 0, nr);
+    }
+    push_insn(&mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW);
+    push_insn(&mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM);
+    Some(out)
+}
+
+#[cfg(target_os = "linux")]
+fn attach_sandbox_seccomp(command: &mut Command) -> Result<Option<std::os::fd::OwnedFd>> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+
+    let Some(bpf) = build_sandbox_seccomp_bpf_for(std::env::consts::ARCH) else {
+        return Ok(None);
+    };
+    let (read_fd, write_fd) = nix::unistd::pipe().context("Failed to create seccomp pipe")?;
+    let mut writer = std::fs::File::from(write_fd);
+    writer
+        .write_all(&bpf)
+        .context("Failed to write seccomp BPF program")?;
+    drop(writer);
+    // Clear FD_CLOEXEC on the read end so bwrap inherits the descriptor.
+    nix::fcntl::fcntl(
+        &read_fd,
+        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+    )
+    .context("Failed to expose seccomp pipe to bwrap")?;
+    command.args(["--seccomp", &read_fd.as_raw_fd().to_string()]);
+    Ok(Some(read_fd))
 }
 
 fn pkgbuild_review_text(bytes: &[u8]) -> Result<String> {
@@ -4244,26 +4422,30 @@ impl AurClient {
         dest: &Path,
         sudo_user: Option<(&str, Option<&Path>)>,
     ) -> Result<Command> {
+        const HARDENED_GIT_FLAGS: &[&str] = &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--depth=1",
+            "--filter=blob:none",
+            "--",
+        ];
         let mut command = if let Some((user, home)) = sudo_user {
             let dest_str = dest.to_string_lossy();
             let mut cmd = Command::from(sudo_as_user_program(user, "git")?);
             if let Some(home_path) = home {
                 cmd.env("HOME", home_path);
             }
-            cmd.args([
-                "clone",
-                "--depth=1",
-                "--filter=blob:none",
-                "--",
-                url,
-                dest_str.as_ref(),
-            ]);
+            cmd.args(HARDENED_GIT_FLAGS).args([url, dest_str.as_ref()]);
             cmd
         } else {
-            let mut cmd = Command::new("git");
-            cmd.args(["clone", "--depth=1", "--filter=blob:none", "--"])
-                .arg(url)
-                .arg(dest);
+            let git = crate::core::privilege::root_controlled_program_path("git")?;
+            let mut cmd = Command::new(git);
+            cmd.args(HARDENED_GIT_FLAGS).arg(url).arg(dest);
             cmd
         };
         command
@@ -4507,6 +4689,8 @@ impl AurClient {
             // too; --die-with-parent alone only kills the direct command.
             // --new-session blocks reuse of tty-scoped sudo credentials.
             let mut cmd = sandbox_command(&home, &build_user_name)?;
+            #[cfg(target_os = "linux")]
+            let _seccomp_fd = attach_sandbox_seccomp(&mut cmd)?;
             configure_sandbox_network(&mut cmd, self.settings.aur.allow_network)?;
             cmd.args([
                 "--ro-bind",
@@ -4535,7 +4719,14 @@ impl AurClient {
             cmd.args(["--bind"]);
             cmd.arg(&*pkgdest_str);
             cmd.arg(&*pkgdest_str);
-            cmd.args(["--bind"]);
+            // Offline builds prefetch all sources before entering bwrap, so
+            // mount SRCDEST read-only to prevent untrusted PKGBUILDs from
+            // mutating prefetched sources during build.
+            cmd.arg(if self.settings.aur.allow_network {
+                "--bind"
+            } else {
+                "--ro-bind"
+            });
             cmd.arg(&*srcdest_str);
             cmd.arg(&*srcdest_str);
             cmd.args(["--bind"]);
@@ -13927,6 +14118,33 @@ mod update_error_tests {
             .authorize_package_outputs_from("cov-review", &["cov-review".to_owned()], &remotes_base)
             .await;
         assert_eq!(noreview_res.is_ok(), !crate::core::is_root());
+
+        // Cover sandbox home sanitization and Linux seccomp BPF filter construction.
+        assert_eq!(
+            sanitize_sandbox_home(Some(PathBuf::from("/usr")), "alice"),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            sanitize_sandbox_home(Some(PathBuf::from("relative/home")), "alice"),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            sanitize_sandbox_home(Some(PathBuf::from("/home/alice")), "alice"),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            sanitize_sandbox_home(None, "../bad"),
+            PathBuf::from("/tmp/aur-home")
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(build_sandbox_seccomp_bpf_for("x86_64").is_some_and(|b| b.len() % 8 == 0));
+            assert!(build_sandbox_seccomp_bpf_for("aarch64").is_some_and(|b| b.len() % 8 == 0));
+            assert!(build_sandbox_seccomp_bpf_for("riscv64").is_none());
+            let mut probe_cmd = Command::new("bwrap");
+            let fd = attach_sandbox_seccomp(&mut probe_cmd).expect("attach seccomp");
+            assert!(fd.is_some());
+        }
 
         AurClient::install_aur_dependencies_with(
             &archive,

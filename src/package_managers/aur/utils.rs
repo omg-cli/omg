@@ -157,13 +157,24 @@ pub fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
 /// User name of the original (pre-`sudo`/`doas`) invoker, regardless of
 /// whether we are currently running as root.
 ///
+/// Routes through [`crate::core::privilege::resolve_invoking_user`] so
+/// malformed usernames, non-UTF-8 values, or conflicting `SUDO_USER`/`DOAS_USER`
+/// variables fail closed (`None`) instead of falling through.
+///
 /// Distinct from [`original_user`], which only resolves when running as
 /// root and is used to decide whether de-escalation is needed at all.
 #[must_use]
 pub fn build_user() -> Option<String> {
-    std::env::var("SUDO_USER")
+    let read_utf8 = |name: &str| match std::env::var_os(name) {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| ()),
+    };
+    let sudo = read_utf8("SUDO_USER").ok()?;
+    let doas = read_utf8("DOAS_USER").ok()?;
+    crate::core::privilege::resolve_invoking_user(sudo.as_deref(), doas.as_deref())
         .ok()
-        .or_else(|| std::env::var("DOAS_USER").ok())
+        .flatten()
+        .map(ToOwned::to_owned)
 }
 
 pub fn original_user() -> Option<String> {

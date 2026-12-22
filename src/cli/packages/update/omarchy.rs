@@ -739,9 +739,33 @@ impl Commands {
             .context("Package installation check task failed")?
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "uses self.migration_overrides in unit tests"
+        )
+    )]
+    fn resolve_sudo_program(&self, program: &str) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(overrides) = self.migration_overrides.as_ref() {
+            if let Some(path) = overrides.helper_overrides.get(program) {
+                return Ok(path.clone());
+            }
+            if overrides.sudo_program.is_some() {
+                return Ok(PathBuf::from(program));
+            }
+        }
+        crate::core::privilege::root_controlled_program_path(program)
+    }
+
     async fn run_sudo(&mut self, args: &[&str], error_context: &str) -> Result<()> {
+        let (&program, rest) = args
+            .split_first()
+            .context("Refusing empty sudo command in Omarchy migration")?;
+        let resolved = self.resolve_sudo_program(program)?;
         let mut command = self.sudo_command()?;
-        command.args(["-n", "--"]).args(args);
+        command.args(["-n", "--"]).arg(&resolved).args(rest);
         let label = format!("sudo {}", args.join(" "));
         let status = self.run_command(command, &label).await?;
         anyhow::ensure!(status.success(), "{error_context}: {status}");
@@ -1535,11 +1559,31 @@ impl Commands {
             )
             .await?;
         }
-        let source = self
+        let root_canonical = self
+            .runtime
+            .root
+            .canonicalize()
+            .context("Failed to canonicalize Omarchy runtime root")?;
+        let source_path = self
             .runtime
             .root
             .join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
-        let source = source
+        let source_meta = std::fs::symlink_metadata(&source_path)
+            .context("Failed to inspect FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            !source_meta.file_type().is_symlink() && source_meta.file_type().is_file(),
+            "Refusing symlink or non-regular FaceTime HD drop-in: {}",
+            source_path.display()
+        );
+        let source_canonical = source_path
+            .canonicalize()
+            .context("Failed to canonicalize FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            source_canonical.starts_with(&root_canonical),
+            "FaceTime HD drop-in escapes Omarchy runtime root: {}",
+            source_canonical.display()
+        );
+        let source = source_canonical
             .to_str()
             .context("FaceTime HD systemd drop-in path is not UTF-8")?;
         for unit in [
@@ -1550,7 +1594,7 @@ impl Commands {
             let destination =
                 format!("/etc/systemd/system/{unit}.service.d/omarchy-facetimehd.conf");
             self.run_sudo(
-                &["install", "-Dm644", source, &destination],
+                &["install", "-Dm644", "--", source, &destination],
                 "Failed to install FaceTime HD hibernation drop-in",
             )
             .await?;
@@ -7194,10 +7238,9 @@ omarchy-state set reboot-required
             "SHELLOPTS",
             "BASH_FUNC_test%%",
         ] {
-            assert_eq!(
-                envs.get(std::ffi::OsStr::new(key)),
-                Some(&None),
-                "{key} must be explicitly scrubbed from Omarchy helper commands"
+            assert!(
+                !envs.contains_key(std::ffi::OsStr::new(key)),
+                "{key} must be excluded by Omarchy helper command env allowlist"
             );
         }
     }
@@ -7401,6 +7444,14 @@ omarchy-state set reboot-required
                 .operations
                 .is_empty()
         );
+
+        let dropin_dir = runtime.root.join("default/systemd/system");
+        std::fs::create_dir_all(&dropin_dir).expect("create facetimehd dropin dir");
+        std::fs::write(
+            dropin_dir.join("omarchy-facetimehd-hibernate.conf"),
+            "[Service]\nExecStartPre=/bin/true\n",
+        )
+        .expect("write facetimehd dropin fixture");
 
         let hw_hit = owner.path().join("hw-hit");
         write_test_executable(&hw_hit, "#!/bin/sh\nexit 0\n");
