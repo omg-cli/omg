@@ -528,20 +528,29 @@ mod tests {
             checked_incomplete: false,
         })
         .expect("absent lockfile recheck succeeds");
-        std::fs::write(empty.path().join("package-lock.json"), b"{not valid json")
-            .expect("write corrupt lockfile");
-        assert!(
-            recheck_lock_inventory(&LockRecheck {
-                lock_root: empty.path(),
-                root: empty.path(),
-                manager: "npm",
-                locks: &["package-lock.json"],
-                clean_env: true,
-                checked: &[],
-                checked_incomplete: false,
-            })
-            .is_err()
-        );
+        use std::fmt::Write as _;
+        let mut huge_lock = String::from("{\"lockfileVersion\":3,\"packages\":{\"\":{}");
+        let sha512 = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        for idx in 0..4096 {
+            let _ = write!(
+                huge_lock,
+                ",\"node_modules/p{idx}\":{{\"version\":\"1.0.0\",\"resolved\":\"https://registry.npmjs.org/p{idx}/-/p{idx}-1.0.0.tgz\",\"integrity\":\"{sha512}\"}}"
+            );
+        }
+        huge_lock.push_str("}}");
+        std::fs::write(empty.path().join("package-lock.json"), huge_lock)
+            .expect("write oversized lockfile");
+        let recheck_err = recheck_lock_inventory(&LockRecheck {
+            lock_root: empty.path(),
+            root: empty.path(),
+            manager: "npm",
+            locks: &["package-lock.json"],
+            clean_env: true,
+            checked: &[],
+            checked_incomplete: false,
+        })
+        .expect_err("oversized lockfile must fail inventory_in");
+        assert!(recheck_err.to_string().contains("dependency review limit"));
     }
 
     struct CleanSource;
