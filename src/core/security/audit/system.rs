@@ -42,9 +42,9 @@ pub(super) fn create_audit_directory(path: &Path) -> io::Result<()> {
 
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {
-            if let Some(parent) = path.parent() {
-                File::open(parent)?.sync_all()?;
-            }
+            path.parent()
+                .into_iter()
+                .try_for_each(|parent| File::open(parent)?.sync_all())?;
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),

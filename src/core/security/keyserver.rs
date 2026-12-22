@@ -480,11 +480,15 @@ fn ensure_gnupg_home(gnupg_home: &Path) -> Result<(), KeyserverError> {
     }
 }
 
-fn finish_staged_certificate_flush(result: io::Result<()>) -> Result<(), KeyserverError> {
-    result.map_err(|source| KeyserverError::GnuPgLaunch {
+fn staging_cert_error(source: io::Error) -> KeyserverError {
+    KeyserverError::GnuPgLaunch {
         operation: "staging a certificate",
         source,
-    })
+    }
+}
+
+fn finish_staged_certificate_flush(result: io::Result<()>) -> Result<(), KeyserverError> {
+    result.map_err(staging_cert_error)
 }
 
 /// Import a verified certificate through GnuPG so it updates `pubring.kbx`
@@ -511,13 +515,9 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
-    let mut certificate =
-        builder
-            .tempfile_in(gnupg_home)
-            .map_err(|source| KeyserverError::GnuPgLaunch {
-                operation: "staging a certificate",
-                source,
-            })?;
+    let mut certificate = builder
+        .tempfile_in(gnupg_home)
+        .map_err(staging_cert_error)?;
     cert.serialize(&mut certificate)
         .map_err(|source| KeyserverError::Serialize {
             source: SequoiaSource(source),
@@ -1142,6 +1142,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"x").expect("write blocker");
+        assert!(matches!(
+            staging_cert_error(io::Error::other("io")),
+            KeyserverError::GnuPgLaunch { .. }
+        ));
         assert!(import_key_into_gnupg(&public_cert, &blocker).is_err());
     }
 }

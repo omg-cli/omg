@@ -133,12 +133,18 @@ mod tests {
         Ok(())
     }
 
+    async fn await_cancel_signal(receiver: tokio::sync::oneshot::Receiver<()>) {
+        let _ = receiver.await;
+    }
+
     #[tokio::test]
     async fn dropping_loop_cancels_task() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let _ = done_tx.send(());
+        await_cancel_signal(done_rx).await;
+
         let (mut sender, receiver) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let _ = receiver.await;
-        });
+        let task = tokio::spawn(await_cancel_signal(receiver));
         tokio::task::yield_now().await;
         drop(SudoLoop { handle: Some(task) });
         timeout(Duration::from_secs(1), sender.closed())

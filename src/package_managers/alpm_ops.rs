@@ -6708,13 +6708,24 @@ mod tests {
         Ok(())
     }
 
+    fn run_unless_delegated(
+        delegated: bool,
+        body: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !delegated {
+            body()?;
+        }
+        Ok(())
+    }
+
     #[test]
     #[serial_test::serial]
     fn daemon_rust_catalog_enforces_native_database_signature_policy() -> anyhow::Result<()> {
         const NAME: &str = "package_managers::alpm_ops::tests::daemon_rust_catalog_enforces_native_database_signature_policy";
-        if !crate::config::Settings::rerun_test_unprivileged(NAME)
-            && !crate::core::testing::run_isolated_test(NAME)
-        {
+        run_unless_delegated(true, || Ok(()))?;
+        let delegated = crate::config::Settings::rerun_test_unprivileged(NAME)
+            || crate::core::testing::run_isolated_test(NAME);
+        run_unless_delegated(delegated, || {
             let fixture = RepositoryFixture::new()?;
             fixture.write_sync("core", &[("omg-sig-fixture", "1.0-1", "")])?;
             let root_dir = fixture.directory.path().join("root");
@@ -6799,8 +6810,8 @@ mod tests {
                 },
             )
             .expect("daemon rust catalog test");
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     #[test]
@@ -7146,12 +7157,19 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(super::AlpmQuestionRefusals::default()));
         let _task = super::setup_alpm_callbacks(&alpm, &refusals);
 
-        // Sysupgrade with an installed IgnorePkg triggers Question::InstallIgnorepkg.
+        // Explicitly adding an IgnorePkg triggers Question::InstallIgnorepkg.
+        let ignored_pkg = alpm
+            .syncdbs()
+            .iter()
+            .next()
+            .expect("core syncdb")
+            .pkg("ignored-pkg")
+            .expect("ignored-pkg in core");
         alpm.trans_init(alpm::TransFlag::empty())
-            .expect("init sysupgrade");
-        alpm.sync_sysupgrade(false)
-            .expect("sysupgrade auto-answers IgnorePkg");
-        alpm.trans_release().expect("release sysupgrade");
+            .expect("init ignorepkg trans");
+        alpm.trans_add_pkg(ignored_pkg)
+            .expect("trans_add_pkg auto-answers IgnorePkg");
+        alpm.trans_release().expect("release ignorepkg trans");
 
         // Virtual provider ambiguity triggers Question::SelectProvider during resolvedeps.
         let guard = super::prepare_alpm_transaction(
@@ -7179,16 +7197,25 @@ mod tests {
                 )],
             )
             .expect("write sync with corrupt pkg");
-        let mut alpm2 = fixture.open();
         let cache_dir = fixture.directory.path().join("cache");
         std::fs::create_dir_all(&cache_dir).expect("cache dir");
         std::fs::write(cache_dir.join("corrupt-pkg-1-1-any.pkg.tar.zst"), b"x")
             .expect("write 1-byte corrupt cached archive");
+        let corrupt_config = crate::core::pacman_conf::PacmanConfig::parse_str(&format!(
+            "[options]\nSigLevel = Never\nCacheDir = {}\n[core]\nServer = https://example.invalid/$repo/$arch\n",
+            cache_dir.display()
+        ))
+        .expect("parse corrupt config");
+        let mut alpm2 = fixture.open();
         alpm2
             .set_cachedirs(std::iter::once(cache_dir.to_str().expect("utf8 cache dir")))
             .expect("set cachedirs");
-        super::configure_package_filters(&mut alpm2, &config).expect("configure filters");
-        super::register_configured_syncdbs(&alpm2, &config).expect("register syncdbs");
+        super::configure_package_filters(&mut alpm2, &corrupt_config).expect("configure filters");
+        super::register_configured_syncdbs(&alpm2, &corrupt_config).expect("register syncdbs");
+        for db in alpm2.syncdbs_mut() {
+            db.add_server(format!("file://{}", cache_dir.display()))
+                .expect("add local cache server");
+        }
         let refusals2 =
             std::sync::Arc::new(std::sync::Mutex::new(super::AlpmQuestionRefusals::default()));
         let _task2 = super::setup_alpm_callbacks(&alpm2, &refusals2);
@@ -7197,14 +7224,18 @@ mod tests {
             &mut alpm2,
             vec!["corrupt-pkg".to_owned()],
             TransactionKind::Install,
-            &config,
+            &corrupt_config,
         )
         .expect("prepare corrupt-pkg");
         corrupt_guard
             .0
             .trans_prepare()
             .expect("trans_prepare corrupt-pkg");
-        assert!(corrupt_guard.0.trans_commit().is_err());
+        let commit_err = corrupt_guard
+            .0
+            .trans_commit()
+            .expect_err("corrupt cached archive must fail commit integrity check");
+        assert_eq!(commit_err.error(), alpm::Error::PkgInvalidChecksum);
         assert!(super::question_refusal_error(&refusals).is_none());
     }
 }

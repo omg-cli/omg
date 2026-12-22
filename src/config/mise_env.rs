@@ -1511,6 +1511,8 @@ mod coverage_tests {
         let present = load_mise_env_chain_with_sources(dir.path(), &base, Strictness::Strict, true)
             .expect("present required succeeds");
         assert!(present.redacted.contains("SECRET_TOKEN"));
+        validate_reviewed_env_pairs(true, &[], Path::new(".env"))
+            .expect("allow_sources skips dangerous key check");
     }
 
     #[cfg(unix)]

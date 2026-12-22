@@ -334,15 +334,16 @@ fn review_with_source(
             "Workspace manifest changed during review"
         );
     }
-    recheck_lock_inventory(
+    let recheck = LockRecheck {
         lock_root,
         root,
         manager,
         locks,
         clean_env,
-        &checked,
+        checked: &checked,
         checked_incomplete,
-    )?;
+    };
+    recheck_lock_inventory(&recheck)?;
     Ok(Some(ReviewedProject {
         manager,
         locks,
@@ -351,20 +352,28 @@ fn review_with_source(
     }))
 }
 
-fn recheck_lock_inventory(
-    lock_root: &Path,
-    root: &Path,
-    manager: &str,
-    locks: &[&str],
+struct LockRecheck<'a> {
+    lock_root: &'a Path,
+    root: &'a Path,
+    manager: &'a str,
+    locks: &'a [&'a str],
     clean_env: bool,
-    checked: &[SecurityPackage],
+    checked: &'a [SecurityPackage],
     checked_incomplete: bool,
-) -> Result<()> {
-    if let Some(bytes) = project_lock::metadata(lock_root, locks)? {
-        let (rechecked_inventory, rechecked_unknown) =
-            project_lock::inventory_in(lock_root, root, manager, &bytes, clean_env)?;
+}
+
+fn recheck_lock_inventory(recheck: &LockRecheck<'_>) -> Result<()> {
+    if let Some(bytes) = project_lock::metadata(recheck.lock_root, recheck.locks)? {
+        let (rechecked_inventory, rechecked_unknown) = project_lock::inventory_in(
+            recheck.lock_root,
+            recheck.root,
+            recheck.manager,
+            &bytes,
+            recheck.clean_env,
+        )?;
         ensure!(
-            rechecked_inventory == checked && (!rechecked_unknown || checked_incomplete),
+            rechecked_inventory == recheck.checked
+                && (!rechecked_unknown || recheck.checked_incomplete),
             "Project registry configuration changed during review"
         );
     }
@@ -509,15 +518,15 @@ mod tests {
         assert!(!is_manager_operation("yarn", &s(&["workspaces", "list"])));
 
         let empty = tempfile::tempdir().expect("empty dir");
-        recheck_lock_inventory(
-            empty.path(),
-            empty.path(),
-            "npm",
-            &["package-lock.json"],
-            true,
-            &[],
-            false,
-        )
+        recheck_lock_inventory(&LockRecheck {
+            lock_root: empty.path(),
+            root: empty.path(),
+            manager: "npm",
+            locks: &["package-lock.json"],
+            clean_env: true,
+            checked: &[],
+            checked_incomplete: false,
+        })
         .expect("absent lockfile recheck succeeds");
     }
 

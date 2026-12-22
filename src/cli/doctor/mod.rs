@@ -581,18 +581,15 @@ fn path_status(
         } else {
             cwd.join(entry)
         };
-        let Some(found) = which::which_in_global("omg", Some(directory.as_os_str()))
-            .ok()
-            .and_then(|mut matches| matches.next())
-        else {
-            continue;
-        };
         // `which` decides executability from mode bits alone, so a directory
         // carrying any execute bit can be returned as a match. A directory is
         // not a runnable `omg`; keep searching the remaining PATH entries.
-        if !found.is_file() {
+        let Some(found) = which::which_in_global("omg", Some(directory.as_os_str()))
+            .ok()
+            .and_then(|mut matches| matches.find(|candidate| candidate.is_file()))
+        else {
             continue;
-        }
+        };
         return match same_executable_file(&found, current_exe) {
             Some(true) => PathStatus::Current,
             Some(false) => PathStatus::Shadowed(found),

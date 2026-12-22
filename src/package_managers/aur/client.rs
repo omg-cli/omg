@@ -590,42 +590,37 @@ impl ReviewedSource {
 
         let verify_parent_dirs = |rel_path: &Path| -> Result<()> {
             let mut cursor = directory.to_path_buf();
-            if let Some(parent) = rel_path.parent() {
-                for component in parent.components() {
-                    match component {
-                        std::path::Component::Normal(part) => {
-                            cursor.push(part);
-                            match std::fs::symlink_metadata(&cursor) {
-                                Ok(meta) => {
-                                    anyhow::ensure!(
-                                        meta.file_type().is_dir(),
-                                        "AUR build replaced reviewed parent directory {} with a non-directory entry",
-                                        review_path(&cursor)
-                                    );
-                                }
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                    let res = std::fs::create_dir(&cursor);
-                                    Self::io_context(
-                                        res,
-                                        "recreate reviewed AUR directory",
-                                        &cursor,
-                                    )?;
-                                }
-                                Err(error) => {
-                                    return Self::io_context(
-                                        Err(error),
-                                        "inspect reviewed AUR directory",
-                                        &cursor,
-                                    );
-                                }
+            for component in rel_path.parent().into_iter().flat_map(Path::components) {
+                match component {
+                    std::path::Component::Normal(part) => {
+                        cursor.push(part);
+                        match std::fs::symlink_metadata(&cursor) {
+                            Ok(meta) => {
+                                anyhow::ensure!(
+                                    meta.file_type().is_dir(),
+                                    "AUR build replaced reviewed parent directory {} with a non-directory entry",
+                                    review_path(&cursor)
+                                );
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                let res = std::fs::create_dir(&cursor);
+                                let op = "recreate reviewed AUR directory";
+                                Self::io_context(res, op, &cursor)?;
+                            }
+                            Err(error) => {
+                                return Self::io_context(
+                                    Err(error),
+                                    "inspect reviewed AUR directory",
+                                    &cursor,
+                                );
                             }
                         }
-                        std::path::Component::CurDir => {}
-                        _ => anyhow::bail!(
-                            "Reviewed AUR path {} contains invalid components",
-                            review_path(rel_path)
-                        ),
                     }
+                    std::path::Component::CurDir => {}
+                    _ => anyhow::bail!(
+                        "Reviewed AUR path {} contains invalid components",
+                        review_path(rel_path)
+                    ),
                 }
             }
             Ok(())
@@ -673,11 +668,8 @@ impl ReviewedSource {
                     "Restored AUR input {restored_display} is not a regular file"
                 );
                 let chmod_res = restored.set_permissions(std::fs::Permissions::from_mode(mode));
-                Self::io_context(
-                    chmod_res,
-                    "restore permissions on reviewed AUR input",
-                    rel_path,
-                )?;
+                let op = "restore permissions on reviewed AUR input";
+                Self::io_context(chmod_res, op, rel_path)?;
             }
         }
 
@@ -710,11 +702,8 @@ impl ReviewedSource {
                 }
                 Ok(meta) if meta.file_type().is_file() => {
                     let rm_res = std::fs::remove_file(&target);
-                    Self::io_context(
-                        rm_res,
-                        "replace non-symlink entry at reviewed AUR symlink",
-                        rel_path,
-                    )?;
+                    let op = "replace non-symlink entry at reviewed AUR symlink";
+                    Self::io_context(rm_res, op, rel_path)?;
                 }
                 Ok(_) => {
                     anyhow::bail!(
@@ -3121,13 +3110,11 @@ impl AurClient {
                 Ok(sources) if sources.is_empty() => {}
                 Ok(sources) => {
                     let summary = download_sources(sources, srcdest).await;
-                    if summary.failed > 0 {
-                        tracing::warn!(
-                            "Pre-downloaded {}/{} AUR sources for {display_name}; makepkg will retry the rest",
-                            summary.succeeded,
-                            summary.succeeded + summary.failed
-                        );
-                    }
+                    Self::warn_partial_source_prefetch(
+                        display_name,
+                        summary.succeeded,
+                        summary.failed,
+                    );
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -3155,6 +3142,16 @@ impl AurClient {
             Err(error) => {
                 tracing::warn!("Failed to parse AUR VCS sources for {display_name}: {error}");
             }
+        }
+    }
+
+    fn warn_partial_source_prefetch(display_name: &str, succeeded: usize, failed: usize) {
+        if failed > 0 {
+            tracing::warn!(
+                "Pre-downloaded {}/{total} AUR sources for {display_name}; makepkg will retry the rest",
+                succeeded,
+                total = succeeded + failed
+            );
         }
     }
 
@@ -4282,13 +4279,10 @@ impl AurClient {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(2);
 
         let sudo_owner = Self::resolve_sudo_owner(original_user())?;
-        let mut command = Self::build_git_clone_command(
-            url,
-            &dest,
-            sudo_owner
-                .as_ref()
-                .map(|(user, home)| (user.as_str(), home.as_deref())),
-        )?;
+        let owner_ref = sudo_owner
+            .as_ref()
+            .map(|(user, home)| (user.as_str(), home.as_deref()));
+        let mut command = Self::build_git_clone_command(url, &dest, owner_ref)?;
         let output = super::git_process::run_bounded_git(&mut command, &dest, limits, deadline)
             .await
             .with_context(|| format!("Failed to run bounded git clone for {safe_url}"))?;
@@ -13788,6 +13782,8 @@ mod update_error_tests {
             relations: vec!["demo>=1.0".to_owned()],
         };
         let mut in_flight = AHashSet::new();
+        AurClient::warn_partial_source_prefetch("cov-demo", 0, 1);
+        AurClient::warn_partial_source_prefetch("cov-demo", 1, 0);
         AurClient::install_aur_dependencies_with(
             &archive,
             "parent",

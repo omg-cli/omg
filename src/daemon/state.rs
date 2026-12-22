@@ -786,14 +786,27 @@ impl DaemonState {
     }
 
     async fn heal_rpm_index_if_changed_with(&self, uses_rpm: bool) -> anyhow::Result<()> {
+        self.heal_rpm_index_with_probe(uses_rpm, || self.installed_catalog_needs_heal())
+            .await
+    }
+
+    async fn heal_rpm_index_with_probe<F, Fut>(
+        &self,
+        uses_rpm: bool,
+        mut needs_heal: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
         if !uses_rpm {
             return Ok(());
         }
-        if !self.installed_catalog_needs_heal().await? {
+        if !needs_heal().await? {
             return Ok(());
         }
         let guard = Arc::clone(&self.refresh_lock).lock_owned().await;
-        if !self.installed_catalog_needs_heal().await? {
+        if !needs_heal().await? {
             return Ok(());
         }
         self.rebuild_production_index(guard).await?;
@@ -1282,6 +1295,15 @@ mod tests {
             .heal_rpm_index_if_changed_with(true)
             .await
             .expect("unchanged rpm catalog returns early");
+        let mut probe_calls = 0usize;
+        state
+            .heal_rpm_index_with_probe(true, || {
+                probe_calls += 1;
+                let changed = probe_calls == 1;
+                async move { Ok(changed) }
+            })
+            .await
+            .expect("double-checked rpm heal returns early under lock");
 
         let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
         assert!(
@@ -1290,6 +1312,19 @@ mod tests {
                     Some(SystemBackendAccess::Isolated),
                     guard,
                     Err(anyhow::anyhow!("simulated observation mismatch")),
+                )
+                .await
+                .is_err()
+        );
+        let guard2 = Arc::clone(&state.refresh_lock).lock_owned().await;
+        assert!(
+            state
+                .finalize_staged_backends(
+                    None,
+                    guard2,
+                    Err(anyhow::anyhow!(
+                        "simulated observation mismatch without staged"
+                    )),
                 )
                 .await
                 .is_err()

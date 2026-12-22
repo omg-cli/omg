@@ -294,6 +294,22 @@ fn execute_process(
     )
 }
 
+fn ensure_js_manager_available(
+    name: &str,
+    has_managed_node: bool,
+    current_path: Option<&str>,
+) -> Result<()> {
+    if !has_managed_node {
+        let has_corepack = resolve_program_from_path(OsStr::new("corepack"), current_path).is_ok();
+        if !has_corepack {
+            anyhow::bail!(
+                "{name} is missing and corepack is unavailable. Install {name} or enable corepack."
+            );
+        }
+    }
+    Ok(())
+}
+
 fn maybe_install_rust_toolchain(
     rust_manager: &RustManager,
     request: &crate::runtimes::rust::RustToolchainRequest,
@@ -373,16 +389,7 @@ fn execute_process_in(
             let has_managed_node = crate::runtimes::NodeManager::new()
                 .list_installed()
                 .is_ok_and(|installed| !installed.is_empty());
-            if !has_managed_node {
-                let has_corepack =
-                    resolve_program_from_path(OsStr::new("corepack"), current_path.as_deref())
-                        .is_ok();
-                if !has_corepack {
-                    anyhow::bail!(
-                        "{name} is missing and corepack is unavailable. Install {name} or enable corepack."
-                    );
-                }
-            }
+            ensure_js_manager_available(name, has_managed_node, current_path.as_deref())?;
         }
     }
     // Resolve all required runtimes. Sequential processing is required because
@@ -798,6 +805,10 @@ mod coverage_tests {
                 project_install::review,
             )
             .expect("reviewed project manager short-circuit returns Ok");
+
+            ensure_js_manager_available("yarn", true, None)
+                .expect("managed node satisfies yarn availability");
+            assert!(ensure_js_manager_available("yarn", false, Some("")).is_err());
 
             // Cover ReviewedProject::report_changes deterministically without network or TTY.
             let mut direct_cmd = Command::new("/bin/sh");

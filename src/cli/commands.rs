@@ -724,12 +724,13 @@ pub fn daemon(foreground: bool) -> Result<()> {
 
 #[cfg(unix)]
 fn daemon_at(socket_path: &std::path::Path, foreground: bool) -> Result<()> {
+    let socket_path = socket_path.to_path_buf();
     if let Ok(mut client) = crate::core::client::SyncDaemonClient::acquire_at(
-        socket_path,
+        &socket_path,
         std::time::Duration::from_secs(5),
     ) && client.ping().is_ok()
     {
-        println!("{}", format_daemon_already_running(socket_path));
+        println!("{}", format_daemon_already_running(&socket_path));
         return Ok(());
     }
 
@@ -771,7 +772,7 @@ fn daemon_at(socket_path: &std::path::Path, foreground: bool) -> Result<()> {
         // the process exits right after, so no other task is starved.
         let ready = if spawn.is_ok() {
             crate::core::client::wait_for_daemon_ready(
-                socket_path,
+                &socket_path,
                 30,
                 std::time::Duration::from_millis(100),
             )
@@ -2704,6 +2705,9 @@ mod tests {
                 daemon_at(&sock_path, false).expect("daemon reports already running");
             },
         );
+        temp_env::with_var("OMG_DISABLE_DAEMON", Some("1"), || {
+            let _ = daemon(false);
+        });
         server.join().expect("server thread");
     }
 }

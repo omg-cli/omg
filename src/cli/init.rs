@@ -232,7 +232,13 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
         println!();
     }
 
-    state.daemon_startup = choose_daemon_startup(&mut stdout, skip_daemon, select_daemon_startup)?;
+    if !skip_daemon {
+        state.daemon_startup = effective_daemon_startup(
+            select_daemon_startup(&mut stdout)?,
+            crate::core::client::DaemonClient::daemon_disabled(),
+        );
+        println!();
+    }
 
     state.telemetry_enabled = select_telemetry_consent(&mut stdout)?;
     println!();
@@ -672,24 +678,6 @@ fn report_build_settings_save_result(
     Ok(())
 }
 
-fn choose_daemon_startup(
-    stdout: &mut io::Stdout,
-    skip_daemon: bool,
-    select: impl FnOnce(&mut io::Stdout) -> Result<DaemonStartup>,
-) -> Result<DaemonStartup> {
-    if skip_daemon {
-        Ok(initial_daemon_startup(true, DaemonStartup::Manual, false))
-    } else {
-        let chosen = select(stdout)?;
-        println!();
-        Ok(initial_daemon_startup(
-            false,
-            chosen,
-            crate::core::client::DaemonClient::daemon_disabled(),
-        ))
-    }
-}
-
 fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> Result<()> {
     apply_build_config_with(
         stdout,
@@ -1078,18 +1066,6 @@ fn report_env_capture_result(
     Ok(())
 }
 
-fn initial_daemon_startup(
-    skip_daemon: bool,
-    chosen: DaemonStartup,
-    daemon_disabled: bool,
-) -> DaemonStartup {
-    if skip_daemon {
-        DaemonStartup::Manual
-    } else {
-        effective_daemon_startup(chosen, daemon_disabled)
-    }
-}
-
 fn print_completion(stdout: &mut io::Stdout, state: &WizardState) -> Result<()> {
     println!();
     execute!(
@@ -1458,15 +1434,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn init_helpers_cover_daemon_skip_build_profile_save_and_env_capture() {
-        assert_eq!(
-            initial_daemon_startup(true, DaemonStartup::OnShellInit, false),
-            DaemonStartup::Manual
-        );
-        assert_eq!(
-            initial_daemon_startup(false, DaemonStartup::Manual, false),
-            DaemonStartup::Manual
-        );
-
         let mut stdout = io::stdout();
         configure_daemon_startup(&mut stdout, DaemonStartup::Manual)
             .await
@@ -1511,14 +1478,6 @@ mod tests {
             .expect("skipped capture");
 
         let mut stdout2 = io::stdout();
-        let select_manual = |_: &mut io::Stdout| Ok(DaemonStartup::Manual);
-        let skipped =
-            choose_daemon_startup(&mut stdout2, true, select_manual).expect("skip daemon");
-        assert_eq!(skipped, DaemonStartup::Manual);
-        let chosen =
-            choose_daemon_startup(&mut stdout2, false, select_manual).expect("manual daemon");
-        assert_eq!(chosen, DaemonStartup::Manual);
-
         let mut out_buf = Vec::new();
         let load_default = || Ok(Settings::default());
         let save_noop = |_: &Settings| Ok(());

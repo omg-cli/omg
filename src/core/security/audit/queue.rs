@@ -188,7 +188,14 @@ pub(super) fn record_global(
     resource: &str,
     description: &str,
 ) {
-    record_into_global(&AUDIT_LOGGER, event, severity, resource, description);
+    record_into_global(
+        &AUDIT_LOGGER,
+        event,
+        severity,
+        resource,
+        description,
+        mark_audit_incomplete,
+    );
 }
 
 fn record_into_global(
@@ -197,11 +204,10 @@ fn record_into_global(
     severity: AuditSeverity,
     resource: &str,
     description: &str,
+    on_poison: fn(),
 ) {
     let safe_resource = tracing_safe_audit_text(&bounded_audit_field(resource));
-    let Some(mut guard) =
-        lock_or_handle_poison(mutex, event, &safe_resource, mark_audit_incomplete)
-    else {
+    let Some(mut guard) = lock_or_handle_poison(mutex, event, &safe_resource, on_poison) else {
         return;
     };
     let logger = if let Some(logger) = guard.as_mut() {
@@ -464,6 +470,7 @@ mod queue_coverage_tests {
             AuditSeverity::Warning,
             "res",
             "poisoned logger drop",
+            || {},
         );
         let mut drain_marked = false;
         let drain_err = finish_drain_join(Err(io::Error::other("join")), || drain_marked = true);

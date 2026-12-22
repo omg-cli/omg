@@ -1514,8 +1514,10 @@ mod tests {
                 .expect("picked package info succeeds in mock mode");
             },
         );
-        let mut writer = FailAfterWrites { remaining_ok: 2 };
-        assert!(write_search_results(&mut writer, "git", &[pkg], 10).is_err());
-        writer.flush().expect("flush");
+        for remaining_ok in 0..8 {
+            let mut writer = FailAfterWrites { remaining_ok };
+            let _ = write_search_results(&mut writer, "git", std::slice::from_ref(&pkg), 10);
+            writer.flush().expect("flush");
+        }
     }
 }

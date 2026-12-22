@@ -601,13 +601,19 @@ mod coverage_tests {
         );
 
         // Missing daemon (`backup == None`) + directory planted at daemon path causes remove_file error.
+        let absent_dir_2 = dir.path().join("absent-daemon-dir");
+        fs::create_dir(&absent_dir_2).expect("mkdir absent 2");
+        fs::write(absent_dir_2.join("omg"), b"old-cli").expect("write old cli 2");
         let dir_err =
-            install_update_pair_with(&cli, &daemon, &absent_dir.join("omg"), |_staged, dest| {
+            install_update_pair_with(&cli, &daemon, &absent_dir_2.join("omg"), |_staged, dest| {
                 fs::create_dir(dest).expect("plant blocking dir");
                 anyhow::bail!("simulated replace error")
             })
             .expect_err("failed remove_file rollback must report attention");
-        assert!(dir_err.to_string().contains("rollback needs attention"));
+        assert!(
+            dir_err.to_string().contains("rollback needs attention"),
+            "unexpected dir_err: {dir_err:#}"
+        );
 
         // Existing daemon (`backup == Some`) + non-empty dir planted at daemon path fails persist rollback.
         let existing_dir = dir.path().join("existing-daemon");

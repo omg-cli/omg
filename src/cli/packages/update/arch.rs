@@ -437,13 +437,26 @@ where
     }
 }
 
+fn finish_update_history_op(
+    history: &crate::core::history::HistoryManager,
+    changes: Vec<PackageChange>,
+    result: Result<()>,
+) -> Result<()> {
+    history.finish_operation(
+        crate::core::history::TransactionType::Update,
+        changes,
+        result,
+    )
+}
+
 fn finalize_aur_build_outputs(
     aur_updates: &mut Vec<PackageChange>,
     installed: Vec<PackageChange>,
     installed_count: usize,
     failures: &[(&str, &anyhow::Error)],
     skipped_outputs: &[String],
-    record: &impl Fn(Vec<PackageChange>, Result<()>) -> Result<()>,
+    history: &crate::core::history::HistoryManager,
+    record: fn(&crate::core::history::HistoryManager, Vec<PackageChange>, Result<()>) -> Result<()>,
 ) -> Result<()> {
     let failed_count = failures.len() + skipped_outputs.len();
     for (package_base, error) in failures {
@@ -468,7 +481,7 @@ fn finalize_aur_build_outputs(
         // Keep installed split-package outputs available for rollback
         // even when a different base fails in the same build wave.
         if !installed.is_empty() {
-            record(installed, Ok(())).with_context(|| {
+            record(history, installed, Ok(())).with_context(|| {
                 format!(
                     "{failed_count} update failures and an error recording installed AUR packages"
                 )
@@ -500,13 +513,6 @@ async fn execute_aur_update_wave(
     if aur_updates.is_empty() {
         return Ok(());
     }
-    let record = |changes, result| {
-        history.finish_operation(
-            crate::core::history::TransactionType::Update,
-            changes,
-            result,
-        )
-    };
     let operation_result: Result<()> = async {
         use crate::package_managers::aur::{BuildJob, ParallelBuilder};
         use std::sync::Arc;
@@ -551,7 +557,8 @@ async fn execute_aur_update_wave(
             *installed_count,
             &failures,
             build_summary.skipped_outputs(),
-            &record,
+            history,
+            finish_update_history_op,
         )
     }
     .await;
@@ -1000,8 +1007,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("mock update fixture");
         let root = dir.path().join("root");
         let db = dir.path().join("db");
+        let pacman_conf = dir.path().join("pacman.conf");
         std::fs::create_dir_all(&root).expect("root");
-        std::fs::create_dir_all(&db).expect("db");
+        std::fs::create_dir_all(db.join("local")).expect("local db");
+        std::fs::create_dir_all(db.join("sync")).expect("sync db");
+        std::fs::write(&pacman_conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
         let _restore = RestoreAlpm;
         crate::core::paths::set_test_overrides(Some(root), Some(db));
 
@@ -1016,6 +1026,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("mock update runtime");
+        let confirm_true = |_: bool, _: bool| std::future::ready(Ok(true));
         temp_env::with_vars(
             [
                 ("OMG_TEST_MODE", Some("1")),
@@ -1023,6 +1034,10 @@ mod tests {
                 ("OMG_DISABLE_DAEMON", Some("1")),
                 ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
                 ("OMG_DATA_DIR", Some(dir.path().to_str().expect("data"))),
+                (
+                    "OMG_PACMAN_CONF",
+                    Some(pacman_conf.to_str().expect("pacman conf")),
+                ),
             ],
             || {
                 rt.block_on(async {
@@ -1033,11 +1048,7 @@ mod tests {
                         .await
                         .expect("check-only update");
                     let direct_result = update(false, true, false, true, false).await;
-                    if crate::core::privilege::is_root() {
-                        direct_result.expect("root mock update applies cleanly");
-                    } else {
-                        assert!(direct_result.is_err());
-                    }
+                    assert_eq!(direct_result.is_ok(), crate::core::privilege::is_root());
                     update_omarchy_aur(true, false)
                         .await
                         .expect("omarchy aur-only mock update");
@@ -1080,7 +1091,7 @@ mod tests {
                         Some(AurCheck::Failed(anyhow::anyhow!(
                             "aur check transient failure"
                         ))),
-                        |_, _| std::future::ready(Ok(true)),
+                        confirm_true,
                     )
                     .await
                     .expect("official wave succeeds with aur warning");
@@ -1097,7 +1108,7 @@ mod tests {
                             },
                             true,
                             Some(AurCheck::Failed(anyhow::anyhow!("aur only failure"))),
-                            |_, _| std::future::ready(Ok(true)),
+                            confirm_true,
                         )
                         .await
                         .is_err()
@@ -1152,10 +1163,13 @@ mod tests {
             ],
             || {
                 rt.block_on(async {
-                    let record_ok = |_: Vec<PackageChange>, _: Result<()>| Ok(());
-                    let record_err = |_: Vec<PackageChange>, _: Result<()>| {
+                    fn record_err(
+                        _: &crate::core::history::HistoryManager,
+                        _: Vec<PackageChange>,
+                        _: Result<()>,
+                    ) -> Result<()> {
                         anyhow::bail!("history write failed")
-                    };
+                    }
 
                     print_no_updates_notice(0, false, false);
                     print_no_updates_notice(1, true, true);
@@ -1191,21 +1205,30 @@ mod tests {
                         .is_err()
                     );
 
+                    let hist_dir = tempfile::tempdir().expect("history tempdir");
+                    let history = crate::core::history::HistoryManager::new_in(
+                        hist_dir.path().join("history.json"),
+                    )
+                    .expect("history manager");
+
                     let mut aur_ok = history_changes(vec![update_info("paru", "AUR")]);
                     let installed_ok = aur_ok.clone();
-                    finalize_aur_build_outputs(&mut aur_ok, installed_ok, 1, &[], &[], &record_ok)
-                        .expect("clean aur build wave");
+                    finalize_aur_build_outputs(
+                        &mut aur_ok,
+                        installed_ok,
+                        1,
+                        &[],
+                        &[],
+                        &history,
+                        finish_update_history_op,
+                    )
+                    .expect("clean aur build wave");
 
                     let mut aur_partial = history_changes(vec![update_info("paru", "AUR")]);
                     let installed_partial = aur_partial.clone();
                     let build_err = anyhow::anyhow!("makepkg failed");
                     let skipped = vec!["paru-dep".to_owned()];
 
-                    let hist_dir = tempfile::tempdir().expect("history tempdir");
-                    let history = crate::core::history::HistoryManager::new_in(
-                        hist_dir.path().join("history.json"),
-                    )
-                    .expect("history manager");
                     run_sysupgrade_with(
                         &history,
                         std::future::ready(Ok(vec![update_info("linux", "core")])),
@@ -1230,7 +1253,8 @@ mod tests {
                             0,
                             &[("broken-aur", &build_err)],
                             &skipped,
-                            &record_ok,
+                            &history,
+                            finish_update_history_op,
                         )
                         .is_err()
                     );
@@ -1241,7 +1265,8 @@ mod tests {
                             1,
                             &[("broken-aur", &build_err)],
                             &skipped,
-                            &record_ok,
+                            &history,
+                            finish_update_history_op,
                         )
                         .is_err()
                     );
@@ -1252,7 +1277,8 @@ mod tests {
                             1,
                             &[("broken-aur", &build_err)],
                             &skipped,
-                            &record_err,
+                            &history,
+                            record_err,
                         )
                         .is_err()
                     );

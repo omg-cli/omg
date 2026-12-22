@@ -3586,6 +3586,10 @@ mod tests {
                 .expect("colored audit export");
                 scan_secrets(Some(empty_scan_dir.to_string_lossy().into_owned()), &ctx)
                     .expect("colored secret scan");
+                assert_eq!(
+                    installed_license_assessment(""),
+                    (LicenseCategory::Unknown, true)
+                );
                 let _ = scan_licenses("table", None, None, true, &ctx);
                 assert!(
                     futures::executor::block_on(check_slsa(
