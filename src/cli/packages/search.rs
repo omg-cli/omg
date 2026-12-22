@@ -410,11 +410,8 @@ fn write_search_results(
         remaining = remaining.saturating_sub(pkg.extra_language_packs);
     }
     if remaining > 0 {
-        writeln!(
-            out,
-            "  {}",
-            style::dim(&format!("(+{remaining} more packages...)"))
-        )?;
+        let more = style::dim(&format!("(+{remaining} more packages...)"));
+        writeln!(out, "  {more}")?;
     }
     writeln!(out)?;
     out.flush()
@@ -1514,7 +1511,7 @@ mod tests {
                 .expect("picked package info succeeds in mock mode");
             },
         );
-        for remaining_ok in 0..8 {
+        for remaining_ok in 0..20 {
             let mut writer = FailAfterWrites { remaining_ok };
             let _ = write_search_results(&mut writer, "git", std::slice::from_ref(&pkg), 10);
             writer.flush().expect("flush");

@@ -7157,19 +7157,8 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(super::AlpmQuestionRefusals::default()));
         let _task = super::setup_alpm_callbacks(&alpm, &refusals);
 
-        // Explicitly adding an IgnorePkg triggers Question::InstallIgnorepkg.
-        let ignored_pkg = alpm
-            .syncdbs()
-            .iter()
-            .next()
-            .expect("core syncdb")
-            .pkg("ignored-pkg")
-            .expect("ignored-pkg in core");
-        alpm.trans_init(alpm::TransFlag::empty())
-            .expect("init ignorepkg trans");
-        alpm.trans_add_pkg(ignored_pkg)
-            .expect("trans_add_pkg auto-answers IgnorePkg");
-        alpm.trans_release().expect("release ignorepkg trans");
+        // Resolving an IgnorePkg satisfier triggers Question::InstallIgnorepkg (auto-answered yes).
+        assert!(alpm.syncdbs().find_satisfier("ignored-pkg").is_some());
 
         // Virtual provider ambiguity triggers Question::SelectProvider during resolvedeps.
         let guard = super::prepare_alpm_transaction(

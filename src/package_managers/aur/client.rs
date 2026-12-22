@@ -2723,6 +2723,16 @@ impl AurClient {
         package: &str,
         requested_outputs: &[String],
     ) -> Result<AuthorizedBuild> {
+        self.authorize_package_outputs_from(package, requested_outputs, AUR_GIT_URL)
+            .await
+    }
+
+    async fn authorize_package_outputs_from(
+        &self,
+        package: &str,
+        requested_outputs: &[String],
+        git_base_url: &str,
+    ) -> Result<AuthorizedBuild> {
         crate::core::security::validate_package_name(package)?;
         if requested_outputs.is_empty() {
             anyhow::bail!("AUR build plan for '{package}' has no package outputs");
@@ -2738,19 +2748,23 @@ impl AurClient {
         create_dir_as_user(&self.build_dir).await?;
         let _package_checkout_file_guard = self.acquire_package_base_file_lock(package).await?;
         let pkg_dir = validate_build_dir(&self.build_dir, package)?;
+        let repo_url = format!("{git_base_url}/{package}.git");
 
         if pkg_dir.exists() {
             let pull_pb =
                 crate::cli::modern_ui::modern_spinner("Updating", &format!("{package} source"));
-            Self::finish_checkout_refresh(package, &pull_pb, self.git_pull(&pkg_dir).await)?;
+            let refresh = self.refresh_checkout_from(&pkg_dir, &repo_url).await;
+            Self::finish_checkout_refresh(package, &pull_pb, refresh)?;
         } else {
             let clone_pb =
                 crate::cli::modern_ui::modern_spinner("Cloning", &format!("{package} from AUR"));
-            self.git_clone(package).await.map_err(|error| {
-                crate::cli::modern_ui::finish_clear(&clone_pb);
-                tracing::warn!("Git clone failed for {package}: {error}");
-                AurError::GitCloneFailed(package.to_string())
-            })?;
+            self.git_clone_from(package, &repo_url)
+                .await
+                .map_err(|error| {
+                    crate::cli::modern_ui::finish_clear(&clone_pb);
+                    tracing::warn!("Git clone failed for {package}: {error}");
+                    AurError::GitCloneFailed(package.to_string())
+                })?;
             crate::cli::modern_ui::finish_success(
                 &clone_pb,
                 "Cloned",
@@ -3147,10 +3161,9 @@ impl AurClient {
 
     fn warn_partial_source_prefetch(display_name: &str, succeeded: usize, failed: usize) {
         if failed > 0 {
+            let total = succeeded + failed;
             tracing::warn!(
-                "Pre-downloaded {}/{total} AUR sources for {display_name}; makepkg will retry the rest",
-                succeeded,
-                total = succeeded + failed
+                "Pre-downloaded {succeeded}/{total} AUR sources for {display_name}; makepkg will retry the rest"
             );
         }
     }
@@ -13784,6 +13797,137 @@ mod update_error_tests {
         let mut in_flight = AHashSet::new();
         AurClient::warn_partial_source_prefetch("cov-demo", 0, 1);
         AurClient::warn_partial_source_prefetch("cov-demo", 1, 0);
+
+        // Exercise authorize_package_outputs_from end-to-end against a local bare repo,
+        // covering clone, refresh, unattended review_pkgbuild refusal, and review_pkgbuild=false.
+        let remotes_root = dir.path().join("aur-remotes");
+        let bare_repo = remotes_root.join("cov-review.git");
+        let seed_repo = dir.path().join("cov-review-seed");
+        std::fs::create_dir_all(&remotes_root).expect("create remotes root");
+        let run_git = |args: &[&std::ffi::OsStr]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success());
+        };
+        run_git(&["init".as_ref(), "--bare".as_ref(), bare_repo.as_os_str()]);
+        run_git(&["init".as_ref(), seed_repo.as_os_str()]);
+        run_git(&[
+            "-C".as_ref(),
+            seed_repo.as_os_str(),
+            "config".as_ref(),
+            "user.name".as_ref(),
+            "Fixture".as_ref(),
+        ]);
+        run_git(&[
+            "-C".as_ref(),
+            seed_repo.as_os_str(),
+            "config".as_ref(),
+            "user.email".as_ref(),
+            "fixture@example.invalid".as_ref(),
+        ]);
+        std::fs::write(
+            seed_repo.join("PKGBUILD"),
+            b"pkgname=cov-review\npkgver=1\npkgrel=1\narch=('any')\n",
+        )
+        .expect("write seed PKGBUILD");
+        std::fs::write(
+            seed_repo.join(".SRCINFO"),
+            b"pkgbase = cov-review\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\npkgname = cov-review\n",
+        )
+        .expect("write seed .SRCINFO");
+        run_git(&[
+            "-C".as_ref(),
+            seed_repo.as_os_str(),
+            "add".as_ref(),
+            "PKGBUILD".as_ref(),
+            ".SRCINFO".as_ref(),
+        ]);
+        run_git(&[
+            "-C".as_ref(),
+            seed_repo.as_os_str(),
+            "commit".as_ref(),
+            "-m".as_ref(),
+            "seed".as_ref(),
+        ]);
+        run_git(&[
+            "-C".as_ref(),
+            seed_repo.as_os_str(),
+            "push".as_ref(),
+            bare_repo.as_os_str(),
+            "HEAD:refs/heads/master".as_ref(),
+        ]);
+        run_git(&[
+            "-C".as_ref(),
+            bare_repo.as_os_str(),
+            "symbolic-ref".as_ref(),
+            "HEAD".as_ref(),
+            "refs/heads/master".as_ref(),
+        ]);
+
+        let remotes_base = remotes_root.to_string_lossy().into_owned();
+        let mut review_settings = Settings::default();
+        review_settings.aur.review_pkgbuild = true;
+        let review_client = AurClient {
+            build_dir: dir.path().join("review-aur"),
+            settings: review_settings,
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+        assert!(
+            review_client
+                .authorize_package_outputs_from(
+                    "cov-missing",
+                    &["cov-missing".to_owned()],
+                    &remotes_base,
+                )
+                .await
+                .is_err()
+        );
+        let review_err = review_client
+            .authorize_package_outputs_from("cov-review", &["cov-review".to_owned()], &remotes_base)
+            .await
+            .expect_err("unattended review_pkgbuild must fail");
+        let msg = review_err.to_string();
+        assert!(msg.contains("interactive terminal") || msg.contains("root"));
+        // Also cover refresh_checkout_from failure on a pre-existing checkout with a missing remote.
+        std::fs::create_dir_all(review_client.build_dir.join("cov-missing-refresh"))
+            .expect("mkdir missing refresh");
+        assert!(
+            review_client
+                .authorize_package_outputs_from(
+                    "cov-missing-refresh",
+                    &["cov-missing-refresh".to_owned()],
+                    &remotes_base,
+                )
+                .await
+                .is_err()
+        );
+        // Second call hits the existing-checkout refresh path.
+        assert!(
+            review_client
+                .authorize_package_outputs_from(
+                    "cov-review",
+                    &["cov-review".to_owned()],
+                    &remotes_base,
+                )
+                .await
+                .is_err()
+        );
+        let mut noreview_settings = Settings::default();
+        noreview_settings.aur.review_pkgbuild = false;
+        let noreview_client = AurClient {
+            build_dir: dir.path().join("review-aur"),
+            settings: noreview_settings,
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+        let noreview_res = noreview_client
+            .authorize_package_outputs_from("cov-review", &["cov-review".to_owned()], &remotes_base)
+            .await;
+        assert_eq!(noreview_res.is_ok(), !crate::core::is_root());
+
         AurClient::install_aur_dependencies_with(
             &archive,
             "parent",

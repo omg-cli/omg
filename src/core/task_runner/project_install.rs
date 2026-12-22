@@ -528,6 +528,20 @@ mod tests {
             checked_incomplete: false,
         })
         .expect("absent lockfile recheck succeeds");
+        std::fs::write(empty.path().join("package-lock.json"), b"{not valid json")
+            .expect("write corrupt lockfile");
+        assert!(
+            recheck_lock_inventory(&LockRecheck {
+                lock_root: empty.path(),
+                root: empty.path(),
+                manager: "npm",
+                locks: &["package-lock.json"],
+                clean_env: true,
+                checked: &[],
+                checked_incomplete: false,
+            })
+            .is_err()
+        );
     }
 
     struct CleanSource;
