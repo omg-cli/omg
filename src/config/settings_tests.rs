@@ -548,6 +548,7 @@ fn load_rejects_dangling_config_symlink() {
     temp_env::with_vars(
         [
             ("OMG_CONFIG_DIR", Some(cfg_dir.as_os_str())),
+            ("OMG_NATIVE_TEST_DATA_DIR", Some("1".as_ref())),
             ("XDG_CONFIG_HOME", Some(dir.path().as_os_str())),
         ],
         || {
@@ -562,6 +563,7 @@ fn load_rejects_dangling_config_symlink() {
     temp_env::with_vars(
         [
             ("OMG_CONFIG_DIR", Some(blocked_file.as_os_str())),
+            ("OMG_NATIVE_TEST_DATA_DIR", Some("1".as_ref())),
             ("XDG_CONFIG_HOME", Some(blocked_dir.path().as_os_str())),
         ],
         || {

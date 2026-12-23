@@ -139,15 +139,18 @@ fn get_repo_default_hooks_dir_at(cwd: &Path) -> Result<PathBuf> {
 fn verify_hook_ownership_and_mode(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     let euid = rustix::process::geteuid().as_raw();
+    let egid = rustix::process::getegid().as_raw();
     let uid = metadata.uid();
+    let gid = metadata.gid();
     let mode = metadata.mode();
     anyhow::ensure!(
         uid == euid || uid == 0,
         "Refusing to execute hook not owned by current user or root: {}",
         path.display()
     );
+    let untrusted_group_write = mode & 0o020 != 0 && (uid == 0 || gid != egid);
     anyhow::ensure!(
-        mode & 0o022 == 0,
+        mode & 0o002 == 0 && !untrusted_group_write,
         "Refusing to execute group- or world-writable hook: {}",
         path.display()
     );

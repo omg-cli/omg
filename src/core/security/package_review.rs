@@ -475,6 +475,7 @@ mod tests {
             .env("HOME", root)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("OMG_CONFIG_DIR", root.join("config/omg"))
+            .env("OMG_NATIVE_TEST_DATA_DIR", "1")
             .env("XDG_DATA_HOME", root.join("data"))
             .env("OMG_DATA_DIR", root.join("data/omg"))
             .env_remove("SUDO_USER")

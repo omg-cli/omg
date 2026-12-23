@@ -109,12 +109,16 @@ fn read_utf8_env(var: &str) -> anyhow::Result<Option<String>> {
 
 fn resolve_config_dir_with(
     is_root: bool,
+    root_debug_override: Option<PathBuf>,
     env_config_dir: Option<PathBuf>,
     sudo_user: anyhow::Result<Option<String>>,
     doas_user: anyhow::Result<Option<String>>,
     lookup: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
     if is_root {
+        if let Some(dir) = root_debug_override {
+            return Ok(dir);
+        }
         let sudo = sudo_user?;
         let doas = doas_user?;
         let Some(user) =
@@ -274,6 +278,21 @@ pub fn daemon_data_dir() -> PathBuf {
     })
 }
 
+/// In debug/test builds ONLY, allow isolated root fixtures that explicitly opt
+/// into `OMG_TEST_MODE=1` or `OMG_NATIVE_TEST_DATA_DIR=1` to redirect
+/// `OMG_CONFIG_DIR` inside `/tmp` or `/var/tmp` (mirroring `data_dir()`).
+/// Compiled out of release binaries and NEVER reads `XDG_CONFIG_HOME` or `HOME`.
+fn root_debug_config_override() -> Option<PathBuf> {
+    if !(test_mode() || native_test_data_dir_enabled()) {
+        return None;
+    }
+    let path = std::env::var_os("OMG_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    let in_tmp = path.starts_with("/tmp") || path.starts_with("/var/tmp");
+    (path.is_absolute() && in_tmp).then_some(path)
+}
+
 /// Checked config directory resolution.
 ///
 /// When running as root, never honors `OMG_CONFIG_DIR`, `XDG_CONFIG_HOME`, or
@@ -284,6 +303,7 @@ pub fn daemon_data_dir() -> PathBuf {
 /// from the system account database.
 pub(crate) fn trusted_config_dir() -> anyhow::Result<PathBuf> {
     let is_root = crate::core::is_root();
+    let root_debug_override = is_root.then(root_debug_config_override).flatten();
     let env_config_dir = (!is_root).then(|| env_path("OMG_CONFIG_DIR")).flatten();
     let sudo_user = if is_root {
         read_utf8_env("SUDO_USER")
@@ -295,20 +315,27 @@ pub(crate) fn trusted_config_dir() -> anyhow::Result<PathBuf> {
     } else {
         Ok(None)
     };
-    resolve_config_dir_with(is_root, env_config_dir, sudo_user, doas_user, |user| {
-        #[cfg(unix)]
-        {
-            nix::unistd::User::from_name(user)
-                .ok()
-                .flatten()
-                .map(|entry| entry.dir)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = user;
-            None
-        }
-    })
+    resolve_config_dir_with(
+        is_root,
+        root_debug_override,
+        env_config_dir,
+        sudo_user,
+        doas_user,
+        |user| {
+            #[cfg(unix)]
+            {
+                nix::unistd::User::from_name(user)
+                    .ok()
+                    .flatten()
+                    .map(|entry| entry.dir)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = user;
+                None
+            }
+        },
+    )
 }
 
 /// Config directory (default: `/etc/omg` for root without `SUDO_USER`/`DOAS_USER`,
@@ -1005,6 +1032,19 @@ mod tests {
                 assert_eq!(
                     resolve_config_dir_with(
                         true,
+                        Some(PathBuf::from("/tmp/omg-debug-fixture")),
+                        None,
+                        Ok(None),
+                        Ok(None),
+                        lookup,
+                    )
+                    .expect("debug root fixture override"),
+                    PathBuf::from("/tmp/omg-debug-fixture")
+                );
+                assert_eq!(
+                    resolve_config_dir_with(
+                        true,
+                        None,
                         Some(PathBuf::from("/tmp/attacker-omg")),
                         Ok(None),
                         Ok(None),
@@ -1017,6 +1057,7 @@ mod tests {
                     resolve_config_dir_with(
                         true,
                         None,
+                        None,
                         Ok(Some("alice".to_owned())),
                         Ok(None),
                         lookup,
@@ -1028,6 +1069,7 @@ mod tests {
                     resolve_config_dir_with(
                         true,
                         None,
+                        None,
                         Ok(Some("alice".to_owned())),
                         Ok(Some("bob".to_owned())),
                         lookup,
@@ -1037,6 +1079,7 @@ mod tests {
                 assert!(
                     resolve_config_dir_with(
                         true,
+                        None,
                         None,
                         Err(anyhow::anyhow!("bad utf8")),
                         Ok(None),
@@ -1048,6 +1091,7 @@ mod tests {
                     resolve_config_dir_with(
                         true,
                         None,
+                        None,
                         Ok(Some("missing".to_owned())),
                         Ok(None),
                         |_| None,
@@ -1057,6 +1101,7 @@ mod tests {
                 assert_eq!(
                     resolve_config_dir_with(
                         false,
+                        None,
                         Some(PathBuf::from("/tmp/user-omg")),
                         Ok(None),
                         Ok(None),
@@ -1068,6 +1113,7 @@ mod tests {
                 assert_eq!(
                     resolve_config_dir_with(
                         false,
+                        None,
                         Some(PathBuf::from("relative/omg")),
                         Ok(None),
                         Ok(None),
@@ -1076,6 +1122,39 @@ mod tests {
                     .expect("unprivileged relative OMG_CONFIG_DIR falls back"),
                     PathBuf::from("/tmp/attacker-xdg/omg")
                 );
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_NATIVE_TEST_DATA_DIR", None::<&str>),
+                ("OMG_CONFIG_DIR", Some("/tmp/omg-debug-cfg")),
+            ],
+            || {
+                assert_eq!(root_debug_config_override(), None);
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_CONFIG_DIR", Some("/tmp/omg-debug-cfg")),
+            ],
+            || {
+                assert_eq!(
+                    root_debug_config_override(),
+                    Some(PathBuf::from("/tmp/omg-debug-cfg"))
+                );
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_CONFIG_DIR", Some("/etc/omg-rejected")),
+            ],
+            || {
+                assert_eq!(root_debug_config_override(), None);
             },
         );
         #[cfg(unix)]

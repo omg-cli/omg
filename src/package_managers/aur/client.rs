@@ -11365,6 +11365,66 @@ mod tests {
                     println!("HISTORY_ARCHIVE_VERIFIED");
                 }
             } else if mode == "authorize" {
+                let remotes_root = directory.path().join("aur-remotes");
+                let bare_repo = remotes_root.join("demo.git");
+                let seed_repo = directory.path().join("demo-seed");
+                std::fs::create_dir_all(&remotes_root)?;
+                let run_git = |args: &[&std::ffi::OsStr]| {
+                    let out = std::process::Command::new(
+                        crate::core::privilege::root_controlled_program_path("git")
+                            .expect("system git"),
+                    )
+                    .args(args)
+                    .output()
+                    .expect("run git");
+                    assert!(out.status.success());
+                };
+                run_git(&["init".as_ref(), "--bare".as_ref(), bare_repo.as_os_str()]);
+                run_git(&["init".as_ref(), seed_repo.as_os_str()]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "config".as_ref(),
+                    "user.name".as_ref(),
+                    "Fixture".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "config".as_ref(),
+                    "user.email".as_ref(),
+                    "fixture@example.invalid".as_ref(),
+                ]);
+                std::fs::write(seed_repo.join("PKGBUILD"), "pkgname=demo\n")?;
+                std::fs::write(seed_repo.join(".SRCINFO"), "pkgbase = demo\n")?;
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "add".as_ref(),
+                    "PKGBUILD".as_ref(),
+                    ".SRCINFO".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "commit".as_ref(),
+                    "-m".as_ref(),
+                    "seed".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "push".as_ref(),
+                    bare_repo.as_os_str(),
+                    "HEAD:refs/heads/master".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    bare_repo.as_os_str(),
+                    "symbolic-ref".as_ref(),
+                    "HEAD".as_ref(),
+                    "refs/heads/master".as_ref(),
+                ]);
                 let client = AurClient {
                     build_dir: directory.path().join("build"),
                     settings: Settings::default(),
@@ -11372,7 +11432,11 @@ mod tests {
                     attended: None,
                 };
                 let authorized = client
-                    .authorize_package_outputs("demo", &["demo".to_owned()])
+                    .authorize_package_outputs_from(
+                        "demo",
+                        &["demo".to_owned()],
+                        &remotes_root.to_string_lossy(),
+                    )
                     .await?;
                 authorized
                     .reviewed_digest
@@ -13664,7 +13728,9 @@ mod update_error_tests {
         let direct_cmd =
             AurClient::build_git_clone_command("https://example.invalid/demo.git", &missing, None)
                 .expect("build direct git clone command");
-        assert_eq!(direct_cmd.as_std().get_program(), "git");
+        let expected_git =
+            crate::core::privilege::root_controlled_program_path("git").expect("system git");
+        assert_eq!(direct_cmd.as_std().get_program(), expected_git.as_os_str());
 
         assert!(
             AurClient::resolve_sudo_owner(None)

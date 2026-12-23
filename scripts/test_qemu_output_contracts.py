@@ -1573,8 +1573,9 @@ elif case=='hooks-status':
         print(('  ● ' if installed else '  ○ ')+name+' - '+('installed (OMG)' if installed else 'not installed'))
     print('Hooks directory:',pathlib.Path.cwd()/'.git/hooks')
 elif case=='hooks-run':
-    if mutant!='noop': subprocess.run(['.git/hooks/pre-commit'],check=True)
-    print('OMG Running pre-commit hook...\n✓ Hook completed successfully')
+    print('OMG Running pre-commit hook...')
+    if mutant!='noop': print('⚠  Warning: omg.lock has unstaged changes')
+    print('✓ Hook completed successfully')
 elif case=='hook-uninstall':
     rc=home/'.bashrc'
     if mutant!='noop':

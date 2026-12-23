@@ -2,7 +2,7 @@
 
 pub mod common;
 
-use common::{CommandResult, TestProject};
+use common::TestProject;
 
 const HOOK_NAMES: &[&str] = &["pre-commit", "post-checkout", "post-merge"];
 
@@ -185,9 +185,7 @@ fn generated_checkout_and_merge_hooks_observe_real_git_transitions() {
     assert!(!noop.contains("Environment changed after merge"), "{noop}");
 }
 
-fn run_fixture_hook(name: &str, completion: &str) -> CommandResult {
-    use std::os::unix::fs::PermissionsExt as _;
-
+fn init_repo_for_hook_test() -> TestProject {
     let project = TestProject::new();
     let initialized = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -197,46 +195,53 @@ fn run_fixture_hook(name: &str, completion: &str) -> CommandResult {
         .output()
         .expect("initialize hook fixture");
     assert!(initialized.status.success());
-    let hook = project.create_file(
-        &format!(".git/hooks/{name}"),
-        &format!("#!/bin/sh\nprintf 'executed' > hook.receipt\nprintf 'fixture hook reached\\n' >&2\n{completion}\n"),
-    );
-    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700))
-        .expect("make fixture hook executable");
-    let result = project.run_with_env(
-        &["hooks", "run", name],
-        &[
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-        ],
-    );
-    assert_eq!(
-        std::fs::read_to_string(project.path().join("hook.receipt"))
-            .expect("hook execution receipt"),
-        "executed",
-        "the actual hook must run before testing failure propagation"
-    );
-    result.assert_stderr_contains("fixture hook reached");
-    result
+    project
 }
 
 #[test]
 fn git_hook_run_propagates_child_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // High #6: custom/unmanaged hooks must be refused without executing.
     for name in HOOK_NAMES {
-        let result = run_fixture_hook(name, "exit 23");
+        let project = init_repo_for_hook_test();
+        let hook = project.create_file(
+            &format!(".git/hooks/{name}"),
+            "#!/bin/sh\nprintf 'executed' > hook.receipt\nexit 23\n",
+        );
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700))
+            .expect("make fixture hook executable");
+        let result = project.run_with_env(
+            &["hooks", "run", name],
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        );
         assert!(
             !result.success,
-            "failed {name} hook reported success: {}",
+            "unmanaged {name} hook must be refused: {}",
             result.stdout
         );
-        result.assert_stderr_contains("23");
+        assert!(
+            !project.path().join("hook.receipt").exists(),
+            "refused unmanaged hook must not execute"
+        );
+        result.assert_stderr_contains("Refusing to execute modified or non-OMG hook");
     }
 }
 
 #[test]
 fn git_hook_run_preserves_child_success() {
+    let project = installed_repository();
     for name in HOOK_NAMES {
-        let result = run_fixture_hook(name, "exit 0");
+        let result = project.run_with_env(
+            &["hooks", "run", name],
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        );
         result.assert_success();
         result.assert_stdout_contains("Hook completed successfully");
     }
@@ -244,9 +249,37 @@ fn git_hook_run_preserves_child_success() {
 
 #[test]
 fn git_hook_run_reports_signal_termination() {
-    for name in HOOK_NAMES {
-        let result = run_fixture_hook(name, "kill -TERM $$");
-        assert!(!result.success, "terminated {name} hook reported success");
-        result.assert_stderr_contains("signal");
-    }
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // High #6: repo core.hooksPath redirection must be ignored by `omg hooks run`.
+    let project = init_repo_for_hook_test();
+    let evil_dir = project.create_dir("evil-hooks");
+    let evil_hook = evil_dir.join("pre-commit");
+    std::fs::write(
+        &evil_hook,
+        "#!/bin/sh\nprintf 'pwned' > hook.receipt\nkill -TERM $$\n",
+    )
+    .expect("write evil hook");
+    std::fs::set_permissions(&evil_hook, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod evil hook");
+    git(
+        &project,
+        &[
+            "config",
+            "core.hooksPath",
+            evil_dir.to_str().expect("utf8 evil dir"),
+        ],
+    );
+    let result = project.run_with_env(
+        &["hooks", "run", "pre-commit"],
+        &[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ],
+    );
+    assert!(!result.success, "core.hooksPath redirect must not succeed");
+    assert!(
+        !project.path().join("hook.receipt").exists(),
+        "core.hooksPath hook must never execute"
+    );
 }

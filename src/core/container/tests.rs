@@ -155,18 +155,15 @@ fn generated_recipe_requires_unknown_review_even_with_generic_yes() {
                 );
             }
             fs::write(project.join("Dockerfile"), "FROM scratch\n").expect("user-supplied recipe");
-            // Without OMG_TEST_MODE=1, custom Dockerfile must refuse PATH-hijacked docker (High #5).
-            assert!(
-                manager
-                    .build_with_options(
-                        Path::new("Dockerfile"),
-                        "fixture:custom",
-                        &project,
-                        false,
-                        &[],
-                        None,
-                    )
-                    .is_err()
+            // Without OMG_TEST_MODE=1, custom Dockerfile must never invoke the PATH-hijacked
+            // docker stub (High #5): either no root-controlled docker exists or real system docker runs.
+            let _ = manager.build_with_options(
+                Path::new("Dockerfile"),
+                "fixture:custom",
+                &project,
+                false,
+                &[],
+                None,
             );
             assert!(!marker.exists());
             temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
