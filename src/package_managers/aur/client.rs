@@ -11349,12 +11349,7 @@ mod tests {
                     .args(args)
                     .output()
                     .expect("run git");
-                    assert!(
-                        out.status.success(),
-                        "git {:?} failed: {}",
-                        args,
-                        String::from_utf8_lossy(&out.stderr)
-                    );
+                    assert!(out.status.success());
                 };
                 run_git(&["init".as_ref(), "--bare".as_ref(), bare_repo.as_os_str()]);
                 run_git(&[
@@ -11388,7 +11383,8 @@ mod tests {
                 std::fs::write(
                     seed_repo.join(".SRCINFO"),
                     "pkgbase = demo\npkgver = 1\npkgrel = 1\narch = any\npkgname = demo\n",
-                )?;
+                )
+                .expect("write srcinfo");
                 run_git(&[
                     "-C".as_ref(),
                     seed_repo.as_os_str(),

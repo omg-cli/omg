@@ -78,10 +78,12 @@ fn verify_policy_metadata_for_root(
             break;
         }
         let meta = fs::symlink_metadata(dir)?;
-        let is_macos_os_symlink = cfg!(target_os = "macos")
-            && meta.file_type().is_symlink()
+        #[cfg(target_os = "macos")]
+        let is_macos_os_symlink = meta.file_type().is_symlink()
             && meta.uid() == 0
             && matches!(dir.to_str(), Some("/etc" | "/var" | "/tmp"));
+        #[cfg(not(target_os = "macos"))]
+        let is_macos_os_symlink = false;
         if !is_macos_os_symlink && (meta.file_type().is_symlink() || !meta.file_type().is_dir()) {
             return Err(perm_denied(format!(
                 "Security policy parent directory must not be a symlink: {}",
