@@ -618,6 +618,55 @@ impl Commands {
         result
     }
 
+    /// Scrub dangerous loader, shell-startup, OpenSSL, glibc, and toolchain
+    /// injection variables from unprivileged desktop Omarchy helpers while
+    /// preserving the caller's session context (`HOME`, `XDG_*`, D-Bus,
+    /// Wayland, `OMARCHY_*`). Privileged root commands still go through
+    /// `elevation::scrub_std_env`'s strict `env_clear()` allowlist.
+    fn scrub_unprivileged_helper_env(command: &mut std::process::Command) {
+        const DANGEROUS_EXACT: &[&str] = &[
+            "BASH_ENV",
+            "ENV",
+            "CDPATH",
+            "GLOBIGNORE",
+            "IFS",
+            "PROMPT_COMMAND",
+            "SHELLOPTS",
+            "PS4",
+            "OPENSSL_CONF",
+            "OPENSSL_ENGINES",
+            "OPENSSL_MODULES",
+            "GLIBC_TUNABLES",
+            "GCONV_PATH",
+            "HOSTALIASES",
+            "LOCALDOMAIN",
+            "RES_OPTIONS",
+            "GNUPGHOME",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "RPM_POPTEXEC_PATH",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PERL5LIB",
+            "PERL5OPT",
+            "RUBYOPT",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "SUDO_HOME",
+            "SUDO_ASKPASS",
+        ];
+        for key in DANGEROUS_EXACT {
+            command.env_remove(key);
+        }
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if name.starts_with("LD_") || name.starts_with("BASH_FUNC_") {
+                command.env_remove(&key);
+            }
+        }
+    }
+
     fn build_program_command(
         &self,
         program: &Path,
@@ -630,7 +679,7 @@ impl Commands {
         )
         .context("Cannot build the selected Omarchy runtime's command path")?;
         let mut command = Command::new(program);
-        crate::core::privilege::scrub_std_env(command.as_std_mut());
+        Self::scrub_unprivileged_helper_env(command.as_std_mut());
         command
             .args(args)
             .kill_on_drop(true)
@@ -739,9 +788,57 @@ impl Commands {
             .context("Package installation check task failed")?
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "uses self.migration_overrides in unit tests"
+        )
+    )]
+    fn resolve_sudo_program(&self, program: &str) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(overrides) = self.migration_overrides.as_ref() {
+            if let Some(path) = overrides.helper_overrides.get(program) {
+                return Ok(path.clone());
+            }
+            if overrides.sudo_program.is_some() {
+                return Ok(PathBuf::from(program));
+            }
+        }
+        crate::core::privilege::root_controlled_program_path(program)
+    }
+
+    fn resolve_facetimehd_dropin_source(runtime_root: &Path) -> Result<PathBuf> {
+        let root_canonical = runtime_root
+            .canonicalize()
+            .context("Failed to canonicalize Omarchy runtime root")?;
+        let source_path =
+            runtime_root.join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
+        let source_meta = std::fs::symlink_metadata(&source_path)
+            .context("Failed to inspect FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            !source_meta.file_type().is_symlink() && source_meta.file_type().is_file(),
+            "Refusing symlink or non-regular FaceTime HD drop-in: {}",
+            source_path.display()
+        );
+        let source_canonical = source_path
+            .canonicalize()
+            .context("Failed to canonicalize FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            source_canonical.starts_with(&root_canonical),
+            "FaceTime HD drop-in escapes Omarchy runtime root: {}",
+            source_canonical.display()
+        );
+        Ok(source_canonical)
+    }
+
     async fn run_sudo(&mut self, args: &[&str], error_context: &str) -> Result<()> {
+        let (&program, rest) = args
+            .split_first()
+            .context("Refusing empty sudo command in Omarchy migration")?;
+        let resolved = self.resolve_sudo_program(program)?;
         let mut command = self.sudo_command()?;
-        command.args(["-n", "--"]).args(args);
+        command.args(["-n", "--"]).arg(&resolved).args(rest);
         let label = format!("sudo {}", args.join(" "));
         let status = self.run_command(command, &label).await?;
         anyhow::ensure!(status.success(), "{error_context}: {status}");
@@ -1535,11 +1632,8 @@ impl Commands {
             )
             .await?;
         }
-        let source = self
-            .runtime
-            .root
-            .join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
-        let source = source
+        let source_canonical = Self::resolve_facetimehd_dropin_source(&self.runtime.root)?;
+        let source = source_canonical
             .to_str()
             .context("FaceTime HD systemd drop-in path is not UTF-8")?;
         for unit in [
@@ -1550,7 +1644,7 @@ impl Commands {
             let destination =
                 format!("/etc/systemd/system/{unit}.service.d/omarchy-facetimehd.conf");
             self.run_sudo(
-                &["install", "-Dm644", source, &destination],
+                &["install", "-Dm644", "--", source, &destination],
                 "Failed to install FaceTime HD hibernation drop-in",
             )
             .await?;
@@ -7175,6 +7269,8 @@ omarchy-state set reboot-required
                 ("SUDO_ASKPASS", Some("/tmp/fake-askpass")),
                 ("LD_PRELOAD", Some("/tmp/evil.so")),
                 ("SHELLOPTS", Some("xtrace")),
+                ("OPENSSL_CONF", Some("/tmp/evil-openssl.cnf")),
+                ("GLIBC_TUNABLES", Some("glibc.malloc.check=1")),
                 ("BASH_FUNC_test%%", Some("() { echo pwned; }")),
             ],
             || {
@@ -7192,12 +7288,14 @@ omarchy-state set reboot-required
             "SUDO_ASKPASS",
             "LD_PRELOAD",
             "SHELLOPTS",
+            "OPENSSL_CONF",
+            "GLIBC_TUNABLES",
             "BASH_FUNC_test%%",
         ] {
             assert_eq!(
                 envs.get(std::ffi::OsStr::new(key)),
                 Some(&None),
-                "{key} must be explicitly scrubbed from Omarchy helper commands"
+                "{key} must be removed from Omarchy helper command env"
             );
         }
     }
@@ -7370,7 +7468,31 @@ omarchy-state set reboot-required
         let _ = bare.sudo_command();
         let _ = bare.resolve_migration_helper("sh");
         let _ = bare.resolve_optional_helper("sh");
+        let _ = bare.resolve_sudo_program("sh");
         let _ = bare.is_package_installed("nonexistent-omg-pkg").await;
+
+        // Verify FaceTime HD drop-in containment rejects symlinks and parent-dir escapes.
+        let outside = private_directory();
+        let outside_file = outside.path().join("outside.conf");
+        std::fs::write(&outside_file, "[Service]\n").expect("write outside drop-in");
+        let sym_root = owner.path().join("sym-root");
+        let sym_dropin = sym_root.join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
+        std::fs::create_dir_all(sym_dropin.parent().expect("parent")).expect("mkdir sym dropin");
+        std::os::unix::fs::symlink(&outside_file, &sym_dropin).expect("symlink dropin");
+        assert!(Commands::resolve_facetimehd_dropin_source(&sym_root).is_err());
+
+        let esc_root = owner.path().join("esc-root");
+        std::fs::create_dir_all(esc_root.join("default/systemd")).expect("mkdir esc");
+        let outside_sys = outside.path().join("sys");
+        std::fs::create_dir(&outside_sys).expect("mkdir outside sys");
+        std::fs::write(
+            outside_sys.join("omarchy-facetimehd-hibernate.conf"),
+            "[Service]\n",
+        )
+        .expect("write outside sys dropin");
+        std::os::unix::fs::symlink(&outside_sys, esc_root.join("default/systemd/system"))
+            .expect("symlink parent dir");
+        assert!(Commands::resolve_facetimehd_dropin_source(&esc_root).is_err());
 
         let empty_fixture = || NativeMigrationFixture {
             operations: Vec::new(),
@@ -7389,6 +7511,12 @@ omarchy-state set reboot-required
             )]),
             ..Default::default()
         });
+        assert!(
+            unmatched
+                .resolve_sudo_program("omarchy-hw-facetimehd")
+                .is_ok()
+        );
+        let _ = unmatched.resolve_sudo_program("sh");
         unmatched
             .run_native_migration(NativeMigration::FacetimeHdCamera, None)
             .await
@@ -7401,6 +7529,14 @@ omarchy-state set reboot-required
                 .operations
                 .is_empty()
         );
+
+        let dropin_dir = runtime.root.join("default/systemd/system");
+        std::fs::create_dir_all(&dropin_dir).expect("create facetimehd dropin dir");
+        std::fs::write(
+            dropin_dir.join("omarchy-facetimehd-hibernate.conf"),
+            "[Service]\nExecStartPre=/bin/true\n",
+        )
+        .expect("write facetimehd dropin fixture");
 
         let hw_hit = owner.path().join("hw-hit");
         write_test_executable(&hw_hit, "#!/bin/sh\nexit 0\n");

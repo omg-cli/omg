@@ -366,7 +366,7 @@ fn parse_rekor_entry_with_key(
         .pointer("/verification/inclusionProof")
         .filter(|v| !v.is_null())
     {
-        verify_rekor_json_inclusion_proof(requested_uuid, &body, log_index, proof)?;
+        verify_rekor_json_inclusion_proof(requested_uuid, &body, log_index, proof, key)?;
     }
 
     Ok(RekorEntry {
@@ -473,12 +473,22 @@ fn verify_merkle_inclusion_proof_for(
     Ok(())
 }
 
-/// Verify that a C2SP tlog checkpoint's tree size and base64 root hash match
-/// the inclusion proof's `tree_size` and `rootHash`.
+/// Compute the 4-byte C2SP/Rekor key hint (`SHA-256(SPKI DER)[..4]`).
+fn rekor_checkpoint_key_hint(rekor_key: &p256::ecdsa::VerifyingKey) -> Option<[u8; 4]> {
+    use p256::pkcs8::EncodePublicKey as _;
+    let spki = rekor_key.to_public_key_der().ok()?;
+    let digest = Sha256::digest(spki.as_bytes());
+    Some([digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// Verify a C2SP signed-note checkpoint: tree size and root hash must match
+/// the inclusion proof AND at least one C2SP signature line (`— <name> <b64>`)
+/// must cryptographically verify over the note body against `rekor_key`.
 fn verify_checkpoint_matches_root(
     checkpoint: &str,
     expected_tree_size: u64,
     expected_root_hex: &str,
+    rekor_key: &p256::ecdsa::VerifyingKey,
     uuid: &str,
 ) -> Result<(), RekorError> {
     use base64::Engine as _;
@@ -487,7 +497,10 @@ fn verify_checkpoint_matches_root(
         uuid: uuid.to_string(),
         reason: reason.to_string(),
     };
-    let mut lines = checkpoint.lines();
+    let (note_body, sig_section) = checkpoint
+        .split_once("\n\n")
+        .ok_or_else(|| invalid("checkpoint missing C2SP signature separator"))?;
+    let mut lines = note_body.lines();
     let origin = lines.next().unwrap_or_default();
     if origin.trim().is_empty() {
         return Err(invalid("checkpoint missing origin line"));
@@ -517,6 +530,37 @@ fn verify_checkpoint_matches_root(
             "checkpoint root hash does not match inclusionProof.rootHash",
         ));
     }
+
+    let expected_hint =
+        rekor_checkpoint_key_hint(rekor_key).ok_or_else(|| invalid("invalid Rekor key SPKI"))?;
+    let signed_payload = format!("{note_body}\n");
+    let mut verified_sig = false;
+    for raw_line in sig_section.lines().filter(|line| !line.trim().is_empty()) {
+        let Some(rest) = raw_line.strip_prefix("\u{2014} ") else {
+            continue;
+        };
+        let Some((name, sig_b64)) = rest.rsplit_once(' ') else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let Ok(raw_sig) = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) else {
+            continue;
+        };
+        if raw_sig.len() > 4
+            && raw_sig[..4] == expected_hint
+            && verify_set_signature(signed_payload.as_bytes(), &raw_sig[4..], rekor_key)
+        {
+            verified_sig = true;
+            break;
+        }
+    }
+    if !verified_sig {
+        return Err(invalid(
+            "checkpoint C2SP signature failed verification against pinned Rekor key",
+        ));
+    }
     Ok(())
 }
 
@@ -543,6 +587,7 @@ fn verify_rekor_json_inclusion_proof(
     leaf_body_b64: &str,
     entry_log_index: u64,
     proof: &Value,
+    rekor_key: &p256::ecdsa::VerifyingKey,
 ) -> Result<(), RekorError> {
     let invalid = |reason: &str| RekorError::InclusionProofInvalid {
         uuid: uuid.to_string(),
@@ -555,6 +600,11 @@ fn verify_rekor_json_inclusion_proof(
         })
         .transpose()?
         .unwrap_or(entry_log_index);
+    if proof_log_index != entry_log_index {
+        return Err(invalid(
+            "inclusionProof.logIndex does not match tlogEntry.logIndex",
+        ));
+    }
     let tree_size = proof
         .get("treeSize")
         .and_then(parse_u64_json_or_string)
@@ -588,16 +638,15 @@ fn verify_rekor_json_inclusion_proof(
         &root_hex,
     )?;
 
-    let checkpoint_str = proof
+    let checkpoint = proof
         .get("checkpoint")
         .and_then(|v| {
             v.as_str()
                 .or_else(|| v.get("envelope").and_then(Value::as_str))
         })
-        .filter(|s| !s.trim().is_empty());
-    if let Some(checkpoint) = checkpoint_str {
-        verify_checkpoint_matches_root(checkpoint, tree_size, &root_hex, uuid)?;
-    }
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| invalid("inclusionProof missing signed C2SP checkpoint"))?;
+    verify_checkpoint_matches_root(checkpoint, tree_size, &root_hex, rekor_key, uuid)?;
     Ok(())
 }
 
@@ -613,6 +662,119 @@ fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(payload);
     out
+}
+
+/// Check whether a base64-encoded (possibly double-encoded) Rekor certificate PEM
+/// decodes to the exact Fulcio leaf certificate DER bytes from the Sigstore bundle.
+fn rekor_cert_matches_leaf_der(key_b64: &str, leaf_der: &[u8]) -> bool {
+    let Ok(pem_bytes) = decode_rekor_b64_maybe_nested(key_b64, true) else {
+        return false;
+    };
+    let Ok(pem) = std::str::from_utf8(&pem_bytes) else {
+        return false;
+    };
+    let trimmed = pem.trim();
+    if !trimmed.contains("BEGIN CERTIFICATE") {
+        return false;
+    }
+    decode_pem_body(trimmed, "CERTIFICATE").is_ok_and(|der| der.as_slice() == leaf_der)
+}
+
+/// Bind a `dsse`/`intoto` Rekor `canonicalizedBody` to the bundle's verified DSSE
+/// payload SHA-256, verified signature bytes, and Fulcio leaf certificate DER.
+fn tlog_body_binds_dsse(
+    tlog_body: &Value,
+    payload_sha256: &str,
+    verified_sig: &[u8],
+    leaf_der: &[u8],
+) -> bool {
+    let kind = tlog_body
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(spec) = tlog_body.get("spec") else {
+        return false;
+    };
+    let (hash_ptr, sigs_opt) = match kind {
+        "intoto" => (
+            "/content/payloadHash",
+            spec.pointer("/content/envelope/signatures")
+                .and_then(Value::as_array),
+        ),
+        "dsse" => (
+            "/payloadHash",
+            spec.get("signatures")
+                .and_then(Value::as_array)
+                .or_else(|| {
+                    spec.pointer("/envelope/signatures")
+                        .and_then(Value::as_array)
+                }),
+        ),
+        _ => return false,
+    };
+    let hash_ok = spec.pointer(hash_ptr).is_some_and(|obj| {
+        obj.get("algorithm").and_then(Value::as_str) == Some("sha256")
+            && obj
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case(payload_sha256))
+    });
+    if !hash_ok {
+        return false;
+    }
+    let Some(sigs) = sigs_opt else {
+        return false;
+    };
+    sigs.iter().any(|entry| {
+        let sig_ok = entry
+            .get("sig")
+            .or_else(|| entry.get("signature"))
+            .and_then(Value::as_str)
+            .and_then(|raw| decode_rekor_b64_maybe_nested(raw, false).ok())
+            .is_some_and(|bytes| bytes.as_slice() == verified_sig);
+        let cert_ok = entry
+            .get("publicKey")
+            .or_else(|| entry.get("verifier"))
+            .and_then(Value::as_str)
+            .is_some_and(|raw| rekor_cert_matches_leaf_der(raw, leaf_der));
+        sig_ok && cert_ok
+    })
+}
+
+/// Bind a `hashedrekord` Rekor `canonicalizedBody` to the bundle's artifact
+/// SHA-256 digest, verified signature bytes, and Fulcio leaf certificate DER.
+fn tlog_body_binds_message_signature(
+    tlog_body: &Value,
+    artifact_hash: &str,
+    verified_sig: &[u8],
+    leaf_der: &[u8],
+) -> bool {
+    use base64::Engine as _;
+    if tlog_body.get("kind").and_then(Value::as_str) != Some("hashedrekord") {
+        return false;
+    }
+    let Some(spec) = tlog_body.get("spec") else {
+        return false;
+    };
+    let hash_ok = spec.pointer("/data/hash/algorithm").and_then(Value::as_str) == Some("sha256")
+        && spec
+            .pointer("/data/hash/value")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case(artifact_hash));
+    let sig_ok = spec
+        .pointer("/signature/content")
+        .and_then(Value::as_str)
+        .and_then(|raw| {
+            base64::engine::general_purpose::STANDARD
+                .decode(raw.trim())
+                .ok()
+        })
+        .is_some_and(|bytes| bytes.as_slice() == verified_sig);
+    let cert_ok = spec
+        .pointer("/signature/publicKey/content")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| rekor_cert_matches_leaf_der(raw, leaf_der));
+    hash_ok && sig_ok && cert_ok
 }
 
 /// Return true if an in-toto Statement JSON has at least one `subject` entry
@@ -1992,11 +2154,26 @@ impl SlsaVerifier {
 
         let has_inclusion_proof =
             if let Some(proof) = entry.get("inclusionProof").filter(|v| !v.is_null()) {
-                verify_rekor_json_inclusion_proof(&entry_label, canonical_body, log_index, proof)?;
+                verify_rekor_json_inclusion_proof(
+                    &entry_label,
+                    canonical_body,
+                    log_index,
+                    proof,
+                    rekor_key,
+                )?;
                 true
             } else {
                 false
             };
+
+        // Decode canonicalizedBody so we cryptographically bind the transparency log
+        // entry to the bundle's Fulcio leaf certificate and verified payload/signature
+        // (prevents transplanting an unrelated Rekor entry into an offline bundle).
+        let tlog_body_bytes = base64::engine::general_purpose::STANDARD
+            .decode(canonical_body.trim())
+            .map_err(|source| SlsaError::RekorBodyDecode { source })?;
+        let tlog_body: Value = serde_json::from_slice(&tlog_body_bytes)
+            .map_err(|source| SlsaError::RekorBodyJson { source })?;
 
         // Validate Fulcio leaf certificate chain + OIDC identity & issuer.
         let Some(signer) = verify_fulcio_chain_certs(
@@ -2043,7 +2220,7 @@ impl SlsaVerifier {
                 .get("signatures")
                 .and_then(Value::as_array)
                 .ok_or_else(|| bundle_err("dsseEnvelope missing signatures"))?;
-            let mut sig_ok = false;
+            let mut matched_sig: Option<Vec<u8>> = None;
             for sig_obj in signatures {
                 let Some(sig_b64) = sig_obj.get("sig").and_then(Value::as_str) else {
                     continue;
@@ -2052,13 +2229,19 @@ impl SlsaVerifier {
                     .decode(sig_b64.trim())
                     .map_err(|source| SlsaError::RekorBodyDecode { source })?;
                 if Self::verify_digest(leaf_cert.public_key().raw, &pae_hash, &sig_bytes) {
-                    sig_ok = true;
+                    matched_sig = Some(sig_bytes);
                     break;
                 }
             }
-            if !sig_ok {
+            let Some(verified_sig) = matched_sig else {
                 return Ok(slsa_unverified(
                     "Bundle DSSE signature failed cryptographic verification",
+                ));
+            };
+            let payload_sha256 = hex::encode(Sha256::digest(&payload_bytes));
+            if !tlog_body_binds_dsse(&tlog_body, &payload_sha256, &verified_sig, &leaf_der) {
+                return Ok(slsa_unverified(
+                    "Bundle tlogEntry canonicalizedBody does not bind DSSE payload, signature, and leaf certificate",
                 ));
             }
             let is_slsa_predicate = statement
@@ -2117,6 +2300,12 @@ impl SlsaVerifier {
             if !Self::verify_digest(leaf_cert.public_key().raw, artifact_hash, &sig_bytes) {
                 return Ok(slsa_unverified(
                     "Bundle messageSignature failed cryptographic verification",
+                ));
+            }
+            if !tlog_body_binds_message_signature(&tlog_body, artifact_hash, &sig_bytes, &leaf_der)
+            {
+                return Ok(slsa_unverified(
+                    "Bundle tlogEntry canonicalizedBody does not bind artifact digest, signature, and leaf certificate",
                 ));
             }
             return Ok(VerificationResult {
@@ -4050,18 +4239,73 @@ mod tests {
             Err(RekorError::InclusionProofInvalid { .. })
         ));
 
-        // Checkpoint cross-check: valid vs mismatched root
-        let good_cp = format!(
-            "rekor.sigstore.dev - 123\n5\n{}\n\n— rekor sig\n",
+        // Helper: sign a C2SP checkpoint note with a test Rekor ECDSA P-256 key.
+        let sign_cp =
+            |origin: &str, size: u64, root: &[u8; 32], key: &p256::ecdsa::SigningKey| -> String {
+                use p256::ecdsa::signature::Signer as _;
+                let note = format!("{origin}\n{size}\n{}\n", b64(root));
+                let hint = rekor_checkpoint_key_hint(key.verifying_key()).unwrap();
+                let sig: p256::ecdsa::Signature = key.sign(note.as_bytes());
+                let mut raw = Vec::with_capacity(4 + sig.to_der().as_bytes().len());
+                raw.extend_from_slice(&hint);
+                raw.extend_from_slice(sig.to_der().as_bytes());
+                format!("{note}\n\u{2014} rekor.sigstore.dev {}\n", b64(&raw))
+            };
+        let cp_key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let wrong_cp_key = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+
+        // Checkpoint cross-check: valid signed note vs mismatched root, unsigned, wrong key
+        let good_cp = sign_cp("rekor.sigstore.dev - 123", 5, &root5, &cp_key);
+        verify_checkpoint_matches_root(&good_cp, 5, &root5_hex, cp_key.verifying_key(), "u")
+            .expect("valid signed checkpoint");
+        let bad_root_cp = sign_cp("rekor.sigstore.dev - 123", 5, &[0u8; 32], &cp_key);
+        assert!(matches!(
+            verify_checkpoint_matches_root(
+                &bad_root_cp,
+                5,
+                &root5_hex,
+                cp_key.verifying_key(),
+                "u"
+            ),
+            Err(RekorError::InclusionProofInvalid { .. })
+        ));
+        let unsigned_cp = format!(
+            "rekor.sigstore.dev - 123\n5\n{}\n\n\u{2014} rekor sig\n",
             b64(&root5)
         );
-        verify_checkpoint_matches_root(&good_cp, 5, &root5_hex, "u").expect("valid checkpoint");
-        let bad_cp = format!(
-            "rekor.sigstore.dev - 123\n5\n{}\n\n— rekor sig\n",
-            b64(&[0u8; 32])
+        assert!(matches!(
+            verify_checkpoint_matches_root(
+                &unsigned_cp,
+                5,
+                &root5_hex,
+                cp_key.verifying_key(),
+                "u"
+            ),
+            Err(RekorError::InclusionProofInvalid { .. })
+        ));
+        let wrong_key_cp = sign_cp("rekor.sigstore.dev - 123", 5, &root5, &wrong_cp_key);
+        assert!(matches!(
+            verify_checkpoint_matches_root(
+                &wrong_key_cp,
+                5,
+                &root5_hex,
+                cp_key.verifying_key(),
+                "u"
+            ),
+            Err(RekorError::InclusionProofInvalid { .. })
+        ));
+        let malformed_sig_lines = format!(
+            "rekor.sigstore.dev - 123\n5\n{}\n\nnot-a-sig\n\u{2014} nospace\n\u{2014}  bad\n\u{2014} rekor !!!\n",
+            b64(&root5)
         );
         assert!(matches!(
-            verify_checkpoint_matches_root(&bad_cp, 5, &root5_hex, "u"),
+            verify_checkpoint_matches_root(
+                &malformed_sig_lines,
+                5,
+                &root5_hex,
+                cp_key.verifying_key(),
+                "u"
+            ),
             Err(RekorError::InclusionProofInvalid { .. })
         ));
     }
@@ -4252,15 +4496,34 @@ mod tests {
         let log_id_bytes = [0xABu8; 32];
         let log_id_hex = hex::encode(log_id_bytes);
         let now = u64::try_from(jiff::Timestamp::now().as_second()).unwrap();
-        let canonical_body = b64(b"{\"kind\":\"dsse\"}");
+        let payload_sha256 = hex::encode(Sha256::digest(&payload_bytes));
+        let tlog_body_json = serde_json::json!({
+            "kind": "dsse",
+            "apiVersion": "0.0.1",
+            "spec": {
+                "payloadHash": {"algorithm": "sha256", "value": payload_sha256},
+                "signatures": [{
+                    "signature": b64(dsse_sig.to_der().as_bytes()),
+                    "verifier": b64(leaf.pem().as_bytes())
+                }]
+            }
+        })
+        .to_string();
+        let canonical_body = b64(tlog_body_json.as_bytes());
         let set_payload = canonical_set_payload(&log_id_hex, 0, now, &canonical_body).unwrap();
         let set_sig: p256::ecdsa::Signature = rekor_signing.sign(set_payload.as_bytes());
 
-        // Single-leaf Merkle tree for log_index 0, tree_size 1
-        let root_hash = merkle_leaf_hash(b"{\"kind\":\"dsse\"}");
+        // Single-leaf Merkle tree for log_index 0, tree_size 1 with signed C2SP checkpoint
+        let root_hash = merkle_leaf_hash(tlog_body_json.as_bytes());
+        let cp_note = format!("rekor.sigstore.dev - test\n1\n{}\n", b64(&root_hash));
+        let cp_hint = rekor_checkpoint_key_hint(rekor_signing.verifying_key()).unwrap();
+        let cp_sig: p256::ecdsa::Signature = rekor_signing.sign(cp_note.as_bytes());
+        let mut cp_sig_bytes = Vec::with_capacity(4 + cp_sig.to_der().as_bytes().len());
+        cp_sig_bytes.extend_from_slice(&cp_hint);
+        cp_sig_bytes.extend_from_slice(cp_sig.to_der().as_bytes());
         let checkpoint = format!(
-            "rekor.sigstore.dev - test\n1\n{}\n\n— rekor test\n",
-            b64(&root_hash)
+            "{cp_note}\n\u{2014} rekor.sigstore.dev {}\n",
+            b64(&cp_sig_bytes)
         );
 
         let bundle = serde_json::json!({
@@ -4321,7 +4584,7 @@ mod tests {
         assert!(!mismatch.verified);
 
         // Tampered inclusion proof rootHash -> typed InclusionProofInvalid error
-        let mut bad_bundle = bundle;
+        let mut bad_bundle = bundle.clone();
         bad_bundle["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]["rootHash"] =
             serde_json::json!(b64(&[0xFFu8; 32]));
         let err = SlsaVerifier::verify_bundle_json_with_anchors(
@@ -4337,6 +4600,32 @@ mod tests {
             err,
             SlsaError::Rekor(RekorError::InclusionProofInvalid { .. })
         ));
+
+        // Transplanted canonicalizedBody (unrelated Rekor entry) must fail closed.
+        let transplanted_body = b64(b"{\"kind\":\"dsse\",\"spec\":{\"payloadHash\":{\"algorithm\":\"sha256\",\"value\":\"0000\"},\"signatures\":[]}}");
+        let transplanted_set_payload =
+            canonical_set_payload(&log_id_hex, 0, now, &transplanted_body).unwrap();
+        let transplanted_set_sig: p256::ecdsa::Signature =
+            rekor_signing.sign(transplanted_set_payload.as_bytes());
+        let mut transplanted = bundle;
+        transplanted["verificationMaterial"]["tlogEntries"][0]["canonicalizedBody"] =
+            serde_json::json!(transplanted_body);
+        transplanted["verificationMaterial"]["tlogEntries"][0]["inclusionPromise"]["signedEntryTimestamp"] =
+            serde_json::json!(b64(transplanted_set_sig.to_der().as_bytes()));
+        transplanted["verificationMaterial"]["tlogEntries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("inclusionProof");
+        let transplanted_res = SlsaVerifier::verify_bundle_json_with_anchors(
+            &artifact_hash,
+            &transplanted.to_string(),
+            expected,
+            rekor_signing.verifying_key(),
+            &[&ca_cert],
+            None,
+        )
+        .expect("transplanted tlog body returns unverified");
+        assert!(!transplanted_res.verified);
     }
 
     #[tokio::test]
@@ -4379,35 +4668,72 @@ mod tests {
     #[test]
     fn inclusion_proof_json_hex_checkpoint_and_nested_base64_paths_are_covered() {
         use base64::Engine as _;
+        use p256::ecdsa::signature::Signer as _;
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let test_key = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
+        let test_vk = test_key.verifying_key();
+        let sign_cp = |origin: &str, size: u64, root: &[u8; 32]| -> String {
+            let note = format!("{origin}\n{size}\n{}\n", b64(root));
+            let hint = rekor_checkpoint_key_hint(test_vk).unwrap();
+            let sig: p256::ecdsa::Signature = test_key.sign(note.as_bytes());
+            let mut raw = Vec::with_capacity(4 + sig.to_der().as_bytes().len());
+            raw.extend_from_slice(&hint);
+            raw.extend_from_slice(sig.to_der().as_bytes());
+            format!("{note}\n\u{2014} rekor.sigstore.dev {}\n", b64(&raw))
+        };
 
-        // parse_rekor_entry with inclusionProof present (L360)
-        let mut resp = captured_rekor_response();
-        let body_b64 = resp["captured"]["body"].as_str().unwrap().to_owned();
-        let body_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&body_b64)
-            .unwrap();
-        let leaf_root = merkle_leaf_hash(&body_bytes);
-        resp.get_mut("captured").unwrap()["verification"]["inclusionProof"] = serde_json::json!({
-            "logIndex": 0,
-            "treeSize": 1,
-            "rootHash": hex::encode(leaf_root),
-            "hashes": []
-        });
-        parse_rekor_entry("captured", resp).expect("captured entry with valid inclusion proof");
+        // parse_rekor_entry_with_key with inclusionProof + matching logIndex + signed checkpoint
+        let leaf_bytes = b"{\"kind\":\"hashedrekord\"}";
+        let body_b64 = b64(leaf_bytes);
+        let leaf_root = merkle_leaf_hash(leaf_bytes);
+        let log_id_hex = "ab".repeat(32);
+        let set_payload = canonical_set_payload(&log_id_hex, 0, 1_700_000_000, &body_b64).unwrap();
+        let set_sig: p256::ecdsa::Signature = test_key.sign(set_payload.as_bytes());
+        let mut resp = HashMap::new();
+        resp.insert(
+            "captured".to_owned(),
+            serde_json::json!({
+                "body": body_b64,
+                "integratedTime": 1_700_000_000u64,
+                "logID": log_id_hex,
+                "logIndex": 0u64,
+                "verification": {
+                    "signedEntryTimestamp": b64(set_sig.to_der().as_bytes()),
+                    "inclusionProof": {
+                        "logIndex": 0,
+                        "treeSize": 1,
+                        "rootHash": hex::encode(leaf_root),
+                        "hashes": [],
+                        "checkpoint": sign_cp("rekor.sigstore.dev - test", 1, &leaf_root)
+                    }
+                }
+            }),
+        );
+        parse_rekor_entry_with_key("captured", resp, test_vk)
+            .expect("entry with valid signed inclusion proof");
 
-        // Checkpoint missing origin and mismatched tree size (L484, L494-496)
+        // Checkpoint missing separator, missing origin, mismatched tree size
         let root_hex = hex::encode(leaf_root);
         assert!(matches!(
-            verify_checkpoint_matches_root("", 1, &root_hex, "u"),
+            verify_checkpoint_matches_root("", 1, &root_hex, test_vk, "u"),
             Err(RekorError::InclusionProofInvalid { .. })
         ));
         assert!(matches!(
-            verify_checkpoint_matches_root("origin\n2\nAAAA\n", 1, &root_hex, "u"),
+            verify_checkpoint_matches_root("\n\n\u{2014} r s\n", 1, &root_hex, test_vk, "u"),
+            Err(RekorError::InclusionProofInvalid { .. })
+        ));
+        assert!(matches!(
+            verify_checkpoint_matches_root(
+                "origin\n2\nAAAA\n\n\u{2014} r s\n",
+                1,
+                &root_hex,
+                test_vk,
+                "u"
+            ),
             Err(RekorError::InclusionProofInvalid { .. })
         ));
 
-        // 2-leaf hex inclusion proof + invalid hash entries (L524, L539-541, L565-570, L591)
+        // 2-leaf hex inclusion proof + mismatched logIndex + missing checkpoint + invalid hash entries
         let h0 = merkle_leaf_hash(b"leaf0");
         let h1 = merkle_leaf_hash(b"leaf1");
         let root2 = merkle_interior_hash(&h0, &h1);
@@ -4417,16 +4743,23 @@ mod tests {
             "treeSize": 2,
             "rootHash": root2_hex,
             "hashes": [hex::encode(h1)],
-            "checkpoint": format!("origin\n2\n{}\n", b64(&root2))
+            "checkpoint": sign_cp("origin", 2, &root2)
         });
-        verify_rekor_json_inclusion_proof("u", &b64(b"leaf0"), 0, &proof_hex)
-            .expect("2-leaf hex inclusion proof with checkpoint");
+        verify_rekor_json_inclusion_proof("u", &b64(b"leaf0"), 0, &proof_hex, test_vk)
+            .expect("2-leaf hex inclusion proof with signed checkpoint");
+        // Mismatched logIndex (forged 1-leaf proof for entry at logIndex 42) must fail.
+        assert!(matches!(
+            verify_rekor_json_inclusion_proof("u", &b64(b"leaf0"), 42, &proof_hex, test_vk),
+            Err(RekorError::InclusionProofInvalid { .. })
+        ));
+        // Missing checkpoint must fail closed.
         assert!(matches!(
             verify_rekor_json_inclusion_proof(
                 "u",
                 &b64(b"leaf0"),
                 0,
-                &serde_json::json!({"logIndex": 0, "treeSize": 2, "rootHash": root2_hex, "hashes": [123]})
+                &serde_json::json!({"logIndex": 0, "treeSize": 2, "rootHash": root2_hex, "hashes": [hex::encode(h1)]}),
+                test_vk,
             ),
             Err(RekorError::InclusionProofInvalid { .. })
         ));
@@ -4435,7 +4768,18 @@ mod tests {
                 "u",
                 &b64(b"leaf0"),
                 0,
-                &serde_json::json!({"logIndex": 0, "treeSize": 2, "rootHash": root2_hex, "hashes": ["bad"]})
+                &serde_json::json!({"logIndex": 0, "treeSize": 2, "rootHash": root2_hex, "hashes": [123]}),
+                test_vk,
+            ),
+            Err(RekorError::InclusionProofInvalid { .. })
+        ));
+        assert!(matches!(
+            verify_rekor_json_inclusion_proof(
+                "u",
+                &b64(b"leaf0"),
+                0,
+                &serde_json::json!({"logIndex": 0, "treeSize": 2, "rootHash": root2_hex, "hashes": ["bad"]}),
+                test_vk,
             ),
             Err(RekorError::InclusionProofInvalid { .. })
         ));
@@ -4673,7 +5017,23 @@ mod tests {
             x509_parser::certificate::X509Certificate::from_der(other_ca.der()).unwrap();
         let log_id_bytes = [0xABu8; 32];
         let log_id_hex = hex::encode(log_id_bytes);
-        let canonical_body = b64(b"{\"kind\":\"dsse\"}");
+        let payload_sha256 = hex::encode(Sha256::digest(&payload_bytes));
+        let dsse_tlog_body = serde_json::json!({
+            "kind": "intoto",
+            "apiVersion": "0.0.2",
+            "spec": {
+                "content": {
+                    "payloadHash": {"algorithm": "sha256", "value": payload_sha256},
+                    "envelope": {
+                        "signatures": [{
+                            "sig": b64(good_dsse_sig.to_der().as_bytes()),
+                            "publicKey": b64(leaf.pem().as_bytes())
+                        }]
+                    }
+                }
+            }
+        });
+        let canonical_body = b64(dsse_tlog_body.to_string().as_bytes());
         let set_payload = canonical_set_payload(&log_id_hex, 0, now, &canonical_body).unwrap();
         let set_sig: p256::ecdsa::Signature = rekor_signing.sign(set_payload.as_bytes());
         let valid_tlog = serde_json::json!({
@@ -4682,6 +5042,28 @@ mod tests {
             "integratedTime": now.to_string(),
             "canonicalizedBody": canonical_body,
             "inclusionPromise": {"signedEntryTimestamp": b64(set_sig.to_der().as_bytes())}
+        });
+        let msg_tlog_body = serde_json::json!({
+            "kind": "hashedrekord",
+            "apiVersion": "0.0.1",
+            "spec": {
+                "data": {"hash": {"algorithm": "sha256", "value": artifact_hash}},
+                "signature": {
+                    "content": b64(good_msg_sig.to_der().as_bytes()),
+                    "publicKey": {"content": b64(leaf.pem().as_bytes())}
+                }
+            }
+        });
+        let msg_canonical_body = b64(msg_tlog_body.to_string().as_bytes());
+        let msg_set_payload =
+            canonical_set_payload(&log_id_hex, 0, now, &msg_canonical_body).unwrap();
+        let msg_set_sig: p256::ecdsa::Signature = rekor_signing.sign(msg_set_payload.as_bytes());
+        let valid_msg_tlog = serde_json::json!({
+            "logIndex": "0",
+            "logId": {"keyId": b64(&log_id_bytes)},
+            "integratedTime": now.to_string(),
+            "canonicalizedBody": msg_canonical_body,
+            "inclusionPromise": {"signedEntryTimestamp": b64(msg_set_sig.to_der().as_bytes())}
         });
 
         // Unsupported mediaType (L1882-1883, L1898)
@@ -4818,12 +5200,12 @@ mod tests {
             .verified
         );
 
-        // messageSignature: valid, wrong alg, wrong digest, wrong sig (L2060-2101)
+        // messageSignature: valid, transplanted tlog body, wrong alg, wrong digest, wrong sig
         let msg_bundle = serde_json::json!({
             "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
             "verificationMaterial": {
                 "certificate": {"rawBytes": b64(leaf.der())},
-                "tlogEntries": [valid_tlog]
+                "tlogEntries": [valid_msg_tlog]
             },
             "messageSignature": {
                 "messageDigest": {"algorithm": "SHA2_256", "digest": b64(artifact_digest.as_slice())},
@@ -4841,6 +5223,56 @@ mod tests {
         .unwrap();
         assert!(msg_ok.verified);
         assert_eq!(msg_ok.slsa_level, SlsaLevel::None);
+
+        // messageSignature with mismatched/transplanted DSSE tlog entry must fail closed.
+        let mut msg_transplanted = msg_bundle.clone();
+        msg_transplanted["verificationMaterial"]["tlogEntries"] = serde_json::json!([valid_tlog]);
+        assert!(
+            !SlsaVerifier::verify_bundle_json_with_anchors(
+                &artifact_hash,
+                &msg_transplanted.to_string(),
+                expected,
+                rekor_vk,
+                &[&ca_cert],
+                None,
+            )
+            .unwrap()
+            .verified
+        );
+        // Unit-cover helper edge cases for tlog_body_binds_* and rekor_cert_matches_leaf_der.
+        assert!(!rekor_cert_matches_leaf_der("!!!", leaf.der()));
+        assert!(!rekor_cert_matches_leaf_der(
+            &b64(&[0xff, 0xfe]),
+            leaf.der()
+        ));
+        assert!(!rekor_cert_matches_leaf_der(
+            &b64(b"not a cert"),
+            leaf.der()
+        ));
+        assert!(!tlog_body_binds_dsse(
+            &serde_json::json!({"kind": "dsse"}),
+            &payload_sha256,
+            &[],
+            leaf.der()
+        ));
+        assert!(!tlog_body_binds_dsse(
+            &serde_json::json!({"kind": "other", "spec": {}}),
+            &payload_sha256,
+            &[],
+            leaf.der()
+        ));
+        assert!(!tlog_body_binds_dsse(
+            &serde_json::json!({"kind": "dsse", "spec": {"payloadHash": {"algorithm": "sha256", "value": payload_sha256}}}),
+            &payload_sha256,
+            &[],
+            leaf.der(),
+        ));
+        assert!(!tlog_body_binds_message_signature(
+            &serde_json::json!({"kind": "hashedrekord"}),
+            &artifact_hash,
+            &[],
+            leaf.der()
+        ));
 
         let mut msg_bad_alg = msg_bundle.clone();
         msg_bad_alg["messageSignature"]["messageDigest"]["algorithm"] =

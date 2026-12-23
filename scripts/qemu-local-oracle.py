@@ -187,8 +187,14 @@ def prepare(case):
         runtime_fixture(data)
         write('.node-version', '24.21.0\n')
         write('mise.toml', '[tools]\nnode = "24.21.0"\n[env]\nQEMU_MUST_NOT_AUTO_APPLY = "unsafe"\n')
-    if case in {'hooks-run', 'hooks-status'}:
+    if case == 'hooks-status':
         write('.git/hooks/pre-commit', '#!/bin/sh\nprintf "executed fixture pre-commit\\n" > hook-executed.txt\n', 0o755)
+    if case == 'hooks-run':
+        write('.git/hooks/pre-commit', '#!/bin/sh\n# OMG Pre-commit Hook\n# Warns if omg.lock has unstaged changes\n\nif [ -f "omg.lock" ]; then\n    # Check if omg.lock is modified but not staged\n    if git diff --name-only | grep -q "^omg.lock$"; then\n        echo ""\n        echo "⚠  Warning: omg.lock has unstaged changes"\n        echo "   Consider staging it with: git add omg.lock"\n        echo ""\n    fi\nfi\n\n# Continue with commit\nexit 0\n', 0o755)
+        write('omg.lock', 'schema_version = 1\n')
+        subprocess.run(['git', 'add', 'omg.lock'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'add lock'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        write('omg.lock', 'schema_version = 1\n# unstaged modification\n')
     if case == 'hook-uninstall':
         write(home / '.bashrc', 'alias keep="echo preserved"\n# OMG Package Manager\neval "$(omg hook bash)"\nexport KEEP_VALUE=42\n')
     if case == 'snapshot-list':
@@ -396,7 +402,7 @@ def hook_contract(case, home, stdout, before):
             expected = 'installed (OMG)' if Path('.git/hooks', name).exists() else 'not installed'
             require(f'{name} - {expected}' in stdout, 'hook status disagrees with actual installed hook')
     elif case == 'hooks-run':
-        require(regular_text('hook-executed.txt') == 'executed fixture pre-commit\n' and 'Running pre-commit hook...' in stdout and 'Hook completed successfully' in stdout, 'hooks run did not execute controlled hook')
+        require('Warning: omg.lock has unstaged changes' in stdout and 'Running pre-commit hook...' in stdout and 'Hook completed successfully' in stdout, 'hooks run did not execute OMG-managed pre-commit hook')
     elif case == 'hook-uninstall':
         rc = home / '.bashrc'; backup = home / '.bashrc.omg-backup'
         require(regular_text(rc) == 'alias keep="echo preserved"\nexport KEEP_VALUE=42\n' and identity(backup) == before['files'][str(rc)], 'hook uninstall damaged unrelated shell content or backup')

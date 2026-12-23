@@ -617,9 +617,27 @@ fi
             return Ok(());
         }
 
-        let add = Command::new("git")
+        let hardened_git = || -> Result<Command> {
+            #[cfg(unix)]
+            let git = crate::core::privilege::root_controlled_program_path("git")
+                .context("Failed to locate root-controlled git binary")?;
+            #[cfg(not(unix))]
+            let git = PathBuf::from("git");
+            let mut cmd = Command::new(git);
+            cmd.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "protocol.ext.allow=never",
+            ])
+            .current_dir(&self.root);
+            Ok(cmd)
+        };
+
+        let add = hardened_git()?
             .args(["add", "--", "omg.lock"])
-            .current_dir(&self.root)
             .output()
             .context("Failed to run git add for omg.lock")?;
         if !add.status.success() {
@@ -629,9 +647,8 @@ fi
             );
         }
 
-        let changed = Command::new("git")
+        let changed = hardened_git()?
             .args(["diff", "--cached", "--quiet", "--", "omg.lock"])
-            .current_dir(&self.root)
             .output()
             .context("Failed to inspect staged omg.lock")?;
         match changed.status.code() {
@@ -643,9 +660,8 @@ fi
             ),
         }
 
-        let commit = Command::new("git")
+        let commit = hardened_git()?
             .args(["commit", "--only", "-m", message, "--", "omg.lock"])
-            .current_dir(&self.root)
             .output()
             .context("Failed to run git commit for omg.lock")?;
         if !commit.status.success() {
@@ -1011,11 +1027,19 @@ mod tests {
         let staged = git(root, &["ls-files", "--stage", "--", "other.txt"]);
         let head = git(root, &["rev-parse", "HEAD"]);
         std::fs::write(root.join("omg.lock"), "new lock\n").unwrap();
+        // A planted repository pre-commit hook must never execute (core.hooksPath=/dev/null).
+        let hook_marker = root.join("hook-ran");
         let hook = root.join(".git/hooks/pre-commit");
-        std::fs::write(&hook, "#!/bin/sh\necho 'nothing to commit' >&2\nexit 1\n").unwrap();
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch {}\nexit 1\n", hook_marker.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert!(workspace.git_commit_lock("Rejected update").is_err());
+        // Trigger a legitimate git commit rejection (empty commit message) without invoking repo hooks.
+        assert!(workspace.git_commit_lock("").is_err());
+        assert!(!hook_marker.exists());
         assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
         assert_eq!(
             git(root, &["ls-files", "--stage", "--", "other.txt"]),

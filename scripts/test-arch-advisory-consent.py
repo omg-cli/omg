@@ -237,7 +237,11 @@ def main():
     (args.output / "hosts").write_text(source.private_hosts(Path("/etc/hosts").read_text()))
     (args.output / "nsswitch.conf").write_text(source.private_hosts_nss(Path("/etc/nsswitch.conf").read_text()))
     certificates(args.output, source.ARCH_HOST)
-    command = ["bwrap", "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/root", "--size", str(64 * 1024 * 1024), "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind", str(args.output), str(args.output), "--bind", str(args.profiles), str(args.profiles)]
+    etc_omg = Path("/etc/omg")
+    created_etc_omg = not etc_omg.exists() and not etc_omg.is_symlink()
+    if created_etc_omg:
+        etc_omg.mkdir(mode=0o755)
+    command = ["bwrap", "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/root", "--tmpfs", "/etc/omg", "--size", str(64 * 1024 * 1024), "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind", str(args.output), str(args.output), "--bind", str(args.profiles), str(args.profiles)]
     for filename, destination in (("hosts", "/etc/hosts"), ("nsswitch.conf", "/etc/nsswitch.conf"), ("ca.crt", "/etc/ssl/certs/ca-certificates.crt")):
         command.extend(["--ro-bind", str(args.output / filename), str(Path(destination).resolve(strict=True))])
     command.extend(["--", "/usr/bin/python3", str(Path(__file__).resolve()), "--inside", "--unit", str(args.unit), "--output", str(args.output), "--profiles", str(args.profiles), "--coverage", args.coverage])
@@ -245,6 +249,11 @@ def main():
         result = subprocess.run(command, timeout=180)
         assert result.returncode == 0, "isolated native consent drill failed"
     finally:
+        if created_etc_omg:
+            try:
+                etc_omg.rmdir()
+            except OSError:
+                pass
         assert all(sha(path) == digest for path, digest in originals.items()), "host configuration changed"
 
 

@@ -405,6 +405,51 @@ fn base_client_builder(
         .tcp_nodelay(true)
 }
 
+/// DNS resolver for [`SHARED_CLIENT`] and [`DOWNLOAD_CLIENT`] that validates
+/// every resolved IP against [`is_public_address`] and returns those exact
+/// pinned socket addresses to hyper, blocking SSRF and DNS rebinding across
+/// redirects (CWE-918).
+#[derive(Debug, Default)]
+struct PublicDnsResolver;
+
+fn filter_public_dns_addrs(
+    host: &str,
+    addrs: Vec<std::net::SocketAddr>,
+    allow_loopback: bool,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS lookup returned no addresses for {host}"),
+        ));
+    }
+    let all_allowed = if allow_loopback && is_localhost_name(host) {
+        addrs.iter().all(|addr| addr.ip().is_loopback())
+    } else {
+        addrs.iter().all(|addr| is_public_address(addr.ip()))
+    };
+    if !all_allowed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing connection to non-public resolved address for {host}"),
+        ));
+    }
+    Ok(addrs)
+}
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let validated = filter_public_dns_addrs(&host, addrs, crate::core::paths::test_mode())?;
+            let iter: reqwest::dns::Addrs = Box::new(validated.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Build HTTP client with standard configuration.
 ///
 /// This function uses `.expect()` because:
@@ -425,6 +470,7 @@ fn build_client(
 ) -> Client {
     let mut builder = base_client_builder(connect_timeout, read_timeout)
         .user_agent("omg-package-manager")
+        .dns_resolver(std::sync::Arc::new(PublicDnsResolver))
         .redirect(redirect_policy())
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(90));
@@ -527,6 +573,14 @@ mod tests {
         assert!(validate_resolved_addresses(&[public], true).is_err());
         assert!(validate_resolved_addresses(&[loopback, public], true).is_err());
         assert!(validate_resolved_addresses(&[], false).is_err());
+
+        // PublicDnsResolver IP pinning filter blocks private/metadata/loopback DNS rebinding.
+        assert!(filter_public_dns_addrs("example.com", vec![public], false).is_ok());
+        assert!(filter_public_dns_addrs("example.com", vec![], false).is_err());
+        assert!(filter_public_dns_addrs("rebind.example", vec![private], false).is_err());
+        assert!(filter_public_dns_addrs("rebind.example", vec![public, loopback], false).is_err());
+        assert!(filter_public_dns_addrs("localhost", vec![loopback], false).is_err());
+        assert!(filter_public_dns_addrs("localhost", vec![loopback], true).is_ok());
     }
 
     #[test]

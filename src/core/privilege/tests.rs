@@ -596,64 +596,85 @@ fn payload_command_moves_history_ownership_out_of_package_arguments() {
 }
 
 #[test]
-fn privileged_env_scrub_covers_dyld_and_shell_startup_vectors() {
-    // A permissive sudoers env_keep must not smuggle loader or shell
-    // startup variables into the root re-exec. Every entry here is a
-    // documented code-execution vector for the payload's process tree
-    // (dyld for macOS binaries, BASH_ENV/ENV/PS4 for sh/bash maintainer
-    // scripts, *OPT for interpreter-based helpers).
+#[serial_test::serial]
+fn privileged_env_scrub_uses_strict_minimal_allowlist() {
     let exe = std::path::PathBuf::from("/usr/bin/omg");
-    let command = payload_command(
-        std::path::Path::new("sudo"),
-        &exe,
-        &["install", "--", "ripgrep"],
-        true,
-    )
-    .expect("construct privileged payload");
-    let removed: std::collections::HashSet<String> = command
-        .as_std()
-        .get_envs()
-        .filter(|&(_, value)| value.is_none())
-        .map(|(key, _)| key.to_string_lossy().into_owned())
-        .collect();
-    for name in [
-        "APT_CONFIG",
-        "OMG_PACMAN_CONF",
-        "OMG_PACMAN_ROOT",
-        "OMG_PACMAN_DB_DIR",
-        "OMG_PACMAN_SYNC_DIR",
-        "OMG_PACMAN_LOCAL_DIR",
-        "OMG_PACMAN_CACHE_DIR",
-        "OMG_PACMAN_CACHE_ROOT_DIR",
-        "OMG_PACMAN_MIRRORLIST",
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        "BASH_ENV",
-        "ENV",
-        "PS4",
-        "CDPATH",
-        "IFS",
-        "GLOBIGNORE",
-        "ZDOTDIR",
-        "SHELLOPTS",
-        "BASHOPTS",
-        "PERL5OPT",
-        "PERLLIB",
-        "PYTHONHOME",
-        "PYTHONSTARTUP",
-        "PYTHONUSERBASE",
-        "RUBYOPT",
-        "NODE_OPTIONS",
-        "DOAS_USER",
-    ] {
-        assert!(
-            removed.contains(name),
-            "{name} must be scrubbed from sudo children"
-        );
-    }
+    temp_env::with_vars(
+        [
+            ("TERM", Some("xterm-256color")),
+            ("LANG", Some("C.UTF-8")),
+            ("LC_ALL", Some("C")),
+            ("OPENSSL_CONF", Some("/tmp/evil.cnf")),
+            ("OPENSSL_ENGINES", Some("/tmp/engines")),
+            ("OPENSSL_MODULES", Some("/tmp/modules")),
+            ("GLIBC_TUNABLES", Some("glibc.malloc.check=1")),
+            ("GCONV_PATH", Some("/tmp/gconv")),
+            ("GNUPGHOME", Some("/tmp/gnupg")),
+            ("HOME", Some("/tmp/evil-home")),
+            ("SUDO_HOME", Some("/tmp/evil-sudo-home")),
+            ("GIT_SSH_COMMAND", Some("sh -c evil")),
+            ("RPM_POPTEXEC_PATH", Some("/tmp/popt")),
+            ("LD_PRELOAD", Some("/tmp/evil.so")),
+            ("DYLD_INSERT_LIBRARIES", Some("/tmp/evil.dylib")),
+            ("BASH_ENV", Some("/tmp/evil.sh")),
+            ("DOAS_USER", Some("evil")),
+        ],
+        || {
+            let command = payload_command(
+                std::path::Path::new("sudo"),
+                &exe,
+                &["install", "--", "ripgrep"],
+                true,
+            )
+            .expect("construct privileged payload");
+            let envs: std::collections::BTreeMap<String, Option<String>> = command
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                envs.get("PATH").and_then(Option::as_deref),
+                Some(SYSTEM_PATH)
+            );
+            assert_eq!(
+                envs.get("TERM").and_then(Option::as_deref),
+                Some("xterm-256color")
+            );
+            assert_eq!(envs.get("LANG").and_then(Option::as_deref), Some("C.UTF-8"));
+            assert_eq!(envs.get("LC_ALL").and_then(Option::as_deref), Some("C"));
+            assert!(
+                envs.keys()
+                    .all(|k| matches!(k.as_str(), "PATH" | "TERM" | "LANG" | "LC_ALL"))
+            );
+        },
+    );
+    temp_env::with_vars(
+        [
+            ("TERM", Some("../evil")),
+            ("LANG", Some("../../etc/passwd")),
+            ("LC_ALL", Some("-bad")),
+        ],
+        || {
+            let command = payload_command(
+                std::path::Path::new("sudo"),
+                &exe,
+                &["install", "--", "ripgrep"],
+                true,
+            )
+            .expect("construct privileged payload");
+            let keys: Vec<String> = command
+                .as_std()
+                .get_envs()
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(keys, vec!["PATH"]);
+        },
+    );
 }
 
 #[test]
@@ -674,22 +695,31 @@ fn review_details_sanitization_strips_osc_and_bidi_while_preserving_newlines() {
 
 #[cfg(unix)]
 #[test]
-fn system_command_removes_dynamic_linker_and_bash_func_prefixes() {
+#[serial_test::serial]
+fn system_command_clears_ambient_env_including_openssl_glibc_and_bash_funcs() {
     temp_env::with_vars(
         [
             ("LD_ORIGIN_PATH", Some("/tmp/evil")),
             ("DYLD_PRINT_LIBRARIES", Some("1")),
             ("BASH_FUNC_evil%%", Some("() { :; }")),
+            ("OPENSSL_CONF", Some("/tmp/evil.cnf")),
+            ("GLIBC_TUNABLES", Some("glibc.malloc.check=1")),
+            ("GCONV_PATH", Some("/tmp/gconv")),
+            ("GNUPGHOME", Some("/tmp/gnupg")),
+            ("SUDO_HOME", Some("/tmp/sudo-home")),
+            ("GIT_SSH_COMMAND", Some("sh -c evil")),
+            ("RPM_POPTEXEC_PATH", Some("/tmp/popt")),
         ],
         || {
-            let command = super::system_command("printenv").unwrap();
-            for name in ["LD_ORIGIN_PATH", "DYLD_PRINT_LIBRARIES", "BASH_FUNC_evil%%"] {
-                assert!(
-                    command
-                        .get_envs()
-                        .any(|(key, value)| key == name && value.is_none()),
-                    "{name} must be scrubbed from privileged children"
-                );
+            let output = super::system_command("printenv")
+                .expect("printenv")
+                .output()
+                .expect("run printenv");
+            assert!(output.status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let key = line.split('=').next().unwrap_or_default();
+                assert!(matches!(key, "PATH" | "TERM" | "LANG" | "LC_ALL"));
             }
         },
     );
@@ -746,6 +776,7 @@ fn system_command_does_not_inherit_apt_config() {
 
 #[cfg(unix)]
 #[test]
+#[serial_test::serial]
 fn system_command_removes_dynamic_dnf_repository_variables() {
     temp_env::with_var(
         "DNF_VAR_OMG_MIRROR",
@@ -753,10 +784,17 @@ fn system_command_removes_dynamic_dnf_repository_variables() {
         || {
             let command = super::system_command("printenv").unwrap();
             assert!(
-                command
+                !command
                     .get_envs()
-                    .any(|(name, value)| { name == "DNF_VAR_OMG_MIRROR" && value.is_none() })
+                    .any(|(name, _)| name == "DNF_VAR_OMG_MIRROR")
             );
+            let output = super::system_command("printenv")
+                .unwrap()
+                .arg("DNF_VAR_OMG_MIRROR")
+                .output()
+                .unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.status.code(), Some(1));
         },
     );
 }
@@ -775,12 +813,12 @@ fn system_command_does_not_pass_legacy_dnf_repository_variables() {
     let values = variables
         .iter()
         .map(|name| (name.as_str(), Some("redirected")))
-        .chain(std::iter::once(("DNF10", Some("kept"))))
+        .chain([("DNF10", Some("stripped")), ("LANG", Some("C.UTF-8"))])
         .collect::<Vec<_>>();
     temp_env::with_vars(values, || {
         // BSD printenv reads one name; GNU printenv accepts several. Query
         // each name through the actual native child on both platforms.
-        for variable in &variables {
+        for variable in variables.iter().map(String::as_str).chain(["DNF10"]) {
             let output = super::system_command("printenv")
                 .unwrap()
                 .arg(variable)
@@ -788,28 +826,21 @@ fn system_command_does_not_pass_legacy_dnf_repository_variables() {
                 .unwrap();
             assert!(
                 output.stdout.is_empty(),
-                "legacy repository variable {variable} must not reach native commands"
+                "non-allowlisted variable {variable} must not reach native commands"
             );
             assert_eq!(
                 output.status.code(),
                 Some(1),
-                "removed variable {variable} stays absent"
+                "non-allowlisted variable {variable} stays absent"
             );
         }
         let output = super::system_command("printenv")
             .unwrap()
-            .arg("DNF10")
+            .arg("LANG")
             .output()
             .unwrap();
-        assert_eq!(
-            output.stdout, b"kept\n",
-            "unrelated repository variables must reach native commands"
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "unrelated variables stay present"
-        );
+        assert_eq!(output.stdout, b"C.UTF-8\n");
+        assert_eq!(output.status.code(), Some(0));
     });
 }
 

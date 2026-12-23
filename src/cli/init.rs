@@ -977,10 +977,48 @@ fn systemd_exec_start_line(omgd_path: Option<&Path>) -> String {
     )
 }
 
-fn create_systemd_service() -> Result<()> {
-    let home = std::env::var("HOME")?;
-    let service_dir = format!("{home}/.config/systemd/user");
-    std::fs::create_dir_all(&service_dir)?;
+fn write_systemd_unit_safely(service_dir: &Path, service_content: &str) -> Result<()> {
+    std::fs::create_dir_all(service_dir)?;
+    let dir_meta = std::fs::symlink_metadata(service_dir)?;
+    anyhow::ensure!(
+        !dir_meta.file_type().is_symlink() && dir_meta.file_type().is_dir(),
+        "Refusing symlinked systemd unit directory: {}",
+        service_dir.display()
+    );
+    let unit_path = service_dir.join("omgd.service");
+    match std::fs::symlink_metadata(&unit_path) {
+        Ok(meta) => anyhow::ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            "Refusing symlink or non-regular systemd unit file: {}",
+            unit_path.display()
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(service_dir)?;
+    temp.as_file_mut().write_all(service_content.as_bytes())?;
+    temp.as_file_mut().sync_all()?;
+    temp.persist(&unit_path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn resolve_systemctl_program() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        crate::core::privilege::root_controlled_program_path("systemctl")
+            .context("Failed to locate root-controlled systemctl binary")
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from("systemctl"))
+    }
+}
+
+fn create_systemd_service_with(
+    home: &Path,
+    resolve_systemctl: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
+    let service_dir = home.join(".config/systemd/user");
 
     // Pin ExecStart to the omgd shipped next to this omg; fall back to the
     // historical %h/.local/bin location when it cannot be resolved.
@@ -1002,9 +1040,11 @@ WantedBy=default.target
 "
     );
 
-    std::fs::write(format!("{service_dir}/omgd.service"), service_content)?;
+    write_systemd_unit_safely(&service_dir, &service_content)?;
 
-    let reload = Command::new("systemctl")
+    let systemctl = resolve_systemctl()?;
+
+    let reload = Command::new(&systemctl)
         .args(["--user", "daemon-reload", "--"])
         .status()
         .context("Failed to run systemctl --user daemon-reload")?;
@@ -1012,7 +1052,7 @@ WantedBy=default.target
         anyhow::bail!("systemctl --user daemon-reload failed with {reload}");
     }
 
-    let enable = Command::new("systemctl")
+    let enable = Command::new(&systemctl)
         .args(["--user", "enable", "--now", "--", "omgd.service"])
         .status()
         .context("Failed to enable the omgd systemd user service")?;
@@ -1021,6 +1061,11 @@ WantedBy=default.target
     }
 
     Ok(())
+}
+
+fn create_systemd_service() -> Result<()> {
+    let home = std::env::var("HOME")?;
+    create_systemd_service_with(Path::new(&home), resolve_systemctl_program)
 }
 
 async fn capture_environment(stdout: &mut io::Stdout) -> Result<()> {
@@ -1179,6 +1224,26 @@ mod tests {
         assert_eq!(line, format!("ExecStart={}", systemd_quote_exec_path(path)));
         assert!(!systemd_exec_start_line(None).contains("--foreground"));
         assert!(!line.contains("--foreground"));
+
+        // Symlink-safe systemd unit write succeeds on regular paths and rejects symlink targets.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit_dir = dir.path().join("user");
+        write_systemd_unit_safely(&unit_dir, "[Unit]\n").expect("fresh write");
+        write_systemd_unit_safely(&unit_dir, "[Unit]\nDescription=updated\n")
+            .expect("replace regular unit");
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside");
+            std::fs::write(&target, "keep").expect("write outside");
+            let link_dir = dir.path().join("link-dir");
+            std::os::unix::fs::symlink(&unit_dir, &link_dir).expect("symlink dir");
+            assert!(write_systemd_unit_safely(&link_dir, "[Unit]\n").is_err());
+            let unit_file = unit_dir.join("omgd.service");
+            std::fs::remove_file(&unit_file).expect("rm unit");
+            std::os::unix::fs::symlink(&target, &unit_file).expect("symlink unit");
+            assert!(write_systemd_unit_safely(&unit_dir, "[Unit]\n").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        }
     }
 
     #[test]
@@ -1502,5 +1567,44 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_systemd_service_with_writes_unit_and_invokes_systemctl_safely() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _ = resolve_systemctl_program();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_systemctl = dir.path().join("fake-systemctl");
+        std::fs::write(&fake_systemctl, "#!/bin/sh\nexit 0\n").expect("write fake systemctl");
+        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake systemctl");
+
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).expect("mkdir home");
+        create_systemd_service_with(&home, || Ok(fake_systemctl.clone()))
+            .expect("systemd service setup");
+        assert!(home.join(".config/systemd/user/omgd.service").is_file());
+
+        // Exercise create_systemd_service() wrapper safely via a symlinked unit dir.
+        let bad_home = dir.path().join("bad-home");
+        std::fs::create_dir_all(bad_home.join(".config/systemd")).expect("mkdir systemd");
+        std::os::unix::fs::symlink(dir.path(), bad_home.join(".config/systemd/user"))
+            .expect("symlink user dir");
+        temp_env::with_var("HOME", Some(bad_home.as_os_str()), || {
+            assert!(create_systemd_service().is_err());
+        });
+
+        // Non-NotFound symlink_metadata error (permission denied on unreadable unit dir for non-root).
+        let blocked_dir = dir.path().join("blocked");
+        std::fs::create_dir(&blocked_dir).expect("mkdir blocked");
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let err = write_systemd_unit_safely(&blocked_dir, "[Unit]\n");
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 700");
+        assert!(crate::core::is_root() || err.is_err());
     }
 }

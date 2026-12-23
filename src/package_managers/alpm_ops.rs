@@ -3005,11 +3005,15 @@ impl PreparedAdvisoryAdmission {
         if let Some(signals) = signals.as_ref() {
             signals.check()?;
         }
-        let policy = crate::core::security::SecurityPolicy::load_current()?;
-        let profile = serde_json::to_vec(&crate::config::Settings::load()?.aur)?;
         let invoking_uid = crate::core::privilege::invoking_uid()?;
         anyhow::ensure!(
-            policy == self.policy && profile == self.profile && invoking_uid == self.invoking_uid,
+            invoking_uid == self.invoking_uid,
+            "Effective policy, AUR profile or invoking identity changed before commit"
+        );
+        let policy = crate::core::security::SecurityPolicy::load_current()?;
+        let profile = serde_json::to_vec(&crate::config::Settings::load()?.aur)?;
+        anyhow::ensure!(
+            policy == self.policy && profile == self.profile,
             "Effective policy, AUR profile or invoking identity changed before commit"
         );
         let current =
@@ -4000,7 +4004,8 @@ mod tests {
         let policy = crate::core::security::SecurityPolicy::load_current()?;
         anyhow::ensure!(
             policy == crate::core::security::SecurityPolicy::default()
-                && crate::core::paths::config_dir() == std::path::Path::new("/root/.config/omg"),
+                && crate::core::paths::config_dir()
+                    == std::path::Path::new(crate::core::paths::ROOT_CONFIG_DIR),
             "native consent fixture requires its empty private root configuration"
         );
         let fixture = RepositoryFixture::new()?;

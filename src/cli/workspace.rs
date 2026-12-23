@@ -515,7 +515,12 @@ fn run_project_command(project: &WorkspaceProject, command: &str, args: &[String
         } else {
             custom_cmd.clone()
         };
-        let status = std::process::Command::new("sh")
+        #[cfg(unix)]
+        let sh_program = crate::core::privilege::root_controlled_program_path("sh")
+            .context("Failed to locate root-controlled sh binary")?;
+        #[cfg(not(unix))]
+        let sh_program = std::path::PathBuf::from("sh");
+        let status = std::process::Command::new(sh_program)
             .arg("-c")
             .arg(&sh_command)
             .arg("sh")

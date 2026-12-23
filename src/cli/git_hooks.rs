@@ -70,13 +70,25 @@ fi
 exit 0
 "#;
 
+fn trusted_program(name: &str) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        crate::core::privilege::root_controlled_program_path(name)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from(name))
+    }
+}
+
 /// Resolve the hook directory Git actually executes.
 ///
 /// `git rev-parse --git-path hooks` honors `core.hooksPath` and the common
 /// repository directory used by linked worktrees. Appending `hooks` to
 /// `--git-dir` does neither.
 fn get_hooks_dir_at(cwd: &Path) -> Result<PathBuf> {
-    let output = std::process::Command::new("git")
+    let git = trusted_program("git")?;
+    let output = std::process::Command::new(git)
         .args(["rev-parse", "--git-path", "hooks"])
         .current_dir(cwd)
         .output()
@@ -97,6 +109,66 @@ fn get_hooks_dir_at(cwd: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     let hooks = std::str::from_utf8(hooks)?.trim_end_matches('\r');
     Ok(cwd.join(hooks))
+}
+
+/// Resolve the repository's default `<git-common-dir>/hooks` directory without
+/// honoring untrusted repository `core.hooksPath` settings (CWE-426 / CWE-78).
+fn get_repo_default_hooks_dir_at(cwd: &Path) -> Result<PathBuf> {
+    let git = trusted_program("git")?;
+    let output = std::process::Command::new(git)
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+        .context("Failed to run git rev-parse")?;
+    if !output.status.success() {
+        anyhow::bail!("Not a git repository");
+    }
+    let common = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    anyhow::ensure!(!common.is_empty(), "Git returned an empty common dir");
+    #[cfg(unix)]
+    let common = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(common)
+    };
+    #[cfg(not(unix))]
+    let common = std::str::from_utf8(common)?.trim_end_matches('\r');
+    Ok(cwd.join(common).join("hooks"))
+}
+
+#[cfg(unix)]
+fn verify_hook_ownership_and_mode_for(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    euid: u32,
+    egid: u32,
+) -> Result<()> {
+    anyhow::ensure!(
+        uid == euid || uid == 0,
+        "Refusing to execute hook not owned by current user or root: {}",
+        path.display()
+    );
+    let untrusted_group_write = mode & 0o020 != 0 && (uid == 0 || gid != egid);
+    anyhow::ensure!(
+        mode & 0o002 == 0 && !untrusted_group_write,
+        "Refusing to execute group- or world-writable hook: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_hook_ownership_and_mode(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    verify_hook_ownership_and_mode_for(
+        path,
+        metadata.uid(),
+        metadata.gid(),
+        metadata.mode(),
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    )
 }
 
 /// Get the hooks directory for the current repository.
@@ -326,29 +398,63 @@ pub fn status() -> Result<()> {
 
 /// Run a specific hook manually
 pub fn run_hook(hook_name: &str) -> Result<()> {
+    let cwd = std::env::current_dir().context("Failed to read current directory")?;
+    run_hook_in(&cwd, hook_name)
+}
+
+fn run_hook_in(cwd: &Path, hook_name: &str) -> Result<()> {
     // SECURITY: only the hooks OMG manages may be executed; joining raw input
     // onto the hooks directory would allow `omg hooks run ../../some/exec`
     // to escape .git/hooks entirely.
+    let Some(&(_, expected_script)) = MANAGED_HOOKS.iter().find(|&&(name, _)| name == hook_name)
+    else {
+        anyhow::bail!(
+            "Unknown hook '{hook_name}'. Managed hooks: {}",
+            MANAGED_HOOKS
+                .iter()
+                .map(|hook| hook.0)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    };
+
+    // Never honor untrusted repo `core.hooksPath` when executing hooks: always
+    // resolve `<git-common-dir>/hooks`, refuse symlinks/untrusted permissions,
+    // and verify the installed file matches the exact OMG-managed script before
+    // running it with a root-controlled `/bin/sh`.
+    let hooks_dir = get_repo_default_hooks_dir_at(cwd)?;
+    let dir_meta = fs::symlink_metadata(&hooks_dir)
+        .with_context(|| format!("Hook '{hook_name}' is not installed"))?;
     anyhow::ensure!(
-        MANAGED_HOOKS.iter().any(|&(name, _)| name == hook_name),
-        "Unknown hook '{hook_name}'. Managed hooks: {}",
-        MANAGED_HOOKS
-            .iter()
-            .map(|hook| hook.0)
-            .collect::<Vec<_>>()
-            .join(", ")
+        !dir_meta.file_type().is_symlink() && dir_meta.file_type().is_dir(),
+        "Refusing to execute hook from symlinked hooks directory: {}",
+        hooks_dir.display()
     );
+    #[cfg(unix)]
+    verify_hook_ownership_and_mode(&hooks_dir, &dir_meta)?;
 
-    let hooks_dir = get_hooks_dir()?;
     let hook_path = hooks_dir.join(hook_name);
-
-    if !hook_path.exists() {
+    let Some(content) = read_hook_file(&hook_path)? else {
         anyhow::bail!("Hook '{hook_name}' is not installed");
+    };
+    #[cfg(unix)]
+    {
+        // `read_hook_file` already opens with `O_NOFOLLOW` and checks `is_file()`.
+        let hook_meta = fs::symlink_metadata(&hook_path)?;
+        verify_hook_ownership_and_mode(&hook_path, &hook_meta)?;
     }
+    anyhow::ensure!(
+        content == expected_script,
+        "Refusing to execute modified or non-OMG hook '{hook_name}': {}",
+        hook_path.display()
+    );
 
     println!("{} Running {hook_name} hook...\n", style::header("OMG"));
 
-    let status = std::process::Command::new(&hook_path)
+    let sh = trusted_program("sh")?;
+    let status = std::process::Command::new(sh)
+        .args(["-c", expected_script])
+        .current_dir(cwd)
         .status()
         .with_context(|| format!("Failed to execute {hook_name} hook"))?;
 
@@ -560,5 +666,81 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("Unknown hook 'not-a-managed-hook'"));
         assert!(msg.contains("pre-commit"));
+    }
+
+    #[test]
+    fn run_hook_ignores_core_hooks_path_and_verifies_managed_hook_integrity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        git(dir.path(), &["init", "-q"]);
+        let evil_dir = dir.path().join("evil-hooks");
+        fs::create_dir(&evil_dir)?;
+        let marker = dir.path().join("pwned");
+        let evil_hook = evil_dir.join("pre-commit");
+        fs::write(
+            &evil_hook,
+            format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        )
+        .expect("write evil hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&evil_hook, fs::Permissions::from_mode(0o755))?;
+            assert!(
+                verify_hook_ownership_and_mode_for(&evil_hook, 99999, 99999, 0o755, 1000, 1000)
+                    .is_err()
+            );
+        }
+        git(
+            dir.path(),
+            &["config", "core.hooksPath", evil_dir.to_str().unwrap()],
+        );
+
+        // Missing in real .git/hooks even though core.hooksPath points to evil_dir -> must NOT run evil hook!
+        assert!(run_hook_in(dir.path(), "pre-commit").is_err());
+        assert!(!marker.exists());
+
+        // Modified hook in real .git/hooks -> refused.
+        let real_hooks = dir.path().join(".git/hooks");
+        fs::create_dir_all(&real_hooks)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&real_hooks, fs::Permissions::from_mode(0o755))?;
+        }
+        let real_pre_commit = real_hooks.join("pre-commit");
+        fs::write(&real_pre_commit, "#!/bin/sh\necho tampered\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&real_pre_commit, fs::Permissions::from_mode(0o755))?;
+        }
+        assert!(run_hook_in(dir.path(), "pre-commit").is_err());
+
+        // Group/world-writable managed hook -> refused on Unix.
+        fs::write(&real_pre_commit, PRE_COMMIT_HOOK)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&real_pre_commit, fs::Permissions::from_mode(0o777))?;
+            assert!(run_hook_in(dir.path(), "pre-commit").is_err());
+            fs::set_permissions(&real_pre_commit, fs::Permissions::from_mode(0o755))?;
+        }
+
+        // Exact unmodified OMG-managed hook in real .git/hooks succeeds.
+        run_hook_in(dir.path(), "pre-commit")?;
+        assert!(!marker.exists());
+
+        // Symlinked .git/hooks directory is refused.
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&real_hooks)?;
+            std::os::unix::fs::symlink(&evil_dir, &real_hooks)?;
+            assert!(run_hook_in(dir.path(), "pre-commit").is_err());
+        }
+
+        // Non-git directory fails get_repo_default_hooks_dir_at.
+        let non_git = tempfile::tempdir()?;
+        assert!(get_repo_default_hooks_dir_at(non_git.path()).is_err());
+        Ok(())
     }
 }

@@ -1104,7 +1104,7 @@ def unpack_evidence(archive, directory):
                 target.mkdir(mode=0o700, exist_ok=True)
                 continue
             total += member.size
-            require(0 <= member.size <= 64 * 1024 ** 2 and total <= 512 * 1024 ** 2,
+            require(0 <= member.size <= 64 * 1024 ** 2 and total <= 1024 ** 3,
                     'Returned archive exceeds its extraction budget')
             with bundle.extractfile(member) as source, target.open('xb') as output:
                 remaining = member.size
@@ -2446,8 +2446,8 @@ def validate_evidence(evidence, profiles, artifacts, commit):
             require(raw.read(8) == bytes.fromhex('8172666f72706cff'), 'Not an x86_64 LLVM raw profile')
         grouped[match[1]].append(path)
     require(all(grouped.values()), 'One or more stages have no raw profiles')
-    require(sum(p.stat().st_size for rows in grouped.values() for p in rows) <= 512 * 1024 ** 2,
-            'Supplemental profiles exceed the 512 MiB return budget')
+    require(sum(p.stat().st_size for rows in grouped.values() for p in rows) <= 1024 ** 3,
+            'Supplemental profiles exceed the 1 GiB return budget')
     cli_modules = {PROFILE.fullmatch(p.name)[3] for p in grouped['cli-q']}
     require(len(cli_modules) == 1, 'Safe CLI identity must produce one module signature')
     suite = ET.Element('testsuite', name='extra-native-coverage', tests=str(len(CASES)))

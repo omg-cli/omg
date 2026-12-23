@@ -144,8 +144,19 @@ pub fn run(stack: &str, name: &str) -> Result<()> {
 
     if !target_dir.join(".git").exists() {
         println!("  {} Initializing git...", style::dim("→"));
-        let status = Command::new("git")
-            .arg("init")
+        #[cfg(unix)]
+        let git = crate::core::privilege::root_controlled_program_path("git")
+            .context("Failed to locate root-controlled git binary")?;
+        #[cfg(not(unix))]
+        let git = std::path::PathBuf::from("git");
+        let status = Command::new(git)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "init",
+            ])
             .current_dir(&target_dir)
             .status()
             .context("Failed to launch git init")?;

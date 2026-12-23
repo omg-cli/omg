@@ -345,10 +345,11 @@ impl ContainerManager {
                 }
             }
         }
-        let mut cmd = reviewed.as_ref().map_or_else(
-            || Command::new(self.runtime.command()),
-            |reviewed| Command::new(&reviewed.program),
-        );
+        let program = match reviewed.as_ref() {
+            Some(reviewed) => reviewed.program.clone(),
+            None => self.resolve_runtime_program()?,
+        };
+        let mut cmd = Command::new(program);
         cmd.arg("build");
         cmd.arg("-f").arg(
             reviewed
