@@ -618,6 +618,55 @@ impl Commands {
         result
     }
 
+    /// Scrub dangerous loader, shell-startup, OpenSSL, glibc, and toolchain
+    /// injection variables from unprivileged desktop Omarchy helpers while
+    /// preserving the caller's session context (`HOME`, `XDG_*`, D-Bus,
+    /// Wayland, `OMARCHY_*`). Privileged root commands still go through
+    /// `elevation::scrub_std_env`'s strict `env_clear()` allowlist.
+    fn scrub_unprivileged_helper_env(command: &mut std::process::Command) {
+        const DANGEROUS_EXACT: &[&str] = &[
+            "BASH_ENV",
+            "ENV",
+            "CDPATH",
+            "GLOBIGNORE",
+            "IFS",
+            "PROMPT_COMMAND",
+            "SHELLOPTS",
+            "PS4",
+            "OPENSSL_CONF",
+            "OPENSSL_ENGINES",
+            "OPENSSL_MODULES",
+            "GLIBC_TUNABLES",
+            "GCONV_PATH",
+            "HOSTALIASES",
+            "LOCALDOMAIN",
+            "RES_OPTIONS",
+            "GNUPGHOME",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "RPM_POPTEXEC_PATH",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PERL5LIB",
+            "PERL5OPT",
+            "RUBYOPT",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "SUDO_HOME",
+            "SUDO_ASKPASS",
+        ];
+        for key in DANGEROUS_EXACT {
+            command.env_remove(key);
+        }
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if name.starts_with("LD_") || name.starts_with("BASH_FUNC_") {
+                command.env_remove(&key);
+            }
+        }
+    }
+
     fn build_program_command(
         &self,
         program: &Path,
@@ -630,7 +679,7 @@ impl Commands {
         )
         .context("Cannot build the selected Omarchy runtime's command path")?;
         let mut command = Command::new(program);
-        crate::core::privilege::scrub_std_env(command.as_std_mut());
+        Self::scrub_unprivileged_helper_env(command.as_std_mut());
         command
             .args(args)
             .kill_on_drop(true)
@@ -7220,6 +7269,8 @@ omarchy-state set reboot-required
                 ("SUDO_ASKPASS", Some("/tmp/fake-askpass")),
                 ("LD_PRELOAD", Some("/tmp/evil.so")),
                 ("SHELLOPTS", Some("xtrace")),
+                ("OPENSSL_CONF", Some("/tmp/evil-openssl.cnf")),
+                ("GLIBC_TUNABLES", Some("glibc.malloc.check=1")),
                 ("BASH_FUNC_test%%", Some("() { echo pwned; }")),
             ],
             || {
@@ -7237,11 +7288,14 @@ omarchy-state set reboot-required
             "SUDO_ASKPASS",
             "LD_PRELOAD",
             "SHELLOPTS",
+            "OPENSSL_CONF",
+            "GLIBC_TUNABLES",
             "BASH_FUNC_test%%",
         ] {
-            assert!(
-                !envs.contains_key(std::ffi::OsStr::new(key)),
-                "{key} must be excluded by Omarchy helper command env allowlist"
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(key)),
+                Some(&None),
+                "{key} must be removed from Omarchy helper command env"
             );
         }
     }

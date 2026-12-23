@@ -30,6 +30,8 @@ use self::terminal_review::{review_io_count, verify_review_terminal};
 #[cfg(test)]
 use super::security::advisory_review::AdvisoryReviewKind;
 
+#[cfg(feature = "arch")]
+pub(crate) use self::elevation::native_omarchy_command;
 pub(crate) use self::elevation::resolve_invoking_user;
 #[cfg(feature = "fedora")]
 pub(crate) use self::elevation::run_privileged_dnf;
@@ -37,8 +39,6 @@ pub use self::elevation::{
     invoking_uid, root_controlled_program_path, run_privileged_child, run_privileged_program,
     run_self_sudo, sudo_command, system_command,
 };
-#[cfg(feature = "arch")]
-pub(crate) use self::elevation::{native_omarchy_command, scrub_std_env};
 pub(crate) use self::terminal_review::confirm_security_review;
 
 /// Privileged command lookup never consults the invoking user's PATH.
