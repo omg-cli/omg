@@ -1297,10 +1297,18 @@ fn build_sandbox_seccomp_bpf_for(arch: &str) -> Option<Vec<u8>> {
 
 #[cfg(target_os = "linux")]
 fn attach_sandbox_seccomp(command: &mut Command) -> Result<Option<std::os::fd::OwnedFd>> {
+    attach_sandbox_seccomp_for(command, std::env::consts::ARCH)
+}
+
+#[cfg(target_os = "linux")]
+fn attach_sandbox_seccomp_for(
+    command: &mut Command,
+    arch: &str,
+) -> Result<Option<std::os::fd::OwnedFd>> {
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
 
-    let Some(bpf) = build_sandbox_seccomp_bpf_for(std::env::consts::ARCH) else {
+    let Some(bpf) = build_sandbox_seccomp_bpf_for(arch) else {
         return Ok(None);
     };
     let (read_fd, write_fd) = nix::unistd::pipe().context("Failed to create seccomp pipe")?;
@@ -4719,14 +4727,11 @@ impl AurClient {
             cmd.args(["--bind"]);
             cmd.arg(&*pkgdest_str);
             cmd.arg(&*pkgdest_str);
-            // Offline builds prefetch all sources before entering bwrap, so
-            // mount SRCDEST read-only to prevent untrusted PKGBUILDs from
-            // mutating prefetched sources during build.
-            cmd.arg(if self.settings.aur.allow_network {
-                "--bind"
-            } else {
-                "--ro-bind"
-            });
+            // `env.srcdest` is already an isolated per-invocation directory
+            // (`_aur-invocations/build-XXXXXX/sources`) that is destroyed after
+            // the build; Arch `makepkg(8)` unconditionally requires `$SRCDEST`
+            // to be writable at startup even during offline builds.
+            cmd.args(["--bind"]);
             cmd.arg(&*srcdest_str);
             cmd.arg(&*srcdest_str);
             cmd.args(["--bind"]);
@@ -14210,6 +14215,12 @@ mod update_error_tests {
             let mut probe_cmd = Command::new("bwrap");
             let fd = attach_sandbox_seccomp(&mut probe_cmd).expect("attach seccomp");
             assert!(fd.is_some());
+            let mut unsupported_cmd = Command::new("bwrap");
+            assert!(
+                attach_sandbox_seccomp_for(&mut unsupported_cmd, "riscv64")
+                    .expect("unsupported arch seccomp")
+                    .is_none()
+            );
         }
 
         AurClient::install_aur_dependencies_with(

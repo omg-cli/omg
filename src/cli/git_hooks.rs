@@ -136,13 +136,14 @@ fn get_repo_default_hooks_dir_at(cwd: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn verify_hook_ownership_and_mode(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let euid = rustix::process::geteuid().as_raw();
-    let egid = rustix::process::getegid().as_raw();
-    let uid = metadata.uid();
-    let gid = metadata.gid();
-    let mode = metadata.mode();
+fn verify_hook_ownership_and_mode_for(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    euid: u32,
+    egid: u32,
+) -> Result<()> {
     anyhow::ensure!(
         uid == euid || uid == 0,
         "Refusing to execute hook not owned by current user or root: {}",
@@ -155,6 +156,19 @@ fn verify_hook_ownership_and_mode(path: &Path, metadata: &fs::Metadata) -> Resul
         path.display()
     );
     Ok(())
+}
+
+#[cfg(unix)]
+fn verify_hook_ownership_and_mode(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    verify_hook_ownership_and_mode_for(
+        path,
+        metadata.uid(),
+        metadata.gid(),
+        metadata.mode(),
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    )
 }
 
 /// Get the hooks directory for the current repository.
@@ -425,12 +439,8 @@ fn run_hook_in(cwd: &Path, hook_name: &str) -> Result<()> {
     };
     #[cfg(unix)]
     {
+        // `read_hook_file` already opens with `O_NOFOLLOW` and checks `is_file()`.
         let hook_meta = fs::symlink_metadata(&hook_path)?;
-        anyhow::ensure!(
-            !hook_meta.file_type().is_symlink() && hook_meta.file_type().is_file(),
-            "Refusing to execute symlinked hook: {}",
-            hook_path.display()
-        );
         verify_hook_ownership_and_mode(&hook_path, &hook_meta)?;
     }
     anyhow::ensure!(
@@ -674,6 +684,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&evil_hook, fs::Permissions::from_mode(0o755))?;
+            assert!(
+                verify_hook_ownership_and_mode_for(&evil_hook, 99999, 99999, 0o755, 1000, 1000)
+                    .is_err()
+            );
         }
         git(
             dir.path(),
@@ -714,6 +728,14 @@ mod tests {
         // Exact unmodified OMG-managed hook in real .git/hooks succeeds.
         run_hook_in(dir.path(), "pre-commit")?;
         assert!(!marker.exists());
+
+        // Symlinked .git/hooks directory is refused.
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&real_hooks)?;
+            std::os::unix::fs::symlink(&evil_dir, &real_hooks)?;
+            assert!(run_hook_in(dir.path(), "pre-commit").is_err());
+        }
 
         // Non-git directory fails get_repo_default_hooks_dir_at.
         let non_git = tempfile::tempdir()?;

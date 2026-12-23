@@ -759,6 +759,30 @@ impl Commands {
         crate::core::privilege::root_controlled_program_path(program)
     }
 
+    fn resolve_facetimehd_dropin_source(runtime_root: &Path) -> Result<PathBuf> {
+        let root_canonical = runtime_root
+            .canonicalize()
+            .context("Failed to canonicalize Omarchy runtime root")?;
+        let source_path =
+            runtime_root.join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
+        let source_meta = std::fs::symlink_metadata(&source_path)
+            .context("Failed to inspect FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            !source_meta.file_type().is_symlink() && source_meta.file_type().is_file(),
+            "Refusing symlink or non-regular FaceTime HD drop-in: {}",
+            source_path.display()
+        );
+        let source_canonical = source_path
+            .canonicalize()
+            .context("Failed to canonicalize FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            source_canonical.starts_with(&root_canonical),
+            "FaceTime HD drop-in escapes Omarchy runtime root: {}",
+            source_canonical.display()
+        );
+        Ok(source_canonical)
+    }
+
     async fn run_sudo(&mut self, args: &[&str], error_context: &str) -> Result<()> {
         let (&program, rest) = args
             .split_first()
@@ -1559,30 +1583,7 @@ impl Commands {
             )
             .await?;
         }
-        let root_canonical = self
-            .runtime
-            .root
-            .canonicalize()
-            .context("Failed to canonicalize Omarchy runtime root")?;
-        let source_path = self
-            .runtime
-            .root
-            .join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
-        let source_meta = std::fs::symlink_metadata(&source_path)
-            .context("Failed to inspect FaceTime HD systemd drop-in")?;
-        anyhow::ensure!(
-            !source_meta.file_type().is_symlink() && source_meta.file_type().is_file(),
-            "Refusing symlink or non-regular FaceTime HD drop-in: {}",
-            source_path.display()
-        );
-        let source_canonical = source_path
-            .canonicalize()
-            .context("Failed to canonicalize FaceTime HD systemd drop-in")?;
-        anyhow::ensure!(
-            source_canonical.starts_with(&root_canonical),
-            "FaceTime HD drop-in escapes Omarchy runtime root: {}",
-            source_canonical.display()
-        );
+        let source_canonical = Self::resolve_facetimehd_dropin_source(&self.runtime.root)?;
         let source = source_canonical
             .to_str()
             .context("FaceTime HD systemd drop-in path is not UTF-8")?;
@@ -7413,7 +7414,31 @@ omarchy-state set reboot-required
         let _ = bare.sudo_command();
         let _ = bare.resolve_migration_helper("sh");
         let _ = bare.resolve_optional_helper("sh");
+        let _ = bare.resolve_sudo_program("sh");
         let _ = bare.is_package_installed("nonexistent-omg-pkg").await;
+
+        // Verify FaceTime HD drop-in containment rejects symlinks and parent-dir escapes.
+        let outside = private_directory();
+        let outside_file = outside.path().join("outside.conf");
+        std::fs::write(&outside_file, "[Service]\n").expect("write outside drop-in");
+        let sym_root = owner.path().join("sym-root");
+        let sym_dropin = sym_root.join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
+        std::fs::create_dir_all(sym_dropin.parent().expect("parent")).expect("mkdir sym dropin");
+        std::os::unix::fs::symlink(&outside_file, &sym_dropin).expect("symlink dropin");
+        assert!(Commands::resolve_facetimehd_dropin_source(&sym_root).is_err());
+
+        let esc_root = owner.path().join("esc-root");
+        std::fs::create_dir_all(esc_root.join("default/systemd")).expect("mkdir esc");
+        let outside_sys = outside.path().join("sys");
+        std::fs::create_dir(&outside_sys).expect("mkdir outside sys");
+        std::fs::write(
+            outside_sys.join("omarchy-facetimehd-hibernate.conf"),
+            "[Service]\n",
+        )
+        .expect("write outside sys dropin");
+        std::os::unix::fs::symlink(&outside_sys, esc_root.join("default/systemd/system"))
+            .expect("symlink parent dir");
+        assert!(Commands::resolve_facetimehd_dropin_source(&esc_root).is_err());
 
         let empty_fixture = || NativeMigrationFixture {
             operations: Vec::new(),
@@ -7432,6 +7457,12 @@ omarchy-state set reboot-required
             )]),
             ..Default::default()
         });
+        assert!(
+            unmatched
+                .resolve_sudo_program("omarchy-hw-facetimehd")
+                .is_ok()
+        );
+        let _ = unmatched.resolve_sudo_program("sh");
         unmatched
             .run_native_migration(NativeMigration::FacetimeHdCamera, None)
             .await

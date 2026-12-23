@@ -1002,9 +1002,23 @@ fn write_systemd_unit_safely(service_dir: &Path, service_content: &str) -> Resul
     Ok(())
 }
 
-fn create_systemd_service() -> Result<()> {
-    let home = std::env::var("HOME")?;
-    let service_dir = PathBuf::from(&home).join(".config/systemd/user");
+fn resolve_systemctl_program() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        crate::core::privilege::root_controlled_program_path("systemctl")
+            .context("Failed to locate root-controlled systemctl binary")
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from("systemctl"))
+    }
+}
+
+fn create_systemd_service_with(
+    home: &Path,
+    resolve_systemctl: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
+    let service_dir = home.join(".config/systemd/user");
 
     // Pin ExecStart to the omgd shipped next to this omg; fall back to the
     // historical %h/.local/bin location when it cannot be resolved.
@@ -1028,11 +1042,7 @@ WantedBy=default.target
 
     write_systemd_unit_safely(&service_dir, &service_content)?;
 
-    #[cfg(unix)]
-    let systemctl = crate::core::privilege::root_controlled_program_path("systemctl")
-        .context("Failed to locate root-controlled systemctl binary")?;
-    #[cfg(not(unix))]
-    let systemctl = PathBuf::from("systemctl");
+    let systemctl = resolve_systemctl()?;
 
     let reload = Command::new(&systemctl)
         .args(["--user", "daemon-reload", "--"])
@@ -1051,6 +1061,11 @@ WantedBy=default.target
     }
 
     Ok(())
+}
+
+fn create_systemd_service() -> Result<()> {
+    let home = std::env::var("HOME")?;
+    create_systemd_service_with(Path::new(&home), resolve_systemctl_program)
 }
 
 async fn capture_environment(stdout: &mut io::Stdout) -> Result<()> {
@@ -1551,6 +1566,47 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_systemd_service_with_writes_unit_and_invokes_systemctl_safely() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _ = resolve_systemctl_program();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_systemctl = dir.path().join("fake-systemctl");
+        std::fs::write(&fake_systemctl, "#!/bin/sh\nexit 0\n").expect("write fake systemctl");
+        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake systemctl");
+
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).expect("mkdir home");
+        create_systemd_service_with(&home, || Ok(fake_systemctl.clone()))
+            .expect("systemd service setup");
+        assert!(home.join(".config/systemd/user/omgd.service").is_file());
+
+        // Exercise create_systemd_service() wrapper safely via a symlinked unit dir.
+        let bad_home = dir.path().join("bad-home");
+        std::fs::create_dir_all(bad_home.join(".config/systemd")).expect("mkdir systemd");
+        std::os::unix::fs::symlink(dir.path(), bad_home.join(".config/systemd/user"))
+            .expect("symlink user dir");
+        temp_env::with_var("HOME", Some(bad_home.as_os_str()), || {
+            assert!(create_systemd_service().is_err());
+        });
+
+        // Non-NotFound symlink_metadata error (permission denied on unreadable unit dir for non-root).
+        if !crate::core::is_root() {
+            let blocked_dir = dir.path().join("blocked");
+            std::fs::create_dir(&blocked_dir).expect("mkdir blocked");
+            std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let err = write_systemd_unit_safely(&blocked_dir, "[Unit]\n");
+            std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restore 700");
+            assert!(err.is_err());
         }
     }
 }

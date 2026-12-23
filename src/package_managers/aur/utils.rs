@@ -901,5 +901,29 @@ mod tests {
         let original_err =
             ensure_lock_owner(1001, 1000, true).expect_err("mismatched original uid must fail");
         assert!(original_err.to_string().contains("original user"));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+            temp_env::with_vars(
+                [
+                    ("SUDO_USER", Some(OsString::from("alice"))),
+                    ("DOAS_USER", None::<OsString>),
+                ],
+                || {
+                    assert_eq!(build_user().as_deref(), Some("alice"));
+                },
+            );
+            temp_env::with_vars(
+                [
+                    ("SUDO_USER", Some(OsString::from_vec(vec![0xff, 0xfe]))),
+                    ("DOAS_USER", None::<OsString>),
+                ],
+                || {
+                    assert_eq!(build_user(), None);
+                },
+            );
+        }
     }
 }

@@ -135,8 +135,7 @@ fn resolve_config_dir_with(
             return Ok(dir);
         }
         tracing::warn!(
-            "Ignoring relative OMG_CONFIG_DIR {}: must be an absolute path; using defaults",
-            dir.display()
+            "Ignoring relative OMG_CONFIG_DIR: must be an absolute path; using defaults"
         );
     }
     Ok(dirs::config_dir().map_or_else(
@@ -293,6 +292,21 @@ fn root_debug_config_override() -> Option<PathBuf> {
     (path.is_absolute() && in_tmp).then_some(path)
 }
 
+fn lookup_account_home(user: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        nix::unistd::User::from_name(user)
+            .ok()
+            .flatten()
+            .map(|entry| entry.dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = user;
+        None
+    }
+}
+
 /// Checked config directory resolution.
 ///
 /// When running as root, never honors `OMG_CONFIG_DIR`, `XDG_CONFIG_HOME`, or
@@ -321,20 +335,7 @@ pub(crate) fn trusted_config_dir() -> anyhow::Result<PathBuf> {
         env_config_dir,
         sudo_user,
         doas_user,
-        |user| {
-            #[cfg(unix)]
-            {
-                nix::unistd::User::from_name(user)
-                    .ok()
-                    .flatten()
-                    .map(|entry| entry.dir)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = user;
-                None
-            }
-        },
+        lookup_account_home,
     )
 }
 
@@ -1157,6 +1158,19 @@ mod tests {
                 assert_eq!(root_debug_config_override(), None);
             },
         );
+        temp_env::with_vars(
+            [("XDG_CONFIG_HOME", None::<&str>), ("HOME", None::<&str>)],
+            || {
+                let fallback =
+                    resolve_config_dir_with(false, None, None, Ok(None), Ok(None), lookup)
+                        .expect("fallback when XDG_CONFIG_HOME and HOME are unset");
+                assert!(fallback.ends_with(".config/omg"));
+            },
+        );
+        #[cfg(unix)]
+        {
+            assert!(lookup_account_home("root").is_some());
+        }
         #[cfg(unix)]
         {
             use std::ffi::OsString;

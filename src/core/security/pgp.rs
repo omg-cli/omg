@@ -376,44 +376,13 @@ impl PgpVerifier {
         Ok(plaintext)
     }
 
-    /// Verify a file against a detached signature using the loaded keyring.
-    ///
-    /// Bounds detached signature size and packet count and streams `file_path`
-    /// in a single pass across all candidate signature hashers so a crafted
-    /// multi-packet `.sig` file cannot trigger O(N * file_size) re-hash DoS
-    /// (CWE-400).
-    pub fn verify_detached(&self, file_path: &Path, sig_path: &Path) -> Result<(), PgpError> {
+    fn read_bounded_sig_bytes(
+        reader: impl std::io::Read,
+        sig_path: &Path,
+    ) -> Result<Vec<u8>, PgpError> {
         use std::io::Read as _;
         const MAX_DETACHED_SIG_BYTES: u64 = 256 * 1024;
-        const MAX_DETACHED_SIG_PACKETS: usize = 16;
-
-        let path = file_path.display().to_string();
-        let mut data_file =
-            open_regular_nofollow(file_path).map_err(|source| PgpError::PackageOpen {
-                path: path.clone(),
-                source,
-            })?;
-        let sig_file =
-            open_regular_nofollow(sig_path).map_err(|source| PgpError::SignatureOpen {
-                path: sig_path.display().to_string(),
-                source,
-            })?;
-        let sig_meta = sig_file
-            .metadata()
-            .map_err(|source| PgpError::SignatureOpen {
-                path: sig_path.display().to_string(),
-                source,
-            })?;
-        if sig_meta.len() > MAX_DETACHED_SIG_BYTES {
-            return Err(PgpError::SignatureOpen {
-                path: sig_path.display().to_string(),
-                source: io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Detached signature exceeds 256 KiB limit",
-                ),
-            });
-        }
-        let mut bounded_sig = sig_file.take(MAX_DETACHED_SIG_BYTES + 1);
+        let mut bounded_sig = reader.take(MAX_DETACHED_SIG_BYTES + 1);
         let mut sig_bytes = Vec::new();
         bounded_sig
             .read_to_end(&mut sig_bytes)
@@ -430,6 +399,41 @@ impl PgpVerifier {
                 ),
             });
         }
+        Ok(sig_bytes)
+    }
+
+    fn read_package_chunk(
+        reader: &mut impl std::io::Read,
+        buf: &mut [u8],
+        path: &str,
+    ) -> Result<usize, PgpError> {
+        reader.read(buf).map_err(|source| PgpError::PackageRead {
+            path: path.to_owned(),
+            source,
+        })
+    }
+
+    /// Verify a file against a detached signature using the loaded keyring.
+    ///
+    /// Bounds detached signature size and packet count and streams `file_path`
+    /// in a single pass across all candidate signature hashers so a crafted
+    /// multi-packet `.sig` file cannot trigger O(N * file_size) re-hash DoS
+    /// (CWE-400).
+    pub fn verify_detached(&self, file_path: &Path, sig_path: &Path) -> Result<(), PgpError> {
+        const MAX_DETACHED_SIG_PACKETS: usize = 16;
+
+        let path = file_path.display().to_string();
+        let mut data_file =
+            open_regular_nofollow(file_path).map_err(|source| PgpError::PackageOpen {
+                path: path.clone(),
+                source,
+            })?;
+        let sig_file =
+            open_regular_nofollow(sig_path).map_err(|source| PgpError::SignatureOpen {
+                path: sig_path.display().to_string(),
+                source,
+            })?;
+        let sig_bytes = Self::read_bounded_sig_bytes(sig_file, sig_path)?;
 
         let mut ppr = PacketParser::from_reader(Cursor::new(&sig_bytes)).map_err(|source| {
             PgpError::SignatureParse {
@@ -477,12 +481,7 @@ impl PgpVerifier {
 
         let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
         loop {
-            let read = data_file
-                .read(&mut buf)
-                .map_err(|source| PgpError::PackageRead {
-                    path: path.clone(),
-                    source,
-                })?;
+            let read = Self::read_package_chunk(&mut data_file, &mut buf, &path)?;
             if read == 0 {
                 break;
             }
@@ -1732,6 +1731,50 @@ pub(crate) mod tests {
         assert!(matches!(
             verifier.verify_memory(b"payload", &many_sigs),
             Err(PgpError::SignatureBytesParse { .. })
+        ));
+
+        // Detached sig signed by unknown key hits Ok(None) branch -> NoValidSignature.
+        let (other_cert, _) = CertBuilder::general_purpose(Some("other@example.invalid"))
+            .generate()
+            .expect("generate other cert");
+        let mut other_signer = other_cert
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .expect("other secret")
+            .into_keypair()
+            .expect("other keypair");
+        let unknown_sig = SignatureBuilder::new(SignatureType::Binary)
+            .set_hash_algo(HashAlgorithm::SHA256)
+            .sign_message(&mut other_signer, b"payload")
+            .expect("sign unknown");
+        let mut unknown_sig_bytes = Vec::new();
+        openpgp::Packet::Signature(unknown_sig)
+            .serialize(&mut unknown_sig_bytes)
+            .expect("serialize unknown sig");
+        let unknown_sig_path = dir.path().join("unknown.sig");
+        std::fs::write(&unknown_sig_path, &unknown_sig_bytes).expect("write unknown sig");
+        assert!(matches!(
+            verifier.verify_detached(&data_path, &unknown_sig_path),
+            Err(PgpError::NoValidSignature)
+        ));
+
+        // Streaming I/O errors map to SignatureOpen and PackageRead.
+        struct FailReader;
+        impl std::io::Read for FailReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read error"))
+            }
+        }
+        assert!(matches!(
+            PgpVerifier::read_bounded_sig_bytes(FailReader, &unknown_sig_path),
+            Err(PgpError::SignatureOpen { .. })
+        ));
+        let mut chunk = [0u8; 8];
+        assert!(matches!(
+            PgpVerifier::read_package_chunk(&mut FailReader, &mut chunk, "pkg.tar"),
+            Err(PgpError::PackageRead { .. })
         ));
     }
 }
