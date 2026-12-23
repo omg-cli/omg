@@ -2672,17 +2672,29 @@ impl AurClient {
     /// touched, and no build-cache key is written (this is not the latest
     /// build). Returns the version installed from the reviewed archive.
     pub async fn downgrade_from_history(&self, package: &str, version: &str) -> Result<String> {
+        self.downgrade_from_history_from(package, version, AUR_GIT_URL)
+            .await
+    }
+
+    async fn downgrade_from_history_from(
+        &self,
+        package: &str,
+        version: &str,
+        git_base_url: &str,
+    ) -> Result<String> {
         if self.is_attended() {
-            self.rebuild_from_history_with_install(
+            self.rebuild_from_history_with_install_from(
                 package,
                 version,
+                git_base_url,
                 Self::install_built_packages_attended,
             )
             .await
         } else {
-            self.rebuild_from_history_with_install(
+            self.rebuild_from_history_with_install_from(
                 package,
                 version,
+                git_base_url,
                 Self::install_built_packages_unattended,
             )
             .await
@@ -2703,10 +2715,22 @@ impl AurClient {
         Self::install_built_packages_with_attended(batches, sudoloop, false).await
     }
 
+    #[cfg(test)]
     async fn rebuild_from_history_with_install(
         &self,
         package: &str,
         version: &str,
+        install: impl AsyncFn(&[BuiltPackages], Option<&crate::core::sudoloop::SudoLoop>) -> Result<()>,
+    ) -> Result<String> {
+        self.rebuild_from_history_with_install_from(package, version, AUR_GIT_URL, install)
+            .await
+    }
+
+    async fn rebuild_from_history_with_install_from(
+        &self,
+        package: &str,
+        version: &str,
+        git_base_url: &str,
         install: impl AsyncFn(&[BuiltPackages], Option<&crate::core::sudoloop::SudoLoop>) -> Result<()>,
     ) -> Result<String> {
         crate::core::security::validate_package_name(package)?;
@@ -2732,7 +2756,7 @@ impl AurClient {
         let checkout_owner = Self::begin_rollback_worktree(&work, &base)?;
         let repo_dir = checkout_owner.path().to_path_buf();
 
-        let url = format!("{AUR_GIT_URL}/{base}.git");
+        let url = format!("{git_base_url}/{base}.git");
         super::history::checkout_version(&url, &repo_dir, &base, version).await?;
 
         // Use the same hardened validation, environment, and sandboxing
@@ -11313,6 +11337,87 @@ mod tests {
                 _ => crate::config::AurSecurityProfile::Hardened,
             };
             if history {
+                let remotes_root = directory.path().join("aur-remotes");
+                let bare_repo = remotes_root.join("demo.git");
+                let seed_repo = directory.path().join("demo-seed");
+                std::fs::create_dir_all(&remotes_root)?;
+                let run_git = |args: &[&std::ffi::OsStr]| {
+                    let out = std::process::Command::new(
+                        crate::core::privilege::root_controlled_program_path("git")
+                            .expect("system git"),
+                    )
+                    .args(args)
+                    .output()
+                    .expect("run git");
+                    assert!(
+                        out.status.success(),
+                        "git {:?} failed: {}",
+                        args,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                };
+                run_git(&["init".as_ref(), "--bare".as_ref(), bare_repo.as_os_str()]);
+                run_git(&[
+                    "-C".as_ref(),
+                    bare_repo.as_os_str(),
+                    "config".as_ref(),
+                    "uploadpack.allowFilter".as_ref(),
+                    "true".as_ref(),
+                ]);
+                run_git(&["init".as_ref(), seed_repo.as_os_str()]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "config".as_ref(),
+                    "user.name".as_ref(),
+                    "Fixture".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "config".as_ref(),
+                    "user.email".as_ref(),
+                    "fixture@example.invalid".as_ref(),
+                ]);
+                let pkgbuild_body = if mode == "history-accept-rebuilt-archive" {
+                    "pkgname=demo\npkgver=1\npkgrel=1\narch=(any)\npkgdesc=\"Inert historical release fixture\"\nlicense=(MIT)\npackage() { install -Dm644 /dev/null \"$pkgdir/usr/share/demo/empty\"; }\n"
+                } else {
+                    "pkgname=demo\npkgver=1\npkgrel=1\narch=(any)\npackage() { printf \"intentional-history-fixture-failure\\n\" >&2; return 1; }\n"
+                };
+                std::fs::write(seed_repo.join("PKGBUILD"), pkgbuild_body)?;
+                std::fs::write(
+                    seed_repo.join(".SRCINFO"),
+                    "pkgbase = demo\npkgver = 1\npkgrel = 1\narch = any\npkgname = demo\n",
+                )?;
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "add".as_ref(),
+                    "PKGBUILD".as_ref(),
+                    ".SRCINFO".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "commit".as_ref(),
+                    "-m".as_ref(),
+                    "seed history".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    seed_repo.as_os_str(),
+                    "push".as_ref(),
+                    bare_repo.as_os_str(),
+                    "HEAD:refs/heads/master".as_ref(),
+                ]);
+                run_git(&[
+                    "-C".as_ref(),
+                    bare_repo.as_os_str(),
+                    "symbolic-ref".as_ref(),
+                    "HEAD".as_ref(),
+                    "refs/heads/master".as_ref(),
+                ]);
+
                 let mut settings = Settings::default();
                 settings.aur.security_profile = profile;
                 let client = AurClient {
@@ -11321,8 +11426,10 @@ mod tests {
                     package_base_locks: Arc::new(dashmap::DashMap::new()),
                     attended: None,
                 };
+                let remote_base = format!("file://{}", remotes_root.display());
+                let _ = client.downgrade_from_history("bad name!", "1-1").await;
                 let error = client
-                    .downgrade_from_history("demo", "1-1")
+                    .downgrade_from_history_from("demo", "1-1", &remote_base)
                     .await
                     .expect_err("historical fixture must not install a package");
                 if mode == "history" {

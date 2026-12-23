@@ -111,6 +111,7 @@ fn resolve_config_dir_with(
     is_root: bool,
     root_debug_override: Option<PathBuf>,
     env_config_dir: Option<PathBuf>,
+    xdg_config_dir: Option<PathBuf>,
     sudo_user: anyhow::Result<Option<String>>,
     doas_user: anyhow::Result<Option<String>>,
     lookup: impl FnOnce(&str) -> Option<PathBuf>,
@@ -138,7 +139,7 @@ fn resolve_config_dir_with(
             "Ignoring relative OMG_CONFIG_DIR: must be an absolute path; using defaults"
         );
     }
-    Ok(dirs::config_dir().map_or_else(
+    Ok(xdg_config_dir.map_or_else(
         || fallback_home_dir().join(".config/omg"),
         |d| d.join("omg"),
     ))
@@ -333,6 +334,7 @@ pub(crate) fn trusted_config_dir() -> anyhow::Result<PathBuf> {
         is_root,
         root_debug_override,
         env_config_dir,
+        (!is_root).then(dirs::config_dir).flatten(),
         sudo_user,
         doas_user,
         lookup_account_home,
@@ -1035,6 +1037,7 @@ mod tests {
                         true,
                         Some(PathBuf::from("/tmp/omg-debug-fixture")),
                         None,
+                        None,
                         Ok(None),
                         Ok(None),
                         lookup,
@@ -1047,6 +1050,7 @@ mod tests {
                         true,
                         None,
                         Some(PathBuf::from("/tmp/attacker-omg")),
+                        Some(PathBuf::from("/tmp/attacker-xdg")),
                         Ok(None),
                         Ok(None),
                         lookup,
@@ -1057,6 +1061,7 @@ mod tests {
                 assert_eq!(
                     resolve_config_dir_with(
                         true,
+                        None,
                         None,
                         None,
                         Ok(Some("alice".to_owned())),
@@ -1071,6 +1076,7 @@ mod tests {
                         true,
                         None,
                         None,
+                        None,
                         Ok(Some("alice".to_owned())),
                         Ok(Some("bob".to_owned())),
                         lookup,
@@ -1080,6 +1086,7 @@ mod tests {
                 assert!(
                     resolve_config_dir_with(
                         true,
+                        None,
                         None,
                         None,
                         Err(anyhow::anyhow!("bad utf8")),
@@ -1093,6 +1100,7 @@ mod tests {
                         true,
                         None,
                         None,
+                        None,
                         Ok(Some("missing".to_owned())),
                         Ok(None),
                         |_| None,
@@ -1104,6 +1112,7 @@ mod tests {
                         false,
                         None,
                         Some(PathBuf::from("/tmp/user-omg")),
+                        Some(PathBuf::from("/tmp/attacker-xdg")),
                         Ok(None),
                         Ok(None),
                         lookup,
@@ -1116,12 +1125,18 @@ mod tests {
                         false,
                         None,
                         Some(PathBuf::from("relative/omg")),
+                        Some(PathBuf::from("/tmp/attacker-xdg")),
                         Ok(None),
                         Ok(None),
                         lookup,
                     )
                     .expect("unprivileged relative OMG_CONFIG_DIR falls back"),
                     PathBuf::from("/tmp/attacker-xdg/omg")
+                );
+                assert!(
+                    resolve_config_dir_with(false, None, None, None, Ok(None), Ok(None), lookup)
+                        .expect("unprivileged fallback without xdg dir")
+                        .ends_with(".config/omg")
                 );
             },
         );
@@ -1156,15 +1171,6 @@ mod tests {
             ],
             || {
                 assert_eq!(root_debug_config_override(), None);
-            },
-        );
-        temp_env::with_vars(
-            [("XDG_CONFIG_HOME", None::<&str>), ("HOME", None::<&str>)],
-            || {
-                let fallback =
-                    resolve_config_dir_with(false, None, None, Ok(None), Ok(None), lookup)
-                        .expect("fallback when XDG_CONFIG_HOME and HOME are unset");
-                assert!(fallback.ends_with(".config/omg"));
             },
         );
         #[cfg(unix)]

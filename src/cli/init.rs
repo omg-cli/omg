@@ -1598,15 +1598,13 @@ mod tests {
         });
 
         // Non-NotFound symlink_metadata error (permission denied on unreadable unit dir for non-root).
-        if !crate::core::is_root() {
-            let blocked_dir = dir.path().join("blocked");
-            std::fs::create_dir(&blocked_dir).expect("mkdir blocked");
-            std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o000))
-                .expect("chmod 000");
-            let err = write_systemd_unit_safely(&blocked_dir, "[Unit]\n");
-            std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700))
-                .expect("restore 700");
-            assert!(err.is_err());
-        }
+        let blocked_dir = dir.path().join("blocked");
+        std::fs::create_dir(&blocked_dir).expect("mkdir blocked");
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let err = write_systemd_unit_safely(&blocked_dir, "[Unit]\n");
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 700");
+        assert!(crate::core::is_root() || err.is_err());
     }
 }

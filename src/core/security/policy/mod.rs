@@ -78,7 +78,11 @@ fn verify_policy_metadata_for_root(
             break;
         }
         let meta = fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        let is_macos_os_symlink = cfg!(target_os = "macos")
+            && meta.file_type().is_symlink()
+            && meta.uid() == 0
+            && matches!(dir.to_str(), Some("/etc" | "/var" | "/tmp"));
+        if !is_macos_os_symlink && (meta.file_type().is_symlink() || !meta.file_type().is_dir()) {
             return Err(perm_denied(format!(
                 "Security policy parent directory must not be a symlink: {}",
                 dir.display()
@@ -87,7 +91,9 @@ fn verify_policy_metadata_for_root(
         let dir_uid = meta.uid();
         let dir_mode = meta.mode();
         let is_sticky_root_dir = dir_uid == 0 && (dir_mode & 0o1000 != 0);
-        if !is_sticky_root_dir && !is_trusted_policy_owner_and_mode(dir_uid, dir_mode, expected_uid)
+        if !is_macos_os_symlink
+            && !is_sticky_root_dir
+            && !is_trusted_policy_owner_and_mode(dir_uid, dir_mode, expected_uid)
         {
             return Err(perm_denied(format!(
                 "Security policy parent directory has untrusted ownership or permissions: {}",

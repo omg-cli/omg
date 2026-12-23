@@ -679,7 +679,8 @@ mod tests {
         fs::write(
             &evil_hook,
             format!("#!/bin/sh\ntouch {}\n", marker.display()),
-        )?;
+        )
+        .expect("write evil hook");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
