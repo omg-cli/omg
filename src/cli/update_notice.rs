@@ -322,4 +322,19 @@ mod command_tests {
             assert!(!command_notice_allowed(&args), "{args:?}");
         }
     }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn try_handle_logs_unavailable_notice_when_cache_root_is_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        temp_env::with_var("XDG_CACHE_HOME", Some(blocker.as_os_str()), || {
+            assert!(super::try_handle(&[
+                "omg".to_owned(),
+                "__update-notice".to_owned(),
+            ]));
+        });
+    }
 }
