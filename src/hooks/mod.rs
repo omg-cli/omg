@@ -113,28 +113,53 @@ fn rc_file_for_shell(shell: &str) -> Result<PathBuf> {
 /// Remove OMG shell integration lines from the shell's rc file, keeping a
 /// `.omg-backup` copy. Returns whether anything was removed.
 ///
-/// Refuses symlink-managed rc files instead of replacing their link with a copy.
-pub fn remove_hook(shell: &str) -> Result<bool> {
-    let rc = rc_file_for_shell(shell)?;
-    let metadata = match fs::symlink_metadata(&rc) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+const MAX_SHELL_RC_BYTES: u64 = 1024 * 1024;
+
+fn read_regular_rc_file(rc: &Path, max_bytes: u64) -> Result<Option<String>> {
+    use std::io::Read as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    }
+    let file = match options.open(rc) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("Failed to inspect {}", rc.display()));
+            return Err(error).with_context(|| {
+                format!(
+                    "Refusing to open symlink-managed or inaccessible shell config {}",
+                    rc.display()
+                )
+            });
         }
     };
     anyhow::ensure!(
-        !metadata.file_type().is_symlink(),
-        "Refusing to replace symlink-managed shell config {}. Remove the OMG hook lines from its managed source instead.",
-        rc.display()
-    );
-    anyhow::ensure!(
-        metadata.is_file(),
+        file.metadata()?.is_file(),
         "Shell config must be a regular file: {}",
         rc.display()
     );
-    let content = fs::read_to_string(&rc)
+    let mut content = String::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut content)
         .with_context(|| format!("Failed to read shell config {}", rc.display()))?;
+    anyhow::ensure!(
+        content.len() as u64 <= max_bytes,
+        "Shell config exceeds {max_bytes} bytes: {}",
+        rc.display()
+    );
+    Ok(Some(content))
+}
+
+/// Refuses symlink-managed rc files instead of replacing their link with a copy.
+pub fn remove_hook(shell: &str) -> Result<bool> {
+    let rc = rc_file_for_shell(shell)?;
+    let Some(content) = read_regular_rc_file(&rc, MAX_SHELL_RC_BYTES)? else {
+        return Ok(false);
+    };
     let rewritten = without_hook(&content, shell);
     if rewritten == content {
         return Ok(false);
@@ -220,11 +245,46 @@ mod tests;
 
 #[cfg(test)]
 mod coverage_tests {
-    use super::without_hook;
+    use super::{read_regular_rc_file, without_hook};
 
     #[test]
     fn without_hook_removes_bare_hook_line_without_header() {
         let input = "export FOO=1\neval \"$(omg hook bash)\"\n";
         assert_eq!(without_hook(input, "bash"), "export FOO=1\n");
+    }
+
+    #[test]
+    fn read_regular_rc_file_rejects_symlinks_dirs_invalid_utf8_and_oversized() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let missing = temp.path().join("missing");
+        assert_eq!(read_regular_rc_file(&missing, 32)?, None);
+
+        let regular = temp.path().join("bashrc");
+        std::fs::write(&regular, "export PATH=$PATH\n")?;
+        assert_eq!(
+            read_regular_rc_file(&regular, 64)?.as_deref(),
+            Some("export PATH=$PATH\n")
+        );
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("linkrc");
+            std::os::unix::fs::symlink(&regular, &link)?;
+            assert!(read_regular_rc_file(&link, 64).is_err());
+        }
+
+        let dir = temp.path().join("dirrc");
+        std::fs::create_dir(&dir)?;
+        assert!(read_regular_rc_file(&dir, 64).is_err());
+
+        let bad_utf8 = temp.path().join("badutf8");
+        std::fs::write(&bad_utf8, [0xff, 0xfe])?;
+        assert!(read_regular_rc_file(&bad_utf8, 64).is_err());
+
+        let oversized = temp.path().join("bigrc");
+        std::fs::write(&oversized, "a".repeat(65))?;
+        assert!(read_regular_rc_file(&oversized, 64).is_err());
+        Ok(())
     }
 }

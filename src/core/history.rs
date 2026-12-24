@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// Maximum number of transactions to retain in the live file
 const MAX_HISTORY_TRANSACTIONS: usize = 1000;
+const MAX_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Leave room for new transactions before validating the archive again.
 const LIVE_HISTORY_AFTER_RETIREMENT: usize = 900;
 
@@ -271,9 +272,7 @@ impl HistoryManager {
             )
             .into());
         }
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut file, &mut content)
-            .with_context(|| format!("Failed to read history file: {}", self.log_path.display()))?;
+        let content = read_bounded_history_file(&mut file, MAX_HISTORY_FILE_BYTES, &self.log_path)?;
 
         serde_json::from_str(&content).with_context(|| {
             format!(
@@ -659,6 +658,22 @@ impl HistoryManager {
         }
         result
     }
+}
+
+fn read_bounded_history_file(file: &mut fs::File, limit: u64, path: &Path) -> Result<String> {
+    use std::io::Read as _;
+
+    let mut content = String::new();
+    file.by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_string(&mut content)
+        .with_context(|| format!("Failed to read history file: {}", path.display()))?;
+    anyhow::ensure!(
+        content.len() as u64 <= limit,
+        "History file exceeds {limit} bytes: {}",
+        path.display()
+    );
+    Ok(content)
 }
 
 #[cfg(test)]
@@ -1606,6 +1621,30 @@ mod tests {
             )
             .expect_err("all three failures");
         assert!(err.to_string().contains("Package operation failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn read_bounded_history_file_enforces_size_limit_and_utf8() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ok_path = dir.path().join("ok.json");
+        std::fs::write(&ok_path, "[]")?;
+        let mut ok_file = fs::File::open(&ok_path)?;
+        assert_eq!(read_bounded_history_file(&mut ok_file, 16, &ok_path)?, "[]");
+
+        let big_path = dir.path().join("big.json");
+        std::fs::write(&big_path, "x".repeat(32))?;
+        let mut big_file = fs::File::open(&big_path)?;
+        let err = read_bounded_history_file(&mut big_file, 16, &big_path)
+            .expect_err("oversized history file must be rejected");
+        assert!(err.to_string().contains("exceeds 16 bytes"));
+
+        let bad_utf8_path = dir.path().join("bad.json");
+        std::fs::write(&bad_utf8_path, [0xff, 0xfe])?;
+        let mut bad_utf8_file = fs::File::open(&bad_utf8_path)?;
+        let err = read_bounded_history_file(&mut bad_utf8_file, 16, &bad_utf8_path)
+            .expect_err("invalid UTF-8 history file must fail");
+        assert!(err.to_string().contains("Failed to read history file"));
         Ok(())
     }
 }

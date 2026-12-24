@@ -2759,3 +2759,23 @@ async fn debian_search_empty_query_short_circuits_without_caching() {
         "empty DebianSearch query must not occupy cache capacity"
     );
 }
+
+#[test]
+fn take_packages_handles_unique_and_shared_arcs() {
+    let make = |name: &str| PackageInfo {
+        name: name.to_owned(),
+        version: "1.0".to_owned(),
+        description: String::new(),
+        source: WirePackageSource::Official,
+    };
+    let unique = Arc::new(vec![make("a"), make("b"), make("c")]);
+    let taken_unique = super::take_packages(unique, 2);
+    assert_eq!(taken_unique.len(), 2);
+    assert_eq!(taken_unique[0].name, "a");
+
+    let shared = Arc::new(vec![make("x"), make("y"), make("z")]);
+    let _keep = Arc::clone(&shared);
+    let taken_shared = super::take_packages(shared, 2);
+    assert_eq!(taken_shared.len(), 2);
+    assert_eq!(taken_shared[1].name, "y");
+}
