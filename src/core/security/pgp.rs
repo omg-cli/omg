@@ -1806,12 +1806,11 @@ pub(crate) mod tests {
         f.set_len(16 * 1024 * 1024 + 1)
             .expect("extend oversized keyring");
         drop(f);
-        match PgpVerifier::from_keyring(&oversized) {
-            Err(PgpError::KeyringOpen { source, .. }) => {
-                assert!(source.to_string().contains("16 MiB"));
-            }
-            Err(other) => panic!("expected KeyringOpen for oversized keyring, got {other}"),
-            Ok(_) => panic!("oversized keyring must fail"),
-        }
+        assert!(matches!(
+            PgpVerifier::from_keyring(&oversized),
+            Err(PgpError::KeyringOpen { ref source, .. }) if source.to_string().contains("16 MiB")
+        ));
+        let _ = PgpVerifier::empty();
+        let _ = PgpVerifier::new();
     }
 }

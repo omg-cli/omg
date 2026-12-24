@@ -839,7 +839,7 @@ mod tests {
             Err(KeyserverError::SecretKeyRejected { .. })
         ));
 
-        let public_cert = cert.clone().strip_secret_key_material();
+        let public_cert = cert.strip_secret_key_material();
         validate_fetched_cert(&public_cert, &handle, &fp).expect("valid public cert");
 
         let revoked = public_cert
@@ -889,7 +889,7 @@ mod tests {
         let (cert, _) = CertBuilder::general_purpose(Some("mismatch@example.invalid"))
             .generate()
             .expect("generate cert");
-        let public_cert = cert.clone().strip_secret_key_material();
+        let public_cert = cert.strip_secret_key_material();
         let other_handle = test_key_handle();
         let fp = public_cert.fingerprint().to_hex();
         let err = validate_fetched_cert(&public_cert, &other_handle, &fp)
@@ -1162,6 +1162,12 @@ mod tests {
         // Reject short 32-bit OpenPGP key IDs and HTTPS->HTTP downgrades.
         assert!(matches!(
             fetch_key_from("0xDEADBEEF", "https://keyserver.invalid").await,
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+        let batch = fetch_keys(&["0xDEADBEEF".to_string(), "0xDEADBEEF".to_string()]).await;
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(
+            batch[0].1,
             Err(KeyserverError::CertificateUnusable { .. })
         ));
         assert!(ensure_no_https_downgrade(true, "https", &fp).is_ok());

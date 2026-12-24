@@ -1028,6 +1028,7 @@ mod tests {
         );
 
         // Reject control characters in Gist IDs and GITHUB_TOKEN headers.
+        let _ = super::sync("0123456789abcdef\r\ninjected".to_string()).await;
         assert!(
             super::sync_lockfile_with_api_base(
                 "0123456789abcdef\r\ninjected",
