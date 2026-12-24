@@ -1807,8 +1807,8 @@ pub(crate) mod tests {
             .expect("extend oversized keyring");
         drop(f);
         match PgpVerifier::from_keyring(&oversized) {
-            Err(err @ PgpError::KeyringOpen { .. }) => {
-                assert!(err.to_string().contains("16 MiB"));
+            Err(PgpError::KeyringOpen { source, .. }) => {
+                assert!(source.to_string().contains("16 MiB"));
             }
             Err(other) => panic!("expected KeyringOpen for oversized keyring, got {other}"),
             Ok(_) => panic!("oversized keyring must fail"),
