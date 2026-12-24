@@ -650,9 +650,12 @@ impl Commands {
             "PYTHONSTARTUP",
             "PERL5LIB",
             "PERL5OPT",
+            "RUBYLIB",
             "RUBYOPT",
             "NODE_OPTIONS",
             "NODE_PATH",
+            "ZDOTDIR",
+            "FPATH",
             "SUDO_HOME",
             "SUDO_ASKPASS",
         ];
@@ -661,7 +664,11 @@ impl Commands {
         }
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy();
-            if name.starts_with("LD_") || name.starts_with("BASH_FUNC_") {
+            if name.starts_with("LD_")
+                || name.starts_with("DYLD_")
+                || name.starts_with("BASH_FUNC_")
+                || name.starts_with("GIT_CONFIG_")
+            {
                 command.env_remove(&key);
             }
         }

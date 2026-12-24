@@ -468,21 +468,47 @@ mod tests {
     }
 
     /// `Some(remediation_message)` when a previous transaction marker exists
-    /// (including a corrupt one — never proceed on unknown state).
+    /// (including a corrupt or symlinked one — never proceed on unknown state).
     fn stale_transaction_journal(path: &Path) -> Option<String> {
-        let content = fs::read_to_string(path).ok()?;
-        let parsed: Option<TransactionJournal> = serde_json::from_str(&content)
-            .map_err(|error| {
-                tracing::warn!(
-                    error = %error,
-                    "Corrupt dpkg transaction journal; treating as interrupted"
-                );
-            })
-            .ok();
+        use std::io::Read as _;
+        const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
+
+        let link_meta = fs::symlink_metadata(path).ok()?;
+        let parsed: Option<TransactionJournal> = if link_meta.file_type().is_symlink() {
+            tracing::warn!("Symlinked dpkg transaction journal; treating as interrupted");
+            None
+        } else {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+            }
+            opts.open(path)
+                .ok()
+                .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+                .and_then(|f| {
+                    let mut buf = Vec::new();
+                    f.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut buf).ok()?;
+                    if buf.len() as u64 > MAX_JOURNAL_BYTES {
+                        return None;
+                    }
+                    let content = String::from_utf8(buf).ok()?;
+                    serde_json::from_str(&content)
+                        .map_err(|error| {
+                            tracing::warn!(
+                                error = %error,
+                                "Corrupt dpkg transaction journal; treating as interrupted"
+                            );
+                        })
+                        .ok()
+                })
+        };
         let summary = match parsed {
             Some(journal) => format!(
                 "{} of {} package(s), started pid {} at unix epoch {}",
-                journal.action,
+                crate::cli::style::sanitize_terminal_text(&journal.action),
                 journal.packages.len(),
                 journal.pid,
                 journal.started_at_unix

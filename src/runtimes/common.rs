@@ -1462,8 +1462,21 @@ pub(crate) fn extract_component_tar_gz(
     select: TarEntrySelector<'_>,
 ) -> Result<()> {
     let mut task_guard = ExtractTaskGuard::start(archive_path);
-    let file = File::open(archive_path)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(archive_path)
         .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Runtime ZIP archive must be a regular file: {}",
+        archive_path.display()
+    );
 
     let decoder = flate2::read::MultiGzDecoder::new(BufReader::new(file));
     let bounded = BudgetedReader::new(decoder, budget);
@@ -1561,10 +1574,20 @@ pub(crate) async fn extract_tar_gz_staged_with_budget(
 fn archive_identity(archive_path: &Path) -> (u64, String) {
     use std::io::Read as _;
 
-    let mut file = match File::open(archive_path) {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(archive_path) {
         Ok(file) => file,
         Err(error) => return (0, format!("unreadable: {error}")),
     };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return (0, "unreadable: not a regular file".to_string());
+    }
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -1598,8 +1621,21 @@ pub(crate) fn extract_component_tar_xz(
     select: TarEntrySelector<'_>,
 ) -> Result<()> {
     let mut task_guard = ExtractTaskGuard::start(archive_path);
-    let file = File::open(archive_path)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(archive_path)
         .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Runtime ZIP archive must be a regular file: {}",
+        archive_path.display()
+    );
 
     task_guard.task().set_message("Decompressing XZ...");
 
@@ -1707,8 +1743,21 @@ fn extract_zip_sync_with_budget(
     budget: u64,
 ) -> Result<()> {
     let mut task_guard = ExtractTaskGuard::start(archive_path);
-    let file = File::open(archive_path)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(archive_path)
         .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Runtime ZIP archive must be a regular file: {}",
+        archive_path.display()
+    );
 
     let mut archive = zip::ZipArchive::new(file).context("Failed to read ZIP archive")?;
     task_guard.task().set_message("Extracting...");
@@ -1868,6 +1917,13 @@ pub(crate) fn begin_download(versions_dir: &Path) -> Result<tempfile::TempDir> {
 /// the staging directory stays put so its same-filesystem atomic publish
 /// still holds.
 pub(crate) fn clear_dir_contents(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("Failed to inspect staging directory {}", dir.display()))?;
+    anyhow::ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "Refusing to clear non-directory or symlinked staging path: {}",
+        dir.display()
+    );
     for entry in
         fs::read_dir(dir).with_context(|| format!("Failed to re-stage {}", dir.display()))?
     {
@@ -2686,6 +2742,17 @@ pub(crate) fn uninstall_version_with_lease(
     {
         anyhow::bail!("Version {version} is active; switch to another version before removing it");
     }
+    let version_meta = fs::symlink_metadata(&version_dir).with_context(|| {
+        format!(
+            "Failed to inspect runtime version directory: {}",
+            version_dir.display()
+        )
+    })?;
+    anyhow::ensure!(
+        version_meta.is_dir() && !version_meta.file_type().is_symlink(),
+        "Refusing to remove symlinked or non-directory runtime path: {}",
+        version_dir.display()
+    );
     fs::remove_dir_all(&version_dir).with_context(|| {
         format!(
             "Failed to remove runtime version directory: {}",
