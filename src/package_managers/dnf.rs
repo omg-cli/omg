@@ -4940,7 +4940,9 @@ mod tests {
         assert!(observed.is_current()?);
         let wal = directory.path().join("rpmdb.sqlite-wal");
         let before = FileIdentity::read(&wal)?.expect("observed WAL");
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        // ctime comes from the kernel's coarse clock, which only advances once
+        // per scheduler tick (up to 10ms at HZ=100), so wait past a full tick.
+        std::thread::sleep(std::time::Duration::from_millis(25));
         std::fs::set_permissions(&wal, std::fs::metadata(&wal)?.permissions())?;
         let after = FileIdentity::read(&wal)?.expect("WAL retained");
         assert_eq!(
