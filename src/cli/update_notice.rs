@@ -334,6 +334,7 @@ mod command_tests {
             [
                 ("CI", None),
                 ("OMG_NO_UPDATE_CHECK", None),
+                ("OMG_CACHE_DIR", Some(blocker.as_os_str())),
                 ("XDG_CACHE_HOME", Some(blocker.as_os_str())),
             ],
             || {
