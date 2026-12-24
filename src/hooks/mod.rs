@@ -129,8 +129,12 @@ fn read_regular_rc_file(rc: &Path, max_bytes: u64) -> Result<Option<String>> {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Refusing to open shell config {}", rc.display()));
+            return Err(error).with_context(|| {
+                format!(
+                    "Refusing to open symlink-managed or inaccessible shell config {}",
+                    rc.display()
+                )
+            });
         }
     };
     anyhow::ensure!(
