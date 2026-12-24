@@ -4951,6 +4951,9 @@ impl AurClient {
     fn open_private_build_log(log_path: &Path) -> Result<std::fs::File> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
+        let log_name = log_path
+            .file_name()
+            .context("AUR build log path must have a file name")?;
         let log_dir = log_path
             .parent()
             .context("AUR build log path must have a parent directory")?;
@@ -4986,15 +4989,21 @@ impl AurClient {
             "AUR build log directory must be a real directory owned by the effective user: {log_dir_display}"
         );
 
-        // open(2): never pass O_TRUNC before fstat(2) confirms the opened inode
-        // is a single-link regular file owned by the effective user (CWE-59/367).
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
-            .open(log_path)
-            .with_context(|| format!("Failed to create build log: {}", log_path.display()))?;
+        // openat(2) on the validated directory fd: eliminates directory-swap TOCTOU
+        // and never passes O_TRUNC before fstat(2) confirms a single-link regular file
+        // owned by the effective user (CWE-59/367).
+        let fd = rustix::fs::openat(
+            &dir_fd,
+            log_name,
+            rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .with_context(|| format!("Failed to create build log: {}", log_path.display()))?;
+        let file = std::fs::File::from(fd);
         let meta = file.metadata()?;
         anyhow::ensure!(
             meta.is_file() && meta.nlink() == 1 && meta.uid() == euid,
@@ -13464,7 +13473,8 @@ mod update_error_tests {
             .tempdir()
             .expect("private dir");
 
-        // 1. open_private_build_log rejects file-at-_logs and symlink-at-_logs.
+        // 1. open_private_build_log rejects missing filename, file-at-_logs, and symlink-at-_logs.
+        assert!(AurClient::open_private_build_log(Path::new("/")).is_err());
         let file_logs = dir.path().join("file_logs");
         std::fs::write(&file_logs, b"not-a-dir").expect("write file_logs");
         assert!(AurClient::open_private_build_log(&file_logs.join("demo.log")).is_err());
