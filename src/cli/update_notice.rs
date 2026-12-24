@@ -148,7 +148,6 @@ mod unix {
             drop(file);
             // This private process exits immediately; its child is reparented.
             // Waiting here would block shell startup on the network.
-            #[allow(clippy::zombie_processes)]
             let _child = Command::new(std::env::current_exe()?)
                 .args(["__update-notice", "--refresh"])
                 .current_dir("/")
@@ -200,6 +199,20 @@ mod unix {
             use std::os::unix::fs::{PermissionsExt, symlink};
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
+            assert!(open_cache(Path::new("relative/notice.json")).is_err());
+            assert!(open_cache(&root.join("..").join("notice.json")).is_err());
+            let blocker = root.join("not-a-dir");
+            std::fs::write(&blocker, b"x").unwrap();
+            assert!(open_cache(&blocker.join("sub").join("notice.json")).is_err());
+            assert!(open_cache(&root.join("nested").join("notice.json")).is_ok());
+            assert!(
+                notice(
+                    &Cache::default(),
+                    &Version::parse("0.1.220").unwrap(),
+                    DAY * 10
+                )
+                .is_none()
+            );
             let path = root.join("notice.json");
             let mut file = open_cache(&path).unwrap();
             assert!(open_cache(&path).is_err());
@@ -322,5 +335,29 @@ mod command_tests {
             let args = args.into_iter().map(String::from).collect::<Vec<_>>();
             assert!(!command_notice_allowed(&args), "{args:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn try_handle_logs_unavailable_notice_when_cache_root_is_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        temp_env::with_vars(
+            [
+                ("CI", None),
+                ("OMG_NO_UPDATE_CHECK", None),
+                ("OMG_CACHE_DIR", Some(blocker.as_os_str())),
+                ("XDG_CACHE_HOME", Some(blocker.as_os_str())),
+            ],
+            || {
+                assert!(super::try_handle(&[
+                    "omg".to_owned(),
+                    "__update-notice".to_owned(),
+                    "--refresh".to_owned(),
+                ]));
+            },
+        );
     }
 }

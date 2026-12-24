@@ -1,0 +1,45 @@
+name: OMG Security Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      auto_pr:
+        description: 'Open or update an automated remediation PR with citations'
+        required: false
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+
+permissions:
+  contents: write
+  pull-requests: write
+  security-events: write
+
+concurrency:
+  group: omg-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  omg-security:
+    name: OMG Security Audit & Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run OMG Security Gate & Auto-Remediation
+        uses: ./.github/actions/omg-security
+        with:
+          manifests: auto
+          upload-sarif: 'true'
+          comment-on-pr: 'true'
+          auto-pr: ${{ github.event_name == 'schedule' || inputs.auto_pr == 'true' }}
+          commit-prefix: 'fix(security)'
+          base-branch: main
+          fail-on-findings: 'true'
