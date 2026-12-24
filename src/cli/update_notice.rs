@@ -330,11 +330,19 @@ mod command_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, b"x").expect("write blocker");
-        temp_env::with_var("XDG_CACHE_HOME", Some(blocker.as_os_str()), || {
-            assert!(super::try_handle(&[
-                "omg".to_owned(),
-                "__update-notice".to_owned(),
-            ]));
-        });
+        temp_env::with_vars(
+            [
+                ("CI", None),
+                ("OMG_NO_UPDATE_CHECK", None),
+                ("XDG_CACHE_HOME", Some(blocker.as_os_str())),
+            ],
+            || {
+                assert!(super::try_handle(&[
+                    "omg".to_owned(),
+                    "__update-notice".to_owned(),
+                    "--refresh".to_owned(),
+                ]));
+            },
+        );
     }
 }
