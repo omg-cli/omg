@@ -68,7 +68,7 @@ jobs:
       github.event.schedule != '11 */6 * * *' &&
       (github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && github.event.inputs.branch == 'main'))
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: ${{ inputs.scope == 'test-audit' && 210 || 150 }}
     permissions:
       contents: read
@@ -86,7 +86,7 @@ jobs:
           CONTROLLER_SHA: ${{ vars.OMG_CI_CONTROLLER_SHA }}
         shell: bash
         run: '[[ "$CONTROLLER_SHA" =~ ^[a-f0-9]{40}$ ]]'
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ vars.OMG_CI_CONTROLLER_SHA }}
           fetch-depth: 0
@@ -169,7 +169,7 @@ jobs:
   publish:
     needs: review
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && needs.review.result == 'success' && needs.review.outputs.verified != '0'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
       contents: read
@@ -178,7 +178,7 @@ jobs:
       OMG_CI_PUBLISHER_LOGIN: ${{ vars.OMG_CI_PUBLISHER_LOGIN }}
       OMG_CI_PUBLISHER_ID: ${{ vars.OMG_CI_PUBLISHER_ID }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ needs.review.outputs.controller-sha }}
           persist-credentials: false
@@ -295,13 +295,13 @@ jobs:
         (needs.publish.result == 'success' || needs.publish.result == 'skipped' ||
          (needs.review.outputs.test-audit == 'true' && needs.publish.result == 'failure')) &&
         (needs.review.outputs.audit-next == 'true' || needs.review.outputs.runtime-ack == 'true')))
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ needs.review.outputs.controller-sha || vars.OMG_CI_CONTROLLER_SHA }}
           fetch-depth: 0

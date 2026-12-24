@@ -41,7 +41,7 @@ jobs:
   build-staged:
     name: "Staged build (${{ inputs.distro }})"
     if: inputs.staged && !inputs.reuse-ci && inputs.distro != 'ubuntu'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
       CARGO_NET_RETRY: 10
@@ -55,7 +55,7 @@ jobs:
       - name: Setup environment
         run: ${{ inputs.setup }}
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -150,7 +150,7 @@ jobs:
   build-staged-ubuntu:
     name: "Staged build (ubuntu)"
     if: inputs.staged && !inputs.reuse-ci && inputs.distro == 'ubuntu'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
       CARGO_NET_RETRY: 10
@@ -159,7 +159,7 @@ jobs:
       CARGO_PROFILE_DEV_LTO: "off"
       CARGO_PROFILE_TEST_LTO: "off"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -236,13 +236,13 @@ jobs:
   native-ready:
     name: "Wait for native artifact (${{ inputs.distro }})"
     if: inputs.staged && inputs.reuse-ci
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 48
     permissions:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}

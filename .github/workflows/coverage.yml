@@ -24,13 +24,13 @@ env:
 jobs:
   changes:
     name: Classify coverage scope
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       required: ${{ steps.scope.outputs.required }}
       coverage_required: ${{ steps.scope.outputs.coverage_required }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -41,7 +41,7 @@ jobs:
     name: Instrumented coverage tests
     needs: changes
     if: needs.changes.outputs.coverage_required == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
       RUSTFLAGS: -C llvm-args=-runtime-counter-relocation
@@ -72,7 +72,7 @@ jobs:
           sed -i '/fastly\.mirror\.pkgbuild\.com/d' /etc/pacman.d/mirrorlist
           pacman -Syyu --noconfirm --needed "${packages[@]}"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1175,7 +1175,7 @@ jobs:
     name: Generate Coverage Report
     needs: [changes, coverage]
     if: always() && !cancelled()
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1199,7 +1199,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@v1 # v7.0.1
         if: needs.changes.outputs.coverage_required == 'true'
         with:
           persist-credentials: false
