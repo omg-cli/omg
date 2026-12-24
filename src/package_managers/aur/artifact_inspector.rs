@@ -339,7 +339,14 @@ fn open_pinned_archive(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        // `/proc/<pid>/fd/<N>` paths are already kernel-pinned magic links from
+        // SealedArchive and return ELOOP with O_NOFOLLOW; enforce O_NOFOLLOW on
+        // all regular filesystem paths.
+        let mut flags = nix::libc::O_NONBLOCK;
+        if !path.starts_with("/proc/") {
+            flags |= nix::libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
     }
     let file = opts.open(path)?;
     anyhow::ensure!(

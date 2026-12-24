@@ -266,6 +266,10 @@ fn read_security_review(
         );
         Ok(result)
     }
+    // Discard any stale pre-buffered terminal typeahead BEFORE displaying the
+    // prompt so untrusted input cannot pre-fill the acknowledgement without
+    // racing legitimate responses written after the prompt appears (CWE-367).
+    let _ = nix::sys::termios::tcflush(tty, nix::sys::termios::FlushArg::TCIFLUSH);
     let mut remaining = prompt.as_bytes();
     while !remaining.is_empty() {
         ready(tty, true, deadline, check_cancelled)?;
@@ -273,9 +277,6 @@ fn read_security_review(
             review_io_count(foreground_io(tty, |mut tty| tty.write(remaining))?)?.unwrap_or(0);
         remaining = &remaining[count..];
     }
-    // Discard any pre-buffered terminal typeahead so untrusted processes or
-    // accidental keypresses cannot pre-fill the security acknowledgement (CWE-367).
-    let _ = nix::sys::termios::tcflush(tty, nix::sys::termios::FlushArg::TCIFLUSH);
     let mut answer = Vec::new();
     loop {
         ready(tty, false, deadline, check_cancelled)?;
