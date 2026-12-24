@@ -388,7 +388,9 @@ mod tests {
         let baseline = current()?;
         fs::write(packages.join("downloaded.rpm"), b"inert")?;
         assert!(baseline.is_current()?);
-        fs::write(&main, b"enabled=0")?;
+        // A same-size rewrite in the same kernel timestamp tick keeps the stat
+        // identity unchanged, so change the size to observe the edit reliably.
+        fs::write(&main, b"enabled=False")?;
         assert!(!baseline.is_current()?);
 
         let baseline = current()?;
