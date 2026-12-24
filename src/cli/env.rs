@@ -301,17 +301,18 @@ pub(crate) async fn sync_at(url_or_id: &str, root: &Path) -> Result<()> {
 
 fn attach_github_token(
     req: reqwest::RequestBuilder,
+    api_base: &str,
     token: Option<&str>,
 ) -> Result<reqwest::RequestBuilder> {
-    if let Some(token) = token {
-        let token = token.trim();
+    if api_base != "https://api.github.com" {
+        return Ok(req);
+    }
+    if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
         anyhow::ensure!(
             !token.chars().any(char::is_control),
             "GITHUB_TOKEN contains invalid control characters"
         );
-        if !token.is_empty() {
-            return Ok(req.header("Authorization", format!("token {token}")));
-        }
+        return Ok(req.header("Authorization", format!("token {token}")));
     }
     Ok(req)
 }
@@ -325,11 +326,8 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
     let gist_id = parse_gist_id(url_or_id)?;
     let api_url = format!("{api_base}/gists/{gist_id}");
 
-    let mut req = client.get(&api_url);
-    if api_base == "https://api.github.com" {
-        let env_token = std::env::var("GITHUB_TOKEN").ok();
-        req = attach_github_token(req, env_token.as_deref())?;
-    }
+    let env_token = std::env::var("GITHUB_TOKEN").ok();
+    let req = attach_github_token(client.get(&api_url), api_base, env_token.as_deref())?;
 
     let response = req.send().await?.error_for_status()?;
     // Gist metadata and raw lockfile content are remote input: cap both
@@ -1038,14 +1036,37 @@ mod tests {
 
         // Reject control characters in Gist IDs and GITHUB_TOKEN headers.
         assert!(
-            super::attach_github_token(client.get("https://api.github.com"), Some("ghp_ok"))
-                .is_ok()
+            super::attach_github_token(
+                client.get("https://api.github.com"),
+                "https://api.github.com",
+                Some("ghp_ok"),
+            )
+            .is_ok()
         );
         assert!(
-            super::attach_github_token(client.get("https://api.github.com"), Some("bad\ntok"))
-                .is_err()
+            super::attach_github_token(
+                client.get("https://api.github.com"),
+                "https://api.github.com",
+                Some("bad\ntok"),
+            )
+            .is_err()
         );
-        assert!(super::attach_github_token(client.get("https://api.github.com"), None).is_ok());
+        assert!(
+            super::attach_github_token(
+                client.get("https://api.github.com"),
+                "https://api.github.com",
+                Some("   "),
+            )
+            .is_ok()
+        );
+        assert!(
+            super::attach_github_token(
+                client.get("https://api.github.com"),
+                "https://api.github.com",
+                None,
+            )
+            .is_ok()
+        );
         let _ = super::sync("0123456789abcdef\r\ninjected".to_string()).await;
         assert!(
             super::sync_lockfile_with_api_base(

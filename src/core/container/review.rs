@@ -145,10 +145,8 @@ impl ReviewedGeneratedBuild {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
             }
         }
-        let program = resolve_container_runtime_program(
-            runtime.command(),
-            cfg!(test) || crate::core::paths::test_mode(),
-        )?;
+        let prefer_test_which = crate::core::paths::test_mode() || cfg!(test);
+        let program = resolve_container_runtime_program(runtime.command(), prefer_test_which)?;
         let program_sha256 = crate::runtimes::security::file_digest(&program, 512 * 1024 * 1024)?.0;
         let mut environment = std::env::vars_os()
             .filter_map(|(key, value)| {
