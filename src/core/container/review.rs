@@ -145,18 +145,45 @@ impl ReviewedGeneratedBuild {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
             }
         }
-        let program = which::which(runtime.command())?.canonicalize()?;
+        let program = if cfg!(test) || crate::core::paths::test_mode() {
+            which::which(runtime.command())?.canonicalize()?
+        } else {
+            crate::core::privilege::root_controlled_program_path(runtime.command())?
+        };
         let program_sha256 = crate::runtimes::security::file_digest(&program, 512 * 1024 * 1024)?.0;
         let mut environment = std::env::vars_os()
-            .map(|(key, value)| {
-                Ok((
-                    key.into_string().map_err(|_| {
-                        anyhow::anyhow!("Generated build environment key is not UTF-8")
-                    })?,
-                    value.into_string().map_err(|_| {
-                        anyhow::anyhow!("Generated build environment value is not UTF-8")
-                    })?,
-                ))
+            .filter_map(|(key, value)| {
+                let Ok(key_str) = key.into_string() else {
+                    return Some(Err(anyhow::anyhow!(
+                        "Generated build environment key is not UTF-8"
+                    )));
+                };
+                // Scrub loader, OpenSSL, glibc, and shell-startup smuggling variables (CWE-426).
+                let upper = key_str.to_ascii_uppercase();
+                if upper.starts_with("LD_")
+                    || upper.starts_with("DYLD_")
+                    || upper.starts_with("OPENSSL_")
+                    || matches!(
+                        upper.as_str(),
+                        "GLIBC_TUNABLES"
+                            | "GCONV_PATH"
+                            | "BASH_ENV"
+                            | "ENV"
+                            | "PROMPT_COMMAND"
+                            | "IFS"
+                            | "CDPATH"
+                            | "NODE_OPTIONS"
+                            | "PYTHONPATH"
+                    )
+                {
+                    return None;
+                }
+                match value.into_string() {
+                    Ok(val_str) => Some(Ok((key_str, val_str))),
+                    Err(_) => Some(Err(anyhow::anyhow!(
+                        "Generated build environment value is not UTF-8"
+                    ))),
+                }
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         if runtime == ContainerRuntime::Docker {

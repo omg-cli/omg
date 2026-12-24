@@ -179,6 +179,17 @@ fn validate_fetched_cert(
 /// by a hard timeout.
 async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, KeyserverError> {
     let safe_key_id = sanitize_field(key_id);
+    let trimmed_key_id = key_id.trim();
+    let normalized_hex = trimmed_key_id
+        .strip_prefix("0x")
+        .or_else(|| trimmed_key_id.strip_prefix("0X"))
+        .unwrap_or(trimmed_key_id);
+    if normalized_hex.len() < 16 {
+        return Err(KeyserverError::CertificateUnusable {
+            key_id: safe_key_id,
+            reason: "short 32-bit OpenPGP key IDs are rejected; provide a 64-bit key ID or full fingerprint",
+        });
+    }
     let key_handle: KeyHandle = key_id
         .parse()
         .map_err(|source| KeyserverError::InvalidKeyId {
@@ -204,6 +215,7 @@ async fn fetch_key_from_url(
     fetch_timeout: Duration,
 ) -> Result<Cert, KeyserverError> {
     let fetch = async {
+        let initial_https = lookup_url.scheme() == "https";
         let response = shared_client()
             .get(lookup_url)
             .send()
@@ -219,6 +231,13 @@ async fn fetch_key_from_url(
                 keyserver: safe_keyserver.clone(),
                 source,
             })?;
+
+        if initial_https && response.url().scheme() != "https" {
+            return Err(KeyserverError::CertificateUnusable {
+                key_id: safe_key_id.clone(),
+                reason: "keyserver redirected from HTTPS to a non-HTTPS URL",
+            });
+        }
 
         if let Some(content_length) = response.content_length()
             && content_length > MAX_KEY_RESPONSE_BYTES as u64

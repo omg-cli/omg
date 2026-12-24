@@ -300,11 +300,18 @@ async fn sudo_preflight_status(sudo_program: &Path) -> std::io::Result<std::proc
     preflight
         .arg("-n")
         .arg("-v")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .stderr(std::process::Stdio::null());
+    tokio::time::timeout(std::time::Duration::from_secs(10), preflight.status())
         .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "sudo preflight timed out after 10s",
+            )
+        })?
 }
 
 // Direct sudo has no prepared transaction to review. Admit only the maintenance

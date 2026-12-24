@@ -46,9 +46,9 @@ impl LatestVersion {
                 "latest-version marker must be bare semantic version text without a 'v' tag prefix"
             );
         }
-        let version =
-            Version::parse(trimmed).context("latest-version marker is not valid semantic version");
-        Ok(Self(version?))
+        let version = Version::parse(trimmed)
+            .context("latest-version marker is not valid semantic version")?;
+        Ok(Self(version))
     }
 
     pub(super) fn into_version(self) -> Version {
@@ -127,6 +127,9 @@ async fn send_get(
         .send()
         .await
         .with_context(|| format!("Failed to fetch {safe_url}"))?;
+    if url.starts_with("https://") && response.url().scheme() != "https" {
+        anyhow::bail!("Refusing non-HTTPS redirect while fetching {safe_url}");
+    }
     if !response.status().is_success() {
         anyhow::bail!("Request failed: {} ({safe_url})", response.status());
     }

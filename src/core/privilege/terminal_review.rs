@@ -273,6 +273,9 @@ fn read_security_review(
             review_io_count(foreground_io(tty, |mut tty| tty.write(remaining))?)?.unwrap_or(0);
         remaining = &remaining[count..];
     }
+    // Discard any pre-buffered terminal typeahead so untrusted processes or
+    // accidental keypresses cannot pre-fill the security acknowledgement (CWE-367).
+    let _ = nix::sys::termios::tcflush(tty, nix::sys::termios::FlushArg::TCIFLUSH);
     let mut answer = Vec::new();
     loop {
         ready(tty, false, deadline, check_cancelled)?;

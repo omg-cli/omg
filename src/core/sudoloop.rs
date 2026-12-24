@@ -60,16 +60,27 @@ impl SudoLoop {
     }
 
     fn start_with_interval(interval: Duration) -> Self {
-        let handle = tokio::spawn(async move {
-            loop {
-                sleep(interval).await;
-                refresh().await;
-            }
+        let handle = tokio::runtime::Handle::try_current().ok().map(|rt| {
+            rt.spawn(async move {
+                let mut consecutive_failures: u8 = 0;
+                loop {
+                    sleep(interval).await;
+                    if refresh().await {
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures >= 3 {
+                            tracing::warn!(
+                                "Sudoloop: stopping after {consecutive_failures} consecutive refresh failures"
+                            );
+                            break;
+                        }
+                    }
+                }
+            })
         });
 
-        Self {
-            handle: Some(handle),
-        }
+        Self { handle }
     }
 
     /// Cancel the background task and any pending refresh.

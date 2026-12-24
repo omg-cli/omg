@@ -312,7 +312,14 @@ async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &st
     if api_base == "https://api.github.com"
         && let Ok(token) = std::env::var("GITHUB_TOKEN")
     {
-        req = req.header("Authorization", format!("token {token}"));
+        let token = token.trim();
+        anyhow::ensure!(
+            !token.chars().any(char::is_control),
+            "GITHUB_TOKEN contains invalid control characters"
+        );
+        if !token.is_empty() {
+            req = req.header("Authorization", format!("token {token}"));
+        }
     }
 
     let response = req.send().await?.error_for_status()?;

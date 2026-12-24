@@ -102,11 +102,17 @@ impl AlpmWorker {
             })
             .context("Failed to spawn ALPM worker")?;
 
-        let ready = ready_rx
-            .recv()
-            .context("ALPM worker exited during initialization")
-            .and_then(|result| result);
+        let ready = match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
+                "ALPM worker timed out during initialization"
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow::anyhow!("ALPM worker exited during initialization"))
+            }
+        };
         if let Err(error) = ready {
+            shutdown.store(true, Ordering::Release);
             log_join_result(&thread.join(), "initialization");
             return Err(error);
         }
@@ -122,15 +128,24 @@ impl AlpmWorker {
             anyhow::bail!("ALPM worker is shutting down");
         }
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .as_ref()
-            .context("ALPM worker is shutting down")?
-            .send(tx)
-            .await
-            .context("ALPM worker request queue closed")?;
-
-        rx.await
-            .context("ALPM worker disconnected (it may have failed to initialize)")?
+        let sender = self.tx.as_ref().context("ALPM worker is shutting down")?;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::time::timeout(std::time::Duration::from_secs(30), sender.send(tx))
+                .await
+                .context("Timed out queuing ALPM worker update request")?
+                .context("ALPM worker request queue closed")?;
+            tokio::time::timeout(std::time::Duration::from_mins(2), rx)
+                .await
+                .context("Timed out waiting for ALPM worker updates")?
+                .context("ALPM worker disconnected (it may have failed to initialize)")?
+        } else {
+            sender
+                .send(tx)
+                .await
+                .context("ALPM worker request queue closed")?;
+            rx.await
+                .context("ALPM worker disconnected (it may have failed to initialize)")?
+        }
     }
 
     /// Shut down the native worker thread asynchronously without blocking a

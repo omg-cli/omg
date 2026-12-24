@@ -287,15 +287,28 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
     let parent = canonical
         .parent()
         .context("local package archive has no parent directory")?;
-    let parent_metadata = std::fs::metadata(parent)?;
-    anyhow::ensure!(
-        owner_allowed(parent_metadata.uid()),
-        "local package directory is owned by an untrusted user"
-    );
-    anyhow::ensure!(
-        parent_metadata.mode() & 0o022 == 0,
-        "local package directory must not be group/world writable"
-    );
+    for ancestor in parent.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let ancestor_metadata = std::fs::metadata(ancestor)?;
+        let anc_uid = ancestor_metadata.uid();
+        let anc_mode = ancestor_metadata.mode();
+        let is_sticky_root_dir = anc_uid == 0 && (anc_mode & 0o1000 != 0);
+        if is_sticky_root_dir && ancestor != parent {
+            continue;
+        }
+        anyhow::ensure!(
+            owner_allowed(anc_uid),
+            "local package ancestor directory is owned by an untrusted user: {}",
+            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+        );
+        anyhow::ensure!(
+            anc_mode & 0o022 == 0,
+            "local package ancestor directory must not be group/world writable: {}",
+            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+        );
+    }
     Ok(canonical)
 }
 

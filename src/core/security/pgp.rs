@@ -182,8 +182,27 @@ impl PgpVerifier {
                 }
             }
         })?;
+        const MAX_KEYRING_BYTES: u64 = 16 * 1024 * 1024;
+        let mut keyring_bytes = Vec::new();
+        io::Read::read_to_end(
+            &mut io::Read::take(&mut file, MAX_KEYRING_BYTES + 1),
+            &mut keyring_bytes,
+        )
+        .map_err(|source| PgpError::KeyringOpen {
+            path: path_str.clone(),
+            source,
+        })?;
+        if keyring_bytes.len() as u64 > MAX_KEYRING_BYTES {
+            return Err(PgpError::KeyringOpen {
+                path: path_str,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "OpenPGP keyring exceeds 16 MiB size bound",
+                ),
+            });
+        }
         let parser =
-            CertParser::from_reader(&mut file).map_err(|source| PgpError::KeyringParse {
+            CertParser::from_bytes(&keyring_bytes).map_err(|source| PgpError::KeyringParse {
                 path: path_str.clone(),
                 source: source.into(),
             })?;

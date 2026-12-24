@@ -176,14 +176,21 @@ impl ArchiveSnapshot {
     }
 
     /// Re-hash the sealed descriptor so callers can bind parsed metadata to
-    /// the exact bytes retained across elevation.
+    /// the exact bytes retained across elevation (constant-time comparison).
     pub fn verify_sha256(&self, expected: &str) -> Result<()> {
         let mut reader = self.reader()?;
         let actual = digest(&mut reader)?;
-        anyhow::ensure!(
-            actual.eq_ignore_ascii_case(expected),
-            "sealed archive hash mismatch"
-        );
+        let actual_bytes = actual.as_bytes();
+        let expected_bytes = expected.as_bytes();
+        let equal = actual_bytes.len() == expected_bytes.len()
+            && actual_bytes
+                .iter()
+                .zip(expected_bytes.iter())
+                .fold(0u8, |acc, (&a, &b)| {
+                    acc | (a.to_ascii_lowercase() ^ b.to_ascii_lowercase())
+                })
+                == 0;
+        anyhow::ensure!(equal, "sealed archive hash mismatch");
         Ok(())
     }
 
