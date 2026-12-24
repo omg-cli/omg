@@ -251,7 +251,7 @@ fn validate_elevation_operation(operation: &str, args: &[String]) -> std::io::Re
                 "Elevation arguments must not contain policy handoff markers",
             ));
         }
-        if arg == ELEVATED_MARKER {
+        if arg == ELEVATED_MARKER || arg == FLOW_PARENT_RECORDS {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Elevation arguments must not contain internal elevation markers",

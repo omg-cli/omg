@@ -128,6 +128,13 @@ pub fn audit_export(
         ("installed-packages.csv", generate_installed_packages_csv()?),
         ("sbom-inventory.json", generate_sbom_json()?),
     ];
+    if let Ok(meta) = fs::symlink_metadata(output) {
+        anyhow::ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "Refusing to export audit evidence into non-directory or symlinked path: {}",
+            crate::cli::style::sanitize_terminal_text(output)
+        );
+    }
     fs::create_dir_all(output)?;
 
     let mut file_list = vec![];
