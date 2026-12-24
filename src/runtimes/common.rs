@@ -7371,4 +7371,30 @@ ID_LIKE=\"debian\"
         assert_eq!(chunked_bytes, b"chunk");
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_archive_and_dir_helpers_reject_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_file = dir.path().join("archive.zip");
+        fs::write(&real_file, b"not-a-zip")?;
+        let sym_file = dir.path().join("sym-archive.zip");
+        std::os::unix::fs::symlink(&real_file, &sym_file)?;
+
+        let (size, ident) = archive_identity(&sym_file);
+        assert_eq!(size, 0);
+        assert!(ident.contains("unreadable"));
+        let (_, dir_ident) = archive_identity(dir.path());
+        assert!(dir_ident.contains("not a regular file"));
+
+        let dest = dir.path().join("dest");
+        assert!(extract_zip_sync_with_budget(&sym_file, &dest, 0, 1024).is_err());
+
+        let real_sub = dir.path().join("real-sub");
+        fs::create_dir(&real_sub)?;
+        let sym_sub = dir.path().join("sym-sub");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub)?;
+        assert!(clear_dir_contents(&sym_sub).is_err());
+        Ok(())
+    }
 }

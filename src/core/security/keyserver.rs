@@ -1150,6 +1150,12 @@ mod tests {
         ));
         server.await.expect("stub server finished");
 
+        // Reject short 32-bit OpenPGP key IDs before network fetch.
+        assert!(matches!(
+            fetch_key_from("0xDEADBEEF", "https://keyserver.invalid").await,
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+
         // Cover fetch_key_from delegation to fetch_key_from_url (RFC 6761 .invalid fails DNS fast).
         assert!(
             fetch_key_from(&fp, "https://keyserver.invalid")

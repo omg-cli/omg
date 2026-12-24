@@ -772,11 +772,24 @@ mod mod_coverage_tests {
             owner_uid == 0
         );
 
-        // World-writable policy file fails.
-        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o666)).expect("chmod 666");
-        let bad_meta = fs::metadata(&policy_path).expect("bad meta");
-        assert!(verify_policy_metadata_for_root(&policy_path, &bad_meta, owner_uid).is_err());
+        // World-writable and group-writable policy files both fail.
+        for bad_mode in [0o666, 0o660] {
+            fs::set_permissions(&policy_path, fs::Permissions::from_mode(bad_mode))
+                .expect("chmod bad mode");
+            let bad_meta = fs::metadata(&policy_path).expect("bad meta");
+            assert!(verify_policy_metadata_for_root(&policy_path, &bad_meta, owner_uid).is_err());
+        }
         fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).expect("restore 600");
+
+        // Case-insensitive banned_packages enforcement.
+        let policy = SecurityPolicy {
+            banned_packages: vec!["evilpkg".to_string()],
+            ..SecurityPolicy::default()
+        };
+        assert!(matches!(
+            policy.check_package("EvilPkg", false, None, SecurityGrade::Verified),
+            Err(PolicyError::Banned { .. })
+        ));
 
         // World-writable parent directory fails.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).expect("chmod dir 777");

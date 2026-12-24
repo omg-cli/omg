@@ -179,9 +179,16 @@ mod tests {
         slow.args(["-c", "sleep 5", "--"]);
         assert!(!refresh_with(Ok(slow), Duration::from_millis(50)).await);
 
-        // Exercise the periodic loop tick quickly.
+        // Exercise the periodic loop tick quickly (including failure-cap stop).
         let mut fast_loop = SudoLoop::start_with_interval(Duration::from_millis(10));
-        sleep(Duration::from_millis(60)).await;
+        sleep(Duration::from_millis(80)).await;
         fast_loop.stop();
+    }
+
+    #[test]
+    fn start_outside_tokio_runtime_does_not_panic() {
+        let mut loop_handle = SudoLoop::start_with_interval(Duration::from_millis(10));
+        assert!(!loop_handle.is_running());
+        loop_handle.stop();
     }
 }
