@@ -145,7 +145,32 @@ function isDowngrade(current, fixed) {
 
 function resolvePinnedManifest(manifestPath) {
   const raw = readFileSync(manifestPath, 'utf8');
-  if (basename(manifestPath) !== 'package.json') return raw;
+  const fileName = basename(manifestPath);
+  if (fileName === 'Cargo.toml') {
+    const lockPath = join(manifestPath, '..', 'Cargo.lock');
+    const locked = new Map();
+    if (existsSync(lockPath)) {
+      try {
+        const lockText = readFileSync(lockPath, 'utf8');
+        const pkgRe = /\[\[package\]\]\s*\r?\nname\s*=\s*"([^"]+)"\s*\r?\nversion\s*=\s*"([^"]+)"/gu;
+        for (const m of lockText.matchAll(pkgRe)) {
+          if (!locked.has(m[1])) locked.set(m[1], m[2]);
+        }
+      } catch {
+        // Fallback to Cargo.toml declared versions
+      }
+    }
+    return raw
+      .replace(/^([A-Za-z0-9_-]+)\s*=\s*"([^"]+)"/gmu, (full, name, spec) => {
+        const pin = locked.get(name) || spec.trim().replace(/^[~^=v]+/u, '');
+        return /^\d+\.\d+\.\d+/u.test(pin) ? `${name} = "=${pin}"` : full;
+      })
+      .replace(/^([A-Za-z0-9_-]+)\s*=\s*\{([^}]*?)version\s*=\s*"([^"]+)"([^}]*?)\}/gmu, (full, name, pre, spec, post) => {
+        const pin = locked.get(name) || spec.trim().replace(/^[~^=v]+/u, '');
+        return /^\d+\.\d+\.\d+/u.test(pin) ? `${name} = {${pre}version = "=${pin}"${post}}` : full;
+      });
+  }
+  if (fileName !== 'package.json') return raw;
   try {
     const pkg = JSON.parse(raw);
     // Load exact versions from sibling package-lock.json when available
