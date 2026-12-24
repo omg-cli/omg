@@ -1026,5 +1026,27 @@ mod tests {
             .await
             .is_err()
         );
+
+        // Reject control characters in Gist IDs and GITHUB_TOKEN headers.
+        assert!(
+            super::sync_lockfile_with_api_base(
+                "0123456789abcdef\r\ninjected",
+                dir.path(),
+                "https://api.github.com",
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            super::share_with_api_base(
+                "demo".to_string(),
+                false,
+                &api_base,
+                &lock,
+                Some("bad\r\ntoken"),
+            )
+            .await
+            .is_err()
+        );
     }
 }

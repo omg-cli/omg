@@ -1795,5 +1795,23 @@ pub(crate) mod tests {
             PgpVerifier::read_package_chunk(&mut FailReader, &mut chunk, "pkg.tar"),
             Err(PgpError::PackageRead { .. })
         ));
+
+        // Reject non-regular files (directories) and oversized (>16 MiB) keyrings.
+        assert!(matches!(
+            PgpVerifier::from_keyring(dir.path()),
+            Err(PgpError::KeyringOpen { .. })
+        ));
+        let oversized = dir.path().join("oversized.gpg");
+        let f = std::fs::File::create(&oversized).expect("create oversized keyring");
+        f.set_len(16 * 1024 * 1024 + 1)
+            .expect("extend oversized keyring");
+        drop(f);
+        match PgpVerifier::from_keyring(&oversized) {
+            Err(err @ PgpError::KeyringOpen { .. }) => {
+                assert!(err.to_string().contains("16 MiB"));
+            }
+            Err(other) => panic!("expected KeyringOpen for oversized keyring, got {other}"),
+            Ok(_) => panic!("oversized keyring must fail"),
+        }
     }
 }

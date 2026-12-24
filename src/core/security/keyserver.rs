@@ -207,6 +207,20 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
     .await
 }
 
+fn ensure_no_https_downgrade(
+    initial_https: bool,
+    final_scheme: &str,
+    safe_key_id: &str,
+) -> Result<(), KeyserverError> {
+    if initial_https && final_scheme != "https" {
+        return Err(KeyserverError::CertificateUnusable {
+            key_id: safe_key_id.to_string(),
+            reason: "keyserver redirected from HTTPS to a non-HTTPS URL",
+        });
+    }
+    Ok(())
+}
+
 async fn fetch_key_from_url(
     key_handle: &KeyHandle,
     safe_key_id: String,
@@ -232,12 +246,7 @@ async fn fetch_key_from_url(
                 source,
             })?;
 
-        if initial_https && response.url().scheme() != "https" {
-            return Err(KeyserverError::CertificateUnusable {
-                key_id: safe_key_id.clone(),
-                reason: "keyserver redirected from HTTPS to a non-HTTPS URL",
-            });
-        }
+        ensure_no_https_downgrade(initial_https, response.url().scheme(), &safe_key_id)?;
 
         if let Some(content_length) = response.content_length()
             && content_length > MAX_KEY_RESPONSE_BYTES as u64
@@ -830,7 +839,7 @@ mod tests {
             Err(KeyserverError::SecretKeyRejected { .. })
         ));
 
-        let public_cert = cert.strip_secret_key_material();
+        let public_cert = cert.clone().strip_secret_key_material();
         validate_fetched_cert(&public_cert, &handle, &fp).expect("valid public cert");
 
         let revoked = public_cert
@@ -880,7 +889,7 @@ mod tests {
         let (cert, _) = CertBuilder::general_purpose(Some("mismatch@example.invalid"))
             .generate()
             .expect("generate cert");
-        let public_cert = cert.strip_secret_key_material();
+        let public_cert = cert.clone().strip_secret_key_material();
         let other_handle = test_key_handle();
         let fp = public_cert.fingerprint().to_hex();
         let err = validate_fetched_cert(&public_cert, &other_handle, &fp)
@@ -908,7 +917,7 @@ mod tests {
             .set_validity_period(Duration::from_hours(2))
             .generate()
             .expect("generate cert");
-        let public_cert = cert.strip_secret_key_material();
+        let public_cert = cert.clone().strip_secret_key_material();
         let handle = public_cert.key_handle();
         let fp = public_cert.fingerprint().to_hex();
 
@@ -1150,10 +1159,19 @@ mod tests {
         ));
         server.await.expect("stub server finished");
 
-        // Reject short 32-bit OpenPGP key IDs before network fetch.
+        // Reject short 32-bit OpenPGP key IDs and HTTPS->HTTP downgrades.
         assert!(matches!(
             fetch_key_from("0xDEADBEEF", "https://keyserver.invalid").await,
             Err(KeyserverError::CertificateUnusable { .. })
+        ));
+        assert!(ensure_no_https_downgrade(true, "https", &fp).is_ok());
+        assert!(matches!(
+            ensure_no_https_downgrade(true, "http", &fp),
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+        assert!(matches!(
+            validate_fetched_cert(&cert, &handle, &fp),
+            Err(KeyserverError::SecretKeyRejected { .. })
         ));
 
         // Cover fetch_key_from delegation to fetch_key_from_url (RFC 6761 .invalid fails DNS fast).
