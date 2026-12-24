@@ -112,6 +112,9 @@ jobs:
           tags: omg-arch-e2e:${{ github.sha }}
           labels: org.opencontainers.image.revision=${{ github.sha }}
           build-args: NATIVE_REFRESH=${{ steps.evidence.outputs.native-refresh }}
+          cache-from: |
+            type=registry,ref=ghcr.io/omg-cli/omg-buildcache:arch-e2e
+          cache-to: ${{ env.CACHE_EXPORT }}
           no-cache: ${{ github.event_name == 'schedule' || inputs.cold_cache == true }}
 
       - name: Verify image provenance
