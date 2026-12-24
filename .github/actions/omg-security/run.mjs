@@ -156,8 +156,8 @@ function resolvePinnedManifest(manifestPath) {
         for (const m of lockText.matchAll(pkgRe)) {
           if (!locked.has(m[1])) locked.set(m[1], m[2]);
         }
-      } catch {
-        // Fallback to Cargo.toml declared versions
+      } catch (err) {
+        console.warn(`[omg-security] Could not parse ${lockPath}, using Cargo.toml versions:`, err);
       }
     }
     return raw
@@ -179,26 +179,27 @@ function resolvePinnedManifest(manifestPath) {
     if (existsSync(lockPath)) {
       try {
         const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-        if (lock?.packages && typeof lock.packages === 'object') {
-          for (const [k, v] of Object.entries(lock.packages)) {
-            if (k.startsWith('node_modules/') && v && typeof v.version === 'string') {
+        const packages = lock?.packages;
+        if (packages && !Array.isArray(packages)) {
+          for (const [k, v] of Object.entries(packages)) {
+            if (k.startsWith('node_modules/') && v?.version) {
               const name = k.slice('node_modules/'.length);
-              if (!name.includes('node_modules/')) locked.set(name, v.version);
+              if (!name.includes('node_modules/')) locked.set(name, String(v.version));
             }
           }
         }
-      } catch {
-        // Fallback to declared floor below
+      } catch (err) {
+        console.warn(`[omg-security] Could not parse ${lockPath}, using declared versions:`, err);
       }
     }
     const pinSection = sec => {
-      if (!sec || typeof sec !== 'object') return;
+      if (!sec || Array.isArray(sec)) return;
       for (const [name, spec] of Object.entries(sec)) {
-        if (typeof spec !== 'string') continue;
+        if (!spec) continue;
         if (locked.has(name)) {
           sec[name] = locked.get(name);
         } else {
-          const floor = spec.trim().replace(/^[~^=v]+/u, '');
+          const floor = String(spec).trim().replace(/^[~^=v]+/u, '');
           if (/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/u.test(floor)) {
             sec[name] = floor;
           }
@@ -314,7 +315,7 @@ function buildSarif(findings) {
         },
         properties: {
           tags: ['security', 'supply-chain', f.ecosystem, f.isMalware ? 'malware' : 'vulnerability'],
-          'security-severity': f.severity === 'critical' ? '9.8' : f.severity === 'high' ? '8.0' : f.severity === 'medium' ? '5.5' : '3.0',
+          'security-severity': { critical: '9.8', high: '8.0', medium: '5.5' }[f.severity] ?? '3.0',
         },
       });
     }
@@ -423,7 +424,7 @@ async function upsertPrComment(markdown) {
   const body = `${marker}\n${markdown}`;
   const comments = await githubApi('GET', `/issues/${prNumber}/comments?per_page=50`);
   const existing = Array.isArray(comments)
-    ? comments.find(c => typeof c?.body === 'string' && c.body.includes(marker))
+    ? comments.find(c => String(c?.body ?? '').includes(marker))
     : null;
 
   if (existing?.id) {

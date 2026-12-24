@@ -199,10 +199,20 @@ mod unix {
             use std::os::unix::fs::{PermissionsExt, symlink};
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
+            assert!(open_cache(Path::new("relative/notice.json")).is_err());
             assert!(open_cache(&root.join("..").join("notice.json")).is_err());
             let blocker = root.join("not-a-dir");
             std::fs::write(&blocker, b"x").unwrap();
             assert!(open_cache(&blocker.join("sub").join("notice.json")).is_err());
+            assert!(open_cache(&root.join("nested").join("notice.json")).is_ok());
+            assert!(
+                notice(
+                    &Cache::default(),
+                    &Version::parse("0.1.220").unwrap(),
+                    DAY * 10
+                )
+                .is_none()
+            );
             let path = root.join("notice.json");
             let mut file = open_cache(&path).unwrap();
             assert!(open_cache(&path).is_err());
