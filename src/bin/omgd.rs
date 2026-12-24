@@ -211,9 +211,10 @@ fn remove_stale_socket(socket_path: &std::path::Path) -> Result<()> {
         socket_path.display()
     );
     let uid = metadata.uid();
+    let current_uid = nix::unistd::getuid().as_raw();
     anyhow::ensure!(
-        uid == nix::unistd::getuid().as_raw() || uid == 0,
-        "Refusing to remove {}: not a socket we own (uid {uid})",
+        uid == current_uid,
+        "Refusing to remove {}: not a socket we own (uid {uid}, expected {current_uid})",
         socket_path.display()
     );
 

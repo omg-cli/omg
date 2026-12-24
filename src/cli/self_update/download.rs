@@ -46,9 +46,9 @@ impl LatestVersion {
                 "latest-version marker must be bare semantic version text without a 'v' tag prefix"
             );
         }
-        let version =
-            Version::parse(trimmed).context("latest-version marker is not valid semantic version");
-        Ok(Self(version?))
+        let version = Version::parse(trimmed)
+            .context("latest-version marker is not valid semantic version")?;
+        Ok(Self(version))
     }
 
     pub(super) fn into_version(self) -> Version {
@@ -117,6 +117,13 @@ async fn read_bounded_body(
         .with_context(|| format!("response body from {safe_url} was not UTF-8 text"))
 }
 
+fn ensure_https_preserved(url: &str, final_scheme: &str, safe_url: &str) -> Result<()> {
+    if url.starts_with("https://") && final_scheme != "https" {
+        anyhow::bail!("Refusing non-HTTPS redirect while fetching {safe_url}");
+    }
+    Ok(())
+}
+
 async fn send_get(
     client: &reqwest::Client,
     url: &str,
@@ -127,6 +134,7 @@ async fn send_get(
         .send()
         .await
         .with_context(|| format!("Failed to fetch {safe_url}"))?;
+    ensure_https_preserved(url, response.url().scheme(), safe_url)?;
     if !response.status().is_success() {
         anyhow::bail!("Request failed: {} ({safe_url})", response.status());
     }
@@ -436,5 +444,12 @@ mod tests {
         );
 
         server.await.expect("error server join");
+
+        ensure_https_preserved("https://example.test/a", "https", "https://example.test/a")
+            .expect("https->https must pass");
+        let downgrade =
+            ensure_https_preserved("https://example.test/a", "http", "https://example.test/a")
+                .expect_err("https->http redirect must fail");
+        assert!(downgrade.to_string().contains("non-HTTPS redirect"));
     }
 }

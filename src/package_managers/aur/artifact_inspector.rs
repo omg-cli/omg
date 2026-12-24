@@ -333,8 +333,38 @@ fn normalize_member_path(path: &Path, directory: bool) -> Result<String> {
     )
 }
 
-fn archive_sha256(path: &Path) -> Result<String> {
-    let mut input = BufReader::new(File::open(path)?);
+fn open_pinned_archive(path: &Path) -> Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `/proc/<pid>/fd/<N>` paths are already kernel-pinned magic links from
+        // SealedArchive and return ELOOP with O_NOFOLLOW; enforce O_NOFOLLOW on
+        // all regular filesystem paths.
+        let mut flags = nix::libc::O_NONBLOCK;
+        if !path.starts_with("/proc/") {
+            flags |= nix::libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    let file = opts.open(path)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "AUR archive must be a regular file"
+    );
+    Ok(file)
+}
+
+fn clone_rewound(file: &File) -> Result<File> {
+    use std::io::Seek as _;
+    let mut cloned = file.try_clone()?;
+    cloned.rewind()?;
+    Ok(cloned)
+}
+
+fn archive_sha256_file(file: &File) -> Result<String> {
+    let mut input = BufReader::new(clone_rewound(file)?);
     let mut hash = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
     loop {
@@ -347,12 +377,13 @@ fn archive_sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-fn archive_reader(path: &Path) -> Result<Box<dyn Read>> {
-    archive_reader_with_limit(path, MAX_ARCHIVE_STREAM_BYTES)
+fn archive_reader_from_file(file: &File, limit: u64) -> Result<Box<dyn Read>> {
+    super::archive_reader::decode(clone_rewound(file)?, limit)
 }
 
+#[cfg(test)]
 fn archive_reader_with_limit(path: &Path, limit: u64) -> Result<Box<dyn Read>> {
-    super::archive_reader::decode(File::open(path)?, limit)
+    super::archive_reader::decode(open_pinned_archive(path)?, limit)
 }
 
 fn validate_relative_link(member: &str, target: &Path, hard_link: bool) -> Result<()> {
@@ -483,9 +514,13 @@ fn parse_buildinfo(content: &str) -> Result<(String, String, String, String)> {
 }
 
 pub(crate) fn inspect_archive(path: &Path) -> Result<ArchiveAdmission> {
-    let archive_sha256 = archive_sha256(path)?;
-    archive_metadata::validate(archive_reader(path)?)?;
-    let mut archive = tar::Archive::new(archive_reader(path)?);
+    // Open the archive once with O_NOFOLLOW and reuse the same pinned FD across
+    // hashing, metadata validation, and tar inspection to prevent TOCTOU swaps (CWE-367).
+    let pinned = open_pinned_archive(path)?;
+    let archive_sha256 = archive_sha256_file(&pinned)?;
+    archive_metadata::validate(archive_reader_from_file(&pinned, MAX_ARCHIVE_STREAM_BYTES)?)?;
+    let mut archive =
+        tar::Archive::new(archive_reader_from_file(&pinned, MAX_ARCHIVE_STREAM_BYTES)?);
     let mut member_count = 0_u64;
     let mut declared_bytes = 0_u64;
     let mut executable_files = Vec::new();

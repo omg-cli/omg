@@ -44,34 +44,19 @@ fn read_bounded_policy_bytes(reader: impl Read) -> io::Result<String> {
 #[cfg(unix)]
 fn is_trusted_policy_owner_and_mode(uid: u32, mode: u32, expected_uid: u32) -> bool {
     let owner_ok = uid == 0 || uid == expected_uid;
-    let mode_ok = if uid == 0 {
-        mode & 0o022 == 0
-    } else {
-        mode & 0o002 == 0
-    };
+    let mode_ok = mode & 0o022 == 0;
     owner_ok && mode_ok
 }
 
 #[cfg(unix)]
-fn verify_policy_metadata_for_root(
-    path: &Path,
-    file_metadata: &fs::Metadata,
-    expected_uid: u32,
-) -> io::Result<()> {
+fn verify_policy_ancestors_for_root(path: &Path, expected_uid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
     let perm_denied = |msg: String| io::Error::new(io::ErrorKind::PermissionDenied, msg);
-    if !is_trusted_policy_owner_and_mode(file_metadata.uid(), file_metadata.mode(), expected_uid) {
-        return Err(perm_denied(format!(
-            "Security policy has untrusted ownership or permissions: {}",
-            path.display()
-        )));
-    }
-
     // Walk every ancestor directory from the parent up to `/` using symlink_metadata
-    // so a symlink or unprivileged-writable parent directory cannot redirect root's
-    // policy read (CWE-59 / CWE-732). Sticky root-owned temporary roots (e.g. /tmp)
-    // remain permitted for isolated test fixtures.
+    // BEFORE opening the policy file so a symlink or group/world-writable parent
+    // directory cannot redirect root's policy read (CWE-59 / CWE-732). Sticky
+    // root-owned temporary roots (e.g. /tmp) remain permitted for isolated fixtures.
     let mut current = path.parent();
     while let Some(dir) = current {
         if dir.as_os_str().is_empty() {
@@ -107,6 +92,24 @@ fn verify_policy_metadata_for_root(
     Ok(())
 }
 
+#[cfg(unix)]
+fn verify_policy_metadata_for_root(
+    path: &Path,
+    file_metadata: &fs::Metadata,
+    expected_uid: u32,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let perm_denied = |msg: String| io::Error::new(io::ErrorKind::PermissionDenied, msg);
+    if !is_trusted_policy_owner_and_mode(file_metadata.uid(), file_metadata.mode(), expected_uid) {
+        return Err(perm_denied(format!(
+            "Security policy has untrusted ownership or permissions: {}",
+            path.display()
+        )));
+    }
+    verify_policy_ancestors_for_root(path, expected_uid)
+}
+
 fn read_policy_file_with(
     path: &Path,
     is_root: bool,
@@ -114,6 +117,15 @@ fn read_policy_file_with(
 ) -> io::Result<String> {
     #[cfg(not(unix))]
     let _ = (is_root, invoking_uid_fn);
+    #[cfg(unix)]
+    let expected_uid = if is_root {
+        let uid = invoking_uid_fn()
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+        verify_policy_ancestors_for_root(path, uid)?;
+        Some(uid)
+    } else {
+        None
+    };
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -127,10 +139,8 @@ fn read_policy_file_with(
         ));
     }
     #[cfg(unix)]
-    if is_root {
-        let expected_uid = invoking_uid_fn()
-            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-        verify_policy_metadata_for_root(path, &metadata, expected_uid)?;
+    if let Some(uid) = expected_uid {
+        verify_policy_metadata_for_root(path, &metadata, uid)?;
     }
     if metadata.len() > MAX_POLICY_BYTES {
         return Err(io::Error::new(
@@ -596,7 +606,11 @@ impl SecurityPolicy {
             });
         }
 
-        if self.banned_packages.iter().any(|banned| banned == name) {
+        if self
+            .banned_packages
+            .iter()
+            .any(|banned| banned.eq_ignore_ascii_case(name))
+        {
             return Err(PolicyError::Banned {
                 name: sanitize_terminal_text(name),
             });
@@ -758,11 +772,24 @@ mod mod_coverage_tests {
             owner_uid == 0
         );
 
-        // World-writable policy file fails.
-        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o666)).expect("chmod 666");
-        let bad_meta = fs::metadata(&policy_path).expect("bad meta");
-        assert!(verify_policy_metadata_for_root(&policy_path, &bad_meta, owner_uid).is_err());
+        // World-writable and group-writable policy files both fail.
+        for bad_mode in [0o666, 0o660] {
+            fs::set_permissions(&policy_path, fs::Permissions::from_mode(bad_mode))
+                .expect("chmod bad mode");
+            let bad_meta = fs::metadata(&policy_path).expect("bad meta");
+            assert!(verify_policy_metadata_for_root(&policy_path, &bad_meta, owner_uid).is_err());
+        }
         fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).expect("restore 600");
+
+        // Case-insensitive banned_packages enforcement.
+        let policy = SecurityPolicy {
+            banned_packages: vec!["evilpkg".to_string()],
+            ..SecurityPolicy::default()
+        };
+        assert!(matches!(
+            policy.check_package("EvilPkg", false, None, SecurityGrade::Verified),
+            Err(PolicyError::Banned { .. })
+        ));
 
         // World-writable parent directory fails.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).expect("chmod dir 777");

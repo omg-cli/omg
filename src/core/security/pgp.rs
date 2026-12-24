@@ -165,12 +165,38 @@ impl PgpVerifier {
         }
     }
 
+    fn read_bounded_keyring_bytes<R: io::Read>(
+        mut reader: R,
+        path_str: &str,
+    ) -> Result<Vec<u8>, PgpError> {
+        const MAX_KEYRING_BYTES: u64 = 16 * 1024 * 1024;
+        let mut keyring_bytes = Vec::new();
+        io::Read::read_to_end(
+            &mut io::Read::take(&mut reader, MAX_KEYRING_BYTES + 1),
+            &mut keyring_bytes,
+        )
+        .map_err(|source| PgpError::KeyringOpen {
+            path: path_str.to_string(),
+            source,
+        })?;
+        if keyring_bytes.len() as u64 > MAX_KEYRING_BYTES {
+            return Err(PgpError::KeyringOpen {
+                path: path_str.to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "OpenPGP keyring exceeds 16 MiB size bound",
+                ),
+            });
+        }
+        Ok(keyring_bytes)
+    }
+
     /// Load certificates from a keyring file. Missing, empty, unreadable,
     /// symlinked, or secret-key-bearing keyrings are rejected (RFC 9580 / CWE-295).
     pub fn from_keyring(path: impl AsRef<Path>) -> Result<Self, PgpError> {
         let path = path.as_ref();
         let path_str = path.display().to_string();
-        let mut file = open_regular_nofollow(path).map_err(|source| {
+        let file = open_regular_nofollow(path).map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 PgpError::KeyringMissing {
                     path: path_str.clone(),
@@ -182,8 +208,9 @@ impl PgpVerifier {
                 }
             }
         })?;
+        let keyring_bytes = Self::read_bounded_keyring_bytes(file, &path_str)?;
         let parser =
-            CertParser::from_reader(&mut file).map_err(|source| PgpError::KeyringParse {
+            CertParser::from_bytes(&keyring_bytes).map_err(|source| PgpError::KeyringParse {
                 path: path_str.clone(),
                 source: source.into(),
             })?;
@@ -1776,5 +1803,26 @@ pub(crate) mod tests {
             PgpVerifier::read_package_chunk(&mut FailReader, &mut chunk, "pkg.tar"),
             Err(PgpError::PackageRead { .. })
         ));
+
+        // Reject non-regular files (directories) and oversized (>16 MiB) keyrings.
+        assert!(matches!(
+            PgpVerifier::from_keyring(dir.path()),
+            Err(PgpError::KeyringOpen { .. })
+        ));
+        let oversized = dir.path().join("oversized.gpg");
+        let f = std::fs::File::create(&oversized).expect("create oversized keyring");
+        f.set_len(16 * 1024 * 1024 + 1)
+            .expect("extend oversized keyring");
+        drop(f);
+        assert!(matches!(
+            PgpVerifier::read_bounded_keyring_bytes(FailReader, "keyring.gpg"),
+            Err(PgpError::KeyringOpen { .. })
+        ));
+        assert!(matches!(
+            PgpVerifier::from_keyring(&oversized),
+            Err(PgpError::KeyringOpen { ref source, .. }) if source.to_string().contains("16 MiB")
+        ));
+        let _ = PgpVerifier::empty();
+        let _ = PgpVerifier::new();
     }
 }

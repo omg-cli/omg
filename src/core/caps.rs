@@ -10,7 +10,7 @@
 #[inline]
 #[must_use]
 pub fn is_elevated() -> bool {
-    std::env::var_os("OMG_ELEVATED").is_some() && crate::core::privilege::is_root()
+    std::env::var_os("OMG_ELEVATED").is_some_and(|v| v == "1") && crate::core::privilege::is_root()
 }
 
 /// Check whether this process may write the package database directly.
@@ -85,6 +85,15 @@ mod tests {
         temp_env::with_var_unset("OMG_ELEVATED", || {
             assert!(!is_elevated());
         });
+    }
+
+    #[test]
+    fn test_is_elevated_rejects_non_one_values() {
+        for val in ["", "0", "false", "true"] {
+            temp_env::with_var("OMG_ELEVATED", Some(val), || {
+                assert!(!is_elevated(), "OMG_ELEVATED={val:?} must not be elevated");
+            });
+        }
     }
 
     #[test]

@@ -145,18 +145,25 @@ impl ReviewedGeneratedBuild {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
             }
         }
-        let program = which::which(runtime.command())?.canonicalize()?;
+        let prefer_test_which = crate::core::paths::test_mode() || cfg!(test);
+        let program = resolve_container_runtime_program(runtime.command(), prefer_test_which)?;
         let program_sha256 = crate::runtimes::security::file_digest(&program, 512 * 1024 * 1024)?.0;
         let mut environment = std::env::vars_os()
-            .map(|(key, value)| {
-                Ok((
-                    key.into_string().map_err(|_| {
-                        anyhow::anyhow!("Generated build environment key is not UTF-8")
-                    })?,
-                    value.into_string().map_err(|_| {
-                        anyhow::anyhow!("Generated build environment value is not UTF-8")
-                    })?,
-                ))
+            .filter_map(|(key, value)| {
+                let Ok(key_str) = key.into_string() else {
+                    return Some(Err(anyhow::anyhow!(
+                        "Generated build environment key is not UTF-8"
+                    )));
+                };
+                if is_scrubbed_build_env_key(&key_str) {
+                    return None;
+                }
+                match value.into_string() {
+                    Ok(val_str) => Some(Ok((key_str, val_str))),
+                    Err(_) => Some(Err(anyhow::anyhow!(
+                        "Generated build environment value is not UTF-8"
+                    ))),
+                }
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         if runtime == ContainerRuntime::Docker {
@@ -250,5 +257,45 @@ impl ReviewedGeneratedBuild {
         }
         crate::core::security::policy::require_native_plan_support("OMG-generated container")?;
         Ok(())
+    }
+}
+
+fn resolve_container_runtime_program(command: &str, prefer_test_which: bool) -> Result<PathBuf> {
+    if prefer_test_which {
+        Ok(which::which(command)?.canonicalize()?)
+    } else {
+        crate::core::privilege::root_controlled_program_path(command)
+    }
+}
+
+fn is_scrubbed_build_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("OPENSSL_")
+        || matches!(
+            upper.as_str(),
+            "GLIBC_TUNABLES"
+                | "GCONV_PATH"
+                | "BASH_ENV"
+                | "ENV"
+                | "PROMPT_COMMAND"
+                | "IFS"
+                | "CDPATH"
+                | "NODE_OPTIONS"
+                | "PYTHONPATH"
+        )
+}
+
+#[cfg(test)]
+mod review_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_program_resolution_and_env_scrubbing_helpers_work() {
+        assert!(resolve_container_runtime_program("omg-missing-runtime-xyz", false).is_err());
+        assert!(is_scrubbed_build_env_key("LD_PRELOAD"));
+        assert!(is_scrubbed_build_env_key("NODE_OPTIONS"));
+        assert!(!is_scrubbed_build_env_key("PATH"));
     }
 }

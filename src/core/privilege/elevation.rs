@@ -294,17 +294,26 @@ pub(super) fn reject_privileged_program_in_dev_mode(
     Ok(())
 }
 
+fn sudo_preflight_timeout_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "sudo preflight timed out after 10s",
+    )
+}
+
 async fn sudo_preflight_status(sudo_program: &Path) -> std::io::Result<std::process::ExitStatus> {
     let mut preflight = tokio::process::Command::new(sudo_program);
     scrub_privileged_env(&mut preflight);
     preflight
         .arg("-n")
         .arg("-v")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .stderr(std::process::Stdio::null());
+    tokio::time::timeout(std::time::Duration::from_secs(10), preflight.status())
         .await
+        .map_err(|_| sudo_preflight_timeout_error())?
 }
 
 // Direct sudo has no prepared transaction to review. Admit only the maintenance
@@ -896,6 +905,10 @@ mod elevation_coverage_tests {
             .expect_err("spawn error")
             .to_string()
             .contains("Failed to run apt-get under sudo")
+        );
+        assert_eq!(
+            sudo_preflight_timeout_error().kind(),
+            std::io::ErrorKind::TimedOut
         );
     }
 }

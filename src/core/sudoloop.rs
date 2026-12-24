@@ -53,6 +53,14 @@ pub struct SudoLoop {
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn next_failure_count(current: u8, refreshed: bool) -> u8 {
+    if refreshed {
+        0
+    } else {
+        current.saturating_add(1)
+    }
+}
+
 impl SudoLoop {
     /// Refresh cached credentials noninteractively every 30 seconds.
     pub fn start() -> Self {
@@ -60,16 +68,24 @@ impl SudoLoop {
     }
 
     fn start_with_interval(interval: Duration) -> Self {
-        let handle = tokio::spawn(async move {
-            loop {
-                sleep(interval).await;
-                refresh().await;
-            }
+        let handle = tokio::runtime::Handle::try_current().ok().map(|rt| {
+            rt.spawn(async move {
+                let mut consecutive_failures: u8 = 0;
+                loop {
+                    sleep(interval).await;
+                    let refreshed = refresh().await;
+                    consecutive_failures = next_failure_count(consecutive_failures, refreshed);
+                    if consecutive_failures >= 3 {
+                        tracing::warn!(
+                            "Sudoloop: stopping after {consecutive_failures} consecutive refresh failures"
+                        );
+                        break;
+                    }
+                }
+            })
         });
 
-        Self {
-            handle: Some(handle),
-        }
+        Self { handle }
     }
 
     /// Cancel the background task and any pending refresh.
@@ -168,9 +184,18 @@ mod tests {
         slow.args(["-c", "sleep 5", "--"]);
         assert!(!refresh_with(Ok(slow), Duration::from_millis(50)).await);
 
-        // Exercise the periodic loop tick quickly.
+        // Exercise the periodic loop tick quickly (including failure-cap stop).
         let mut fast_loop = SudoLoop::start_with_interval(Duration::from_millis(10));
-        sleep(Duration::from_millis(60)).await;
+        sleep(Duration::from_millis(80)).await;
         fast_loop.stop();
+    }
+
+    #[test]
+    fn start_outside_tokio_runtime_does_not_panic() {
+        assert_eq!(next_failure_count(2, true), 0);
+        assert_eq!(next_failure_count(2, false), 3);
+        let mut loop_handle = SudoLoop::start_with_interval(Duration::from_millis(10));
+        assert!(!loop_handle.is_running());
+        loop_handle.stop();
     }
 }

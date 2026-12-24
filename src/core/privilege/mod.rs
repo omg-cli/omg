@@ -251,7 +251,7 @@ fn validate_elevation_operation(operation: &str, args: &[String]) -> std::io::Re
                 "Elevation arguments must not contain policy handoff markers",
             ));
         }
-        if arg == ELEVATED_MARKER {
+        if arg == ELEVATED_MARKER || arg == FLOW_PARENT_RECORDS {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Elevation arguments must not contain internal elevation markers",
@@ -276,6 +276,19 @@ mod elevate_wrapper_tests {
             let _ = elevate_if_needed(&args);
             let _ = elevate_for_operation("sync", &args);
         });
+    }
+
+    #[test]
+    fn validate_elevation_operation_rejects_flow_parent_records_marker() {
+        let args = vec![
+            "omg".to_string(),
+            "install".to_string(),
+            FLOW_PARENT_RECORDS.to_string(),
+            "ripgrep".to_string(),
+        ];
+        let err = validate_elevation_operation("install", &args)
+            .expect_err("FLOW_PARENT_RECORDS marker must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }
 

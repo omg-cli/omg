@@ -1283,14 +1283,27 @@ fn eval_sourced_file_with_timeout(
         let mut command = std::process::Command::new(shell);
         command
             .env_clear()
-            .envs(base)
+            .envs(base.iter().filter(|(k, _)| {
+                let upper = k.to_ascii_uppercase();
+                !(upper.starts_with("LD_")
+                    || upper.starts_with("DYLD_")
+                    || upper.starts_with("OPENSSL_")
+                    || upper.starts_with("BASH_FUNC_")
+                    || matches!(
+                        upper.as_str(),
+                        "BASH_ENV"
+                            | "ENV"
+                            | "PROMPT_COMMAND"
+                            | "GLIBC_TUNABLES"
+                            | "GCONV_PATH"
+                            | "SHELLOPTS"
+                            | "PS4"
+                    ))
+            }))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
-        if script.is_none() {
-            command.env_remove("BASH_ENV").env_remove("ENV");
-        }
         command.arg("-c");
         if let Some(script) = script {
             // Hostile script paths travel as `$0` and trusted `env` as `$1`,

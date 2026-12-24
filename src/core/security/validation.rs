@@ -233,6 +233,20 @@ pub fn is_local_debian_package_file(name: &str) -> bool {
 }
 
 #[cfg(unix)]
+fn check_ancestor_owner(
+    anc_uid: u32,
+    owner_allowed: impl Fn(u32) -> bool,
+    ancestor: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        owner_allowed(anc_uid),
+        "local package ancestor directory is owned by an untrusted user: {}",
+        crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn canonicalize_local_archive_with(
     input: &std::path::Path,
     safe_path: &str,
@@ -287,15 +301,21 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
     let parent = canonical
         .parent()
         .context("local package archive has no parent directory")?;
-    let parent_metadata = std::fs::metadata(parent)?;
-    anyhow::ensure!(
-        owner_allowed(parent_metadata.uid()),
-        "local package directory is owned by an untrusted user"
-    );
-    anyhow::ensure!(
-        parent_metadata.mode() & 0o022 == 0,
-        "local package directory must not be group/world writable"
-    );
+    for ancestor in parent.ancestors() {
+        let ancestor_metadata = std::fs::metadata(ancestor)?;
+        let anc_uid = ancestor_metadata.uid();
+        let anc_mode = ancestor_metadata.mode();
+        let is_sticky_root_dir = anc_uid == 0 && (anc_mode & 0o1000 != 0);
+        if is_sticky_root_dir && ancestor != parent {
+            continue;
+        }
+        check_ancestor_owner(anc_uid, owner_allowed, ancestor)?;
+        anyhow::ensure!(
+            anc_mode & 0o022 == 0,
+            "local package ancestor directory must not be group/world writable: {}",
+            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+        );
+    }
     Ok(canonical)
 }
 
@@ -877,5 +897,37 @@ mod tests {
                 .to_string()
                 .contains("Cannot resolve local package archive")
         );
+
+        use std::os::unix::fs::PermissionsExt as _;
+        let writable_dir = dir.path().join("world-writable");
+        std::fs::create_dir(&writable_dir).expect("mkdir world-writable");
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 777");
+        let pkg = writable_dir.join("demo-1.0-1-x86_64.pkg.tar.zst");
+        std::fs::write(&pkg, b"zst").expect("write pkg");
+        std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        let anc_err = validate_local_package_file(pkg.to_str().expect("utf8"))
+            .expect_err("world-writable ancestor must be rejected");
+        assert!(anc_err.to_string().contains("group/world writable"));
+
+        let safe_dir = dir.path().join("safe-deb");
+        std::fs::create_dir(&safe_dir).expect("mkdir safe-deb");
+        std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        let deb = safe_dir.join("demo_1.0_amd64.deb");
+        std::fs::write(&deb, b"deb").expect("write deb");
+        std::fs::set_permissions(&deb, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        let _ = validate_local_debian_package_file(deb.to_str().expect("utf8"));
+        assert!(validate_package_name_or_file(pkg.to_str().expect("utf8")).is_ok());
+        assert!(validate_debian_package_name_or_file(deb.to_str().expect("utf8")).is_ok());
+        assert!(
+            validate_debian_package_names_or_files(&[
+                deb.to_str().expect("utf8").to_string(),
+                "curl".to_string(),
+            ])
+            .is_ok()
+        );
+        assert!(validate_debian_package_names_or_files(&["bad;name".to_string()]).is_err());
+        assert!(check_ancestor_owner(1000, |_| false, dir.path()).is_err());
     }
 }

@@ -179,6 +179,17 @@ fn validate_fetched_cert(
 /// by a hard timeout.
 async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, KeyserverError> {
     let safe_key_id = sanitize_field(key_id);
+    let trimmed_key_id = key_id.trim();
+    let normalized_hex = trimmed_key_id
+        .strip_prefix("0x")
+        .or_else(|| trimmed_key_id.strip_prefix("0X"))
+        .unwrap_or(trimmed_key_id);
+    if normalized_hex.len() < 16 {
+        return Err(KeyserverError::CertificateUnusable {
+            key_id: safe_key_id,
+            reason: "short 32-bit OpenPGP key IDs are rejected; provide a 64-bit key ID or full fingerprint",
+        });
+    }
     let key_handle: KeyHandle = key_id
         .parse()
         .map_err(|source| KeyserverError::InvalidKeyId {
@@ -196,6 +207,20 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
     .await
 }
 
+fn ensure_no_https_downgrade(
+    initial_https: bool,
+    final_scheme: &str,
+    safe_key_id: &str,
+) -> Result<(), KeyserverError> {
+    if initial_https && final_scheme != "https" {
+        return Err(KeyserverError::CertificateUnusable {
+            key_id: safe_key_id.to_string(),
+            reason: "keyserver redirected from HTTPS to a non-HTTPS URL",
+        });
+    }
+    Ok(())
+}
+
 async fn fetch_key_from_url(
     key_handle: &KeyHandle,
     safe_key_id: String,
@@ -204,6 +229,7 @@ async fn fetch_key_from_url(
     fetch_timeout: Duration,
 ) -> Result<Cert, KeyserverError> {
     let fetch = async {
+        let initial_https = lookup_url.scheme() == "https";
         let response = shared_client()
             .get(lookup_url)
             .send()
@@ -219,6 +245,8 @@ async fn fetch_key_from_url(
                 keyserver: safe_keyserver.clone(),
                 source,
             })?;
+
+        ensure_no_https_downgrade(initial_https, response.url().scheme(), &safe_key_id)?;
 
         if let Some(content_length) = response.content_length()
             && content_length > MAX_KEY_RESPONSE_BYTES as u64
@@ -889,7 +917,7 @@ mod tests {
             .set_validity_period(Duration::from_hours(2))
             .generate()
             .expect("generate cert");
-        let public_cert = cert.strip_secret_key_material();
+        let public_cert = cert.clone().strip_secret_key_material();
         let handle = public_cert.key_handle();
         let fp = public_cert.fingerprint().to_hex();
 
@@ -1130,6 +1158,27 @@ mod tests {
             Err(KeyserverError::Timeout { .. })
         ));
         server.await.expect("stub server finished");
+
+        // Reject short 32-bit OpenPGP key IDs and HTTPS->HTTP downgrades.
+        assert!(matches!(
+            fetch_key_from("0xDEADBEEF", "https://keyserver.invalid").await,
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+        let batch = fetch_keys(&["0xDEADBEEF".to_string(), "0xDEADBEEF".to_string()]).await;
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(
+            batch[0].1,
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+        assert!(ensure_no_https_downgrade(true, "https", &fp).is_ok());
+        assert!(matches!(
+            ensure_no_https_downgrade(true, "http", &fp),
+            Err(KeyserverError::CertificateUnusable { .. })
+        ));
+        assert!(matches!(
+            validate_fetched_cert(&cert, &handle, &fp),
+            Err(KeyserverError::SecretKeyRejected { .. })
+        ));
 
         // Cover fetch_key_from delegation to fetch_key_from_url (RFC 6761 .invalid fails DNS fast).
         assert!(
