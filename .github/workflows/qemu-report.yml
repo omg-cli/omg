@@ -1,6 +1,7 @@
 name: QEMU Failure Reporting
 
 on:
+  # zizmor: ignore[dangerous-triggers] -- restricted to main non-PR runs and checks out trusted default-branch github.sha
   workflow_run:
     workflows: [QEMU Matrix, CI]
     types: [completed]

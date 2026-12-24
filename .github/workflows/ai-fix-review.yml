@@ -1,6 +1,7 @@
 name: Independent AI fix review
 
 on:
+  # zizmor: ignore[dangerous-triggers] -- restricted to omg-cli/omg main workflow_run and checks out github.sha
   workflow_run:
     workflows: [CI, Code Coverage, CI orchestration contracts]
     types: [completed]
@@ -43,7 +44,7 @@ jobs:
           package-manager-cache: false
       - name: Install verified Bun
         shell: bash
-        run: |
+        run: | # zizmor: ignore[github-env] -- appends only SHA-256-verified RUNNER_TEMP bun directory
           set -euo pipefail
           tools="$RUNNER_TEMP/omg-review-bun"
           mkdir -m 700 "$tools"
