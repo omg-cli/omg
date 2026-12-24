@@ -268,28 +268,35 @@ pub async fn prefetch_vcs_sources(sources: &[VcsSource], srcdest: &Path) -> VcsP
     summary
 }
 
-/// True when `path` is a directory holding at least one entry.
+/// True when `path` is a real (non-symlink) directory holding at least one entry.
 ///
-/// Symlinks are deliberately not followed: an SRCDEST entry planted as a
-/// symlink must never be treated as a valid cache.
+/// Opens with `O_DIRECTORY | O_NOFOLLOW` so an SRCDEST entry planted or swapped
+/// as a symlink is rejected atomically without a `symlink_metadata -> read_dir`
+/// TOCTOU window (CWE-59, CWE-367).
 async fn is_populated_directory(path: &Path) -> bool {
-    let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
-        return false;
-    };
-    if !metadata.is_dir() {
-        return false;
-    }
-    has_directory_entries(path).await
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || is_populated_directory_sync(&owned))
+        .await
+        .unwrap_or(false)
 }
 
-async fn has_directory_entries(path: &Path) -> bool {
-    match tokio::fs::read_dir(path).await {
-        Ok(mut entries) => entries
-            .next_entry()
-            .await
-            .is_ok_and(|entry| entry.is_some()),
-        Err(_) => false,
-    }
+fn is_populated_directory_sync(path: &Path) -> bool {
+    rustix::fs::openat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()
+    .and_then(|dir_fd| rustix::fs::Dir::read_from(&dir_fd).ok())
+    .is_some_and(|mut dir| {
+        dir.any(|entry| {
+            entry.is_ok_and(|item| !matches!(item.file_name().to_bytes(), b"." | b".."))
+        })
+    })
 }
 
 /// Resolve `url` and verify every returned address is public.
@@ -1692,8 +1699,6 @@ mod public_source_tests {
         let regular = temp.path().join("file");
         std::fs::write(&regular, b"x").expect("write regular file");
         assert!(!is_populated_directory(&regular).await);
-        // read_dir on a regular file returns ENOTDIR under both root and non-root.
-        assert!(!has_directory_entries(&regular).await);
 
         let empty = temp.path().join("empty");
         std::fs::create_dir(&empty).expect("create empty dir");
@@ -1703,6 +1708,10 @@ mod public_source_tests {
         std::fs::create_dir(&populated).expect("create populated dir");
         std::fs::write(populated.join("entry"), b"x").expect("write entry");
         assert!(is_populated_directory(&populated).await);
+
+        let symlinked = temp.path().join("symlinked");
+        std::os::unix::fs::symlink(&populated, &symlinked).expect("create dir symlink");
+        assert!(!is_populated_directory(&symlinked).await);
     }
 
     #[tokio::test]

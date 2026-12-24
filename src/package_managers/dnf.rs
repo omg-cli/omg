@@ -2642,47 +2642,64 @@ impl DnfPackageManager {
     fn lock_advisory_cache(cache: &Path) -> Result<std::fs::File> {
         crate::core::paths::create_private_data_directory(cache)
             .with_context(|| format!("Could not create DNF advisory cache {}", cache.display()))?;
-        let metadata = cache
-            .symlink_metadata()
-            .with_context(|| format!("Could not inspect DNF advisory cache {}", cache.display()))?;
-        anyhow::ensure!(
-            metadata.file_type().is_dir(),
-            "DNF advisory cache must be a real directory, not a symlink"
-        );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let lock_file = {
+            use std::os::unix::fs::MetadataExt;
+            // Pin the cache directory fd with O_DIRECTORY | O_NOFOLLOW so
+            // ownership checks, permission tightening (fchmod), and .lock
+            // creation (openat) all target the same directory inode (CWE-59/367).
+            let dir_fd = rustix::fs::openat(
+                rustix::fs::CWD,
+                cache,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .with_context(|| format!("Could not open DNF advisory cache {}", cache.display()))?;
+            let dir_file = std::fs::File::from(dir_fd);
+            let metadata = dir_file.metadata()?;
             anyhow::ensure!(
                 metadata.uid() == rustix::process::geteuid().as_raw(),
                 "DNF advisory cache must be owned by the current user"
             );
             if metadata.mode() & 0o077 != 0 {
-                std::fs::set_permissions(cache, std::fs::Permissions::from_mode(0o700))
-                    .with_context(|| {
-                        format!("Could not tighten permissions on {}", cache.display())
-                    })?;
+                rustix::fs::fchmod(&dir_file, rustix::fs::Mode::from_raw_mode(0o700))?;
             }
-        }
-        let lock_path = cache.join(".lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
-        let lock_file = options
-            .open(&lock_path)
-            .with_context(|| format!("Could not open DNF advisory lock {}", lock_path.display()))?;
+            let lock_fd = rustix::fs::openat(
+                &dir_file,
+                ".lock",
+                rustix::fs::OFlags::RDWR
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .with_context(|| format!("Could not open DNF advisory lock in {}", cache.display()))?;
+            std::fs::File::from(lock_fd)
+        };
+        #[cfg(not(unix))]
+        let lock_file = {
+            let lock_path = cache.join(".lock");
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&lock_path)
+                .with_context(|| {
+                    format!("Could not open DNF advisory lock {}", lock_path.display())
+                })?
+        };
         anyhow::ensure!(
             lock_file.metadata()?.is_file(),
             "DNF advisory cache lock must be a regular file"
         );
-        lock_file.lock().with_context(|| {
-            format!("Could not lock DNF advisory cache {}", lock_path.display())
-        })?;
+        lock_file
+            .lock()
+            .with_context(|| format!("Could not lock DNF advisory cache {}", cache.display()))?;
         Ok(lock_file)
     }
 
@@ -8153,6 +8170,14 @@ mod tests {
         let link = root.path().join("symlink-cache");
         symlink(&cache, &link)?;
         assert!(DnfPackageManager::lock_advisory_cache(&link).is_err());
+
+        // Symlinked .lock file inside cache directory is rejected via openat(O_NOFOLLOW).
+        let symlink_lock_cache = root.path().join("dnf-symlink-lock");
+        std::fs::create_dir(&symlink_lock_cache)?;
+        let decoy = root.path().join("decoy-lock");
+        std::fs::write(&decoy, b"decoy")?;
+        symlink(&decoy, symlink_lock_cache.join(".lock"))?;
+        assert!(DnfPackageManager::lock_advisory_cache(&symlink_lock_cache).is_err());
         Ok(())
     }
 
