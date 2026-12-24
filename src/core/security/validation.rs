@@ -898,8 +898,7 @@ mod tests {
             .expect("chmod 777");
         let pkg = writable_dir.join("demo-1.0-1-x86_64.pkg.tar.zst");
         std::fs::write(&pkg, b"zst").expect("write pkg");
-        std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o644))
-            .expect("chmod 644");
+        std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
         let anc_err = validate_local_package_file(pkg.to_str().expect("utf8"))
             .expect_err("world-writable ancestor must be rejected");
         assert!(anc_err.to_string().contains("group/world writable"));
@@ -910,8 +909,17 @@ mod tests {
             .expect("chmod 700");
         let deb = safe_dir.join("demo_1.0_amd64.deb");
         std::fs::write(&deb, b"deb").expect("write deb");
-        std::fs::set_permissions(&deb, std::fs::Permissions::from_mode(0o644))
-            .expect("chmod 644");
+        std::fs::set_permissions(&deb, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
         let _ = validate_local_debian_package_file(deb.to_str().expect("utf8"));
+        assert!(validate_package_name_or_file(pkg.to_str().expect("utf8")).is_ok());
+        assert!(validate_debian_package_name_or_file(deb.to_str().expect("utf8")).is_ok());
+        assert!(
+            validate_debian_package_names_or_files(&[
+                deb.to_str().expect("utf8").to_string(),
+                "curl".to_string(),
+            ])
+            .is_ok()
+        );
+        assert!(validate_debian_package_names_or_files(&["bad;name".to_string()]).is_err());
     }
 }
