@@ -1348,6 +1348,7 @@ impl SlsaVerifier {
     }
 
     const REKOR_INDEX_MAX_ENTRIES: usize = 64;
+    const REKOR_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     async fn fetch_rekor_index(&self, artifact_hash: &str) -> Result<Vec<String>, SlsaError> {
         if !is_valid_sha256_hex(artifact_hash) {
@@ -1358,6 +1359,7 @@ impl SlsaVerifier {
         let response = self
             .client
             .post(&url)
+            .timeout(Self::REKOR_REQUEST_TIMEOUT)
             .json(&serde_json::json!({
                 "hash": format!("sha256:{artifact_hash}")
             }))
@@ -1439,6 +1441,7 @@ impl SlsaVerifier {
         let response = self
             .client
             .get(&url)
+            .timeout(Self::REKOR_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|source| SlsaError::RekorEntryRequest { source })?;
