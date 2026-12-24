@@ -1,0 +1,103 @@
+name: 'OMG Security Gate & Auto-Remediation'
+description: 'Blazing-fast (<2s) zero-signup supply-chain malware & CVE gate with SARIF 2.1.0, sticky PR citations, and Conventional-Commits auto-remediation PRs.'
+author: 'OMG Security'
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  manifests:
+    description: 'Comma-separated manifest paths, or "auto" to discover package.json, requirements.txt, Cargo.toml, go.mod, Gemfile, composer.json, and pom.xml.'
+    required: false
+    default: 'auto'
+  manifest:
+    description: 'Deprecated alias for single manifest path (use manifests instead).'
+    required: false
+    default: ''
+  baseline:
+    description: 'Optional path to a baseline JSON file of accepted advisory IDs so only net-new findings fail CI.'
+    required: false
+    default: ''
+  api-url:
+    description: 'OMG Security API base URL.'
+    required: false
+    default: 'https://security.getomg.dev'
+  api-key:
+    description: 'Optional OMG Security API key (leave empty to use the free public API).'
+    required: false
+    default: ''
+  fail-on-findings:
+    description: 'Exit non-zero when new vulnerabilities or malware are detected.'
+    required: false
+    default: 'true'
+  upload-sarif:
+    description: 'Upload SARIF 2.1.0 findings to GitHub Code Scanning (requires security-events: write).'
+    required: false
+    default: 'true'
+  comment-on-pr:
+    description: 'Post or update a single sticky PR comment with advisory citations and fix versions (requires pull-requests: write).'
+    required: false
+    default: 'true'
+  auto-pr:
+    description: 'Automatically open or update a remediation PR with citations for fixable vulnerabilities (requires contents: write and pull-requests: write).'
+    required: false
+    default: 'false'
+  commit-prefix:
+    description: 'Conventional Commits prefix for auto-remediation PR commits.'
+    required: false
+    default: 'fix(security)'
+  pr-branch:
+    description: 'Branch name used when auto-pr is enabled.'
+    required: false
+    default: 'omg-security/remediate'
+  base-branch:
+    description: 'Target base branch for auto-remediation PRs.'
+    required: false
+    default: 'main'
+  github-token:
+    description: 'GitHub token for PR comments, SARIF upload, and auto-remediation PRs.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  findings:
+    description: 'Number of new findings detected.'
+    value: ${{ steps.audit.outputs.findings }}
+  decision:
+    description: 'Gate decision (pass or block).'
+    value: ${{ steps.audit.outputs.decision }}
+  sarif-file:
+    description: 'Path to the generated SARIF 2.1.0 report.'
+    value: ${{ steps.audit.outputs.sarif-file }}
+  remediation-pr:
+    description: 'URL of the auto-opened remediation PR, if created or updated.'
+    value: ${{ steps.audit.outputs.remediation-pr }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run OMG Security Audit & Gate
+      id: audit
+      shell: bash
+      env:
+        OMG_API_URL: ${{ inputs.api-url }}
+        OMG_API_KEY: ${{ inputs.api-key }}
+        OMG_MANIFESTS: ${{ inputs.manifest != '' && inputs.manifest || inputs.manifests }}
+        OMG_BASELINE: ${{ inputs.baseline }}
+        OMG_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        OMG_SARIF_FILE: ${{ runner.temp }}/omg-security.sarif
+        OMG_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        OMG_AUTO_PR: ${{ inputs.auto-pr }}
+        OMG_COMMIT_PREFIX: ${{ inputs.commit-prefix }}
+        OMG_PR_BRANCH: ${{ inputs.pr-branch }}
+        OMG_BASE_BRANCH: ${{ inputs.base-branch }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: node "${{ github.action_path }}/run.mjs"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && hashFiles(format('{0}/omg-security.sarif', runner.temp)) != ''
+      uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+      continue-on-error: true
+      with:
+        sarif_file: ${{ runner.temp }}/omg-security.sarif
+        category: omg-security
