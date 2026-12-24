@@ -54,6 +54,20 @@ fn log_join_result(result: &thread::Result<()>, phase: &str) {
     }
 }
 
+fn map_worker_init_recv(
+    res: std::result::Result<Result<()>, std::sync::mpsc::RecvTimeoutError>,
+) -> Result<()> {
+    match res {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
+            "ALPM worker timed out during initialization"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(anyhow::anyhow!("ALPM worker exited during initialization"))
+        }
+    }
+}
+
 impl AlpmWorker {
     pub fn new() -> Result<Self> {
         let (tx, mut rx) = request_channel();
@@ -102,15 +116,7 @@ impl AlpmWorker {
             })
             .context("Failed to spawn ALPM worker")?;
 
-        let ready = match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
-                "ALPM worker timed out during initialization"
-            )),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(anyhow::anyhow!("ALPM worker exited during initialization"))
-            }
-        };
+        let ready = map_worker_init_recv(ready_rx.recv_timeout(std::time::Duration::from_secs(30)));
         if let Err(error) = ready {
             shutdown.store(true, Ordering::Release);
             log_join_result(&thread.join(), "initialization");
@@ -586,5 +592,13 @@ mod tests {
             .blocking_send(wake_tx)
             .expect("enqueue shutdown wakeup");
         drop(worker);
+        assert!(super::map_worker_init_recv(Ok(Ok(()))).is_ok());
+        assert!(
+            super::map_worker_init_recv(Err(std::sync::mpsc::RecvTimeoutError::Timeout)).is_err()
+        );
+        assert!(
+            super::map_worker_init_recv(Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
+                .is_err()
+        );
     }
 }

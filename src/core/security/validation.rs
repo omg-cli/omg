@@ -233,6 +233,20 @@ pub fn is_local_debian_package_file(name: &str) -> bool {
 }
 
 #[cfg(unix)]
+fn check_ancestor_owner(
+    anc_uid: u32,
+    owner_allowed: impl Fn(u32) -> bool,
+    ancestor: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        owner_allowed(anc_uid),
+        "local package ancestor directory is owned by an untrusted user: {}",
+        crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn canonicalize_local_archive_with(
     input: &std::path::Path,
     safe_path: &str,
@@ -288,9 +302,6 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
         .parent()
         .context("local package archive has no parent directory")?;
     for ancestor in parent.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
         let ancestor_metadata = std::fs::metadata(ancestor)?;
         let anc_uid = ancestor_metadata.uid();
         let anc_mode = ancestor_metadata.mode();
@@ -298,11 +309,7 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
         if is_sticky_root_dir && ancestor != parent {
             continue;
         }
-        anyhow::ensure!(
-            owner_allowed(anc_uid),
-            "local package ancestor directory is owned by an untrusted user: {}",
-            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
-        );
+        check_ancestor_owner(anc_uid, owner_allowed, ancestor)?;
         anyhow::ensure!(
             anc_mode & 0o022 == 0,
             "local package ancestor directory must not be group/world writable: {}",
@@ -921,5 +928,6 @@ mod tests {
             .is_ok()
         );
         assert!(validate_debian_package_names_or_files(&["bad;name".to_string()]).is_err());
+        assert!(check_ancestor_owner(1000, |_| false, dir.path()).is_err());
     }
 }

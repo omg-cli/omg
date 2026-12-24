@@ -53,6 +53,14 @@ pub struct SudoLoop {
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn next_failure_count(current: u8, refreshed: bool) -> u8 {
+    if refreshed {
+        0
+    } else {
+        current.saturating_add(1)
+    }
+}
+
 impl SudoLoop {
     /// Refresh cached credentials noninteractively every 30 seconds.
     pub fn start() -> Self {
@@ -65,16 +73,13 @@ impl SudoLoop {
                 let mut consecutive_failures: u8 = 0;
                 loop {
                     sleep(interval).await;
-                    if refresh().await {
-                        consecutive_failures = 0;
-                    } else {
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        if consecutive_failures >= 3 {
-                            tracing::warn!(
-                                "Sudoloop: stopping after {consecutive_failures} consecutive refresh failures"
-                            );
-                            break;
-                        }
+                    let refreshed = refresh().await;
+                    consecutive_failures = next_failure_count(consecutive_failures, refreshed);
+                    if consecutive_failures >= 3 {
+                        tracing::warn!(
+                            "Sudoloop: stopping after {consecutive_failures} consecutive refresh failures"
+                        );
+                        break;
                     }
                 }
             })
@@ -187,6 +192,8 @@ mod tests {
 
     #[test]
     fn start_outside_tokio_runtime_does_not_panic() {
+        assert_eq!(next_failure_count(2, true), 0);
+        assert_eq!(next_failure_count(2, false), 3);
         let mut loop_handle = SudoLoop::start_with_interval(Duration::from_millis(10));
         assert!(!loop_handle.is_running());
         loop_handle.stop();
