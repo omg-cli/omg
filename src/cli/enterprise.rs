@@ -96,6 +96,17 @@ async fn reports_with(
     Ok(())
 }
 
+fn ensure_safe_audit_export_dir(output: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(output) {
+        anyhow::ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "Refusing to export audit evidence into non-directory or symlinked path: {}",
+            crate::cli::style::sanitize_terminal_text(output)
+        );
+    }
+    Ok(())
+}
+
 /// Export audit evidence for compliance
 pub fn audit_export(
     format: &str,
@@ -110,6 +121,7 @@ pub fn audit_export(
     {
         anyhow::bail!("Invalid compliance export input: {error}");
     }
+    ensure_safe_audit_export_dir(output)?;
 
     execute_cmd(Components::loading(format!(
         "Exporting {format} audit evidence..."
@@ -128,13 +140,6 @@ pub fn audit_export(
         ("installed-packages.csv", generate_installed_packages_csv()?),
         ("sbom-inventory.json", generate_sbom_json()?),
     ];
-    if let Ok(meta) = fs::symlink_metadata(output) {
-        anyhow::ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "Refusing to export audit evidence into non-directory or symlinked path: {}",
-            crate::cli::style::sanitize_terminal_text(output)
-        );
-    }
     fs::create_dir_all(output)?;
 
     let mut file_list = vec![];
@@ -868,7 +873,9 @@ mod tests {
             fs::create_dir(&target_dir).expect("mkdir real-out");
             let sym_out = dir.path().join("sym-out");
             std::os::unix::fs::symlink(&target_dir, &sym_out).expect("symlink out");
-            let err = audit_export("soc2", Some("q1"), sym_out.to_str().expect("utf8"), &ctx)
+            ensure_safe_audit_export_dir(target_dir.to_str().expect("utf8"))
+                .expect("real directory must be accepted");
+            let err = ensure_safe_audit_export_dir(sym_out.to_str().expect("utf8"))
                 .expect_err("symlinked audit export target must be rejected");
             assert!(err.to_string().contains("symlinked"));
         }
