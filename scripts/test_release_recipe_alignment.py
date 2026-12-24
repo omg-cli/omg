@@ -20,7 +20,8 @@ class ReleaseRecipeAlignment(unittest.TestCase):
             with self.subTest(distro=distro):
                 tagged_job = job_block(tagged, 'build-' + distro)
                 if distro == 'ubuntu':
-                    self.assertIn('runs-on: ' + image, tagged_job)
+                    self.assertEqual(image, 'ubuntu-24.04')
+                    self.assertIn('runs-on: blacksmith-4vcpu-ubuntu-2404', tagged_job)
                     self.assertIn('--image ' + image, job_block(ci, 'ubuntu'))
                 else:
                     self.assertTrue({f'    container: {image}', f'      image: {image}'}
@@ -74,12 +75,11 @@ class ReleaseRecipeAlignment(unittest.TestCase):
                     self.assertIn('export RUSTFLAGS="' + cpu + '"', release)
                 else:
                     self.assertNotIn('RUSTFLAGS', release)
-                script = command.replace('${{ inputs.features }}', features)
-                script = "cargo() { printf '%s\\n' \"${RUSTFLAGS-}\" \"$*\"; }\n" + script
+                script = "cargo() { printf '%s\\n' \"${RUSTFLAGS-}\" \"$*\"; }\n" + command
                 bash = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else 'bash'
                 result = subprocess.run([bash, '-eu', '-c', script], text=True,
                                         capture_output=True, check=True,
-                                        env=dict(os.environ, DISTRO=distro, RUSTFLAGS=''), timeout=10)
+                                        env=dict(os.environ, DISTRO=distro, FEATURES=features, RUSTFLAGS=''), timeout=10)
                 lines = result.stdout.splitlines()
                 self.assertEqual(lines[0], cpu)
                 self.assertEqual(lines[1], 'build --timings --release --no-default-features --features '

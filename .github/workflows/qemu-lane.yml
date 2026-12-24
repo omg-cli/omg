@@ -41,7 +41,7 @@ jobs:
   build-staged:
     name: "Staged build (${{ inputs.distro }})"
     if: inputs.staged && !inputs.reuse-ci && inputs.distro != 'ubuntu'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
       CARGO_NET_RETRY: 10
@@ -50,12 +50,14 @@ jobs:
       CARGO_PROFILE_DEV_LTO: "off"
       CARGO_PROFILE_TEST_LTO: "off"
     container:
-      image: ${{ inputs.image }}
+      image: ${{ inputs.image }} # zizmor: ignore[unpinned-images] -- callers pass digest-pinned @sha256 container images
     steps:
       - name: Setup environment
-        run: ${{ inputs.setup }}
+        env:
+          SETUP_SCRIPT: ${{ inputs.setup }}
+        run: bash -c "$SETUP_SCRIPT"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -106,17 +108,20 @@ jobs:
           tool: nextest
 
       - name: Run library and binary unit tests (including omgd)
-        run: python3 scripts/run-native-contracts.py --staged-units --features ${{ inputs.features }} --output "$RUNNER_TEMP/staged-unit-tests"
+        run: python3 scripts/run-native-contracts.py --staged-units --features "$FEATURES" --output "$RUNNER_TEMP/staged-unit-tests"
+        env:
+          FEATURES: ${{ inputs.features }}
 
       - name: Build
         env:
           DISTRO: ${{ inputs.distro }}
+          FEATURES: ${{ inputs.features }}
         run: |
           # Match release.yml: only the Arch release raises the CPU baseline.
           if [[ "$DISTRO" == arch ]]; then
             export RUSTFLAGS="-C target-cpu=x86-64-v2"
           fi
-          cargo build --timings --release --no-default-features --features ${{ inputs.features }} --locked
+          cargo build --timings --release --no-default-features --features "$FEATURES" --locked
 
       - name: Preserve compiler timings
         if: always()
@@ -130,14 +135,16 @@ jobs:
           if-no-files-found: ignore
 
       - name: Package like the release recipe
+        env:
+          DISTRO: ${{ inputs.distro }}
         run: |
           VERSION=$(awk -F'"' '/^version =/ {print $2; exit}' Cargo.toml)
-          mkdir -p "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}"
-          cp target/release/omg "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}/"
-          cp target/release/omgd "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}/"
-          cp README.md LICENSE "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}/"
-          tar -czf "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}.tar.gz" "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}"
-          sha256sum "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}.tar.gz" > "omg-v${VERSION}-x86_64-linux-${{ inputs.distro }}.tar.gz.sha256"
+          mkdir -p "omg-v${VERSION}-x86_64-linux-${DISTRO}"
+          cp target/release/omg "omg-v${VERSION}-x86_64-linux-${DISTRO}/"
+          cp target/release/omgd "omg-v${VERSION}-x86_64-linux-${DISTRO}/"
+          cp README.md LICENSE "omg-v${VERSION}-x86_64-linux-${DISTRO}/"
+          tar -czf "omg-v${VERSION}-x86_64-linux-${DISTRO}.tar.gz" "omg-v${VERSION}-x86_64-linux-${DISTRO}"
+          sha256sum "omg-v${VERSION}-x86_64-linux-${DISTRO}.tar.gz" > "omg-v${VERSION}-x86_64-linux-${DISTRO}.tar.gz.sha256"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -150,7 +157,7 @@ jobs:
   build-staged-ubuntu:
     name: "Staged build (ubuntu)"
     if: inputs.staged && !inputs.reuse-ci && inputs.distro == 'ubuntu'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
       CARGO_NET_RETRY: 10
@@ -159,7 +166,7 @@ jobs:
       CARGO_PROFILE_DEV_LTO: "off"
       CARGO_PROFILE_TEST_LTO: "off"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -236,13 +243,13 @@ jobs:
   native-ready:
     name: "Wait for native artifact (${{ inputs.distro }})"
     if: inputs.staged && inputs.reuse-ci
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 48
     permissions:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -403,8 +410,9 @@ jobs:
           STAGED: ${{ inputs.staged }}
           REUSE_CI: ${{ inputs.reuse-ci }}
           DISTRO: ${{ inputs.distro }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          args=(--distro "${{ inputs.distro }}" --release "${{ inputs.tag }}" --benchmark --evidence-dir "$RUNNER_TEMP/$QEMU_EVIDENCE_NAME" --inventory-policy tests/qemu-inventory-policy.json --image-policy tests/qemu-image-provenance/manifest.json)
+          args=(--distro "$DISTRO" --release "$RELEASE_TAG" --benchmark --evidence-dir "$RUNNER_TEMP/$QEMU_EVIDENCE_NAME" --inventory-policy tests/qemu-inventory-policy.json --image-policy tests/qemu-image-provenance/manifest.json)
           if [[ "$STAGED" == 'true' ]]; then
             args+=(--staged-dir staged --inventory-tiers "hermetic,container,network" --inventory-allow-mutations)
           else
@@ -412,7 +420,7 @@ jobs:
             # Declared-ux rows (self-update-*, daemon-foreground) self-skip.
             args+=(--release-dir published --inventory-file published/cases.tsv --inventory-tiers "hermetic,qemu,container,network,pty" --inventory-allow-mutations)
           fi
-          if [[ "${{ inputs.distro }}" == fedora ]]; then args+=(--fedora-sqlite-bundle "$FEDORA_SQLITE_BUNDLE"); fi
+          if [[ "$DISTRO" == fedora ]]; then args+=(--fedora-sqlite-bundle "$FEDORA_SQLITE_BUNDLE"); fi
           args+=(--inventory-isolate-hermetic)
           if [[ "$REUSE_CI" == true && "$STAGED" == true && "$DISTRO" == fedora ]]; then
             args+=(--parallel-runtime-installs)

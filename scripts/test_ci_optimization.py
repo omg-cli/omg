@@ -42,7 +42,7 @@ class OptimizationContracts(unittest.TestCase):
         native = job_block(workflow, 'macos-nextest-source')
         for job in (release, native):
             self.assertIn('needs: quick-gate\n', job)
-            self.assertIn('runs-on: macos-15\n', job)
+            self.assertIn('runs-on: blacksmith-6vcpu-macos-15\n', job)
         for check in (
             'Install nextest',
             'Preserve nextest installer receipts',

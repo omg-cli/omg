@@ -570,7 +570,7 @@ class NativeBuildAdmission(unittest.TestCase):
             self.assertIn('run: python3 scripts/run-native-contracts.py ', block)
             command = block.split('run: python3 scripts/run-native-contracts.py ', 1)[1].splitlines()[0]
             with tempfile.TemporaryDirectory() as directory:
-                arguments = shlex.split(command.replace('${{ inputs.features }}', 'debian,pgp,license')
+                arguments = shlex.split(command.replace('$FEATURES', 'debian,pgp,license')
                                        .replace('$RUNNER_TEMP', directory))
                 self.assertIn('--staged-units', arguments)
                 self.assertEqual(arguments[arguments.index('--output') + 1],

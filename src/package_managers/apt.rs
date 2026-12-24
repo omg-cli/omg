@@ -1921,6 +1921,10 @@ mod tests {
         config.set("Dir::State::extended_states", states.to_str().unwrap());
         let cache = directory.path().join("pkgcache.bin");
         config.set("Dir::Cache::pkgcache", cache.to_str().unwrap());
+        // Runner images may not keep a current /var/cache/apt/srcpkgcache.bin,
+        // and an unprivileged libapt cannot rebuild it there.
+        let source_cache = directory.path().join("srcpkgcache.bin");
+        config.set("Dir::Cache::srcpkgcache", source_cache.to_str().unwrap());
         let expected = super::get_system_status().expect("baseline native APT status");
         assert!(
             expected.0 > 0,

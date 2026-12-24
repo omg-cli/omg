@@ -551,7 +551,7 @@ def owner(api, repository, run, shard):
         if selected.get('status') != 'completed':
             raise Pending('latest helper owner is incomplete')
         require(selected.get('conclusion') == 'success', 'latest helper owner failed')
-        require('ubuntu-24.04' in selected.get('labels', []), 'foreign helper runner recipe')
+        require('blacksmith-4vcpu-ubuntu-2404' in selected.get('labels', []), 'foreign helper runner recipe')
         return selected
     selected = job(attempt)
     start, finish = timestamp(selected.get('started_at')), timestamp(selected.get('completed_at'))

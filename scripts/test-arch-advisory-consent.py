@@ -138,7 +138,12 @@ def inside(args):
     temporary = os.statvfs("/tmp")
     assert temporary.f_blocks * temporary.f_frsize <= 64 * 1024 * 1024
     setup(["ip", "link", "set", "lo", "up"])
-    assert [row["ifname"] for row in json.loads(subprocess.check_output(["ip", "-j", "link"]))] == ["lo"]
+    # Kernels with built-in tunnel drivers add down fallback devices to every
+    # new network namespace; those carry no traffic, so only lo may be up.
+    fallback_tunnels = {"tunl0", "gre0", "gretap0", "erspan0", "sit0", "ip6tnl0", "ip6gre0", "ip6_vti0", "ip_vti0"}
+    links = json.loads(subprocess.check_output(["ip", "-j", "link"]))
+    assert [row["ifname"] for row in links if row["ifname"] not in fallback_tunnels] == ["lo"]
+    assert all("UP" not in row["flags"] for row in links if row["ifname"] != "lo")
     assert all(row.get("dev") == "lo" for row in json.loads(subprocess.check_output(["ip", "-j", "route", "show", "table", "all"])))
     source = oracle()
     assert {row[4][0] for row in socket.getaddrinfo(source.ARCH_HOST, 443, type=socket.SOCK_STREAM)} == {"127.0.0.1"}

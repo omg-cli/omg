@@ -17,9 +17,9 @@ class ParallelChecksTests(unittest.TestCase):
         source = CI_YML.read_text(encoding='utf-8')
         linux = job_block(source, 'standalone-suites')
         mac = job_block(source, 'macos')
-        self.assertIn('runs-on: ubuntu-24.04', linux)
+        self.assertIn('runs-on: blacksmith-4vcpu-ubuntu-2404', linux)
         self.assertNotIn('macos-15', linux)
-        self.assertIn('runs-on: macos-15', mac)
+        self.assertIn('runs-on: blacksmith-6vcpu-macos-15', mac)
         for manifest in ('tests/mise-compat/Cargo.toml', 'tests/env-portable/Cargo.toml'):
             command = f'run: cargo test --manifest-path {manifest} --locked'
             for job in (linux, mac):

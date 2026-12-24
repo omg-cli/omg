@@ -724,6 +724,7 @@ exit "$rc"
                     reuse = event in reuse_events
                     result, _ = self.run_script(script.replace('${{ inputs.distro }}', distro), {
                         'STAGED': str(staged).lower(), 'REUSE_CI': str(reuse).lower(), 'DISTRO': distro,
+                        'RELEASE_TAG': 'v1.2.3',
                         'FEDORA_SQLITE_BUNDLE': str(Path(tmp) / 'bundle'),
                         'RUNNER_TEMP': tmp, 'GITHUB_EVENT_NAME': event,
                         'QEMU_EVIDENCE_NAME': f'qemu-evidence-123-1-{distro}',
@@ -998,6 +999,7 @@ elif args[:2] == ['nextest', 'run']:
                 script = script.replace('scripts/run-native-contracts.py', str(native_runner))
                 env = dict(os.environ, PATH=str(tools)+os.pathsep+os.environ['PATH'],
                            CAPTURE=str(capture), STAGED_FIXTURE=mode, RUNNER_TEMP=str(root), GITHUB_SHA='fixture-stage-source',
+                           FEATURES='fedora,pgp,license',
                            OMG_CONTRACT_SOURCE_SHA='fixture-stage-source', PYTHONDONTWRITEBYTECODE='1')
                 result = subprocess.run([bash, '--noprofile', '--norc', '-euo', 'pipefail', '-c', script],
                                         cwd=root, env=env, capture_output=True, text=True, timeout=10)

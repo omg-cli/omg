@@ -246,6 +246,8 @@ printf '[package]\nname = "omg"\n' > "$task_dir/ambient/Cargo.toml"
   HOME="$task_dir/shell-home"
   SHELL=/bin/bash
   mkdir -p "$HOME"
+  # Ubuntu's /etc/bash.bashrc prints a sudo hint to stdout for sudo-group users unless hushed.
+  : > "$HOME/.hushlogin"
   marker="$task_dir/injected"
   INSTALL_DIR="$task_dir/bin'\";touch $marker;#[.*]"
   printf '# omg hook already configured\nexport PATH="keep:$PATH"\n' > "$HOME/.bashrc"

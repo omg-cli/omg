@@ -46,10 +46,10 @@ jobs:
     name: Published Ubuntu upgrade
     if: github.event_name == 'workflow_dispatch' && inputs.upgrade_from != ''
     needs: resolve-release
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
       - name: Verify source release and exercise self-update
@@ -96,10 +96,10 @@ jobs:
 
   runner-fixtures:
     name: Runner fixtures
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
 
@@ -111,7 +111,7 @@ jobs:
 
   resolve-release:
     name: Resolve release once
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       release_tag: ${{ steps.release.outputs.release_tag }}
@@ -133,14 +133,14 @@ jobs:
   smoke:
     needs: [runner-fixtures, resolve-release]
     name: "Smoke ${{ matrix.distro }}"
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         distro: [arch, debian, ubuntu, fedora]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
 
@@ -189,7 +189,7 @@ jobs:
   smoke-macos:
     needs: [runner-fixtures, resolve-release]
     name: "Smoke macos (native)"
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
     env:
       # The probe refreshes the Homebrew index itself (`brew update`, asserted
@@ -286,10 +286,10 @@ jobs:
     permissions:
       contents: read
       issues: write
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
 
