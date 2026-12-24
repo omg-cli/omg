@@ -17,9 +17,11 @@ struct PackageBloomFilter {
     num_bits: usize,
 }
 
+const MAX_BLOOM_BITS: usize = 64 * 1024 * 1024;
+
 impl PackageBloomFilter {
     fn new(expected_items: usize) -> Self {
-        let num_bits = (expected_items * 8).max(4096);
+        let num_bits = expected_items.saturating_mul(8).clamp(4096, MAX_BLOOM_BITS);
         let num_words = num_bits.div_ceil(64);
         Self {
             bits: vec![0u64; num_words],
@@ -2009,5 +2011,16 @@ mod tests {
                 assert!(native_for_apt.is_err() || native_for_arch.is_err());
             },
         );
+    }
+
+    #[test]
+    fn bloom_filter_clamps_extreme_expected_items_without_overflow() {
+        let min_filter = PackageBloomFilter::new(0);
+        assert_eq!(min_filter.num_bits, 4096);
+
+        let mut max_filter = PackageBloomFilter::new(usize::MAX);
+        assert_eq!(max_filter.num_bits, MAX_BLOOM_BITS);
+        max_filter.insert("ripgrep");
+        assert!(max_filter.might_contain("ripgrep"));
     }
 }
