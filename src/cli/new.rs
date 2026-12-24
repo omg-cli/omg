@@ -55,8 +55,11 @@ fn validate_manifest_name(stack: ProjectStack, name: &str, path: &str) -> Result
     Ok(())
 }
 
+const MAX_PROJECT_PATH_DEPTH: usize = 64;
+
 fn create_project_directory(root: &Path, relative: &Path) -> Result<()> {
     let mut parent = root.to_path_buf();
+    let mut depth = 0usize;
     for part in relative
         .parent()
         .context("Project directory needs a parent")?
@@ -68,6 +71,11 @@ fn create_project_directory(root: &Path, relative: &Path) -> Result<()> {
         let std::path::Component::Normal(name) = part else {
             anyhow::bail!("Project path must stay under the current directory");
         };
+        depth += 1;
+        anyhow::ensure!(
+            depth <= MAX_PROJECT_PATH_DEPTH,
+            "Project path nesting exceeds {MAX_PROJECT_PATH_DEPTH} levels"
+        );
         parent.push(name);
         // Check each existing component before creating anything below it.
         match fs::create_dir(&parent) {
@@ -509,5 +517,11 @@ mod tests {
                 .to_string()
                 .contains("Failed to create project parent directories")
         );
+
+        let deep_segments: Vec<&str> = (0..=MAX_PROJECT_PATH_DEPTH + 1).map(|_| "a").collect();
+        let deep_path = std::path::PathBuf::from(deep_segments.join("/"));
+        let deep_err = create_project_directory(dir.path(), &deep_path)
+            .expect_err("overly deep project path must be rejected");
+        assert!(deep_err.to_string().contains("exceeds 64 levels"));
     }
 }

@@ -746,7 +746,13 @@ fn select_binary_menu(
     })
 }
 
+const MAX_SHELL_RC_BYTES: u64 = 1024 * 1024;
+
 fn read_optional_shell_rc(path: &str) -> Result<Option<String>> {
+    read_bounded_shell_rc(path, MAX_SHELL_RC_BYTES)
+}
+
+fn read_bounded_shell_rc(path: &str, max_bytes: u64) -> Result<Option<String>> {
     use std::io::Read as _;
 
     let mut options = std::fs::OpenOptions::new();
@@ -754,9 +760,9 @@ fn read_optional_shell_rc(path: &str) -> Result<Option<String>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NONBLOCK);
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
     }
-    let mut file = match options.open(path) {
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("Failed to read {path}")),
@@ -769,8 +775,13 @@ fn read_optional_shell_rc(path: &str) -> Result<Option<String>> {
         anyhow::bail!("Shell configuration must be a regular file: {path}");
     }
     let mut content = String::new();
-    file.read_to_string(&mut content)
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut content)
         .with_context(|| format!("Failed to read {path}"))?;
+    anyhow::ensure!(
+        content.len() as u64 <= max_bytes,
+        "Shell configuration exceeds {max_bytes} bytes: {path}"
+    );
     Ok(Some(content))
 }
 
@@ -1606,5 +1617,38 @@ mod tests {
         std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700))
             .expect("restore 700");
         assert!(crate::core::is_root() || err.is_err());
+    }
+
+    #[test]
+    fn read_bounded_shell_rc_enforces_size_limit_and_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+        assert_eq!(
+            read_bounded_shell_rc(&missing.to_string_lossy(), 32).expect("missing"),
+            None
+        );
+
+        let small = dir.path().join("smallrc");
+        std::fs::write(&small, "export X=1\n").expect("write small");
+        assert_eq!(
+            read_bounded_shell_rc(&small.to_string_lossy(), 32)
+                .expect("small")
+                .as_deref(),
+            Some("export X=1\n")
+        );
+
+        let big = dir.path().join("bigrc");
+        std::fs::write(&big, "x".repeat(33)).expect("write big");
+        let err = read_bounded_shell_rc(&big.to_string_lossy(), 32)
+            .expect_err("oversized rc must be rejected");
+        assert!(err.to_string().contains("exceeds 32 bytes"));
+
+        let bad_utf8 = dir.path().join("badutf8");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write bad utf8");
+        assert!(read_bounded_shell_rc(&bad_utf8.to_string_lossy(), 32).is_err());
+
+        let subdir = dir.path().join("dirrc");
+        std::fs::create_dir(&subdir).expect("mkdir");
+        assert!(read_bounded_shell_rc(&subdir.to_string_lossy(), 32).is_err());
     }
 }
