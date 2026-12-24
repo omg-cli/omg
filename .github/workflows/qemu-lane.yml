@@ -55,7 +55,7 @@ jobs:
       - name: Setup environment
         run: ${{ inputs.setup }}
 
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -159,7 +159,7 @@ jobs:
       CARGO_PROFILE_DEV_LTO: "off"
       CARGO_PROFILE_TEST_LTO: "off"
     steps:
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -242,7 +242,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           ref: ${{ github.sha }}

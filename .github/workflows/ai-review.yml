@@ -86,7 +86,7 @@ jobs:
           CONTROLLER_SHA: ${{ vars.OMG_CI_CONTROLLER_SHA }}
         shell: bash
         run: '[[ "$CONTROLLER_SHA" =~ ^[a-f0-9]{40}$ ]]'
-      - uses: useblacksmith/checkout@v1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ vars.OMG_CI_CONTROLLER_SHA }}
           fetch-depth: 0
@@ -178,7 +178,7 @@ jobs:
       OMG_CI_PUBLISHER_LOGIN: ${{ vars.OMG_CI_PUBLISHER_LOGIN }}
       OMG_CI_PUBLISHER_ID: ${{ vars.OMG_CI_PUBLISHER_ID }}
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ needs.review.outputs.controller-sha }}
           persist-credentials: false
@@ -301,7 +301,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ needs.review.outputs.controller-sha || vars.OMG_CI_CONTROLLER_SHA }}
           fetch-depth: 0

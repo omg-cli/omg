@@ -30,7 +30,7 @@ jobs:
       required: ${{ steps.scope.outputs.required }}
       coverage_required: ${{ steps.scope.outputs.coverage_required }}
     steps:
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -72,7 +72,7 @@ jobs:
           sed -i '/fastly\.mirror\.pkgbuild\.com/d' /etc/pacman.d/mirrorlist
           pacman -Syyu --noconfirm --needed "${packages[@]}"
 
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
 
@@ -1199,7 +1199,7 @@ jobs:
             exit 1
           fi
 
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         if: needs.changes.outputs.coverage_required == 'true'
         with:
           persist-credentials: false

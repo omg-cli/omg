@@ -85,7 +85,7 @@ jobs:
           if [ -n "$SOURCE_BASE_SHA" ]; then [[ "$SOURCE_BASE_SHA" =~ ^[a-f0-9]{40}$ ]]; fi
           case "$TARGET_BRANCH" in main) ;; *) exit 1 ;; esac
           printf 'RECEIPT_FILE=%s/omg-cloud-ci-%s-%s.json\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
-      - uses: useblacksmith/checkout@v1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ vars.OMG_CI_CONTROLLER_SHA }}
           fetch-depth: 0
@@ -239,7 +239,7 @@ jobs:
     outputs:
       ready: ${{ steps.verify.outputs.ready }}
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 0
@@ -303,7 +303,7 @@ jobs:
       OMG_CI_IMAGE_DIGEST: ${{ vars.OMG_CI_IMAGE_DIGEST }}
       OMG_CI_VERIFIER_REVISION: ${{ vars.OMG_CI_VERIFIER_REVISION }}
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
