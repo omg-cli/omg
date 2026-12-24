@@ -148,7 +148,6 @@ mod unix {
             drop(file);
             // This private process exits immediately; its child is reparented.
             // Waiting here would block shell startup on the network.
-            #[allow(clippy::zombie_processes)]
             let _child = Command::new(std::env::current_exe()?)
                 .args(["__update-notice", "--refresh"])
                 .current_dir("/")

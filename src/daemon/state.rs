@@ -143,9 +143,12 @@ pub(super) enum SystemBackendAccess {
 }
 
 impl SystemBackendAccess {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "constructor is fallible when the Arch backend initializes its ALPM worker"
+    #[cfg_attr(
+        not(feature = "arch"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "constructor is fallible when the Arch backend initializes its ALPM worker"
+        )
     )]
     pub(super) fn production(#[cfg(feature = "arch")] use_alpm: bool) -> anyhow::Result<Self> {
         Ok(Self::Production {

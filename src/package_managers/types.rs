@@ -603,10 +603,6 @@ pub(crate) trait VersionDisplay {
 
 #[cfg(feature = "arch")]
 impl VersionDisplay for Version {
-    #[allow(
-        clippy::implicit_clone,
-        reason = "alpm-types Display consumes self; centralize the required clone"
-    )]
     fn version_string(&self) -> String {
         self.to_string()
     }

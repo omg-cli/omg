@@ -134,7 +134,7 @@ impl std::fmt::Display for ProcessExit {
 impl std::error::Error for ProcessExit {}
 
 /// Execute a CLI command using process-local terminal state.
-#[allow(
+#[expect(
     async_fn_in_trait,
     reason = "this project owns every implementation and does not expose the trait as a stable library API"
 )]
