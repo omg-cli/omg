@@ -868,7 +868,7 @@ mod tests {
             fs::create_dir(&target_dir).expect("mkdir real-out");
             let sym_out = dir.path().join("sym-out");
             std::os::unix::fs::symlink(&target_dir, &sym_out).expect("symlink out");
-            let err = audit_export("soc2", sym_out.to_str().expect("utf8"), Some("q1"), &ctx)
+            let err = audit_export("soc2", Some("q1"), sym_out.to_str().expect("utf8"), &ctx)
                 .expect_err("symlinked audit export target must be rejected");
             assert!(err.to_string().contains("symlinked"));
         }
