@@ -431,10 +431,12 @@ jobs:
               bwrap --ro-bind / / --unshare-pid --proc /proc -- /bin/true
               bwrap --unshare-user --uid "$(id -u nobody)" --gid "$(id -g nobody)" \
                 --cap-drop ALL --ro-bind / / --proc /proc -- /usr/bin/id
-              cat /proc/self/attr/current | tee /evidence/apparmor-profile.txt
+              # Hosts without an AppArmor LSM reject reads of attr/current with EINVAL.
+              label_probe="cat /proc/self/attr/current 2>/dev/null || echo \"no LSM label\""
+              /bin/sh -c "$label_probe" | tee /evidence/apparmor-profile.txt
               for network in --share-net --unshare-net; do
                 runuser -u nobody -- bwrap --clearenv --share-net --unshare-pid --new-session \
-                  --die-with-parent "$network" --ro-bind / / --proc /proc -- /bin/cat /proc/self/attr/current
+                  --die-with-parent "$network" --ro-bind / / --proc /proc -- /bin/sh -c "$label_probe"
               done
               /fixture --include-ignored --list > /evidence/registry.txt
               run_case() {
