@@ -27,6 +27,22 @@ const PS_PATH: &str = "/bin/ps";
 #[cfg(all(unix, not(target_os = "macos")))]
 const PS_PATH: &str = "/usr/bin/ps";
 
+fn copy_bounded_update_binary(
+    source: &mut impl std::io::Read,
+    dest: &mut std::fs::File,
+    max_bytes: u64,
+) -> Result<u64> {
+    use std::io::Read as _;
+
+    let copied = std::io::copy(&mut source.take(max_bytes.saturating_add(1)), dest)
+        .context("Failed to copy update payload into executable directory")?;
+    anyhow::ensure!(
+        copied <= max_bytes,
+        "Update payload exceeds {max_bytes} byte limit"
+    );
+    Ok(copied)
+}
+
 fn stage_update_binary(new_binary: &Path, destination: &Path) -> Result<tempfile::NamedTempFile> {
     let parent = destination
         .parent()
@@ -38,8 +54,12 @@ fn stage_update_binary(new_binary: &Path, destination: &Path) -> Result<tempfile
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
-            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+        options.custom_flags(
+            (nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC)
+                .bits(),
+        );
     }
     let mut source = options
         .open(new_binary)
@@ -48,8 +68,7 @@ fn stage_update_binary(new_binary: &Path, destination: &Path) -> Result<tempfile
         source.metadata()?.is_file(),
         "Update payload is not a regular file"
     );
-    std::io::copy(&mut source, staged.as_file_mut())
-        .context("Failed to copy update payload into executable directory")?;
+    copy_bounded_update_binary(&mut source, staged.as_file_mut(), MAX_UPDATE_BINARY_BYTES)?;
 
     #[cfg(unix)]
     {
@@ -662,5 +681,22 @@ mod coverage_tests {
             extract_update_binaries(&gz, dir.path(), "omg-v1.0.0.tar.gz").expect("extract");
         assert!(cli.is_some());
         assert!(daemon.is_some());
+    }
+
+    #[test]
+    fn copy_bounded_update_binary_enforces_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut dest = tempfile::NamedTempFile::new_in(dir.path()).expect("temp dest");
+        let mut small = std::io::Cursor::new(b"binary-bytes".to_vec());
+        assert_eq!(
+            copy_bounded_update_binary(&mut small, dest.as_file_mut(), 32).expect("small copy"),
+            12
+        );
+
+        let mut dest_big = tempfile::NamedTempFile::new_in(dir.path()).expect("temp dest big");
+        let mut oversized = std::io::Cursor::new(vec![b'x'; 33]);
+        let err = copy_bounded_update_binary(&mut oversized, dest_big.as_file_mut(), 32)
+            .expect_err("oversized payload must be rejected");
+        assert!(err.to_string().contains("exceeds 32 byte limit"));
     }
 }

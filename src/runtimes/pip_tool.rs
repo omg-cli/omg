@@ -235,15 +235,45 @@ fn header<'a>(line: &'a str, field: &str) -> Option<&'a str> {
         .then(|| value.trim_start_matches([' ', '\t']))
 }
 
+fn open_wheel_file(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Wheel archive must be a regular file"
+    );
+    Ok(file)
+}
+
+fn is_valid_wheel_metadata_entry(name: &str) -> bool {
+    if name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let Some((dist_info, file)) = name.split_once('/') else {
+        return false;
+    };
+    file == "METADATA"
+        && dist_info.ends_with(".dist-info")
+        && dist_info != ".dist-info"
+        && !dist_info.contains('/')
+        && !dist_info.starts_with("..")
+}
+
 fn inspect_wheel(path: &Path, wheel: &Wheel) -> Result<()> {
     use std::io::Read as _;
-    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
+    let mut archive = zip::ZipArchive::new(open_wheel_file(path)?)?;
     ensure!(archive.len() <= 100_000, "Wheel has too many members");
     let mut selected = None;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
         let name = entry.name()?;
-        if name.ends_with(".dist-info/METADATA") && name.split('/').count() == 2 {
+        if is_valid_wheel_metadata_entry(&name) {
             ensure!(
                 selected.replace(index).is_none() && entry.size() <= 1024 * 1024,
                 "Wheel metadata is ambiguous or oversized"
@@ -1014,5 +1044,33 @@ mod tests {
             "Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\nRequires-Dist:\n dep @ https://evil.example/dep.whl\n\n",
         );
         assert!(inspect_wheel(&bad_path, &bad_wheel).is_err());
+    }
+
+    #[test]
+    fn wheel_file_open_and_metadata_entry_reject_symlinks_dirs_and_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular = dir.path().join("demo.whl");
+        fs::write(&regular, b"zip").expect("write regular");
+        assert!(open_wheel_file(&regular).is_ok());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.whl");
+            std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+            assert!(open_wheel_file(&link).is_err());
+        }
+
+        let subdir = dir.path().join("dir.whl");
+        fs::create_dir(&subdir).expect("mkdir");
+        assert!(open_wheel_file(&subdir).is_err());
+
+        assert!(is_valid_wheel_metadata_entry("demo-1.0.dist-info/METADATA"));
+        assert!(!is_valid_wheel_metadata_entry("METADATA"));
+        assert!(!is_valid_wheel_metadata_entry(".dist-info/METADATA"));
+        assert!(!is_valid_wheel_metadata_entry("../.dist-info/METADATA"));
+        assert!(!is_valid_wheel_metadata_entry("a/b.dist-info/METADATA"));
+        assert!(!is_valid_wheel_metadata_entry(
+            "demo-1.0.dist-info\\METADATA"
+        ));
     }
 }
