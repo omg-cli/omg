@@ -890,5 +890,28 @@ mod tests {
                 .to_string()
                 .contains("Cannot resolve local package archive")
         );
+
+        use std::os::unix::fs::PermissionsExt as _;
+        let writable_dir = dir.path().join("world-writable");
+        std::fs::create_dir(&writable_dir).expect("mkdir world-writable");
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 777");
+        let pkg = writable_dir.join("demo-1.0-1-x86_64.pkg.tar.zst");
+        std::fs::write(&pkg, b"zst").expect("write pkg");
+        std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let anc_err = validate_local_package_file(pkg.to_str().expect("utf8"))
+            .expect_err("world-writable ancestor must be rejected");
+        assert!(anc_err.to_string().contains("group/world writable"));
+
+        let safe_dir = dir.path().join("safe-deb");
+        std::fs::create_dir(&safe_dir).expect("mkdir safe-deb");
+        std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        let deb = safe_dir.join("demo_1.0_amd64.deb");
+        std::fs::write(&deb, b"deb").expect("write deb");
+        std::fs::set_permissions(&deb, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let _ = validate_local_debian_package_file(deb.to_str().expect("utf8"));
     }
 }
