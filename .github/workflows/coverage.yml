@@ -24,13 +24,13 @@ env:
 jobs:
   changes:
     name: Classify coverage scope
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       required: ${{ steps.scope.outputs.required }}
       coverage_required: ${{ steps.scope.outputs.coverage_required }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -41,7 +41,7 @@ jobs:
     name: Instrumented coverage tests
     needs: changes
     if: needs.changes.outputs.coverage_required == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
       RUSTFLAGS: -C llvm-args=-runtime-counter-relocation
@@ -72,7 +72,7 @@ jobs:
           sed -i '/fastly\.mirror\.pkgbuild\.com/d' /etc/pacman.d/mirrorlist
           pacman -Syyu --noconfirm --needed "${packages[@]}"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
 
@@ -431,10 +431,12 @@ jobs:
               bwrap --ro-bind / / --unshare-pid --proc /proc -- /bin/true
               bwrap --unshare-user --uid "$(id -u nobody)" --gid "$(id -g nobody)" \
                 --cap-drop ALL --ro-bind / / --proc /proc -- /usr/bin/id
-              cat /proc/self/attr/current | tee /evidence/apparmor-profile.txt
+              # Hosts without an AppArmor LSM reject reads of attr/current with EINVAL.
+              label_probe="cat /proc/self/attr/current 2>/dev/null || echo \"no LSM label\""
+              /bin/sh -c "$label_probe" | tee /evidence/apparmor-profile.txt
               for network in --share-net --unshare-net; do
                 runuser -u nobody -- bwrap --clearenv --share-net --unshare-pid --new-session \
-                  --die-with-parent "$network" --ro-bind / / --proc /proc -- /bin/cat /proc/self/attr/current
+                  --die-with-parent "$network" --ro-bind / / --proc /proc -- /bin/sh -c "$label_probe"
               done
               /fixture --include-ignored --list > /evidence/registry.txt
               run_case() {
@@ -1175,7 +1177,7 @@ jobs:
     name: Generate Coverage Report
     needs: [changes, coverage]
     if: always() && !cancelled()
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1199,7 +1201,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         if: needs.changes.outputs.coverage_required == 'true'
         with:
           persist-credentials: false

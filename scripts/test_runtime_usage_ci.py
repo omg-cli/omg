@@ -470,7 +470,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_consumer_binding_deadlines_permissions_and_failure_evidence(self):
         self.assertIn('needs: [quick-gate, ubuntu]', self.body)
-        self.assertIn('runs-on: ubuntu-24.04', self.body)
+        self.assertIn('runs-on: blacksmith-4vcpu-ubuntu-2404', self.body)
         self.assertNotIn('container:', self.body)
         self.assertIn('timeout-minutes: 15', self.body)
         self.assertIn('actions: read', self.body)

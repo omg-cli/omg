@@ -60,7 +60,7 @@ class DiagnosticsTests(unittest.TestCase):
  def test_owning_caller_diagnostic_write_errors_preserve_bootstrap_exit(self):
   import os
   text=(C/'.github/workflows/ci.yml').read_text()
-  block=text.split('      - name: Install pinned Rust toolchain\n',1)[1].split('      - uses: actions/checkout@',1)[0]
+  block=text.split('      - name: Install pinned Rust toolchain\n',1)[1].split('      - uses: useblacksmith/checkout@',1)[0]
   caller='\n'.join(line[10:] for line in block.split('        run: |\n',1)[1].splitlines())
   prefix=['setpriv','--reuid=65534','--regid=65534','--clear-groups','--bounding-set=-all','--no-new-privs'] if os.geteuid()==0 else []
   cases=[('installer',23,False),('installer',23,True),('components',27,False),('components',27,True),('installer',0,False),('components',0,True),('preminimal',23,True),('preminimal',0,True)]
@@ -209,7 +209,7 @@ class WorkflowBytesTests(unittest.TestCase):
   embedded=block.split("<<'RUSTUP_DIAGNOSTICS_PY'\n",1)[1].split('          RUSTUP_DIAGNOSTICS_PY',1)[0]
   actual=''.join(line[10:]+'\n' for line in embedded.splitlines());canonical=(C/'scripts/ci-rustup-diagnostics.py').read_bytes()
   self.assertEqual(actual.encode(),canonical);self.assertIn(hashlib.sha256(canonical).hexdigest(),block)
-  for first,second in [('Stage Rustup diagnostics','Install pinned Rust toolchain'),('Install pinned Rust toolchain','uses: actions/checkout@'),('Join Rustup diagnostic source before first proxy','Cache Rust dependencies')]:self.assertLess(block.index(first),block.index(second))
+  for first,second in [('Stage Rustup diagnostics','Install pinned Rust toolchain'),('Install pinned Rust toolchain','uses: useblacksmith/checkout@'),('Join Rustup diagnostic source before first proxy','Cache Rust dependencies')]:self.assertLess(block.index(first),block.index(second))
   self.assertLess(block.index('observe before_minimal'),block.index('"$RUSTUP_INSTALL"'))
   upload=block.split('      - name: Preserve Rustup diagnostics\n',1)[1].split('\n      # sccache',1)[0];self.assertIn('        if: always()\n',upload);self.assertIn('          if-no-files-found: error\n',upload)
  @unittest.skipUnless(os.name == "posix", "Linux bootstrap component shell contract")

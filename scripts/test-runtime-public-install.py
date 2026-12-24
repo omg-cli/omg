@@ -432,7 +432,15 @@ def inside(args):
     subprocess.run(["ip", "addr", "add", PUBLIC_IP + "/32", "dev", "lo"], check=True, capture_output=True, timeout=5)
     links = json.loads(subprocess.check_output(["ip", "-j", "link"], timeout=5))
     routes = json.loads(subprocess.check_output(["ip", "-j", "route", "show", "table", "all"], timeout=5))
-    require([link["ifname"] for link in links] == ["lo"] and all(route.get("dev") == "lo" for route in routes), "Public fixture has an external network route")
+    # Kernels with built-in tunnel drivers add down fallback devices to every
+    # new network namespace; those carry no traffic, so only lo may be up.
+    fallback_tunnels = {"tunl0", "gre0", "gretap0", "erspan0", "sit0", "ip6tnl0", "ip6gre0", "ip6_vti0", "ip_vti0"}
+    require(
+        [link["ifname"] for link in links if link["ifname"] not in fallback_tunnels] == ["lo"]
+        and all("UP" not in link["flags"] for link in links if link["ifname"] != "lo")
+        and all(route.get("dev") == "lo" for route in routes),
+        "Public fixture has an external network route",
+    )
     for host in HOSTS:
         require({row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)} == {PUBLIC_IP}, "Fixed vendor DNS differs from isolated public address")
     os.umask(0o077)

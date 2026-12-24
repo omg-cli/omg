@@ -29,10 +29,10 @@ permissions:
 jobs:
   zizmor:
     name: Audit GitHub Actions workflows (zizmor)
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -51,7 +51,7 @@ jobs:
             # A failed diff must fail the audit, even when it produces no paths.
             paths="$(mktemp)"
             trap 'rm -f -- "$paths"' EXIT
-            git diff --name-only -z --diff-filter=d "$PR_BASE_SHA"...HEAD -- .github/workflows .github/actions > "$paths"
+            git diff --name-only -z --diff-filter=d "$PR_BASE_SHA"...HEAD -- '.github/workflows/*.yml' '.github/workflows/*.yaml' '.github/actions/*.yml' '.github/actions/*.yaml' > "$paths"
             mapfile -d '' -t targets < "$paths"
             if [[ "${#targets[@]}" -eq 0 ]]; then
               echo "No modified workflow/action files to audit."

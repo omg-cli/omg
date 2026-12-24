@@ -40,12 +40,12 @@ jobs:
   scope:
     name: Distro E2E scope
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       required: ${{ steps.changes.outputs.required }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -67,37 +67,37 @@ jobs:
         include:
           - distro: debian
             arch: x86_64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
             image: debian:bookworm
             features: "debian,pgp,license"
           - distro: debian-trixie
             arch: x86_64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
             image: debian:trixie
             features: "debian,pgp,license"
           - distro: ubuntu
             arch: x86_64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
             image: ubuntu:24.04
             features: "debian,pgp,license"
           # Native ARM64 lanes — run directly on GitHub's ubuntu-24.04-arm runner without /dev/kvm!
           - distro: debian
             arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
             image: debian:bookworm
             features: "debian,pgp,license"
           - distro: ubuntu
             arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
             image: ubuntu:24.04
             features: "debian,pgp,license"
           - distro: fedora
             arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
             image: fedora:latest@sha256:e402cca673711fee025f9ce21c6c08b1bd25ee26b3c482119c8675fbaaedbc85
             features: "fedora,pgp,license"
     steps: &distro-smoke-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
 
@@ -197,7 +197,7 @@ jobs:
   native-x86-standalone:
     name: "Distro E2E (${{ matrix.distro }} / x86_64)"
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 25
     container:
       image: ${{ matrix.image }}
@@ -219,10 +219,10 @@ jobs:
     name: "Native systemd + daemon E2E (Ubuntu x86_64)"
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.required != 'false') }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
 

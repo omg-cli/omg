@@ -315,7 +315,7 @@ class HelperAdmissionTests(unittest.TestCase):
             job = dict(id=30 + shard, name=f'Workflow helpers ({shard}/2)', run_id=10,
                        head_sha=self.sha, run_attempt=1, status='completed', conclusion='success',
                        started_at='2026-11-11T00:01:00Z', completed_at='2026-11-11T00:02:00Z',
-                       labels=['ubuntu-24.04'])
+                       labels=['blacksmith-4vcpu-ubuntu-2404'])
             self.jobs.append(job)
             receipt = self.module.empty_receipt(self.root, self.manifest, shard, 2, {}, shard == 0)
             receipt.update(complete=True, success=True,

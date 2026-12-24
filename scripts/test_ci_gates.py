@@ -573,7 +573,7 @@ class CiDeduplicationTests(unittest.TestCase):
                 self.assertRegex(block, r"(?m)^    timeout-minutes: 40$")
                 self.assertEqual(block.count("timeout-minutes:"), 1)
                 self.assertNotIn("continue-on-error:", block)
-                self.assertIn("runs-on: ubuntu-24.04", block)
+                self.assertIn("runs-on: blacksmith-4vcpu-ubuntu-2404", block)
                 self.assertIn("needs: quick-gate", block)
                 self.assertIn('toolchain: "1.95.0"', block)
                 admissions.append(next(line for line in block.splitlines() if line.startswith("    if:")))

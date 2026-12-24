@@ -1,6 +1,7 @@
 name: Independent AI fix review
 
 on:
+  # zizmor: ignore[dangerous-triggers] -- restricted to omg-cli/omg main workflow_run and checks out github.sha
   workflow_run:
     workflows: [CI, Code Coverage, CI orchestration contracts]
     types: [completed]
@@ -25,7 +26,7 @@ jobs:
       github.repository == 'omg-cli/omg' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'))
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     permissions:
       contents: read
@@ -33,7 +34,7 @@ jobs:
       actions: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -43,7 +44,7 @@ jobs:
           package-manager-cache: false
       - name: Install verified Bun
         shell: bash
-        run: |
+        run: | # zizmor: ignore[github-env] -- appends only SHA-256-verified RUNNER_TEMP bun directory
           set -euo pipefail
           tools="$RUNNER_TEMP/omg-review-bun"
           mkdir -m 700 "$tools"
