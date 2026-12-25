@@ -4271,24 +4271,8 @@ impl AurClient {
                 && crate::core::archive::stripped_archive_path(&entry_path, 0)?.as_deref()
                     == Some(Path::new(".PKGINFO"))
             {
-                if entry.size() > MAX_PKGINFO_BYTES {
-                    anyhow::bail!(
-                        "Package metadata in {} exceeds the {} byte limit",
-                        path.display(),
-                        MAX_PKGINFO_BYTES
-                    );
-                }
-                let mut content = String::with_capacity(entry.size() as usize);
-                entry
-                    .take(MAX_PKGINFO_BYTES + 1)
-                    .read_to_string(&mut content)?;
-                if content.len() as u64 > MAX_PKGINFO_BYTES {
-                    anyhow::bail!(
-                        "Package metadata in {} exceeds the {} byte limit",
-                        path.display(),
-                        MAX_PKGINFO_BYTES
-                    );
-                }
+                let content = Self::read_bounded_archive_member(entry)
+                    .with_context(|| format!("in {}", path.display()))?;
                 return Ok(Self::parse_pkginfo_name_version(&content));
             }
         }

@@ -1778,15 +1778,26 @@ fn enforce_required_package_signature(mut level: alpm::SigLevel, required: bool)
     level
 }
 
-fn enforce_required_sync_signature(mut level: alpm::SigLevel, required: bool) -> alpm::SigLevel {
+pub(crate) fn enforce_required_database_signature(
+    mut level: alpm::SigLevel,
+    required: bool,
+) -> alpm::SigLevel {
     if required {
-        level = enforce_required_package_signature(level, true);
         level.insert(alpm::SigLevel::DATABASE);
         level.remove(
             alpm::SigLevel::DATABASE_OPTIONAL
                 | alpm::SigLevel::DATABASE_MARGINAL_OK
-                | alpm::SigLevel::DATABASE_UNKNOWN_OK,
+                | alpm::SigLevel::DATABASE_UNKNOWN_OK
+                | alpm::SigLevel::USE_DEFAULT,
         );
+    }
+    level
+}
+
+fn enforce_required_sync_signature(mut level: alpm::SigLevel, required: bool) -> alpm::SigLevel {
+    if required {
+        level = enforce_required_package_signature(level, true);
+        level = enforce_required_database_signature(level, true);
     }
     level
 }

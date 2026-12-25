@@ -1,5 +1,6 @@
 //! Shared package manager types
 
+use crate::core::{Package, PackageSource};
 use std::borrow::Cow;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1239,6 +1240,18 @@ pub struct LocalPackage {
     pub licenses: Vec<String>,
 }
 
+impl From<LocalPackage> for Package {
+    fn from(pkg: LocalPackage) -> Self {
+        Self {
+            name: pkg.name,
+            version: pkg.version,
+            description: pkg.description,
+            source: PackageSource::Official,
+            installed: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SyncPackage {
     pub name: String,
@@ -1247,6 +1260,88 @@ pub struct SyncPackage {
     pub repo: String,
     pub download_size: i64,
     pub installed: bool,
+}
+
+impl From<SyncPackage> for Package {
+    fn from(pkg: SyncPackage) -> Self {
+        Self {
+            name: pkg.name,
+            version: pkg.version,
+            description: pkg.description,
+            source: PackageSource::Official,
+            installed: pkg.installed,
+        }
+    }
+}
+
+/// Snapshot of a regular file's identity and modification metadata used to
+/// detect concurrent replacement or mutation across cache and database reads.
+#[cfg(any(
+    feature = "arch",
+    feature = "fedora",
+    feature = "debian",
+    feature = "debian-pure",
+    test
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    #[cfg(unix)]
+    pub(crate) device: u64,
+    #[cfg(unix)]
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
+    #[cfg(unix)]
+    pub(crate) modified: (i64, i64),
+    #[cfg(not(unix))]
+    pub(crate) modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    pub(crate) changed: (i64, i64),
+}
+
+#[cfg(any(
+    feature = "arch",
+    feature = "fedora",
+    feature = "debian",
+    feature = "debian-pure",
+    test
+))]
+impl FileStamp {
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                size: metadata.len(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+
+    #[cfg(any(feature = "fedora", test))]
+    pub(crate) fn read_regular_file(
+        path: &std::path::Path,
+        non_regular_error: &str,
+    ) -> std::io::Result<Option<Self>> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() {
+            return Err(std::io::Error::other(non_regular_error));
+        }
+        Ok(Some(Self::from_metadata(&metadata)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1295,5 +1390,66 @@ mod deb_version_tests {
         assert_eq!(compare_deb_versions("1.0-1", "1.0-1"), Ordering::Equal);
         assert_eq!(compare_deb_versions("1.0~rc1", "1.0a"), Ordering::Less);
         assert_eq!(compare_deb_versions("1.0a", "1.0~rc1"), Ordering::Greater);
+    }
+
+    #[test]
+    fn sync_and_local_packages_convert_into_official_packages() {
+        let sync_pkg = super::SyncPackage {
+            name: "ripgrep".to_string(),
+            version: super::parse_version_or_zero("14.1.0"),
+            description: "fast search".to_string(),
+            repo: "extra".to_string(),
+            download_size: 1024,
+            installed: false,
+        };
+        let from_sync = crate::core::Package::from(sync_pkg);
+        assert_eq!(from_sync.name, "ripgrep");
+        assert_eq!(from_sync.description, "fast search");
+        assert_eq!(from_sync.source, crate::core::PackageSource::Official);
+        assert!(!from_sync.installed);
+
+        let local_pkg = super::LocalPackage {
+            name: "fd".to_string(),
+            version: super::parse_version_or_zero("10.0.0"),
+            description: "fast find".to_string(),
+            install_size: 2048,
+            reason: "explicit",
+            licenses: vec!["MIT".to_string()],
+        };
+        let from_local = crate::core::Package::from(local_pkg);
+        assert_eq!(from_local.name, "fd");
+        assert_eq!(from_local.description, "fast find");
+        assert_eq!(from_local.source, crate::core::PackageSource::Official);
+        assert!(from_local.installed);
+    }
+
+    #[test]
+    fn file_stamp_tracks_regular_files_missing_paths_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.db");
+        assert_eq!(
+            super::FileStamp::read_regular_file(&missing, "not a file").unwrap(),
+            None
+        );
+
+        let err = super::FileStamp::read_regular_file(dir.path(), "expected regular file")
+            .expect_err("directory must be rejected");
+        assert!(err.to_string().contains("expected regular file"));
+
+        let file = dir.path().join("status");
+        std::fs::write(&file, b"v1").unwrap();
+        let before = super::FileStamp::read_regular_file(&file, "not a file")
+            .unwrap()
+            .expect("existing regular file");
+        let same = super::FileStamp::read_regular_file(&file, "not a file")
+            .unwrap()
+            .expect("unchanged regular file");
+        assert_eq!(before, same);
+
+        std::fs::write(&file, b"version-2").unwrap();
+        let after = super::FileStamp::read_regular_file(&file, "not a file")
+            .unwrap()
+            .expect("updated regular file");
+        assert_ne!(before, after);
     }
 }
