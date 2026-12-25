@@ -3064,6 +3064,34 @@ pub(crate) fn resolve_partial_version(available: &[String], requested: &str) -> 
         .map(|newest| normalize_version(newest))
 }
 
+/// Sort version records newest-first with a deterministic tie-breaker.
+pub(crate) fn sort_versions_desc_by<T>(items: &mut [T], mut version: impl FnMut(&T) -> &str) {
+    items.sort_by(|left, right| {
+        let left_version = version(left);
+        let right_version = version(right);
+        version_cmp(right_version, left_version).then_with(|| left_version.cmp(right_version))
+    });
+}
+
+/// Extract and validate the unique SHA-256 digest for `filename` from a
+/// `sha256sum`-style manifest (`<hex>  <filename>`).
+pub(crate) fn checksum_for_filename(text: &str, filename: &str, source: &str) -> Result<String> {
+    let mut matches = text.lines().filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let name = parts.next()?;
+        (name == filename && parts.next().is_none()).then_some(digest)
+    });
+    let digest = matches
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Checksum not found for {filename}"))?;
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "Duplicate checksum entries found for {filename}"
+    );
+    parse_sha256_digest(digest, source)
+}
+
 /// Parse and validate a SHA-256 digest returned by a runtime vendor.
 ///
 /// Vendors may serve the digest alone or as `"<hex>  <filename>"`; only the
@@ -4668,6 +4696,89 @@ mod tests {
         assert_eq!(version_cmp("22.0.0", "20.10.0"), Ordering::Greater);
         assert_eq!(version_cmp("1.0.0-beta.2", "1.0.0"), Ordering::Less);
         assert_eq!(version_cmp("1.0.0-rc.10", "1.0.0-rc.2"), Ordering::Greater);
+    }
+
+    #[test]
+    fn sort_versions_desc_by_orders_newest_first_with_tie_breaker() {
+        let mut empty: Vec<ReleaseVersion> = Vec::new();
+        sort_versions_desc_by(&mut empty, |item| item.version.as_str());
+        assert!(empty.is_empty());
+
+        let mut items = vec![
+            ReleaseVersion {
+                version: "1.2.0".to_string(),
+                prerelease: false,
+            },
+            ReleaseVersion {
+                version: "1.10.0".to_string(),
+                prerelease: false,
+            },
+            ReleaseVersion {
+                version: "1.2.0-rc.1".to_string(),
+                prerelease: true,
+            },
+            ReleaseVersion {
+                version: "1.0.0".to_string(),
+                prerelease: false,
+            },
+            ReleaseVersion {
+                version: "1.0".to_string(),
+                prerelease: false,
+            },
+        ];
+        sort_versions_desc_by(&mut items, |item| item.version.as_str());
+        let ordered: Vec<&str> = items.iter().map(|item| item.version.as_str()).collect();
+        assert_eq!(ordered, ["1.10.0", "1.2.0", "1.2.0-rc.1", "1.0", "1.0.0"]);
+
+        let stable = stable_release_names(&items);
+        assert_eq!(stable, ["1.10.0", "1.2.0", "1.0", "1.0.0"]);
+        assert_eq!(
+            pick_latest_stable_release(items.clone()).as_deref(),
+            Some("1.10.0")
+        );
+        assert_eq!(
+            pick_latest_stable_release(vec![ReleaseVersion {
+                version: "2.0.0-rc.1".to_string(),
+                prerelease: true,
+            }]),
+            None
+        );
+    }
+
+    #[test]
+    fn checksum_for_filename_extracts_unique_digest_and_rejects_ambiguous_or_missing() {
+        let digest = "a".repeat(64);
+        let upper = "A".repeat(64);
+        let manifest = format!(
+            "{digest}  tool.tar.gz\n{}  other.tar.gz\n{digest}  tool.tar.gz extra\n",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            checksum_for_filename(&manifest, "tool.tar.gz", "test manifest").unwrap(),
+            digest
+        );
+        let prefixed = format!("sha256:{upper}  tool.tar.gz\n");
+        assert_eq!(
+            checksum_for_filename(&prefixed, "tool.tar.gz", "test manifest").unwrap(),
+            digest
+        );
+        let missing = checksum_for_filename(&manifest, "missing.tar.gz", "test manifest")
+            .expect_err("missing entry must fail");
+        assert!(missing.to_string().contains("Checksum not found"));
+
+        let empty_err = checksum_for_filename("", "tool.tar.gz", "test manifest")
+            .expect_err("empty manifest must fail");
+        assert!(empty_err.to_string().contains("Checksum not found"));
+
+        let invalid = "not-a-digest  tool.tar.gz\n";
+        let invalid_err = checksum_for_filename(invalid, "tool.tar.gz", "test manifest")
+            .expect_err("invalid digest must fail");
+        assert!(invalid_err.to_string().contains("Invalid SHA-256 digest"));
+
+        let duplicate = format!("{digest}  tool.tar.gz\n{digest}  tool.tar.gz\n");
+        let dup_err = checksum_for_filename(&duplicate, "tool.tar.gz", "test manifest")
+            .expect_err("duplicate entries must fail");
+        assert!(dup_err.to_string().contains("Duplicate checksum entries"));
     }
 
     #[test]

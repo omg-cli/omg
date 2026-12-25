@@ -12,7 +12,8 @@ use super::common::{
     GITHUB_USER_AGENT, activate_version_with_lease, begin_download, begin_staged_install,
     complete_staged_install, download_with_progress, ensure_github_asset_url,
     fetch_github_releases, host_arch_tag, host_os_tag, normalize_version, parse_sha256_digest,
-    print_already_installed, print_installed, print_using, validate_download_filename, version_cmp,
+    print_already_installed, print_installed, print_using, sort_versions_desc_by,
+    validate_download_filename, version_cmp,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -59,7 +60,7 @@ impl RubyManager {
             .map(|version| RubyVersion { version })
             .collect();
 
-        result.sort_by(|a, b| version_cmp(&b.version, &a.version));
+        sort_versions_desc_by(&mut result, |v| v.version.as_str());
         Ok(result)
     }
 

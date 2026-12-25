@@ -14,7 +14,7 @@ use super::common::{
 use crate::{cli::style, core::http::download_client};
 
 #[cfg(feature = "pgp")]
-use super::common::parse_sha256_digest;
+use super::common::checksum_for_filename;
 
 const NODE_DIST_URL: &str = "https://nodejs.org/dist";
 
@@ -37,24 +37,6 @@ fn node_release_verifier() -> Result<crate::core::security::pgp::PgpVerifier> {
         &NODE_RELEASE_FINGERPRINTS,
     )
     .context("Cannot load pinned Node release certificates")
-}
-
-#[cfg(feature = "pgp")]
-fn checksum_for_filename(text: &str, filename: &str, source: &str) -> Result<String> {
-    let mut matches = text.lines().filter_map(|line| {
-        let mut parts = line.split_whitespace();
-        let digest = parts.next()?;
-        let name = parts.next()?;
-        (name == filename && parts.next().is_none()).then_some(digest)
-    });
-    let digest = matches
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Checksum not found for {filename}"))?;
-    anyhow::ensure!(
-        matches.next().is_none(),
-        "Duplicate checksum entries found for {filename}"
-    );
-    parse_sha256_digest(digest, source)
 }
 
 /// Node.js version info from nodejs.org.

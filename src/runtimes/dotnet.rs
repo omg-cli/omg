@@ -20,11 +20,7 @@ const DOTNET_RELEASE_INDEX_URL: &str =
 const SUPPORTED_PHASES: &[&str] = &["active", "maintenance", "preview", "rc", "go-live"];
 
 /// .NET SDK version info.
-#[derive(Debug, Clone)]
-pub(crate) struct DotnetVersion {
-    pub(crate) version: String,
-    pub(crate) prerelease: bool,
-}
+pub(crate) type DotnetVersion = super::common::ReleaseVersion;
 
 pub(crate) struct DotnetManager {
     security: super::security::RuntimeSecurity,
@@ -313,7 +309,7 @@ fn collect_channel_versions(channels: &[(bool, serde_json::Value)]) -> Vec<Dotne
         .iter()
         .flat_map(|(prerelease, releases)| parse_channel_sdks(releases, *prerelease))
         .collect();
-    versions.sort_by(|a, b| super::common::version_cmp(&b.version, &a.version));
+    super::common::sort_versions_desc_by(&mut versions, |v| v.version.as_str());
     versions.dedup_by(|a, b| a.version == b.version);
     versions
 }
@@ -365,7 +361,7 @@ fn parse_channel_sdks(channel: &serde_json::Value, prerelease: bool) -> Vec<Dotn
                 })
         })
         .collect();
-    versions.sort_by(|a, b| super::common::version_cmp(&b.version, &a.version));
+    super::common::sort_versions_desc_by(&mut versions, |v| v.version.as_str());
     versions.dedup_by(|a, b| a.version == b.version);
     versions
 }

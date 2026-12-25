@@ -1494,7 +1494,7 @@ pub(crate) fn file_digest(path: &Path, limit: u64) -> Result<(String, u64)> {
     file_digest_checked(path, limit, None)
 }
 
-fn file_digest_checked(
+pub(crate) fn file_digest_checked(
     path: &Path,
     limit: u64,
     expected_lstat: Option<&fs::Metadata>,
