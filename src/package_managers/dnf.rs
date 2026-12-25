@@ -121,41 +121,10 @@ struct InstalledSnapshot {
     packages: Arc<Vec<InstalledPackage>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
+type FileIdentity = crate::package_managers::types::FileStamp;
 
-impl FileIdentity {
-    fn read(path: &Path) -> std::io::Result<Option<Self>> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if !metadata.is_file() {
-            return Err(std::io::Error::other(
-                "RPM cache input is not a regular file",
-            ));
-        }
-        Ok(Some(Self::from_metadata(&metadata)))
-    }
-
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
+fn read_rpm_file_identity(path: &Path) -> std::io::Result<Option<FileIdentity>> {
+    FileIdentity::read_regular_file(path, "RPM cache input is not a regular file")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,13 +135,13 @@ struct RpmDatabaseIdentity {
 
 impl RpmDatabaseIdentity {
     fn read(path: &Path) -> std::io::Result<Option<Self>> {
-        let Some(database) = FileIdentity::read(path)? else {
+        let Some(database) = read_rpm_file_identity(path)? else {
             return Ok(None);
         };
         let mut wal_path = path.as_os_str().to_os_string();
         wal_path.push("-wal");
         // An absent WAL is valid; an unreadable one must not validate a hit.
-        let wal = FileIdentity::read(Path::new(&wal_path))?;
+        let wal = read_rpm_file_identity(Path::new(&wal_path))?;
         Ok(Some(Self { database, wal }))
     }
 
@@ -4939,12 +4908,12 @@ mod tests {
             .expect("SQLite observation");
         assert!(observed.is_current()?);
         let wal = directory.path().join("rpmdb.sqlite-wal");
-        let before = FileIdentity::read(&wal)?.expect("observed WAL");
+        let before = read_rpm_file_identity(&wal)?.expect("observed WAL");
         // ctime comes from the kernel's coarse clock, which only advances once
         // per scheduler tick (up to 10ms at HZ=100), so wait past a full tick.
         std::thread::sleep(std::time::Duration::from_millis(25));
         std::fs::set_permissions(&wal, std::fs::metadata(&wal)?.permissions())?;
-        let after = FileIdentity::read(&wal)?.expect("WAL retained");
+        let after = read_rpm_file_identity(&wal)?.expect("WAL retained");
         assert_eq!(
             (after.device, after.inode, after.size, after.modified),
             (before.device, before.inode, before.size, before.modified)

@@ -562,7 +562,7 @@ fn commit_staged_databases(
     commit_staged_files(&files, failed_downloads, database_root, staging)
 }
 
-type LiveFileStamp = Option<(u64, u64, u64, Option<SystemTime>, i64, i64)>;
+type LiveFileStamp = Option<crate::package_managers::types::FileStamp>;
 
 fn live_entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
@@ -581,20 +581,12 @@ async fn live_entry_metadata_async(path: &Path) -> Result<Option<std::fs::Metada
 }
 
 fn observe_live_file_stamps(paths: &[PathBuf]) -> Result<Vec<LiveFileStamp>> {
-    use std::os::unix::fs::MetadataExt;
     paths
         .iter()
         .map(|path| {
-            Ok(live_entry_metadata(path)?.map(|meta| {
-                (
-                    meta.dev(),
-                    meta.ino(),
-                    meta.len(),
-                    meta.modified().ok(),
-                    meta.ctime(),
-                    meta.ctime_nsec(),
-                )
-            }))
+            Ok(live_entry_metadata(path)?
+                .as_ref()
+                .map(crate::package_managers::types::FileStamp::from_metadata))
         })
         .collect()
 }
@@ -799,21 +791,7 @@ fn publish_under_lock(
     Ok(())
 }
 
-fn enforce_required_database_signature(
-    mut level: alpm::SigLevel,
-    require_pgp: bool,
-) -> alpm::SigLevel {
-    if require_pgp {
-        level.insert(alpm::SigLevel::DATABASE);
-        level.remove(
-            alpm::SigLevel::DATABASE_OPTIONAL
-                | alpm::SigLevel::DATABASE_MARGINAL_OK
-                | alpm::SigLevel::DATABASE_UNKNOWN_OK
-                | alpm::SigLevel::USE_DEFAULT,
-        );
-    }
-    level
-}
+use crate::package_managers::alpm_ops::enforce_required_database_signature;
 
 fn effective_database_siglevel(
     default: alpm::SigLevel,

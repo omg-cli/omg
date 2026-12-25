@@ -530,16 +530,7 @@ impl PackageManager for ArchPackageManager {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let results = crate::package_managers::search_sync(&query)?;
-                Ok(results
-                    .into_iter()
-                    .map(|p| Package {
-                        name: p.name,
-                        version: p.version,
-                        description: p.description,
-                        source: PackageSource::Official,
-                        installed: p.installed,
-                    })
-                    .collect())
+                Ok(results.into_iter().map(Package::from).collect())
             })
             .await?
         })
@@ -654,16 +645,7 @@ impl PackageManager for ArchPackageManager {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let pkgs = crate::package_managers::list_installed_fast()?;
-                Ok(pkgs
-                    .into_iter()
-                    .map(|p| Package {
-                        name: p.name,
-                        version: p.version,
-                        description: p.description,
-                        source: PackageSource::Official,
-                        installed: true,
-                    })
-                    .collect())
+                Ok(pkgs.into_iter().map(Package::from).collect())
             })
             .await?
         })

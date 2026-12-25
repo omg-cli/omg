@@ -114,7 +114,7 @@ impl crate::package_managers::PackageManager for AptPackageManager {
                 .await
                 .context("APT search task failed")??;
 
-            Ok(sync_to_packages(results))
+            Ok(results.into_iter().map(Package::from).collect())
         })
     }
 
@@ -240,7 +240,7 @@ impl crate::package_managers::PackageManager for AptPackageManager {
             let installed = tokio::task::spawn_blocking(list_installed_fast)
                 .await
                 .context("APT installed-package task failed")??;
-            Ok(local_to_packages(installed))
+            Ok(installed.into_iter().map(Package::from).collect())
         })
     }
 
@@ -1489,32 +1489,6 @@ fn collect_depends(version: &rust_apt::Version<'_>) -> Vec<String> {
         }
     }
     depends
-}
-
-fn sync_to_packages(sync_pkgs: Vec<SyncPackage>) -> Vec<Package> {
-    sync_pkgs
-        .into_iter()
-        .map(|pkg| Package {
-            name: pkg.name,
-            version: pkg.version,
-            description: pkg.description,
-            source: PackageSource::Official,
-            installed: pkg.installed,
-        })
-        .collect()
-}
-
-fn local_to_packages(local_pkgs: Vec<LocalPackage>) -> Vec<Package> {
-    local_pkgs
-        .into_iter()
-        .map(|pkg| Package {
-            name: pkg.name,
-            version: pkg.version,
-            description: pkg.description,
-            source: PackageSource::Official,
-            installed: true,
-        })
-        .collect()
 }
 
 #[cfg(test)]

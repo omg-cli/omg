@@ -159,14 +159,8 @@ impl DebianIndexCache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DpkgFileIdentity {
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    size: u64,
+    stamp: crate::package_managers::types::FileStamp,
     modified: std::time::SystemTime,
-    #[cfg(unix)]
-    changed: (i64, i64),
 }
 
 impl DpkgFileIdentity {
@@ -179,8 +173,6 @@ impl DpkgFileIdentity {
     }
 
     fn read(path: &Path) -> Result<Option<Self>> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -194,14 +186,8 @@ impl DpkgFileIdentity {
             path.display()
         );
         Ok(Some(Self {
-            #[cfg(unix)]
-            device: metadata.dev(),
-            #[cfg(unix)]
-            inode: metadata.ino(),
-            size: metadata.len(),
+            stamp: crate::package_managers::types::FileStamp::from_metadata(&metadata),
             modified: metadata.modified()?,
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
         }))
     }
 }
