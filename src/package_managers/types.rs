@@ -1451,5 +1451,9 @@ mod deb_version_tests {
             .unwrap()
             .expect("updated regular file");
         assert_ne!(before, after);
+
+        let not_dir_err = super::FileStamp::read_regular_file(&file.join("child"), "not a file")
+            .expect_err("non-NotFound metadata error must propagate");
+        assert_ne!(not_dir_err.kind(), std::io::ErrorKind::NotFound);
     }
 }
