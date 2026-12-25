@@ -27,11 +27,7 @@ const LIST_PER_PAGE: u32 = 30;
 const LIST_MAX_PAGES: u32 = 3;
 
 /// A registry tool version derived from a GitHub release tag.
-#[derive(Debug, Clone)]
-pub(crate) struct RegistryVersion {
-    pub(crate) version: String,
-    pub(crate) prerelease: bool,
-}
+pub(crate) type RegistryVersion = super::common::ReleaseVersion;
 
 /// Derive the directory version from a release tag.
 ///

@@ -85,13 +85,7 @@ const MAX_SWIFT_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// A stable upstream Swift release. `prerelease` is always false today (the
 /// parser drops prerelease entries); the field mirrors sibling managers so a
 /// future prerelease channel needs no API change.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SwiftVersion {
-    /// Bare version (`6.3.3`, `6.0`); the `swift-` prefix and `-RELEASE`
-    /// suffix are stripped.
-    pub(crate) version: String,
-    pub(crate) prerelease: bool,
-}
+pub(crate) type SwiftVersion = super::common::ReleaseVersion;
 
 pub(crate) struct SwiftManager {
     security: super::security::RuntimeSecurity,
@@ -180,10 +174,7 @@ fn parse_swift_versions(releases: &[GithubRelease]) -> Vec<SwiftVersion> {
             })
         })
         .collect();
-    versions.sort_by(|left, right| {
-        super::common::version_cmp(&right.version, &left.version)
-            .then_with(|| left.version.cmp(&right.version))
-    });
+    super::common::sort_versions_desc_by(&mut versions, |v| v.version.as_str());
     versions
 }
 

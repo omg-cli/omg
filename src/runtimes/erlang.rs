@@ -311,10 +311,7 @@ fn parse_erlef_csv(text: &str) -> Result<Vec<OtpVersion>> {
 
 /// Sort newest-first for `list_available` and `latest` resolution.
 fn sort_versions_desc(versions: &mut [OtpVersion]) {
-    versions.sort_by(|left, right| {
-        super::common::version_cmp(&right.version, &left.version)
-            .then_with(|| left.version.cmp(&right.version))
-    });
+    super::common::sort_versions_desc_by(versions, |v| v.version.as_str());
 }
 
 impl ErlangManager {

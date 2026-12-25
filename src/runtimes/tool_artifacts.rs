@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -311,57 +310,12 @@ pub(crate) fn tree(root: &Path) -> Result<String> {
                     ),
                 );
             } else {
-                ensure!(
-                    metadata.is_file() && metadata.len() <= 1024 * 1024 * 1024,
-                    "Registry source contains an unbounded or special file"
-                );
-                let mut options = fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-                }
-                let mut file = options.open(&path)?;
-                let before = file.metadata()?;
-                ensure!(before.is_file(), "Registry content changed type");
-                // Walk-time fstat(2) TOCTOU check (stat(2), CWE-367): verify the
-                // opened descriptor matches lstat metadata (not persisted in hash).
-                #[cfg(unix)]
-                ensure!(
-                    super::common::fstat_identity(&before)
-                        == super::common::fstat_identity(&metadata),
-                    "Registry content was replaced while opening"
-                );
-                let mut digest = Sha256::new();
-                let mut count = 0u64;
-                let mut buffer = vec![0u8; 65536].into_boxed_slice();
-                loop {
-                    let size = file.read(&mut buffer)?;
-                    if size == 0 {
-                        break;
-                    }
-                    count += size as u64;
-                    total += size as u64;
-                    ensure!(
-                        total <= 2 * 1024 * 1024 * 1024 && count <= 1024 * 1024 * 1024,
-                        "Registry source exceeds its byte allowance"
-                    );
-                    digest.update(&buffer[..size]);
-                }
-                let after = file.metadata()?;
-                #[cfg(unix)]
-                ensure!(
-                    super::common::fstat_identity(&before) == super::common::fstat_identity(&after),
-                    "Registry source changed while hashing"
-                );
-                ensure!(
-                    count == before.len()
-                        && before.len() == after.len()
-                        && before.modified()? == after.modified()?,
-                    "Registry source changed while hashing"
-                );
-                rows.insert(relative, ("file", mode, hex::encode(digest.finalize())));
+                let remaining = (2 * 1024 * 1024 * 1024_u64).saturating_sub(total);
+                let limit = remaining.min(1024 * 1024 * 1024);
+                let (digest, count) =
+                    super::security::file_digest_checked(&path, limit, Some(&metadata))?;
+                total += count;
+                rows.insert(relative, ("file", mode, digest));
             }
         }
     }
