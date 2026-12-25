@@ -24,11 +24,7 @@ const PBS_INSTALL_PER_PAGE: u32 = 5;
 const PBS_INSTALL_MAX_PAGES: u32 = 40;
 
 /// Python version info for available versions
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PythonVersion {
-    pub version: String,
-    pub prerelease: bool,
-}
+pub(crate) type PythonVersion = super::common::ReleaseVersion;
 
 pub(crate) struct PythonManager {
     security: super::security::RuntimeSecurity,

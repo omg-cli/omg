@@ -71,13 +71,7 @@ const LIST_MAX_PAGES: u32 = 2;
 const MAX_BINARY_SEARCH_DEPTH: usize = 4;
 
 /// A rolling upstream PHP channel (`8.5`) with its release metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PhpVersion {
-    /// Rolling channel (`8.5`); the directory name and reinstall target.
-    pub(crate) version: String,
-    /// Release prerelease flag from the GitHub API.
-    pub(crate) prerelease: bool,
-}
+pub(crate) type PhpVersion = super::common::ReleaseVersion;
 
 pub(crate) struct PhpManager {
     security: super::security::RuntimeSecurity,
@@ -214,10 +208,7 @@ fn parse_channel_versions(releases: Vec<GithubRelease>) -> Vec<PhpVersion> {
 
 /// Sort newest-first for `list_available` and `latest` resolution.
 fn sort_versions_desc(versions: &mut [PhpVersion]) {
-    versions.sort_by(|left, right| {
-        super::common::version_cmp(&right.version, &left.version)
-            .then_with(|| left.version.cmp(&right.version))
-    });
+    super::common::sort_versions_desc_by(versions, |v| v.version.as_str());
 }
 
 /// Exact install payload for this host: the NTS `.tar.xz` archive.

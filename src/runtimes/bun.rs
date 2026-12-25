@@ -11,7 +11,7 @@ use super::common::{
     GITHUB_USER_AGENT, GithubRelease, activate_version_with_lease, begin_download,
     begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
     normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
-    resolve_partial_version, version_cmp,
+    resolve_partial_version, sort_versions_desc_by,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -242,7 +242,7 @@ fn parse_bun_versions(releases: Vec<GithubRelease>) -> Vec<BunVersion> {
         .collect();
     // The GitHub API orders rows by creation date, not by version; sort so
     // "latest" and listing output are deterministic.
-    versions.sort_by(|a, b| version_cmp(&b.version, &a.version));
+    sort_versions_desc_by(&mut versions, |v| v.version.as_str());
     versions
 }
 

@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use super::common::{
     GITHUB_USER_AGENT, GithubAsset, GithubRelease, activate_version_with_lease, begin_download,
-    begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
-    normalize_version, parse_sha256_digest, print_already_installed, print_installed, print_using,
-    require_regular_file, validate_download_filename, version_cmp,
+    begin_staged_install, checksum_for_filename, complete_staged_install, download_bounded_sidecar,
+    download_with_progress, fetch_github_releases, normalize_version, parse_sha256_digest,
+    print_already_installed, print_installed, print_using, require_regular_file,
+    sort_versions_desc_by, validate_download_filename,
 };
 use crate::{cli::style, core::http::download_client};
 
@@ -261,41 +262,15 @@ fn deno_target() -> Result<&'static str> {
 /// the line naming the vendor ZIP may contribute a digest.
 async fn fetch_checksum_sidecar(url: &str, filename: &str) -> Result<String> {
     let source = crate::core::http::redact_url(url);
-    let response = crate::core::http::fetch_public_download_with_timeout(
+    let body = download_bounded_sidecar(
         url,
-        GITHUB_USER_AGENT,
-        Some(std::time::Duration::from_secs(30)),
+        MAX_CHECKSUM_SIDECAR_BYTES,
+        std::time::Duration::from_secs(30),
     )
-    .await
-    .with_context(|| format!("Failed to fetch Deno checksum sidecar from {source}"))?
-    .error_for_status()
-    .map_err(reqwest::Error::without_url)
-    .with_context(|| format!("Deno checksum sidecar request failed: {source}"))?;
-
-    let body =
-        crate::core::http::bounded_metadata_body_with_limit(response, MAX_CHECKSUM_SIDECAR_BYTES)
-            .await
-            .map_err(|error| match error.downcast::<reqwest::Error>() {
-                Ok(reqwest_error) => anyhow::Error::new(reqwest_error.without_url()),
-                Err(other) => other,
-            })
-            .with_context(|| format!("Failed to read Deno checksum sidecar: {source}"))?;
+    .await?;
     let text = std::str::from_utf8(&body)
         .with_context(|| format!("Deno checksum sidecar is not UTF-8: {source}"))?;
-    let mut matches = text.lines().filter_map(|line| {
-        let mut parts = line.split_whitespace();
-        let digest = parts.next()?;
-        let name = parts.next()?;
-        (name == filename && parts.next().is_none()).then_some(digest)
-    });
-    let digest = matches.next().ok_or_else(|| {
-        anyhow::anyhow!("Checksum not found for {filename} in the official sidecar")
-    })?;
-    anyhow::ensure!(
-        matches.next().is_none(),
-        "Duplicate checksum entries found for {filename} in the official sidecar"
-    );
-    parse_sha256_digest(digest, &source)
+    checksum_for_filename(text, filename, &source)
 }
 
 fn deno_asset_url<'a>(asset: &'a GithubAsset, tag: &str) -> Result<&'a str> {
@@ -337,7 +312,7 @@ fn parse_deno_versions(releases: Vec<GithubRelease>) -> Vec<DenoVersion> {
         .collect();
     // The GitHub API orders rows by creation date, not by version; sort so
     // "latest" and listing output are deterministic.
-    versions.sort_by(|a, b| version_cmp(&b.version, &a.version));
+    sort_versions_desc_by(&mut versions, |v| v.version.as_str());
     versions
 }
 

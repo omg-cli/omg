@@ -205,7 +205,7 @@ fn parse_zig_versions(index: &serde_json::Value) -> Vec<ZigVersion> {
             })
         })
         .collect();
-    versions.sort_by(|a, b| super::common::version_cmp(&b.version, &a.version));
+    super::common::sort_versions_desc_by(&mut versions, |v| v.version.as_str());
     versions
 }
 
