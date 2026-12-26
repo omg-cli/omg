@@ -1932,6 +1932,7 @@ mod tests {
             versions_dir: fresh_versions,
             client: bad_digest_fixture.client(true)?,
         };
+        assert_eq!(fresh_mgr.current_version(), None);
         assert!(fresh_mgr.install("1.2.3").await.is_err());
 
         // Valid URL + valid inline digest reaches `begin_download(&self.versions_dir)?`
