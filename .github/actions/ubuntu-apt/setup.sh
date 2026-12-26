@@ -48,7 +48,6 @@ render_sources() {
           for (j=1; j<=n; j++) {
             uri=uris[j]
             if (uri != "mirror+file:/etc/apt/apt-mirrors.txt" &&
-                uri != "mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt" &&
                 uri !~ /^https?:\/\/(archive|azure\.archive|security)\.ubuntu\.com\/ubuntu\/?$/ &&
                 uri !~ /^https?:\/\/mirrors\.edge\.kernel\.org\/ubuntu\/?$/) exit 1
           }
