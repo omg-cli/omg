@@ -22,10 +22,11 @@ pub(super) async fn generate(include_vulns: bool) -> Result<Sbom, SbomError> {
     }
     let result = async {
         let manager = crate::package_managers::get_package_manager()?;
-        let installed = manager
+        let mut installed = manager
             .sbom_inventory()
             .await
             .context("Failed to list packages")?;
+        installed.sort_unstable_by(compare_sbom_packages);
         compose(&installed, None, crate::core::env::distro::detect_distro())
     }
     .await;
@@ -196,40 +197,44 @@ fn normalize_cyclonedx_severity(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn sbom_package_key(record: &SbomPackage) -> impl Ord + '_ {
+    let SbomPackage {
+        package:
+            crate::package_managers::types::SecurityPackage {
+                origin,
+                name,
+                version,
+                advisory_source,
+                architecture,
+                description,
+                licenses,
+            },
+        rpm_vendor,
+    } = record;
+    (
+        name,
+        version,
+        architecture,
+        advisory_source,
+        description,
+        licenses,
+        rpm_vendor,
+        security_origin_key(origin),
+    )
+}
+
+fn compare_sbom_packages(left: &SbomPackage, right: &SbomPackage) -> std::cmp::Ordering {
+    sbom_package_key(left).cmp(&sbom_package_key(right))
+}
+
 /// Sort both inventory snapshots by the full `SbomPackage` equality key so
 /// reordering never causes false-positive drift detection (CISA 2025 SBOM).
 fn verify_inventory(
     installed: &mut [SbomPackage],
     after: &mut [SbomPackage],
 ) -> anyhow::Result<()> {
-    fn key(record: &SbomPackage) -> impl Ord + '_ {
-        let SbomPackage {
-            package:
-                crate::package_managers::types::SecurityPackage {
-                    origin,
-                    name,
-                    version,
-                    advisory_source,
-                    architecture,
-                    description,
-                    licenses,
-                },
-            rpm_vendor,
-        } = record;
-        (
-            name,
-            version,
-            architecture,
-            advisory_source,
-            description,
-            licenses,
-            rpm_vendor,
-            security_origin_key(origin),
-        )
-    }
-    let compare = |left: &SbomPackage, right: &SbomPackage| key(left).cmp(&key(right));
-    installed.sort_unstable_by(compare);
-    after.sort_unstable_by(compare);
+    installed.sort_unstable_by(compare_sbom_packages);
+    after.sort_unstable_by(compare_sbom_packages);
     anyhow::ensure!(
         installed == after,
         "Installed inventory changed during SBOM generation"

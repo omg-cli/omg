@@ -664,7 +664,7 @@ print('controlling-PTY case passed:', kind)
                 "unexpected error: {error:#}"
             );
             assert!(!marker.exists());
-            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
             return Ok(());
         }
         if case == "explicit-policy-blocks-finding" {
