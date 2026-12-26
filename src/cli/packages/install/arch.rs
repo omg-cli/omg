@@ -1499,11 +1499,26 @@ mod tests {
         }
 
         let (_alpm_dir, root, db) = super::super::super::test_support::create_alpm_fixture();
+        let mut core_db = flate2::write::GzEncoder::new(
+            std::fs::File::create(db.join("sync/core.db"))?,
+            flate2::Compression::fast(),
+        );
+        core_db.write_all(&[0u8; 1024])?;
+        core_db.finish()?;
         let _restore = super::super::super::test_support::RestoreAlpm;
         crate::package_managers::alpm_direct::clear_alpm_cache();
-        crate::core::paths::set_test_overrides(Some(root), Some(db));
+        crate::core::paths::set_test_overrides(Some(root.clone()), Some(db.clone()));
 
         let directory = tempfile::tempdir()?;
+        let pacman_conf = directory.path().join("pacman.conf");
+        std::fs::write(
+            &pacman_conf,
+            format!(
+                "[options]\nRootDir = {}\nDBPath = {}\nSigLevel = Never\n\n[core]\nServer = file:///nonexistent\n",
+                root.display(),
+                db.display()
+            ),
+        )?;
         let cache = directory.path().join("cache");
         let meta_dir = cache.join("aur/_meta");
         let config = directory.path().join("config");
@@ -1551,6 +1566,7 @@ mod tests {
                 ("OMG_CACHE_DIR", Some(cache.as_os_str())),
                 ("OMG_CONFIG_DIR", Some(config.as_os_str())),
                 ("OMG_DATA_DIR", Some(data.as_os_str())),
+                ("OMG_PACMAN_CONF", Some(pacman_conf.as_os_str())),
                 ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
                 ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
                 ("OMG_TEST_MODE", None),
