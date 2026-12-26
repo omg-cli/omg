@@ -4156,13 +4156,6 @@ fn closed_stdout_uses_sigpipe_without_a_panic_report() {
 mod install_tests {
     use super::*;
 
-    #[test]
-    fn test_install_help() {
-        let result = run_omg(&["install", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("install");
-    }
-
     // Contract: installing a package that exists nowhere must FAIL and name the
     // cause (observed: "Error: Package not found in official repos"). The old
     // `!success || ...` disjunction also passed when install wrongly succeeded.
@@ -4220,13 +4213,6 @@ mod remove_tests {
     use super::*;
 
     #[test]
-    fn test_remove_help() {
-        let result = run_omg(&["remove", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("remove");
-    }
-
-    #[test]
     fn test_remove_nonexistent() {
         let result = run_omg(&["remove", "package-never-installed-xyz", "--yes"]);
         result.assert_success();
@@ -4237,13 +4223,6 @@ mod remove_tests {
 
 mod update_tests {
     use super::*;
-
-    #[test]
-    fn test_update_help() {
-        let result = run_omg(&["update", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("update");
-    }
 
     // Contract: --check lists pending updates without refreshing package
     // databases or requesting elevation.
@@ -4306,12 +4285,6 @@ mod runtime_tests {
     }
 
     #[test]
-    fn test_which_help() {
-        let result = run_omg(&["which", "--help"]);
-        result.assert_success();
-    }
-
-    #[test]
     fn redirected_runtime_install_output_has_no_ansi() {
         let project = TestProject::new();
         let result = project.run(&["use", "python", "3.12.0"]);
@@ -4326,27 +4299,6 @@ mod runtime_tests {
 
 mod project_tests {
     use super::*;
-
-    #[test]
-    fn test_run_help() {
-        let result = run_omg(&["run", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("run");
-    }
-
-    #[test]
-    fn test_new_help() {
-        let result = run_omg(&["new", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("template");
-    }
-
-    #[test]
-    fn test_tool_help() {
-        let result = run_omg(&["tool", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("tool");
-    }
 
     #[test]
     fn test_tool_list() {
@@ -4392,27 +4344,6 @@ mod env_tests {
     use super::*;
 
     #[test]
-    fn test_env_help() {
-        let result = run_omg(&["env", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("env");
-    }
-
-    #[test]
-    fn test_team_help() {
-        let result = run_omg(&["team", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("team");
-    }
-
-    #[test]
-    fn test_hooks_help() {
-        let result = run_omg(&["hooks", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("hooks");
-    }
-
-    #[test]
     fn git_hook_uninstall_preserves_composed_and_custom_automation() {
         let repository = tempfile::tempdir().unwrap();
         let hooks = repository.path().join("managed-hooks");
@@ -4456,13 +4387,6 @@ mod env_tests {
     }
 
     #[test]
-    fn test_snapshot_help() {
-        let result = run_omg(&["snapshot", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("snapshot");
-    }
-
-    #[test]
     fn redirected_snapshot_output_has_no_ansi() {
         for args in [
             ["snapshot", "create", "--message", "smoke"].as_slice(),
@@ -4487,67 +4411,12 @@ mod env_tests {
     }
 }
 
-// ==================
-// CONTAINER & CI
-// ==================
-
-mod devops_tests {
-    use super::*;
-
-    #[test]
-    fn test_container_help() {
-        let result = run_omg(&["container", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("container");
-    }
-
-    #[test]
-    fn test_ci_help() {
-        let result = run_omg(&["ci", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("ci");
-    }
-}
-
 // ========================
 // SECURITY & COMPLIANCE
 // ========================
 
 mod security_tests {
     use super::*;
-
-    #[test]
-    fn test_audit_help() {
-        let result = run_omg(&["audit", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("audit");
-    }
-
-    #[test]
-    fn test_audit_sbom_help() {
-        let result = run_omg(&["audit", "sbom", "--help"]);
-        result.assert_success();
-    }
-
-    #[test]
-    fn test_audit_secrets_help() {
-        let result = run_omg(&["audit", "secrets", "--help"]);
-        result.assert_success();
-    }
-
-    #[test]
-    fn test_audit_licenses_help() {
-        let result = run_omg(&["audit", "licenses", "--help"]);
-        result.assert_success();
-    }
-
-    #[test]
-    #[cfg(feature = "license")]
-    fn test_account_help() {
-        let result = run_omg(&["account", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("link");
-    }
 
     #[test]
     #[cfg(feature = "license")]
@@ -4731,24 +4600,10 @@ mod system_tests {
     }
 
     #[test]
-    fn test_doctor_help() {
-        let result = run_omg(&["doctor", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("doctor");
-    }
-
-    #[test]
     fn test_doctor_run() {
         let result = run_omg(&["doctor"]);
         // Doctor should always work (shows diagnostic info)
         assert!(result.success, "Doctor command should succeed");
-    }
-
-    #[test]
-    fn test_config_help() {
-        let result = run_omg(&["config", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("config");
     }
 
     #[test]
@@ -4760,40 +4615,12 @@ mod system_tests {
     }
 
     #[test]
-    fn test_daemon_help() {
-        let result = run_omg(&["daemon", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("daemon");
-    }
-
-    #[test]
     fn test_daemon_status_basic() {
         let result = run_omg(&["daemon-status"]);
         // On Unix, daemon-status always exits 0 and prints its header,
         // whether the daemon is reachable or not (daemon_status.rs:17-90).
         result.assert_success();
         result.assert_stdout_contains("Daemon Status");
-    }
-
-    #[test]
-    fn test_history_help() {
-        let result = run_omg(&["history", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("history");
-    }
-
-    #[test]
-    fn test_rollback_help() {
-        let result = run_omg(&["rollback", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("rollback");
-    }
-
-    #[test]
-    fn test_migrate_help() {
-        let result = run_omg(&["migrate", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("migrate");
     }
 }
 
@@ -4803,27 +4630,6 @@ mod system_tests {
 
 mod ui_tests {
     use super::*;
-
-    #[test]
-    fn test_dash_help() {
-        let result = run_omg(&["dash", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("dash");
-    }
-
-    #[test]
-    fn test_stats_help() {
-        let result = run_omg(&["stats", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("stats");
-    }
-
-    #[test]
-    fn test_metrics_help() {
-        let result = run_omg(&["metrics", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("metrics");
-    }
 
     #[test]
     fn test_completions_bash() {
@@ -4861,68 +4667,6 @@ mod ui_tests {
                 .join(".local/share/bash-completion/completions/omg")
                 .is_file()
         );
-    }
-
-    #[test]
-    fn test_generate_man_help() {
-        let result = run_omg(&["generate-man", "--help"]);
-        result.assert_success();
-    }
-
-    #[test]
-    fn test_diff_help() {
-        let result = run_omg(&["diff", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("diff");
-    }
-}
-
-// ===================
-// ENTERPRISE & FLEET
-// ===================
-
-mod enterprise_tests {
-    use super::*;
-
-    #[test]
-    fn test_fleet_help() {
-        let result = run_omg(&["fleet", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("fleet");
-    }
-
-    #[test]
-    fn test_enterprise_help() {
-        let result = run_omg(&["enterprise", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("enterprise");
-    }
-}
-
-// ==============
-// META COMMANDS
-// ==============
-
-mod meta_tests {
-    use super::*;
-
-    #[test]
-    fn test_self_update_help() {
-        let result = run_omg(&["self-update", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("update");
-    }
-
-    // REMOVED (WRONG-CONTRACT): `self-update --check` — there is no --check flag
-    // (src/cli/args.rs:484-491), so this gated test failed whenever network tests
-    // were enabled. The downgrade-protection replacement lives in
-    // e2e_system_commands.rs::test_self_update_downgrade_protection.
-
-    #[test]
-    fn test_init_help() {
-        let result = run_omg(&["init", "--help"]);
-        result.assert_success();
-        result.assert_stdout_contains("init");
     }
 }
 

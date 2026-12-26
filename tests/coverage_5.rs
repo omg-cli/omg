@@ -6,7 +6,6 @@
 
 pub mod common;
 
-use common::serial;
 use common::{CommandResult, TestProject};
 use std::fs;
 use std::path::Path;
@@ -74,7 +73,6 @@ fn assert_account_link_required(res: &CommandResult, context: &str) {
 /// [A-Za-z0-9/_-], names the offending ID verbatim in the final error, offers
 /// the alphanumeric suggestion, and leaves NO workspace marker behind.
 #[test]
-#[serial]
 fn init_rejects_invalid_team_id_and_writes_nothing() {
     let project = TestProject::new();
     let res = project.run(&["team", "init", "bad team!"]);
@@ -91,7 +89,6 @@ fn init_rejects_invalid_team_id_and_writes_nothing() {
 /// Contract: a team display name containing a control character is rejected
 /// with the exact validation message before any filesystem work.
 #[test]
-#[serial]
 fn init_rejects_control_char_team_name() {
     let project = TestProject::new();
     let name_with_newline = "backend\nrm";
@@ -108,7 +105,6 @@ fn init_rejects_control_char_team_name() {
 /// Contract: a team name longer than 128 bytes is rejected with the same
 /// exact validation message.
 #[test]
-#[serial]
 fn init_rejects_overlong_team_name() {
     let project = TestProject::new();
     let long_name = "x".repeat(129);
@@ -123,7 +119,6 @@ fn init_rejects_overlong_team_name() {
 
 /// Contract: `init` does not require a dashboard account.
 #[test]
-#[serial]
 fn init_succeeds_without_a_dashboard_account() {
     let project = TestProject::new();
     let res = project.run(&["team", "init", "acme/backend", "--name", "Backend"]);
@@ -142,7 +137,6 @@ fn init_succeeds_without_a_dashboard_account() {
 /// Contract: `join` refuses plaintext HTTP URLs, tells the user exactly what
 /// to do instead, and writes nothing to disk.
 #[test]
-#[serial]
 fn join_rejects_http_url_with_https_remedy() {
     let project = TestProject::new();
     let res = project.run(&["team", "join", "http://example.com/acme/backend"]);
@@ -159,7 +153,6 @@ fn join_rejects_http_url_with_https_remedy() {
 /// Contract: remote URLs containing control characters fail validation even
 /// when they start with https:// .
 #[test]
-#[serial]
 fn join_rejects_control_char_url() {
     let project = TestProject::new();
     let url_with_newline = format!("https://example.com/{}\n/evil", "acme");
@@ -174,7 +167,6 @@ fn join_rejects_control_char_url() {
 
 /// Contract: remote URLs longer than 1024 bytes fail validation.
 #[test]
-#[serial]
 fn join_rejects_overlong_url() {
     let project = TestProject::new();
     let url = format!("https://example.com/{}", "a".repeat(1100));
@@ -190,7 +182,6 @@ fn join_rejects_overlong_url() {
 /// Contract: unsupported HTTPS remotes are rejected before the team workspace
 /// is initialized, so the following pull cannot be guaranteed to work.
 #[test]
-#[serial]
 fn join_rejects_unsupported_https_remote_before_mutation() {
     let project = TestProject::new();
     let res = project.run(&["team", "join", "https://github.com/acme/backend"]);
@@ -208,7 +199,6 @@ fn join_rejects_unsupported_https_remote_before_mutation() {
 
 /// Contract: `status` outside a workspace names the missing workspace, not a paywall.
 #[test]
-#[serial]
 fn status_outside_workspace_names_the_missing_workspace() {
     let project = TestProject::new();
     let res = project.run(&["team", "status"]);
@@ -218,7 +208,6 @@ fn status_outside_workspace_names_the_missing_workspace() {
 
 /// Contract: inside a crafted workspace, `status` reports team identity.
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn team_status_reports_local_workspace_without_an_account() {
     let project = TestProject::new();
@@ -229,7 +218,6 @@ fn team_status_reports_local_workspace_without_an_account() {
 }
 
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn status_after_join_reports_the_current_remote() {
     let project = TestProject::new();
@@ -249,7 +237,6 @@ fn status_after_join_reports_the_current_remote() {
 /// the team identity, the empty-lock sentinel "none", and the 1/1 sync ratio
 /// produced by registering the configured local member.
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn status_in_workspace_reports_identity_empty_lock_and_member_count() {
     let project = TestProject::new();
@@ -270,7 +257,6 @@ fn status_in_workspace_reports_identity_empty_lock_and_member_count() {
 /// the team lock hash in the durable status file, and registers the configured
 /// member as in-sync.
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn push_writes_valid_lockfile_and_records_lock_hash_in_status() {
     let project = TestProject::new();
@@ -313,7 +299,6 @@ fn push_writes_valid_lockfile_and_records_lock_hash_in_status() {
 }
 
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn push_keeps_the_existing_lock_when_team_status_is_malformed() {
     let project = TestProject::new();
@@ -339,7 +324,6 @@ fn push_keeps_the_existing_lock_when_team_status_is_malformed() {
 }
 
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn team_status_checks_the_size_of_config_and_status() {
     const LIMIT: usize = 16 * 1024 * 1024;
@@ -366,7 +350,6 @@ fn team_status_checks_the_size_of_config_and_status() {
 /// Contract: after a successful push, `pull` (no remote configured) compares
 /// purely local state and reports in-sync with a zero exit code.
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn pull_after_push_reports_local_sync_success() {
     let project = TestProject::new();
@@ -384,7 +367,6 @@ fn pull_after_push_reports_local_sync_success() {
 /// integrity, different content), `pull` exits non-zero, warns about drift on
 /// stdout, and names the `omg env check` diagnostic command.
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn pull_detects_drift_when_lock_differs_from_environment() {
     let project = TestProject::new();
@@ -415,7 +397,6 @@ fn pull_detects_drift_when_lock_differs_from_environment() {
 /// rejected loudly (integrity error naming the mismatch) rather than being
 /// silently treated as in-sync or as drift.
 #[test]
-#[serial]
 #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn corrupted_lockfile_fails_pull_loudly_instead_of_reporting_state() {
     let project = TestProject::new();
@@ -439,7 +420,6 @@ fn corrupted_lockfile_fails_pull_loudly_instead_of_reporting_state() {
 /// Backend-free builds must refuse fingerprint-dependent operations without
 /// publishing an empty environment or changing the durable team state.
 #[test]
-#[serial]
 #[cfg(not(any(
     feature = "arch",
     feature = "debian",
@@ -469,7 +449,6 @@ fn team_fingerprint_operations_without_backend_preserve_workspace() {
 /// with an error naming the unsupported URL and the supported scheme, instead
 /// of reporting local-only state as a successful team sync.
 #[test]
-#[serial]
 fn pull_rejects_non_gist_remote_url_instead_of_reporting_fake_sync() {
     let project = TestProject::new();
     craft_workspace(&project);
@@ -490,7 +469,6 @@ fn pull_rejects_non_gist_remote_url_instead_of_reporting_fake_sync() {
 
 /// Contract: template names allow only alphanumerics and hyphens.
 #[test]
-#[serial]
 fn golden_path_create_rejects_invalid_template_name() {
     let project = TestProject::new();
     let res = project.run(&["team", "golden-path", "create", "bad name!"]);
@@ -506,7 +484,6 @@ fn golden_path_create_rejects_invalid_template_name() {
 
 /// Contract: unsafe Node version strings are rejected before any config write.
 #[test]
-#[serial]
 fn golden_path_create_rejects_unsafe_node_version() {
     let project = TestProject::new();
     let res = project.run(&[
@@ -527,7 +504,6 @@ fn golden_path_create_rejects_unsafe_node_version() {
 
 /// Contract: package lists containing unsafe package names are rejected.
 #[test]
-#[serial]
 fn golden_path_create_rejects_unsafe_package_name() {
     let project = TestProject::new();
     let res = project.run(&[
@@ -548,7 +524,6 @@ fn golden_path_create_rejects_unsafe_package_name() {
 
 /// Contract: a syntactically valid `golden-path create` persists locally.
 #[test]
-#[serial]
 fn golden_path_create_valid_input_persists_without_an_account() {
     let project = TestProject::new();
     let res = project.run(&[
@@ -568,7 +543,6 @@ fn golden_path_create_valid_input_persists_without_an_account() {
 
 /// Contract: `golden-path list` works without an account.
 #[test]
-#[serial]
 fn golden_path_list_works_without_an_account() {
     let project = TestProject::new();
     let res = project.run(&["team", "golden-path", "list"]);
@@ -577,7 +551,6 @@ fn golden_path_list_works_without_an_account() {
 
 /// Contract: `golden-path delete` of a missing template warns, without a paywall.
 #[test]
-#[serial]
 fn golden_path_delete_missing_template_warns() {
     let project = TestProject::new();
     let res = project.run(&["team", "golden-path", "delete", "whatever"]);
@@ -590,7 +563,6 @@ fn golden_path_delete_missing_template_warns() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-#[serial]
 fn team_roles_list_works_without_an_account() {
     let project = TestProject::new();
     let res = project.run(&["team", "roles", "list"]);
@@ -599,7 +571,6 @@ fn team_roles_list_works_without_an_account() {
 }
 
 #[test]
-#[serial]
 fn team_members_requires_a_linked_dashboard_account() {
     let project = TestProject::new();
     let res = project.run(&["team", "members"]);
@@ -607,7 +578,6 @@ fn team_members_requires_a_linked_dashboard_account() {
 }
 
 #[test]
-#[serial]
 fn team_activity_requires_a_linked_dashboard_account() {
     let project = TestProject::new();
     let res = project.run(&["team", "activity", "--days", "7"]);
@@ -616,7 +586,6 @@ fn team_activity_requires_a_linked_dashboard_account() {
 
 /// Contract: `compliance` is honest about having no local evaluation engine.
 #[test]
-#[serial]
 fn team_compliance_reports_no_local_data() {
     let project = TestProject::new();
     let res = project.run(&["team", "compliance"]);
@@ -625,10 +594,15 @@ fn team_compliance_reports_no_local_data() {
 }
 
 #[test]
-#[serial]
 fn team_compliance_export_names_missing_data() {
     let project = TestProject::new();
-    let res = project.run(&["team", "compliance", "--export", "/tmp/cov5-export.md"]);
+    let export_path = project.path().join("cov5-export.md");
+    let res = project.run(&[
+        "team",
+        "compliance",
+        "--export",
+        export_path.to_str().expect("UTF-8 fixture path"),
+    ]);
     res.assert_failure();
     res.assert_stderr_contains("No compliance data is available to export");
 }
