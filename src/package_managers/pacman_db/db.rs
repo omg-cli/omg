@@ -1960,6 +1960,7 @@ pub fn invalidate_caches() -> Result<()> {
 fn invalidate_derived_cache_files(cache_dir: &Path) -> Result<()> {
     for name in [
         SYNC_CACHE_NAME,
+        "sync_db_source_v5",
         "sync_db_source_v4",
         "sync_db_source_v3",
         "sync_db_source_v2",
@@ -4982,6 +4983,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         for name in [
             "local_db_source_v6.bin",
+            "sync_db_source_v6.bin",
             "sync_db_source_v5.bin",
             "sync_db_source_v4.bin",
             "sync_db_source_v3.bin",
@@ -5002,6 +5004,7 @@ mod tests {
         invalidate_derived_cache_files(directory.path())?;
         for name in [
             "local_db_source_v6.bin",
+            "sync_db_source_v6.bin",
             "sync_db_source_v5.bin",
             "sync_db_source_v4.bin",
             "sync_db_source_v3.bin",

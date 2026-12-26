@@ -7359,7 +7359,7 @@ ID_LIKE=\"debian\"
         )
         .expect_err("streaming copy exceeding custom budget must fail");
         assert!(
-            format!("{stream_err:#}").contains("configured limit of 16 bytes"),
+            format!("{stream_err:#}").contains("decompressed archive exceeds the 16 byte limit"),
             "unexpected streaming budget error: {stream_err:#}"
         );
         assert!(!stream_dest.exists());
