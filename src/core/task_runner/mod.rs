@@ -804,54 +804,6 @@ mod coverage_tests {
             ensure_js_manager_available("yarn", true, None)
                 .expect("managed node satisfies yarn availability");
             assert!(ensure_js_manager_available("yarn", false, Some("")).is_err());
-
-            // Cover project_manager::execute returning Ok(true) through execute_process_in.
-            let pnpm_install_dir = sandbox.path().join("pnpm-install");
-            let cache = sandbox.path().join("cache");
-            let config = sandbox.path().join("config");
-            for d in [&pnpm_install_dir, &cache, &config] {
-                fs::create_dir_all(d).expect("mkdir");
-            }
-            fs::write(
-                pnpm_install_dir.join("package.json"),
-                br#"{"name":"p","version":"1.0.0"}"#,
-            )
-            .expect("write package.json");
-            fs::write(
-                pnpm_install_dir.join("pnpm-lock.yaml"),
-                b"lockfileVersion: '9.0'\n",
-            )
-            .expect("write pnpm-lock.yaml");
-            fs::write(pnpm_install_dir.join(".nvmrc"), b"22.0.0\n").expect("write .nvmrc");
-            let node_path = bin_dir.join("node");
-            fs::write(&node_path, "#!/bin/sh\necho v22.0.0\n").expect("write node");
-            fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).expect("chmod node");
-            temp_env::with_vars(
-                [
-                    ("HOME", Some(home.as_os_str())),
-                    ("OMG_CACHE_DIR", Some(cache.as_os_str())),
-                    ("OMG_CONFIG_DIR", Some(config.as_os_str())),
-                    ("OMG_TEST_MODE", Some(OsStr::new("1"))),
-                    ("PATH", Some(bin_dir.as_os_str())),
-                    ("XDG_CONFIG_HOME", None),
-                    ("PNPM_HOME", None),
-                    ("LOCALAPPDATA", None),
-                    ("APPDATA", None),
-                    ("npm_config_registry", None),
-                ],
-                || {
-                    execute_process_in(
-                        "pnpm",
-                        &["install".into()],
-                        &[],
-                        None,
-                        &pnpm_install_dir,
-                        &pnpm_install_dir,
-                        &pnpm_install_dir,
-                    )
-                    .expect("pnpm install handled by project_manager::execute");
-                },
-            );
         }
 
         fs::write(
@@ -875,5 +827,85 @@ mod coverage_tests {
                     .contains("Interactive confirmation required")
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn execute_process_in_delegates_pnpm_install_to_project_manager() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const NAME: &str = "core::task_runner::coverage_tests::execute_process_in_delegates_pnpm_install_to_project_manager";
+        if crate::core::testing::run_isolated_test(NAME) {
+            return;
+        }
+
+        let sandbox = TempDir::new().expect("sandbox");
+        let bin_dir = sandbox.path().join("bin");
+        let home = sandbox.path().join("home");
+        let pnpm_install_dir = sandbox.path().join("pnpm-install");
+        let cache = sandbox.path().join("cache");
+        let config = sandbox.path().join("config");
+        let data = sandbox.path().join("data");
+        let managed_node_bin = data.join("versions/node/22.0.0/bin");
+        for d in [
+            &bin_dir,
+            &home,
+            &pnpm_install_dir,
+            &cache,
+            &config,
+            &managed_node_bin,
+        ] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).expect("chmod data");
+        let pnpm_path = bin_dir.join("pnpm");
+        fs::write(&pnpm_path, "#!/bin/sh\nexit 0\n").expect("write pnpm");
+        fs::set_permissions(&pnpm_path, fs::Permissions::from_mode(0o755)).expect("chmod pnpm");
+        let managed_node = managed_node_bin.join("node");
+        fs::write(&managed_node, "#!/bin/sh\necho v22.0.0\n").expect("write managed node");
+        fs::set_permissions(&managed_node, fs::Permissions::from_mode(0o755))
+            .expect("chmod managed node");
+        fs::write(
+            pnpm_install_dir.join("package.json"),
+            br#"{"name":"p","version":"1.0.0"}"#,
+        )
+        .expect("write package.json");
+        fs::write(
+            pnpm_install_dir.join("pnpm-lock.yaml"),
+            b"lockfileVersion: '9.0'\n",
+        )
+        .expect("write pnpm-lock.yaml");
+        fs::write(pnpm_install_dir.join(".nvmrc"), b"22.0.0\n").expect("write .nvmrc");
+        let node_path = bin_dir.join("node");
+        fs::write(&node_path, "#!/bin/sh\necho v22.0.0\n").expect("write node");
+        fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).expect("chmod node");
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("OMG_CACHE_DIR", Some(cache.as_os_str())),
+                ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                ("OMG_DATA_DIR", Some(data.as_os_str())),
+                ("OMG_TEST_MODE", Some(OsStr::new("1"))),
+                ("PATH", Some(bin_dir.as_os_str())),
+                ("XDG_CONFIG_HOME", None),
+                ("PNPM_HOME", None),
+                ("LOCALAPPDATA", None),
+                ("APPDATA", None),
+                ("npm_config_registry", None),
+            ],
+            || {
+                execute_process_in(
+                    "pnpm",
+                    &["install".into()],
+                    &[],
+                    None,
+                    &pnpm_install_dir,
+                    &pnpm_install_dir,
+                    &pnpm_install_dir,
+                )
+                .expect("pnpm install handled by project_manager::execute");
+            },
+        );
     }
 }

@@ -530,7 +530,7 @@ mod tests {
         temp_env::with_vars(
             [
                 ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
-                ("OMG_NATIVE_TEST_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
             ],
             || {
                 let engine = CompletionEngine::new();
