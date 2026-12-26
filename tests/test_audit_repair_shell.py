@@ -29,15 +29,9 @@ class AuditShellRepairs(unittest.TestCase):
                              "\n" + function("benches/aur_install_bench.sh", "benchmark_install") +
                              "\n" + stubs + '\nbenchmark_install yay fixture')
 
-    def extract_hook_fn(self, shell_arm):
-        text = (ROOT / "src/hooks/templates.rs").read_text()
-        section = text.split(f"HookShell::{shell_arm} =>", 1)[1]
-        hook = section.split('r#"', 1)[1].split('"#', 1)[0]
-        hook = hook.replace("{{", "{").replace("}}", "}")
-        return re.search(r"^_omg_hook\(\) \{\n.*?^\}", hook, re.M | re.S).group()
-
     def test_bash_prompt_preserves_existing_interrupt_trap(self):
-        code = self.extract_hook_fn("Bash")
+        hook = (ROOT / "src/hooks/templates.rs").read_text().split('const BASH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
+        code = re.search(r"^_omg_hook\(\) \{\n.*?^\}", hook, re.M | re.S).group()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "omg"
             binary.write_text("#!/bin/sh\nexit 0\n")
@@ -52,7 +46,8 @@ after=$(trap -p INT)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def zsh_trap_check(self, trap_setup, snapshot):
-        code = self.extract_hook_fn("Zsh")
+        hook = (ROOT / "src/hooks/templates.rs").read_text().split('const ZSH_HOOK: &str = r#"', 1)[1].split('"#;', 1)[0]
+        code = re.search(r"^_omg_hook\(\) \{\n.*?^\}", hook, re.M | re.S).group()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "omg"
             binary.write_text("#!/bin/sh\nexit 0\n")

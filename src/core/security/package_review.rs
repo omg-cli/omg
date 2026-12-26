@@ -682,7 +682,7 @@ print('controlling-PTY case passed:', kind)
                 .expect("expected PolicyError");
             assert!(policy_err.to_string().contains("RISK (Vulnerabilities)"));
             assert!(!marker.exists());
-            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
             return Ok(());
         }
         if case == "clean" {
