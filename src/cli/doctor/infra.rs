@@ -455,44 +455,8 @@ async fn check_arch_infra_at(
         crate::core::pacman_conf::PacmanConfig::parse(&conf_path_owned)
     })
     .await;
-    let mut db_path: Option<String> = None;
-    match parsed_config {
-        Ok(Ok(config)) => {
-            println!(
-                "  {} pacman configuration ({safe_conf_path}, {} repos configured)",
-                style::success("✓"),
-                config.repos.len()
-            );
-            db_path = config.db_path;
-        }
-        Ok(Err(e))
-            if e.root_cause()
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            println!(
-                "  {} pacman configuration missing ({safe_conf_path})",
-                style::error("✗"),
-            );
-            issues += 1;
-        }
-        Ok(Err(e)) => {
-            println!(
-                "  {} invalid pacman configuration ({safe_conf_path}): {}",
-                style::error("✗"),
-                style::sanitize_terminal_text(&e.to_string())
-            );
-            issues += 1;
-        }
-        Err(e) => {
-            println!(
-                "  {} failed to read pacman configuration ({safe_conf_path}): {}",
-                style::error("✗"),
-                style::sanitize_terminal_text(&e.to_string())
-            );
-            issues += 1;
-        }
-    }
+    let (config_issues, db_path) = handle_pacman_config_result(&safe_conf_path, parsed_config);
+    issues += config_issues;
 
     let local_dir = match local_dir_result {
         Ok(path) => path,
@@ -566,8 +530,62 @@ async fn check_arch_infra_at(
 }
 
 #[cfg(feature = "arch")]
+fn handle_pacman_config_result(
+    safe_conf_path: &str,
+    parsed_config: std::result::Result<
+        Result<crate::core::pacman_conf::PacmanConfig>,
+        tokio::task::JoinError,
+    >,
+) -> (usize, Option<String>) {
+    match parsed_config {
+        Ok(Ok(config)) => {
+            println!(
+                "  {} pacman configuration ({safe_conf_path}, {} repos configured)",
+                style::success("✓"),
+                config.repos.len()
+            );
+            (0, config.db_path)
+        }
+        Ok(Err(e))
+            if e.root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            println!(
+                "  {} pacman configuration missing ({safe_conf_path})",
+                style::error("✗"),
+            );
+            (1, None)
+        }
+        Ok(Err(e)) => {
+            println!(
+                "  {} invalid pacman configuration ({safe_conf_path}): {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&e.to_string())
+            );
+            (1, None)
+        }
+        Err(e) => {
+            println!(
+                "  {} failed to read pacman configuration ({safe_conf_path}): {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&e.to_string())
+            );
+            (1, None)
+        }
+    }
+}
+
+#[cfg(feature = "arch")]
 async fn check_pacman_lock_async(db_path: Option<String>) -> usize {
-    match tokio::task::spawn_blocking(move || check_pacman_lock(db_path.as_deref())).await {
+    handle_pacman_lock_join(
+        tokio::task::spawn_blocking(move || check_pacman_lock(db_path.as_deref())).await,
+    )
+}
+
+#[cfg(feature = "arch")]
+fn handle_pacman_lock_join(result: std::result::Result<usize, tokio::task::JoinError>) -> usize {
+    match result {
         Ok(issues) => issues,
         Err(error) => {
             println!(
@@ -813,5 +831,19 @@ mod coverage_tests {
         )
         .await;
         assert_eq!(issues, 2);
+
+        // 6. JoinError branches for config parse and database lock tasks
+        let cfg_join_err =
+            tokio::task::spawn_blocking(|| -> Result<crate::core::pacman_conf::PacmanConfig> {
+                panic!("simulated cfg panic")
+            })
+            .await;
+        assert_eq!(
+            handle_pacman_config_result("/etc/pacman.conf", cfg_join_err),
+            (1, None)
+        );
+        let lock_join_err =
+            tokio::task::spawn_blocking(|| -> usize { panic!("simulated lock panic") }).await;
+        assert_eq!(handle_pacman_lock_join(lock_join_err), 1);
     }
 }

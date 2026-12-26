@@ -187,11 +187,9 @@ async fn run_with(
 
     let (temp_dir, new_binary, new_daemon) = tokio::task::spawn_blocking(move || -> Result<_> {
         let temp_dir = tempfile::tempdir().context("Failed to create temp directory for update")?;
-        let (new_binary, new_daemon) = extract_update_pair_from_reader(
-            std::io::BufReader::new(staged.file),
-            temp_dir.path(),
-            &archive_name,
-        )?;
+        let reader = std::io::BufReader::new(staged.file);
+        let pair = extract_update_pair_from_reader(reader, temp_dir.path(), &archive_name)?;
+        let (new_binary, new_daemon) = pair;
         drop(staged.dir);
         Ok((temp_dir, new_binary, new_daemon))
     })

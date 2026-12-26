@@ -439,6 +439,33 @@ mod tests {
         assert!(error.to_string().contains("Invalid"));
     }
 
+    #[tokio::test]
+    async fn install_with_replacement_budget_rejects_empty_and_invalid_names() {
+        let empty = super::install_with_replacement_budget(
+            &[],
+            true,
+            true,
+            false,
+            0,
+            super::MutationConfirmation::Required,
+        )
+        .await
+        .expect_err("empty package list must fail");
+        assert!(empty.to_string().contains("No packages specified"));
+
+        let invalid = super::install_with_replacement_budget(
+            &["bad\nname".to_string()],
+            true,
+            true,
+            false,
+            0,
+            super::MutationConfirmation::Required,
+        )
+        .await
+        .expect_err("control/whitespace package name must fail");
+        assert!(invalid.to_string().contains("Invalid package name"));
+    }
+
     #[test]
     fn install_request_validation_matches_resolved_backend() {
         use crate::package_managers::Backend;

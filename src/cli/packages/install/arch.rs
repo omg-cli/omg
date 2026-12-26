@@ -511,6 +511,49 @@ async fn handle_aur_package(
     vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
     aur_client: Option<&AurClient>,
 ) -> Result<()> {
+    let confirm_label = format!(
+        "Install {} from AUR?",
+        style::sanitize_terminal_text(&aur_pkg.name)
+    );
+    handle_aur_package_with(
+        aur_pkg,
+        yes,
+        policy,
+        vulnerability_scanner,
+        crate::cli::packages::common::confirm_prompt(
+            confirm_label,
+            false,
+            yes,
+            console::user_attended(),
+            "AUR installation",
+        ),
+        |name| async move {
+            let owned_client;
+            let aur_client = if let Some(client) = aur_client {
+                client
+            } else {
+                owned_client = AurClient::new()?;
+                &owned_client
+            };
+            aur_client.install(&name).await
+        },
+    )
+    .await
+}
+
+async fn handle_aur_package_with<C, I, Fut>(
+    aur_pkg: crate::core::Package,
+    yes: bool,
+    policy: &crate::core::security::SecurityPolicy,
+    vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
+    confirm: C,
+    install_fn: I,
+) -> Result<()>
+where
+    C: std::future::Future<Output = Result<bool>>,
+    I: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     enforce_install_policy(
         policy,
         vulnerability_scanner,
@@ -529,17 +572,7 @@ async fn handle_aur_package(
     if yes {
         modern_ui::print_info("Auto-accepting (--yes flag)");
     }
-    let should_install = crate::cli::packages::common::confirm_prompt(
-        format!(
-            "Install {} from AUR?",
-            style::sanitize_terminal_text(&aur_pkg.name)
-        ),
-        false,
-        yes,
-        console::user_attended(),
-        "AUR installation",
-    )
-    .await?;
+    let should_install = confirm.await?;
 
     if !should_install {
         modern_ui::print_error("Installation cancelled");
@@ -552,14 +585,7 @@ async fn handle_aur_package(
 
     modern_ui::print_aur_build_phase("Building", &aur_pkg.name);
 
-    let owned_client;
-    let aur_client = if let Some(client) = aur_client {
-        client
-    } else {
-        owned_client = AurClient::new()?;
-        &owned_client
-    };
-    let outcome = aur_client.install(&aur_pkg.name).await;
+    let outcome = install_fn(aur_pkg.name.clone()).await;
     // Record with the identity actually present in the local database: AUR
     // builds can produce package names/versions that differ from the AUR
     // metadata the user requested.
@@ -1458,5 +1484,171 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(recorded.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn aur_dry_run_missing_package_and_handler_cover_offline_paths() -> Result<()> {
+        use std::io::Write as _;
+        const NAME: &str = "cli::packages::install::arch::tests::aur_dry_run_missing_package_and_handler_cover_offline_paths";
+        if crate::config::Settings::rerun_test_unprivileged(NAME)
+            || crate::core::testing::run_isolated_test(NAME)
+        {
+            return Ok(());
+        }
+
+        let (_alpm_dir, root, db) = super::super::super::test_support::create_alpm_fixture();
+        let _restore = super::super::super::test_support::RestoreAlpm;
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root), Some(db));
+
+        let directory = tempfile::tempdir()?;
+        let cache = directory.path().join("cache");
+        let meta_dir = cache.join("aur/_meta");
+        let config = directory.path().join("config");
+        let data = directory.path().join("data");
+        std::fs::create_dir_all(&meta_dir)?;
+        std::fs::create_dir_all(&config)?;
+        std::fs::create_dir_all(&data)?;
+        std::fs::write(
+            config.join("config.toml"),
+            "[aur]\nuse_metadata_archive = true\nmetadata_cache_ttl_secs = 300\n",
+        )?;
+
+        let archive_path = meta_dir.join("packages-meta-ext-v1.json.gz");
+        let index_path = meta_dir.join("packages-meta-ext-v1.rkyv");
+        let records = vec![
+            serde_json::json!({
+                "Name": "ztool",
+                "Version": "1.0-1",
+                "Description": "source fixture",
+                "Maintainer": null,
+                "LastModified": 1
+            }),
+            serde_json::json!({
+                "Name": "ztool-bin",
+                "Version": "2.0-1",
+                "Description": "binary fixture",
+                "Maintainer": null,
+                "LastModified": 1
+            }),
+        ];
+        let mut gzip = flate2::write::GzEncoder::new(
+            std::fs::File::create(&archive_path)?,
+            flate2::Compression::fast(),
+        );
+        gzip.write_all(&serde_json::to_vec(&records)?)?;
+        gzip.finish()?;
+        crate::package_managers::build_test_aur_index(&archive_path, &index_path)?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        temp_env::with_vars(
+            [
+                ("OMG_CACHE_DIR", Some(cache.as_os_str())),
+                ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                ("OMG_DATA_DIR", Some(data.as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_MODE", None),
+                ("OMG_TEST_DISTRO", None),
+                ("SUDO_USER", None),
+                ("SUDO_HOME", None),
+                ("DOAS_USER", None),
+            ],
+            || -> Result<()> {
+                crate::package_managers::aur_metadata::publish_test_metadata(&archive_path)?;
+                runtime.block_on(async {
+                    install_dry_run(&["ztool".to_string()]).await?;
+
+                    let scanner = std::sync::Arc::new(
+                        crate::core::security::vulnerability::VulnerabilityScanner::new(),
+                    );
+                    let deny_aur = std::sync::Arc::new(crate::core::security::SecurityPolicy {
+                        allow_aur: false,
+                        ..crate::core::security::SecurityPolicy::default()
+                    });
+                    let denied = handle_missing_package(
+                        "ztool".to_string(),
+                        anyhow::anyhow!("missing official"),
+                        true,
+                        0,
+                        deny_aur,
+                        std::sync::Arc::clone(&scanner),
+                    )
+                    .await
+                    .expect_err("AUR policy denial must stop before build");
+                    assert!(
+                        denied
+                            .downcast_ref::<crate::core::security::PolicyError>()
+                            .is_some()
+                    );
+
+                    let allow_aur =
+                        std::sync::Arc::new(crate::core::security::SecurityPolicy::default());
+                    let absent = handle_missing_package(
+                        "absent-aur-coverage-fixture".to_string(),
+                        anyhow::anyhow!("missing official"),
+                        true,
+                        0,
+                        std::sync::Arc::clone(&allow_aur),
+                        std::sync::Arc::clone(&scanner),
+                    )
+                    .await
+                    .expect_err("absent AUR package must propagate original error");
+                    assert!(absent.to_string().contains("missing official"));
+
+                    let aur_client = AurClient::new()?;
+                    let _ = handle_aur_package(
+                        aur_package("../invalid"),
+                        true,
+                        &allow_aur,
+                        &scanner,
+                        None,
+                    )
+                    .await
+                    .expect_err("invalid AUR package name must fail offline");
+                    let _ = handle_aur_package(
+                        aur_package("../invalid"),
+                        true,
+                        &allow_aur,
+                        &scanner,
+                        Some(&aur_client),
+                    )
+                    .await
+                    .expect_err("invalid AUR package name with client must fail offline");
+
+                    fn noop_aur_install(_: String) -> std::future::Ready<Result<()>> {
+                        std::future::ready(Ok(()))
+                    }
+
+                    let cancelled = handle_aur_package_with(
+                        aur_package("demo-aur"),
+                        false,
+                        &allow_aur,
+                        &scanner,
+                        std::future::ready(Ok(false)),
+                        noop_aur_install,
+                    )
+                    .await
+                    .expect_err("cancelled AUR install must return error");
+                    assert!(cancelled.to_string().contains("cancelled"));
+
+                    handle_aur_package_with(
+                        aur_package("demo-aur"),
+                        true,
+                        &allow_aur,
+                        &scanner,
+                        std::future::ready(Ok(true)),
+                        noop_aur_install,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            },
+        )
     }
 }

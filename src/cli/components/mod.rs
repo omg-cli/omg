@@ -146,14 +146,13 @@ mod tests {
     #[test]
     fn untitled_kv_list_produces_flat_batch() {
         let cmd: Cmd<()> = Components::kv_list(None::<&str>, vec![("a", "1"), ("b", "2")]);
-        match cmd {
-            Cmd::Batch(cmds) => {
-                assert_eq!(cmds.len(), 2);
-                assert!(matches!(&cmds[0], Cmd::View(View::PrintLn(line)) if line == "a: 1"));
-                assert!(matches!(&cmds[1], Cmd::View(View::PrintLn(line)) if line == "b: 2"));
-            }
-            other => panic!("expected flat batch, got {other:?}"),
-        }
+        assert!(matches!(
+            cmd,
+            Cmd::Batch(ref cmds)
+                if cmds.len() == 2
+                    && matches!(&cmds[0], Cmd::View(View::PrintLn(line)) if line == "a: 1")
+                    && matches!(&cmds[1], Cmd::View(View::PrintLn(line)) if line == "b: 2")
+        ));
     }
 
     #[test]

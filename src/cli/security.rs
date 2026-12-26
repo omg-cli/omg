@@ -1522,12 +1522,33 @@ fn scan_licenses_typed(
     // Policy evaluation must cover every installed package. A display filter
     // cannot turn an omitted violation into a successful compliance check.
     let packages = installed_packages_with_licenses()?;
-    let installed_count = packages.len();
     let policy = if check_policy {
         Some(SecurityPolicy::load_default().context("Failed to load security policy")?)
     } else {
         None
     };
+
+    scan_licenses_with(
+        effective_format,
+        export,
+        filter,
+        check_policy,
+        ctx,
+        packages,
+        policy.as_ref(),
+    )
+}
+
+fn scan_licenses_with(
+    effective_format: LicenseOutputFormat,
+    export: Option<String>,
+    filter: Option<String>,
+    check_policy: bool,
+    ctx: &CliContext,
+    packages: Vec<(String, String, String)>,
+    policy: Option<&SecurityPolicy>,
+) -> Result<()> {
+    let installed_count = packages.len();
 
     let filter_terms: Vec<String> = filter
         .map(|f| f.split(',').map(|s| s.trim().to_lowercase()).collect())
@@ -1539,7 +1560,7 @@ fn scan_licenses_typed(
     let mut filtered_packages: Vec<LicenseRow> = Vec::new();
     for (name, license, version) in packages {
         let expression = combined_license_expression(license.split(',').map(str::trim));
-        if let Some(ref policy) = policy
+        if let Some(policy) = policy
             && !policy.allowed_licenses.is_empty()
             && !expression.as_deref().is_some_and(|expr| {
                 crate::core::security::policy::license_matches_allowlist(
@@ -1843,40 +1864,67 @@ async fn fix_vulnerabilities_typed(
     #[cfg(feature = "arch")]
     {
         Box::pin(fix_vulnerabilities_with(
-            dry_run,
-            yes,
-            min_severity,
+            FixVulnerabilityOptions {
+                dry_run,
+                yes,
+                min_severity,
+            },
             ctx,
             security_audit_result,
             package_has_available_update,
-            |packages| async move {
-                require_native_remediation(crate::package_managers::resolve_backend()?)?;
-                let pacman = crate::package_managers::ArchPackageManager::new();
-                let history = crate::core::history::HistoryManager::new()?;
-                apply_security_updates(&pacman, &history, &packages).await
-            },
+            confirm_security_upgrades,
+            apply_native_security_updates,
         ))
         .await
     }
 }
 
 #[cfg(any(feature = "arch", test))]
-async fn fix_vulnerabilities_with<FScan, FutScan, FUpd, FApply, FutApply>(
+struct FixVulnerabilityOptions {
     dry_run: bool,
     yes: bool,
     min_severity: crate::core::security::scan::MinimumSeverity,
+}
+
+#[cfg(feature = "arch")]
+async fn apply_native_security_updates(packages: Vec<String>) -> Result<()> {
+    require_native_remediation(crate::package_managers::resolve_backend()?)?;
+    let pacman = crate::package_managers::ArchPackageManager::new();
+    let history = crate::core::history::HistoryManager::new()?;
+    apply_security_updates(&pacman, &history, &packages).await
+}
+
+#[cfg(any(feature = "arch", test))]
+fn confirm_security_upgrades() -> Result<bool> {
+    dialoguer::Confirm::new()
+        .with_prompt("Proceed with upgrades?")
+        .default(true)
+        .interact()
+        .map_err(anyhow::Error::from)
+}
+
+#[cfg(any(feature = "arch", test))]
+async fn fix_vulnerabilities_with<FScan, FutScan, FUpd, FConfirm, FApply, FutApply>(
+    options: FixVulnerabilityOptions,
     ctx: &CliContext,
     scan_fn: FScan,
     has_update: FUpd,
+    confirm_fn: FConfirm,
     apply_fn: FApply,
 ) -> Result<()>
 where
     FScan: FnOnce() -> FutScan,
     FutScan: std::future::Future<Output = Result<crate::core::security::scan::SecurityAuditResult>>,
     FUpd: Fn(&str) -> Result<bool>,
+    FConfirm: FnOnce() -> Result<bool>,
     FApply: FnOnce(Vec<String>) -> FutApply,
     FutApply: std::future::Future<Output = Result<()>>,
 {
+    let FixVulnerabilityOptions {
+        dry_run,
+        yes,
+        min_severity,
+    } = options;
     if ctx.json && !dry_run && !yes {
         anyhow::bail!("--json with `audit fix` requires --dry-run or --yes");
     }
@@ -2023,12 +2071,7 @@ where
 
     if !yes {
         println!();
-        let confirm = dialoguer::Confirm::new()
-            .with_prompt("Proceed with upgrades?")
-            .default(true)
-            .interact()?;
-
-        if !confirm {
+        if !confirm_fn()? {
             println!("{} Cancelled.", style::dim("•"));
             return Ok(());
         }
@@ -2090,6 +2133,9 @@ async fn apply_security_updates(
 ) -> Result<()> {
     use crate::core::history::{PackageChange, TransactionType};
 
+    if packages.is_empty() {
+        return Ok(());
+    }
     let updates = backend.list_updates().await?;
     let changes = packages
         .iter()
@@ -2303,6 +2349,27 @@ async fn export_compliance_typed(
     crate::core::usage::track_vulnerabilities_found(vuln_count as u64);
     crate::core::usage::track_sbom_generated();
 
+    report_compliance_export(
+        ctx,
+        period.as_deref(),
+        &output_dir,
+        &log_path,
+        &scan_path,
+        &sbom_path,
+        &config_path,
+    );
+    Ok(())
+}
+
+fn report_compliance_export(
+    ctx: &CliContext,
+    period: Option<&str>,
+    output_dir: &std::path::Path,
+    log_path: &std::path::Path,
+    scan_path: &std::path::Path,
+    sbom_path: &std::path::Path,
+    config_path: &std::path::Path,
+) {
     if ctx.json {
         println!(
             "{}",
@@ -2318,7 +2385,7 @@ async fn export_compliance_typed(
                 },
             })
         );
-        return Ok(());
+        return;
     }
 
     println!(
@@ -2347,8 +2414,6 @@ async fn export_compliance_typed(
         style::success("✓"),
         style::sanitize_terminal_text(&output_dir.display().to_string())
     );
-
-    Ok(())
 }
 
 /// Check end-of-life status for installed runtimes.
@@ -3466,12 +3531,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let log_path = dir.path().join("audit.jsonl");
         let mut logger = AuditLogger::new_in(&log_path)?;
-        logger.log(
-            crate::core::security::audit::AuditEventType::ConfigChanged,
-            AuditSeverity::Info,
-            "cfg",
-            "initial",
-        )?;
+        let event = crate::core::security::audit::AuditEventType::ConfigChanged;
+        assert!(
+            logger
+                .log(event, AuditSeverity::Info, "cfg", "initial")
+                .is_ok()
+        );
         assert!(verify_audit_logger(&logger, false).is_ok());
         assert!(verify_audit_logger(&logger, true).is_ok());
 
@@ -3479,13 +3544,10 @@ mod tests {
         std::fs::write(&log_path, contents.replace("initial", "tampered"))?;
         let err = verify_audit_logger(&logger, false)
             .expect_err("broken audit chain must fail the command");
-        assert!(err.to_string().contains("integrity FAILED"), "got: {err}");
+        assert!(err.to_string().contains("integrity FAILED"));
         let err_json = verify_audit_logger(&logger, true)
             .expect_err("broken audit chain must fail in JSON mode");
-        assert!(
-            err_json.to_string().contains("integrity FAILED"),
-            "got: {err_json}"
-        );
+        assert!(err_json.to_string().contains("integrity FAILED"));
         Ok(())
     }
 
@@ -3526,6 +3588,19 @@ mod tests {
         assert_eq!(
             check_eol_at("2023-10-01T00:00:00Z".parse()?, node, true)?,
             1
+        );
+        assert_eq!(
+            check_eol_at("2022-11-01T00:00:00Z".parse()?, node, true)?,
+            0
+        );
+        assert_eq!(
+            check_eol_at("2023-06-01T00:00:00Z".parse()?, node, true)?,
+            1
+        );
+        let unknown = |runtime: &str| (runtime == "node").then(|| "99.0.0".to_owned());
+        assert_eq!(
+            check_eol_at("2023-10-01T00:00:00Z".parse()?, unknown, true)?,
+            0
         );
         Ok(())
     }
@@ -3960,17 +4035,20 @@ mod tests {
 
         // Existing logger with missing audit.jsonl reports clean empty state.
         let mut logger = AuditLogger::new_in(dir.path().join("audit.jsonl"))?;
+        let (missing_entries, missing_total) = read_audit_entries(&logger, 10, None)?;
+        assert!(missing_entries.is_empty());
+        assert_eq!(missing_total, 0);
         verify_audit_logger(&logger, false)?;
         verify_audit_logger(&logger, true)?;
         let empty = verify_export_audit_integrity(&logger)?;
         assert_eq!(empty.total_entries, 0);
 
-        logger.log(
-            crate::core::security::audit::AuditEventType::ConfigChanged,
-            AuditSeverity::Info,
-            "seed",
-            "cfg",
-        )?;
+        let event = crate::core::security::audit::AuditEventType::ConfigChanged;
+        assert!(
+            logger
+                .log(event, AuditSeverity::Info, "seed", "cfg")
+                .is_ok()
+        );
         let valid = verify_export_audit_integrity(&logger)?;
         assert_eq!(valid.total_entries, 1);
 
@@ -4199,71 +4277,128 @@ mod tests {
             },
         };
 
+        let scan_mock = || std::future::ready(Ok(mock_scan.clone()));
+        let always_update = |_: &str| Ok(true);
+        let confirm_cancel = || Ok(false);
+        let confirm_proceed = || Ok(true);
+        let applied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record_apply = |pkgs: Vec<String>| {
+            *applied.lock().unwrap() = pkgs;
+            std::future::ready(Ok(()))
+        };
+
+        let opts = |dry_run, yes| FixVulnerabilityOptions {
+            dry_run,
+            yes,
+            min_severity: MinimumSeverity::Medium,
+        };
+
         // --json without --dry-run or --yes must fail before prompting.
         let err = fix_vulnerabilities_with(
-            false,
-            false,
-            MinimumSeverity::Medium,
+            opts(false, false),
             &json_ctx,
-            || std::future::ready(Ok(mock_scan.clone())),
-            |_| Ok(true),
-            |_| std::future::ready(Ok(())),
+            &scan_mock,
+            &always_update,
+            &confirm_cancel,
+            &record_apply,
         )
         .await
         .expect_err("json without --dry-run or --yes must be rejected");
         assert!(err.to_string().contains("--dry-run or --yes"));
+        assert!(applied.lock().unwrap().is_empty());
 
         // Dry-run does not invoke apply_fn (both human and JSON).
-        fix_vulnerabilities_with(
-            true,
-            false,
-            MinimumSeverity::Medium,
+        let res = fix_vulnerabilities_with(
+            opts(true, false),
             &human_ctx,
-            || std::future::ready(Ok(mock_scan.clone())),
-            |_| Ok(true),
-            |_| async { anyhow::bail!("apply_fn must not run during dry_run") },
+            &scan_mock,
+            &always_update,
+            &confirm_cancel,
+            &record_apply,
         )
-        .await?;
-        fix_vulnerabilities_with(
-            true,
-            false,
-            MinimumSeverity::Medium,
-            &json_ctx,
-            || std::future::ready(Ok(mock_scan.clone())),
-            |_| Ok(true),
-            |_| async { anyhow::bail!("apply_fn must not run during dry_run") },
-        )
-        .await?;
+        .await;
+        assert!(res.is_ok());
+        assert!(applied.lock().unwrap().is_empty());
 
-        // Non-dry-run with --yes invokes injected apply_fn with the upgrade list.
-        let applied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let applied_clone = std::sync::Arc::clone(&applied);
-        fix_vulnerabilities_with(
-            false,
-            true,
-            MinimumSeverity::Medium,
+        let res = fix_vulnerabilities_with(
+            opts(true, false),
             &json_ctx,
-            || std::future::ready(Ok(mock_scan.clone())),
-            |_| Ok(true),
-            move |pkgs| {
-                *applied_clone.lock().unwrap() = pkgs;
-                std::future::ready(Ok(()))
-            },
+            &scan_mock,
+            &always_update,
+            &confirm_cancel,
+            &record_apply,
         )
-        .await?;
+        .await;
+        assert!(res.is_ok());
+        assert!(applied.lock().unwrap().is_empty());
+
+        // Declining interactive confirmation cancels without invoking apply_fn.
+        let res = fix_vulnerabilities_with(
+            opts(false, false),
+            &human_ctx,
+            &scan_mock,
+            &always_update,
+            &confirm_cancel,
+            &record_apply,
+        )
+        .await;
+        assert!(res.is_ok());
+        assert!(applied.lock().unwrap().is_empty());
+
+        // Non-dry-run with --yes invokes injected apply_fn in JSON mode.
+        let res = fix_vulnerabilities_with(
+            opts(false, true),
+            &json_ctx,
+            &scan_mock,
+            &always_update,
+            &confirm_proceed,
+            &record_apply,
+        )
+        .await;
+        assert!(res.is_ok());
         assert_eq!(*applied.lock().unwrap(), vec!["openssl".to_string()]);
+        applied.lock().unwrap().clear();
+
+        // Human mode with confirmation and both fixable + unfixable findings.
+        let mut mixed_scan = mock_scan.clone();
+        mixed_scan.total_vulnerabilities = 3;
+        mixed_scan.vulnerabilities.push((
+            "zlib".to_string(),
+            vec![Vulnerability {
+                id: "CVE-2026-0003".into(),
+                summary: "unfixable".into(),
+                score: Some("9.0".into()),
+                advisory_severity: None,
+                native_advisory: None,
+                applicability: FindingApplicability::Applicable,
+                affected_installed: Vec::new(),
+            }],
+        ));
+        let res = fix_vulnerabilities_with(
+            opts(false, false),
+            &human_ctx,
+            || std::future::ready(Ok(mixed_scan)),
+            |pkg| Ok(pkg == "openssl"),
+            &confirm_proceed,
+            &record_apply,
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(*applied.lock().unwrap(), vec!["openssl".to_string()]);
+        applied.lock().unwrap().clear();
 
         // Unfixable findings (has_update == false) do not invoke apply_fn.
-        fix_vulnerabilities_with(
-            false,
-            true,
-            MinimumSeverity::Medium,
+        let res = fix_vulnerabilities_with(
+            opts(false, true),
             &json_ctx,
-            || std::future::ready(Ok(mock_scan)),
+            &scan_mock,
             |_| Ok(false),
-            |_| async { anyhow::bail!("apply_fn must not run when unfixable") },
+            &confirm_proceed,
+            &record_apply,
         )
-        .await?;
+        .await;
+        assert!(res.is_ok());
+        assert!(applied.lock().unwrap().is_empty());
 
         // Clean scan succeeds in JSON mode.
         let clean = SecurityAuditResult {
@@ -4276,16 +4411,142 @@ mod tests {
                 sources: Vec::new(),
             },
         };
-        fix_vulnerabilities_with(
-            false,
-            true,
-            MinimumSeverity::Medium,
+        let res = fix_vulnerabilities_with(
+            opts(false, true),
             &json_ctx,
             || std::future::ready(Ok(clean)),
-            |_| Ok(true),
-            |_| std::future::ready(Ok(())),
+            &always_update,
+            &confirm_proceed,
+            &record_apply,
         )
-        .await?;
+        .await;
+        assert!(res.is_ok());
+        assert!(applied.lock().unwrap().is_empty());
+
+        // Public entry point validates severity and fails fast in JSON mode without --dry-run/--yes.
+        assert!(
+            fix_vulnerabilities(false, false, "invalid", &json_ctx)
+                .await
+                .is_err()
+        );
+        assert!(
+            fix_vulnerabilities(false, false, "high", &json_ctx)
+                .await
+                .is_err()
+        );
+
+        if !console::user_attended() {
+            assert!(confirm_security_upgrades().is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial_test::serial]
+    fn apply_native_security_updates_handles_empty_list_and_mock_backend() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_str = dir.path().to_str().expect("utf8 tempdir").to_owned();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let mock_err = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            rt.block_on(apply_native_security_updates(Vec::new()))
+        })
+        .expect_err("mock backend must refuse native remediation");
+        assert!(mock_err.to_string().contains("require an Arch host"));
+
+        let _ = temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None::<&str>),
+                ("OMG_DATA_DIR", Some(dir_str.as_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+            ],
+            || rt.block_on(apply_native_security_updates(Vec::new())),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_licenses_and_compliance_report_cover_export_and_table_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let json_export = dir.path().join("licenses.json");
+        let csv_export = dir.path().join("licenses.csv");
+        let human_ctx = CliContext { json: false };
+        let json_ctx = CliContext { json: true };
+
+        assert!(scan_licenses("xml", None, None, false, &human_ctx).is_err());
+        let entry_res = scan_licenses("table", None, None, false, &json_ctx);
+        #[cfg(not(feature = "arch"))]
+        assert!(entry_res.is_err());
+        #[cfg(feature = "arch")]
+        let _ = entry_res;
+
+        let mut packages: Vec<(String, String, String)> = vec![
+            ("unknown-pkg".into(), String::new(), "0.1".into()),
+            ("gpl-pkg".into(), "GPL-3.0-only".into(), "2.0".into()),
+        ];
+        packages
+            .extend((0..21).map(|i| (format!("pkg-{i}"), "MIT".to_string(), "1.0".to_string())));
+
+        let policy = SecurityPolicy {
+            allowed_licenses: vec!["MIT".to_string()],
+            ..Default::default()
+        };
+
+        let json_err = scan_licenses_with(
+            LicenseOutputFormat::Json,
+            Some(json_export.to_string_lossy().into_owned()),
+            None,
+            true,
+            &json_ctx,
+            packages.clone(),
+            Some(&policy),
+        )
+        .expect_err("policy violations must fail JSON export");
+        assert!(json_err.to_string().contains("violation"));
+        assert!(json_export.exists());
+
+        let csv_err = scan_licenses_with(
+            LicenseOutputFormat::Csv,
+            Some(csv_export.to_string_lossy().into_owned()),
+            None,
+            true,
+            &human_ctx,
+            packages.clone(),
+            Some(&policy),
+        )
+        .expect_err("policy violations must fail human export");
+        assert!(csv_err.to_string().contains("violation"));
+        assert!(csv_export.exists());
+
+        let table_err = scan_licenses_with(
+            LicenseOutputFormat::Table,
+            None,
+            None,
+            true,
+            &human_ctx,
+            packages.clone(),
+            Some(&policy),
+        )
+        .expect_err("policy violations must fail table output");
+        assert!(table_err.to_string().contains("violation"));
+
+        let stdout_res = scan_licenses_with(
+            LicenseOutputFormat::Json,
+            None,
+            Some("mit".to_string()),
+            false,
+            &json_ctx,
+            packages,
+            None,
+        );
+        assert!(stdout_res.is_ok());
+
+        let p = dir.path();
+        report_compliance_export(&json_ctx, Some("2026-Q1"), p, p, p, p, p);
+        report_compliance_export(&human_ctx, Some("2026-Q1"), p, p, p, p, p);
         Ok(())
     }
 
@@ -4300,14 +4561,14 @@ mod tests {
         std::fs::create_dir(&empty_scan_dir)?;
 
         let mut logger = AuditLogger::new_in(dir.path().join("audit/audit.jsonl"))?;
-        logger.log(
-            crate::core::security::audit::AuditEventType::ConfigChanged,
-            AuditSeverity::Info,
-            "=cmd()",
-            "+formula",
-        )?;
+        let event = crate::core::security::audit::AuditEventType::ConfigChanged;
+        assert!(
+            logger
+                .log(event, AuditSeverity::Info, "=cmd()", "+formula")
+                .is_ok()
+        );
 
-        let sbom: crate::core::security::Sbom = serde_json::from_value(serde_json::json!({
+        let sbom_value = serde_json::json!({
             "bomFormat": "CycloneDX",
             "specVersion": "1.5",
             "version": 1,
@@ -4322,9 +4583,13 @@ mod tests {
                 }
             },
             "components": []
-        }))?;
+        });
+        let sbom: crate::core::security::Sbom = serde_json::from_value(sbom_value)?;
         let human_ctx = CliContext { json: false };
         let json_ctx = CliContext { json: true };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
 
         #[cfg(unix)]
         {
@@ -4332,56 +4597,70 @@ mod tests {
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         }
 
-        temp_env::with_vars(
-            [
-                ("NO_COLOR", None::<&str>),
-                ("OMG_COLORS", Some("always")),
-                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8 dir"))),
-                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
-            ],
-            || -> Result<()> {
+        let vars = [
+            ("NO_COLOR", None::<&str>),
+            ("OMG_COLORS", Some("always")),
+            ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8 dir"))),
+            ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+        ];
+        let run_result = temp_env::with_vars(vars, || -> Result<()> {
+            assert!(show_policy(&human_ctx).is_ok());
+            assert!(show_policy(&json_ctx).is_ok());
+
+            let identity = SlsaCertificateIdentity {
+                identity: "https://github.com/org/repo/.github/workflows/release.yml@refs/tags/v1"
+                    .into(),
+                oidc_issuer: "https://token.actions.githubusercontent.com".into(),
+            };
+            let ok_slsa = crate::core::security::slsa::SlsaVerificationResult {
+                verified: true,
+                slsa_level: crate::core::security::SlsaLevel::Level3,
+                transparency_log_entry: Some("rekor-uuid-color".into()),
+                builder_id: Some("https://github.com/actions/runner".into()),
+                build_timestamp: Some("2026-01-01T00:00:00Z".into()),
+                error: None,
+            };
+            let slsa_res = rt.block_on(check_slsa_with(
+                "Cargo.toml",
+                &identity,
+                None,
+                &human_ctx,
+                |_, _, _, _| std::future::ready(Ok(ok_slsa)),
+            ));
+            assert!(slsa_res.is_ok());
+
+            let sbom_path_str = sbom_out.to_string_lossy().into_owned();
+            assert!(
                 export_sbom_report(
                     &SbomGenerator::new(),
                     sbom.clone(),
-                    Some(sbom_out.to_string_lossy().into_owned()),
+                    Some(sbom_path_str.clone()),
                     false,
-                    false,
-                )?;
-                export_sbom_report(
-                    &SbomGenerator::new(),
-                    sbom,
-                    Some(sbom_out.to_string_lossy().into_owned()),
-                    true,
-                    true,
-                )?;
-                view_audit_log(
-                    Some(5),
-                    None,
-                    Some(audit_csv.to_string_lossy().into_owned()),
-                    &json_ctx,
-                )?;
-                let csv_text = std::fs::read_to_string(&audit_csv)?;
-                assert!(csv_text.contains("'+formula"));
-                assert!(csv_text.contains("'=cmd()"));
+                    false
+                )
+                .is_ok()
+            );
+            assert!(
+                export_sbom_report(&SbomGenerator::new(), sbom, Some(sbom_path_str), true, true)
+                    .is_ok()
+            );
 
-                view_audit_log(
-                    Some(5),
-                    None,
-                    Some(audit_json.to_string_lossy().into_owned()),
-                    &human_ctx,
-                )?;
-                view_audit_log(Some(5), None, None, &json_ctx)?;
-                scan_secrets(
-                    Some(empty_scan_dir.to_string_lossy().into_owned()),
-                    &human_ctx,
-                )?;
-                scan_secrets(
-                    Some(empty_scan_dir.to_string_lossy().into_owned()),
-                    &json_ctx,
-                )?;
-                Ok(())
-            },
-        )?;
+            let csv_str = audit_csv.to_string_lossy().into_owned();
+            assert!(view_audit_log(Some(5), None, Some(csv_str), &json_ctx).is_ok());
+            let csv_text = std::fs::read_to_string(&audit_csv)?;
+            assert!(csv_text.contains("'+formula"));
+            assert!(csv_text.contains("'=cmd()"));
+
+            let json_str = audit_json.to_string_lossy().into_owned();
+            assert!(view_audit_log(Some(5), None, Some(json_str), &human_ctx).is_ok());
+            assert!(view_audit_log(Some(5), None, None, &json_ctx).is_ok());
+
+            let empty_str = empty_scan_dir.to_string_lossy().into_owned();
+            assert!(scan_secrets(Some(empty_str.clone()), &human_ctx).is_ok());
+            assert!(scan_secrets(Some(empty_str), &json_ctx).is_ok());
+            Ok(())
+        });
+        assert!(run_result.is_ok());
         Ok(())
     }
 }

@@ -92,7 +92,7 @@ pub async fn export(output: &str) -> Result<()> {
 }
 
 pub async fn import(manifest_path: &str, dry_run: bool) -> Result<()> {
-    import_with(manifest_path, dry_run, &LiveImportOps).await
+    import_with(manifest_path, dry_run, &LiveImportOps::LIVE).await
 }
 
 async fn import_with(manifest_path: &str, dry_run: bool, ops: &impl ImportOps) -> Result<()> {
@@ -316,26 +316,31 @@ trait ImportOps: Sync {
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
-struct LiveImportOps;
+struct LiveImportOps {
+    attended: Option<bool>,
+}
+
+impl LiveImportOps {
+    const LIVE: Self = Self { attended: None };
+}
 
 impl ImportOps for LiveImportOps {
     async fn confirm(&self, plan: &ImportPlan<'_>) -> Result<bool> {
-        validate_import_consent(console::user_attended())?;
-
-        let package_count = plan.packages.to_install.len();
-        let runtime_count = plan.runtimes.len();
-        tokio::task::spawn_blocking(move || {
-            dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
-                .with_prompt(format!(
-                    "Apply this migration plan ({package_count} package installation(s), \
-                     {runtime_count} runtime installation(s))?"
-                ))
-                .default(false)
-                .interact()
-        })
+        let prompt = format!(
+            "Apply this migration plan ({} package installation(s), {} runtime installation(s))?",
+            plan.packages.to_install.len(),
+            plan.runtimes.len(),
+        );
+        let attended = self.attended.unwrap_or_else(console::user_attended);
+        crate::cli::packages::common::confirm_prompt(
+            prompt,
+            false,
+            false,
+            attended,
+            "migration import",
+        )
         .await
-        .map_err(|error| anyhow::anyhow!("Migration confirmation prompt task failed: {error}"))?
-        .map_err(Into::into)
+        .map_err(|err| validate_import_consent(attended).err().unwrap_or(err))
     }
 
     async fn install_runtime(&self, runtime: &str, version: &str) -> Result<()> {
@@ -725,6 +730,40 @@ mod tests {
             error
                 .to_string()
                 .contains("Unsupported migration manifest version")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn live_import_ops_rejects_unattended_and_invalid_targets() {
+        let runtimes = BTreeMap::from([("node".to_string(), "22".to_string())]);
+        let plan = ImportPlan {
+            runtimes: &runtimes,
+            packages: PackageMigrationPlan {
+                to_install: vec!["git".to_string()],
+                mapped: Vec::new(),
+                unmapped: vec!["git".to_string()],
+            },
+        };
+        let unattended = LiveImportOps {
+            attended: Some(false),
+        };
+        let err = unattended
+            .confirm(&plan)
+            .await
+            .expect_err("unattended confirm must fail");
+        assert!(err.to_string().contains("interactive terminal"), "{err:#}");
+
+        assert!(
+            LiveImportOps::LIVE
+                .install_runtime("node", "bad version")
+                .await
+                .is_err()
+        );
+        assert!(
+            LiveImportOps::LIVE
+                .install_packages(&["bad pkg!".to_string()])
+                .await
+                .is_err()
         );
     }
 }

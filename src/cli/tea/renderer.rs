@@ -375,4 +375,22 @@ mod tests {
             assert!(output.contains("Title[31m"));
         });
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn card_renders_bold_title_when_colors_enabled() {
+        temp_env::with_vars([("NO_COLOR", None), ("OMG_COLORS", Some("always"))], || {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            renderer
+                .card("Colored Title", &["row".to_string()])
+                .expect("colored card renders");
+            let output = String::from_utf8(cursor.into_inner()).expect("UTF-8 output");
+            assert!(
+                output.contains("\u{1b}["),
+                "expected ANSI style: {output:?}"
+            );
+            assert!(console::strip_ansi_codes(&output).contains("Colored Title"));
+        });
+    }
 }

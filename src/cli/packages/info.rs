@@ -488,22 +488,28 @@ async fn info_direct_async(
     let pm = get_package_manager()?;
     if pm.name() == "pacman" {
         #[cfg(feature = "arch")]
-        {
-            let pkg = package.to_owned();
-            if let Some(info) = tokio::task::spawn_blocking(move || {
-                crate::package_managers::get_sync_pkg_info(&pkg)
-            })
-            .await
-            .context("Official package lookup task failed")?
-            .with_context(|| format!("Failed to look up {package} in official repositories"))?
-            {
-                crate::package_managers::display_pkg_info(&info);
-                crate::core::usage::track_info();
-                return Ok(true);
-            }
-        }
+        return info_direct_pacman_with(package, crate::package_managers::get_sync_pkg_info).await;
     }
 
+    Ok(false)
+}
+
+#[cfg(feature = "arch")]
+async fn info_direct_pacman_with<F>(package: &str, lookup: F) -> Result<bool>
+where
+    F: FnOnce(&str) -> Result<Option<crate::package_managers::types::PackageInfo>> + Send + 'static,
+{
+    let pkg = package.to_owned();
+    let lookup_err = format!("Failed to look up {package} in official repositories");
+    if let Some(info) = tokio::task::spawn_blocking(move || lookup(&pkg))
+        .await
+        .context("Official package lookup task failed")?
+        .context(lookup_err)?
+    {
+        crate::package_managers::display_pkg_info(&info);
+        crate::core::usage::track_info();
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -1007,5 +1013,98 @@ mod tests {
                 .expect_err("invalid package names must fail before lookup");
             assert!(error.to_string().contains("Invalid package name"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn display_detailed_info_queries_installation_state_and_renders() -> anyhow::Result<()> {
+        let data_dir = tempfile::tempdir()?;
+        let info = DetailedPackageInfo {
+            name: "git".into(),
+            version: "2.43.0".into(),
+            description: "Version control".into(),
+            url: "https://git-scm.com".into(),
+            size: 1024,
+            download_size: 512,
+            repo: "extra".into(),
+            depends: vec!["curl".into()],
+            licenses: vec!["GPL2".into()],
+            source: WirePackageSource::Official,
+        };
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
+                ("OMG_DATA_DIR", Some(data_dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || super::display_detailed_info(&info, crate::package_managers::Backend::Arch),
+        )
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial_test::serial]
+    fn info_direct_pacman_covers_hit_miss_and_error() -> anyhow::Result<()> {
+        let (_dir, root, db) = super::super::test_support::create_alpm_fixture();
+        let data_dir = tempfile::tempdir()?;
+        let _restore = super::super::test_support::RestoreAlpm;
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root), Some(db));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let fixture_info = crate::package_managers::types::PackageInfo {
+            name: "demo".into(),
+            version: crate::package_managers::parse_version_or_zero("1.0-1"),
+            description: "Demo package".into(),
+            url: Some("https://example.invalid".into()),
+            size: 2048,
+            install_size: Some(2048),
+            download_size: Some(1024),
+            repo: "extra".into(),
+            depends: vec!["glibc".into()],
+            licenses: vec!["MIT".into()],
+            installed: false,
+        };
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", None),
+                ("OMG_TEST_DISTRO", None),
+                ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(data_dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || -> anyhow::Result<()> {
+                runtime.block_on(async {
+                    let found_absent = super::info_direct_async(
+                        "absent-info-fixture",
+                        crate::package_managers::Backend::Arch,
+                    )
+                    .await?;
+                    assert!(!found_absent);
+
+                    let found_hit =
+                        super::info_direct_pacman_with("demo", |_| Ok(Some(fixture_info))).await?;
+                    assert!(found_hit);
+
+                    let lookup_err = super::info_direct_pacman_with("demo", |_| {
+                        Err(anyhow::anyhow!("db read error"))
+                    })
+                    .await
+                    .expect_err("lookup failure must propagate with context");
+                    assert!(
+                        lookup_err
+                            .to_string()
+                            .contains("Failed to look up demo in official repositories")
+                    );
+                    Ok(())
+                })
+            },
+        )
     }
 }

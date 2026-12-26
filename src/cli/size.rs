@@ -32,6 +32,11 @@ fn validate_analysis_backend(
 }
 
 /// Show disk usage analysis
+pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
+    let backend = resolve_analysis_backend("Package size analysis")?;
+    run_for_backend(backend, tree, limit).await
+}
+
 #[allow(
     clippy::needless_return,
     reason = "additive backend feature branches return before compiled fallbacks"
@@ -43,8 +48,11 @@ fn validate_analysis_backend(
         reason = "Shared async entry point for the Fedora backend"
     )
 )]
-pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
-    let backend = resolve_analysis_backend("Package size analysis")?;
+async fn run_for_backend(
+    backend: crate::package_managers::Backend,
+    tree: Option<&str>,
+    limit: usize,
+) -> Result<()> {
     #[cfg(feature = "fedora")]
     if backend == crate::package_managers::Backend::Fedora {
         crate::cli::tea::run_report(show_sizes_fedora(tree, limit).await?)?;
@@ -588,5 +596,16 @@ mod tests {
         assert_eq!(format_size(-2048), "-2 KB");
         assert_eq!(format_size(1_572_864), "1.5 MB");
         assert!(format_size(i64::MIN).starts_with('-'));
+    }
+
+    #[tokio::test]
+    async fn run_for_backend_rejects_uncompiled_backend() {
+        let error = run_for_backend(crate::package_managers::Backend::Mock, None, 20)
+            .await
+            .expect_err("mock backend must fail in run_for_backend");
+        assert_eq!(
+            error.to_string(),
+            "Size analysis requires a supported package backend"
+        );
     }
 }

@@ -122,18 +122,7 @@ pub async fn create(message: Option<String>) -> Result<()> {
         let id = generate_snapshot_id();
         let dir = snapshots_dir();
         let snapshot_path = dir.join(format!("{id}.json"));
-        match fs::symlink_metadata(&snapshot_path) {
-            Ok(_) => anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "Failed to inspect snapshot path: {}",
-                        snapshot_path.display()
-                    )
-                });
-            }
-        }
+        ensure_snapshot_path_absent(&id, &snapshot_path)?;
 
         let snapshot = Snapshot {
             id: id.clone(),
@@ -295,6 +284,19 @@ pub fn list() -> Result<()> {
     println!("  {} snapshots total", index.snapshots.len());
 
     Ok(())
+}
+
+fn ensure_snapshot_path_absent(id: &str, snapshot_path: &Path) -> Result<()> {
+    match fs::symlink_metadata(snapshot_path) {
+        Ok(_) => anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Failed to inspect snapshot path: {}",
+                snapshot_path.display()
+            )
+        }),
+    }
 }
 
 fn validate_snapshot_id(id: &str) -> Result<()> {
@@ -480,25 +482,15 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
             to_remove.len()
         );
 
-        if console::user_attended() {
-            let confirm = tokio::task::spawn_blocking(|| {
-                dialoguer::Confirm::new()
-                    .with_prompt("Do you want to apply all snapshot changes?")
-                    .default(false)
-                    .interact()
-            })
-            .await
-            .context("Confirmation prompt task failed")??;
-
-            if !confirm {
-                println!("  {} Snapshot restore cancelled", style::info("ℹ"));
-                return Ok(());
-            }
-        } else {
-            anyhow::bail!(
-                "This command requires an interactive terminal or the --yes flag.\n\
-                 For automation, use: omg snapshot restore {id} --yes"
-            );
+        let msg = "Do you want to apply all snapshot changes?";
+        let ask = move || {
+            dialoguer::Confirm::new()
+                .with_prompt(msg)
+                .default(false)
+                .interact()
+        };
+        if !confirm_snapshot_restore(id, console::user_attended(), ask).await? {
+            return Ok(());
         }
     }
 
@@ -576,6 +568,28 @@ pub fn delete(id: &str) -> Result<()> {
     );
 
     Ok(())
+}
+
+async fn confirm_snapshot_restore(
+    id: &str,
+    attended: bool,
+    prompt: impl FnOnce() -> dialoguer::Result<bool> + Send + 'static,
+) -> Result<bool> {
+    if attended {
+        let confirm = tokio::task::spawn_blocking(prompt)
+            .await
+            .context("Confirmation prompt task failed")??;
+        if !confirm {
+            println!("  {} Snapshot restore cancelled", style::info("ℹ"));
+            return Ok(false);
+        }
+        Ok(true)
+    } else {
+        anyhow::bail!(
+            "This command requires an interactive terminal or the --yes flag.\n\
+             For automation, use: omg snapshot restore {id} --yes"
+        );
+    }
 }
 
 fn generate_snapshot_id() -> String {
@@ -688,6 +702,27 @@ mod tests {
         let loaded = load_snapshot_file("snap-ok", &valid).expect("valid snapshot");
         assert_eq!(loaded.id, "snap-ok");
 
+        let inspect_err = load_snapshot_file("snap-bad", &valid.join("snap-bad.json"))
+            .expect_err("path under regular file must fail inspection");
+        assert!(
+            inspect_err
+                .to_string()
+                .contains("Failed to inspect snapshot file")
+        );
+
+        ensure_snapshot_path_absent("snap-new", &missing).expect("missing path is absent");
+        let exists_err = ensure_snapshot_path_absent("snap-ok", &valid)
+            .expect_err("existing path must be refused");
+        assert!(exists_err.to_string().contains("already exists"));
+        let absent_inspect_err =
+            ensure_snapshot_path_absent("snap-bad", &valid.join("snap-bad.json"))
+                .expect_err("path under regular file must fail inspection");
+        assert!(
+            absent_inspect_err
+                .to_string()
+                .contains("Failed to inspect snapshot path")
+        );
+
         #[cfg(unix)]
         {
             let broken_link = dir.path().join("snap-link.json");
@@ -700,5 +735,23 @@ mod tests {
                 "expected symlink refusal, got: {link_err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn confirm_snapshot_restore_covers_attended_and_unattended_branches() {
+        assert!(
+            confirm_snapshot_restore("snap-1", true, || Ok(true))
+                .await
+                .expect("accepted restore")
+        );
+        assert!(
+            !confirm_snapshot_restore("snap-1", true, || Ok(false))
+                .await
+                .expect("cancelled restore")
+        );
+        let err = confirm_snapshot_restore("snap-1", false, || Ok(true))
+            .await
+            .expect_err("unattended restore without --yes must fail");
+        assert!(err.to_string().contains("--yes"));
     }
 }

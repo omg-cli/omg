@@ -1273,4 +1273,67 @@ pub(crate) mod tests {
             assert!(deferred_snapshot_for_test().is_empty());
         });
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn print_helpers_cover_colored_and_truncated_summary_branches() {
+        let packages: Vec<String> = (0..12).map(|i| format!("pkg-{i}")).collect();
+        let updates: Vec<crate::package_managers::types::UpdateInfo> = (0..17)
+            .map(|i| crate::package_managers::types::UpdateInfo {
+                name: format!("pkg-{i}"),
+                architecture: None,
+                old_version: "1.0-1".to_string(),
+                new_version: "2.0-1".to_string(),
+                repo: if i == 0 {
+                    "aur".to_string()
+                } else {
+                    "extra".to_string()
+                },
+            })
+            .collect();
+
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", Some("1")),
+                ("CLICOLOR_FORCE", None),
+                ("OMG_COLORS", None),
+            ],
+            || {
+                configure_output(0, false);
+                let guard = quiesce_terminal();
+                print_success_with_packages("Installed", &packages);
+                print_update_summary(&updates);
+                let deferred = deferred_snapshot_for_test();
+                assert_eq!(deferred.len(), 2);
+                assert!(deferred[0].1.contains("2 more packages"));
+                assert!(deferred[1].1.contains("and 2 more"));
+                drop(guard);
+            },
+        );
+
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", None),
+                ("CLICOLOR_FORCE", Some("1")),
+                ("OMG_COLORS", Some("always")),
+            ],
+            || {
+                configure_output(0, false);
+                let guard = quiesce_terminal();
+                print_section("Colored Section");
+                print_success_with_packages("Installed", &packages);
+                print_update_summary(&updates);
+                print_up_to_date();
+                print_aur_build_phase("Building", "yay");
+                let deferred = deferred_snapshot_for_test();
+                assert_eq!(deferred.len(), 5);
+                assert!(console::strip_ansi_codes(&deferred[0].1).contains("Colored Section"));
+                assert!(console::strip_ansi_codes(&deferred[1].1).contains("2 more packages"));
+                assert!(console::strip_ansi_codes(&deferred[2].1).contains("and 2 more"));
+                assert!(console::strip_ansi_codes(&deferred[3].1).contains("System is up to date"));
+                assert!(console::strip_ansi_codes(&deferred[4].1).contains("Building yay"));
+                drop(guard);
+            },
+        );
+    }
 }

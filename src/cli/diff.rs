@@ -284,4 +284,38 @@ mod tests {
         let hint = target_lockfile_hint("evil\x1b[31m.lock");
         assert!(!hint.contains('\x1b'));
     }
+
+    #[tokio::test]
+    async fn run_reports_added_and_removed_packages_from_lockfiles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let from_path = dir.path().join("from.lock");
+        let to_path = dir.path().join("to.lock");
+
+        let mut from = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: BTreeMap::from([("node".to_string(), "20.0.0".to_string())]),
+            packages: (0..11).map(|i| format!("old-pkg-{i}")).collect(),
+            timestamp: 1,
+            hash: String::new(),
+        };
+        from.hash = from.calculate_hash();
+        from.save(from_path.to_str().expect("utf8 path"))?;
+
+        let mut to = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: BTreeMap::from([("node".to_string(), "22.0.0".to_string())]),
+            packages: (0..11).map(|i| format!("new-pkg-{i}")).collect(),
+            timestamp: 2,
+            hash: String::new(),
+        };
+        to.hash = to.calculate_hash();
+        to.save(to_path.to_str().expect("utf8 path"))?;
+
+        run(
+            Some(from_path.to_str().expect("utf8 path")),
+            to_path.to_str().expect("utf8 path"),
+        )
+        .await?;
+        Ok(())
+    }
 }

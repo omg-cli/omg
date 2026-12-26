@@ -1527,6 +1527,18 @@ fn format_aur_rollback_failure(official_restored: usize, aur_failed: usize) -> S
     }
 }
 
+fn prompt_rollback_selection(entries: &[crate::core::history::Transaction]) -> Result<usize> {
+    ui::print_header("OMG", "Rollback Transaction");
+    ui::print_spacer();
+
+    let options = rollback_options(entries);
+    Select::with_theme(&ui::prompt_theme())
+        .items(&options)
+        .default(0)
+        .interact()
+        .map_err(anyhow::Error::from)
+}
+
 #[allow(
     clippy::unused_async,
     reason = "feature-gated implementations await while fallback builds do not"
@@ -1557,17 +1569,14 @@ async fn rollback_with_aur_rebuild(
     let entries = history_mgr.load()?;
     let attended = console::user_attended();
 
-    let target = select_rollback_target_with(&entries, id.as_deref(), attended, yes, |entries| {
-        ui::print_header("OMG", "Rollback Transaction");
-        ui::print_spacer();
-
-        let options = rollback_options(entries);
-
-        Ok(Select::with_theme(&ui::prompt_theme())
-            .items(&options)
-            .default(0)
-            .interact()?)
-    })?;
+    let target_res = select_rollback_target_with(
+        &entries,
+        id.as_deref(),
+        attended,
+        yes,
+        prompt_rollback_selection,
+    );
+    let target = target_res?;
 
     println!(
         "\n{} Rolling back to state from {} [{}]",
@@ -2700,41 +2709,49 @@ mod tests {
         latest.id = "bbbb2222".to_string();
         let entries = [older, latest];
 
-        let consent_err = select_rollback_target_with(&entries, None, false, false, |_| {
-            panic!("non-interactive rollback must not open an interactive selector")
-        })
-        .expect_err("unattended rollback without --yes must fail before prompting");
+        let select_index = std::cell::Cell::new(0usize);
+        let prompted = std::cell::Cell::new(0usize);
+        let prompt_fn = |_: &[crate::core::history::Transaction]| -> Result<usize> {
+            prompted.set(prompted.get() + 1);
+            Ok(select_index.get())
+        };
+
+        let consent_err = select_rollback_target_with(&entries, None, false, false, prompt_fn)
+            .expect_err("unattended rollback without --yes must fail before prompting");
         assert!(consent_err.to_string().contains("requires --yes"));
+        assert_eq!(prompted.get(), 0);
 
-        let chosen = select_rollback_target_with(&entries, None, false, true, |_| {
-            panic!("--yes rollback must not open an interactive selector")
-        })?;
+        let chosen = select_rollback_target_with(&entries, None, false, true, prompt_fn)?;
         assert_eq!(chosen.id, "bbbb2222");
+        assert_eq!(prompted.get(), 0);
 
-        let chosen_attended_yes = select_rollback_target_with(&entries, None, true, true, |_| {
-            panic!("attended --yes rollback must select most recent without prompting")
-        })?;
+        let chosen_attended_yes =
+            select_rollback_target_with(&entries, None, true, true, prompt_fn)?;
         assert_eq!(chosen_attended_yes.id, "bbbb2222");
+        assert_eq!(prompted.get(), 0);
 
+        select_index.set(1);
         let chosen_interactive =
-            select_rollback_target_with(&entries, None, true, false, |_| Ok(1))?;
+            select_rollback_target_with(&entries, None, true, false, prompt_fn)?;
         assert_eq!(chosen_interactive.id, "aaaa1111");
+        assert_eq!(prompted.get(), 1);
 
-        let invalid_selection = select_rollback_target_with(&entries, None, true, false, |_| Ok(5))
+        select_index.set(5);
+        let invalid_selection = select_rollback_target_with(&entries, None, true, false, prompt_fn)
             .expect_err("out-of-range selection must fail");
         assert!(invalid_selection.to_string().contains("Invalid selection"));
+        assert_eq!(prompted.get(), 2);
 
         let chosen_by_id =
-            select_rollback_target_with(&entries, Some("aaaa"), false, false, |_| {
-                panic!("explicit transaction ID must not open an interactive selector")
-            })?;
+            select_rollback_target_with(&entries, Some("aaaa"), false, false, prompt_fn)?;
         assert_eq!(chosen_by_id.id, "aaaa1111");
+        assert_eq!(prompted.get(), 2);
 
-        let empty_err = select_rollback_target_with(&[], None, false, true, |_| Ok(0))
+        let empty_err = select_rollback_target_with(&[], None, false, true, prompt_fn)
             .expect_err("empty history must fail");
         assert!(empty_err.to_string().contains("No history entries"));
 
-        let empty_interactive_err = select_rollback_target_with(&[], None, true, false, |_| Ok(0))
+        let empty_interactive_err = select_rollback_target_with(&[], None, true, false, prompt_fn)
             .expect_err("empty interactive history must fail");
         assert!(
             empty_interactive_err
@@ -2742,6 +2759,19 @@ mod tests {
                 .contains("No history entries")
         );
 
+        assert!(prompt_rollback_selection(&[]).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn complete_fallback_covers_env_and_tool_subcommands() -> Result<()> {
+        let engine = crate::core::completion::CompletionEngine::new();
+        let env_results = complete_fallback(&engine, "", "other", false, true)?;
+        assert!(!env_results.is_empty());
+
+        let tool_results = complete_fallback(&engine, "", "other", true, false)?;
+        assert!(!tool_results.is_empty());
         Ok(())
     }
 

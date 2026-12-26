@@ -197,9 +197,7 @@ impl RuntimeDispatch {
                     mgr.install(version).await?;
                 }
             }
-            Self::Php(mgr) if !restoring => {
-                mgr.install(version).await?;
-            }
+            Self::Php(mgr) if !restoring => return mgr.install(version).await,
             other => dispatch_managed_runtime!(other, mgr => install_or_use(mgr, version).await?),
         }
         Ok(())
@@ -213,20 +211,6 @@ impl RuntimeDispatch {
     }
 
     async fn print_available(&self, canonical: &str) -> Result<()> {
-        async fn print_rows<T>(
-            heading: &str,
-            fetch: impl std::future::Future<Output = Result<Vec<T>>>,
-            mut format_row: impl FnMut(&T) -> (&str, Option<String>),
-        ) -> Result<()> {
-            println!("{} {heading}:", style::informative("→"));
-            let items = fetch.await?;
-            for item in items.iter().take(20) {
-                let (label, meta) = format_row(item);
-                ui::print_list_item(label, meta.as_deref());
-            }
-            Ok(())
-        }
-
         let pre_label = |pre: bool| Some(if pre { " (pre-release)" } else { "" }.to_string());
 
         match self {
@@ -346,6 +330,47 @@ impl RuntimeDispatch {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AVAILABLE_VERSIONS: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_test_available<T: 'static>() -> Option<Vec<T>> {
+    TEST_AVAILABLE_VERSIONS.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .and_then(|boxed| boxed.downcast::<Vec<T>>().ok())
+            .map(|boxed| *boxed)
+    })
+}
+
+async fn print_rows<T: 'static>(
+    heading: &str,
+    fetch: impl std::future::Future<Output = Result<Vec<T>>>,
+    mut format_row: impl FnMut(&T) -> (&str, Option<String>),
+) -> Result<()> {
+    println!("{} {heading}:", style::informative("→"));
+    let items = {
+        #[cfg(test)]
+        if let Some(mock) = take_test_available::<T>() {
+            mock
+        } else {
+            fetch.await?
+        }
+        #[cfg(not(test))]
+        {
+            fetch.await?
+        }
+    };
+    for item in items.iter().take(20) {
+        let (label, meta) = format_row(item);
+        ui::print_list_item(label, meta.as_deref());
+    }
+    Ok(())
 }
 
 /// Use an already-installed version, or install it first if missing.
@@ -1031,5 +1056,183 @@ mod tests {
         let err = super::list_versions_sync(Some("cobol"), false)
             .expect_err("unsupported runtime must fail");
         assert!(err.to_string().contains("Unsupported runtime 'cobol'"));
+    }
+
+    struct AvailableTestGuard;
+
+    impl AvailableTestGuard {
+        fn with<T: 'static>(items: Vec<T>) -> Self {
+            super::TEST_AVAILABLE_VERSIONS.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(items));
+            });
+            Self
+        }
+    }
+
+    impl Drop for AvailableTestGuard {
+        fn drop(&mut self) {
+            super::TEST_AVAILABLE_VERSIONS.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn php_select_non_restoring_dispatches_to_install_offline() {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(data_dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                (
+                    "OMG_PHP_DISTRO",
+                    Some(std::ffi::OsStr::new("invalid-test-distro")),
+                ),
+            ],
+            || {
+                let dispatch = super::RuntimeDispatch::from_canonical("php").expect("php dispatch");
+                let err = rt
+                    .block_on(dispatch.select("8.99", false))
+                    .expect_err("invalid php distro must fail offline");
+                assert!(!err.to_string().is_empty());
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn print_available_covers_all_runtime_variants_offline() {
+        use crate::runtimes::common::ReleaseVersion;
+
+        super::print_rows(
+            "Direct test rows",
+            async { Ok(vec!["1.0.0".to_string()]) },
+            |v| (v.as_str(), None),
+        )
+        .await
+        .expect("direct print_rows");
+
+        let node_versions: Vec<crate::runtimes::node::NodeVersion> = serde_json::from_str(
+            r#"[{"version":"v20.10.0","lts":"Iron"},{"version":"v21.0.0","lts":false}]"#,
+        )
+        .expect("node versions");
+        {
+            let _guard = AvailableTestGuard::with(node_versions);
+            super::RuntimeDispatch::from_canonical("node")
+                .expect("node")
+                .print_available("node")
+                .await
+                .expect("node available");
+        }
+
+        let release_versions = || {
+            vec![
+                ReleaseVersion {
+                    version: "1.0.0".to_string(),
+                    prerelease: false,
+                },
+                ReleaseVersion {
+                    version: "1.1.0-rc1".to_string(),
+                    prerelease: true,
+                },
+            ]
+        };
+
+        for runtime in ["python", "bun", "deno", "dotnet", "swift", "php", "ripgrep"] {
+            let _guard = AvailableTestGuard::with(release_versions());
+            super::RuntimeDispatch::from_canonical(runtime)
+                .expect(runtime)
+                .print_available(runtime)
+                .await
+                .expect(runtime);
+        }
+
+        {
+            let _guard = AvailableTestGuard::with(vec![crate::runtimes::rust::RustVersion {
+                version: "1.80.0".to_string(),
+                channel: "stable".to_string(),
+            }]);
+            super::RuntimeDispatch::from_canonical("rust")
+                .expect("rust")
+                .print_available("rust")
+                .await
+                .expect("rust available");
+        }
+
+        let go_versions: Vec<crate::runtimes::go::GoVersion> = serde_json::from_str(
+            r#"[{"version":"go1.22.0","stable":true},{"version":"go1.23rc1","stable":false}]"#,
+        )
+        .expect("go versions");
+        {
+            let _guard = AvailableTestGuard::with(go_versions);
+            super::RuntimeDispatch::from_canonical("go")
+                .expect("go")
+                .print_available("go")
+                .await
+                .expect("go available");
+        }
+
+        {
+            let _guard = AvailableTestGuard::with(vec![crate::runtimes::ruby::RubyVersion {
+                version: "3.3.0".to_string(),
+            }]);
+            super::RuntimeDispatch::from_canonical("ruby")
+                .expect("ruby")
+                .print_available("ruby")
+                .await
+                .expect("ruby available");
+        }
+
+        {
+            let _guard = AvailableTestGuard::with(vec![
+                crate::runtimes::java::JavaVersion {
+                    version: "21".to_string(),
+                    lts: true,
+                },
+                crate::runtimes::java::JavaVersion {
+                    version: "22".to_string(),
+                    lts: false,
+                },
+            ]);
+            super::RuntimeDispatch::from_canonical("java")
+                .expect("java")
+                .print_available("java")
+                .await
+                .expect("java available");
+        }
+
+        let pi_err = super::RuntimeDispatch::from_canonical("pi")
+            .expect("pi")
+            .print_available("pi")
+            .await
+            .expect_err("pi remote listing unsupported");
+        assert!(pi_err.to_string().contains("not yet supported"));
+
+        {
+            let _guard = AvailableTestGuard::with(vec![crate::runtimes::zig::ZigVersion {
+                version: "0.13.0".to_string(),
+            }]);
+            super::RuntimeDispatch::from_canonical("zig")
+                .expect("zig")
+                .print_available("zig")
+                .await
+                .expect("zig available");
+        }
+
+        {
+            let _guard = AvailableTestGuard::with(vec![crate::runtimes::erlang::OtpVersion {
+                version: "27.0".to_string(),
+                checksum: "0".repeat(64),
+            }]);
+            super::RuntimeDispatch::from_canonical("erlang")
+                .expect("erlang")
+                .print_available("erlang")
+                .await
+                .expect("erlang available");
+        }
     }
 }

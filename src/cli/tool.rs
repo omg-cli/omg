@@ -1212,41 +1212,50 @@ pub async fn install(name: &str) -> Result<()> {
              Example: omg install {name}  # for system installation"
         );
     }
+    enum InteractiveSource {
+        Pacman,
+        Cargo,
+        Npm,
+        Pip,
+        Go,
+    }
     let choices = [
-        ("Pacman (System)", ToolManager::Pacman),
-        ("Cargo (Isolated)", ToolManager::Cargo),
-        ("NPM (Isolated)", ToolManager::Npm),
-        ("Pip (Isolated)", ToolManager::Pip),
-        ("Go (Isolated)", ToolManager::Go),
+        ("Pacman (System)", InteractiveSource::Pacman),
+        ("Cargo (Isolated)", InteractiveSource::Cargo),
+        ("NPM (Isolated)", InteractiveSource::Npm),
+        ("Pip (Isolated)", InteractiveSource::Pip),
+        ("Go (Isolated)", InteractiveSource::Go),
     ];
     let prompt_name = name.to_owned();
+    let labels = choices.each_ref().map(|(label, _)| *label);
     let selection = tokio::task::spawn_blocking(move || -> Result<usize> {
         let index = Select::with_theme(&ColorfulTheme::default())
             .with_prompt(format!("Tool '{prompt_name}' not in registry. Source?"))
             .default(0)
-            .items(choices.map(|(label, _)| label))
+            .items(labels)
             .interact()?;
         Ok(index)
     })
     .await
     .context("Interactive source selection task failed")??;
 
-    match choices[selection].1 {
-        ToolManager::Pacman => {
+    match &choices[selection].1 {
+        InteractiveSource::Pacman => {
             crate::cli::packages::install(&[name.to_string()], false, false, false).await
         }
-        ToolManager::Cargo => install_managed("cargo", name, name, &tools_dir, &bin_dir).await,
-        ToolManager::Npm => {
+        InteractiveSource::Cargo => {
+            install_managed("cargo", name, name, &tools_dir, &bin_dir).await
+        }
+        InteractiveSource::Npm => {
             let spec = crate::core::security::npm::NpmSpec::parse(name)?;
             let install_name = spec.name.replace('/', "__");
             install_managed("npm", name, &install_name, &tools_dir, &bin_dir).await
         }
-        ToolManager::Pip => install_managed("pip", name, name, &tools_dir, &bin_dir).await,
-        ToolManager::Go => {
+        InteractiveSource::Pip => install_managed("pip", name, name, &tools_dir, &bin_dir).await,
+        InteractiveSource::Go => {
             let install_name = go_storage_key(name)?;
             install_managed("go", name, &install_name, &tools_dir, &bin_dir).await
         }
-        ToolManager::Gem => unreachable!("Gem is selected via gem: prefix"),
     }
 }
 
@@ -1290,12 +1299,12 @@ async fn install_managed_with_advisories(
     runtime_security: crate::runtimes::security::RuntimeSecurity,
 ) -> Result<()> {
     crate::core::security::validate_package_name(install_name)?;
-    validate_managed_package(manager, pkg)?;
     let parsed_manager = ToolManager::parse(manager).ok_or_else(|| {
         anyhow::anyhow!(
             "Unknown package manager '{manager}'. Supported: npm, cargo, pip, go, gem, pacman"
         )
     })?;
+    validate_managed_package(manager, pkg)?;
     if parsed_manager == ToolManager::Pacman {
         // Pacman installs globally, breaks isolation pattern but is preferred for OS tools.
         // Delegate before acquiring MANAGED_INSTALL_PERMITS or inspecting managed storage.
@@ -1457,8 +1466,7 @@ fn install_managed_blocking(
                 let install = match manager {
                     ToolManager::Cargo => crate::runtimes::cargo_tool::install_reviewed,
                     ToolManager::Go => crate::runtimes::go_tool::install_reviewed,
-                    ToolManager::Pip => crate::runtimes::pip_tool::install_reviewed,
-                    _ => unreachable!(),
+                    _ => crate::runtimes::pip_tool::install_reviewed,
                 };
                 StagedAdmission::Reviewed(install(
                     pkg,
@@ -1668,12 +1676,6 @@ fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
 }
 
 fn symlink_points_into_install(dest: &Path, install_dir: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(dest) else {
-        return false;
-    };
-    if !metadata.is_symlink() {
-        return false;
-    }
     let Ok(target) = fs::read_link(dest) else {
         return false;
     };
@@ -1746,9 +1748,10 @@ fn link_binaries(install_dir: &Path, bin_dir: &Path, skip_venv_base_tools: bool)
         if !binary.is_executable {
             continue;
         }
-        let Some(filename) = binary.path.file_name() else {
-            continue;
-        };
+        let filename = binary
+            .path
+            .file_name()
+            .context("Tool binary has no filename")?;
 
         let dest = bin_dir.join(filename);
         let safe_filename = style::sanitize_terminal_text(&filename.to_string_lossy());
@@ -4276,10 +4279,8 @@ esac
         let bin_dir = {
             let link_bin = dir.path().join("bin-link");
             symlink(&real_bin, &link_bin)?;
-            symlink(
-                "../tools/go/github.com__example__tool/bin/example-tool",
-                real_bin.join("example-tool"),
-            )?;
+            let rel_target = "../tools/go/github.com__example__tool/bin/example-tool";
+            symlink(rel_target, real_bin.join("example-tool"))?;
             link_bin
         };
         #[cfg(not(unix))]
@@ -4386,6 +4387,142 @@ esac
         assert!(
             err.to_string()
                 .contains("automatic upgrade is not supported")
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_helpers_cover_registry_legacy_paths_and_edge_errors() {
+        let entry = reg("demo", ToolManager::Cargo, "demo-pkg", "Demo", "dev");
+        assert_eq!(entry.name, "demo");
+        assert_eq!(entry.manager, ToolManager::Cargo);
+        assert_eq!(entry.package, "demo-pkg");
+        assert_eq!(entry.description, "Demo");
+        assert_eq!(entry.category, "dev");
+
+        assert_eq!(
+            normalize_lexical_path(Path::new("/a/./b/../c")),
+            Path::new("/a/c")
+        );
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&tools_dir).expect("tools dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        assert!(!symlink_points_into_install(
+            &bin_dir.join("missing-link"),
+            &tools_dir
+        ));
+
+        let blocker = dir.path().join("regular-file");
+        fs::write(&blocker, b"not-a-dir").expect("blocker");
+        let err = has_previous_install_dir(&blocker.join("child"))
+            .expect_err("path under regular file must fail inspection");
+        assert!(
+            err.to_string()
+                .contains("Failed to inspect existing tool path")
+        );
+
+        #[cfg(unix)]
+        {
+            let hash_install = dir.path().join("hash-install");
+            let sub = hash_install.join("subdir");
+            fs::create_dir_all(hash_install.join("bin")).expect("hash bin");
+            fs::create_dir_all(&sub).expect("subdir");
+            symlink(&sub, hash_install.join("bin/dir-link")).expect("dir symlink");
+            let err = tool_binary_hashes(&hash_install)
+                .expect_err("symlinked directory inside bin must fail hashing");
+            assert!(
+                err.to_string()
+                    .contains("Cannot hash uncontained tool binary")
+            );
+        }
+
+        let advisories: std::sync::Arc<
+            dyn crate::core::security::vulnerability::VulnerabilitySource,
+        > = std::sync::Arc::new(crate::core::security::vulnerability::VulnerabilityScanner::new());
+        let err = install_managed_blocking(
+            ToolManager::Pacman,
+            "rg",
+            "rg",
+            &tools_dir,
+            &bin_dir,
+            &advisories,
+            &crate::runtimes::security::RuntimeSecurity::default(),
+        )
+        .expect_err("pacman must not use managed staging");
+        assert!(
+            err.to_string()
+                .contains("Pacman installs bypass managed staging")
+        );
+
+        let err = install_managed("pacman", "foo.pkg.tar.zst", "foo", &tools_dir, &bin_dir)
+            .await
+            .expect_err("pacman local archive without consent must fail");
+        assert!(!err.to_string().is_empty());
+
+        let tx_install = tools_dir.join("cargo/fresh-missing");
+        let tx_staging = tools_dir.join("cargo/.fresh-missing.staging-1");
+        fs::create_dir_all(tools_dir.join("cargo")).expect("cargo dir");
+        let tx = InstallTransaction {
+            tools_dir: &tools_dir,
+            manager: ToolManager::Cargo,
+            install_name: "fresh-missing",
+            install_dir: &tx_install,
+            staging_dir: &tx_staging,
+            bin_dir: &bin_dir,
+        };
+        let pb = indicatif::ProgressBar::hidden();
+        let mut guard = StagingDirGuard::new(tx_staging.clone());
+        let err = promote_and_activate_managed_tool(&tx, &mut guard, &pb, || Ok(()))
+            .expect_err("missing staging dir must fail promotion");
+        assert!(err.to_string().contains("Failed to promote staged install"));
+
+        let legacy_diesel = tools_dir.join("cargo/diesel_cli");
+        fs::create_dir_all(legacy_diesel.join("bin")).expect("legacy diesel");
+        remove_in("diesel", &tools_dir, &bin_dir)
+            .await
+            .expect("legacy registry path must be removed");
+        assert!(!legacy_diesel.exists());
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn install_registry_entry_and_pacman_remove_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path();
+        let tools_dir = data_dir.join("tools");
+        let bin_dir = data_dir.join("bin");
+        fs::create_dir_all(tools_dir.join("cargo")).expect("cargo dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::write(tools_dir.join("cargo/diesel"), b"blocking").expect("blocking file");
+
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(data_dir.as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                runtime.block_on(async {
+                    let err = install("diesel")
+                        .await
+                        .expect_err("registry cargo install blocked by non-directory");
+                    assert!(err.to_string().contains("non-directory tool path"));
+
+                    if !console::user_attended() {
+                        let err = remove_in("rg", &tools_dir, &bin_dir)
+                            .await
+                            .expect_err("non-interactive pacman removal must require --yes");
+                        assert!(err.to_string().contains("--yes"), "{err:#}");
+                    }
+                });
+            },
         );
     }
 }

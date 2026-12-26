@@ -189,22 +189,8 @@ fn read_bounded_regular_file(path: &Path, remaining_total: &mut u64) -> Result<O
     let fd_metadata = file
         .metadata()
         .with_context(|| format!("Failed to inspect opened {}", path.display()))?;
-    anyhow::ensure!(
-        fd_metadata.file_type().is_file(),
-        "Privacy export source is not a regular file: {}",
-        path.display()
-    );
-    anyhow::ensure!(
-        fd_metadata.len() <= MAX_PRIVACY_EXPORT_FILE_BYTES,
-        "Privacy export source exceeds the {} byte limit: {}",
-        MAX_PRIVACY_EXPORT_FILE_BYTES,
-        path.display()
-    );
-    anyhow::ensure!(
-        fd_metadata.len() <= *remaining_total,
-        "Privacy export exceeds the aggregate size limit while reading {}",
-        path.display()
-    );
+    let fd_is_file = fd_metadata.file_type().is_file();
+    validate_export_file_bounds(path, fd_is_file, fd_metadata.len(), *remaining_total)?;
 
     let read_limit = MAX_PRIVACY_EXPORT_FILE_BYTES.min(*remaining_total);
     let mut bytes = Vec::new();
@@ -212,19 +198,34 @@ fn read_bounded_regular_file(path: &Path, remaining_total: &mut u64) -> Result<O
         .read_to_end(&mut bytes)
         .with_context(|| format!("Failed to read {}", path.display()))?;
     let read_len = bytes.len() as u64;
+    validate_export_file_bounds(path, true, read_len, *remaining_total)?;
+    *remaining_total -= read_len;
+    Ok(Some(bytes))
+}
+
+fn validate_export_file_bounds(
+    path: &Path,
+    is_file: bool,
+    len: u64,
+    remaining_total: u64,
+) -> Result<()> {
     anyhow::ensure!(
-        read_len <= MAX_PRIVACY_EXPORT_FILE_BYTES,
+        is_file,
+        "Privacy export source is not a regular file: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        len <= MAX_PRIVACY_EXPORT_FILE_BYTES,
         "Privacy export source exceeds the {} byte limit: {}",
         MAX_PRIVACY_EXPORT_FILE_BYTES,
         path.display()
     );
     anyhow::ensure!(
-        read_len <= *remaining_total,
+        len <= remaining_total,
         "Privacy export exceeds the aggregate size limit while reading {}",
         path.display()
     );
-    *remaining_total -= read_len;
-    Ok(Some(bytes))
+    Ok(())
 }
 
 fn read_json_file(path: &Path, remaining_total: &mut u64) -> Result<Option<serde_json::Value>> {
@@ -413,6 +414,10 @@ mod tests {
             .expect("write license clock fixture");
         std::fs::write(data_dir.join("audit/audit.jsonl"), "audit-fixture\n")
             .expect("write audit fixture");
+        std::fs::write(data_dir.join("audit/audit.jsonl.1"), "rotated-audit\n")
+            .expect("write rotated audit fixture");
+        std::fs::write(data_dir.join("audit/ignored.txt"), "ignore-me\n")
+            .expect("write ignored audit fixture");
         std::fs::write(data_dir.join("sbom/z-last.json"), br#"{"name":"z"}"#)
             .expect("write final SBOM fixture");
         std::fs::write(data_dir.join("sbom/a-first.json"), br#"{"name":"a"}"#)
@@ -457,6 +462,8 @@ mod tests {
         }
         assert_eq!(files["history.json.archive.jsonl"], archive);
         assert_eq!(files["audit"]["audit.jsonl"], "audit-fixture\n");
+        assert_eq!(files["audit"]["audit.jsonl.1"], "rotated-audit\n");
+        assert!(files["audit"].get("ignored.txt").is_none());
         assert_eq!(files["license.json"]["tier"], "pro");
         assert_eq!(files["license.json"]["machine_id"], "bound-machine");
         assert!(files["license.json"].get("key").is_none());
@@ -577,6 +584,35 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn validate_export_file_bounds_rejects_non_file_oversized_and_budget_overflow() {
+        let path = Path::new("fixture.json");
+        validate_export_file_bounds(path, true, 16, 32).expect("within bounds");
+        assert!(
+            validate_export_file_bounds(path, false, 16, 32)
+                .expect_err("non-file must fail")
+                .to_string()
+                .contains("not a regular file")
+        );
+        assert!(
+            validate_export_file_bounds(
+                path,
+                true,
+                MAX_PRIVACY_EXPORT_FILE_BYTES + 1,
+                MAX_PRIVACY_EXPORT_FILE_BYTES + 10
+            )
+            .expect_err("oversized must fail")
+            .to_string()
+            .contains("byte limit")
+        );
+        assert!(
+            validate_export_file_bounds(path, true, 64, 32)
+                .expect_err("aggregate overflow must fail")
+                .to_string()
+                .contains("aggregate size limit")
+        );
     }
 
     #[test]

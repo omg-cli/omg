@@ -548,17 +548,27 @@ async fn execute_aur_update_wave(
                 failures: &failures,
                 skipped_outputs: build_summary.skipped_outputs(),
             },
-            |changes| {
-                history.finish_operation(
-                    crate::core::history::TransactionType::Update,
-                    changes,
-                    Ok(()),
-                )
-            },
+            record_partial_aur_history(history),
         )
     }
     .await;
     record_update_wave(history, aur_updates, operation_result, *installed_count)
+}
+
+fn record_partial_aur_history(
+    history: &crate::core::history::HistoryManager,
+) -> impl FnOnce(Vec<PackageChange>) -> Result<()> + '_ {
+    |changes| {
+        history.finish_operation(
+            crate::core::history::TransactionType::Update,
+            changes,
+            Ok(()),
+        )
+    }
+}
+
+fn noop_ready_ok() -> std::future::Ready<Result<()>> {
+    std::future::ready(Ok(()))
 }
 
 #[expect(
@@ -783,9 +793,12 @@ where
         let result = apply_official_updates(
             official_count,
             needs_deferred_sync,
-            crate::package_managers::arch::run_privileged_operation("update", &[], &[], || {
-                std::future::ready(Ok(()))
-            }),
+            crate::package_managers::arch::run_privileged_operation(
+                "update",
+                &[],
+                &[],
+                noop_ready_ok,
+            ),
             pm.update(),
         )
         .await;
@@ -1168,13 +1181,7 @@ mod tests {
                         hist_dir.path().join("history.json"),
                     )
                     .expect("history manager");
-                    let record_ok = |changes: Vec<PackageChange>| {
-                        history.finish_operation(
-                            crate::core::history::TransactionType::Update,
-                            changes,
-                            Ok(()),
-                        )
-                    };
+                    noop_ready_ok().await.expect("noop ready");
 
                     let mut aur_ok = history_changes(vec![update_info("paru", "AUR")]);
                     let installed_ok = aur_ok.clone();
@@ -1186,7 +1193,7 @@ mod tests {
                             failures: &[],
                             skipped_outputs: &[],
                         },
-                        record_ok,
+                        record_partial_aur_history(&history),
                     )
                     .expect("clean aur build wave");
 
@@ -1221,7 +1228,7 @@ mod tests {
                                 failures: &[("broken-aur", &build_err)],
                                 skipped_outputs: &skipped,
                             },
-                            record_ok,
+                            record_partial_aur_history(&history),
                         )
                         .is_err()
                     );
@@ -1234,7 +1241,7 @@ mod tests {
                                 failures: &[("broken-aur", &build_err)],
                                 skipped_outputs: &skipped,
                             },
-                            record_ok,
+                            record_partial_aur_history(&history),
                         )
                         .is_err()
                     );

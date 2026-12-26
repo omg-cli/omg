@@ -779,6 +779,9 @@ mod tests {
         let err = uninstall_from(&link).expect_err("symlinked hooks dir must be rejected");
         assert!(err.to_string().contains("symlinked or non-directory"));
         assert!(target.join("pre-commit").is_file());
+
+        uninstall_from(&target)?;
+        assert!(!target.join("pre-commit").exists());
         Ok(())
     }
 }

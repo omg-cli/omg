@@ -37,7 +37,7 @@ impl Drop for RawModeGuard {
 /// to column 0. macOS Terminal.app strictly follows this, causing menu options
 /// to scatter across the screen. This helper uses `\r\n` and clears each line
 /// before writing to ensure correct cross-platform rendering.
-fn write_menu_line(stdout: &mut io::Stdout, text: &str, highlighted: bool) -> Result<()> {
+fn write_menu_line(stdout: &mut impl io::Write, text: &str, highlighted: bool) -> Result<()> {
     execute!(
         stdout,
         cursor::MoveToColumn(0),
@@ -54,6 +54,32 @@ fn write_menu_line(stdout: &mut io::Stdout, text: &str, highlighted: bool) -> Re
 
 use crate::config::Settings;
 use crate::core::sysinfo::{BuildRecommendation, SystemInfo};
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INTERACTIVE_TERMINAL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_MENU_CHOICES: std::cell::RefCell<std::collections::VecDeque<usize>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[cfg(test)]
+fn take_test_menu_choice(option_count: usize) -> Option<usize> {
+    TEST_MENU_CHOICES.with(|choices| {
+        choices
+            .borrow_mut()
+            .pop_front()
+            .map(|choice| choice.min(option_count - 1))
+    })
+}
+
+fn interactive_terminal_available() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_INTERACTIVE_TERMINAL.with(std::cell::Cell::get) {
+        return forced;
+    }
+    std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+}
 
 fn is_menu_cancel_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::Char('q')
@@ -78,6 +104,13 @@ fn run_menu<T: Copy>(
     render: impl Fn(&T) -> String,
 ) -> Result<T> {
     assert!(!options.is_empty(), "menu needs at least one option");
+    #[cfg(test)]
+    if let Some(choice) = take_test_menu_choice(options.len()) {
+        for opt in options {
+            let _ = render(opt);
+        }
+        return Ok(options[choice]);
+    }
     let _raw = RawModeGuard::enable()?;
     let mut selected = initial.min(options.len() - 1);
 
@@ -203,7 +236,7 @@ impl Default for WizardState {
 /// Run the interactive setup wizard
 pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> {
     // Check if we are in a non-interactive terminal (e.g. CI)
-    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+    if !interactive_terminal_available() {
         println!("Non-interactive terminal detected, running with defaults...");
         return run_defaults(skip_shell, skip_daemon).await;
     }
@@ -526,10 +559,22 @@ fn select_daemon_startup(stdout: &mut io::Stdout) -> Result<DaemonStartup> {
 }
 
 fn select_build_config(stdout: &mut io::Stdout) -> Result<Option<BuildRecommendation>> {
-    if !supports_aur_build_config(crate::core::env::distro::detect_distro()) {
+    select_build_config_with(
+        stdout,
+        crate::core::env::distro::detect_distro(),
+        SystemInfo::detect,
+    )
+}
+
+fn select_build_config_with(
+    stdout: &mut io::Stdout,
+    distro: crate::core::env::distro::Distro,
+    detect: impl FnOnce() -> Result<SystemInfo>,
+) -> Result<Option<BuildRecommendation>> {
+    if !supports_aur_build_config(distro) {
         return Ok(None);
     }
-    let sysinfo = SystemInfo::detect()?;
+    let sysinfo = detect()?;
     let recommendation = sysinfo.recommend();
 
     write_styled(stdout, Color::Cyan, "Step 4/5: ")?;
@@ -1582,5 +1627,118 @@ mod tests {
             report_build_settings_save_result(&mut save_buf, Ok(())).expect("ok save");
             assert_eq!(save_buf, " ✓\n".as_bytes());
         });
+    }
+
+    struct InteractiveTestGuard;
+
+    impl InteractiveTestGuard {
+        fn new(forced_terminal: Option<bool>, choices: &[usize]) -> Self {
+            TEST_INTERACTIVE_TERMINAL.with(|slot| slot.set(forced_terminal));
+            TEST_MENU_CHOICES.with(|slot| {
+                let mut queue = slot.borrow_mut();
+                queue.clear();
+                queue.extend(choices.iter().copied());
+            });
+            Self
+        }
+    }
+
+    impl Drop for InteractiveTestGuard {
+        fn drop(&mut self) {
+            TEST_INTERACTIVE_TERMINAL.with(|slot| slot.set(None));
+            TEST_MENU_CHOICES.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    #[test]
+    fn write_menu_line_renders_highlighted_and_plain_lines() {
+        let mut buf = Vec::new();
+        write_menu_line(&mut buf, "  ▸ bash", true).expect("highlighted menu line");
+        write_menu_line(&mut buf, "    zsh", false).expect("plain menu line");
+        let rendered = String::from_utf8(buf).expect("valid utf-8");
+        assert!(rendered.contains("bash"));
+        assert!(rendered.contains("zsh\r\n"));
+    }
+
+    #[test]
+    fn select_build_config_with_renders_recommendations_for_arch_and_skips_other_distros() {
+        let mut stdout = io::stdout();
+        let skipped = select_build_config_with(
+            &mut stdout,
+            crate::core::env::distro::Distro::MacOS,
+            SystemInfo::detect,
+        )
+        .expect("macos skip");
+        assert!(skipped.is_none());
+
+        let _guard = InteractiveTestGuard::new(None, &[0, 1]);
+        let applied =
+            select_build_config_with(&mut stdout, crate::core::env::distro::Distro::Arch, || {
+                Ok(SystemInfo {
+                    cpu_cores: 8,
+                    ram_gb: 16.0,
+                    kernel: "6.12.0".to_string(),
+                    ccache_available: true,
+                    sccache_available: false,
+                    distcc_available: false,
+                })
+            })
+            .expect("arch apply");
+        let rec = applied.expect("recommendation selected");
+        assert!(rec.enable_ccache);
+        assert_eq!(rec.build_concurrency, 4);
+
+        let declined =
+            select_build_config_with(&mut stdout, crate::core::env::distro::Distro::Arch, || {
+                Ok(SystemInfo {
+                    cpu_cores: 2,
+                    ram_gb: 4.0,
+                    kernel: "6.12.0".to_string(),
+                    ccache_available: false,
+                    sccache_available: true,
+                    distcc_available: true,
+                })
+            })
+            .expect("arch decline");
+        assert!(declined.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn run_interactive_executes_full_wizard_flow_with_scripted_menus() {
+        let _ = interactive_terminal_available();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        std::fs::create_dir_all(&config).expect("mkdir config");
+
+        let mut choices = vec![1, 3, 0];
+        choices.extend(
+            supports_aur_build_config(crate::core::env::distro::detect_distro()).then_some(1),
+        );
+        choices.push(1);
+        let _guard = InteractiveTestGuard::new(Some(true), &choices);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                ("SHELL", Some(std::ffi::OsStr::new("/bin/bash"))),
+                ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || {
+                rt.block_on(run_interactive(false, false))
+                    .expect("interactive wizard flow");
+            },
+        );
+
+        let bashrc = std::fs::read_to_string(home.join(".bashrc")).expect("bashrc created");
+        assert!(bashrc.contains("omg hook bash"));
     }
 }

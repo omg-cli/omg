@@ -417,10 +417,9 @@ mod tests {
             .collect();
         let refs: Vec<&OutdatedPackage> = packages.iter().collect();
 
+        let fmt_with_repo = |p: &OutdatedPackage| format_version_row(p, true);
         let mut empty_cmds = Vec::new();
-        push_update_section(&mut empty_cmds, "Major", "major", &[], 2, |p| {
-            format_version_row(p, true)
-        });
+        push_update_section(&mut empty_cmds, "Major", "major", &[], 2, fmt_with_repo);
         assert!(empty_cmds.is_empty());
 
         let mut within_cmds = Vec::new();
@@ -430,9 +429,14 @@ mod tests {
         assert_eq!(within_cmds.len(), 2); // card + spacer, no overflow text
 
         let mut truncated_cmds = Vec::new();
-        push_update_section(&mut truncated_cmds, "Major", "major", &refs, 2, |p| {
-            format_version_row(p, true)
-        });
+        push_update_section(
+            &mut truncated_cmds,
+            "Major",
+            "major",
+            &refs,
+            2,
+            fmt_with_repo,
+        );
         assert_eq!(truncated_cmds.len(), 3); // card + overflow styled_text + spacer
         assert_eq!(
             format_version_row(&packages[0], true),

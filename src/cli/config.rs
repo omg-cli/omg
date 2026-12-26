@@ -476,7 +476,17 @@ fn read_config_with_mode_handles_missing_regular_and_symlink() -> Result<()> {
         let link = dir.path().join("link.toml");
         std::os::unix::fs::symlink(&regular, &link)?;
         assert!(read_config_with_mode(&link).is_err());
+
+        let dir_err = read_config_with_mode(dir.path())
+            .expect_err("directory must be rejected as non-regular config");
+        assert!(dir_err.to_string().contains("regular file"));
     }
+
+    let oversized = dir.path().join("oversized.toml");
+    let file = std::fs::File::create(&oversized)?;
+    file.set_len(MAX_CONFIG_SIZE + 1)?;
+    let size_err = read_config_with_mode(&oversized).expect_err("oversized config must fail");
+    assert!(size_err.to_string().contains("too large"));
 
     Ok(())
 }

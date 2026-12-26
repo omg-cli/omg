@@ -500,6 +500,21 @@ async fn run_levels(
 }
 
 fn confirm_repo_command(project: &WorkspaceProject, command: &str) -> Result<()> {
+    let ask = |p: String| {
+        dialoguer::Confirm::new()
+            .with_prompt(p)
+            .default(false)
+            .interact()
+    };
+    confirm_repo_command_with(project, command, console::user_attended(), ask)
+}
+
+fn confirm_repo_command_with(
+    project: &WorkspaceProject,
+    command: &str,
+    attended: bool,
+    prompt: impl FnOnce(String) -> dialoguer::Result<bool>,
+) -> Result<()> {
     let Some(custom_cmd) = project.commands.get(command) else {
         return Ok(());
     };
@@ -511,17 +526,12 @@ fn confirm_repo_command(project: &WorkspaceProject, command: &str) -> Result<()>
     );
     // Fail closed without a terminal: a planted workspace file must not
     // auto-execute in CI. Only an explicit --yes opts in.
-    if !console::user_attended() && !crate::core::privilege::get_yes_flag() {
+    if !attended && !crate::core::privilege::get_yes_flag() {
         anyhow::bail!(
             "Refusing to run '{command}' from the workspace file in '{path}' without an interactive terminal (re-run with --yes to allow it explicitly)"
         );
     }
-    if console::user_attended()
-        && !dialoguer::Confirm::new()
-            .with_prompt(consent_prompt(command, path))
-            .default(false)
-            .interact()?
-    {
+    if attended && !prompt(consent_prompt(command, path))? {
         anyhow::bail!("Cancelled '{command}' in '{path}'");
     }
     Ok(())
@@ -1400,5 +1410,83 @@ mod tests {
         let err = check_workspace_with(&workspace, |_| Err(anyhow::anyhow!("boom\u{1b}]0;x\u{7}")))
             .expect_err("command error must fail workspace check");
         assert!(err.to_string().contains("1 failed to check"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn workspace_levels_consent_and_manifest_detection_cover_remaining_branches() -> Result<()>
+    {
+        let _guard = YesFlagGuard(crate::core::privilege::get_yes_flag());
+        crate::core::privilege::set_yes_flag(false);
+
+        let mut workspace = Workspace::default();
+        assert!(dependency_levels(&workspace, &["unknown"]).is_err());
+
+        run_levels(
+            &workspace,
+            vec![vec!["ghost".to_string()]],
+            "build",
+            &[],
+            false,
+        )
+        .await?;
+
+        let dir = tempfile::tempdir()?;
+        let mut commands = BTreeMap::new();
+        commands.insert("custom".to_string(), "true".to_string());
+        let entry = WorkspaceProject {
+            path: dir.path().to_string_lossy().into_owned(),
+            depends_on: Vec::new(),
+            commands,
+        };
+        workspace.projects.insert("app".to_string(), entry.clone());
+
+        assert!(
+            run_levels(
+                &workspace,
+                vec![vec!["app".to_string()]],
+                "custom",
+                &[],
+                true
+            )
+            .await
+            .is_err()
+        );
+        confirm_repo_command(&entry, "missing")?;
+        assert!(
+            confirm_repo_command_with(&entry, "custom", true, |_| Ok(false))
+                .expect_err("declined prompt must cancel")
+                .to_string()
+                .contains("Cancelled")
+        );
+        confirm_repo_command_with(&entry, "custom", true, |_| Ok(true))?;
+
+        let node_dir = tempfile::tempdir()?;
+        fs::write(node_dir.path().join("package.json"), "{}")?;
+        assert_eq!(
+            detect_project_commands(node_dir.path())?
+                .get("build")
+                .map(String::as_str),
+            Some("npm run build")
+        );
+
+        let py_dir = tempfile::tempdir()?;
+        fs::write(py_dir.path().join("pyproject.toml"), "")?;
+        assert_eq!(
+            detect_project_commands(py_dir.path())?
+                .get("test")
+                .map(String::as_str),
+            Some("pytest")
+        );
+
+        let go_dir = tempfile::tempdir()?;
+        fs::write(go_dir.path().join("go.mod"), "module example.com/app\n")?;
+        assert_eq!(
+            detect_project_commands(go_dir.path())?
+                .get("lint")
+                .map(String::as_str),
+            Some("golangci-lint run")
+        );
+        Ok(())
     }
 }

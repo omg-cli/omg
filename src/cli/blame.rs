@@ -514,14 +514,13 @@ mod ordering_tests {
 
         let many: Vec<String> = (0..25).map(|i| format!("dep-{i}")).collect();
         let capped = required_by_card("Currently required by", "none", many);
-        match capped {
-            Cmd::View(View::Card(title, rows)) => {
-                assert_eq!(title, "Currently required by (25 packages)");
-                assert_eq!(rows.len(), REVERSE_DEPENDENCY_DISPLAY_LIMIT + 1);
-                assert!(rows.last().is_some_and(|line| line.contains("5 more")));
-            }
-            other => panic!("expected limited card, got {other:?}"),
-        }
+        assert!(matches!(
+            &capped,
+            Cmd::View(View::Card(title, rows))
+                if title == "Currently required by (25 packages)"
+                    && rows.len() == REVERSE_DEPENDENCY_DISPLAY_LIMIT + 1
+                    && rows.last().is_some_and(|line| line.contains("5 more"))
+        ));
     }
 
     #[test]

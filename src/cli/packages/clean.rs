@@ -348,8 +348,8 @@ pub async fn clean(
             },
             ArchCleanHooks {
                 confirm: super::common::confirm_cleanup(yes),
-                warn_rollback: || warn_rollback_referenced_cache_deletions(1),
-                clean_aur: || AurClient::new()?.clean_all(),
+                warn_rollback: warn_rollback_default_cache_deletions,
+                clean_aur: clean_aur_cache,
                 elevate: crate::core::privilege::run_privileged_child(&elevated_args),
                 remove_orphans: remove_orphans(),
                 preview_cache: clean_cache_preview,
@@ -358,6 +358,16 @@ pub async fn clean(
         ))
         .await
     }
+}
+
+#[cfg(feature = "arch")]
+fn warn_rollback_default_cache_deletions() {
+    warn_rollback_referenced_cache_deletions(1);
+}
+
+#[cfg(feature = "arch")]
+fn clean_aur_cache() -> Result<()> {
+    AurClient::new()?.clean_all()
 }
 
 #[cfg(feature = "arch")]
@@ -576,6 +586,10 @@ mod tests {
     #[test]
     fn mock_cleanup_respects_distribution_and_dry_run() {
         use crate::core::env::distro::Distro;
+        #[cfg(feature = "arch")]
+        const DEBIAN_AUR_ERROR: &str = "AUR cleanup is not available on Debian-like systems";
+        #[cfg(not(feature = "arch"))]
+        const DEBIAN_AUR_ERROR: &str = "AUR cleanup is not available without the Arch backend";
         for distro in [Distro::Debian, Distro::Ubuntu] {
             clean_mock(distro, true, false, false, false, true).unwrap();
             for (cache, aur, all, expected) in [
@@ -585,16 +599,7 @@ mod tests {
                     false,
                     "Cache and AUR cleanup are not supported on the APT backend",
                 ),
-                (
-                    false,
-                    true,
-                    false,
-                    if cfg!(feature = "arch") {
-                        "AUR cleanup is not available on Debian-like systems"
-                    } else {
-                        "AUR cleanup is not available without the Arch backend"
-                    },
-                ),
+                (false, true, false, DEBIAN_AUR_ERROR),
                 (
                     false,
                     false,
@@ -659,7 +664,7 @@ mod tests {
             ["clean", "--yes", "--orphans", "--cache"]
         );
         assert_eq!(arch_elevated_clean_args(false, false), ["clean", "--yes"]);
-        warn_rollback_referenced_cache_deletions(1);
+        warn_rollback_default_cache_deletions();
         warn_rollback_referenced_cache_deletions_with(Ok(Vec::new()), Ok(HashSet::new()));
         warn_rollback_referenced_cache_deletions_with(
             Err(anyhow::anyhow!("corrupt history")),
@@ -714,10 +719,7 @@ mod tests {
                 ),
             ],
             || {
-                AurClient::new()
-                    .expect("aur client")
-                    .clean_all()
-                    .expect("isolated AUR clean");
+                clean_aur_cache().expect("isolated AUR clean");
                 rt.block_on(async {
                     clean(false, false, false, false, false, true)
                         .await

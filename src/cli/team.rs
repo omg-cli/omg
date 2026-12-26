@@ -202,8 +202,11 @@ pub async fn status(ctx: &CliContext) -> Result<()> {
     let workspace = open_team_workspace()?;
 
     let team_status = workspace.update_status().await?;
+    render_team_status(&team_status, ctx.json)
+}
 
-    if ctx.json {
+fn render_team_status(team_status: &crate::core::env::team::TeamStatus, json: bool) -> Result<()> {
+    if json {
         return print_json(&serde_json::json!({
             "team_id": team_status.config.team_id,
             "name": team_status.config.name,
@@ -912,6 +915,13 @@ mod tests {
             Some("20")
         );
 
+        let err = golden_path::GoldenPathConfig::load_from(&valid.join("golden-paths.toml"))
+            .expect_err("path under regular file must fail inspection");
+        assert!(
+            err.to_string()
+                .contains("Failed to inspect golden paths config")
+        );
+
         #[cfg(unix)]
         {
             let link = dir.path().join("linked.toml");
@@ -920,5 +930,37 @@ mod tests {
                 .expect_err("symlink config must be refused");
             assert!(err.to_string().contains("not a regular file"));
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn render_team_status_and_golden_path_list_cover_json_paths() {
+        let status = crate::core::env::team::TeamStatus {
+            format_version: 1,
+            config: crate::core::env::team::TeamConfig {
+                team_id: "acme/core".into(),
+                name: "Core".into(),
+                member_id: "alice".into(),
+                remote_url: Some("https://gist.github.com/alice/0123abcd".into()),
+                auto_push: false,
+            },
+            lock_hash: "abcdef1234567890".into(),
+            members: vec![crate::core::env::team::TeamMember {
+                id: "alice".into(),
+                name: "Alice".into(),
+                env_hash: "abcdef1234567890".into(),
+                last_sync: 0,
+                in_sync: true,
+                drift_summary: None,
+            }],
+            updated_at: 0,
+        };
+        render_team_status(&status, true).expect("json team status");
+        render_team_status(&status, false).expect("human team status");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_env::with_var("OMG_CONFIG_DIR", Some(dir.path().as_os_str()), || {
+            golden_path::list(&CliContext { json: true }).expect("json golden path list");
+        });
     }
 }

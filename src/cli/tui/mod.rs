@@ -110,19 +110,65 @@ pub async fn run_with_tab(tab: app::Tab) -> Result<()> {
     run_tui_with_app(app).await
 }
 
+struct TerminalHooks<W, E, D, M, C, I, H, A, R> {
+    enable_raw: E,
+    disable_raw: D,
+    make_writer: M,
+    create_terminal: C,
+    spawn_input: I,
+    spawn_history: H,
+    run_action: A,
+    restore: R,
+    _writer: std::marker::PhantomData<fn() -> W>,
+}
+
 /// Centralized TUI setup and teardown to avoid code duplication
 async fn run_tui_with_app(mut app: app::App) -> Result<()> {
+    let hooks = TerminalHooks {
+        enable_raw: enable_raw_mode,
+        disable_raw: disable_raw_mode,
+        make_writer: io::stdout,
+        create_terminal: Terminal::new,
+        spawn_input: TerminalInputWorker::spawn,
+        spawn_history: spawn_history_refresh,
+        run_action: run_terminal_action,
+        restore: restore_terminal,
+        _writer: std::marker::PhantomData,
+    };
+    run_tui_with(&mut app, console::user_attended(), hooks).await
+}
+
+async fn run_tui_with<W, E, D, M, C, I, H, A, R>(
+    app: &mut app::App,
+    attended: bool,
+    mut hooks: TerminalHooks<W, E, D, M, C, I, H, A, R>,
+) -> Result<()>
+where
+    W: io::Write,
+    E: FnOnce() -> io::Result<()>,
+    D: Fn() -> io::Result<()>,
+    M: FnMut() -> W,
+    C: FnOnce(CrosstermBackend<W>) -> io::Result<Terminal<CrosstermBackend<W>>>,
+    I: FnOnce() -> io::Result<TerminalInputWorker>,
+    H: FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>,
+    A: AsyncFnMut(
+        &mut Terminal<CrosstermBackend<W>>,
+        &mut app::App,
+        app::ConfirmationAction,
+    ) -> Result<()>,
+    R: FnMut(&mut Terminal<CrosstermBackend<W>>) -> Result<()>,
+{
     anyhow::ensure!(
-        console::user_attended(),
+        attended,
         "Interactive dashboard requires an interactive terminal"
     );
 
     // Setup terminal. Every fallible step must restore previously-acquired
     // terminal state on failure, or the user's shell is left in raw mode.
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
+    (hooks.enable_raw)()?;
+    let mut stdout = (hooks.make_writer)();
     if let Err(err) = execute!(stdout, EnterAlternateScreen) {
-        if let Err(cleanup_err) = first_cleanup_error([disable_raw_mode()]) {
+        if let Err(cleanup_err) = first_cleanup_error([(hooks.disable_raw)()]) {
             tracing::warn!(
                 "Failed to restore terminal after alternate screen error: {cleanup_err}"
             );
@@ -130,14 +176,14 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
         return Err(err.into());
     }
 
-    let terminal = match Terminal::new(CrosstermBackend::new(stdout))
+    let mut terminal = match (hooks.create_terminal)(CrosstermBackend::new(stdout))
         .and_then(|mut terminal| terminal.hide_cursor().map(|()| terminal))
     {
         Ok(terminal) => terminal,
         Err(err) => {
             if let Err(cleanup_err) = first_cleanup_error([
-                disable_raw_mode(),
-                execute!(io::stdout(), LeaveAlternateScreen),
+                (hooks.disable_raw)(),
+                execute!((hooks.make_writer)(), LeaveAlternateScreen),
             ]) {
                 tracing::warn!(
                     "Failed to restore terminal after initialization error: {cleanup_err}"
@@ -146,14 +192,19 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
             return Err(err.into());
         }
     };
-    let mut terminal = terminal;
 
     // Catch panics from the event loop so raw mode and the alternate screen
     // are restored before the panic resumes.
-    let app_result = std::panic::AssertUnwindSafe(run_app(&mut terminal, &mut app))
-        .catch_unwind()
-        .await;
-    let cleanup_result = restore_terminal(&mut terminal);
+    let app_result = std::panic::AssertUnwindSafe(run_app(
+        &mut terminal,
+        app,
+        hooks.spawn_input,
+        hooks.spawn_history,
+        hooks.run_action,
+    ))
+    .catch_unwind()
+    .await;
+    let cleanup_result = (hooks.restore)(&mut terminal);
 
     match app_result {
         Ok(result) => result.and(cleanup_result),
@@ -217,13 +268,21 @@ struct TerminalInputWorker {
 
 impl TerminalInputWorker {
     fn spawn() -> io::Result<Self> {
+        Self::spawn_with(event::poll, event::read)
+    }
+
+    fn spawn_with<P, R>(mut poll_fn: P, mut read_fn: R) -> io::Result<Self>
+    where
+        P: FnMut(Duration) -> io::Result<bool> + Send + 'static,
+        R: FnMut() -> io::Result<Event> + Send + 'static,
+    {
         let pause = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::clone(&pause);
         let (paused_tx, paused_rx) = tokio::sync::mpsc::channel(1);
         let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
 
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("omg-terminal-input".to_owned())
             .spawn(move || {
                 loop {
@@ -236,9 +295,9 @@ impl TerminalInputWorker {
                     if event_tx.is_closed() {
                         break;
                     }
-                    match event::poll(Duration::from_millis(POLL_TIMEOUT_MS)) {
+                    match poll_fn(Duration::from_millis(POLL_TIMEOUT_MS)) {
                         Ok(true) => {
-                            if event_tx.blocking_send(event::read()).is_err() {
+                            if event_tx.blocking_send(read_fn()).is_err() {
                                 break;
                             }
                         }
@@ -249,7 +308,8 @@ impl TerminalInputWorker {
                         }
                     }
                 }
-            })?;
+            });
+        let _ = handle?;
 
         Ok(Self {
             pause,
@@ -282,13 +342,26 @@ impl TerminalInputWorker {
 fn spawn_history_refresh(
     history_tx: &tokio::sync::mpsc::Sender<HistoryResult>,
 ) -> std::result::Result<(), String> {
+    spawn_history_refresh_with(history_tx, app::App::read_recent_history)
+}
+
+fn spawn_history_refresh_with<F>(
+    history_tx: &tokio::sync::mpsc::Sender<HistoryResult>,
+    reader: F,
+) -> std::result::Result<(), String>
+where
+    F: FnOnce() -> Result<Vec<crate::core::history::Transaction>>
+        + std::panic::UnwindSafe
+        + Send
+        + 'static,
+{
     let sender = history_tx.clone();
     // Dropping this thread's handle lets the terminal exit even if a
     // package transaction still holds the history lock.
-    std::thread::Builder::new()
+    let spawn_result = std::thread::Builder::new()
         .name("omg-history".to_owned())
         .spawn(move || {
-            let result = match std::panic::catch_unwind(app::App::read_recent_history) {
+            let result = match std::panic::catch_unwind(reader) {
                 Ok(Ok(history)) => Ok(history),
                 Ok(Err(err)) => {
                     tracing::warn!("Failed to load package history: {err:#}");
@@ -300,12 +373,15 @@ fn spawn_history_refresh(
                 }
             };
             let _ = sender.blocking_send(result);
-        })
-        .map(|_| ())
-        .map_err(|err| {
-            tracing::warn!("Failed to spawn history refresh worker: {err}");
-            format!("Failed to load package history: {err}")
-        })
+        });
+    finish_history_spawn(spawn_result)
+}
+
+fn finish_history_spawn<T>(result: io::Result<T>) -> std::result::Result<(), String> {
+    result.map(|_| ()).map_err(|err| {
+        tracing::warn!("Failed to spawn history refresh worker: {err}");
+        format!("Failed to load package history: {err}")
+    })
 }
 
 fn apply_history_result(app: &mut app::App, result: HistoryResult) {
@@ -320,6 +396,23 @@ fn dispatch_local_refresh(
     prev_cpu_sample: Option<(u64, u64)>,
     local_tx: &tokio::sync::mpsc::Sender<LocalRefreshCompletion>,
 ) -> bool {
+    dispatch_local_refresh_with(
+        tab,
+        prev_cpu_sample,
+        local_tx,
+        app::App::collect_local_refresh,
+    )
+}
+
+fn dispatch_local_refresh_with<F>(
+    tab: app::Tab,
+    prev_cpu_sample: Option<(u64, u64)>,
+    local_tx: &tokio::sync::mpsc::Sender<LocalRefreshCompletion>,
+    collect: F,
+) -> bool
+where
+    F: FnOnce(app::Tab, Option<(u64, u64)>) -> Option<app::LocalRefresh> + Send + 'static,
+{
     if !matches!(
         tab,
         app::Tab::Dashboard | app::Tab::Security | app::Tab::Team
@@ -329,10 +422,7 @@ fn dispatch_local_refresh(
     let is_metrics = tab == app::Tab::Dashboard;
     let sender = local_tx.clone();
     tokio::spawn(async move {
-        let update = match tokio::task::spawn_blocking(move || {
-            app::App::collect_local_refresh(tab, prev_cpu_sample)
-        })
-        .await
+        let update = match tokio::task::spawn_blocking(move || collect(tab, prev_cpu_sample)).await
         {
             Ok(update) => update,
             Err(err) => {
@@ -431,11 +521,20 @@ async fn recv_daemon_status(_rx: &mut ()) -> Option<()> {
     std::future::pending().await
 }
 
-async fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+async fn run_app<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     app: &mut app::App,
+    spawn_input: impl FnOnce() -> io::Result<TerminalInputWorker>,
+    mut spawn_history: impl FnMut(
+        &tokio::sync::mpsc::Sender<HistoryResult>,
+    ) -> std::result::Result<(), String>,
+    mut run_action: impl AsyncFnMut(
+        &mut Terminal<CrosstermBackend<W>>,
+        &mut app::App,
+        app::ConfirmationAction,
+    ) -> Result<()>,
 ) -> Result<()> {
-    let mut input = TerminalInputWorker::spawn()?;
+    let mut input = spawn_input()?;
     let mut last_search = String::new();
     let mut next_search_id = 0;
     let mut search_request = None;
@@ -526,7 +625,7 @@ async fn run_app(
             && shows_package_history(app.current_tab)
         {
             history_refresh_requested = false;
-            match spawn_history_refresh(&history_tx) {
+            match spawn_history(&history_tx) {
                 Ok(()) => history_refresh_in_flight = true,
                 Err(error) => {
                     app.apply_history_error(error);
@@ -651,7 +750,7 @@ async fn run_app(
 
                         if let Some(action) = terminal_action {
                             input.pause().await;
-                            let action_result = run_terminal_action(terminal, app, action).await;
+                            let action_result = run_action(terminal, app, action).await;
                             input.resume();
                             action_result?;
                         }
@@ -1332,5 +1431,339 @@ mod tests {
             completion.update,
             Some(app::LocalRefresh::SystemMetrics { .. })
         ));
+    }
+
+    struct FailingWriter;
+
+    impl io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    fn test_terminal(
+        backend: CrosstermBackend<Vec<u8>>,
+    ) -> io::Result<Terminal<CrosstermBackend<Vec<u8>>>> {
+        Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+            },
+        )
+    }
+
+    async fn noop_terminal_action<W: io::Write>(
+        _terminal: &mut Terminal<CrosstermBackend<W>>,
+        _app: &mut app::App,
+        _action: app::ConfirmationAction,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn scripted_input_worker(
+        rx: std::sync::mpsc::Receiver<Event>,
+    ) -> io::Result<TerminalInputWorker> {
+        let pending: Arc<std::sync::Mutex<Option<Event>>> = Arc::new(std::sync::Mutex::new(None));
+        let poll_pending = Arc::clone(&pending);
+        TerminalInputWorker::spawn_with(
+            move |_| match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(ev) => {
+                    *poll_pending.lock().expect("pending lock") = Some(ev);
+                    Ok(true)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    Ok(false)
+                }
+            },
+            move || {
+                let ev = pending
+                    .lock()
+                    .expect("pending lock")
+                    .take()
+                    .expect("polled event");
+                Ok(ev)
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn run_tui_with_app_rejects_unattended_terminal() {
+        if !console::user_attended() {
+            let err = run_tui_with_app(app::App::new_detached())
+                .await
+                .expect_err("unattended terminal must be rejected");
+            assert!(err.to_string().contains("interactive terminal"));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tui_with_handles_setup_cleanup_and_panic_paths() {
+        let mut app = app::App::new_detached();
+
+        let err = run_tui_with(
+            &mut app,
+            false,
+            TerminalHooks {
+                enable_raw: || Ok(()),
+                disable_raw: || Ok(()),
+                make_writer: Vec::<u8>::new,
+                create_terminal: test_terminal,
+                spawn_input: || Err(io::Error::other("unused")),
+                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
+                run_action: noop_terminal_action::<Vec<u8>>,
+                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
+                _writer: std::marker::PhantomData,
+            },
+        )
+        .await
+        .expect_err("unattended must fail");
+        assert!(err.to_string().contains("interactive terminal"));
+
+        let alt_err = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: || Ok(()),
+                disable_raw: || Err(io::Error::other("raw cleanup failed")),
+                make_writer: || FailingWriter,
+                create_terminal: |_: CrosstermBackend<FailingWriter>| {
+                    Err(io::Error::other("unreachable"))
+                },
+                spawn_input: || Err(io::Error::other("unreachable")),
+                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
+                run_action: noop_terminal_action::<FailingWriter>,
+                restore: |_: &mut Terminal<CrosstermBackend<FailingWriter>>| Ok(()),
+                _writer: std::marker::PhantomData,
+            },
+        )
+        .await
+        .expect_err("alternate screen write must fail");
+        assert!(alt_err.to_string().contains("write failed"));
+
+        let init_err = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: || Ok(()),
+                disable_raw: || Err(io::Error::other("raw cleanup failed")),
+                make_writer: Vec::<u8>::new,
+                create_terminal: |_: CrosstermBackend<Vec<u8>>| {
+                    Err(io::Error::other("terminal init failed"))
+                },
+                spawn_input: || Err(io::Error::other("unreachable")),
+                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
+                run_action: noop_terminal_action::<Vec<u8>>,
+                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
+                _writer: std::marker::PhantomData,
+            },
+        )
+        .await
+        .expect_err("terminal init must fail");
+        assert!(init_err.to_string().contains("terminal init failed"));
+
+        let panic_res = std::panic::AssertUnwindSafe(run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: || Ok(()),
+                disable_raw: || Ok(()),
+                make_writer: Vec::<u8>::new,
+                create_terminal: test_terminal,
+                spawn_input: || -> io::Result<TerminalInputWorker> { panic!("tui boom") },
+                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
+                run_action: noop_terminal_action::<Vec<u8>>,
+                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| {
+                    Err(anyhow::anyhow!("restore failed"))
+                },
+                _writer: std::marker::PhantomData,
+            },
+        ))
+        .catch_unwind()
+        .await;
+        assert!(panic_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_input_worker_handles_events_pause_resume_and_poll_errors() {
+        let _ = TerminalInputWorker::spawn();
+
+        let mut err_worker = TerminalInputWorker::spawn_with(
+            |_| Err(io::Error::other("poll failed")),
+            || Ok(Event::Resize(1, 1)),
+        )
+        .expect("spawn poll-error worker");
+        let err = err_worker
+            .event_rx
+            .recv()
+            .await
+            .expect("error event")
+            .expect_err("poll error");
+        assert!(err.to_string().contains("poll failed"));
+        err_worker.pause().await;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut worker = scripted_input_worker(rx).expect("scripted worker");
+        tx.send(Event::Resize(80, 24)).expect("send resize");
+        assert!(matches!(
+            worker.event_rx.recv().await,
+            Some(Ok(Event::Resize(80, 24)))
+        ));
+        worker.pause().await;
+        worker.resume();
+        worker.pause().await;
+        drop(worker);
+
+        let noisy =
+            TerminalInputWorker::spawn_with(|_| Ok(true), || Ok(Event::Resize(1, 1))).expect("ok");
+        drop(noisy);
+    }
+
+    #[tokio::test]
+    async fn history_and_local_refresh_workers_report_errors_and_panics() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        spawn_history_refresh(&tx).expect("spawn default history");
+        let _ = rx.recv().await;
+
+        spawn_history_refresh_with(&tx, || Ok(Vec::new())).expect("ok history");
+        assert!(rx.recv().await.expect("ok result").is_ok());
+
+        spawn_history_refresh_with(&tx, || Err(anyhow::anyhow!("corrupt"))).expect("err history");
+        assert!(
+            rx.recv()
+                .await
+                .expect("err result")
+                .expect_err("history error")
+                .contains("corrupt")
+        );
+
+        spawn_history_refresh_with(&tx, || panic!("history boom")).expect("panic history");
+        assert_eq!(
+            rx.recv()
+                .await
+                .expect("panic result")
+                .expect_err("panic error"),
+            "Package history worker panicked"
+        );
+
+        let spawn_err = finish_history_spawn::<()>(Err(io::Error::other("spawn denied")))
+            .expect_err("spawn error");
+        assert!(spawn_err.contains("spawn denied"));
+
+        let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(2);
+        assert!(dispatch_local_refresh_with(
+            app::Tab::Security,
+            None,
+            &local_tx,
+            |_, _| panic!("local boom")
+        ));
+        let completion = local_rx.recv().await.expect("local panic completion");
+        assert!(!completion.is_metrics);
+        assert!(completion.update.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_app_event_loop_covers_refreshes_actions_search_and_quit() {
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        let mut app = app::App::new_detached();
+        app.external_refresh_enabled = true;
+        app.last_tick = Instant::now()
+            .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS))
+            .unwrap_or_else(Instant::now);
+        app.last_update = Instant::now()
+            .checked_sub(Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS))
+            .unwrap_or_else(Instant::now);
+
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let history_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let history_calls_hook = Arc::clone(&history_calls);
+        let action_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let action_count_hook = Arc::clone(&action_count);
+
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(Event::Resize(80, 24));
+            let _ = event_tx.send(press(KeyCode::Char('u')));
+            let _ = event_tx.send(press(KeyCode::Enter));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = event_tx.send(press(KeyCode::Char('4')));
+            let _ = event_tx.send(press(KeyCode::Char('r')));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(press(KeyCode::Char('2')));
+            let _ = event_tx.send(press(KeyCode::Char('/')));
+            let _ = event_tx.send(press(KeyCode::Char('a')));
+            let _ = event_tx.send(press(KeyCode::Esc));
+            let _ = event_tx.send(press(KeyCode::Char('5')));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(press(KeyCode::Char('q')));
+        });
+
+        run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: || Ok(()),
+                disable_raw: || Ok(()),
+                make_writer: Vec::<u8>::new,
+                create_terminal: test_terminal,
+                spawn_input: move || scripted_input_worker(event_rx),
+                spawn_history: move |tx: &tokio::sync::mpsc::Sender<HistoryResult>| {
+                    if history_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err("history unavailable".to_string())
+                    } else {
+                        let _ = tx.try_send(Ok(Vec::new()));
+                        Ok(())
+                    }
+                },
+                run_action:
+                    async move |_terminal: &mut Terminal<CrosstermBackend<Vec<u8>>>,
+                                _app: &mut app::App,
+                                _action: app::ConfirmationAction| {
+                        action_count_hook.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
+                _writer: std::marker::PhantomData,
+            },
+        )
+        .await
+        .expect("run_tui_with must exit cleanly");
+        feeder.await.expect("feeder task");
+
+        assert!(app.history_loaded);
+        assert!(app.security_policy.is_some());
+        assert!(history_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(action_count.load(Ordering::SeqCst), 1);
+
+        let mut idle_app = app::App::new_detached().with_tab(app::Tab::Packages);
+        let (idle_tx, idle_rx) = std::sync::mpsc::channel();
+        let idle_feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = idle_tx.send(press(KeyCode::Char('q')));
+        });
+        run_tui_with(
+            &mut idle_app,
+            true,
+            TerminalHooks {
+                enable_raw: || Ok(()),
+                disable_raw: || Ok(()),
+                make_writer: Vec::<u8>::new,
+                create_terminal: test_terminal,
+                spawn_input: move || scripted_input_worker(idle_rx),
+                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
+                run_action: noop_terminal_action::<Vec<u8>>,
+                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
+                _writer: std::marker::PhantomData,
+            },
+        )
+        .await
+        .expect("idle run_tui_with must exit cleanly");
+        idle_feeder.await.expect("idle feeder task");
     }
 }

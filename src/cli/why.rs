@@ -16,6 +16,11 @@ use crate::cli::tea::Cmd;
 const REVERSE_DEPENDENCY_DISPLAY_LIMIT: usize = 20;
 
 /// Explain why a package is installed
+pub async fn run(package: &str, reverse: bool) -> Result<()> {
+    let backend = crate::cli::size::resolve_analysis_backend("Package dependency analysis")?;
+    run_for_backend(backend, package, reverse).await
+}
+
 #[allow(
     clippy::needless_return,
     reason = "additive backend feature branches return before compiled fallbacks"
@@ -27,8 +32,11 @@ const REVERSE_DEPENDENCY_DISPLAY_LIMIT: usize = 20;
         reason = "Shared async entry point for the Fedora backend"
     )
 )]
-pub async fn run(package: &str, reverse: bool) -> Result<()> {
-    let backend = crate::cli::size::resolve_analysis_backend("Package dependency analysis")?;
+async fn run_for_backend(
+    backend: crate::package_managers::Backend,
+    package: &str,
+    reverse: bool,
+) -> Result<()> {
     #[cfg(feature = "fedora")]
     if backend == crate::package_managers::Backend::Fedora {
         crate::cli::tea::run_report(show_reason_fedora(package, reverse).await?)?;
@@ -625,9 +633,10 @@ fn arch_dependency_path_and_reverse_deps_cover_diamond_optional_and_errors() {
     // Optional dependency package -> exercises optional_report in both chain & reverse_deps.
     write_pkg("optlib", 1, "");
     write_pkg("player", 0, "%OPTDEPENDS%\noptlib: codec\n\n");
-    // Virtual provider with an explicit consumer -> exercises provides + explicit root.
+    // Virtual provider with an explicit consumer -> exercises provides + explicit root
+    // plus an unsatisfied dependency to cover the missing-provider branch.
     write_pkg("virt-impl", 1, "%PROVIDES%\nvirt-api=1\n\n");
-    write_pkg("app", 0, "%DEPENDS%\nvirt-api\n\n");
+    write_pkg("app", 0, "%DEPENDS%\nvirt-api\nuninstalled-dep\n\n");
 
     let handle = alpm::Alpm::new(
         dir.path().to_string_lossy().into_owned(),
@@ -662,14 +671,27 @@ fn arch_dependency_path_and_reverse_deps_cover_diamond_optional_and_errors() {
 fn not_installed_sanitizes_terminal_escapes() {
     use crate::cli::tea::View;
     let cmd = not_installed("pkg\u{1b}[31m");
-    let Cmd::Batch(items) = cmd else {
-        panic!("expected batch command");
-    };
-    let has_sanitized = items.iter().any(|item| match item {
-        Cmd::View(View::Error(msg)) => !msg.contains('\u{1b}') && msg.contains("pkg"),
-        _ => false,
-    });
+    let has_sanitized = matches!(
+        cmd,
+        Cmd::Batch(items)
+            if items.iter().any(|item| matches!(
+                item,
+                Cmd::View(View::Error(msg)) if !msg.contains('\u{1b}') && msg.contains("pkg")
+            ))
+    );
     assert!(has_sanitized, "not_installed must sanitize package name");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn run_for_backend_rejects_uncompiled_backend() {
+    let error = run_for_backend(crate::package_managers::Backend::Mock, "bash", false)
+        .await
+        .expect_err("mock backend must fail in run_for_backend");
+    assert_eq!(
+        error.to_string(),
+        "Package dependency analysis requires a supported package backend"
+    );
 }
 
 #[cfg(all(test, any(feature = "debian", feature = "debian-pure")))]

@@ -198,6 +198,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn install_dry_run_renders_preview_table_in_mock_mode() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
+                ("OMG_DATA_DIR", Some(directory.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || runtime.block_on(super::install_dry_run(&["git".to_string()])),
+        )?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn preview_validates_all_names_before_querying() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;

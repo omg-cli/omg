@@ -769,6 +769,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ensure_dockerfile_absent_reports_non_not_found_inspection_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x")?;
+        let err = ensure_dockerfile_absent(&blocker.join("Dockerfile.omg"))
+            .expect_err("path under regular file must fail inspection");
+        assert!(err.to_string().contains("Failed to inspect"));
+        Ok(())
+    }
+
+    #[test]
     fn container_runtime_requests_preserve_project_version_pins() -> Result<()> {
         let directory = tempfile::tempdir()?;
         std::fs::write(

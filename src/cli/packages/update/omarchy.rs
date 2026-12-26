@@ -1680,7 +1680,7 @@ fn remove_shipped_media_launchers(applications: &Path, shipped_digests: &[&str])
             Err(error) => return Err(error).with_context(|| format!("Cannot inspect {name}")),
         };
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > MAX_LAUNCHER_BYTES {
+        if !metadata.is_file() {
             continue;
         }
         let Some(contents) = read_bounded_bytes(file, MAX_LAUNCHER_BYTES)? else {
@@ -7736,6 +7736,81 @@ omarchy-pkg-add kmscon
                 .await
                 .expect("unstarted inhibitor release must be a no-op"),
             Outcome::Success
+        );
+    }
+
+    #[test]
+    fn remove_shipped_media_launchers_skips_directories_and_oversized_files() {
+        let owner = private_directory();
+        let apps = owner.path().join("applications");
+        std::fs::create_dir(&apps).expect("create applications dir");
+        std::fs::create_dir(apps.join("imv.desktop")).expect("create directory entry");
+        let oversized = apps.join("mpv.desktop");
+        std::fs::write(&oversized, vec![b'x'; 65 * 1024]).expect("write oversized launcher");
+
+        assert!(
+            remove_shipped_media_launchers(&apps, &[]).expect("launcher scan succeeds"),
+            "existing applications directory should report true"
+        );
+        assert!(oversized.exists(), "oversized launcher must be preserved");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn migration_host_default_and_test_fallbacks() {
+        let owner = private_directory();
+        let resolved_true = SystemHost.resolve_optional_helper("true");
+        let sudo_true = SystemHost.resolve_sudo_program("true");
+        assert_eq!(resolved_true.is_some(), sudo_true.is_ok());
+
+        let fallback_root = Path::new("/usr");
+        let runtime_root = resolved_true
+            .as_deref()
+            .and_then(|path| path.parent())
+            .and_then(|bin| bin.parent())
+            .unwrap_or(fallback_root)
+            .to_path_buf();
+        let runtime = OmarchyRuntime {
+            root: runtime_root,
+            migration_state: owner.path().join("markers"),
+        };
+
+        let mut host = TestHost::default();
+        let _ = host.sudo_command();
+        let helper = host.resolve_migration_helper(&runtime, "true");
+        assert_eq!(helper.is_ok(), resolved_true.is_some());
+        assert_eq!(host.resolve_optional_helper("true"), resolved_true);
+        assert_eq!(host.resolve_sudo_program("true").is_ok(), sudo_true.is_ok());
+
+        let override_path = PathBuf::from("/usr/bin/true");
+        host.helper_overrides.insert("true", override_path.clone());
+        assert_eq!(
+            host.resolve_sudo_program("true")
+                .expect("override should take precedence"),
+            override_path
+        );
+        assert!(
+            host.intercept_native_package(NativeOmarchyOperation::InstallKmscon)
+                .is_none()
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("host fallback runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
+                ("OMG_DATA_DIR", Some(owner.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || {
+                let installed = rt
+                    .block_on(host.is_package_installed("git"))
+                    .expect("fallback installation check succeeds in mock mode");
+                assert!(!installed);
+            },
         );
     }
 }

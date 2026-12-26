@@ -326,7 +326,11 @@ impl App {
 
     fn read_local_team_status() -> Option<TeamStatus> {
         let cwd = std::env::current_dir().ok()?;
-        let workspace = crate::core::env::team::TeamWorkspace::new(&cwd).ok()?;
+        Self::read_local_team_status_in(&cwd)
+    }
+
+    fn read_local_team_status_in(dir: &std::path::Path) -> Option<TeamStatus> {
+        let workspace = crate::core::env::team::TeamWorkspace::new(dir).ok()?;
         if !workspace.is_team_workspace() {
             return None;
         }
@@ -1527,5 +1531,33 @@ short: 1 2 3
             app.team_status.as_ref().map(|s| s.lock_hash.as_str()),
             Some("local")
         );
+    }
+
+    #[test]
+    fn local_refresh_and_tab_switch_cover_security_and_team_tabs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(App::read_local_team_status_in(dir.path()).is_none());
+
+        let mut workspace = crate::core::env::team::TeamWorkspace::new(dir.path())?;
+        workspace.init("team-test", "Test Team")?;
+        let loaded = App::read_local_team_status_in(dir.path()).expect("initialized team status");
+        assert_eq!(loaded.config.team_id, "team-test");
+
+        assert!(matches!(
+            App::collect_local_refresh(Tab::Security, None),
+            Some(LocalRefresh::SecurityPolicy(_))
+        ));
+        assert!(matches!(
+            App::collect_local_refresh(Tab::Team, None),
+            Some(LocalRefresh::LocalTeamStatus(_))
+        ));
+
+        let mut app = App::new_detached();
+        app.external_refresh_enabled = true;
+        app.switch_tab(Tab::Security);
+        assert!(app.security_policy.is_some());
+        app.switch_tab(Tab::Team);
+        assert_eq!(app.current_tab, Tab::Team);
+        Ok(())
     }
 }

@@ -293,6 +293,16 @@ mod unix {
                     .join("notice.json")
                     .is_file()
             );
+
+            assert_eq!(
+                resolve_cache_parent(Path::new("/")).unwrap(),
+                Path::new("/")
+            );
+            assert_eq!(
+                resolve_cache_parent(Path::new("relative-only")).unwrap(),
+                Path::new("relative-only")
+            );
+            assert!(resolve_cache_parent(&blocker.join("sub").join("omg")).is_err());
         }
 
         #[test]

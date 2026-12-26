@@ -265,7 +265,6 @@ async fn download_verified_with_limit(
     staging_base: &Path,
 ) -> Result<StagedArchive> {
     use std::io::Seek as _;
-    use tokio::io::AsyncWriteExt as _;
 
     let safe_url = crate::core::http::redact_url(url);
     let response = send_get(crate::core::http::download_client(), url, &safe_url)
@@ -310,14 +309,7 @@ async fn download_verified_with_limit(
             return Err(error);
         }
         hasher.update(&chunk);
-        if let Err(error) = async_file
-            .write_all(&chunk)
-            .await
-            .context("Failed to write update archive chunk to staging file")
-        {
-            task.finish(Outcome::Failed);
-            return Err(error);
-        }
+        write_archive_chunk(&mut async_file, &chunk, &task).await?;
         streamed += chunk.len();
         task.inc(chunk.len() as u64);
     }
@@ -347,10 +339,67 @@ async fn download_verified_with_limit(
     Ok(StagedArchive { dir, path, file })
 }
 
+async fn write_archive_chunk(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    chunk: &[u8],
+    task: &ProgressTask,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    if let Err(error) = writer
+        .write_all(chunk)
+        .await
+        .context("Failed to write update archive chunk to staging file")
+    {
+        task.finish(Outcome::Failed);
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::self_update::tests::{http_response, serve_responses};
+
+    #[tokio::test]
+    async fn write_archive_chunk_marks_task_failed_on_write_error() {
+        struct FailingWriter;
+        impl tokio::io::AsyncWrite for FailingWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("simulated write failure")))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let task = ProgressTask::start(&TaskSpec {
+            label: "test-archive".to_string(),
+            kind: TaskKind::Bytes { total: Some(4) },
+            accent: Accent::Network,
+        });
+        let err = write_archive_chunk(&mut FailingWriter, b"data", &task)
+            .await
+            .expect_err("write error must propagate");
+        assert!(
+            err.to_string()
+                .contains("Failed to write update archive chunk")
+        );
+    }
 
     #[test]
     fn release_artifact_selects_supported_and_rejects_unsupported_platforms() {

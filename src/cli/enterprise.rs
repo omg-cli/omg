@@ -70,9 +70,8 @@ async fn reports_with(
     use crate::cli::packages::execute_cmd;
 
     if !json {
-        execute_cmd(Components::loading(format!(
-            "Generating {report_type} report..."
-        )))?;
+        let msg = format!("Generating {report_type} report...");
+        execute_cmd(Components::loading(msg))?;
     }
 
     let report = generate_report_with(report_type, members).await?;
@@ -144,9 +143,8 @@ pub fn audit_export(
     ensure_safe_audit_export_dir(output)?;
 
     if !ctx.json {
-        execute_cmd(Components::loading(format!(
-            "Exporting {format} audit evidence..."
-        )))?;
+        let msg = format!("Exporting {format} audit evidence...");
+        execute_cmd(Components::loading(msg))?;
     }
 
     let period_str = period.unwrap_or("current");
@@ -177,16 +175,34 @@ pub fn audit_export(
         raw_file_list.push(displayed);
     }
 
-    if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "framework": format,
-                "period_label": period_str,
-                "output": output,
-                "files": raw_file_list,
-            }))?
-        );
+    render_audit_export_result(
+        format,
+        period_str,
+        output,
+        &raw_file_list,
+        safe_file_list,
+        ctx.json,
+    )
+}
+
+fn render_audit_export_result(
+    format: &str,
+    period_str: &str,
+    output: &str,
+    raw_file_list: &[String],
+    safe_file_list: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+
+    if json {
+        let body = serde_json::to_string_pretty(&serde_json::json!({
+            "framework": format,
+            "period_label": period_str,
+            "output": output,
+            "files": raw_file_list,
+        }))?;
+        println!("{body}");
         return Ok(());
     }
 
@@ -280,8 +296,6 @@ fn render_license_scan_cmd(scan: LicenseScan, export_result: Cmd<()>) -> Cmd<()>
 
 /// Scan for license compliance issues
 pub fn license_scan(export: Option<&str>, ctx: &CliContext) -> Result<()> {
-    use crate::cli::packages::execute_cmd;
-
     if let Some(fmt) = export {
         // Only formats with real serializers are offered; 'spdx' previously
         // emitted JSON under an .spdx name, misrepresenting the artifact.
@@ -301,7 +315,17 @@ pub fn license_scan(export: Option<&str>, ctx: &CliContext) -> Result<()> {
         None
     };
 
-    if ctx.json {
+    render_license_scan_output(scan, exported_file, ctx.json)
+}
+
+fn render_license_scan_output(
+    scan: LicenseScan,
+    exported_file: Option<String>,
+    json: bool,
+) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+
+    if json {
         #[derive(Serialize)]
         struct LicenseScanJson<'a> {
             #[serde(flatten)]
@@ -309,13 +333,11 @@ pub fn license_scan(export: Option<&str>, ctx: &CliContext) -> Result<()> {
             #[serde(skip_serializing_if = "Option::is_none")]
             exported_file: Option<&'a str>,
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&LicenseScanJson {
-                scan: &scan,
-                exported_file: exported_file.as_deref(),
-            })?
-        );
+        let body = serde_json::to_string_pretty(&LicenseScanJson {
+            scan: &scan,
+            exported_file: exported_file.as_deref(),
+        })?;
+        println!("{body}");
         return Ok(());
     }
 
@@ -361,6 +383,14 @@ pub mod policy {
     }
 
     pub async fn show(scope: Option<&str>, ctx: &CliContext) -> Result<()> {
+        show_with(scope, ctx, license::fetch_policies()).await
+    }
+
+    pub(super) async fn show_with(
+        scope: Option<&str>,
+        ctx: &CliContext,
+        policies: impl std::future::Future<Output = Result<Vec<license::PolicyRule>>>,
+    ) -> Result<()> {
         if let Some(s) = scope
             && (s.len() > 64
                 || s.chars()
@@ -369,14 +399,15 @@ pub mod policy {
             anyhow::bail!("Invalid policy scope");
         }
 
-        let policies = license::fetch_policies().await?;
+        let policies = policies.await?;
 
         if ctx.json {
             let filtered: Vec<&license::PolicyRule> = policies
                 .iter()
                 .filter(|p| scope.is_none_or(|s| p.scope == s))
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&filtered)?);
+            let body = serde_json::to_string_pretty(&filtered)?;
+            println!("{body}");
             return Ok(());
         }
 
@@ -1023,5 +1054,97 @@ mod tests {
                 .expect_err("symlinked audit export target must be rejected");
             assert!(err.to_string().contains("symlinked"));
         }
+
+        let export_dir = dir.path().join("soc2-export");
+        let export_str = export_dir.to_str().expect("utf8");
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            export_str,
+            &CliContext { json: false },
+        );
+        render_audit_export_result(
+            "soc2",
+            "2025-Q1",
+            export_str,
+            &[format!("{export_str}/limitations.json")],
+            vec![format!("{export_str}/limitations.json")],
+            true,
+        )
+        .expect("audit export json render");
+        render_audit_export_result(
+            "soc2",
+            "2025-Q1",
+            export_str,
+            &[format!("{export_str}/limitations.json")],
+            vec![format!("{export_str}/limitations.json")],
+            false,
+        )
+        .expect("audit export human render");
+
+        let _ = license_scan(None, &CliContext { json: true });
+        render_license_scan_output(
+            LicenseScan {
+                total: 1,
+                by_license: HashMap::from([("MIT".to_string(), 1)]),
+                violations: Vec::new(),
+                unknown: Vec::new(),
+                unresolved_review: Vec::new(),
+            },
+            Some("license-scan-1.json".to_string()),
+            true,
+        )
+        .expect("license scan json output");
+        render_license_scan_output(
+            LicenseScan {
+                total: 1,
+                by_license: HashMap::from([("MIT".to_string(), 1)]),
+                violations: Vec::new(),
+                unknown: Vec::new(),
+                unresolved_review: Vec::new(),
+            },
+            Some("license-scan-1.csv".to_string()),
+            false,
+        )
+        .expect("license scan human output with file");
+        render_license_scan_output(
+            LicenseScan {
+                total: 0,
+                by_license: HashMap::new(),
+                violations: Vec::new(),
+                unknown: Vec::new(),
+                unresolved_review: Vec::new(),
+            },
+            None,
+            false,
+        )
+        .expect("license scan human output without file");
+
+        let rules = vec![
+            license::PolicyRule {
+                scope: "team".to_string(),
+                rule: "deny-agpl".to_string(),
+                enforced: true,
+            },
+            license::PolicyRule {
+                scope: "global".to_string(),
+                rule: "audit-gpl".to_string(),
+                enforced: false,
+            },
+        ];
+        assert_eq!(policy::format_policy_rows(&rules, Some("team")).len(), 1);
+        policy::show_with(Some("team"), &CliContext { json: true }, async {
+            Ok(rules.clone())
+        })
+        .await
+        .expect("policy show json");
+        policy::show_with(None, &CliContext { json: false }, async { Ok(Vec::new()) })
+            .await
+            .expect("policy show empty");
+        policy::show_with(Some("team"), &CliContext { json: false }, async {
+            Ok(rules)
+        })
+        .await
+        .expect("policy show filtered");
     }
 }

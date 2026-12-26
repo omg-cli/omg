@@ -199,9 +199,8 @@ async fn probe_update_binary(
             #[cfg(unix)]
             {
                 kill_probe_group(probe_group)?;
-                child.wait().await.with_context(|| {
-                    format!("Failed to reap {name} version probe after {error:#}")
-                })?;
+                let reap_err = format!("Failed to reap {name} version probe after {error:#}");
+                child.wait().await.context(reap_err)?;
             }
             #[cfg(not(unix))]
             {
