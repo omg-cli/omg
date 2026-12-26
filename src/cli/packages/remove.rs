@@ -275,14 +275,14 @@ mod tests {
         use crate::package_managers::Backend;
 
         let targets = ["libfoo:amd64".to_owned()];
-        assert!(super::validate_removal_targets(&targets, Backend::Debian).is_ok());
+        assert!(super::validate_removal_targets(&targets, Some(Backend::Debian)).is_ok());
         for backend in [
             Backend::Arch,
             Backend::Fedora,
             Backend::MacOS,
             Backend::Mock,
         ] {
-            assert!(super::validate_removal_targets(&targets, backend).is_err());
+            assert!(super::validate_removal_targets(&targets, Some(backend)).is_err());
         }
         for invalid in [
             "libfoo:amd64=1",
@@ -290,7 +290,7 @@ mod tests {
             "libfoo:",
             "libfoo:amd64:arm64",
         ] {
-            let result = super::validate_removal_targets(&[invalid.into()], Backend::Debian);
+            let result = super::validate_removal_targets(&[invalid.into()], Some(Backend::Debian));
             assert!(result.is_err(), "{invalid}");
         }
     }
