@@ -1,7 +1,7 @@
 //! Runtime executable resolution.
 
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -92,9 +92,25 @@ pub(crate) fn resolve_nvm_alias(nvm_dir: &Path, alias: &str) -> Result<Option<St
     }
 }
 
+/// Find an executable in the system `PATH`.
+pub fn find_in_path(binary: &str) -> Option<PathBuf> {
+    which::which(binary).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_in_path_finds_known_binaries() {
+        assert!(find_in_path("sh").is_some());
+    }
+
+    #[test]
+    fn test_find_in_path_returns_none_for_nonexistent() {
+        assert!(find_in_path("this-binary-definitely-does-not-exist-12345").is_none());
+    }
 
     #[test]
     fn nvm_depth_limit_counts_alias_files_only() -> Result<()> {
