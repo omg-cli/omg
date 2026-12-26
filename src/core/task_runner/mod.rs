@@ -414,7 +414,9 @@ fn execute_process_in(
         versions.entry(runtime).or_insert(default_version);
     }
     let cmd_name = Path::new(cmd).file_name().and_then(OsStr::to_str);
-    if let Some(name @ ("pnpm" | "yarn")) = cmd_name {
+    if !current_dir.join("mise.toml").exists()
+        && let Some(name @ ("pnpm" | "yarn")) = cmd_name
+    {
         let current_path = std::env::var("PATH").ok();
         let has_manager =
             resolve_program_from_path(OsStr::new(name), current_path.as_deref()).is_ok();
