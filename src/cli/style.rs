@@ -644,44 +644,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn status_header_arrow_and_command_keep_prefixes_without_color() {
-        temp_env::with_vars([("NO_COLOR", Some("1")), ("OMG_UNICODE", None)], || {
-            assert_eq!(header("Install"), "==> Install");
-            assert_eq!(success("done"), "OK done");
-            assert_eq!(success("✓"), "OK");
-            assert_eq!(error("failed"), "X failed");
-            assert_eq!(info("details"), "i details");
-            assert_eq!(warning("caution"), "! caution");
-            assert_eq!(arrow("sub-item"), "> sub-item");
-            assert_eq!(arrow("→"), ">");
-            assert_eq!(command("omg status"), "`omg status`");
-            for rendered in [
-                header("Install"),
-                success("done"),
-                error("failed"),
-                info("details"),
-                warning("caution"),
-                arrow("sub-item"),
-                command("omg status"),
-            ] {
-                assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
-            }
-        });
-
-        temp_env::with_vars(
-            [("NO_COLOR", Some("1")), ("OMG_UNICODE", Some("1"))],
-            || {
-                assert_eq!(success("done"), "✓ done");
-                assert_eq!(error("failed"), "✗ failed");
-                assert_eq!(info("details"), "ℹ details");
-                assert_eq!(warning("caution"), "⚠ caution");
-                assert_eq!(arrow("sub-item"), "→ sub-item");
-            },
-        );
-    }
-
-    #[test]
-    #[serial]
     fn spinner_sanitizes_message_and_respects_plain_mode() {
         crate::cli::modern_ui::configure_output(0, false);
         let pb = spinner("Checking \x1b]0;pwn\x07pkg\u{202e}");

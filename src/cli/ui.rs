@@ -243,10 +243,11 @@ pub fn print_warning(msg: impl Display) {
     let msg = crate::cli::style::sanitize_terminal_multiline(&msg.to_string());
     let icon_style = Style::new().foreground(Color::Yellow).bold(true);
     let text_style = Style::new().foreground(Color::Yellow);
-    crate::cli::modern_ui::emit_or_defer_to(
-        crate::cli::modern_ui::OutputStream::Stderr,
-        format!("  {} {}", icon_style.render("⚠"), text_style.render(&msg)),
-    );
+    crate::cli::modern_ui::emit_or_defer(format!(
+        "  {} {}",
+        icon_style.render("⚠"),
+        text_style.render(&msg)
+    ));
 }
 
 /// Dry-run footer: confirms no mutations occurred.
@@ -950,7 +951,7 @@ mod tests {
             assert!(deferred[0].1.contains("info[31m"));
             assert_eq!(deferred[1].0, OutputStream::Stdout);
             assert!(deferred[1].1.contains("ok"));
-            assert_eq!(deferred[2].0, OutputStream::Stderr);
+            assert_eq!(deferred[2].0, OutputStream::Stdout);
             assert!(deferred[2].1.contains("warn]0;pwn"));
             assert_eq!(deferred[3].0, OutputStream::Stdout);
             assert!(deferred[3].1.contains("[Ctx[31m] Title"));

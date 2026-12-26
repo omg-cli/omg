@@ -1472,14 +1472,14 @@ fn select_rollback_target_with<'a>(
     if let Some(target_id) = id {
         return history_entry_by_prefix(entries, target_id);
     }
+    if entries.is_empty() {
+        anyhow::bail!("No history entries available for rollback");
+    }
     if !attended || yes {
         validate_rollback_consent(attended, yes)?;
         return entries
             .last()
             .ok_or_else(|| anyhow::anyhow!("No history entries available for rollback"));
-    }
-    if entries.is_empty() {
-        anyhow::bail!("No history entries available for rollback");
     }
     let selection = select_interactive(entries)?;
     entries
