@@ -531,9 +531,11 @@ fn import_key_into_gnupg_with(
 
     // Trust-on-first-use: this key has no fingerprint pinning. Log a warning so
     // a silent import never surprises the operator.
+    let fingerprint = cert.fingerprint();
+    let safe_home = sanitize_field(&gnupg_home.display().to_string());
     tracing::warn!(
-        fingerprint = %cert.fingerprint(),
-        gnupg_home = %sanitize_field(&gnupg_home.display().to_string()),
+        %fingerprint,
+        gnupg_home = %safe_home,
         "Trust-on-first-use: importing PGP key into GnuPG keyring"
     );
     // Stage inside the validated 0o700 GnuPG home with 0o600 permissions
@@ -569,10 +571,11 @@ fn import_key_into_gnupg_with(
         Ok(())
     } else {
         let stderr = sanitize_field(&String::from_utf8_lossy(&output.stderr));
-        if !stderr.trim().is_empty() {
+        let trimmed_stderr = stderr.trim();
+        if !trimmed_stderr.is_empty() {
             tracing::warn!(
                 status = %output.status,
-                stderr = %stderr.trim(),
+                stderr = %trimmed_stderr,
                 "GnuPG certificate import failed"
             );
         }

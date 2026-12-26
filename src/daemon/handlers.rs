@@ -359,11 +359,8 @@ async fn search_cached_index(
     // Cache the full result set and serve truncated views per request limit.
     let index = state.index_snapshot();
     let cache_gen = state.cache_generation();
-    let mut results = unwrap_cached_search_results(
-        id,
-        kind,
-        search_index_blocking(Arc::clone(&index), query.clone()).await,
-    )?;
+    let raw = search_index_blocking(Arc::clone(&index), query.clone()).await;
+    let mut results = unwrap_cached_search_results(id, kind, raw)?;
     if matches!(kind, CachedSearchKind::Debian) {
         for package in &mut results {
             package.source = WirePackageSource::Apt;
