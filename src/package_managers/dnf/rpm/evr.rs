@@ -84,21 +84,21 @@ pub(in crate::package_managers) fn hash_value<H: std::hash::Hasher>(value: &str,
     }
 }
 
-pub(super) fn compare(pairs: &[(String, String)]) -> Vec<i32> {
-    pairs
-        .iter()
-        .map(|(left, right)| match compare_pair(left, right) {
-            Ordering::Less => -1,
-            Ordering::Equal => 0,
-            Ordering::Greater => 1,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::DnfPackageManager;
     use anyhow::Result;
+
+    fn compare_to_i32(pairs: &[(String, String)]) -> Vec<i32> {
+        pairs
+            .iter()
+            .map(|(left, right)| match super::compare_pair(left, right) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            })
+            .collect()
+    }
 
     #[tokio::test]
     async fn rust_order_matches_rpm_lua_including_release_boundaries() -> Result<()> {
@@ -136,7 +136,7 @@ mod tests {
                     .map(move |b| (a.to_owned(), b.to_owned()))
             })
             .collect::<Vec<_>>();
-        let from_library = super::compare(&pairs);
+        let from_library = compare_to_i32(&pairs);
         assert_eq!(
             from_library,
             DnfPackageManager::compare_evrs_via_rpm(&pairs).await?
@@ -232,22 +232,15 @@ mod tests {
         assert_eq!(hash_of(overflow_epoch), hash_of("04294967296:1-1"));
     }
 
-    #[tokio::test]
-    async fn comparison_preserves_input_limits() -> Result<()> {
-        assert!(
-            DnfPackageManager::compare_native_evrs(Vec::new())
-                .await?
-                .is_empty()
-        );
+    #[test]
+    fn comparison_preserves_input_limits() {
         for bad in [
             String::new(),
             "a\u{0}b".to_owned(),
             "a\nb".to_owned(),
             "a".repeat(65_534),
         ] {
-            let pairs = vec![(bad, "1".to_owned())];
-            assert!(DnfPackageManager::compare_native_evrs(pairs).await.is_err());
+            assert!(super::super::compare_validated_pair(&bad, "1").is_err());
         }
-        Ok(())
     }
 }

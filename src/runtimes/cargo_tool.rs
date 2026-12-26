@@ -203,13 +203,66 @@ fn checked_cache_archive(
                 "Cargo checksum cache contains ambiguous archives"
             );
             ensure!(
-                artifacts::hash(&artifacts::read(&path, 128 * 1024 * 1024)?) == expected,
+                super::security::file_digest(&path, 128 * 1024 * 1024)?.0 == expected,
                 "Cargo downloaded archive differs from its reviewed registry checksum"
             );
             found = Some(path);
         }
     }
     found.context("Cargo did not fetch a checksum-bound locked dependency")
+}
+
+fn copy_verified_archive(
+    archive: &Path,
+    checksum: &str,
+    destination: &mut fs::File,
+    limit: u64,
+) -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    let mut open = fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let mut input = open.open(archive)?;
+    let before = input.metadata()?;
+    ensure!(
+        before.is_file() && before.len() <= limit,
+        "Cargo archive is not a bounded regular file"
+    );
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut count = 0_u64;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        count += read as u64;
+        ensure!(count <= limit, "Cargo archive exceeds its byte budget");
+        hasher.update(&buffer[..read]);
+        destination.write_all(&buffer[..read])?;
+    }
+    destination.flush()?;
+    let after = input.metadata()?;
+    #[cfg(unix)]
+    ensure!(
+        super::common::fstat_identity(&before) == super::common::fstat_identity(&after),
+        "Cargo archive changed while being copied"
+    );
+    ensure!(
+        before.modified()? == after.modified()? && count == after.len(),
+        "Cargo archive changed while being copied"
+    );
+    ensure!(
+        hex::encode(hasher.finalize()) == checksum,
+        "Cargo archive changed before source verification"
+    );
+    Ok(())
 }
 
 fn extract_verified_archive(
@@ -219,15 +272,10 @@ fn extract_verified_archive(
     prefix: &str,
     work: &Path,
 ) -> Result<BTreeMap<PathBuf, String>> {
-    let bytes = artifacts::read(archive, 128 * 1024 * 1024)?;
-    ensure!(
-        artifacts::hash(&bytes) == checksum,
-        "Cargo archive changed before source verification"
-    );
-    let private = tempfile::Builder::new()
+    let mut private = tempfile::Builder::new()
         .prefix("crate-")
         .tempfile_in(work)?;
-    fs::write(private.path(), bytes)?;
+    copy_verified_archive(archive, checksum, private.as_file_mut(), 128 * 1024 * 1024)?;
     super::common::extract_component_tar_gz(
         private.path(),
         destination,
@@ -283,7 +331,7 @@ fn source_files(root: &Path, cargo_markers: bool) -> Result<BTreeMap<PathBuf, St
                 );
                 files.insert(
                     relative,
-                    artifacts::hash(&artifacts::read(&path, 128 * 1024 * 1024)?),
+                    super::security::file_digest(&path, 128 * 1024 * 1024)?.0,
                 );
             }
         }
@@ -1003,6 +1051,33 @@ printf '{}'
                 b"previous reviewed tool"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn copy_verified_archive_streams_and_enforces_checksum_and_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("sample.crate");
+        let payload = b"streamed cargo crate payload";
+        fs::write(&source, payload)?;
+        let digest = artifacts::hash(payload);
+
+        let mut dest = tempfile::tempfile_in(dir.path())?;
+        copy_verified_archive(&source, &digest, &mut dest, 1024)?;
+
+        let mut bad_hash_dest = tempfile::tempfile_in(dir.path())?;
+        let mismatch = copy_verified_archive(&source, &"0".repeat(64), &mut bad_hash_dest, 1024)
+            .expect_err("wrong checksum must fail");
+        assert!(
+            mismatch
+                .to_string()
+                .contains("changed before source verification")
+        );
+
+        let mut oversize_dest = tempfile::tempfile_in(dir.path())?;
+        let oversize = copy_verified_archive(&source, &digest, &mut oversize_dest, 4)
+            .expect_err("oversize archive must fail");
+        assert!(oversize.to_string().contains("bounded regular file"));
         Ok(())
     }
 }

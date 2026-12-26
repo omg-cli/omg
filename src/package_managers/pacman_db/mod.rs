@@ -8,7 +8,7 @@ mod db;
 
 pub(crate) use db::{
     NativeLocalDbHealth, check_native_local_db_health, compile_package_patterns,
-    get_potential_aur_package_records, parse_local_db, parse_sync_db_package, read_local_package,
+    get_potential_aur_package_records, parse_sync_db_package, read_local_package,
     read_local_package_at,
 };
 

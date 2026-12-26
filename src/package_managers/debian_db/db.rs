@@ -30,10 +30,14 @@ mod search;
 mod sizes;
 mod status;
 
+use crate::package_managers::types::FileStamp;
+#[cfg(test)]
+use apt_lists::parse_packages_paragraph;
 use apt_lists::{
     extract_component_from_path, extract_source_key_from_path, extract_suite_from_path,
-    is_packages_index_name, parse_packages_paragraph,
+    is_packages_index_name, parse_packages_paragraph_with_scratch,
 };
+pub(super) use native::read_native_bytes;
 use native::{read_packages_file_snapshot, status_paragraphs};
 
 pub(crate) use apt_lists::validate_native_packages;
@@ -214,6 +218,10 @@ static DEBIAN_MMAP_INDEX: LazyLock<RwLock<Option<DebianMmapIndex>>> =
 /// FST provides logarithmic complexity for prefix matching vs O(n) full scan
 static DEBIAN_FST_INDEX: LazyLock<RwLock<Option<FstIndex>>> = LazyLock::new(|| RwLock::new(None));
 
+/// Single-flight guard preventing concurrent index rebuilds.
+static DEBIAN_INDEX_REBUILD_LOCK: LazyLock<std::sync::Mutex<()>> =
+    LazyLock::new(|| std::sync::Mutex::new(()));
+
 /// Canonical name-to-row identity, independent of timestamps and file names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FstMappingId([u8; 32]);
@@ -307,27 +315,28 @@ impl FstMappingId {
         hash.update(index.to_le_bytes());
     }
 
-    fn from_entries(entries: Vec<(String, u64)>) -> Self {
+    fn from_entries(entries: &[(String, u64)]) -> Self {
         let mut hash = Sha256::new();
         for (name, index) in entries {
-            Self::hash_entry(&mut hash, name.as_bytes(), index);
+            Self::hash_entry(&mut hash, name.as_bytes(), *index);
         }
         Self(hash.finalize().into())
     }
 
     #[cfg(test)]
     fn from_names<'a>(names: impl IntoIterator<Item = (&'a str, u64)>) -> Self {
-        Self::from_entries(sorted_fst_entries_with(names, |candidate, current| {
+        Self::from_entries(&sorted_fst_entries_with(names, |candidate, current| {
             candidate > current
         }))
     }
 
+    #[cfg(test)]
     fn from_index(index: &DebianPackageIndex) -> Self {
-        Self::from_entries(sorted_fst_entries(index))
+        Self::from_entries(&sorted_fst_entries(index))
     }
 
     fn from_archive(archive: &rkyv::Archived<DebianPackageIndex>) -> Self {
-        Self::from_entries(sorted_archived_fst_entries(archive))
+        Self::from_entries(&sorted_archived_fst_entries(archive))
     }
 
     fn from_map(map: &Map<AlignedVec>) -> Self {
@@ -365,6 +374,17 @@ impl FstIndex {
         })
     }
 
+    fn from_bytes_with_mapping(bytes: AlignedVec, mapping: FstMappingId) -> Result<Self> {
+        let map = Map::new(bytes).map_err(|e| anyhow::anyhow!("Corrupted FST index: {e}"))?;
+        map.as_fst().verify().context("Corrupted FST checksum")?;
+
+        Ok(Self {
+            map,
+            mapping,
+            last_accessed: AtomicU64::new(unix_now_secs()),
+        })
+    }
+
     /// Check if expired based on TTL
     fn is_expired(&self) -> bool {
         is_access_expired(self.last_accessed.load(Ordering::Relaxed))
@@ -376,41 +396,11 @@ impl FstIndex {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SnapshotFileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-}
-
-fn snapshot_file_identity(meta: &fs::Metadata) -> SnapshotFileIdentity {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        SnapshotFileIdentity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        SnapshotFileIdentity {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        }
-    }
-}
-
 /// Owned snapshot of the mmap-format Debian index, with zero-copy package access.
 pub struct DebianMmapIndex {
     bytes: AlignedVec,
     fst_mapping: FstMappingId,
-    file_identity: SnapshotFileIdentity,
+    file_identity: FileStamp,
     last_accessed: AtomicU64,
 }
 
@@ -421,25 +411,41 @@ impl DebianMmapIndex {
     }
 
     fn matches_path(&self, path: &Path) -> bool {
-        fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && self.file_identity == snapshot_file_identity(&meta))
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_file() && self.file_identity == FileStamp::from_metadata(&meta)
+        })
     }
 
     fn from_file(file: &fs::File) -> Result<Self> {
-        let file_identity = snapshot_file_identity(&file.metadata()?);
+        let file_identity = FileStamp::from_metadata(&file.metadata()?);
         let bytes = read_index_snapshot_file(file, MAX_INDEX_SNAPSHOT_BYTES)?;
         anyhow::ensure!(
-            file_identity == snapshot_file_identity(&file.metadata()?),
+            file_identity == FileStamp::from_metadata(&file.metadata()?),
             "Debian index snapshot changed during read"
         );
         Self::from_bytes(bytes, file_identity)
     }
 
-    fn from_bytes(bytes: AlignedVec, file_identity: SnapshotFileIdentity) -> Result<Self> {
+    fn from_bytes(bytes: AlignedVec, file_identity: FileStamp) -> Result<Self> {
         let archive =
             rkyv::access::<rkyv::Archived<DebianPackageIndex>, rkyv::rancor::Error>(&bytes)
                 .map_err(|error| anyhow::anyhow!("Corrupted Debian package index: {error}"))?;
         let fst_mapping = FstMappingId::from_archive(archive);
+        Ok(Self {
+            bytes,
+            fst_mapping,
+            file_identity,
+            last_accessed: AtomicU64::new(unix_now_secs()),
+        })
+    }
+
+    fn from_serialized(
+        bytes: AlignedVec,
+        fst_mapping: FstMappingId,
+        file_identity: FileStamp,
+    ) -> Result<Self> {
+        let _ = rkyv::access::<rkyv::Archived<DebianPackageIndex>, rkyv::rancor::Error>(&bytes)
+            .map_err(|error| anyhow::anyhow!("Corrupted Debian package index: {error}"))?;
         Ok(Self {
             bytes,
             fst_mapping,
@@ -819,10 +825,21 @@ fn required_mtime(path: &Path) -> Result<std::time::SystemTime> {
         .with_context(|| format!("Failed to read mtime {}", path.display()))
 }
 
+#[cfg(test)]
 fn hydrate_index_cache(
     cache: &mut DebianIndexCache,
     index: DebianPackageIndex,
     file_mtimes: HashMap<PathBuf, std::time::SystemTime>,
+) {
+    let fst_mapping = FstMappingId::from_index(&index);
+    hydrate_index_cache_with_mapping(cache, index, file_mtimes, fst_mapping);
+}
+
+fn hydrate_index_cache_with_mapping(
+    cache: &mut DebianIndexCache,
+    index: DebianPackageIndex,
+    file_mtimes: HashMap<PathBuf, std::time::SystemTime>,
+    fst_mapping: FstMappingId,
 ) {
     let estimated_size = index
         .packages
@@ -846,7 +863,7 @@ fn hydrate_index_cache(
     }
     package_offsets.push(search_buffer.len());
 
-    cache.fst_mapping = Some(FstMappingId::from_index(&index));
+    cache.fst_mapping = Some(fst_mapping);
     cache.index = Some(index);
     cache.file_mtimes = file_mtimes;
     cache.search_buffer = search_buffer;
@@ -879,6 +896,15 @@ pub fn ensure_index_loaded() -> Result<()> {
         current_files.insert(path, mtime);
     }
 
+    if crate::core::sync::write_cache(&DEBIAN_INDEX_CACHE).refresh_requirement(&current_files)
+        == IndexRefresh::Memory
+    {
+        return Ok(());
+    }
+
+    let _rebuild_guard = DEBIAN_INDEX_REBUILD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let refresh =
         crate::core::sync::write_cache(&DEBIAN_INDEX_CACHE).refresh_requirement(&current_files);
     if refresh == IndexRefresh::Memory {
@@ -908,19 +934,20 @@ pub fn ensure_index_loaded() -> Result<()> {
             "Mapped snapshot is fresh for the APT directory and {} Packages files, skipping rebuild",
             current_files.len()
         );
+        let fst_mapping = mmap.fst_mapping;
         *crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX) = Some(mmap);
         *crate::core::sync::write_cache(&DEBIAN_FST_INDEX) = None;
         let mut cache = crate::core::sync::write_cache(&DEBIAN_INDEX_CACHE);
-        hydrate_index_cache(&mut cache, index, current_files);
+        hydrate_index_cache_with_mapping(&mut cache, index, current_files, fst_mapping);
         return Ok(());
     }
 
-    *crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX) = None;
-    *crate::core::sync::write_cache(&DEBIAN_FST_INDEX) = None;
     let all_files: Vec<PathBuf> = current_files.keys().cloned().collect();
     let index = rebuild_package_index(&all_files)?;
-    // Release serialization buffers before hydrating in-memory search state.
-    {
+    let sorted_packages = sorted_fst_entries(&index);
+    let fst_mapping = FstMappingId::from_entries(&sorted_packages);
+
+    let (mmap_index, fst_index) = {
         if let Some(p) = mmap_path.parent() {
             fs::create_dir_all(p).with_context(|| {
                 format!("Failed to create Debian cache directory: {}", p.display())
@@ -944,27 +971,22 @@ pub fn ensure_index_loaded() -> Result<()> {
             .as_file_mut()
             .sync_all()
             .context("Failed to sync Debian mmap index")?;
-        // Capture the validated inode before publication. Reopening the path
-        // could pair this native index with another writer's replacement.
-        let mmap_index = DebianMmapIndex::from_file(temp_mmap.as_file())?;
-        temp_mmap
+        let persisted_mmap = temp_mmap
             .persist(&mmap_path)
             .map_err(|error| error.error)
             .context("Failed to persist mmap file")?;
-        *crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX) = Some(mmap_index);
+        let file_identity = FileStamp::from_metadata(&persisted_mmap.metadata()?);
+        let mmap_index = DebianMmapIndex::from_serialized(bytes, fst_mapping, file_identity)?;
 
         // Build FST index for O(query_len) prefix searches
-        // FST requires sorted input, so we need to sort packages by name
         let fst_path = paths::cache_dir().join("debian_index_v8.fst");
         let fst_build_start = std::time::Instant::now();
 
-        let sorted_packages = sorted_fst_entries(&index);
-
         // Build FST map: lowercased package name -> package index
         let mut fst_builder = fst::MapBuilder::memory();
-        for (name, idx) in sorted_packages {
+        for (name, idx) in &sorted_packages {
             fst_builder
-                .insert(name.as_bytes(), idx)
+                .insert(name.as_bytes(), *idx)
                 .with_context(|| format!("Failed to insert '{name}' into FST"))?;
         }
 
@@ -995,27 +1017,28 @@ pub fn ensure_index_loaded() -> Result<()> {
             fst_build_start.elapsed()
         );
 
-        // Load the FST index
-        match FstIndex::open(&fst_path) {
-            Ok(fst_index) => {
-                let mut fst_guard = crate::core::sync::write_cache(&DEBIAN_FST_INDEX);
-                if fst_guard.is_some() {
-                    tracing::debug!("Replacing existing Debian FST index with updated version");
-                }
-                *fst_guard = Some(fst_index);
-            }
+        let mut fst_aligned = AlignedVec::with_capacity(fst_bytes.len());
+        fst_aligned.extend_from_slice(&fst_bytes);
+        let fst_index = match FstIndex::from_bytes_with_mapping(fst_aligned, fst_mapping) {
+            Ok(fst_index) => Some(fst_index),
             Err(error) => {
                 tracing::warn!(
                     %error,
                     path = %fst_path.display(),
-                    "Failed to open freshly persisted Debian FST index"
+                    "Failed to validate freshly built Debian FST index"
                 );
+                None
             }
-        }
-    }
+        };
 
+        (mmap_index, fst_index)
+    };
+    drop(sorted_packages);
+
+    *crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX) = Some(mmap_index);
+    *crate::core::sync::write_cache(&DEBIAN_FST_INDEX) = fst_index;
     let mut cache = crate::core::sync::write_cache(&DEBIAN_INDEX_CACHE);
-    hydrate_index_cache(&mut cache, index, current_files);
+    hydrate_index_cache_with_mapping(&mut cache, index, current_files, fst_mapping);
 
     Ok(())
 }
@@ -1024,6 +1047,7 @@ fn rebuild_package_index(files: &[PathBuf]) -> Result<DebianPackageIndex> {
     let mut remaining = MAX_INDEX_SNAPSHOT_BYTES;
     let mut encoded_remaining = MAX_INDEX_SNAPSHOT_BYTES;
     let mut index = DebianPackageIndex::new();
+    let mut seen_fields = AHashSet::new();
     for path in files {
         let (content, encoded_bytes) =
             read_packages_file_snapshot(path, encoded_remaining, remaining)?;
@@ -1037,9 +1061,13 @@ fn rebuild_package_index(files: &[PathBuf]) -> Result<DebianPackageIndex> {
         let suite = extract_suite_from_path(path);
         let source_key = extract_source_key_from_path(path);
         for paragraph in status_paragraphs(&content) {
-            if let Some(package) =
-                parse_packages_paragraph(paragraph, &component, &suite, &source_key)?
-            {
+            if let Some(package) = parse_packages_paragraph_with_scratch(
+                paragraph,
+                &component,
+                &suite,
+                &source_key,
+                &mut seen_fields,
+            )? {
                 index.add_package(package);
             }
         }
@@ -1266,6 +1294,31 @@ pub fn is_mmap_available() -> bool {
     guard.is_some()
 }
 
+/// Compare a single available package against the installed map and return
+/// `(selector, installed_version, available_version)` when it is an upgrade.
+pub(crate) fn update_candidate_for_package(
+    installed_map: &AHashMap<(&str, &str), &str>,
+    pkg_name: &str,
+    pkg_arch: &str,
+    pkg_version: &str,
+    host_arch: &str,
+) -> Option<(String, String, String)> {
+    let installed_ver = installed_version_for_arch(installed_map, pkg_name, pkg_arch, host_arch)?;
+    if pkg_version == installed_ver {
+        return None;
+    }
+    (crate::package_managers::types::compare_deb_versions(pkg_version, installed_ver)
+        == std::cmp::Ordering::Greater)
+        .then(|| {
+            let selector = if !pkg_arch.is_empty() && pkg_arch != host_arch && pkg_arch != "all" {
+                format!("{pkg_name}:{pkg_arch}")
+            } else {
+                pkg_name.to_string()
+            };
+            (selector, installed_ver.to_string(), pkg_version.to_string())
+        })
+}
+
 /// Get updates using the mmap index with parallel version comparison.
 ///
 /// # Errors
@@ -1287,24 +1340,13 @@ pub fn get_updates_from_mmap(
     let updates: Vec<(String, String, String)> = packages
         .par_iter()
         .filter_map(|pkg| {
-            let pkg_name: &str = pkg.name.as_str();
-            let pkg_version: &str = pkg.version.as_str();
-            let pkg_arch: &str = pkg.architecture.as_str();
-
-            let installed_ver =
-                installed_version_for_arch(installed_map, pkg_name, pkg_arch, host_arch)?;
-            if pkg_version == installed_ver {
-                return None;
-            }
-            (crate::package_managers::types::compare_deb_versions(pkg_version, installed_ver)
-                == std::cmp::Ordering::Greater)
-                .then(|| {
-                    (
-                        DpkgPackageEntry::selector(pkg_name.to_string(), pkg_arch),
-                        installed_ver.to_string(),
-                        pkg_version.to_string(),
-                    )
-                })
+            update_candidate_for_package(
+                installed_map,
+                pkg.name.as_str(),
+                pkg.architecture.as_str(),
+                pkg.version.as_str(),
+                host_arch,
+            )
         })
         .collect();
 

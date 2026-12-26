@@ -9,10 +9,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::Instant;
 
-use super::git_process::{GitLimits, run_bounded_git};
+use super::git_process::{GitLimits, SpawnedGitGroup, run_bounded_git};
 
 // Application compatibility limits, shared across every operation in one rollback.
 const HISTORY_DURATION: Duration = Duration::from_mins(15);
+const MAX_CAT_FILE_HEADER_BYTES: u64 = 1024;
 const HISTORY_LIMITS: HistoryLimits = HistoryLimits {
     commits: 10_000,
     show_bytes: 16 * 1024 * 1024,
@@ -41,10 +42,16 @@ async fn read_cat_file_header_line<R: tokio::io::AsyncBufRead + Unpin>(
     sha: &str,
     base: &str,
 ) -> Result<usize> {
-    tokio::time::timeout_at(deadline, reader.read_line(header))
+    let limit = MAX_CAT_FILE_HEADER_BYTES + 1;
+    let read = tokio::time::timeout_at(deadline, reader.take(limit).read_line(header))
         .await
         .map_err(|_| anyhow::anyhow!("AUR history metadata read exceeded the duration limit"))?
-        .with_context(|| format!("Failed to read .SRCINFO header at commit {sha} of '{base}'"))
+        .with_context(|| format!("Failed to read .SRCINFO header at commit {sha} of '{base}'"))?;
+    anyhow::ensure!(
+        u64::try_from(read).unwrap_or(u64::MAX) <= MAX_CAT_FILE_HEADER_BYTES,
+        "AUR history metadata header at commit {sha} of '{base}' exceeded the {MAX_CAT_FILE_HEADER_BYTES}-byte limit"
+    );
+    Ok(read)
 }
 
 fn parse_cat_file_header<'a>(
@@ -224,11 +231,9 @@ async fn checkout_version_with_program(
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut cat_file = cat_file_cmd
-        .spawn()
-        .context("Failed to start git cat-file for AUR history search")?;
+        .stderr(Stdio::null());
+    let ctx = "Failed to start git cat-file for AUR history search";
+    let (mut cat_file, mut cat_file_group) = SpawnedGitGroup::spawn(&mut cat_file_cmd, ctx)?;
     let mut cat_stdin = cat_file
         .stdin
         .take()
@@ -306,7 +311,7 @@ async fn checkout_version_with_program(
         }
     }
     drop(cat_stdin);
-    let _ = cat_file.kill().await;
+    let _ = cat_file_group.cleanup(&mut cat_file).await;
     let sha = matched_sha.with_context(|| historical_version_not_found_message(base, version))?;
 
     let mut checkout = git_command_for(git_program);
@@ -909,6 +914,42 @@ mod tests {
             io_err
                 .to_string()
                 .contains("Failed to read .SRCINFO header")
+        );
+
+        let exact_limit = format!(
+            "{}\n",
+            "a".repeat(usize::try_from(MAX_CAT_FILE_HEADER_BYTES - 1).expect("limit fits usize"))
+        );
+        let mut exact_reader = BufReader::new(exact_limit.as_bytes());
+        line.clear();
+        let exact_read = read_cat_file_header_line(
+            &mut exact_reader,
+            &mut line,
+            Instant::now() + Duration::from_secs(1),
+            "abc",
+            "demo",
+        )
+        .await
+        .expect("exact-limit header line must succeed");
+        assert_eq!(exact_read as u64, MAX_CAT_FILE_HEADER_BYTES);
+
+        let oversized = vec![b'a'; usize::try_from(MAX_CAT_FILE_HEADER_BYTES + 16).expect("limit")];
+        let mut oversized_reader = BufReader::new(oversized.as_slice());
+        line.clear();
+        let oversized_err = read_cat_file_header_line(
+            &mut oversized_reader,
+            &mut line,
+            Instant::now() + Duration::from_secs(1),
+            "abc",
+            "demo",
+        )
+        .await
+        .expect_err("unbounded header line without newline must be rejected");
+        assert!(
+            oversized_err
+                .to_string()
+                .contains("exceeded the 1024-byte limit"),
+            "{oversized_err}"
         );
     }
 }

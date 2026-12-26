@@ -58,23 +58,125 @@ pub mod types;
 pub(crate) use types::VersionDisplay;
 pub use types::{parse_version, parse_version_or_zero, zero_version};
 
+static LIVE_RUNTIME: std::sync::LazyLock<Result<tokio::runtime::Runtime, String>> =
+    std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("omg-pkg-rt")
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    });
+
+fn live_runtime_from(
+    runtime: &Result<tokio::runtime::Runtime, String>,
+) -> anyhow::Result<&tokio::runtime::Runtime> {
+    runtime
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("Failed to initialize package backend runtime: {error}"))
+}
+
 /// Synchronous CLI readers still need Tokio when a selected backend performs
-/// async subprocess or blocking-worker work. Run it on a separate thread so
-/// callers inside an existing runtime cannot nest a second runtime.
+/// async subprocess or blocking-worker work. Reuse a shared runtime so repeated
+/// calls do not spawn a fresh OS thread and reactor every time; only hop to a
+/// scoped OS thread when already inside an active Tokio runtime.
 fn block_on_live<T: Send>(
     future: impl std::future::Future<Output = anyhow::Result<T>> + Send,
 ) -> anyhow::Result<T> {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .spawn_scoped(scope, || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(future)
-            })?
-            .join()
-            .map_err(|_| anyhow::anyhow!("Package backend worker panicked"))?
-    })
+    let runtime = live_runtime_from(&LIVE_RUNTIME)?;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || runtime.block_on(future))?
+                .join()
+                .map_err(|_| anyhow::anyhow!("Package backend worker panicked"))?
+        })
+    } else {
+        runtime.block_on(future)
+    }
+}
+
+/// Open a path without following a final symlink or blocking on FIFOs, verify
+/// it is a regular file (plus any caller-supplied metadata predicate), and
+/// read at most `max_bytes` bytes. Returns `Ok(None)` on `NotFound` or when
+/// `accept_metadata` returns `Ok(false)`.
+pub(crate) fn read_regular_file_bounded_sync_if<F>(
+    path: &std::path::Path,
+    max_bytes: usize,
+    accept_metadata: F,
+) -> anyhow::Result<Option<(Vec<u8>, std::fs::Metadata)>>
+where
+    F: FnOnce(&std::fs::Metadata) -> anyhow::Result<bool>,
+{
+    use anyhow::Context as _;
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to open {}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    if !accept_metadata(&metadata)? {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= max_bytes,
+        "{} exceeds {max_bytes} byte limit",
+        path.display()
+    );
+    Ok(Some((bytes, metadata)))
+}
+
+pub(crate) fn read_regular_file_bounded_sync(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    Ok(read_regular_file_bounded_sync_if(path, max_bytes, |_| Ok(true))?.map(|(bytes, _)| bytes))
+}
+
+#[cfg(any(feature = "macos", target_os = "macos"))]
+pub(crate) async fn read_regular_file_bounded_async(
+    path: std::path::PathBuf,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    use anyhow::Context as _;
+    tokio::task::spawn_blocking(move || read_regular_file_bounded_sync(&path, max_bytes))
+        .await
+        .context("Bounded regular file reader task failed")?
+}
+
+macro_rules! dispatch_feature {
+    ($cfg:meta, $body:expr, $msg:expr $(, $($arg:tt)*)?) => {{
+        #[cfg($cfg)]
+        {
+            $body
+        }
+        #[cfg(not($cfg))]
+        {
+            anyhow::bail!($msg $(, $($arg)*)?)
+        }
+    }};
 }
 
 fn run_manager_future<T: Send>(
@@ -103,24 +205,21 @@ const fn source_repo_name(source: crate::core::PackageSource) -> &'static str {
     }
 }
 
-#[cfg(feature = "arch")]
 fn package_to_sync_package(pkg: crate::core::Package) -> SyncPackage {
     SyncPackage {
         name: pkg.name,
         version: pkg.version,
         description: pkg.description,
-        repo: "official".to_string(),
+        repo: source_repo_name(pkg.source).to_string(),
         download_size: 0,
         installed: pkg.installed,
     }
 }
 
-#[cfg(feature = "arch")]
 pub fn search_sync(query: &str) -> anyhow::Result<Vec<SyncPackage>> {
     search_sync_for(resolve_backend()?, query)
 }
 
-#[cfg(feature = "arch")]
 fn search_sync_for(backend: Backend, query: &str) -> anyhow::Result<Vec<SyncPackage>> {
     match backend {
         Backend::Mock | Backend::Fedora | Backend::MacOS => {
@@ -128,17 +227,16 @@ fn search_sync_for(backend: Backend, query: &str) -> anyhow::Result<Vec<SyncPack
             let results = run_manager_future(backend, manager.search(query))?;
             Ok(results.into_iter().map(package_to_sync_package).collect())
         }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                apt::search_sync(query)
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled in this build")
-            }
-        }
-        Backend::Arch => alpm_direct::search_sync(query),
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            apt::search_sync(query),
+            "Debian live APT backend is not enabled in this build"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            alpm_direct::search_sync(query),
+            "Arch package backend is not enabled in this build"
+        ),
     }
 }
 
@@ -152,26 +250,16 @@ fn list_explicit_fast_for(backend: Backend) -> anyhow::Result<Vec<String>> {
             let manager = manager_for(backend)?;
             run_manager_future(backend, manager.list_explicit())
         }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                debian_db::list_explicit_fast()
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled in this build")
-            }
-        }
-        Backend::Arch => {
-            #[cfg(feature = "arch")]
-            {
-                alpm_direct::list_explicit_fast()
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("Arch package backend is not enabled in this build")
-            }
-        }
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            debian_db::list_explicit_fast(),
+            "Debian live APT backend is not enabled in this build"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            alpm_direct::list_explicit_fast(),
+            "Arch package backend is not enabled in this build"
+        ),
     }
 }
 
@@ -220,26 +308,16 @@ fn list_installed_fast_for(backend: Backend) -> anyhow::Result<Vec<LocalPackage>
                 })
                 .collect())
         }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                local_packages_from_debian_db()
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled in this build")
-            }
-        }
-        Backend::Arch => {
-            #[cfg(feature = "arch")]
-            {
-                alpm_direct::list_installed_fast()
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("Arch package backend is not enabled in this build")
-            }
-        }
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            local_packages_from_debian_db(),
+            "Debian live APT backend is not enabled in this build"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            alpm_direct::list_installed_fast(),
+            "Arch package backend is not enabled in this build"
+        ),
     }
 }
 
@@ -253,36 +331,21 @@ fn is_installed_fast_for(backend: Backend, name: &str) -> anyhow::Result<bool> {
             let manager = manager_for(backend)?;
             run_manager_future(backend, manager.is_installed(name))
         }
-        Backend::Fedora => {
-            #[cfg(feature = "fedora")]
-            {
-                dnf::DnfPackageManager::new().is_installed_fast(name)
-            }
-            #[cfg(not(feature = "fedora"))]
-            {
-                anyhow::bail!("Fedora package backend is not enabled to query {name}")
-            }
-        }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                debian_db::is_installed_fast(name)
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled to query {name}")
-            }
-        }
-        Backend::Arch => {
-            #[cfg(feature = "arch")]
-            {
-                alpm_direct::is_installed_fast(name)
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("Arch package backend is not enabled to query {name}")
-            }
-        }
+        Backend::Fedora => dispatch_feature!(
+            feature = "fedora",
+            dnf::DnfPackageManager::new().is_installed_fast(name),
+            "Fedora package backend is not enabled to query {name}"
+        ),
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            debian_db::is_installed_fast(name),
+            "Debian live APT backend is not enabled to query {name}"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            alpm_direct::is_installed_fast(name),
+            "Arch package backend is not enabled to query {name}"
+        ),
     }
 }
 
@@ -312,26 +375,16 @@ fn get_package_info_for(
                 installed: package.installed,
             }))
         }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                apt::get_sync_pkg_info(name)
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled to query {name}")
-            }
-        }
-        Backend::Arch => {
-            #[cfg(feature = "arch")]
-            {
-                alpm_direct::get_package_info(name)
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("Arch package backend is not enabled to query {name}")
-            }
-        }
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            apt::get_sync_pkg_info(name),
+            "Debian live APT backend is not enabled to query {name}"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            alpm_direct::get_package_info(name),
+            "Arch package backend is not enabled to query {name}"
+        ),
     }
 }
 
@@ -342,39 +395,24 @@ pub fn list_orphans_fast() -> anyhow::Result<Vec<String>> {
 fn list_orphans_fast_for(backend: Backend) -> anyhow::Result<Vec<String>> {
     match backend {
         Backend::Mock => Ok(Vec::new()),
-        Backend::Fedora => {
-            #[cfg(feature = "fedora")]
-            {
-                block_on_live(dnf::DnfPackageManager::orphan_packages())
-            }
-            #[cfg(not(feature = "fedora"))]
-            {
-                anyhow::bail!("Fedora package backend is not enabled in this build")
-            }
-        }
+        Backend::Fedora => dispatch_feature!(
+            feature = "fedora",
+            block_on_live(dnf::DnfPackageManager::orphan_packages()),
+            "Fedora package backend is not enabled in this build"
+        ),
         Backend::MacOS => {
             anyhow::bail!("Homebrew does not expose an orphan package listing")
         }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                debian_db::list_orphans_fast()
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled in this build")
-            }
-        }
-        Backend::Arch => {
-            #[cfg(feature = "arch")]
-            {
-                alpm_direct::list_orphans_fast()
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("Arch package backend is not enabled in this build")
-            }
-        }
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            debian_db::list_orphans_fast(),
+            "Debian live APT backend is not enabled in this build"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            alpm_direct::list_orphans_fast(),
+            "Arch package backend is not enabled in this build"
+        ),
     }
 }
 
@@ -402,36 +440,21 @@ fn get_counts_for(backend: Backend) -> anyhow::Result<(usize, usize, usize)> {
                 run_manager_future(backend, manager.get_status(false))?;
             Ok((total, explicit, orphans))
         }
-        Backend::MacOS => {
-            #[cfg(any(feature = "macos", target_os = "macos"))]
-            {
-                block_on_live(homebrew::HomebrewPackageManager::new().inventory_counts())
-            }
-            #[cfg(not(any(feature = "macos", target_os = "macos")))]
-            {
-                anyhow::bail!("Homebrew package backend is not enabled in this build")
-            }
-        }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                counts_from_debian_db()
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled in this build")
-            }
-        }
-        Backend::Arch => {
-            #[cfg(feature = "arch")]
-            {
-                pacman_db::get_counts_fast()
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("Arch package backend is not enabled in this build")
-            }
-        }
+        Backend::MacOS => dispatch_feature!(
+            any(feature = "macos", target_os = "macos"),
+            block_on_live(homebrew::HomebrewPackageManager::new().inventory_counts()),
+            "Homebrew package backend is not enabled in this build"
+        ),
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            counts_from_debian_db(),
+            "Debian live APT backend is not enabled in this build"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            pacman_db::get_counts_fast(),
+            "Arch package backend is not enabled in this build"
+        ),
     }
 }
 
@@ -445,26 +468,16 @@ fn get_system_status_for(backend: Backend) -> anyhow::Result<(usize, usize, usiz
             let manager = manager_for(backend)?;
             run_manager_future(backend, manager.get_status(false))
         }
-        Backend::Debian => {
-            #[cfg(feature = "debian")]
-            {
-                apt::get_system_status()
-            }
-            #[cfg(not(feature = "debian"))]
-            {
-                anyhow::bail!("Debian live APT backend is not enabled in this build")
-            }
-        }
-        Backend::Arch => {
-            #[cfg(feature = "arch")]
-            {
-                alpm_ops::get_system_status()
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                anyhow::bail!("Arch package backend is not enabled in this build")
-            }
-        }
+        Backend::Debian => dispatch_feature!(
+            feature = "debian",
+            apt::get_system_status(),
+            "Debian live APT backend is not enabled in this build"
+        ),
+        Backend::Arch => dispatch_feature!(
+            feature = "arch",
+            alpm_ops::get_system_status(),
+            "Arch package backend is not enabled in this build"
+        ),
     }
 }
 
@@ -917,11 +930,8 @@ mod backend_selection_tests {
                 ),
             ],
             || {
-                #[cfg(feature = "arch")]
-                {
-                    let matches = super::search_sync("git").expect("mock search_sync");
-                    assert!(matches.iter().any(|pkg| pkg.name == "git"));
-                }
+                let matches = super::search_sync("git").expect("mock search_sync");
+                assert!(matches.iter().any(|pkg| pkg.name == "git"));
                 assert!(super::list_explicit_fast().is_ok());
                 assert!(super::list_installed_fast().is_ok());
                 assert!(super::is_installed_fast("pacman").is_ok());
@@ -939,7 +949,6 @@ mod backend_selection_tests {
 
         #[cfg(not(feature = "debian"))]
         {
-            #[cfg(feature = "arch")]
             assert!(super::search_sync_for(Backend::Debian, "git").is_err());
             assert!(super::list_explicit_fast_for(Backend::Debian).is_err());
             assert!(super::list_installed_fast_for(Backend::Debian).is_err());
@@ -949,6 +958,9 @@ mod backend_selection_tests {
             assert!(super::get_counts_for(Backend::Debian).is_err());
             assert!(super::get_system_status_for(Backend::Debian).is_err());
         }
+
+        #[cfg(not(feature = "arch"))]
+        assert!(super::search_sync_for(Backend::Arch, "git").is_err());
 
         #[cfg(not(feature = "fedora"))]
         {
@@ -986,6 +998,11 @@ mod backend_selection_tests {
                     ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
                 ],
                 || {
+                    let _ = super::search_sync_for(Backend::Arch, "pacman");
+                    let installed =
+                        super::list_installed_fast_for(Backend::Arch).expect("arch installed");
+                    assert_eq!(installed.len(), 1);
+                    assert_eq!(installed[0].name, "pacman");
                     assert!(
                         super::list_orphans_fast_for(Backend::Arch)
                             .expect("arch orphans")
@@ -995,6 +1012,87 @@ mod backend_selection_tests {
             );
             crate::core::paths::reset_test_overrides();
             super::clear_alpm_cache();
+        }
+    }
+
+    #[test]
+    fn block_on_live_works_outside_and_inside_tokio_runtime() {
+        let init_err = super::live_runtime_from(&Err("init failed".to_string()))
+            .expect_err("runtime init failure must propagate");
+        assert!(init_err.to_string().contains("init failed"));
+        assert_eq!(
+            super::block_on_live(async { Ok::<_, anyhow::Error>(7) })
+                .expect("direct block_on_live"),
+            7
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("outer runtime");
+        let nested =
+            rt.block_on(async { super::block_on_live(async { Ok::<_, anyhow::Error>(9) }) });
+        assert_eq!(nested.expect("nested block_on_live"), 9);
+    }
+
+    #[test]
+    fn package_to_sync_package_preserves_package_source_repo() {
+        let aur_pkg = crate::core::Package {
+            name: "yay".to_string(),
+            version: super::parse_version_or_zero("12.0"),
+            description: "AUR helper".to_string(),
+            source: crate::core::PackageSource::Aur,
+            installed: true,
+        };
+        let sync_pkg = super::package_to_sync_package(aur_pkg);
+        assert_eq!(sync_pkg.repo, "aur");
+        assert!(sync_pkg.installed);
+
+        let official_pkg = crate::core::Package {
+            name: "git".to_string(),
+            version: super::parse_version_or_zero("2.45"),
+            description: "VCS".to_string(),
+            source: crate::core::PackageSource::Official,
+            installed: false,
+        };
+        assert_eq!(
+            super::package_to_sync_package(official_pkg).repo,
+            "official"
+        );
+    }
+
+    #[test]
+    fn read_regular_file_bounded_handles_missing_predicate_limits_and_non_regular() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("missing.bin");
+        assert_eq!(
+            super::read_regular_file_bounded_sync(&missing, 16).expect("missing returns None"),
+            None
+        );
+
+        let file = dir.path().join("data.bin");
+        std::fs::write(&file, b"hello").expect("write file");
+        assert_eq!(
+            super::read_regular_file_bounded_sync(&file, 16).expect("read bounded"),
+            Some(b"hello".to_vec())
+        );
+        assert!(
+            super::read_regular_file_bounded_sync_if(&file, 16, |_| Ok(false))
+                .expect("rejected by predicate")
+                .is_none()
+        );
+        let oversized =
+            super::read_regular_file_bounded_sync(&file, 4).expect_err("oversized file must fail");
+        assert!(oversized.to_string().contains("exceeds 4 byte limit"));
+
+        let dir_err =
+            super::read_regular_file_bounded_sync(dir.path(), 16).expect_err("directory must fail");
+        assert!(dir_err.to_string().contains("not a regular file"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&file, &link).expect("symlink");
+            assert!(super::read_regular_file_bounded_sync(&link, 16).is_err());
         }
     }
 }

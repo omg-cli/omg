@@ -597,7 +597,7 @@ impl VersionDisplay for Version {
     }
 }
 
-/// Uniform borrowed rendering for the backend-dependent [`Version`] type.
+/// Uniform string rendering for the backend-dependent [`Version`] type.
 pub(crate) trait VersionDisplay {
     fn version_string(&self) -> String;
 }
@@ -730,429 +730,6 @@ fn matches_version_requirement(
         VersionComparison::LessOrEqual => !ordering.is_gt(),
         VersionComparison::Greater => ordering.is_gt(),
         VersionComparison::GreaterOrEqual => !ordering.is_lt(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_display_is_borrowed_and_backend_independent() {
-        let version = parse_version("1:2.3.4-5").expect("valid version must parse");
-        assert_eq!(version.version_string(), "1:2.3.4-5");
-    }
-
-    #[cfg(all(feature = "arch", feature = "fedora"))]
-    #[test]
-    fn rpm_release_round_trips_without_relaxing_arch_parsing() {
-        let evr = "2:1.0-1.fc44";
-        assert!(parse_version(evr).is_none());
-        for version in [rpm_version(evr), parse_version("1:2.3-4").unwrap()] {
-            let encoded = serde_json::to_string(&version).unwrap();
-            let decoded: Version = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(decoded, version);
-        }
-        assert_eq!(rpm_version(evr).version_string(), evr);
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn version_parser_rejects_nul_before_native_comparison() {
-        for raw in ["1\0-1", "0:2\0-1", "1.18446744073709551616\0-1"] {
-            assert!(
-                parse_version(raw).is_none(),
-                "invalid C-string version {raw:?}"
-            );
-        }
-        assert!(parse_version("0:2-1").is_some());
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn version_comparison_preserves_optional_epoch_and_release_semantics() {
-        use std::cmp::Ordering;
-
-        for (left, right, expected) in [
-            ("0:1.0-1", "1.0-1", Ordering::Equal),
-            ("0:2.0-1", "3.0-1", Ordering::Less),
-            ("0:3.0-1", "2.0-1", Ordering::Greater),
-            ("0:1.0-1", "1.0-2", Ordering::Less),
-            ("1:1.0-1", "9.0-1", Ordering::Greater),
-            ("1:1.0-1", "0:9.0-1", Ordering::Greater),
-            ("1.0", "1.0-1", Ordering::Equal),
-            ("1.0", "2.0-1", Ordering::Less),
-            ("2.0", "1.0-1", Ordering::Greater),
-        ] {
-            let left_version = parse_version(left).expect("valid comparison version must parse");
-            let right_version = parse_version(right).expect("valid comparison version must parse");
-            assert_eq!(
-                compare_versions(&left_version, &right_version),
-                expected,
-                "{left} vs {right}"
-            );
-            assert_eq!(
-                compare_versions(&right_version, &left_version),
-                expected.reverse(),
-                "{right} vs {left}"
-            );
-        }
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn versionless_virtual_requirements_accept_only_same_name_provisions() {
-        for provision in ["virtual-api", "virtual-api=2"] {
-            assert!(provision_satisfies("virtual-api", provision), "{provision}");
-            assert!(
-                !provision_satisfies("other-api", provision),
-                "a different virtual name must reject {provision}"
-            );
-            assert!(
-                !provision_satisfies("virtual-api>=3", provision),
-                "a versioned requirement must reject {provision}"
-            );
-        }
-        assert!(provision_satisfies("virtual-api>=2", "virtual-api=2"));
-        assert!(!provision_satisfies("virtual-api>=2", "virtual-api>=2"));
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn dependency_versions_preserve_unconstrained_and_ordered_relations() {
-        for candidate in ["0", "1:2.0-1", "999-9"] {
-            assert!(
-                dependency_version_satisfies("widget", candidate),
-                "{candidate}"
-            );
-        }
-        for (relation, accepted, rejected) in [
-            ("widget=2", "2", "3"),
-            ("widget>=2", "2", "1"),
-            ("widget<=2", "2", "3"),
-            ("widget>2", "3", "2"),
-            ("widget<2", "1", "2"),
-        ] {
-            assert!(
-                dependency_version_satisfies(relation, accepted),
-                "{relation} with {accepted}"
-            );
-            assert!(
-                !dependency_version_satisfies(relation, rejected),
-                "{relation} with {rejected}"
-            );
-        }
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn dependency_and_provision_relations_reject_invalid_pacman_syntax() {
-        for invalid in ["widget>=", "widget=1=2", "widget >=2", "widget/path"] {
-            assert!(!dependency_version_satisfies(invalid, "2"), "{invalid}");
-        }
-        assert!(!provision_satisfies("virtual-api", "virtual-api>=2"));
-        assert!(!provision_satisfies("virtual-api", "virtual-api=1=2"));
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn dependency_and_provision_relations_preserve_pacman_optional_components() {
-        for (relation, version) in [
-            ("widget=0:1", "1"),
-            ("widget=1-1", "1"),
-            ("widget=1", "1-2"),
-            ("widget<1.999999999999999999999999999", "1.2"),
-        ] {
-            assert!(
-                dependency_version_satisfies(relation, version),
-                "{relation} {version}"
-            );
-        }
-        assert!(provision_satisfies("virtual-api=1-1", "virtual-api=1"));
-        assert!(provision_satisfies("virtual-api=0:1", "virtual-api=1"));
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn dependency_and_provision_relations_preserve_shared_library_names() {
-        assert!(provision_satisfies("libexample.so", "libexample.so=1-64"));
-        assert!(provision_satisfies(
-            "libexample.so>=1",
-            "libexample.so=1-64"
-        ));
-        assert!(provision_satisfies(
-            "lib:libexample.so.1",
-            "lib:libexample.so.1"
-        ));
-        assert!(!provision_satisfies(
-            "lib:libexample.so.1",
-            "lib:libexample.so.2"
-        ));
-        assert!(!provision_satisfies(
-            "lib:libexample.so.1",
-            "lib:libexample.so.01"
-        ));
-        assert!(!provision_satisfies(
-            "lib:libexample.so.1",
-            "lib32:libexample.so.1"
-        ));
-        assert!(!provision_satisfies(
-            "lib:libexample.so.1",
-            "libexample.so=1-64"
-        ));
-        assert!(!provision_satisfies(
-            "lib:libexample.so.1",
-            "lib:libexample.so.1\0"
-        ));
-        assert!(dependency_version_satisfies("lib:libexample.so.1", "2-1"));
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn native_relation_helpers_refuse_nul_dependencies() {
-        assert!(!dependency_version_satisfies("widget>=1\0", "2"));
-        assert!(!provision_satisfies("virtual>=1\0", "virtual=2"));
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn native_relation_helpers_refuse_nul_candidates() {
-        assert!(!dependency_version_satisfies("widget>=1", "2\0"));
-        assert!(!dependency_version_satisfies("widget", "2\0"));
-    }
-
-    #[cfg(feature = "arch")]
-    #[test]
-    fn native_relation_helpers_refuse_nul_provisions() {
-        assert!(!provision_satisfies("virtual>=1", "virtual=2\0"));
-        assert!(!provision_satisfies("virtual", "virtual\0"));
-    }
-
-    /// ARCH-R14 regression: a version string that fails the strict parser
-    /// must be surfaced to the caller as `None` (arch) so the call site can
-    /// skip or error, and must never silently compare as a fabricated `0`.
-    /// Versions that always parsed cleanly keep their exact rendering.
-    #[cfg(feature = "arch")]
-    #[test]
-    fn unparseable_version_is_rejected_and_valid_versions_keep_their_value() {
-        for bad in [
-            "not a version",
-            "版本-1",
-            "1.0-1-1",
-            "999999999999999999999999999999:1.0-1",
-            "1.0-999999999999999999999999999999",
-        ] {
-            assert!(
-                parse_version(bad).is_none(),
-                "{bad:?} must fail the strict parser"
-            );
-        }
-        for good in ["0", "0.11", "1:2.3.4-5", "6.0.1-1"] {
-            let parsed = parse_version(good).unwrap_or_else(|| panic!("{good:?} must parse"));
-            assert_eq!(parsed.version_string(), good);
-        }
-    }
-
-    #[test]
-    fn canonical_debian_comparator_orders_policy_edge_cases() {
-        use std::cmp::Ordering;
-
-        let cases = [
-            ("1.0~rc1", "1.0", Ordering::Less),
-            ("1.0a", "1.0+", Ordering::Less),
-            ("1.0+", "1.0.", Ordering::Less),
-            ("1.0000000000000000000001", "1.1", Ordering::Equal),
-            ("1.99999999999999999999999999", "1.10", Ordering::Greater),
-            ("2:0", "1:999999999999999999999", Ordering::Greater),
-        ];
-        for (left, right, expected) in cases {
-            assert_eq!(compare_deb_versions(left, right), expected);
-            assert_eq!(compare_deb_versions(right, left), expected.reverse());
-        }
-    }
-
-    #[cfg(not(feature = "arch"))]
-    #[test]
-    fn deb_version_comparison_follows_dpkg_ordering() {
-        // Regression: bare-String comparison called 1.9 > 1.10 and hid
-        // security updates on non-Arch builds.
-        let v = |s: &str| Version::new(s);
-        assert!(v("1.10") > v("1.9"));
-        assert!(v("5.10-1") > v("5.9-1"));
-        assert!(v("10.0") > v("2.0"));
-        assert!(v("20251231") > v("20250101"));
-        assert!(v("2.0") < v("1:1.0"), "epoch dominates upstream part");
-        assert!(v("1.0") > v("1.0~rc1"), "tilde sorts before everything");
-        assert!(v("1.0-2") > v("1.0-1"));
-        assert_eq!(v("1.0"), v("1.0"));
-        assert!(v("1.0a") < v("1.0b"));
-        assert!(v("1.0") < v("1.01"));
-    }
-
-    #[cfg(not(feature = "arch"))]
-    #[test]
-    fn deb_version_equality_and_hash_agree_with_ordering() {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-
-        for (left, right) in [
-            ("1.01", "1.1"),
-            ("0:1.0", "1.0"),
-            ("01:1.0", "1:1.0"),
-            ("1.0", "1.0-0"),
-            ("1.0-00", "1.0-0"),
-            ("1.0a0", "1.0a"),
-            ("1.0000000000000000000001", "1.1"),
-        ] {
-            let a = Version::new(left);
-            let b = Version::new(right);
-            assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
-            assert_eq!(a, b, "equal ordering for {left} and {right}");
-            let mut a_hash = DefaultHasher::new();
-            let mut b_hash = DefaultHasher::new();
-            a.hash(&mut a_hash);
-            b.hash(&mut b_hash);
-            assert_eq!(
-                a_hash.finish(),
-                b_hash.finish(),
-                "hashes for {left} and {right}"
-            );
-            assert_eq!(a.as_str(), left);
-            assert_eq!(serde_json::to_string(&a).unwrap(), format!("\"{left}\""));
-        }
-    }
-
-    #[test]
-    fn orphan_rule_matches_pacman_qdt_definition() {
-        // Explicitly installed packages are never orphans.
-        assert!(!is_orphan_package(true, true));
-        assert!(!is_orphan_package(true, false));
-        // Required by another package: not an orphan.
-        assert!(!is_orphan_package(false, false));
-        // Nothing requires it: an orphan, even if some package lists it in
-        // `%OPTDEPENDS%` (optdepends do not keep a package alive).
-        assert!(is_orphan_package(false, true));
-    }
-
-    #[test]
-    fn contains_ignore_case_matches_ascii_and_rejects_non_ascii_queries() {
-        assert!(contains_ignore_case("Firefox Web Browser", "fireFox"));
-        assert!(contains_ignore_case("abc", ""));
-        assert!(!contains_ignore_case("ab", "abc"));
-    }
-
-    #[test]
-    fn debian_epoch_comparison_never_overflows_u64() {
-        assert_eq!(
-            compare_deb_versions("18446744073709551616:1.0", "1:1.0"),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            compare_deb_versions("+1:1.0", "1:1.0"),
-            std::cmp::Ordering::Less
-        );
-    }
-
-    #[cfg(feature = "fedora")]
-    #[test]
-    fn rpm_version_uses_rpm_caret_ordering_and_agrees_with_eq() {
-        let caret = rpm_version("1.0^git1-1.fc44");
-        let point = rpm_version("1.0.1-1.fc44");
-        assert!(caret < point, "RPM caret snapshot must sort before 1.0.1");
-
-        let zero_epoch = rpm_version("0:1.0-1");
-        let plain = rpm_version("1.0-1");
-        assert_eq!(
-            zero_epoch.partial_cmp(&plain),
-            Some(std::cmp::Ordering::Equal)
-        );
-        assert_eq!(zero_epoch, plain);
-    }
-
-    #[cfg(all(feature = "arch", feature = "fedora"))]
-    #[test]
-    fn arch_fedora_version_ord_eq_hash_and_compare_versions_contracts() {
-        use std::cmp::Ordering;
-        use std::hash::{DefaultHasher, Hash, Hasher};
-
-        let hash_of = |v: &Version| {
-            let mut hasher = DefaultHasher::new();
-            v.hash(&mut hasher);
-            hasher.finish()
-        };
-
-        let arch_zero = parse_version("0:1.0-1").expect("valid arch version");
-        let arch_plain = parse_version("1.0-1").expect("valid arch version");
-        let arch_9 = parse_version("1.9-1").expect("valid arch version");
-        let arch_10 = parse_version("1.10-1").expect("valid arch version");
-        let rpm_caret = rpm_version("1.0^git1-1.fc44");
-        let rpm_point = rpm_version("1.0.1-1.fc44");
-        let rpm_zero = rpm_version("0:1.0-1");
-        let rpm_plain = rpm_version("1.0-1");
-        let rpm_1_2 = rpm_version("1.2-1");
-
-        // compare_versions uses native semantics on matching variants and
-        // discriminant order across variants (never lexicographical cycles).
-        assert_eq!(compare_versions(&arch_zero, &arch_plain), Ordering::Equal);
-        assert_eq!(compare_versions(&arch_9, &arch_10), Ordering::Less);
-        assert_eq!(compare_versions(&rpm_caret, &rpm_point), Ordering::Less);
-        assert_eq!(compare_versions(&rpm_zero, &rpm_plain), Ordering::Equal);
-        assert_eq!(compare_versions(&arch_10, &rpm_1_2), Ordering::Less);
-        assert_eq!(compare_versions(&rpm_1_2, &arch_9), Ordering::Greater);
-
-        // Eq, Ord, PartialOrd, and Hash agree on every pair and are transitive.
-        let samples = [
-            arch_zero, arch_plain, arch_9, arch_10, rpm_caret, rpm_point, rpm_zero, rpm_plain,
-            rpm_1_2,
-        ];
-        for a in &samples {
-            for b in &samples {
-                let ord = a.cmp(b);
-                assert_eq!(a.partial_cmp(b), Some(ord));
-                assert_eq!(a == b, ord.is_eq(), "{a} vs {b}");
-                assert_eq!(b.cmp(a), ord.reverse(), "{b} vs {a}");
-                if a == b {
-                    assert_eq!(hash_of(a), hash_of(b), "equal versions must hash equally");
-                }
-                for c in &samples {
-                    if a <= b && b <= c {
-                        assert!(a <= c, "transitivity failed: {a} <= {b} <= {c}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(all(not(feature = "arch"), feature = "fedora"))]
-    #[test]
-    fn deb_fedora_version_ord_eq_hash_contracts() {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-
-        let hash_of = |v: &Version| {
-            let mut hasher = DefaultHasher::new();
-            v.hash(&mut hasher);
-            hasher.finish()
-        };
-
-        let samples = [
-            Version::new("0:1.0-0"),
-            Version::new("1.0"),
-            Version::new("1.10"),
-            rpm_version("0:1.0-1"),
-            rpm_version("1.0-01"),
-            rpm_version("1.0^git1-1.fc44"),
-            rpm_version("1.0.1-1.fc44"),
-        ];
-        for a in &samples {
-            for b in &samples {
-                let ord = a.cmp(b);
-                assert_eq!(a.partial_cmp(b), Some(ord));
-                assert_eq!(a == b, ord.is_eq(), "{a} vs {b}");
-                assert_eq!(b.cmp(a), ord.reverse(), "{b} vs {a}");
-                if a == b {
-                    assert_eq!(hash_of(a), hash_of(b), "equal versions must hash equally");
-                }
-            }
-        }
     }
 }
 
@@ -1381,9 +958,416 @@ pub(crate) fn qualified_package_name<'a>(
 }
 
 #[cfg(test)]
-mod deb_version_tests {
-    use super::compare_deb_versions;
+mod tests {
+    use super::*;
     use std::cmp::Ordering;
+
+    #[test]
+    fn version_display_is_backend_independent() {
+        let version = parse_version("1:2.3.4-5").expect("valid version must parse");
+        assert_eq!(version.version_string(), "1:2.3.4-5");
+    }
+
+    #[cfg(all(feature = "arch", feature = "fedora"))]
+    #[test]
+    fn rpm_release_round_trips_without_relaxing_arch_parsing() {
+        let evr = "2:1.0-1.fc44";
+        assert!(parse_version(evr).is_none());
+        for version in [rpm_version(evr), parse_version("1:2.3-4").unwrap()] {
+            let encoded = serde_json::to_string(&version).unwrap();
+            let decoded: Version = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, version);
+        }
+        assert_eq!(rpm_version(evr).version_string(), evr);
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn version_parser_rejects_nul_before_native_comparison() {
+        for raw in ["1\0-1", "0:2\0-1", "1.18446744073709551616\0-1"] {
+            assert!(
+                parse_version(raw).is_none(),
+                "invalid C-string version {raw:?}"
+            );
+        }
+        assert!(parse_version("0:2-1").is_some());
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn version_comparison_preserves_optional_epoch_and_release_semantics() {
+        for (left, right, expected) in [
+            ("0:1.0-1", "1.0-1", Ordering::Equal),
+            ("0:2.0-1", "3.0-1", Ordering::Less),
+            ("0:3.0-1", "2.0-1", Ordering::Greater),
+            ("0:1.0-1", "1.0-2", Ordering::Less),
+            ("1:1.0-1", "9.0-1", Ordering::Greater),
+            ("1:1.0-1", "0:9.0-1", Ordering::Greater),
+            ("1.0", "1.0-1", Ordering::Equal),
+            ("1.0", "2.0-1", Ordering::Less),
+            ("2.0", "1.0-1", Ordering::Greater),
+        ] {
+            let left_version = parse_version(left).expect("valid comparison version must parse");
+            let right_version = parse_version(right).expect("valid comparison version must parse");
+            assert_eq!(
+                compare_versions(&left_version, &right_version),
+                expected,
+                "{left} vs {right}"
+            );
+            assert_eq!(
+                compare_versions(&right_version, &left_version),
+                expected.reverse(),
+                "{right} vs {left}"
+            );
+        }
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn versionless_virtual_requirements_accept_only_same_name_provisions() {
+        for provision in ["virtual-api", "virtual-api=2"] {
+            assert!(provision_satisfies("virtual-api", provision), "{provision}");
+            assert!(
+                !provision_satisfies("other-api", provision),
+                "a different virtual name must reject {provision}"
+            );
+            assert!(
+                !provision_satisfies("virtual-api>=3", provision),
+                "a versioned requirement must reject {provision}"
+            );
+        }
+        assert!(provision_satisfies("virtual-api>=2", "virtual-api=2"));
+        assert!(!provision_satisfies("virtual-api>=2", "virtual-api>=2"));
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn dependency_versions_preserve_unconstrained_and_ordered_relations() {
+        for candidate in ["0", "1:2.0-1", "999-9"] {
+            assert!(
+                dependency_version_satisfies("widget", candidate),
+                "{candidate}"
+            );
+        }
+        for (relation, accepted, rejected) in [
+            ("widget=2", "2", "3"),
+            ("widget>=2", "2", "1"),
+            ("widget<=2", "2", "3"),
+            ("widget>2", "3", "2"),
+            ("widget<2", "1", "2"),
+        ] {
+            assert!(
+                dependency_version_satisfies(relation, accepted),
+                "{relation} with {accepted}"
+            );
+            assert!(
+                !dependency_version_satisfies(relation, rejected),
+                "{relation} with {rejected}"
+            );
+        }
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn dependency_and_provision_relations_reject_invalid_pacman_syntax() {
+        for invalid in ["widget>=", "widget=1=2", "widget >=2", "widget/path"] {
+            assert!(!dependency_version_satisfies(invalid, "2"), "{invalid}");
+        }
+        assert!(!provision_satisfies("virtual-api", "virtual-api>=2"));
+        assert!(!provision_satisfies("virtual-api", "virtual-api=1=2"));
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn dependency_and_provision_relations_preserve_pacman_optional_components() {
+        for (relation, version) in [
+            ("widget=0:1", "1"),
+            ("widget=1-1", "1"),
+            ("widget=1", "1-2"),
+            ("widget<1.999999999999999999999999999", "1.2"),
+        ] {
+            assert!(
+                dependency_version_satisfies(relation, version),
+                "{relation} {version}"
+            );
+        }
+        assert!(provision_satisfies("virtual-api=1-1", "virtual-api=1"));
+        assert!(provision_satisfies("virtual-api=0:1", "virtual-api=1"));
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn dependency_and_provision_relations_preserve_shared_library_names() {
+        assert!(provision_satisfies("libexample.so", "libexample.so=1-64"));
+        assert!(provision_satisfies(
+            "libexample.so>=1",
+            "libexample.so=1-64"
+        ));
+        assert!(provision_satisfies(
+            "lib:libexample.so.1",
+            "lib:libexample.so.1"
+        ));
+        assert!(!provision_satisfies(
+            "lib:libexample.so.1",
+            "lib:libexample.so.2"
+        ));
+        assert!(!provision_satisfies(
+            "lib:libexample.so.1",
+            "lib:libexample.so.01"
+        ));
+        assert!(!provision_satisfies(
+            "lib:libexample.so.1",
+            "lib32:libexample.so.1"
+        ));
+        assert!(!provision_satisfies(
+            "lib:libexample.so.1",
+            "libexample.so=1-64"
+        ));
+        assert!(!provision_satisfies(
+            "lib:libexample.so.1",
+            "lib:libexample.so.1\0"
+        ));
+        assert!(dependency_version_satisfies("lib:libexample.so.1", "2-1"));
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn native_relation_helpers_refuse_nul_dependencies() {
+        assert!(!dependency_version_satisfies("widget>=1\0", "2"));
+        assert!(!provision_satisfies("virtual>=1\0", "virtual=2"));
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn native_relation_helpers_refuse_nul_candidates() {
+        assert!(!dependency_version_satisfies("widget>=1", "2\0"));
+        assert!(!dependency_version_satisfies("widget", "2\0"));
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn native_relation_helpers_refuse_nul_provisions() {
+        assert!(!provision_satisfies("virtual>=1", "virtual=2\0"));
+        assert!(!provision_satisfies("virtual", "virtual\0"));
+    }
+
+    /// ARCH-R14 regression: a version string that fails the strict parser
+    /// must be surfaced to the caller as `None` (arch) so the call site can
+    /// skip or error, and must never silently compare as a fabricated `0`.
+    /// Versions that always parsed cleanly keep their exact rendering.
+    #[cfg(feature = "arch")]
+    #[test]
+    fn unparseable_version_is_rejected_and_valid_versions_keep_their_value() {
+        for bad in [
+            "not a version",
+            "版本-1",
+            "1.0-1-1",
+            "999999999999999999999999999999:1.0-1",
+            "1.0-999999999999999999999999999999",
+        ] {
+            assert!(
+                parse_version(bad).is_none(),
+                "{bad:?} must fail the strict parser"
+            );
+        }
+        for good in ["0", "0.11", "1:2.3.4-5", "6.0.1-1"] {
+            let parsed = parse_version(good).unwrap_or_else(|| panic!("{good:?} must parse"));
+            assert_eq!(parsed.version_string(), good);
+        }
+    }
+
+    #[test]
+    fn canonical_debian_comparator_orders_policy_edge_cases() {
+        let cases = [
+            ("1.0~rc1", "1.0", Ordering::Less),
+            ("1.0a", "1.0+", Ordering::Less),
+            ("1.0+", "1.0.", Ordering::Less),
+            ("1.0000000000000000000001", "1.1", Ordering::Equal),
+            ("1.99999999999999999999999999", "1.10", Ordering::Greater),
+            ("2:0", "1:999999999999999999999", Ordering::Greater),
+        ];
+        for (left, right, expected) in cases {
+            assert_eq!(compare_deb_versions(left, right), expected);
+            assert_eq!(compare_deb_versions(right, left), expected.reverse());
+        }
+    }
+
+    #[cfg(not(feature = "arch"))]
+    #[test]
+    fn deb_version_comparison_follows_dpkg_ordering() {
+        // Regression: bare-String comparison called 1.9 > 1.10 and hid
+        // security updates on non-Arch builds.
+        let v = |s: &str| Version::new(s);
+        assert!(v("1.10") > v("1.9"));
+        assert!(v("5.10-1") > v("5.9-1"));
+        assert!(v("10.0") > v("2.0"));
+        assert!(v("20251231") > v("20250101"));
+        assert!(v("2.0") < v("1:1.0"), "epoch dominates upstream part");
+        assert!(v("1.0") > v("1.0~rc1"), "tilde sorts before everything");
+        assert!(v("1.0-2") > v("1.0-1"));
+        assert_eq!(v("1.0"), v("1.0"));
+        assert!(v("1.0a") < v("1.0b"));
+        assert!(v("1.0") < v("1.01"));
+    }
+
+    #[cfg(not(feature = "arch"))]
+    #[test]
+    fn deb_version_equality_and_hash_agree_with_ordering() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        for (left, right) in [
+            ("1.01", "1.1"),
+            ("0:1.0", "1.0"),
+            ("01:1.0", "1:1.0"),
+            ("1.0", "1.0-0"),
+            ("1.0-00", "1.0-0"),
+            ("1.0a0", "1.0a"),
+            ("1.0000000000000000000001", "1.1"),
+        ] {
+            let a = Version::new(left);
+            let b = Version::new(right);
+            assert_eq!(a.cmp(&b), Ordering::Equal);
+            assert_eq!(a, b, "equal ordering for {left} and {right}");
+            let mut a_hash = DefaultHasher::new();
+            let mut b_hash = DefaultHasher::new();
+            a.hash(&mut a_hash);
+            b.hash(&mut b_hash);
+            assert_eq!(
+                a_hash.finish(),
+                b_hash.finish(),
+                "hashes for {left} and {right}"
+            );
+            assert_eq!(a.as_str(), left);
+            assert_eq!(serde_json::to_string(&a).unwrap(), format!("\"{left}\""));
+        }
+    }
+
+    #[test]
+    fn orphan_rule_matches_pacman_qdt_definition() {
+        // Explicitly installed packages are never orphans.
+        assert!(!is_orphan_package(true, true));
+        assert!(!is_orphan_package(true, false));
+        // Required by another package: not an orphan.
+        assert!(!is_orphan_package(false, false));
+        // Nothing requires it: an orphan, even if some package lists it in
+        // `%OPTDEPENDS%` (optdepends do not keep a package alive).
+        assert!(is_orphan_package(false, true));
+    }
+
+    #[test]
+    fn contains_ignore_case_matches_ascii_and_rejects_non_ascii_queries() {
+        assert!(contains_ignore_case("Firefox Web Browser", "fireFox"));
+        assert!(contains_ignore_case("abc", ""));
+        assert!(!contains_ignore_case("ab", "abc"));
+    }
+
+    #[test]
+    fn debian_epoch_comparison_never_overflows_u64() {
+        assert_eq!(
+            compare_deb_versions("18446744073709551616:1.0", "1:1.0"),
+            Ordering::Greater
+        );
+        assert_eq!(compare_deb_versions("+1:1.0", "1:1.0"), Ordering::Less);
+    }
+
+    #[cfg(feature = "fedora")]
+    #[test]
+    fn rpm_version_uses_rpm_caret_ordering_and_agrees_with_eq() {
+        let caret = rpm_version("1.0^git1-1.fc44");
+        let point = rpm_version("1.0.1-1.fc44");
+        assert!(caret < point, "RPM caret snapshot must sort before 1.0.1");
+
+        let zero_epoch = rpm_version("0:1.0-1");
+        let plain = rpm_version("1.0-1");
+        assert_eq!(zero_epoch.partial_cmp(&plain), Some(Ordering::Equal));
+        assert_eq!(zero_epoch, plain);
+    }
+
+    #[cfg(all(feature = "arch", feature = "fedora"))]
+    #[test]
+    fn arch_fedora_version_ord_eq_hash_and_compare_versions_contracts() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let hash_of = |v: &Version| {
+            let mut hasher = DefaultHasher::new();
+            v.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let arch_zero = parse_version("0:1.0-1").expect("valid arch version");
+        let arch_plain = parse_version("1.0-1").expect("valid arch version");
+        let arch_9 = parse_version("1.9-1").expect("valid arch version");
+        let arch_10 = parse_version("1.10-1").expect("valid arch version");
+        let rpm_caret = rpm_version("1.0^git1-1.fc44");
+        let rpm_point = rpm_version("1.0.1-1.fc44");
+        let rpm_zero = rpm_version("0:1.0-1");
+        let rpm_plain = rpm_version("1.0-1");
+        let rpm_1_2 = rpm_version("1.2-1");
+
+        // compare_versions uses native semantics on matching variants and
+        // discriminant order across variants (never lexicographical cycles).
+        assert_eq!(compare_versions(&arch_zero, &arch_plain), Ordering::Equal);
+        assert_eq!(compare_versions(&arch_9, &arch_10), Ordering::Less);
+        assert_eq!(compare_versions(&rpm_caret, &rpm_point), Ordering::Less);
+        assert_eq!(compare_versions(&rpm_zero, &rpm_plain), Ordering::Equal);
+        assert_eq!(compare_versions(&arch_10, &rpm_1_2), Ordering::Less);
+        assert_eq!(compare_versions(&rpm_1_2, &arch_9), Ordering::Greater);
+
+        // Eq, Ord, PartialOrd, and Hash agree on every pair and are transitive.
+        let samples = [
+            arch_zero, arch_plain, arch_9, arch_10, rpm_caret, rpm_point, rpm_zero, rpm_plain,
+            rpm_1_2,
+        ];
+        for a in &samples {
+            for b in &samples {
+                let ord = a.cmp(b);
+                assert_eq!(a.partial_cmp(b), Some(ord));
+                assert_eq!(a == b, ord.is_eq(), "{a} vs {b}");
+                assert_eq!(b.cmp(a), ord.reverse(), "{b} vs {a}");
+                if a == b {
+                    assert_eq!(hash_of(a), hash_of(b), "equal versions must hash equally");
+                }
+                for c in &samples {
+                    if a <= b && b <= c {
+                        assert!(a <= c, "transitivity failed: {a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "arch"), feature = "fedora"))]
+    #[test]
+    fn deb_fedora_version_ord_eq_hash_contracts() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let hash_of = |v: &Version| {
+            let mut hasher = DefaultHasher::new();
+            v.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let samples = [
+            Version::new("0:1.0-0"),
+            Version::new("1.0"),
+            Version::new("1.10"),
+            rpm_version("0:1.0-1"),
+            rpm_version("1.0-01"),
+            rpm_version("1.0^git1-1.fc44"),
+            rpm_version("1.0.1-1.fc44"),
+        ];
+        for a in &samples {
+            for b in &samples {
+                let ord = a.cmp(b);
+                assert_eq!(a.partial_cmp(b), Some(ord));
+                assert_eq!(a == b, ord.is_eq(), "{a} vs {b}");
+                assert_eq!(b.cmp(a), ord.reverse(), "{b} vs {a}");
+                if a == b {
+                    assert_eq!(hash_of(a), hash_of(b), "equal versions must hash equally");
+                }
+            }
+        }
+    }
 
     #[test]
     fn compare_deb_versions_handles_equal_strings_and_tilde_ordering() {
@@ -1394,9 +1378,9 @@ mod deb_version_tests {
 
     #[test]
     fn sync_and_local_packages_convert_into_official_packages() {
-        let sync_pkg = super::SyncPackage {
+        let sync_pkg = SyncPackage {
             name: "ripgrep".to_string(),
-            version: super::parse_version_or_zero("14.1.0"),
+            version: parse_version_or_zero("14.1.0"),
             description: "fast search".to_string(),
             repo: "extra".to_string(),
             download_size: 1024,
@@ -1408,9 +1392,9 @@ mod deb_version_tests {
         assert_eq!(from_sync.source, crate::core::PackageSource::Official);
         assert!(!from_sync.installed);
 
-        let local_pkg = super::LocalPackage {
+        let local_pkg = LocalPackage {
             name: "fd".to_string(),
-            version: super::parse_version_or_zero("10.0.0"),
+            version: parse_version_or_zero("10.0.0"),
             description: "fast find".to_string(),
             install_size: 2048,
             reason: "explicit",
@@ -1428,31 +1412,31 @@ mod deb_version_tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.db");
         assert_eq!(
-            super::FileStamp::read_regular_file(&missing, "not a file").unwrap(),
+            FileStamp::read_regular_file(&missing, "not a file").unwrap(),
             None
         );
 
-        let err = super::FileStamp::read_regular_file(dir.path(), "expected regular file")
+        let err = FileStamp::read_regular_file(dir.path(), "expected regular file")
             .expect_err("directory must be rejected");
         assert!(err.to_string().contains("expected regular file"));
 
         let file = dir.path().join("status");
         std::fs::write(&file, b"v1").unwrap();
-        let before = super::FileStamp::read_regular_file(&file, "not a file")
+        let before = FileStamp::read_regular_file(&file, "not a file")
             .unwrap()
             .expect("existing regular file");
-        let same = super::FileStamp::read_regular_file(&file, "not a file")
+        let same = FileStamp::read_regular_file(&file, "not a file")
             .unwrap()
             .expect("unchanged regular file");
         assert_eq!(before, same);
 
         std::fs::write(&file, b"version-2").unwrap();
-        let after = super::FileStamp::read_regular_file(&file, "not a file")
+        let after = FileStamp::read_regular_file(&file, "not a file")
             .unwrap()
             .expect("updated regular file");
         assert_ne!(before, after);
 
-        let not_dir_err = super::FileStamp::read_regular_file(&file.join("child"), "not a file")
+        let not_dir_err = FileStamp::read_regular_file(&file.join("child"), "not a file")
             .expect_err("non-NotFound metadata error must propagate");
         assert_ne!(not_dir_err.kind(), std::io::ErrorKind::NotFound);
     }

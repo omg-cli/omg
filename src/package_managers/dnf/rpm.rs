@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 
+#[cfg(test)]
 use super::DnfPackageManager;
 
 pub(in crate::package_managers) mod evr;
@@ -22,6 +23,11 @@ fn validate_pair(left: &str, right: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn compare_validated_pair(left: &str, right: &str) -> Result<std::cmp::Ordering> {
+    validate_pair(left, right)?;
+    Ok(evr::compare_pair(left, right))
+}
+
 pub(super) async fn compare_update_versions(left: &str, right: &str) -> Result<std::cmp::Ordering> {
     validate_pair(left, right)?;
     if left.len() + right.len() <= 512 {
@@ -31,24 +37,9 @@ pub(super) async fn compare_update_versions(left: &str, right: &str) -> Result<s
     Ok(tokio::task::spawn_blocking(move || evr::compare_pair(&left, &right)).await?)
 }
 
+#[cfg(test)]
 impl DnfPackageManager {
-    pub(super) async fn compare_native_evrs(pairs: Vec<(String, String)>) -> Result<Vec<i32>> {
-        if pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-        for (left, right) in &pairs {
-            validate_pair(left, right)?;
-        }
-        // Small comparisons no longer need I/O or a blocking worker. Keep
-        // large advisory and catalog batches off the async executor.
-        if pairs.len() <= 8 && pairs.iter().all(|(a, b)| a.len() + b.len() <= 512) {
-            return Ok(evr::compare(&pairs));
-        }
-        Ok(tokio::task::spawn_blocking(move || evr::compare(&pairs)).await?)
-    }
-
     // Differential test oracle only. Production comparisons never execute RPM.
-    #[cfg(test)]
     async fn compare_evrs_via_rpm(pairs: &[(String, String)]) -> Result<Vec<i32>> {
         let mut results = Vec::with_capacity(pairs.len());
         let mut pairs = pairs.iter().peekable();

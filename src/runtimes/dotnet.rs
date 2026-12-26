@@ -2,7 +2,6 @@
 
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::common::{
@@ -25,7 +24,9 @@ pub(crate) type DotnetVersion = super::common::ReleaseVersion;
 pub(crate) struct DotnetManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
+    #[cfg(test)]
+    use_custom_client: bool,
 }
 
 impl DotnetManager {
@@ -33,7 +34,9 @@ impl DotnetManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/dotnet"),
-            client: download_client(),
+            client: download_client().clone(),
+            #[cfg(test)]
+            use_custom_client: false,
         }
     }
 
@@ -54,7 +57,7 @@ impl DotnetManager {
     async fn fetch_metadata(&self, url: &str) -> Result<serde_json::Value> {
         let source = crate::core::http::redact_url(url);
         #[cfg(test)]
-        if !std::ptr::eq(self.client, download_client()) {
+        if self.use_custom_client {
             let response = self
                 .client
                 .get(url)
@@ -172,7 +175,7 @@ impl DotnetManager {
         println!("{} Downloading {filename}...", style::informative("→"));
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(filename);
-        download_with_progress_sha512(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress_sha512(&self.client, &url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         let publisher = super::security::record_download(
@@ -414,16 +417,14 @@ fn select_sdk_file(files: &[serde_json::Value], rid: &str) -> Result<Option<(Str
 /// The extracted tree must expose the `dotnet` host binary at its root as a
 /// regular file (never a symlink).
 fn require_staged_dotnet(binary: &Path) -> Result<()> {
-    if fs::symlink_metadata(binary).is_ok_and(|meta| meta.file_type().is_file()) {
-        Ok(())
-    } else {
-        anyhow::bail!("Installed .NET SDK archive but found no `dotnet` binary inside")
-    }
+    super::common::require_regular_file(binary)
+        .context("Installed .NET SDK archive but found no `dotnet` binary inside")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -520,7 +521,8 @@ mod tests {
         let manager = DotnetManager {
             security: RuntimeSecurity::with_source(std::sync::Arc::new(Advisories)),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
+            use_custom_client: false,
         };
         manager.install(installed_sdk).await?;
         let installed = fixture.versions.join(installed_sdk);
@@ -798,7 +800,8 @@ mod tests {
         let manager = DotnetManager {
             versions_dir,
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
-            client: download_client(),
+            client: download_client().clone(),
+            use_custom_client: false,
         };
         let error = manager
             .use_version("9.0.317")
@@ -902,7 +905,8 @@ mod tests {
         let manager = DotnetManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
+            use_custom_client: true,
         };
 
         let listed = manager.list_available().await?;
@@ -942,7 +946,8 @@ mod tests {
         let with_test_client = DotnetManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(dead_client)),
+            client: dead_client,
+            use_custom_client: true,
         };
         assert!(
             rt.block_on(with_test_client.fetch_metadata("http://127.0.0.1:1/releases.json"))
@@ -951,7 +956,8 @@ mod tests {
         let without_test_client = DotnetManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
+            use_custom_client: false,
         };
         assert!(
             rt.block_on(without_test_client.fetch_metadata("http://127.0.0.1:1/releases.json"))
@@ -1032,7 +1038,8 @@ mod tests {
             let mgr = DotnetManager {
                 security: crate::runtimes::security::RuntimeSecurity::fixture(),
                 versions_dir: blocked_versions,
-                client: Box::leak(Box::new(fixture.client(true)?)),
+                client: fixture.client(true)?,
+                use_custom_client: true,
             };
             assert_eq!(mgr.current_version(), None);
             let (_, _, components) = mgr.sdk_artifact("9.0.100", None).await?;

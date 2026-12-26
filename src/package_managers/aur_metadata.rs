@@ -154,35 +154,24 @@ fn lock_metadata(location: &MetadataRoot, access: MetadataAccess) -> Result<Meta
 }
 
 fn current_generation(root: &Path) -> Result<Option<(Manifest, AurIndex)>> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
     let manifest_path = root.join("manifest.json");
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&manifest_path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let bytes = match super::aur::source_file::read_regular_bounded(
+        &manifest_path,
+        MAX_MANIFEST_BYTES,
+        "AUR metadata manifest",
+        "AUR metadata manifest exceeds size limit",
+    ) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
-    let meta = file.metadata()?;
-    if meta.is_dir() {
-        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
-    }
-    anyhow::ensure!(
-        meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES,
-        "Invalid AUR metadata manifest file"
-    );
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    (&mut file)
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_MANIFEST_BYTES,
-        "AUR metadata manifest exceeds size limit"
-    );
     let manifest: Manifest =
         serde_json::from_slice(&bytes).context("Invalid AUR metadata manifest")?;
     let (archive, index) = generation_paths(root, &manifest)?;
@@ -408,20 +397,19 @@ fn migrate_fresh_legacy_archive(
     root: &Path,
     ttl: Duration,
 ) -> Result<bool> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let legacy = root.join("packages-meta-ext-v1.json.gz");
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&legacy)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    let meta = file.metadata()?;
-    anyhow::ensure!(meta.is_file(), "legacy AUR metadata must be a regular file");
+    let (mut file, meta) =
+        match super::aur::source_file::open_regular_nofollow(&legacy, "legacy AUR metadata") {
+            Ok(opened) => opened,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
     let fresh = meta
         .modified()
         .is_ok_and(|modified| modified_within_ttl(modified, ttl));

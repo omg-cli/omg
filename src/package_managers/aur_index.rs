@@ -76,15 +76,9 @@ impl std::fmt::Debug for AurIndex {
 impl AurIndex {
     /// Read and validate an owned snapshot before exposing archived references.
     pub fn open(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)
-            .with_context(|| format!("Failed to open index at {}", path.display()))?;
-        let metadata = file.metadata()?;
-        anyhow::ensure!(metadata.is_file(), "AUR index must be a regular file");
+        let (mut file, metadata) =
+            super::aur::source_file::open_regular_nofollow(path, "AUR index")
+                .with_context(|| format!("Failed to open index at {}", path.display()))?;
         anyhow::ensure!(
             metadata.len() <= MAX_AUR_INDEX_BYTES,
             "AUR index exceeds size limit"

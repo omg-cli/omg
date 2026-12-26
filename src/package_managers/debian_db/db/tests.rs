@@ -5,8 +5,9 @@ use super::search::{fst_mmap_search, fst_search, mmap_qualified_search, simd_sea
 use super::sizes::{package_size_from_status, packages_with_sizes_from_status};
 use super::status::{
     auto_installed_names_from_extended_states, build_dependency_map, dependencies_from_status,
-    dependency_map_from_status, installed_version_from_status, parse_status_paragraph,
-    read_auto_installed_names, status_paragraph_is_installed,
+    dependency_map_from_status, installed_version_from_status, is_auto_installed_in_set,
+    lookup_dependencies_from_status, parse_status_paragraph, read_auto_installed_names,
+    status_paragraph_is_installed,
 };
 use super::*;
 use std::fs::File;
@@ -219,13 +220,43 @@ fn fst_identity_preserves_case_collision_policy_and_ignores_input_order() -> Res
     Ok(())
 }
 
-/// Serializes every test that mutates process-global `OMG_TEST_MODE`;
-/// env vars are shared by all parallel test threads.
-static ENV_LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(|| std::sync::Mutex::new(()));
+/// Panic-safe RAII guard for setting an environment variable inside an
+/// isolated test subprocess.
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        // SAFETY: Used only inside `run_isolated_test` single-test subprocesses.
+        #[expect(unsafe_code)]
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: Used only inside `run_isolated_test` single-test subprocesses.
+        #[expect(unsafe_code)]
+        unsafe {
+            if let Some(ref value) = self.previous {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+}
 
 /// Application-cold readers, warm OS page cache; not a disk-cold benchmark.
 /// Uses owned buffers; earlier mmap measurements do not describe this reader.
 #[test]
+#[ignore = "benchmark"]
 fn snapshot_load_benchmark() -> Result<()> {
     for count in [10_000, 50_000] {
         let directory = tempfile::tempdir()?;
@@ -743,44 +774,30 @@ fn test_mmap_index_packages_corrupted() {
 
 #[test]
 fn test_clean_package_cache_test_mode() {
-    let _env = ENV_LOCK.lock().expect("env lock");
-    // Enable test mode
-    // SAFETY: Test-only code, no concurrent access to environment
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::set_var("OMG_TEST_MODE", "1");
+    if crate::core::testing::run_isolated_test(
+        "package_managers::debian_db::db::tests::test_clean_package_cache_test_mode",
+    ) {
+        return;
     }
+    let _guard = EnvVarGuard::set("OMG_TEST_MODE", "1");
 
     let result = clean_package_cache().unwrap();
     assert_eq!(result.0, 5); // files removed
     assert_eq!(result.1, 50_000_000); // bytes freed
-
-    // SAFETY: Test cleanup, no concurrent access
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::remove_var("OMG_TEST_MODE");
-    }
 }
 
 #[test]
 fn test_list_orphans_test_mode() {
-    let _env = ENV_LOCK.lock().expect("env lock");
-    // Enable test mode
-    // SAFETY: Test-only code, no concurrent access to environment
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::set_var("OMG_TEST_MODE", "1");
+    if crate::core::testing::run_isolated_test(
+        "package_managers::debian_db::db::tests::test_list_orphans_test_mode",
+    ) {
+        return;
     }
+    let _guard = EnvVarGuard::set("OMG_TEST_MODE", "1");
 
     let orphans = list_orphans_fast().unwrap();
     assert_eq!(orphans.len(), 1);
     assert_eq!(orphans[0], "libunused1");
-
-    // SAFETY: Test cleanup, no concurrent access
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::remove_var("OMG_TEST_MODE");
-    }
 }
 
 #[test]
@@ -1181,23 +1198,17 @@ fn test_index_get_query_name_arch_component() {
 
 #[test]
 fn is_installed_fast_test_mode_returns_ok_for_known_and_unknown() {
-    let _env = ENV_LOCK.lock().expect("env lock");
-    // SAFETY: Test-only code, no concurrent access to environment
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::set_var("OMG_TEST_MODE", "1");
+    if crate::core::testing::run_isolated_test(
+        "package_managers::debian_db::db::tests::is_installed_fast_test_mode_returns_ok_for_known_and_unknown",
+    ) {
+        return;
     }
+    let _guard = EnvVarGuard::set("OMG_TEST_MODE", "1");
 
     let installed = is_installed_fast("apt").expect("test-mode install lookup");
     assert!(installed);
     let unknown = is_installed_fast("definitely-not-installed").expect("test-mode missing lookup");
     assert!(!unknown);
-
-    // SAFETY: Test cleanup, no concurrent access
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::remove_var("OMG_TEST_MODE");
-    }
 }
 
 #[test]
@@ -1924,4 +1935,187 @@ fn simd_search_fallback_skips_repeated_hits_and_keeps_late_exact_match() -> Resu
         "exact match after >100 description hits must not be truncated away"
     );
     Ok(())
+}
+
+#[test]
+fn from_serialized_and_fst_from_bytes_preserve_mapping_and_metadata() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut index = DebianPackageIndex::new();
+    index.updated_at = 77;
+    index.add_package(parse_paragraph_str(
+        "Package: alpha\nVersion: 1.0\nArchitecture: amd64\nDescription: first\n",
+        "main",
+        "stable",
+        "fixture",
+    )?);
+    index.add_package(parse_paragraph_str(
+        "Package: beta\nVersion: 2.0\nArchitecture: all\nDescription: second\n",
+        "main",
+        "stable",
+        "fixture",
+    )?);
+
+    let sorted = sorted_fst_entries(&index);
+    let mapping = FstMappingId::from_entries(&sorted);
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&index)?;
+    let mmap_path = directory.path().join("index.mmap");
+    fs::write(&mmap_path, &bytes)?;
+    let identity = FileStamp::from_metadata(&fs::metadata(&mmap_path)?);
+    let mapped = DebianMmapIndex::from_serialized(bytes, mapping, identity)?;
+    assert!(mapped.matches_path(&mmap_path));
+    assert_eq!(mapped.fst_mapping, mapping);
+    assert_eq!(
+        mapped.get("alpha")?.context("alpha")?.version.as_str(),
+        "1.0"
+    );
+
+    let mut fst_builder = fst::MapBuilder::memory();
+    for (name, idx) in &sorted {
+        fst_builder.insert(name.as_bytes(), *idx)?;
+    }
+    let fst_raw = fst_builder.into_inner()?;
+    let mut fst_aligned = AlignedVec::with_capacity(fst_raw.len());
+    fst_aligned.extend_from_slice(&fst_raw);
+    let fst_index = FstIndex::from_bytes_with_mapping(fst_aligned, mapping)?;
+    assert_eq!(fst_index.mapping, mapping);
+    assert_eq!(fst_index.map.get("beta"), Some(1));
+
+    let mut cache = DebianIndexCache::default();
+    hydrate_index_cache_with_mapping(&mut cache, index, HashMap::new(), mapping);
+    assert_eq!(cache.fst_mapping, Some(mapping));
+    Ok(())
+}
+
+#[test]
+fn parse_packages_paragraph_with_scratch_reuses_set_and_validates_syntax() -> Result<()> {
+    let mut seen_fields = AHashSet::new();
+    let first = parse_packages_paragraph_with_scratch(
+        "Package: alpha\nVersion: 1.0\nArchitecture: amd64\nDescription: one\n",
+        "main",
+        "stable",
+        "fixture",
+        &mut seen_fields,
+    )?
+    .context("first package")?;
+    let second = parse_packages_paragraph_with_scratch(
+        "Package: beta\nVersion: 2.0\nArchitecture: all\nDescription: two\n",
+        "main",
+        "stable",
+        "fixture",
+        &mut seen_fields,
+    )?
+    .context("second package")?;
+    assert_eq!(first.name, "alpha");
+    assert_eq!(second.name, "beta");
+
+    for invalid in [
+        " orphan\nPackage: x\nVersion: 1\nArchitecture: all\n",
+        "Package: x\n continued\nVersion: 1\nArchitecture: all\n",
+        "-BadField: 1\nPackage: x\nVersion: 1\nArchitecture: all\n",
+        "Package: x\npackage: y\nVersion: 1\nArchitecture: all\n",
+        "Package: x\nVersion: 1\n",
+    ] {
+        assert!(
+            parse_packages_paragraph_with_scratch(
+                invalid,
+                "main",
+                "stable",
+                "fixture",
+                &mut seen_fields
+            )
+            .is_err(),
+            "accepted invalid paragraph: {invalid:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn is_auto_installed_in_set_handles_all_native_and_foreign_selectors() {
+    let host = debian_arch();
+    let foreign = if host == "i386" { "amd64" } else { "i386" };
+    let auto_installed = AHashSet::from([
+        format!("doc-pkg:{host}"),
+        "legacy-pkg".to_string(),
+        format!("foreign-lib:{foreign}"),
+    ]);
+
+    assert!(is_auto_installed_in_set(&auto_installed, "doc-pkg"));
+    assert!(is_auto_installed_in_set(&auto_installed, "doc-pkg:all"));
+    assert!(is_auto_installed_in_set(
+        &auto_installed,
+        &format!("doc-pkg:{host}")
+    ));
+    assert!(!is_auto_installed_in_set(
+        &auto_installed,
+        &format!("doc-pkg:{foreign}")
+    ));
+    assert!(is_auto_installed_in_set(&auto_installed, "legacy-pkg"));
+    assert!(is_auto_installed_in_set(&auto_installed, "legacy-pkg:all"));
+    assert!(is_auto_installed_in_set(
+        &auto_installed,
+        &format!("foreign-lib:{foreign}")
+    ));
+    assert!(!is_auto_installed_in_set(&auto_installed, "foreign-lib"));
+}
+
+#[test]
+fn dependencies_and_lookup_deduplicate_repeated_edges_consistently() {
+    let content = concat!(
+        "Package: app\nStatus: install ok installed\nArchitecture: all\n",
+        "Pre-Depends: libc6 (>= 2.34)\nDepends: libc6 (>= 2.38), libz1 | libc6\n\n",
+        "Package: client\nStatus: install ok installed\nArchitecture: all\n",
+        "Pre-Depends: app\nDepends: app (>= 1.0)\n",
+    );
+
+    let (deps, rev) = dependencies_from_status(content, "app");
+    assert_eq!(deps, vec!["libc6", "libz1"]);
+    assert_eq!(rev, vec!["client"]);
+    assert_eq!(
+        lookup_dependencies_from_status(content, "app"),
+        Some((deps, rev))
+    );
+    assert_eq!(lookup_dependencies_from_status(content, "missing"), None);
+}
+
+#[test]
+fn update_candidate_for_package_handles_upgrade_equal_downgrade_and_foreign_arch() {
+    let installed = AHashMap::from([
+        (("libssl", "amd64"), "3.0.10-1"),
+        (("libssl", "i386"), "3.0.9-1"),
+        (("ca-certs", "all"), "20240101"),
+    ]);
+
+    assert_eq!(
+        update_candidate_for_package(&installed, "libssl", "amd64", "3.0.10-1", "amd64"),
+        None
+    );
+    assert_eq!(
+        update_candidate_for_package(&installed, "libssl", "amd64", "3.0.8-1", "amd64"),
+        None
+    );
+    assert_eq!(
+        update_candidate_for_package(&installed, "libssl", "amd64", "3.0.11-1", "amd64"),
+        Some((
+            "libssl".to_string(),
+            "3.0.10-1".to_string(),
+            "3.0.11-1".to_string()
+        ))
+    );
+    assert_eq!(
+        update_candidate_for_package(&installed, "libssl", "i386", "3.0.12-1", "amd64"),
+        Some((
+            "libssl:i386".to_string(),
+            "3.0.9-1".to_string(),
+            "3.0.12-1".to_string()
+        ))
+    );
+    assert_eq!(
+        update_candidate_for_package(&installed, "ca-certs", "all", "20250101", "amd64"),
+        Some((
+            "ca-certs".to_string(),
+            "20240101".to_string(),
+            "20250101".to_string()
+        ))
+    );
 }

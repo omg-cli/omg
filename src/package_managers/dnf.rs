@@ -72,29 +72,137 @@ pub struct DnfPackageManager {
     installed_cache: Arc<RwLock<Option<InstalledSnapshot>>>,
 }
 
+const RPM_MACRO_FILES: &[&str] = &[
+    "/etc/rpmrc",
+    "/usr/lib/rpm/rpmrc",
+    "/usr/lib/rpm/macros",
+    "/usr/lib/rpm/redhat/macros",
+];
+const RPM_MACRO_DIRS: &[&str] = &["/etc/rpm", "/usr/lib/rpm/macros.d"];
+
+type RpmMacroStamp = BTreeMap<PathBuf, FileIdentity>;
+
+#[derive(Debug, Clone)]
+struct CachedRpmSqlitePath {
+    stamp: RpmMacroStamp,
+    path: Option<PathBuf>,
+}
+
 #[derive(Clone)]
 enum RpmDatabaseSource {
-    System,
+    System(Arc<Mutex<Option<CachedRpmSqlitePath>>>),
     #[cfg(test)]
     Fixture(PathBuf),
 }
 
 impl RpmDatabaseSource {
+    fn system() -> Self {
+        Self::System(Arc::new(Mutex::new(None)))
+    }
+
     fn sqlite_path(&self) -> Result<Option<PathBuf>> {
         match self {
-            Self::System => {
-                // Resolve each observation against native configuration. A
-                // live daemon can outlast an administrator's macro change.
-                let output = DnfPackageManager::rpm_query(
-                    ["--eval", "%{_db_backend}\t%{_dbpath}"],
-                    std::time::Duration::from_secs(2),
-                )
-                .context("Could not read RPM database configuration")?;
-                Self::parse(&output)
+            Self::System(cache) => {
+                Self::resolve_with_cache(cache, RPM_MACRO_FILES, RPM_MACRO_DIRS, || {
+                    let output = DnfPackageManager::rpm_query(
+                        ["--eval", "%{_db_backend}\t%{_dbpath}"],
+                        std::time::Duration::from_secs(2),
+                    )
+                    .context("Could not read RPM database configuration")?;
+                    Self::parse(&output)
+                })
             }
             #[cfg(test)]
             Self::Fixture(path) => Ok(Some(path.clone())),
         }
+    }
+
+    fn snapshot_macro_stamps(
+        watch_files: &[impl AsRef<Path>],
+        watch_dirs: &[impl AsRef<Path>],
+    ) -> Option<RpmMacroStamp> {
+        let mut stamps = RpmMacroStamp::new();
+        for path in watch_files {
+            let path = path.as_ref();
+            match std::fs::metadata(path) {
+                Ok(metadata) => {
+                    stamps.insert(path.to_path_buf(), FileIdentity::from_metadata(&metadata));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+        for dir in watch_dirs {
+            let dir = dir.as_ref();
+            match std::fs::metadata(dir) {
+                Ok(metadata) => {
+                    stamps.insert(dir.to_path_buf(), FileIdentity::from_metadata(&metadata));
+                    if metadata.is_dir() {
+                        let entries = std::fs::read_dir(dir).ok()?;
+                        for entry in entries {
+                            let child = entry.ok()?.path();
+                            match std::fs::metadata(&child) {
+                                Ok(child_meta) => {
+                                    stamps.insert(child, FileIdentity::from_metadata(&child_meta));
+                                }
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::NotFound
+                                            | std::io::ErrorKind::NotADirectory
+                                    ) => {}
+                                Err(_) => return None,
+                            }
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+        Some(stamps)
+    }
+
+    fn resolve_with_cache(
+        cache: &Mutex<Option<CachedRpmSqlitePath>>,
+        watch_files: &[impl AsRef<Path>],
+        watch_dirs: &[impl AsRef<Path>],
+        probe: impl FnOnce() -> Result<Option<PathBuf>>,
+    ) -> Result<Option<PathBuf>> {
+        // Snapshot RPM macro configuration before probing so concurrent edits
+        // invalidate the cache on the next observation without spawning rpm
+        // on every cached read or daemon poll.
+        let stamp = Self::snapshot_macro_stamps(watch_files, watch_dirs);
+        if let Some(stamp) = &stamp {
+            let guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.stamp == *stamp
+                && cached.path.as_ref().is_none_or(|path| path.exists())
+            {
+                return Ok(cached.path.clone());
+            }
+        }
+        let resolved = probe()?;
+        if let Some(stamp) = stamp {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(CachedRpmSqlitePath {
+                stamp,
+                path: resolved.clone(),
+            });
+        }
+        Ok(resolved)
     }
 
     fn parse(output: &[u8]) -> Result<Option<PathBuf>> {
@@ -719,8 +827,6 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                 rows.extend(supplemental);
                 let native = super::dnf_advisory::audit_result(rows)?;
                 let mut assessments = Vec::with_capacity(packages.len());
-                let mut comparisons = Vec::new();
-                let mut candidates = Vec::new();
                 let mut findings_by_name: std::collections::HashMap<&str, Vec<&_>> =
                     std::collections::HashMap::with_capacity(native.vulnerabilities.len());
                 for (name, findings) in &native.vulnerabilities {
@@ -752,22 +858,14 @@ impl crate::core::security::vulnerability::VulnerabilitySource for PlannedDnfAdv
                             }) {
                                 continue;
                             }
-                            anyhow::ensure!(
-                                comparisons.len() < 10_000,
-                                "Native advisory comparison exceeds its bound"
-                            );
-                            comparisons.push((package.version.clone(), fixed.to_owned()));
-                            candidates.push((assessments.len(), (*finding).clone()));
+                            if rpm::compare_validated_pair(&package.version, fixed)?.is_lt() {
+                                let mut finding = (*finding).clone();
+                                finding.applicability = FindingApplicability::Possible;
+                                assessment.findings.push(finding);
+                            }
                         }
                     }
                     assessments.push(assessment);
-                }
-                let compared = DnfPackageManager::compare_native_evrs(comparisons).await?;
-                for ((index, mut finding), comparison) in candidates.into_iter().zip(compared) {
-                    if comparison < 0 {
-                        finding.applicability = FindingApplicability::Possible;
-                        assessments[index].findings.push(finding);
-                    }
                 }
                 for assessment in &mut assessments {
                     assessment.findings.sort_by(|left, right| {
@@ -1007,7 +1105,7 @@ impl DnfPackageManager {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            rpm_database: RpmDatabaseSource::System,
+            rpm_database: RpmDatabaseSource::system(),
             installed_cache: Arc::new(RwLock::new(None)),
         }
     }
@@ -1862,50 +1960,31 @@ impl DnfPackageManager {
 
     // Put the native newest build first for each installed identity. Keep
     // older descriptions searchable in both direct and daemon paths.
-    async fn order_installed_search_builds(
+    fn order_installed_search_builds(
         installed: &[InstalledPackage],
     ) -> Result<Vec<&InstalledPackage>> {
-        let mut first = HashMap::with_capacity(installed.len());
-        let mut contenders = BTreeMap::<usize, Vec<usize>>::new();
+        let mut first = HashMap::<(&str, &str), (usize, usize)>::with_capacity(installed.len());
         for (index, package) in installed.iter().enumerate() {
             let identity = (package.name.as_str(), package.architecture.as_str());
-            let first = *first.entry(identity).or_insert(index);
-            if first != index {
-                contenders
-                    .entry(first)
-                    .or_insert_with(|| vec![first])
-                    .push(index);
-            }
-        }
-
-        // RPM compares only parallel builds. Batch a round across all
-        // identities, carrying an unpaired build into the next round.
-        while contenders.values().any(|builds| builds.len() > 1) {
-            let pairs: Vec<_> = contenders
-                .values()
-                .flat_map(|builds| builds.chunks_exact(2))
-                .map(|pair| (installed[pair[0]].evr(), installed[pair[1]].evr()))
-                .collect();
-            let mut order = Self::compare_native_evrs(pairs).await?.into_iter();
-            for builds in contenders.values_mut() {
-                let pairs = builds.chunks_exact(2);
-                let mut winners = pairs
-                    .clone()
-                    .map(|pair| {
-                        let cmp = order
-                            .next()
-                            .context("Incomplete RPM version comparison results")?;
-                        Ok(if cmp < 0 { pair[1] } else { pair[0] })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                winners.extend_from_slice(pairs.remainder());
-                *builds = winners;
+            match first.entry(identity) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((index, index));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (_, best) = entry.get_mut();
+                    if rpm::compare_validated_pair(&installed[*best].evr(), &package.evr())?.is_lt()
+                    {
+                        *best = index;
+                    }
+                }
             }
         }
 
         let mut ordered: Vec<_> = installed.iter().collect();
-        for (first, builds) in contenders {
-            ordered.swap(first, builds[0]);
+        for (first_index, best_index) in first.into_values() {
+            if first_index != best_index {
+                ordered.swap(first_index, best_index);
+            }
         }
         Ok(ordered)
     }
@@ -2190,29 +2269,18 @@ impl DnfPackageManager {
             );
             return Ok(());
         }
-        let (nvr, architecture) = selector
-            .rsplit_once('.')
-            .context("DNF selector lacks architecture")?;
-        let (nv, release) = nvr.rsplit_once('-').context("DNF selector lacks release")?;
-        let (name, version) = nv.rsplit_once('-').context("DNF selector lacks version")?;
+        let (name, evr, architecture) = super::dnf_advisory::split_nevra(selector)?;
         crate::core::security::validate_package_name(name)?;
         crate::core::security::validate_package_name(architecture)?;
         anyhow::ensure!(
             Self::is_valid_rpm_name_field(name) && Self::is_valid_rpm_name_field(architecture),
             "Invalid DNF selector name or architecture"
         );
-        let version = if let Some((epoch, version)) = version.split_once(':') {
-            anyhow::ensure!(
-                !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit()),
-                "Invalid DNF selector epoch"
-            );
-            epoch
-                .parse::<u32>()
-                .context("DNF selector epoch exceeds RPM range")?;
-            version
-        } else {
-            version
-        };
+        let (epoch_version, release) =
+            evr.rsplit_once('-').context("DNF selector lacks release")?;
+        let version = epoch_version
+            .split_once(':')
+            .map_or(epoch_version, |(_, version)| version);
         for field in [version, release] {
             anyhow::ensure!(
                 !field.is_empty()
@@ -2458,16 +2526,15 @@ impl DnfPackageManager {
         Box::pin(async move {
             let installed = self.load_installed_packages().await?;
             let command = Self::repository_command(RepositoryQuery::Available(None))?;
-            let (installed, output) = tokio::try_join!(
-                Self::order_installed_search_builds(&installed),
-                Self::capture_query(
-                    "DNF",
-                    command,
-                    std::time::Duration::from_mins(1),
-                    None,
-                    progress
-                )
-            )?;
+            let output = Self::capture_query(
+                "DNF",
+                command,
+                std::time::Duration::from_mins(1),
+                None,
+                progress,
+            )
+            .await?;
+            let installed = Self::order_installed_search_builds(&installed)?;
             Self::require_query_success("DNF", &output)?;
             Self::search_results(installed, &output.stdout, &query_lower)
         })
@@ -2540,7 +2607,7 @@ impl DnfPackageManager {
         Ok(command)
     }
 
-    async fn affected_installed_packages<'a>(
+    fn affected_installed_packages<'a>(
         rows: impl IntoIterator<Item = &'a super::dnf_advisory::ApplicableAdvisory>,
         installed: &[super::types::SecurityPackage],
         scope: InstalledAdvisoryMatch,
@@ -2559,13 +2626,12 @@ impl DnfPackageManager {
         }
 
         let mut selected = BTreeMap::new();
-        let mut comparisons = Vec::new();
-        let mut candidates = Vec::new();
         for row in rows {
             let Entry::Vacant(entry) = selected.entry(row.nevra.as_str()) else {
                 continue;
             };
             let (name, evr, architecture) = super::dnf_advisory::split_nevra(&row.nevra)?;
+            let mut affected = Vec::new();
             for &(installed_arch, package) in by_name.get(name).into_iter().flatten() {
                 let matches = match scope {
                     InstalledAdvisoryMatch::Exact => installed_arch == architecture,
@@ -2574,38 +2640,22 @@ impl DnfPackageManager {
                             && compatible_rpm_architectures(installed_arch, architecture)
                     }
                 };
-                if !matches {
-                    continue;
+                if matches && rpm::compare_validated_pair(&package.version, evr)?.is_lt() {
+                    affected.push(InstalledIdentity::from(package));
                 }
-                anyhow::ensure!(
-                    scope == InstalledAdvisoryMatch::Exact || comparisons.len() < 10_000,
-                    "Supplemental RPM comparisons exceed their bound"
-                );
-                comparisons.push((package.version.clone(), evr.to_owned()));
-                candidates.push((row.nevra.as_str(), package));
             }
-            entry.insert((row.name.as_str(), Vec::new()));
+            anyhow::ensure!(
+                scope == InstalledAdvisoryMatch::ArchitectureChange || !affected.is_empty(),
+                "Advisory {} has no affected installed identity: {}",
+                row.name,
+                row.nevra
+            );
+            entry.insert(affected);
         }
-        let compared = Self::compare_native_evrs(comparisons).await?;
-        for ((nevra, package), order) in candidates.into_iter().zip(compared) {
-            if order < 0 {
-                selected
-                    .get_mut(nevra)
-                    .context("Missing native advisory selection")?
-                    .1
-                    .push(InstalledIdentity::from(package));
-            }
-        }
-        selected
+        Ok(selected
             .into_iter()
-            .map(|(nevra, (advisory, affected))| {
-                anyhow::ensure!(
-                    scope == InstalledAdvisoryMatch::ArchitectureChange || !affected.is_empty(),
-                    "Advisory {advisory} has no affected installed identity: {nevra}"
-                );
-                Ok((nevra.to_owned(), affected))
-            })
-            .collect()
+            .map(|(nevra, affected)| (nevra.to_owned(), affected))
+            .collect())
     }
 
     fn lock_advisory_cache(cache: &Path) -> Result<std::fs::File> {
@@ -3004,14 +3054,8 @@ impl DnfPackageManager {
         } else if removal {
             self.execute_unprompted_removal(&args).await
         } else if is_root() {
-            let manager = self.cache_handle();
-            tokio::task::spawn_blocking(move || {
-                let arguments: Vec<_> = args.iter().map(String::as_str).collect();
-                manager.run_dnf(&arguments)
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(std::convert::identity)
+            let arguments: Vec<_> = args.iter().map(String::as_str).collect();
+            self.run_dnf(&arguments).await
         } else {
             let arguments: Vec<_> = args.iter().map(String::as_str).collect();
             crate::core::privilege::run_privileged_program("dnf", &arguments).await
@@ -3240,22 +3284,18 @@ impl DnfPackageManager {
             is_root(),
             "DNF stored transactions require their root owner"
         );
-        let manager = self.cache_handle();
-        tokio::task::spawn_blocking(move || {
-            let mut args = options.to_vec();
-            args.extend([
-                "replay",
-                directory.path().to_str().context("Invalid DNF plan path")?,
-                "-y",
-            ]);
-            if let Some(comment) = comment.as_deref() {
-                args.insert(0, comment);
-            }
-            let result = manager.run_dnf(&args);
-            manager.invalidate_installed_cache();
-            result
-        })
-        .await?
+        let mut args = options.to_vec();
+        args.extend([
+            "replay",
+            directory.path().to_str().context("Invalid DNF plan path")?,
+            "-y",
+        ]);
+        if let Some(comment) = comment.as_deref() {
+            args.insert(0, comment);
+        }
+        let result = self.run_dnf(&args).await;
+        self.invalidate_installed_cache();
+        result
     }
 
     #[cfg(test)]
@@ -3870,7 +3910,7 @@ impl DnfPackageManager {
         }
     }
 
-    fn run_dnf(&self, args: &[&str]) -> Result<()> {
+    async fn run_dnf(&self, args: &[&str]) -> Result<()> {
         if args
             .iter()
             .copied()
@@ -3884,7 +3924,8 @@ impl DnfPackageManager {
         let targets = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         crate::core::security::audit::record_operation("dnf", &targets, "attempt")?;
         cmd.args(args);
-        let status = Self::run_native_command(cmd, args == ["clean", "packages"]);
+        let status =
+            Self::run_native_command_async(cmd.into(), args == ["clean", "packages"]).await;
         let succeeded = status.as_ref().is_ok_and(std::process::ExitStatus::success);
         if succeeded {
             self.invalidate_installed_cache();
@@ -3912,10 +3953,33 @@ impl DnfPackageManager {
         }
     }
 
-    /// Run DNF on its blocking owner. Foreground transactions retain stdout
-    /// for prompts and progress. Cache cleanup also inspects native stdout.
+    /// Run DNF synchronously for callers outside async `DnfPackageManager`
+    /// methods (such as privileged elevation). Foreground transactions retain
+    /// stdout for prompts and progress; cache cleanup also inspects stdout.
     pub(crate) fn run_native_command(
-        mut command: std::process::Command,
+        command: std::process::Command,
+        cache_cleanup: bool,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let drive = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(Self::run_native_command_async(
+                command.into(),
+                cache_cleanup,
+            ))
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return drive();
+        }
+        std::thread::Builder::new()
+            .spawn(drive)?
+            .join()
+            .map_err(|_| std::io::Error::other("DNF command owner panicked"))?
+    }
+
+    async fn run_native_command_async(
+        mut command: tokio::process::Command,
         cache_cleanup: bool,
     ) -> std::io::Result<std::process::ExitStatus> {
         if cache_cleanup {
@@ -3923,56 +3987,99 @@ impl DnfPackageManager {
                 .env("LC_ALL", "C")
                 .stdout(std::process::Stdio::piped());
         }
-        std::thread::Builder::new()
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                runtime.block_on(Self::native_command_status(command.into(), cache_cleanup))
-            })?
-            .join()
-            .map_err(|_| std::io::Error::other("DNF command owner panicked"))?
+        Self::native_command_status(command, cache_cleanup).await
     }
 
     async fn native_command_status(
         mut command: tokio::process::Command,
         cache_cleanup: bool,
     ) -> std::io::Result<std::process::ExitStatus> {
+        #[derive(Clone, Copy)]
+        enum TerminalStream {
+            Stdout,
+            Stderr,
+        }
+
         let mut child = command.stderr(std::process::Stdio::piped()).spawn()?;
         let stdout = child.stdout.take();
         let stderr = child
             .stderr
             .take()
             .ok_or_else(|| std::io::Error::other("DNF child process stderr was not piped"))?;
-        #[cfg(unix)]
-        let forward = {
-            use nix::sys::signal::{SigSet, Signal};
-            // Only the relay thread blocks SIGPIPE. DNF has already spawned,
-            // and the thread exits without unblocking a pending write signal.
-            let mut signals = SigSet::empty();
-            signals.add(Signal::SIGPIPE);
-            signals.thread_block().is_ok()
-        };
-        #[cfg(not(unix))]
-        let forward = true;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(TerminalStream, String)>(256);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        // Only the dedicated relay thread blocks SIGPIPE. DNF has already
+        // spawned, and the thread exits without unblocking a pending signal.
+        let forward = std::thread::Builder::new()
+            .spawn(move || {
+                use std::io::Write as _;
+
+                #[cfg(unix)]
+                {
+                    use nix::sys::signal::{SigSet, Signal};
+                    let mut signals = SigSet::empty();
+                    signals.add(Signal::SIGPIPE);
+                    if signals.thread_block().is_err() {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+                let mut stdout_term = std::io::stdout();
+                let mut stderr_term = std::io::stderr();
+                let mut stdout_open = true;
+                let mut stderr_open = true;
+                while let Some((stream, line)) = rx.blocking_recv() {
+                    match stream {
+                        TerminalStream::Stdout if stdout_open => {
+                            stdout_open = stdout_term.write_all(line.as_bytes()).is_ok();
+                        }
+                        TerminalStream::Stderr if stderr_open => {
+                            stderr_open = stderr_term.write_all(line.as_bytes()).is_ok();
+                        }
+                        TerminalStream::Stdout | TerminalStream::Stderr => {}
+                    }
+                    if !stdout_open && !stderr_open {
+                        break;
+                    }
+                }
+                if stdout_open && let Err(error) = stdout_term.flush() {
+                    tracing::debug!(%error, "Could not flush DNF stdout diagnostics to terminal");
+                }
+                if stderr_open && let Err(error) = stderr_term.flush() {
+                    tracing::debug!(%error, "Could not flush DNF stderr diagnostics to terminal");
+                }
+                let _ = done_tx.send(());
+            })
+            .is_ok();
         let mut removal_failed = false;
         let mut repository_failed = false;
         let (status, diagnostic_result) = {
             let diagnostics = async {
                 let stdout = async {
                     if let Some(stdout) = stdout {
-                        Self::forward_native_lines(stdout, std::io::stdout(), forward, |line| {
-                            removal_failed |= Self::cache_cleanup_report_has_errors(line);
-                        })
+                        Self::forward_native_lines(
+                            stdout,
+                            TerminalStream::Stdout,
+                            &tx,
+                            forward,
+                            |line| {
+                                removal_failed |= Self::cache_cleanup_report_has_errors(line);
+                            },
+                        )
                         .await?;
                     }
                     Ok(())
                 };
-                let stderr =
-                    Self::forward_native_lines(stderr, std::io::stderr(), forward, |line| {
+                let stderr = Self::forward_native_lines(
+                    stderr,
+                    TerminalStream::Stderr,
+                    &tx,
+                    forward,
+                    |line| {
                         repository_failed |= cache_cleanup
                             && line.starts_with("Failed to cleanup repository cache in path ");
-                    });
+                    },
+                );
                 let (stdout, stderr) = tokio::join!(stdout, stderr);
                 stdout.and(stderr)
             };
@@ -3992,6 +4099,10 @@ impl DnfPackageManager {
                 }
             }
         };
+        drop(tx);
+        if forward {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), done_rx).await;
+        }
         if cache_cleanup && status.success() {
             if removal_failed || repository_failed {
                 return Err(std::io::Error::other(
@@ -4041,26 +4152,40 @@ impl DnfPackageManager {
         Ok(())
     }
 
-    async fn forward_native_lines(
+    async fn forward_native_lines<S: Copy>(
         input: impl tokio::io::AsyncRead + Unpin,
-        mut terminal: impl std::io::Write,
+        stream: S,
+        tx: &tokio::sync::mpsc::Sender<(S, String)>,
         mut forward: bool,
         mut inspect_line: impl FnMut(&str),
     ) -> std::io::Result<()> {
-        Self::read_native_lines(input, |line| {
-            let raw = String::from_utf8_lossy(line);
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        let mut reader = BufReader::new(input);
+        let mut line = Vec::new();
+        let mut discarding_line = false;
+        loop {
+            line.clear();
+            let count = (&mut reader)
+                .take(Self::MAX_NATIVE_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if count == 0 {
+                break;
+            }
+            if discarding_line || count > Self::MAX_NATIVE_LINE_BYTES {
+                discarding_line = !line.ends_with(b"\n");
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&line);
             let raw = raw.trim_end_matches(['\r', '\n']);
             inspect_line(raw);
             if forward {
                 let mut safe = sanitize_terminal_diagnostic(raw);
                 safe.push('\n');
                 // Continue inspecting after a log reader closes its pipe.
-                forward = terminal.write_all(safe.as_bytes()).is_ok();
+                forward = tx.send((stream, safe)).await.is_ok();
             }
-        })
-        .await?;
-        if forward && let Err(error) = terminal.flush() {
-            tracing::debug!(%error, "Could not flush DNF diagnostics to terminal");
         }
         Ok(())
     }
@@ -4129,7 +4254,7 @@ impl PackageManager for DnfPackageManager {
                     self.load_installed_packages(),
                     Self::search_cached_repositories(&admitted),
                 )?;
-                let installed = Self::order_installed_search_builds(&installed).await?;
+                let installed = Self::order_installed_search_builds(&installed)?;
                 let packages = Self::search_candidates(installed, available);
                 let observation = tokio::task::spawn_blocking(move || {
                     observation
@@ -4217,14 +4342,12 @@ impl PackageManager for DnfPackageManager {
                     rows.iter().map(|(row, _)| row),
                     &installed,
                     InstalledAdvisoryMatch::Exact,
-                )
-                .await?;
+                )?;
                 let possible = Self::affected_installed_packages(
                     supplemental.iter().map(|(row, _)| row),
                     &installed,
                     InstalledAdvisoryMatch::ArchitectureChange,
-                )
-                .await?;
+                )?;
                 let mut before = installed;
                 let compare_identity =
                     |a: &super::types::SecurityPackage, b: &super::types::SecurityPackage| {
@@ -4342,11 +4465,9 @@ impl PackageManager for DnfPackageManager {
 
     fn package_index(&self) -> Pin<Box<dyn Future<Output = Result<Vec<Package>>> + Send + '_>> {
         Box::pin(async move {
-            let installed = self.load_installed_packages().await?;
-            let (installed, available) = tokio::try_join!(
-                Self::order_installed_search_builds(&installed),
-                Self::available_packages()
-            )?;
+            let (installed, available) =
+                tokio::try_join!(self.load_installed_packages(), Self::available_packages(),)?;
+            let installed = Self::order_installed_search_builds(&installed)?;
             Ok(Self::search_candidates(installed, available))
         })
     }
@@ -4393,12 +4514,7 @@ impl PackageManager for DnfPackageManager {
             // list_updates() reads it with --cacheonly. A root-only refresh
             // leaves an unprivileged caller's existing cache stale.
             self.invalidate_installed_cache();
-
-            tokio::task::spawn_blocking({
-                let manager = self.cache_handle();
-                move || manager.run_dnf(&REPOSITORY_REFRESH_ARGS)
-            })
-            .await??;
+            self.run_dnf(&REPOSITORY_REFRESH_ARGS).await?;
 
             if !is_root() {
                 crate::core::privilege::run_privileged_program("dnf", &REPOSITORY_REFRESH_ARGS)
@@ -4702,39 +4818,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn native_admission_evr_comparisons_preserve_rpm_order_and_batch_association()
-    -> Result<()> {
-        let mut pairs = vec![("1.0-1.fc44".to_owned(), "1.0-1.fc44".to_owned()); 129];
-        pairs[0] = ("2:1.0-1.fc44".into(), "1:9.9-9.fc44".into());
-        pairs[1] = ("1.0~rc1-1.fc44".into(), "1.0-1.fc44".into());
-        pairs[2] = ("0:1.0-1.fc44".into(), "1.0-1.fc44".into());
-        pairs[3] = ("1.0-2.fc44".into(), "1.0-10.fc44".into());
-        pairs[128] = ("1.0^git1-1.fc44".into(), "1.0.1-1.fc44".into());
-        let compared = DnfPackageManager::compare_native_evrs(pairs).await?;
-        assert_eq!(compared.len(), 129);
-        assert_eq!(&compared[..4], &[1, -1, 0, -1]);
-        assert_eq!(compared[128], -1);
-        assert!(compared[4..128].iter().all(|value| *value == 0));
+    #[test]
+    fn native_admission_evr_comparisons_preserve_rpm_order_and_batch_association() -> Result<()> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        for (left, right, expected) in [
+            ("2:1.0-1.fc44", "1:9.9-9.fc44", Greater),
+            ("1.0~rc1-1.fc44", "1.0-1.fc44", Less),
+            ("0:1.0-1.fc44", "1.0-1.fc44", Equal),
+            ("1.0-2.fc44", "1.0-10.fc44", Less),
+            ("1.0^git1-1.fc44", "1.0.1-1.fc44", Less),
+            ("1.0-1.fc44", "1.0-1.fc44", Equal),
+        ] {
+            assert_eq!(rpm::compare_validated_pair(left, right)?, expected);
+        }
 
         let version = "123456789.".repeat(52);
         let older = format!("{version}1-1.fc44");
         let newer = format!("{version}2-1.fc44");
-        let mut larger = vec![(older.clone(), newer.clone()); 129];
-        larger[61] = (newer.clone(), older.clone());
-        larger[62] = (newer.clone(), newer);
-        let mut expected = vec![-1; larger.len()];
-        expected[61] = 1;
-        expected[62] = 0;
-        assert_eq!(
-            DnfPackageManager::compare_native_evrs(larger).await?,
-            expected
-        );
-        assert!(
-            DnfPackageManager::compare_native_evrs(vec![("1.0\n2.0".into(), "3.0".into())])
-                .await
-                .is_err()
-        );
+        assert_eq!(rpm::compare_validated_pair(&older, &newer)?, Less);
+        assert_eq!(rpm::compare_validated_pair(&newer, &older)?, Greater);
+        assert_eq!(rpm::compare_validated_pair(&newer, &newer)?, Equal);
+        assert!(rpm::compare_validated_pair("1.0\n2.0", "3.0").is_err());
         Ok(())
     }
 
@@ -4788,6 +4893,67 @@ mod tests {
         ] {
             assert!(RpmDatabaseSource::parse(invalid).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rpm_database_source_caches_until_macro_config_or_db_path_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let macro_file = root.path().join("macros");
+        let macro_dir = root.path().join("macros.d");
+        let db_path = root.path().join("rpmdb.sqlite");
+        std::fs::write(&macro_file, b"%_db_backend sqlite\n")?;
+        std::fs::create_dir(&macro_dir)?;
+        std::fs::write(&db_path, b"db")?;
+
+        let cache = Mutex::new(None);
+        let files = [macro_file.as_path()];
+        let dirs = [macro_dir.as_path()];
+        let mut probes = 0usize;
+        let resolve = |cache: &Mutex<Option<CachedRpmSqlitePath>>,
+                       probes: &mut usize,
+                       result: Option<PathBuf>| {
+            RpmDatabaseSource::resolve_with_cache(cache, &files, &dirs, || {
+                *probes += 1;
+                Ok(result)
+            })
+        };
+
+        // First call probes and populates the cache; second call hits cache.
+        assert_eq!(
+            resolve(&cache, &mut probes, Some(db_path.clone()))?,
+            Some(db_path.clone())
+        );
+        assert_eq!(
+            resolve(&cache, &mut probes, Some(db_path.clone()))?,
+            Some(db_path.clone())
+        );
+        assert_eq!(probes, 1);
+
+        // Editing a watched macro file invalidates the cache.
+        std::fs::write(&macro_file, b"%_db_backend sqlite\n%_dbpath /var/lib/rpm\n")?;
+        assert_eq!(
+            resolve(&cache, &mut probes, Some(db_path.clone()))?,
+            Some(db_path.clone())
+        );
+        assert_eq!(probes, 2);
+
+        // Adding a drop-in file under a watched macro directory invalidates the cache.
+        std::fs::write(macro_dir.join("override"), b"%_dbpath /custom/rpm\n")?;
+        assert_eq!(
+            resolve(&cache, &mut probes, Some(db_path.clone()))?,
+            Some(db_path.clone())
+        );
+        assert_eq!(probes, 3);
+
+        // Removing the cached SQLite DB path forces a re-probe.
+        std::fs::remove_file(&db_path)?;
+        assert_eq!(resolve(&cache, &mut probes, None)?, None);
+        assert_eq!(probes, 4);
+
+        // Non-SQLite (`None`) resolution also caches while macro stamps match.
+        assert_eq!(resolve(&cache, &mut probes, None)?, None);
+        assert_eq!(probes, 4);
         Ok(())
     }
 
@@ -5067,7 +5233,6 @@ mod tests {
             &installed,
             InstalledAdvisoryMatch::Exact,
         )
-        .await
         .unwrap();
         assert_eq!(
             affected,
@@ -5088,7 +5253,6 @@ mod tests {
                 &installed[1..],
                 InstalledAdvisoryMatch::Exact,
             )
-            .await
             .is_err()
         );
         let cross_architecture = super::super::dnf_advisory::ApplicableAdvisory {
@@ -5102,7 +5266,6 @@ mod tests {
             &installed,
             InstalledAdvisoryMatch::ArchitectureChange,
         )
-        .await
         .unwrap();
         assert!(possible[&row.nevra].is_empty());
         assert_eq!(
@@ -6034,7 +6197,7 @@ mod tests {
             },
         )
         .collect();
-        let ordered = DnfPackageManager::order_installed_search_builds(&installed).await?;
+        let ordered = DnfPackageManager::order_installed_search_builds(&installed)?;
         let results = DnfPackageManager::search_results(ordered.iter().copied(), b"", "kernel")?;
         let versions = results
             .iter()
@@ -6695,6 +6858,18 @@ mod tests {
         let error =
             run(incomplete, true).expect_err("cleanup requires complete native diagnostics");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_command_async_runs_on_existing_tokio_runtime() -> Result<()> {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '%s\\n' 'Removed 1 files, 1 directories (total of 8 B). 0 errors occurred.'",
+        ]);
+        let status = DnfPackageManager::run_native_command_async(command, true).await?;
+        assert!(status.success());
         Ok(())
     }
 

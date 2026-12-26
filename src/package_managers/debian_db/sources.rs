@@ -15,7 +15,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -33,34 +32,8 @@ fn is_valid_suite(suite: &str) -> bool {
 }
 
 fn read_sources_file(path: &Path, limit: u64) -> Result<String> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("Failed to open APT sources file: {}", path.display()))?;
-    let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "APT sources path must be a regular file: {}",
-        path.display()
-    );
-    anyhow::ensure!(
-        metadata.len() <= limit,
-        "APT sources file exceeds {limit} bytes: {}",
-        path.display()
-    );
-    let capacity = usize::try_from(metadata.len()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity);
-    Read::by_ref(&mut file)
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= limit,
-        "APT sources file exceeds {limit} bytes: {}",
-        path.display()
-    );
+    let bytes = super::db::read_native_bytes(path, limit)
+        .with_context(|| format!("Failed to read APT sources file: {}", path.display()))?;
     String::from_utf8(bytes)
         .with_context(|| format!("Invalid UTF-8 in APT sources file: {}", path.display()))
 }

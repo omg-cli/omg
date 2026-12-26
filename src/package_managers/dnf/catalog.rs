@@ -171,7 +171,10 @@ impl RepositoryPaths {
 struct Snapshot {
     stamps: Stamps,
     visited: usize,
+    #[cfg(unix)]
     visited_dirs: BTreeSet<(u64, u64)>,
+    #[cfg(not(unix))]
+    visited_dirs: BTreeSet<PathBuf>,
 }
 
 impl Snapshot {
@@ -247,10 +250,21 @@ impl Snapshot {
     }
 
     fn walk_directory_with_metadata(&mut self, path: &Path, metadata: &fs::Metadata) -> Result<()> {
-        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
 
-        if !self.visited_dirs.insert((metadata.dev(), metadata.ino())) {
-            return Ok(());
+            if !self.visited_dirs.insert((metadata.dev(), metadata.ino())) {
+                return Ok(());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if !self.visited_dirs.insert(canonical) {
+                return Ok(());
+            }
         }
         let Some(children) = self.read_sorted_entries(path)? else {
             return Ok(());
@@ -431,11 +445,14 @@ mod tests {
         ] {
             fs::create_dir_all(path)?;
         }
-        std::os::unix::fs::symlink(&repos, nested_repos.join("loop"))?;
-        std::os::unix::fs::symlink(
-            cache.join("fixture-feed/repodata"),
-            repodata_nested.join("loop"),
-        )?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&repos, nested_repos.join("loop"))?;
+            std::os::unix::fs::symlink(
+                cache.join("fixture-feed/repodata"),
+                repodata_nested.join("loop"),
+            )?;
+        }
 
         let paths = || -> Result<RepositoryPaths> {
             let mut paths = RepositoryPaths {

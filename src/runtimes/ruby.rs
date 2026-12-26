@@ -28,7 +28,7 @@ pub(crate) struct RubyVersion {
 pub(crate) struct RubyManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl RubyManager {
@@ -36,13 +36,13 @@ impl RubyManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/ruby"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
     /// List available Ruby versions from ruby-builder releases
     pub async fn list_available(&self) -> Result<Vec<RubyVersion>> {
-        let releases = fetch_github_releases(self.client, RUBY_VERSIONS_URL, 100, 1, |_| false)
+        let releases = fetch_github_releases(&self.client, RUBY_VERSIONS_URL, 100, 1, |_| false)
             .await
             .context("Failed to fetch Ruby releases from GitHub")?;
 
@@ -69,9 +69,10 @@ impl RubyManager {
         // Resolve partial requests (`3`, `3.2`) from the releases list and retain
         // the matched release so we avoid a redundant `/tags/ruby-{version}` fetch.
         let (version, matched_release) = if crate::runtimes::common::is_partial_version(&version) {
-            let releases = fetch_github_releases(self.client, RUBY_VERSIONS_URL, 100, 1, |_| false)
-                .await
-                .context("Failed to fetch Ruby releases from GitHub")?;
+            let releases =
+                fetch_github_releases(&self.client, RUBY_VERSIONS_URL, 100, 1, |_| false)
+                    .await
+                    .context("Failed to fetch Ruby releases from GitHub")?;
             let mut names: Vec<String> = releases
                 .iter()
                 .filter_map(|release| parse_ruby_release_version(&release.tag_name))
@@ -157,7 +158,7 @@ impl RubyManager {
         )?;
         let download_err =
             format!("Failed to download pre-built Ruby {version}. Try: omg list ruby --available");
-        download_with_progress(self.client, download_url, &download_path, &checksum)
+        download_with_progress(&self.client, download_url, &download_path, &checksum)
             .await
             .context(download_err)?;
 
@@ -281,7 +282,7 @@ mod tests {
         let manager = RubyManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install(version)
@@ -330,7 +331,7 @@ mod tests {
         let manager = RubyManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let downloads = tempfile::tempdir()?;
         let archive_path = downloads.path().join("runtime.tar.gz");
@@ -477,7 +478,7 @@ mod tests {
         let mut manager = RubyManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let url = "https://github.com/ruby/ruby-builder/releases/download/ruby-3.4.2/ruby.tar.gz";
         assert!(
@@ -567,7 +568,7 @@ mod tests {
         let manager = RubyManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            client: fixture.client(true).expect("fixture client"),
         };
         let available = manager
             .list_available()

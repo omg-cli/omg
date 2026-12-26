@@ -29,7 +29,7 @@ use super::common::{
 pub(crate) struct BunManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl BunManager {
@@ -37,7 +37,7 @@ impl BunManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/bun"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -45,7 +45,7 @@ impl BunManager {
     /// Requests the GitHub REST API maximum (`per_page=100`) so frequent canary
     /// prereleases do not crowd out stable releases on the first page.
     pub async fn list_available(&self) -> Result<Vec<BunVersion>> {
-        let releases = fetch_github_releases(self.client, BUN_API_URL, 100, 1, |_| false)
+        let releases = fetch_github_releases(&self.client, BUN_API_URL, 100, 1, |_| false)
             .await
             .context("Failed to fetch Bun releases from GitHub")?;
 
@@ -93,7 +93,7 @@ impl BunManager {
         );
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(&filename);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, &url, &version)
@@ -137,7 +137,7 @@ impl BunManager {
         if !crate::runtimes::common::is_partial_version(version) {
             return Ok(version.to_owned());
         }
-        let releases = fetch_github_releases(self.client, BUN_API_URL, 100, 3, |_| false).await?;
+        let releases = fetch_github_releases(&self.client, BUN_API_URL, 100, 3, |_| false).await?;
         let available = parse_bun_versions(releases);
         resolve_partial_version(&available_version_names(&available), version)
             .with_context(|| format!("No matching stable Bun release found for {version}"))
@@ -284,7 +284,7 @@ mod tests {
         let manager = BunManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install(version)
@@ -332,7 +332,7 @@ mod tests {
         let manager = BunManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let downloads = tempfile::tempdir()?;
         let archive_path = downloads.path().join("runtime.zip");
@@ -465,7 +465,7 @@ mod tests {
         let manager = BunManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         assert_eq!(manager.resolve_requested_version("1.0").await?, "1.0.18");
         assert!(manager.resolve_requested_version("9.9").await.is_err());
@@ -561,7 +561,7 @@ mod tests {
         let mut manager = BunManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let url = "https://github.com/oven-sh/bun/releases/download/bun-v1.4.0/bun-linux-x64.zip";
         assert!(
