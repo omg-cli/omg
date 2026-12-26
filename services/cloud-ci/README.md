@@ -15,13 +15,9 @@ See the [November retirement record](../../docs/operations/plain-cloudflare-ci.m
 
 1. Pause new courier admissions with the `rollout-lock` task in `.github/workflows/cloud-ci.yml` (`omg-ai-review-global` / `omg-cloud-dependencies`, 30-minute lease) and wait for active backends to finish before deploying.
 2. Deploy matching Worker, coder, and courier pins coherently. Never reuse old-image receipts or CodeLoud digests.
-3. Verify completed rollout and run the finite operator probe before releasing the lock:
+3. Run the finite operator probe before releasing the lock:
 
 ```sh
-python3 scripts/check-cloud-ci-rollout.py \
-  --image-digest 'sha256:<expected manifest digest>' \
-  --evidence-dir '<private evidence directory>'
-
 gh workflow run cloud-ci.yml --repo omg-cli/omg --ref main \
   -f task=runtime-probe \
   -f expected_controller='<accepted-main-sha>' \
