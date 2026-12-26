@@ -2181,9 +2181,10 @@ impl AurClient {
         let results: Vec<AurJsonPackage> = match fetch_aur_rpc(&url).await {
             Ok(results) => results,
             Err(error) => {
-                if let Some(AurRpcRequestError::Transport) =
-                    error.downcast_ref::<AurRpcRequestError>()
-                {
+                if matches!(
+                    error.downcast_ref::<AurRpcRequestError>(),
+                    Some(AurRpcRequestError::Transport)
+                ) {
                     let rendered = error.to_string();
                     tracing::warn!("AUR search network error: {rendered}");
                 }
