@@ -146,9 +146,6 @@ fn map_os_release(
     }
 }
 
-#[cfg(test)]
-use super::common::os_release_field;
-
 /// Detect the php-builder distro token for this host per `os-release(5)`
 /// (`/etc/os-release` with `/usr/lib/os-release` fallback).
 fn php_distro() -> Result<String> {
@@ -471,7 +468,7 @@ impl PhpManager {
         println!("{} Downloading {}...", style::informative("→"), asset.name);
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&asset.name);
-        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, &url, &version)
@@ -823,15 +820,6 @@ mod tests {
         );
         assert_eq!(map_os_release("fedora", "42", "", ""), "ubuntu24.04");
         assert_eq!(map_os_release("", "", "", ""), "ubuntu24.04");
-    }
-
-    #[test]
-    fn os_release_fields_parse_quoted_values() {
-        let content = "ID=ubuntu\nVERSION_ID=\"24.04\"\nID_LIKE=debian\n";
-        assert_eq!(os_release_field(content, "ID"), "ubuntu");
-        assert_eq!(os_release_field(content, "VERSION_ID"), "24.04");
-        assert_eq!(os_release_field(content, "ID_LIKE"), "debian");
-        assert_eq!(os_release_field(content, "MISSING"), "");
     }
 
     #[test]

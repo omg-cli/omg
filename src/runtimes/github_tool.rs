@@ -351,7 +351,7 @@ fn validate_github_tool_asset_url(
         valid_segment(asset_name),
         "Invalid GitHub release asset name: {asset_name:?}"
     );
-    crate::core::http::validate_download_url(url)?;
+    super::common::validate_pinned_https_url(url, "github.com", None, false, "GitHub tool asset")?;
     let encoded_tag = tag.replace('+', "%2B");
     let encoded_slash_tag = encoded_tag.replace('/', "%2F");
     let matches_expected = [tag, encoded_tag.as_str(), encoded_slash_tag.as_str()]
@@ -630,7 +630,7 @@ impl GenericToolManager {
         println!("{} Downloading {}...", style::informative("→"), asset.name);
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&asset.name);
-        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&url, &download_path, &checksum).await?;
         self.publish_download(&download_path, &url, &version, kind)
             .await?;
 

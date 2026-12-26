@@ -247,7 +247,7 @@ impl JavaManager {
         );
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(archive_name);
-        download_with_progress(&self.client, &package.link, &download_path, &checksum).await?;
+        download_with_progress(&package.link, &download_path, &checksum).await?;
         let signature_file = tempfile::NamedTempFile::new_in(download.path())?;
         fs::write(signature_file.path(), signature)?;
         verifier.verify_detached(&download_path, signature_file.path()).context(
