@@ -203,9 +203,9 @@ async fn stage_unchanged_database(live: &Path, staged: &Path, modified: SystemTi
 
 fn is_retryable_transfer_error(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
-        source
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(crate::core::http::is_retryable_error)
+        source.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+            crate::core::http::is_retryable_error(err) || err.is_body() || err.is_decode()
+        })
     })
 }
 

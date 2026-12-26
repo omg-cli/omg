@@ -366,11 +366,11 @@ mod tests {
                 inode: 2,
                 size: 100,
                 #[cfg(unix)]
-                modified: (secs as i64, 0),
+                modified: (i64::try_from(secs).unwrap(), 0),
                 #[cfg(not(unix))]
                 modified: Some(modified),
                 #[cfg(unix)]
-                changed: (secs as i64, 0),
+                changed: (i64::try_from(secs).unwrap(), 0),
             },
             modified,
         }
