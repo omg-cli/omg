@@ -27,12 +27,12 @@ fn reject_control_or_whitespace_targets(packages: &[String]) -> Result<()> {
 
 fn validate_removal_targets(
     packages: &[String],
-    backend: crate::package_managers::Backend,
+    backend: Option<crate::package_managers::Backend>,
 ) -> Result<()> {
     #[cfg(not(feature = "debian"))]
     let _ = backend;
     #[cfg(feature = "debian")]
-    if backend == crate::package_managers::Backend::Debian {
+    if backend == Some(crate::package_managers::Backend::Debian) {
         return crate::package_managers::apt::validate_removal_selectors(packages)
             .context("Invalid package name");
     }
@@ -68,7 +68,7 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
         return remove_fedora(packages, yes, dry_run).await;
     }
 
-    validate_removal_targets(packages, backend)?;
+    validate_removal_targets(packages, Some(backend))?;
     validate_removal_mode(recursive)?;
 
     #[cfg(feature = "debian")]

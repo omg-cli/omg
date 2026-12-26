@@ -311,7 +311,7 @@ async fn install_dry_run(packages: &[String]) -> Result<()> {
         let preview = crate::package_managers::DnfPackageManager::preview_install(packages).await?;
         crate::cli::modern_ui::print_phase_header("📋", "Install Preview", "dry run");
         super::common::print_dnf_preview(&preview);
-        crate::cli::ui::print_dry_run_preview_footer();
+        crate::cli::ui::print_dry_run_footer();
         return Ok(());
     }
 

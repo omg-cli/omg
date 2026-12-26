@@ -13,9 +13,9 @@ pub(super) async fn confirmation_count(packages: &[String]) -> Result<usize> {
 }
 
 async fn preview(packages: &[String], dry_run: bool) -> Result<usize> {
-    super::validate_removal_targets(packages, crate::package_managers::resolve_backend()?)?;
+    super::validate_removal_targets(packages, Some(crate::package_managers::resolve_backend()?))?;
     let manager = crate::package_managers::get_package_manager()?;
-    let native = manager.name() == "apt";
+    let native = matches!(manager.name(), "apt" | "dnf");
     let selected = if native {
         manager.removal_plan(packages).await?
     } else if dry_run {

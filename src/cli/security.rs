@@ -1774,6 +1774,7 @@ fn require_native_remediation(backend: crate::package_managers::Backend) -> Resu
     Ok(())
 }
 
+#[cfg(any(feature = "arch", test))]
 fn package_has_available_update(package: &str) -> Result<bool> {
     #[cfg(feature = "arch")]
     {
@@ -1790,6 +1791,7 @@ fn package_has_available_update(package: &str) -> Result<bool> {
 }
 
 /// Separate applicable remediation candidates from source-review matches.
+#[cfg(any(feature = "arch", test))]
 fn remediation_findings(
     findings: &[crate::core::security::scan::Vulnerability],
     minimum: crate::core::security::scan::MinimumSeverity,
@@ -1820,37 +1822,45 @@ pub async fn fix_vulnerabilities(
     fix_vulnerabilities_typed(dry_run, yes, min_sev, ctx).await
 }
 
+#[cfg_attr(
+    not(feature = "arch"),
+    expect(
+        clippy::unused_async,
+        reason = "Async entry point used when Arch backend is enabled"
+    )
+)]
 async fn fix_vulnerabilities_typed(
     dry_run: bool,
     yes: bool,
     min_severity: crate::core::security::scan::MinimumSeverity,
     ctx: &CliContext,
 ) -> Result<()> {
-    Box::pin(fix_vulnerabilities_with(
-        dry_run,
-        yes,
-        min_severity,
-        ctx,
-        security_audit_result,
-        package_has_available_update,
-        |packages| async move {
-            #[cfg(feature = "arch")]
-            {
+    #[cfg(not(feature = "arch"))]
+    {
+        let _ = (dry_run, yes, min_severity, ctx);
+        fix_requires_arch()
+    }
+    #[cfg(feature = "arch")]
+    {
+        Box::pin(fix_vulnerabilities_with(
+            dry_run,
+            yes,
+            min_severity,
+            ctx,
+            security_audit_result,
+            package_has_available_update,
+            |packages| async move {
                 require_native_remediation(crate::package_managers::resolve_backend()?)?;
                 let pacman = crate::package_managers::ArchPackageManager::new();
                 let history = crate::core::history::HistoryManager::new()?;
                 apply_security_updates(&pacman, &history, &packages).await
-            }
-            #[cfg(not(feature = "arch"))]
-            {
-                let _ = packages;
-                fix_requires_arch()
-            }
-        },
-    ))
-    .await
+            },
+        ))
+        .await
+    }
 }
 
+#[cfg(any(feature = "arch", test))]
 async fn fix_vulnerabilities_with<FScan, FutScan, FUpd, FApply, FutApply>(
     dry_run: bool,
     yes: bool,
@@ -2148,6 +2158,7 @@ fn ensure_safe_audit_export_dir(output: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "arch", test))]
 fn print_upgrade_candidates(to_upgrade: &[String]) {
     println!(
         "{} Found {} packages to upgrade:\n",

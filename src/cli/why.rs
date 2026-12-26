@@ -535,7 +535,7 @@ fn show_deps_debian(package: &str) -> Cmd<()> {
 }
 
 #[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn render_reverse_deps_debian(safe_package: String, deps: Vec<String>) -> Cmd<()> {
+fn render_reverse_deps_debian(safe_package: &str, deps: Vec<String>) -> Cmd<()> {
     use crate::cli::components::Components;
 
     if deps.is_empty() {
@@ -549,17 +549,18 @@ fn render_reverse_deps_debian(safe_package: String, deps: Vec<String>) -> Cmd<()
         ]);
     }
 
-    let safe_deps: Vec<String> = deps
-        .into_iter()
-        .map(|d| crate::cli::style::sanitize_terminal_text(&d))
-        .collect();
     Cmd::batch(vec![
         Cmd::header(
             "Reverse Dependencies",
             format!("packages that depend on {safe_package}"),
         ),
         Cmd::spacer(),
-        Cmd::card(format!("Dependents ({})", safe_deps.len()), safe_deps),
+        Components::kv_list(
+            Some(format!("Dependents ({})", deps.len())),
+            deps.into_iter()
+                .map(|d| (crate::cli::style::sanitize_terminal_text(&d), String::new()))
+                .collect(),
+        ),
     ])
 }
 
@@ -571,7 +572,7 @@ fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
         Err(cmd) => return cmd,
     };
 
-    render_reverse_deps_debian(safe_package, deps)
+    render_reverse_deps_debian(&safe_package, deps)
 }
 
 #[cfg(all(test, feature = "arch"))]
@@ -676,7 +677,7 @@ fn not_installed_sanitizes_terminal_escapes() {
 fn debian_reverse_deps_renders_all_dependents() {
     use crate::cli::tea::View;
     let deps: Vec<String> = (0..25).map(|i| format!("dep-{i}")).collect();
-    let Cmd::Batch(items) = render_reverse_deps_debian("libc6".to_string(), deps) else {
+    let Cmd::Batch(items) = render_reverse_deps_debian("libc6", deps) else {
         panic!("expected batch command");
     };
     let card_rows = items.iter().find_map(|item| match item {

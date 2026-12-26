@@ -6,13 +6,7 @@ use crate::cli::tea::Cmd;
 use crate::core::history::{HistoryManager, PackageChange, TransactionType};
 use crate::package_managers::Backend;
 
-#[cfg(any(
-    feature = "arch",
-    feature = "debian",
-    feature = "debian-pure",
-    feature = "fedora",
-    test
-))]
+#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure", test))]
 const REVERSE_DEPENDENCY_DISPLAY_LIMIT: usize = 20;
 
 /// Show package installation history
@@ -47,13 +41,7 @@ pub async fn run(package: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(
-    feature = "arch",
-    feature = "debian",
-    feature = "debian-pure",
-    feature = "fedora",
-    test
-))]
+#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure", test))]
 fn required_by_card(title_prefix: &str, empty_message: &str, dependents: Vec<String>) -> Cmd<()> {
     if dependents.is_empty() {
         Cmd::info(empty_message)
@@ -106,14 +94,19 @@ async fn build_blame_fedora(package: &str) -> Result<Cmd<()>> {
         name: &root.name,
         architecture: Some(architecture),
     })?);
-    commands.push(required_by_card(
-        "Currently required by",
-        "No other installed packages directly require this package.",
-        dependents
-            .into_iter()
-            .map(|entry| crate::cli::style::sanitize_terminal_text(&entry.identity))
-            .collect(),
-    ));
+    if dependents.is_empty() {
+        commands.push(Cmd::info(
+            "No other installed packages directly require this package.",
+        ));
+    } else {
+        commands.push(Cmd::card(
+            format!("Currently required by ({} packages)", dependents.len()),
+            dependents
+                .into_iter()
+                .map(|entry| crate::cli::style::sanitize_terminal_text(&entry.identity))
+                .collect(),
+        ));
+    }
     Ok(Cmd::batch(commands))
 }
 
