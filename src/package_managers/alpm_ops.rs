@@ -372,29 +372,13 @@ struct VerifiedSyncSignatureKey {
     gpgdir_epoch: Option<super::pacman_db::SyncDbEpoch>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct ScopedPkgCacheKey {
-    db_path: std::path::PathBuf,
-    db_stamp: Option<crate::package_managers::types::FileStamp>,
-    repo_name: String,
-    sync_epoch: super::pacman_db::SyncDbEpoch,
-    target_name: String,
-}
-
-enum CachedSyncPackage {
-    Hit(Option<Box<super::pacman_db::SyncDbPackage>>),
-    Miss,
-}
-
 #[derive(Default)]
 struct ScopedSyncLookupCache {
     verified_signatures: Vec<VerifiedSyncSignatureKey>,
-    packages: Vec<(ScopedPkgCacheKey, Option<super::pacman_db::SyncDbPackage>)>,
 }
 
 impl ScopedSyncLookupCache {
     const MAX_SIGNATURES: usize = 64;
-    const MAX_PACKAGES: usize = 128;
 
     fn has_verified_signature(&self, key: &VerifiedSyncSignatureKey) -> bool {
         self.verified_signatures.iter().any(|entry| entry == key)
@@ -407,30 +391,6 @@ impl ScopedSyncLookupCache {
             }
             self.verified_signatures.push(key);
         }
-    }
-
-    fn get_package(&self, key: &ScopedPkgCacheKey) -> CachedSyncPackage {
-        self.packages
-            .iter()
-            .find(|(existing, _)| existing == key)
-            .map_or(CachedSyncPackage::Miss, |(_, pkg)| {
-                CachedSyncPackage::Hit(pkg.clone().map(Box::new))
-            })
-    }
-
-    fn record_package(
-        &mut self,
-        key: ScopedPkgCacheKey,
-        package: Option<super::pacman_db::SyncDbPackage>,
-    ) {
-        if let Some((_, existing)) = self.packages.iter_mut().find(|(k, _)| k == &key) {
-            *existing = package;
-            return;
-        }
-        if self.packages.len() >= Self::MAX_PACKAGES {
-            self.packages.remove(0);
-        }
-        self.packages.push((key, package));
     }
 }
 
@@ -492,28 +452,10 @@ fn get_pkg_info_in_scope(
             lock_unpoisoned(&SCOPED_SYNC_CACHE).record_verified_signature(sig_key);
         }
         let db_path = sync_dir.join(format!("{}.db", db.name()));
-        let db_stamp = std::fs::metadata(&db_path)
-            .ok()
-            .as_ref()
-            .map(crate::package_managers::types::FileStamp::from_metadata);
-        let pkg_key = ScopedPkgCacheKey {
-            db_path: db_path.clone(),
-            db_stamp,
-            repo_name: db.name().to_owned(),
-            sync_epoch: epoch,
-            target_name: name.to_owned(),
-        };
-        let cached = lock_unpoisoned(&SCOPED_SYNC_CACHE).get_package(&pkg_key);
-        let package = if let CachedSyncPackage::Hit(cached) = cached {
-            cached.map(|pkg| *pkg)
-        } else {
-            let parsed = super::pacman_db::parse_sync_db_package(&db_path, db.name(), name)
-                .with_context(|| {
-                    format!("Repository '{}' failed Rust metadata validation", db.name())
-                })?;
-            lock_unpoisoned(&SCOPED_SYNC_CACHE).record_package(pkg_key, parsed.clone());
-            parsed
-        };
+        let package = super::pacman_db::parse_sync_db_package(&db_path, db.name(), name)
+            .with_context(|| {
+                format!("Repository '{}' failed Rust metadata validation", db.name())
+            })?;
         if let Some(pkg) = package {
             let installed = super::pacman_db::read_local_package_at(
                 &std::path::Path::new(alpm.dbpath()).join("local"),

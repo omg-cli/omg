@@ -673,7 +673,9 @@ impl PackageManager for ArchPackageManager {
                     let updates = super::pacman_db::check_updates_cached()?.len();
                     return Ok((total, explicit, orphans, updates));
                 }
-                super::alpm_ops::get_system_status()
+                let (total, explicit, orphans) = super::alpm_direct::get_counts()?;
+                let updates = super::pacman_db::check_updates_cached()?.len();
+                Ok((total, explicit, orphans, updates))
             })
             .await?
         })
