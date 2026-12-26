@@ -107,20 +107,13 @@ fn strip_inline_comment(line: &str) -> &str {
 fn read_bounded_config_file(path: &Path, limit: usize) -> Result<String> {
     use std::io::Read as _;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
     anyhow::ensure!(
-        file.metadata()
+        !file
+            .metadata()
             .with_context(|| format!("Failed to inspect {}", path.display()))?
-            .is_file(),
+            .is_dir(),
         "Pacman configuration must be a regular file: {}",
         path.display()
     );
