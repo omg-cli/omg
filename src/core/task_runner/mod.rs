@@ -24,8 +24,8 @@ use self::modes::{
 use self::runtime::{
     admitted_runtime_for_command, confirm_interactively, ensure_bun_runtime, ensure_go_runtime,
     ensure_java_runtime, ensure_js_package_manager, ensure_node_runtime, ensure_python_runtime,
-    ensure_ruby_runtime, find_rust_toolchain_file, run_async, rustup_controls_system_rust,
-    validate_venv_python,
+    ensure_ruby_runtime, find_rust_toolchain_file, resolve_program_from_path, run_async,
+    rustup_controls_system_rust, validate_venv_python,
 };
 #[cfg(test)]
 use self::runtime::{
@@ -357,6 +357,20 @@ fn rust_toolchain_needs_install(
     Ok(false)
 }
 
+fn ensure_js_manager_available(
+    name: &str,
+    has_managed_node: bool,
+    current_path: Option<&str>,
+) -> Result<()> {
+    if !has_managed_node && resolve_program_from_path(OsStr::new("corepack"), current_path).is_err()
+    {
+        anyhow::bail!(
+            "{name} is missing and corepack is unavailable. Install {name} or enable corepack."
+        );
+    }
+    Ok(())
+}
+
 fn execute_process_in(
     cmd: &str,
     args: &[String],
@@ -398,6 +412,18 @@ fn execute_process_in(
     let mut versions = hooks::detect_versions(current_dir)?;
     if let Some((runtime, default_version)) = detect_js_runtime(current_dir)? {
         versions.entry(runtime).or_insert(default_version);
+    }
+    let cmd_name = Path::new(cmd).file_name().and_then(OsStr::to_str);
+    if let Some(name @ ("pnpm" | "yarn")) = cmd_name {
+        let current_path = std::env::var("PATH").ok();
+        let has_manager =
+            resolve_program_from_path(OsStr::new(name), current_path.as_deref()).is_ok();
+        if !has_manager {
+            let has_managed_node = crate::runtimes::NodeManager::new()
+                .list_installed()
+                .is_ok_and(|installed| !installed.is_empty());
+            ensure_js_manager_available(name, has_managed_node, current_path.as_deref())?;
+        }
     }
     // Resolve all required runtimes. Sequential processing is required because
     // individual resolvers may ask the user to confirm an installation.
@@ -773,6 +799,9 @@ mod coverage_tests {
                 fs::read_to_string(fallback_dir.join("made")).expect("made"),
                 "custom"
             );
+            ensure_js_manager_available("yarn", true, None)
+                .expect("managed node satisfies yarn availability");
+            assert!(ensure_js_manager_available("yarn", false, Some("")).is_err());
         }
 
         fs::write(

@@ -813,24 +813,11 @@ fn dockerfile_unsafe_inputs_never_reach_generated_text() {
     assert!(!df.contains("pkg;"));
 
     // Unsafe version must NOT survive into the Dockerfile — the sanitizer
-    // strips it and falls back to the default. Assert the payload is absent
-    // and a clean NODE_VERSION line exists.
+    // rejects the malformed runtime spec rather than emitting a fallback installer.
     let df = dockerfile_for("ubuntu:24.04", &[("node", "20; rm -rf /")]);
-    // The version must be a clean numeric value or the explicit default, not
-    // the injected payload.
-    let node_version_line = df
-        .lines()
-        .find(|line| line.starts_with("ENV NODE_VERSION="))
-        .expect("Node Dockerfile must declare NODE_VERSION");
-    let node_version = node_version_line
-        .strip_prefix("ENV NODE_VERSION=")
-        .expect("matched NODE_VERSION prefix");
     assert!(
-        node_version == "latest"
-            || node_version
-                .chars()
-                .all(|character| character.is_ascii_digit() || character == '.'),
-        "NODE_VERSION must be a safe default: {node_version_line}"
+        !df.contains("ENV NODE_VERSION="),
+        "rejected runtime must not fall through to emit a fallback installer"
     );
     assert!(
         !df.contains("20;"),
