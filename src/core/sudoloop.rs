@@ -68,12 +68,20 @@ impl SudoLoop {
     }
 
     fn start_with_interval(interval: Duration) -> Self {
+        Self::start_with_refresher(interval, refresh)
+    }
+
+    fn start_with_refresher<F, Fut>(interval: Duration, mut refresh_fn: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = bool> + Send,
+    {
         let handle = tokio::runtime::Handle::try_current().ok().map(|rt| {
             rt.spawn(async move {
                 let mut consecutive_failures: u8 = 0;
                 loop {
                     sleep(interval).await;
-                    let refreshed = refresh().await;
+                    let refreshed = refresh_fn().await;
                     consecutive_failures = next_failure_count(consecutive_failures, refreshed);
                     if consecutive_failures >= 3 {
                         tracing::warn!(
@@ -184,9 +192,18 @@ mod tests {
         slow.args(["-c", "sleep 5", "--"]);
         assert!(!refresh_with(Ok(slow), Duration::from_millis(50)).await);
 
-        // Exercise the periodic loop tick quickly (including failure-cap stop).
-        let mut fast_loop = SudoLoop::start_with_interval(Duration::from_millis(10));
-        sleep(Duration::from_millis(80)).await;
+        // Exercise refresh() once and then drive the periodic loop deterministically to its 3-failure stop.
+        let _ = refresh().await;
+        let mut fast_loop =
+            SudoLoop::start_with_refresher(Duration::from_millis(1), || async { false });
+        timeout(Duration::from_secs(5), async {
+            while fast_loop.is_running() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sudoloop should stop after 3 consecutive refresh failures");
+        assert!(!fast_loop.is_running());
         fast_loop.stop();
     }
 

@@ -177,6 +177,49 @@ class BaseCoverageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             coverage.identities("schedule", {}, SHA)
 
+    def test_resolve_base_run_falls_back_to_first_parent_when_exact_base_failed(self):
+        parent_sha = "b" * 40
+        parent_run = dict(self.run_fixture(), id=99, head_sha=parent_sha)
+        def lookup(commit, workflow_id):
+            if commit == SHA:
+                raise ValueError("No successful main coverage run for the exact base commit")
+            if commit == parent_sha:
+                return parent_run
+            raise AssertionError(f"Unexpected commit lookup: {commit}")
+        with patch.object(coverage, "successful_base_run", side_effect=lookup), \
+                patch.object(coverage, "first_parent", return_value=parent_sha):
+            resolved_sha, resolved_run = coverage.resolve_base_run(Path.cwd(), SHA, 123)
+        self.assertEqual(resolved_sha, parent_sha)
+        self.assertEqual(resolved_run, parent_run)
+
+    def test_resolve_base_run_raises_when_no_ancestor_succeeded(self):
+        with patch.object(coverage, "successful_base_run",
+                          side_effect=ValueError("No successful main coverage run for the exact base commit")), \
+                patch.object(coverage, "first_parent", side_effect=["b" * 40, None]):
+            with self.assertRaisesRegex(ValueError, "No successful main coverage run for the exact base commit"):
+                coverage.resolve_base_run(Path.cwd(), SHA, 123)
+
+    def test_first_parent_fetches_parent_in_shallow_clone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); origin = root / "origin"; origin.mkdir()
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+                    stderr=subprocess.DEVNULL,
+                ).decode().strip()
+            git("-C", str(origin), "init")
+            (origin / "a.txt").write_text("1\n", encoding="utf-8")
+            git("-C", str(origin), "add", ".")
+            git("-C", str(origin), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "p1")
+            parent_sha = git("-C", str(origin), "rev-parse", "HEAD")
+            (origin / "a.txt").write_text("2\n", encoding="utf-8")
+            git("-C", str(origin), "add", ".")
+            git("-C", str(origin), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "p2")
+            head_sha = git("-C", str(origin), "rev-parse", "HEAD")
+            shallow = root / "shallow"
+            git("clone", "--depth", "1", origin.as_uri(), str(shallow))
+            self.assertEqual(coverage.first_parent(shallow, head_sha), parent_sha)
+
 
 class GenuineNodeCoverageTests(unittest.TestCase):
     def test_actual_workflow_admits_only_one_executed_first_attempt(self):

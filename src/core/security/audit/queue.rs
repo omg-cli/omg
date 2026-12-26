@@ -569,10 +569,10 @@ mod queue_coverage_tests {
 
         mark_audit_incomplete_nonblocking();
         for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             if marker.exists() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(marker.exists());
 
