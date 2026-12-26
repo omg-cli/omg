@@ -32,15 +32,7 @@ fn sanitize_control_chars(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Truncate `text` to at most `max_width` display columns (wide glyphs count
-/// as 2), appending an ellipsis when truncation occurs.
-#[must_use]
-fn truncate_width(text: &str, max_width: usize) -> Cow<'_, str> {
-    let sanitized = sanitize_control_chars(text);
-    let sanitized_text: &str = &sanitized;
-    if sanitized_text.width() <= max_width {
-        return sanitized;
-    }
+fn truncate_sanitized_width(sanitized_text: &str, max_width: usize) -> Cow<'static, str> {
     if max_width == 0 {
         // Nothing fits, and the ellipsis alone would already exceed the
         // budget; an empty cell is the only honest rendering.
@@ -62,15 +54,28 @@ fn truncate_width(text: &str, max_width: usize) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Truncate `text` to at most `max_width` display columns (wide glyphs count
+/// as 2), appending an ellipsis when truncation occurs.
+#[must_use]
+fn truncate_width(text: &str, max_width: usize) -> Cow<'_, str> {
+    let sanitized = sanitize_control_chars(text);
+    if sanitized.width() <= max_width {
+        return sanitized;
+    }
+    truncate_sanitized_width(&sanitized, max_width)
+}
+
 /// Right-pad/truncate `text` to exactly `min_width` display columns.
 #[must_use]
 fn pad_display_width(text: &str, min_width: usize) -> Cow<'_, str> {
     let sanitized = sanitize_control_chars(text);
     let width = sanitized.width();
-    if width >= min_width {
-        truncate_width(text, min_width)
-    } else {
-        Cow::Owned(format!("{}{}", sanitized, " ".repeat(min_width - width)))
+    match width.cmp(&min_width) {
+        std::cmp::Ordering::Less => {
+            Cow::Owned(format!("{}{}", sanitized, " ".repeat(min_width - width)))
+        }
+        std::cmp::Ordering::Equal => sanitized,
+        std::cmp::Ordering::Greater => truncate_sanitized_width(&sanitized, min_width),
     }
 }
 
@@ -115,8 +120,10 @@ fn transaction_color(t: TransactionType) -> ratatui::style::Color {
 /// these exact strings).
 fn transaction_icon(t: TransactionType) -> &'static str {
     match t {
-        TransactionType::Install | TransactionType::Remove | TransactionType::Update => "",
-        TransactionType::Sync => "󰓦",
+        TransactionType::Install => "+",
+        TransactionType::Remove => "-",
+        TransactionType::Update => "↑",
+        TransactionType::Sync => "↻",
     }
 }
 
@@ -207,12 +214,12 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
     // Tabs
     let tab_titles = vec![
-        "󰕮 Dashboard",
-        " Packages",
-        " Runtimes",
-        "󰒃 Security",
-        " Activity",
-        "󰃐 Team",
+        "Dashboard",
+        "Packages",
+        "Runtimes",
+        "Security",
+        "Activity",
+        "Team",
     ];
     let tabs = Tabs::new(tab_titles)
         .select(app.current_tab as usize)
@@ -348,7 +355,7 @@ fn draw_usage_stats(f: &mut Frame, area: Rect, app: &App) {
     ];
 
     let usage_widget = Paragraph::new(usage_lines)
-        .block(styled_block("󰄉 Usage Stats"))
+        .block(styled_block("Usage Stats"))
         .style(Style::default().bg(colors::BG_MEDIUM));
     f.render_widget(usage_widget, area);
 }
@@ -549,11 +556,11 @@ fn draw_system_gauges(f: &mut Frame, area: Rect, app: &App) {
     };
 
     f.render_widget(
-        utilization_gauge(" CPU", app.system_metrics.cpu_usage, 50.0, 80.0),
+        utilization_gauge("CPU", app.system_metrics.cpu_usage, 50.0, 80.0),
         *cpu_area,
     );
     f.render_widget(
-        utilization_gauge(" Memory", app.system_metrics.memory_usage, 60.0, 85.0),
+        utilization_gauge("Memory", app.system_metrics.memory_usage, 60.0, 85.0),
         *mem_area,
     );
 }
@@ -613,7 +620,7 @@ fn draw_system_info(f: &mut Frame, area: Rect, app: &App) {
         ]),
     ];
 
-    let disk_widget = Paragraph::new(disk_lines).block(styled_block(" Disk"));
+    let disk_widget = Paragraph::new(disk_lines).block(styled_block("Disk"));
     f.render_widget(disk_widget, *disk_area);
 
     // Network info
@@ -643,7 +650,7 @@ fn draw_system_info(f: &mut Frame, area: Rect, app: &App) {
         ]),
     ];
 
-    let net_widget = Paragraph::new(net_lines).block(styled_block("󰛳 Network"));
+    let net_widget = Paragraph::new(net_lines).block(styled_block("Network"));
     f.render_widget(net_widget, *net_area);
 }
 
@@ -722,7 +729,7 @@ fn draw_quick_actions(f: &mut Frame, area: Rect, app: &App) {
     ];
 
     let actions_list = List::new(actions)
-        .block(styled_block("󰌌 Quick Actions"))
+        .block(styled_block("Quick Actions"))
         .style(Style::default().bg(colors::BG_MEDIUM));
 
     f.render_widget(actions_list, area);
@@ -757,18 +764,24 @@ fn draw_recent_activity(f: &mut Frame, area: Rect, app: &App) {
         .collect();
 
     let activity_list = if items.is_empty() {
+        let (message, color) = if let Some(error) = &app.history_error {
+            (sanitize_control_chars(error), colors::ACCENT_RED)
+        } else if app.history_loaded {
+            (Cow::Borrowed("No recent activity"), colors::FG_MUTED)
+        } else {
+            (
+                Cow::Borrowed("Package history unavailable"),
+                colors::FG_MUTED,
+            )
+        };
         List::new(vec![ListItem::new(Line::from(Span::styled(
-            if app.history_loaded {
-                "No recent activity"
-            } else {
-                "Package history unavailable"
-            },
-            Style::default().fg(colors::FG_MUTED),
+            message,
+            Style::default().fg(color),
         )))])
     } else {
         List::new(items)
     }
-    .block(styled_block(" Recent"))
+    .block(styled_block("Recent"))
     .style(Style::default().bg(colors::BG_MEDIUM));
 
     f.render_widget(activity_list, area);
@@ -808,7 +821,7 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &App) {
     )]))
     .block(
         Block::default()
-            .title(" 󰍉 Search ")
+            .title(" Search ")
             .title_style(Style::default().fg(colors::FG_PRIMARY))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -827,13 +840,13 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(colors::ACCENT_RED),
         )))
         .wrap(Wrap { trim: true })
-        .block(styled_block(" Packages"))
+        .block(styled_block("Packages"))
         .style(Style::default().bg(colors::BG_MEDIUM));
         f.render_widget(error_panel, *list_area);
         return;
     }
 
-    let block = styled_block(" Packages");
+    let block = styled_block("Packages");
     // Each package occupies one line. Build cells only for the rows the table can display.
     let visible_rows = usize::from(block.inner(*list_area).height.saturating_sub(HEADER_HEIGHT));
     let selected = app
@@ -876,7 +889,10 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &App) {
                     sanitize_control_chars(&pkg.version.version_string()).into_owned(),
                     base_style.fg(colors::ACCENT_GREEN),
                 )),
-                Cell::from(Span::styled(pkg.repo.as_str(), base_style.fg(source_color))),
+                Cell::from(Span::styled(
+                    sanitize_control_chars(&pkg.repo),
+                    base_style.fg(source_color),
+                )),
                 Cell::from(Span::styled(
                     truncate_width(&pkg.description, 50),
                     base_style.fg(colors::FG_MUTED),
@@ -935,26 +951,8 @@ fn draw_runtimes(f: &mut Frame, area: Rect, app: &App) {
         .get_runtime_versions()
         .iter()
         .map(|(name, version)| {
-            let icon = if name.eq_ignore_ascii_case("bun") {
-                "󰟈"
-            } else if name.eq_ignore_ascii_case("deno") {
-                "󰛦"
-            } else if [
-                "node", "python", "rust", "go", "ruby", "java", "zig", "dotnet", "erlang", "php",
-                "swift",
-            ]
-            .iter()
-            .any(|runtime| name.eq_ignore_ascii_case(runtime))
-            {
-                ""
-            } else {
-                "󰏗"
-            };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!(" {icon} "),
-                    Style::default().fg(colors::ACCENT_CYAN),
-                ),
+                Span::styled(" ◆ ", Style::default().fg(colors::ACCENT_CYAN)),
                 Span::styled(
                     pad_display_width(name, 12),
                     Style::default()
@@ -962,7 +960,7 @@ fn draw_runtimes(f: &mut Frame, area: Rect, app: &App) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{:<15}", sanitize_control_chars(version)),
+                    pad_display_width(version, 15),
                     Style::default().fg(colors::ACCENT_GREEN),
                 ),
                 Span::styled("● Active", Style::default().fg(colors::ACCENT_GREEN)),
@@ -978,7 +976,7 @@ fn draw_runtimes(f: &mut Frame, area: Rect, app: &App) {
     } else {
         List::new(items)
     }
-    .block(styled_block(" Runtimes"))
+    .block(styled_block("Runtimes"))
     .style(Style::default().bg(colors::BG_MEDIUM));
 
     f.render_widget(runtime_list, area);
@@ -1112,7 +1110,7 @@ fn draw_security(f: &mut Frame, area: Rect, app: &App) {
     }
 
     let security_widget = Paragraph::new(security_lines)
-        .block(styled_block("󰒃 Security Status"))
+        .block(styled_block("Security Status"))
         .style(Style::default().bg(colors::BG_MEDIUM));
     f.render_widget(security_widget, *left);
 
@@ -1138,7 +1136,7 @@ fn draw_security(f: &mut Frame, area: Rect, app: &App) {
     ];
 
     let actions_widget = Paragraph::new(action_lines)
-        .block(styled_block("󰌌 Actions"))
+        .block(styled_block("Actions"))
         .style(Style::default().bg(colors::BG_MEDIUM));
     f.render_widget(actions_widget, *right);
 }
@@ -1198,18 +1196,24 @@ fn draw_activity(f: &mut Frame, area: Rect, app: &App) {
         .collect();
 
     let activity_list = if items.is_empty() {
+        let (message, color) = if let Some(error) = &app.history_error {
+            (sanitize_control_chars(error), colors::ACCENT_RED)
+        } else if app.history_loaded {
+            (Cow::Borrowed("No activity recorded yet"), colors::FG_MUTED)
+        } else {
+            (
+                Cow::Borrowed("Package history unavailable"),
+                colors::FG_MUTED,
+            )
+        };
         List::new(vec![ListItem::new(Line::from(Span::styled(
-            if app.history_loaded {
-                "No activity recorded yet"
-            } else {
-                "Package history unavailable"
-            },
-            Style::default().fg(colors::FG_MUTED),
+            message,
+            Style::default().fg(color),
         )))])
     } else {
         List::new(items)
     }
-    .block(styled_block(" Activity Log"))
+    .block(styled_block("Activity Log"))
     .style(Style::default().bg(colors::BG_MEDIUM));
 
     let mut state = ListState::default().with_selected(Some(app.selected_index));
@@ -1262,10 +1266,13 @@ fn draw_team(f: &mut Frame, area: Rect, app: &App) {
                 Span::styled("  Lock Hash: ", Style::default().fg(colors::FG_MUTED)),
                 Span::styled(
                     // Boundary-safe: never panic on short or multibyte hashes.
-                    if status.lock_hash.is_empty() {
-                        "none".to_string()
-                    } else {
-                        status.lock_hash.chars().take(8).collect::<String>()
+                    {
+                        let sanitized = sanitize_control_chars(&status.lock_hash);
+                        if sanitized.is_empty() {
+                            "none".to_string()
+                        } else {
+                            sanitized.chars().take(8).collect::<String>()
+                        }
                     },
                     Style::default().fg(colors::FG_PRIMARY),
                 ),
@@ -1295,7 +1302,7 @@ fn draw_team(f: &mut Frame, area: Rect, app: &App) {
         ];
 
         let info_widget = Paragraph::new(info_lines)
-            .block(styled_block("󰃐 Team Info"))
+            .block(styled_block("Team Info"))
             .style(Style::default().bg(colors::BG_MEDIUM));
         f.render_widget(info_widget, *left);
 
@@ -1373,7 +1380,7 @@ fn draw_team(f: &mut Frame, area: Rect, app: &App) {
             ],
         )
         .header(header)
-        .block(styled_block(" Members"));
+        .block(styled_block("Members"));
 
         f.render_widget(table, *right);
     } else {
@@ -1399,7 +1406,7 @@ fn draw_team(f: &mut Frame, area: Rect, app: &App) {
 
         let widget = Paragraph::new(lines)
             .alignment(Alignment::Center)
-            .block(styled_block("󰃐 Team Dashboard"))
+            .block(styled_block("Team Dashboard"))
             .style(Style::default().bg(colors::BG_MEDIUM));
         f.render_widget(widget, area);
     }
@@ -1482,11 +1489,12 @@ fn draw_popup(f: &mut Frame, app: &App) {
     let Some(action) = app.pending_confirmation.as_ref() else {
         return;
     };
-    let title = action.title();
+    let title = sanitize_control_chars(action.title());
+    let prompt = sanitize_control_chars(&action.prompt()).into_owned();
     let content = vec![
         Line::from(""),
         Line::from(Span::styled(
-            action.prompt(),
+            prompt,
             Style::default()
                 .fg(colors::ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),
@@ -2292,5 +2300,108 @@ mod tests {
             synced_frame.contains("All Systems Operational"),
             "{synced_frame}"
         );
+    }
+
+    #[test]
+    fn lock_hash_popup_prompt_and_repo_are_sanitized_before_rendering() {
+        let mut team_app = app_on(Tab::Team);
+        team_app.team_status = Some(crate::core::env::team::TeamStatus {
+            format_version: crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
+            config: crate::core::env::team::TeamConfig {
+                team_id: "eng".to_string(),
+                name: "Core".to_string(),
+                ..Default::default()
+            },
+            lock_hash: "\x1b[31m\u{202e}deadbeefcafe".to_string(),
+            members: Vec::new(),
+            updated_at: 0,
+        });
+        let team_frame = render_app(&team_app, 140, 24);
+        assert!(!team_frame.chars().any(char::is_control));
+        assert!(!team_frame.contains('\u{202e}'));
+        assert!(team_frame.contains("[31mdead"), "{team_frame}");
+
+        let mut pkg_app = app_on(Tab::Packages);
+        pkg_app.search_results = vec![crate::package_managers::SyncPackage {
+            name: "ripgrep".to_string(),
+            version: poisoned_version("1.0"),
+            description: "search".to_string(),
+            repo: "core\x1b[31m\u{202e}x".to_string(),
+            download_size: 0,
+            installed: false,
+        }];
+        let pkg_frame = render_app(&pkg_app, 140, 24);
+        assert!(!pkg_frame.chars().any(char::is_control));
+        assert!(!pkg_frame.contains('\u{202e}'));
+        assert!(pkg_frame.contains("core[31mx"), "{pkg_frame}");
+
+        pkg_app.pending_confirmation =
+            Some(crate::cli::tui::app::ConfirmationAction::InstallPackage(
+                "ripgrep\x1b[31m\u{202e}!".to_string(),
+            ));
+        let popup_frame = render_app(&pkg_app, 140, 24);
+        assert!(!popup_frame.chars().any(char::is_control));
+        assert!(!popup_frame.contains('\u{202e}'));
+        assert!(
+            popup_frame.contains("Install ripgrep[31m!?"),
+            "{popup_frame}"
+        );
+    }
+
+    #[test]
+    fn pad_display_width_handles_equal_shorter_and_longer_inputs() {
+        assert_eq!(pad_display_width("exact", 5), "exact");
+        assert_eq!(pad_display_width("hi", 5), "hi   ");
+        assert_eq!(pad_display_width("abcdefgh", 5), "abcd…");
+        assert_eq!(pad_display_width("幅幅幅", 4), "幅…");
+    }
+
+    #[test]
+    fn transaction_icons_are_non_empty_and_uniform_width() {
+        for kind in [
+            TransactionType::Install,
+            TransactionType::Remove,
+            TransactionType::Update,
+            TransactionType::Sync,
+        ] {
+            let icon = transaction_icon(kind);
+            assert_eq!(icon.width(), 1, "{kind:?} icon must be 1 column wide");
+        }
+    }
+
+    #[test]
+    fn history_error_is_visible_on_dashboard_and_activity_tabs() {
+        for tab in [Tab::Dashboard, Tab::Activity] {
+            let mut app = app_on(tab);
+            app.apply_history_error("Package history error: corrupt\u{202e}file".to_string());
+            let frame = render_app(&app, 160, 40);
+            assert!(!frame.contains('\u{202e}'));
+            assert!(
+                frame.contains("Package history error: corruptfile"),
+                "{tab:?}: {frame}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtimes_tab_truncates_long_versions_by_display_width() {
+        let mut app = app_on(Tab::Runtimes);
+        app.status = Some(crate::daemon::protocol::StatusResult {
+            total_packages: 0,
+            explicit_packages: 0,
+            orphan_packages: 0,
+            updates_available: 0,
+            security_vulnerabilities: 0,
+            vulnerabilities_scanned: false,
+            security_unknown_packages: None,
+            runtime_versions: vec![(
+                "python".to_string(),
+                "3.12.9-custom-long-version".to_string(),
+            )],
+        });
+        let frame = render_app(&app, 120, 24);
+        assert!(frame.contains("3.12.9-custom-…"), "{frame}");
+        assert!(frame.contains("● Active"), "{frame}");
     }
 }

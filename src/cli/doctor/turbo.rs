@@ -197,7 +197,6 @@ mod coverage_tests {
         );
         let stub_sudo = || Ok(noop_command());
         let stub_setcap = || Ok(PathBuf::from("/usr/bin/setcap"));
-        let _ = confirm_legacy_capability_cleanup();
         let error = enable_turbo_mode_with(
             Path::new("/usr/bin/omg"),
             true,
@@ -213,7 +212,6 @@ mod coverage_tests {
                 .contains("Legacy file capabilities remain")
         );
 
-        let _ = resolve_setcap_path();
         let mut checks = 0_u8;
         enable_turbo_mode_with(
             Path::new("/usr/bin/omg"),

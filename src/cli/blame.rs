@@ -4,8 +4,9 @@ use anyhow::Result;
 
 use crate::cli::tea::Cmd;
 use crate::core::history::{HistoryManager, PackageChange, TransactionType};
+use crate::package_managers::Backend;
 
-#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
+#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure", test))]
 const REVERSE_DEPENDENCY_DISPLAY_LIMIT: usize = 20;
 
 /// Show package installation history
@@ -27,17 +28,30 @@ pub async fn run(package: &str) -> Result<()> {
         "Package installation history is not implemented for the mock backend"
     );
     #[cfg(feature = "fedora")]
-    if backend == crate::package_managers::Backend::Fedora {
+    if backend == Backend::Fedora {
         crate::cli::tea::run_report(build_blame_fedora(package).await?)?;
         return Ok(());
     }
     crate::core::security::validate_package_name(package)?;
 
-    let cmd = build_blame_output(package)?;
+    let cmd = build_blame_output(backend, package)?;
     // Fails (non-zero exit) when the command tree contains Cmd::Error.
     crate::cli::tea::run_report(cmd)?;
 
     Ok(())
+}
+
+#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure", test))]
+fn required_by_card(title_prefix: &str, empty_message: &str, dependents: Vec<String>) -> Cmd<()> {
+    if dependents.is_empty() {
+        Cmd::info(empty_message)
+    } else {
+        crate::cli::components::Components::limited_card(
+            format!("{title_prefix} ({} packages)", dependents.len()),
+            dependents,
+            REVERSE_DEPENDENCY_DISPLAY_LIMIT,
+        )
+    }
 }
 
 #[cfg(feature = "fedora")]
@@ -46,6 +60,7 @@ async fn build_blame_fedora(package: &str) -> Result<Cmd<()>> {
     use crate::package_managers::dnf::{DnfPackageManager, InstalledReasonQuery};
     use anyhow::Context as _;
 
+    DnfPackageManager::validate_query_selector(package)?;
     let selected = DnfPackageManager::installed_package_details(package).await?;
     let root =
         DnfPackageManager::select_installed_build(package, selected, |row| row.identity.clone())?
@@ -128,9 +143,9 @@ fn newest_transactions_for_package<'a>(
     relevant
 }
 
-fn build_blame_output(package: &str) -> Result<Cmd<()>> {
+fn build_blame_output(backend: Backend, package: &str) -> Result<Cmd<()>> {
     // First check if package is installed
-    let Some((version, install_reason)) = get_package_info(package)? else {
+    let Some((version, install_reason)) = get_package_info(backend, package)? else {
         use crate::cli::components::Components;
         return Ok(Components::error_with_suggestion(
             format!("Package '{package}' is not installed"),
@@ -160,7 +175,7 @@ fn build_blame_output(package: &str) -> Result<Cmd<()>> {
         architecture: None,
     })?);
     commands.push(Cmd::spacer());
-    commands.push(show_required_by(package)?);
+    commands.push(show_required_by(backend, package)?);
     Ok(Cmd::batch(commands))
 }
 
@@ -254,13 +269,23 @@ fn history_report(
     commands
 }
 
-#[cfg(feature = "arch")]
-fn get_package_info(package: &str) -> Result<Option<(String, String)>> {
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return get_package_info_debian(package);
+fn get_package_info(backend: Backend, package: &str) -> Result<Option<(String, String)>> {
+    match backend {
+        #[cfg(feature = "arch")]
+        Backend::Arch => get_package_info_arch(package),
+        #[cfg(any(feature = "debian", feature = "debian-pure"))]
+        Backend::Debian => get_package_info_debian(package),
+        _ => {
+            let _ = package;
+            anyhow::bail!(
+                "Package information is not available without an Arch or Debian package backend"
+            );
+        }
     }
+}
 
+#[cfg(feature = "arch")]
+fn get_package_info_arch(package: &str) -> Result<Option<(String, String)>> {
     use crate::cli::style;
 
     let handle = crate::cli::open_local_alpm()?;
@@ -303,41 +328,34 @@ fn get_package_info_debian(package: &str) -> Result<Option<(String, String)>> {
     }
 }
 
-#[cfg(all(
-    any(feature = "debian", feature = "debian-pure"),
-    not(feature = "arch")
-))]
-fn get_package_info(package: &str) -> Result<Option<(String, String)>> {
-    get_package_info_debian(package)
-}
-
-#[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-fn get_package_info(_package: &str) -> Result<Option<(String, String)>> {
-    anyhow::bail!("Package information is not available without an Arch or Debian package backend");
+fn show_required_by(backend: Backend, package: &str) -> Result<Cmd<()>> {
+    match backend {
+        #[cfg(feature = "arch")]
+        Backend::Arch => show_required_by_arch(package),
+        #[cfg(any(feature = "debian", feature = "debian-pure"))]
+        Backend::Debian => show_required_by_debian(package),
+        _ => {
+            let _ = package;
+            anyhow::bail!(
+                "Dependency information is not available without an Arch or Debian package backend"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "arch")]
-fn show_required_by(package: &str) -> Result<Cmd<()>> {
-    #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
-        return show_required_by_debian(package);
-    }
-
+fn show_required_by_arch(package: &str) -> Result<Cmd<()>> {
     let handle = crate::cli::open_local_alpm()?;
     let required_by: Vec<String> = crate::cli::local_reverse_deps(&handle, package)
         .into_iter()
         .map(|dep| crate::cli::style::sanitize_terminal_text(&dep))
         .collect();
 
-    if required_by.is_empty() {
-        Ok(Cmd::info("Nothing depends on this package"))
-    } else {
-        Ok(crate::cli::components::Components::limited_card(
-            format!("Required by ({} packages)", required_by.len()),
-            required_by,
-            REVERSE_DEPENDENCY_DISPLAY_LIMIT,
-        ))
-    }
+    Ok(required_by_card(
+        "Required by",
+        "Nothing depends on this package",
+        required_by,
+    ))
 }
 
 #[cfg(any(feature = "debian", feature = "debian-pure"))]
@@ -352,30 +370,11 @@ fn show_required_by_debian(package: &str) -> Result<Cmd<()>> {
         .map(|d| crate::cli::style::sanitize_terminal_text(&d))
         .collect();
 
-    if deps.is_empty() {
-        Ok(Cmd::info("Nothing depends on this package"))
-    } else {
-        Ok(crate::cli::components::Components::limited_card(
-            format!("Required by ({} packages)", deps.len()),
-            deps,
-            REVERSE_DEPENDENCY_DISPLAY_LIMIT,
-        ))
-    }
-}
-
-#[cfg(all(
-    any(feature = "debian", feature = "debian-pure"),
-    not(feature = "arch")
-))]
-fn show_required_by(package: &str) -> Result<Cmd<()>> {
-    show_required_by_debian(package)
-}
-
-#[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
-fn show_required_by(_package: &str) -> Result<Cmd<()>> {
-    anyhow::bail!(
-        "Dependency information is not available without an Arch or Debian package backend"
-    );
+    Ok(required_by_card(
+        "Required by",
+        "Nothing depends on this package",
+        deps,
+    ))
 }
 
 fn format_timestamp(ts: i64) -> String {
@@ -505,6 +504,30 @@ mod ordering_tests {
         assert!(rows[1].ends_with("1.1 → (removed) (dnf, architecture unrecorded)"));
         assert!(rows[2].ends_with("(unknown-version, architecture unrecorded)"));
     }
+
+    #[test]
+    fn required_by_card_caps_dependents_and_handles_empty() {
+        use crate::cli::tea::View;
+
+        let empty = required_by_card("Currently required by", "none", Vec::new());
+        assert!(matches!(empty, Cmd::View(View::Info(msg)) if msg == "none"));
+
+        let many: Vec<String> = (0..25).map(|i| format!("dep-{i}")).collect();
+        let capped = required_by_card("Currently required by", "none", many);
+        assert!(matches!(
+            &capped,
+            Cmd::View(View::Card(title, rows))
+                if title == "Currently required by (25 packages)"
+                    && rows.len() == REVERSE_DEPENDENCY_DISPLAY_LIMIT + 1
+                    && rows.last().is_some_and(|line| line.contains("5 more"))
+        ));
+    }
+
+    #[test]
+    fn unsupported_backend_dispatch_fails_explicitly() {
+        assert!(get_package_info(Backend::Mock, "bash").is_err());
+        assert!(show_required_by(Backend::Mock, "bash").is_err());
+    }
 }
 
 #[cfg(all(
@@ -570,7 +593,7 @@ mod tests {
 
     #[test]
     fn required_by_without_backend_is_an_error() {
-        let error = show_required_by("bash")
+        let error = show_required_by(Backend::Arch, "bash")
             .expect_err("dependency lookup with no backend must not look like success");
         assert!(
             error

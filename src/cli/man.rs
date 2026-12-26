@@ -13,11 +13,11 @@ use super::style;
 
 fn resolve_output_path(output_dir: Option<String>, data_dir: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = output_dir {
-        PathBuf::from(shellexpand(&dir))
+        expand_tilde(&dir)
     } else {
         // Default to the user's XDG/platform data dir (typically ~/.local/share/man/man1)
         data_dir
-            .unwrap_or_else(|| PathBuf::from(shellexpand("~/.local/share")))
+            .unwrap_or_else(|| expand_tilde("~/.local/share"))
             .join("man")
             .join("man1")
     }
@@ -84,14 +84,21 @@ fn render_subcommand_pages(
     Ok(generated)
 }
 
-/// Simple shell expansion for ~ paths
-fn shellexpand(path: &str) -> String {
-    if path.starts_with("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return path.replacen('~', &home, 1);
+/// Expand a leading `~`, `~/`, or `~\` against the platform home directory.
+fn expand_tilde(path: &str) -> PathBuf {
+    expand_tilde_with(path, dirs::home_dir())
+}
+
+fn expand_tilde_with(path: &str, home_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(home) = home_dir {
+        if path == "~" {
+            return home;
+        }
+        if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+            return home.join(rest);
+        }
     }
-    path.to_string()
+    PathBuf::from(path)
 }
 
 #[cfg(test)]
@@ -110,5 +117,29 @@ mod tests {
             resolve_output_path(None, Some(PathBuf::from("/var/share"))),
             PathBuf::from("/var/share/man/man1")
         );
+    }
+
+    #[test]
+    fn expand_tilde_handles_bare_and_cross_platform_separators() {
+        let home = PathBuf::from("/home/alice");
+        assert_eq!(expand_tilde_with("~", Some(home.clone())), home);
+        assert_eq!(
+            expand_tilde_with("~/man/man1", Some(home.clone())),
+            home.join("man/man1")
+        );
+        assert_eq!(
+            expand_tilde_with("~\\man\\man1", Some(home.clone())),
+            home.join("man\\man1")
+        );
+        assert_eq!(
+            expand_tilde_with("~bob/man", Some(home.clone())),
+            PathBuf::from("~bob/man")
+        );
+        assert_eq!(
+            expand_tilde_with("/tmp/man", Some(home)),
+            PathBuf::from("/tmp/man")
+        );
+        assert_eq!(expand_tilde_with("~", None), PathBuf::from("~"));
+        assert_eq!(expand_tilde_with("~/man", None), PathBuf::from("~/man"));
     }
 }

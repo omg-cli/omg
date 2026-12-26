@@ -139,6 +139,60 @@ pub(crate) fn execute_cmd(cmd: crate::cli::tea::Cmd<()>) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+pub(super) mod test_support {
+    #[cfg(feature = "arch")]
+    pub(crate) struct RestoreAlpm;
+
+    #[cfg(feature = "arch")]
+    impl Drop for RestoreAlpm {
+        fn drop(&mut self) {
+            crate::core::paths::reset_test_overrides();
+            crate::package_managers::alpm_direct::clear_alpm_cache();
+        }
+    }
+
+    #[cfg(feature = "arch")]
+    pub(crate) fn create_alpm_fixture()
+    -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("alpm fixture");
+        let root = dir.path().join("root");
+        let db = dir.path().join("db");
+        let local = db.join("local");
+        let sync = db.join("sync");
+        std::fs::create_dir_all(&root).expect("root dir");
+        std::fs::create_dir_all(&local).expect("local dir");
+        std::fs::create_dir_all(&sync).expect("sync dir");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
+        (dir, root, db)
+    }
+
+    #[cfg(not(feature = "arch"))]
+    pub(crate) fn expected_missing_backend_error(
+        distro: crate::core::env::distro::Distro,
+    ) -> &'static str {
+        use crate::core::env::distro::Distro;
+        match distro {
+            Distro::Arch => {
+                "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
+            }
+            Distro::Debian => {
+                "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
+            }
+            Distro::Ubuntu => {
+                "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
+            }
+            Distro::Fedora => {
+                "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
+            }
+            Distro::Unknown => {
+                "Unsupported Linux distribution: no live package backend can be selected"
+            }
+            Distro::MacOS => "Package cleanup is not implemented for the Homebrew backend",
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::execute_cmd;
     use crate::cli::tea::Cmd;

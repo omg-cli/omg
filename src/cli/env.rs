@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 impl LocalCommandRunner for EnvCommands {
-    async fn execute(&self, _ctx: &CliContext) -> Result<()> {
+    async fn execute(&self, ctx: &CliContext) -> Result<()> {
         match self {
             EnvCommands::Export { source_target } => {
                 let state = EnvironmentState::load("omg.lock")?;
@@ -28,25 +28,50 @@ impl LocalCommandRunner for EnvCommands {
                 println!("{output}");
                 Ok(())
             }
-            EnvCommands::Capture => capture().await,
-            EnvCommands::Check => check().await,
+            EnvCommands::Capture => capture_with_json(ctx.json).await,
+            EnvCommands::Check => check_with_json(ctx.json).await,
             EnvCommands::Share {
                 description,
                 public,
-            } => share(description.clone(), *public).await,
-            EnvCommands::Sync { url } => sync(url.clone()).await,
+            } => share_with_json(description.clone(), *public, ctx.json).await,
+            EnvCommands::Sync { url } => sync_with_json(url.clone(), ctx.json).await,
         }
     }
 }
 
 /// Capture environment state
 pub async fn capture() -> Result<()> {
+    capture_with_json(false).await
+}
+
+async fn capture_with_json(json: bool) -> Result<()> {
+    capture_with_loader(json, Path::new("omg.lock"), EnvironmentState::capture).await
+}
+
+async fn capture_with_loader<F, Fut>(json: bool, lock_path: &Path, load_state: F) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<EnvironmentState>>,
+{
     use crate::cli::packages::execute_cmd;
 
-    execute_cmd(Components::loading("Capturing environment state..."))?;
+    if !json {
+        execute_cmd(Components::loading("Capturing environment state..."))?;
+    }
 
-    let state = EnvironmentState::capture().await?;
-    state.save("omg.lock")?;
+    let state = load_state().await?;
+    state.save(lock_path)?;
+
+    if json {
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "file": "omg.lock",
+            "hash": state.hash,
+            "packages": state.packages.len(),
+            "runtimes": state.runtimes.len(),
+        }))?;
+        println!("{payload}");
+        return Ok(());
+    }
 
     let short_hash: String = state.hash.chars().take(16).collect();
     execute_cmd(Cmd::batch([
@@ -67,30 +92,63 @@ pub async fn capture() -> Result<()> {
 
 /// Check for environment drift
 pub async fn check() -> Result<()> {
+    check_with_json(false).await
+}
+
+async fn check_with_json(json: bool) -> Result<()> {
+    check_with_loader(json, Path::new("omg.lock"), EnvironmentState::capture).await
+}
+
+async fn check_with_loader<F, Fut>(json: bool, lock_path: &Path, load_state: F) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<EnvironmentState>>,
+{
     use crate::cli::packages::execute_cmd;
 
-    if !std::path::Path::new("omg.lock").exists() {
+    if !lock_path.exists() {
         return execute_cmd(Components::error_with_suggestion(
             "No omg.lock file found",
             "Run 'omg env capture' to create an environment lockfile",
         ));
     }
 
-    execute_cmd(Components::loading("Checking for environment drift..."))?;
+    if !json {
+        execute_cmd(Components::loading("Checking for environment drift..."))?;
+    }
 
-    let expected = EnvironmentState::load("omg.lock")?;
-    let current = EnvironmentState::capture().await?;
+    let expected = EnvironmentState::load(lock_path)?;
+    let current = load_state().await?;
 
     let report = DriftReport::compare(&expected, &current);
 
     if report.has_drift {
-        execute_cmd(Cmd::batch([
-            Cmd::warning("Environment drift detected"),
-            Cmd::spacer(),
-            Cmd::println("  The following differences were found:"),
-        ]))?;
-        report.print();
+        if json {
+            let payload = serde_json::to_string_pretty(&serde_json::json!({
+                "lockfile": "omg.lock",
+                "in_sync": false,
+                "has_drift": true,
+            }))?;
+            println!("{payload}");
+        } else {
+            execute_cmd(Cmd::batch([
+                Cmd::warning("Environment drift detected"),
+                Cmd::spacer(),
+                Cmd::println("  The following differences were found:"),
+            ]))?;
+            report.print();
+        }
         anyhow::bail!("Environment drift detected");
+    }
+
+    if json {
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "lockfile": "omg.lock",
+            "in_sync": true,
+            "has_drift": false,
+        }))?;
+        println!("{payload}");
+        return Ok(());
     }
 
     execute_cmd(Cmd::batch([
@@ -132,6 +190,13 @@ struct GistFileResponse {
 }
 
 fn parse_gist_id(input: &str) -> Result<String> {
+    anyhow::ensure!(
+        input.len() <= 255
+            && input
+                .chars()
+                .all(crate::cli::style::terminal_character_allowed),
+        "Invalid Gist URL or ID"
+    );
     let gist_id = if input.starts_with("https://") {
         let url = reqwest::Url::parse(input).context("Invalid Gist URL")?;
         anyhow::ensure!(
@@ -168,23 +233,61 @@ fn sanitize_remote_error_body(body: &str) -> String {
         .collect()
 }
 
+fn validate_github_token(raw: &str) -> Result<&str> {
+    let token = raw.trim();
+    anyhow::ensure!(
+        !token.is_empty(),
+        "GITHUB_TOKEN must not be empty for GitHub Gist upload"
+    );
+    anyhow::ensure!(
+        !token.chars().any(char::is_control),
+        "GITHUB_TOKEN contains invalid control characters"
+    );
+    Ok(token)
+}
+
 pub async fn share(description: String, public: bool) -> Result<()> {
-    share_with_api_base(
+    share_with_json(description, public, false).await
+}
+
+async fn share_with_json(description: String, public: bool, json: bool) -> Result<()> {
+    share_with_api_base_mode(
         description,
         public,
         "https://api.github.com",
         Path::new("omg.lock"),
         None,
+        json,
     )
     .await
 }
 
+#[cfg(test)]
 async fn share_with_api_base(
     description: String,
     public: bool,
     api_base: &str,
     lock_path: &Path,
     token_override: Option<&str>,
+) -> Result<()> {
+    share_with_api_base_mode(
+        description,
+        public,
+        api_base,
+        lock_path,
+        token_override,
+        false,
+    )
+    .await
+}
+
+async fn share_with_api_base_mode(
+    description: String,
+    public: bool,
+    api_base: &str,
+    lock_path: &Path,
+    token_override: Option<&str>,
+    json: bool,
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
@@ -200,12 +303,13 @@ async fn share_with_api_base(
         ));
     }
 
-    let token = match token_override {
+    let raw_token = match token_override {
         Some(t) => t.to_string(),
         None => {
             std::env::var("GITHUB_TOKEN").context("GITHUB_TOKEN environment variable not set")?
         }
     };
+    let token = validate_github_token(&raw_token)?;
     let content = crate::core::env::fingerprint::read_lockfile(lock_path)
         .context("Failed to read omg.lock for sharing")?;
 
@@ -218,7 +322,9 @@ async fn share_with_api_base(
         files,
     };
 
-    execute_cmd(Components::loading("Uploading to GitHub Gist..."))?;
+    if !json {
+        execute_cmd(Components::loading("Uploading to GitHub Gist..."))?;
+    }
 
     let client = shared_client();
 
@@ -249,6 +355,15 @@ async fn share_with_api_base(
         .context("Failed to read gist response (is it larger than the 16 MiB limit?)")?;
 
     let safe_url = crate::cli::style::sanitize_terminal_text(&gist_resp.html_url);
+    if json {
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "url": safe_url,
+            "public": public,
+        }))?;
+        println!("{payload}");
+        return Ok(());
+    }
+
     execute_cmd(Cmd::batch([
         Cmd::success("Environment shared successfully!"),
         Components::kv_list(
@@ -272,23 +387,48 @@ async fn share_with_api_base(
 
 /// Sync environment from Gist into the current directory.
 pub async fn sync(url_or_id: String) -> Result<()> {
+    sync_with_json(url_or_id, false).await
+}
+
+async fn sync_with_json(url_or_id: String, json: bool) -> Result<()> {
+    sync_with_api_base_mode(
+        url_or_id,
+        Path::new("."),
+        "https://api.github.com",
+        json,
+        EnvironmentState::capture,
+    )
+    .await
+}
+
+async fn sync_with_api_base_mode<F, Fut>(
+    url_or_id: String,
+    root: &Path,
+    api_base: &str,
+    json: bool,
+    load_state: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<EnvironmentState>>,
+{
     use crate::cli::packages::execute_cmd;
 
-    if url_or_id.len() > 255
-        || url_or_id
-            .chars()
-            .any(|c| !crate::cli::style::terminal_character_allowed(c))
-    {
+    if parse_gist_id(&url_or_id).is_err() {
         return execute_cmd(Cmd::error("Invalid Gist URL or ID"));
     }
 
-    execute_cmd(Components::loading("Syncing environment..."))?;
-    sync_at(&url_or_id, Path::new(".")).await?;
-    execute_cmd(Cmd::batch([
-        Cmd::success("omg.lock updated from Gist"),
-        Cmd::info("Running environment check..."),
-    ]))?;
-    check().await
+    if !json {
+        execute_cmd(Components::loading("Syncing environment..."))?;
+    }
+    sync_lockfile_with_api_base(&url_or_id, root, api_base).await?;
+    if !json {
+        execute_cmd(Cmd::batch([
+            Cmd::success("omg.lock updated from Gist"),
+            Cmd::info("Running environment check..."),
+        ]))?;
+    }
+    check_with_loader(json, &root.join("omg.lock"), load_state).await
 }
 
 /// Fetch and validate a Gist lockfile into an explicit workspace root.
@@ -307,21 +447,14 @@ fn attach_github_token(
     if api_base != "https://api.github.com" {
         return Ok(req);
     }
-    if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        anyhow::ensure!(
-            !token.chars().any(char::is_control),
-            "GITHUB_TOKEN contains invalid control characters"
-        );
+    if let Some(raw) = token.filter(|t| !t.trim().is_empty()) {
+        let token = validate_github_token(raw)?;
         return Ok(req.header("Authorization", format!("token {token}")));
     }
     Ok(req)
 }
 
 async fn sync_lockfile_with_api_base(url_or_id: &str, root: &Path, api_base: &str) -> Result<()> {
-    if url_or_id.len() > 255 || url_or_id.chars().any(char::is_control) {
-        anyhow::bail!("Invalid Gist URL or ID");
-    }
-
     let client = shared_client();
     let gist_id = parse_gist_id(url_or_id)?;
     let api_url = format!("{api_base}/gists/{gist_id}");
@@ -1088,5 +1221,162 @@ mod tests {
             .await
             .is_err()
         );
+        assert!(
+            super::share_with_api_base("demo".to_string(), false, &api_base, &lock, Some("   "),)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            super::validate_github_token("  ghp_trimmed  ").unwrap(),
+            "ghp_trimmed"
+        );
+        assert!(super::validate_github_token("").is_err());
+        assert!(parse_gist_id(&"a".repeat(256)).is_err());
+        assert!(parse_gist_id("0123abcdef\u{202e}").is_err());
+    }
+
+    fn state_with_package(package: &str) -> EnvironmentState {
+        let mut state = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: vec![package.to_string()],
+            timestamp: 0,
+            hash: String::new(),
+        };
+        state.hash = state.calculate_hash();
+        state
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn capture_check_and_share_entry_points_cover_wrappers() {
+        struct RestoreDir(std::path::PathBuf);
+        impl Drop for RestoreDir {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let original_dir = std::env::current_dir().expect("current dir");
+        let _restore = RestoreDir(original_dir);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_current_dir(dir.path()).expect("chdir tempdir");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let _ = super::capture().await;
+            let _ = std::fs::remove_file(dir.path().join("omg.lock"));
+            let _ = super::check().await;
+            assert!(super::share("a".repeat(1001), false).await.is_err());
+        });
+    }
+
+    #[tokio::test]
+    async fn capture_and_check_cover_text_and_json_modes() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let lock = dir.path().join("omg.lock");
+        let baseline = state_with_package("git");
+        let drifted = state_with_package("curl");
+
+        for json in [false, true] {
+            let expected = baseline.clone();
+            super::capture_with_loader(json, &lock, move || async move { Ok(expected) })
+                .await
+                .expect("capture succeeds");
+
+            let matching = baseline.clone();
+            super::check_with_loader(json, &lock, move || async move { Ok(matching) })
+                .await
+                .expect("in-sync check succeeds");
+
+            let different = drifted.clone();
+            let err = super::check_with_loader(json, &lock, move || async move { Ok(different) })
+                .await
+                .expect_err("drifted check must fail");
+            assert!(err.to_string().contains("Environment drift detected"));
+        }
+    }
+
+    #[tokio::test]
+    async fn share_json_and_sync_modes_cover_output_paths() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let lock = dir.path().join("omg.lock");
+        let content = lockfile_with_package("git");
+        std::fs::write(&lock, &content).expect("write lock");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind share fixture");
+        let api_base = format!("http://{}", listener.local_addr().expect("addr"));
+        let share_body = serde_json::json!({
+            "html_url": "https://gist.github.com/alice/0123abcdef",
+            "files": {}
+        })
+        .to_string();
+        let share_server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept share");
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await.expect("read share");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{share_body}",
+                share_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write");
+        });
+        super::share_with_api_base_mode(
+            "demo".to_string(),
+            true,
+            &api_base,
+            &lock,
+            Some("fixture-token"),
+            true,
+        )
+        .await
+        .expect("json share succeeds");
+        share_server.await.expect("share server");
+
+        let sync_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sync fixture");
+        let sync_api = format!("http://{}", sync_listener.local_addr().expect("sync addr"));
+        let metadata = serde_json::json!({
+            "html_url": "https://gist.github.com/0123abcdef",
+            "files": {"omg.lock": {
+                "raw_url": "http://127.0.0.1:1/never-fetch",
+                "content": content,
+                "truncated": false
+            }}
+        })
+        .to_string();
+        let sync_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = sync_listener.accept().await.expect("accept sync");
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await.expect("read sync");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{metadata}",
+                    metadata.len()
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write sync");
+            }
+        });
+
+        let baseline = state_with_package("git");
+        for json in [false, true] {
+            let current = baseline.clone();
+            super::sync_with_api_base_mode(
+                "0123abcdef".to_string(),
+                dir.path(),
+                &sync_api,
+                json,
+                move || async move { Ok(current) },
+            )
+            .await
+            .expect("sync mode succeeds");
+        }
+        sync_server.await.expect("sync server");
     }
 }

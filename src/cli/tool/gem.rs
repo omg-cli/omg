@@ -66,8 +66,15 @@ pub(super) async fn install_request(
     security: RuntimeSecurity,
 ) -> Result<()> {
     let (name, _) = parse_request(request)?;
-    crate::core::paths::create_private_data_directory(&tools)?;
-    crate::core::paths::create_private_data_directory(&bin)?;
+    let tools_to_create = tools.clone();
+    let bin_to_create = bin.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        crate::core::paths::create_private_data_directory(&tools_to_create)?;
+        crate::core::paths::create_private_data_directory(&bin_to_create)?;
+        Ok(())
+    })
+    .await
+    .context("Failed to create OMG tool directories")??;
     super::install_managed_with_advisories("gem", request, name, &tools, &bin, source, security)
         .await
 }
@@ -114,10 +121,8 @@ pub(super) fn install(
         .tempdir_in(prefix.parent().context("Missing gem tools directory")?)?;
     let command = |action: &str| -> Result<std::process::Command> {
         let ruby = ruby_command(runtime.as_ref())?;
-        let mut cmd = super::restricted_manager_command(ruby, scratch.path())?;
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", scratch.path())
+        let mut cmd = super::secured_manager_command(ruby, scratch.path(), "gem", request)?;
+        cmd.current_dir(scratch.path())
             .env("GEM_HOME", scratch.path().join("gem-home"))
             .env("GEM_PATH", scratch.path().join("gem-home"))
             .arg("--disable-gems")

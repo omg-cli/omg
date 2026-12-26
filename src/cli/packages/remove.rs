@@ -10,6 +10,21 @@ use super::dispatch_backend;
 mod arch;
 mod generic;
 
+fn reject_control_or_whitespace_targets(packages: &[String]) -> Result<()> {
+    if let Some(pkg) = packages.iter().find(|pkg| {
+        pkg.is_empty()
+            || pkg
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    }) {
+        anyhow::bail!(
+            "Invalid package name '{}'",
+            crate::cli::style::sanitize_terminal_text(pkg)
+        );
+    }
+    Ok(())
+}
+
 fn validate_removal_targets(
     packages: &[String],
     backend: Option<crate::package_managers::Backend>,
@@ -42,21 +57,22 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
     }
     let targets = super::deduplicate_packages(packages);
     let packages = targets.as_slice();
-    let backend = crate::package_managers::resolve_backend().ok();
+    reject_control_or_whitespace_targets(packages)?;
+    let backend = crate::package_managers::resolve_backend()?;
 
     #[cfg(feature = "fedora")]
-    if backend == Some(crate::package_managers::Backend::Fedora) {
+    if backend == crate::package_managers::Backend::Fedora {
         crate::package_managers::DnfPackageManager::validate_package_selectors(packages)
             .context("Invalid package name")?;
         validate_removal_mode(recursive)?;
         return remove_fedora(packages, yes, dry_run).await;
     }
 
-    validate_removal_targets(packages, backend)?;
+    validate_removal_targets(packages, Some(backend))?;
     validate_removal_mode(recursive)?;
 
     #[cfg(feature = "debian")]
-    if backend == Some(crate::package_managers::Backend::Debian) && !dry_run {
+    if backend == crate::package_managers::Backend::Debian && !dry_run {
         return remove_debian(packages, yes).await;
     }
 
@@ -178,7 +194,7 @@ pub(crate) async fn review_fedora_removal(
 
 async fn removal_confirmation_count(packages: &[String]) -> Result<usize> {
     dispatch_backend! {
-        debian: { generic::confirmation_count(packages).await },
+        debian: { unreachable!("Debian removals return early via remove_debian or remove_dry_run") },
         arch: { Ok(packages.len()) },
         generic: { generic::confirmation_count(packages).await },
     }
@@ -206,7 +222,7 @@ async fn remove_packages(packages: &[String], recursive: bool) -> Result<()> {
     dispatch_backend! {
         debian: {
             let _ = recursive;
-            super::common::remove_via_service(packages).await
+            unreachable!("Debian removals return early via remove_debian or remove_dry_run")
         },
         arch: {
             let manager = std::sync::Arc::new(
@@ -357,6 +373,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "arch"))]
+    #[serial_test::serial]
     #[test]
     fn unsupported_backends_reject_recursive_removal() {
         if let Err(selection_error) = crate::package_managers::resolve_backend() {

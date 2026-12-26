@@ -150,50 +150,43 @@ impl Model for StatusModel {
                 Cmd::exec(move || {
                     // This logic mirrors the original status.rs logic
                     let start = std::time::Instant::now();
-
-                    // 1. Try Daemon (Hot Path)
-                    #[cfg(unix)]
-                    let daemon_result =
-                        crate::cli::tea::async_bridge::run_blocking_future(async move {
-                            tokio::time::timeout(std::time::Duration::from_millis(500), async {
-                                if let Ok(mut client) = DaemonClient::connect().await
-                                    && let Ok(ResponseResult::Status(status)) =
-                                        client.call(Request::Status { id: 0 }).await
-                                {
-                                    return Some(StatusData {
-                                        total_packages: status.total_packages,
-                                        explicit_packages: status.explicit_packages,
-                                        orphan_packages: status.orphan_packages,
-                                        updates_available: status.updates_available,
-                                        advisory_coverage: status.scanned_vulnerability_summary(),
-                                        duration_ms: start.elapsed().as_secs_f64() * 1000.0,
-                                        fast_mode: fast,
-                                    });
-                                }
-                                None
-                            })
+                    let result = crate::cli::tea::async_bridge::run_blocking_future(async move {
+                        // 1. Try Daemon (Hot Path)
+                        #[cfg(unix)]
+                        {
+                            let daemon_result = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                async {
+                                    if let Ok(mut client) = DaemonClient::connect().await
+                                        && let Ok(ResponseResult::Status(status)) =
+                                            client.call(Request::Status { id: 0 }).await
+                                    {
+                                        return Some(StatusData {
+                                            total_packages: status.total_packages,
+                                            explicit_packages: status.explicit_packages,
+                                            orphan_packages: status.orphan_packages,
+                                            updates_available: status.updates_available,
+                                            advisory_coverage: status
+                                                .scanned_vulnerability_summary(),
+                                            duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                            fast_mode: fast,
+                                        });
+                                    }
+                                    None
+                                },
+                            )
                             .await
-                            .unwrap_or(None)
-                        })
-                        .unwrap_or(None);
+                            .unwrap_or(None);
 
-                    #[cfg(not(unix))]
-                    let daemon_result: Option<StatusData> = None;
+                            if let Some(data) = daemon_result {
+                                return Ok(data);
+                            }
+                        }
 
-                    if let Some(data) = daemon_result {
-                        return StatusMsg::Loaded(data);
-                    }
-
-                    // 2. Fallback to direct path
-                    let fallback_result =
-                        crate::cli::tea::async_bridge::run_blocking_future(async move {
-                            let pm = get_package_manager()?;
-                            pm.get_status(fast).await
-                        })
-                        .and_then(std::convert::identity);
-
-                    match fallback_result {
-                        Ok((total, explicit, orphans, updates)) => StatusMsg::Loaded(StatusData {
+                        // 2. Fallback to direct path
+                        let pm = get_package_manager()?;
+                        let (total, explicit, orphans, updates) = pm.get_status(fast).await?;
+                        Ok(StatusData {
                             total_packages: total,
                             explicit_packages: explicit,
                             orphan_packages: orphans,
@@ -201,7 +194,12 @@ impl Model for StatusModel {
                             advisory_coverage: None,
                             duration_ms: start.elapsed().as_secs_f64() * 1000.0,
                             fast_mode: fast,
-                        }),
+                        })
+                    })
+                    .and_then(std::convert::identity);
+
+                    match result {
+                        Ok(data) => StatusMsg::Loaded(data),
                         Err(e) => StatusMsg::Error(e.to_string()),
                     }
                 })

@@ -20,12 +20,16 @@ async fn preview(packages: &[String], dry_run: bool) -> Result<usize> {
         manager.removal_plan(packages).await?
     } else if dry_run {
         let installed = manager.list_installed().await?;
+        let installed_by_name: std::collections::HashMap<&str, _> = installed
+            .iter()
+            .map(|pkg| (pkg.name.as_str(), pkg))
+            .collect();
         packages
             .iter()
             .map(|name| {
-                let package = installed
-                    .iter()
-                    .find(|package| package.name == *name)
+                let package = installed_by_name
+                    .get(name.as_str())
+                    .copied()
                     .ok_or_else(|| anyhow::anyhow!("Package '{name}' is not installed"))?;
                 Ok(crate::package_managers::types::RemovalPackage {
                     name: package.name.clone(),

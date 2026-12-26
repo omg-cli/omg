@@ -65,6 +65,7 @@ impl<W: Write> Renderer<W> {
 
     /// Print an info message
     pub fn info(&mut self, msg: &str) -> io::Result<()> {
+        let msg = crate::cli::style::sanitize_terminal_multiline(msg);
         if self.no_color {
             writeln!(self.writer, "  ℹ {msg}")
         } else {
@@ -74,6 +75,7 @@ impl<W: Write> Renderer<W> {
 
     /// Print a success message
     pub fn success(&mut self, msg: &str) -> io::Result<()> {
+        let msg = crate::cli::style::sanitize_terminal_multiline(msg);
         if self.no_color {
             writeln!(self.writer, "  ✓ {msg}")
         } else {
@@ -83,11 +85,29 @@ impl<W: Write> Renderer<W> {
 
     /// Print a warning message
     pub fn warning(&mut self, msg: &str) -> io::Result<()> {
+        let msg = crate::cli::style::sanitize_terminal_multiline(msg);
         if self.no_color {
             writeln!(self.writer, "  ⚠ {msg}")
         } else {
             writeln!(self.writer, "  {} {}", "⚠".yellow().bold(), msg)
         }
+    }
+
+    /// Print styled text honoring [`crate::cli::tea::TextStyle`]
+    pub fn styled_text(&mut self, config: &crate::cli::tea::StyledTextConfig) -> io::Result<()> {
+        let text = crate::cli::style::sanitize_terminal_multiline(&config.text);
+        if self.no_color {
+            return writeln!(self.writer, "  {text}");
+        }
+        use crate::cli::tea::TextStyle;
+        use crate::cli::ui::{Color, Style};
+        let style = match config.style {
+            TextStyle::Bold => Style::new().foreground(Color::White).bold(true),
+            TextStyle::Success => Style::new().foreground(Color::Green).bold(true),
+            TextStyle::Info => Style::new().foreground(Color::Cyan),
+            TextStyle::Muted => Style::new().foreground(Color::Gray),
+        };
+        writeln!(self.writer, "  {}", style.render(&text))
     }
 
     /// Print a styled header
@@ -108,11 +128,12 @@ impl<W: Write> Renderer<W> {
         use comfy_table::modifiers::UTF8_ROUND_CORNERS;
         use comfy_table::presets::UTF8_FULL;
 
+        let title = crate::cli::style::sanitize_terminal_text(title);
         let mut table = Table::new();
         let rendered_title = if self.no_color {
-            title.to_string()
+            title
         } else {
-            crate::cli::ui::Style::new().bold(true).render(title)
+            crate::cli::ui::Style::new().bold(true).render(&title)
         };
         table
             .load_preset(UTF8_FULL)
@@ -288,5 +309,88 @@ mod tests {
         let card = output.find("My Card").expect("card present");
         let after = output.find("after").expect("trailing println present");
         assert!(before < card && card < after, "out of order: {output:?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn styled_text_renders_all_styles_and_sanitizes_controls() {
+        use crate::cli::tea::{StyledTextConfig, TextStyle};
+
+        temp_env::with_vars([("NO_COLOR", None), ("OMG_COLORS", Some("always"))], || {
+            for style in [
+                TextStyle::Bold,
+                TextStyle::Success,
+                TextStyle::Info,
+                TextStyle::Muted,
+            ] {
+                let mut cursor = Cursor::new(Vec::new());
+                let mut renderer = Renderer::with_writer(&mut cursor);
+                renderer
+                    .styled_text(&StyledTextConfig {
+                        text: "hello\x1b]0;pwn\x07".to_string(),
+                        style,
+                    })
+                    .unwrap();
+                let output = String::from_utf8(cursor.into_inner()).unwrap();
+                assert!(
+                    output.contains("\u{1b}["),
+                    "expected ANSI style: {output:?}"
+                );
+                assert_eq!(console::strip_ansi_codes(&output), "  hello]0;pwn\n");
+            }
+        });
+
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            renderer
+                .styled_text(&StyledTextConfig {
+                    text: "plain\u{202e}".to_string(),
+                    style: TextStyle::Muted,
+                })
+                .unwrap();
+            let output = String::from_utf8(cursor.into_inner()).unwrap();
+            assert_eq!(output, "  plain\n");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn renderer_sanitizes_info_success_warning_and_card_title() {
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            renderer.info("i\x1b]0;pwn\x07").unwrap();
+            renderer.success("s\u{202e}").unwrap();
+            renderer.warning("w\x1b[31m").unwrap();
+            renderer
+                .card("Title\x1b[31m", &["row".to_string()])
+                .unwrap();
+            let output = String::from_utf8(cursor.into_inner()).unwrap();
+            assert!(!output.contains('\u{1b}'), "{output:?}");
+            assert!(!output.contains('\u{07}'), "{output:?}");
+            assert!(!output.contains('\u{202e}'), "{output:?}");
+            assert!(output.contains("i]0;pwn"));
+            assert!(output.contains("w[31m"));
+            assert!(output.contains("Title[31m"));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn card_renders_bold_title_when_colors_enabled() {
+        temp_env::with_vars([("NO_COLOR", None), ("OMG_COLORS", Some("always"))], || {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            renderer
+                .card("Colored Title", &["row".to_string()])
+                .expect("colored card renders");
+            let output = String::from_utf8(cursor.into_inner()).expect("UTF-8 output");
+            assert!(
+                output.contains("\u{1b}["),
+                "expected ANSI style: {output:?}"
+            );
+            assert!(console::strip_ansi_codes(&output).contains("Colored Title"));
+        });
     }
 }

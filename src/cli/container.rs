@@ -328,10 +328,7 @@ pub fn run(
     // SECURITY: Validate image name and container name
     validate_container_ref("image", image)?;
     if let Some(ref n) = name
-        && (n.is_empty()
-            || n.starts_with('-')
-            || n.chars()
-                .any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
+        && validate_container_ref("container", n).is_err()
     {
         return execute_cmd(Components::error_with_suggestion(
             "Invalid container name",
@@ -385,11 +382,11 @@ pub fn shell(
         validate_container_ref("image", img)?;
     }
 
-    let manager = ContainerManager::new()?;
-    let cwd = std::env::current_dir()?;
-
     let mut env_pairs = parse_env_vars(env)?;
     let mut volume_pairs = parse_volumes(volumes)?;
+
+    let manager = ContainerManager::new()?;
+    let cwd = std::env::current_dir()?;
 
     let mut config = if let Some(img) = image {
         ContainerConfig {
@@ -443,18 +440,7 @@ pub fn build(
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    // Reject control, bidi, invisible formatting chars (ECMA-48 / Unicode TR36 /
-    // CVE-2021-42574) and shell separators in container tags.
-    if tag.is_empty()
-        || tag
-            .chars()
-            .any(|c| !crate::cli::style::terminal_character_allowed(c) || c == ';')
-    {
-        return execute_cmd(Components::error_with_suggestion(
-            "Invalid tag name",
-            "Tags must not be empty or contain control, bidi/invisible characters, or semicolons",
-        ));
-    }
+    validate_container_ref("image", tag)?;
     if let Some(ref df) = dockerfile
         && let Err(e) = crate::core::security::validate_relative_path(df)
     {
@@ -658,12 +644,7 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
     let cwd = std::env::current_dir()?;
     let dockerfile_path = cwd.join("Dockerfile.omg");
 
-    if dockerfile_path.exists() {
-        return execute_cmd(Components::error_with_suggestion(
-            "Dockerfile.omg already exists",
-            "Remove it first or use a different name",
-        ));
-    }
+    ensure_dockerfile_absent(&dockerfile_path)?;
 
     let requested_base = base_image.unwrap_or_else(|| "ubuntu:24.04".to_string());
     let base = normalized_base_image(&requested_base).to_string();
@@ -715,6 +696,21 @@ pub fn init_with_installer_digests(base_image: Option<String>, entries: &[String
     ]))?;
 
     Ok(())
+}
+
+fn ensure_dockerfile_absent(dockerfile_path: &std::path::Path) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+
+    match std::fs::symlink_metadata(dockerfile_path) {
+        Ok(_) => execute_cmd(Components::error_with_suggestion(
+            "Dockerfile.omg already exists",
+            "Remove it first or use a different name",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("Failed to inspect {}", dockerfile_path.display()))
+        }
+    }
 }
 
 fn project_container_runtimes(cwd: &std::path::Path) -> Result<Vec<(String, String)>> {
@@ -771,6 +767,17 @@ fn create_new_dockerfile_with(
 #[expect(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_dockerfile_absent_reports_non_not_found_inspection_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x")?;
+        let err = ensure_dockerfile_absent(&blocker.join("Dockerfile.omg"))
+            .expect_err("path under regular file must fail inspection");
+        assert!(err.to_string().contains("Failed to inspect"));
+        Ok(())
+    }
 
     #[test]
     fn container_runtime_requests_preserve_project_version_pins() -> Result<()> {
@@ -848,6 +855,10 @@ mod tests {
         let outside = directory.path().join("outside");
         let destination = directory.path().join("Dockerfile.omg");
         symlink(&outside, &destination).expect("dangling destination symlink");
+
+        let err = ensure_dockerfile_absent(&destination)
+            .expect_err("dangling symlink must fail fast before digest resolution");
+        assert!(err.to_string().contains("Dockerfile.omg already exists"));
 
         create_new_dockerfile(&destination, b"FROM malicious")
             .expect_err("existing symlink must be refused");
@@ -934,12 +945,36 @@ mod tests {
             shell(None, None, &["INVALID_ENV".to_string()], &[]).is_err(),
             "shell() without an image override must still reject malformed env"
         );
-        for bad_tag in ["", "app\u{202e}tag", "app\u{200b}tag", "app;rm"] {
+        for bad_tag in [
+            "",
+            "app\u{202e}tag",
+            "app\u{200b}tag",
+            "app;rm",
+            "app tag",
+            "$(whoami)",
+            "`id`",
+            "app|cat",
+            "app&bg",
+            "-leading-dash",
+        ] {
             assert!(
                 build(None, bad_tag, false, &[], &None).is_err(),
                 "build() must reject invalid tag {bad_tag:?}"
             );
         }
+        assert!(
+            run(
+                "ubuntu:24.04",
+                &[],
+                Some("bad name".to_string()),
+                false,
+                false,
+                &[],
+                &[],
+                None,
+            )
+            .is_err()
+        );
     }
 
     /// Go tarball digests come from go.dev's published release metadata,

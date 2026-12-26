@@ -11,6 +11,10 @@ use futures::FutureExt;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::future::Future;
 use std::io;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 pub mod app;
@@ -18,6 +22,7 @@ mod ui;
 
 // Constants for TUI behavior
 const POLL_TIMEOUT_MS: u64 = 100;
+const METRICS_REFRESH_INTERVAL_SECS: u64 = 1;
 const REFRESH_INTERVAL_SECS: u64 = 5;
 const TEAM_REFRESH_INTERVAL_SECS: u64 = 5 * 60;
 /// Minimum idle time after the last keystroke before a search is dispatched,
@@ -26,6 +31,13 @@ const SEARCH_DEBOUNCE_MS: u64 = 250;
 
 /// Outcome of a background action: `(label, Ok(summary-or-empty))`.
 type ActionResult = (&'static str, anyhow::Result<String>);
+
+type HistoryResult = std::result::Result<Vec<crate::core::history::Transaction>, String>;
+
+struct LocalRefreshCompletion {
+    is_metrics: bool,
+    update: Option<app::LocalRefresh>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SearchRequestId(u64);
@@ -98,40 +110,129 @@ pub async fn run_with_tab(tab: app::Tab) -> Result<()> {
     run_tui_with_app(app).await
 }
 
+type TuiWriter = Box<dyn io::Write + Send>;
+type TuiTerminal = Terminal<CrosstermBackend<TuiWriter>>;
+type ActionFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+type TeamStatusFuture =
+    std::pin::Pin<Box<dyn Future<Output = Option<crate::core::env::team::TeamStatus>> + Send>>;
+type AuditFuture = std::pin::Pin<Box<dyn Future<Output = Result<usize>> + Send>>;
+
+trait TerminalActionRunner: Send {
+    fn run<'a>(
+        &'a mut self,
+        terminal: &'a mut TuiTerminal,
+        app: &'a mut app::App,
+        action: app::ConfirmationAction,
+    ) -> ActionFuture<'a>;
+}
+
+struct LiveTerminalActionRunner;
+
+impl TerminalActionRunner for LiveTerminalActionRunner {
+    fn run<'a>(
+        &'a mut self,
+        terminal: &'a mut TuiTerminal,
+        app: &'a mut app::App,
+        action: app::ConfirmationAction,
+    ) -> ActionFuture<'a> {
+        Box::pin(run_terminal_action(terminal, app, action))
+    }
+}
+
+struct AppHooks {
+    spawn_input: Box<dyn FnOnce() -> io::Result<TerminalInputWorker> + Send>,
+    spawn_history: Box<
+        dyn FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>
+            + Send,
+    >,
+    fetch_team: Box<dyn FnMut() -> TeamStatusFuture + Send>,
+    run_audit: Box<dyn FnMut() -> AuditFuture + Send>,
+    run_action: Box<dyn TerminalActionRunner>,
+}
+
+struct TerminalHooks {
+    enable_raw: Box<dyn FnOnce() -> io::Result<()> + Send>,
+    disable_raw: Box<dyn Fn() -> io::Result<()> + Send>,
+    make_writer: Box<dyn FnMut() -> TuiWriter + Send>,
+    create_terminal: Box<dyn FnOnce(CrosstermBackend<TuiWriter>) -> io::Result<TuiTerminal> + Send>,
+    spawn_input: Box<dyn FnOnce() -> io::Result<TerminalInputWorker> + Send>,
+    spawn_history: Box<
+        dyn FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>
+            + Send,
+    >,
+    fetch_team: Box<dyn FnMut() -> TeamStatusFuture + Send>,
+    run_audit: Box<dyn FnMut() -> AuditFuture + Send>,
+    run_action: Box<dyn TerminalActionRunner>,
+    restore: Box<dyn FnMut(&mut TuiTerminal) -> Result<()> + Send>,
+}
+
 /// Centralized TUI setup and teardown to avoid code duplication
 async fn run_tui_with_app(mut app: app::App) -> Result<()> {
+    let hooks = TerminalHooks {
+        enable_raw: Box::new(enable_raw_mode),
+        disable_raw: Box::new(disable_raw_mode),
+        make_writer: Box::new(|| Box::new(io::stdout())),
+        create_terminal: Box::new(Terminal::new),
+        spawn_input: Box::new(TerminalInputWorker::spawn),
+        spawn_history: Box::new(spawn_history_refresh),
+        fetch_team: Box::new(|| Box::pin(app::App::fetch_remote_team_status())),
+        run_audit: Box::new(|| Box::pin(app::App::run_security_audit())),
+        run_action: Box::new(LiveTerminalActionRunner),
+        restore: Box::new(restore_terminal),
+    };
+    run_tui_with(&mut app, console::user_attended(), hooks).await
+}
+
+async fn run_tui_with(app: &mut app::App, attended: bool, mut hooks: TerminalHooks) -> Result<()> {
     anyhow::ensure!(
-        console::user_attended(),
+        attended,
         "Interactive dashboard requires an interactive terminal"
     );
 
     // Setup terminal. Every fallible step must restore previously-acquired
     // terminal state on failure, or the user's shell is left in raw mode.
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
+    (hooks.enable_raw)()?;
+    let mut stdout = (hooks.make_writer)();
     if let Err(err) = execute!(stdout, EnterAlternateScreen) {
-        disable_raw_mode()?;
+        if let Err(cleanup_err) = first_cleanup_error([(hooks.disable_raw)()]) {
+            let msg =
+                format!("Failed to restore terminal after alternate screen error: {cleanup_err}");
+            tracing::warn!("{msg}");
+        }
         return Err(err.into());
     }
 
-    let terminal = match Terminal::new(CrosstermBackend::new(stdout))
+    let mut terminal = match (hooks.create_terminal)(CrosstermBackend::new(stdout))
         .and_then(|mut terminal| terminal.hide_cursor().map(|()| terminal))
     {
         Ok(terminal) => terminal,
         Err(err) => {
-            disable_raw_mode()?;
-            execute!(io::stdout(), LeaveAlternateScreen)?;
+            if let Err(cleanup_err) = first_cleanup_error([
+                (hooks.disable_raw)(),
+                execute!((hooks.make_writer)(), LeaveAlternateScreen),
+            ]) {
+                let msg =
+                    format!("Failed to restore terminal after initialization error: {cleanup_err}");
+                tracing::warn!("{msg}");
+            }
             return Err(err.into());
         }
     };
-    let mut terminal = terminal;
 
     // Catch panics from the event loop so raw mode and the alternate screen
     // are restored before the panic resumes.
-    let app_result = std::panic::AssertUnwindSafe(run_app(&mut terminal, &mut app))
+    let app_hooks = AppHooks {
+        spawn_input: hooks.spawn_input,
+        spawn_history: hooks.spawn_history,
+        fetch_team: hooks.fetch_team,
+        run_audit: hooks.run_audit,
+        run_action: hooks.run_action,
+    };
+    let app_result = std::panic::AssertUnwindSafe(run_app(&mut terminal, app, app_hooks))
         .catch_unwind()
         .await;
-    let cleanup_result = restore_terminal(&mut terminal);
+    let cleanup_result = (hooks.restore)(&mut terminal);
 
     match app_result {
         Ok(result) => result.and(cleanup_result),
@@ -144,7 +245,7 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     }
 }
 
-fn first_cleanup_error(steps: [io::Result<()>; 3]) -> Result<()> {
+fn first_cleanup_error(steps: impl IntoIterator<Item = io::Result<()>>) -> Result<()> {
     let mut first_err: Option<anyhow::Error> = None;
     for step in steps {
         if let Err(err) = step {
@@ -158,7 +259,7 @@ fn first_cleanup_error(steps: [io::Result<()>; 3]) -> Result<()> {
 }
 
 /// Restore terminal state, attempting every cleanup step and returning the first error.
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     first_cleanup_error([
         disable_raw_mode(),
         execute!(terminal.backend_mut(), LeaveAlternateScreen),
@@ -166,7 +267,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
     ])
 }
 
-fn resume_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn resume_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     enable_raw_mode()?;
     redraw_alternate_screen(terminal)
 }
@@ -186,27 +287,288 @@ fn redraw_alternate_screen(
     Ok(())
 }
 
-async fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut app::App,
-) -> Result<()> {
-    let (poll_input, input_requests) = std::sync::mpsc::sync_channel::<()>(1);
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
-    // Poll and read on one thread. Between requests, package actions own the terminal.
-    std::thread::Builder::new()
-        .name("omg-terminal-input".to_owned())
-        .spawn(move || {
-            while input_requests.recv().is_ok() {
-                let event = event::poll(Duration::from_millis(POLL_TIMEOUT_MS)).and_then(|ready| {
-                    if ready {
-                        event::read().map(Some)
-                    } else {
-                        Ok(None)
+struct TerminalInputWorker {
+    pause: Arc<AtomicBool>,
+    paused_rx: tokio::sync::mpsc::Receiver<()>,
+    resume_tx: std::sync::mpsc::SyncSender<()>,
+    event_rx: tokio::sync::mpsc::Receiver<io::Result<Event>>,
+}
+
+impl TerminalInputWorker {
+    fn spawn() -> io::Result<Self> {
+        Self::spawn_with(event::poll, event::read)
+    }
+
+    fn spawn_with<P, R>(mut poll_fn: P, mut read_fn: R) -> io::Result<Self>
+    where
+        P: FnMut(Duration) -> io::Result<bool> + Send + 'static,
+        R: FnMut() -> io::Result<Event> + Send + 'static,
+    {
+        let pause = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::clone(&pause);
+        let (paused_tx, paused_rx) = tokio::sync::mpsc::channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+
+        let handle = std::thread::Builder::new()
+            .name("omg-terminal-input".to_owned())
+            .spawn(move || {
+                loop {
+                    if pause_flag.load(Ordering::Acquire) {
+                        if paused_tx.blocking_send(()).is_err() || resume_rx.recv().is_err() {
+                            break;
+                        }
+                        continue;
                     }
-                });
-                let _ = event_tx.blocking_send(event);
+                    if event_tx.is_closed() {
+                        break;
+                    }
+                    match poll_fn(Duration::from_millis(POLL_TIMEOUT_MS)) {
+                        Ok(true) => {
+                            if event_tx.blocking_send(read_fn()).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            let _ = event_tx.blocking_send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+        let _ = handle?;
+
+        Ok(Self {
+            pause,
+            paused_rx,
+            resume_tx,
+            event_rx,
+        })
+    }
+
+    async fn pause(&mut self) {
+        self.pause.store(true, Ordering::Release);
+        loop {
+            tokio::select! {
+                biased;
+                ev = self.event_rx.recv() => {
+                    if ev.is_none() {
+                        break;
+                    }
+                }
+                _ = self.paused_rx.recv() => break,
             }
-        })?;
+        }
+    }
+
+    fn resume(&self) {
+        self.pause.store(false, Ordering::Release);
+        let _ = self.resume_tx.send(());
+    }
+}
+
+fn spawn_history_refresh(
+    history_tx: &tokio::sync::mpsc::Sender<HistoryResult>,
+) -> std::result::Result<(), String> {
+    spawn_history_refresh_with(history_tx, app::App::read_recent_history)
+}
+
+fn spawn_history_refresh_with<F>(
+    history_tx: &tokio::sync::mpsc::Sender<HistoryResult>,
+    reader: F,
+) -> std::result::Result<(), String>
+where
+    F: FnOnce() -> Result<Vec<crate::core::history::Transaction>>
+        + std::panic::UnwindSafe
+        + Send
+        + 'static,
+{
+    let sender = history_tx.clone();
+    // Dropping this thread's handle lets the terminal exit even if a
+    // package transaction still holds the history lock.
+    let spawn_result = std::thread::Builder::new()
+        .name("omg-history".to_owned())
+        .spawn(move || {
+            let result = match std::panic::catch_unwind(reader) {
+                Ok(Ok(history)) => Ok(history),
+                Ok(Err(err)) => {
+                    tracing::warn!("Failed to load package history: {err:#}");
+                    Err(format!("Package history error: {err}"))
+                }
+                Err(_) => {
+                    tracing::warn!("Package history worker panicked");
+                    Err("Package history worker panicked".to_string())
+                }
+            };
+            let _ = sender.blocking_send(result);
+        });
+    finish_history_spawn(spawn_result)
+}
+
+fn finish_history_spawn<T>(result: io::Result<T>) -> std::result::Result<(), String> {
+    result.map(|_| ()).map_err(|err| {
+        tracing::warn!("Failed to spawn history refresh worker: {err}");
+        format!("Failed to load package history: {err}")
+    })
+}
+
+fn apply_history_result(app: &mut app::App, result: HistoryResult) {
+    match result {
+        Ok(history) => app.apply_history(history),
+        Err(error) => app.apply_history_error(error),
+    }
+}
+
+fn dispatch_local_refresh(
+    tab: app::Tab,
+    prev_cpu_sample: Option<(u64, u64)>,
+    local_tx: &tokio::sync::mpsc::Sender<LocalRefreshCompletion>,
+) -> bool {
+    dispatch_local_refresh_with(
+        tab,
+        prev_cpu_sample,
+        local_tx,
+        app::App::collect_local_refresh,
+    )
+}
+
+fn dispatch_local_refresh_with<F>(
+    tab: app::Tab,
+    prev_cpu_sample: Option<(u64, u64)>,
+    local_tx: &tokio::sync::mpsc::Sender<LocalRefreshCompletion>,
+    collect: F,
+) -> bool
+where
+    F: FnOnce(app::Tab, Option<(u64, u64)>) -> Option<app::LocalRefresh> + Send + 'static,
+{
+    if !matches!(
+        tab,
+        app::Tab::Dashboard | app::Tab::Security | app::Tab::Team
+    ) {
+        return false;
+    }
+    let is_metrics = tab == app::Tab::Dashboard;
+    let sender = local_tx.clone();
+    tokio::spawn(async move {
+        let update = match tokio::task::spawn_blocking(move || collect(tab, prev_cpu_sample)).await
+        {
+            Ok(update) => update,
+            Err(err) => {
+                tracing::warn!("Local TUI refresh worker failed: {err}");
+                None
+            }
+        };
+        let _ = sender
+            .send(LocalRefreshCompletion { is_metrics, update })
+            .await;
+    });
+    true
+}
+
+fn expire_refresh_timers(
+    app: &mut app::App,
+    #[cfg(unix)] last_daemon_refresh: &mut Instant,
+    last_team_refresh: &mut Instant,
+    history_refresh_requested: &mut bool,
+) {
+    let now = Instant::now();
+    app.last_tick = now
+        .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS))
+        .unwrap_or(now);
+    app.last_update = now
+        .checked_sub(Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS))
+        .unwrap_or(now);
+    #[cfg(unix)]
+    {
+        *last_daemon_refresh = now
+            .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS))
+            .unwrap_or(now);
+    }
+    *last_team_refresh = now
+        .checked_sub(Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS))
+        .unwrap_or(now);
+    if app.external_refresh_enabled && shows_package_history(app.current_tab) {
+        *history_refresh_requested = true;
+    }
+}
+
+fn next_wakeup_deadline(
+    app: &app::App,
+    last_search: &str,
+    active_search_id: Option<SearchRequestId>,
+    metrics_in_flight: bool,
+    local_in_flight: bool,
+    history_in_flight: bool,
+    #[cfg(unix)] daemon_in_flight: bool,
+    #[cfg(unix)] last_daemon_refresh: Instant,
+    team_in_flight: bool,
+    last_team_refresh: Instant,
+) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    let mut consider = |candidate: Instant| {
+        earliest = Some(match earliest {
+            Some(current) => current.min(candidate),
+            None => candidate,
+        });
+    };
+
+    if app.search_mode && search_needs_dispatch(&app.search_query, last_search, active_search_id) {
+        consider(app.last_query_change + Duration::from_millis(SEARCH_DEBOUNCE_MS));
+    }
+    if app.external_refresh_enabled {
+        if app.current_tab == app::Tab::Dashboard && !metrics_in_flight {
+            consider(app.last_update + Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS));
+        }
+        if matches!(app.current_tab, app::Tab::Security | app::Tab::Team) && !local_in_flight {
+            consider(app.last_tick + Duration::from_secs(REFRESH_INTERVAL_SECS));
+        }
+        if shows_package_history(app.current_tab) && !history_in_flight {
+            consider(app.last_tick + Duration::from_secs(REFRESH_INTERVAL_SECS));
+        }
+    }
+    #[cfg(unix)]
+    if !daemon_in_flight {
+        consider(last_daemon_refresh + Duration::from_secs(REFRESH_INTERVAL_SECS));
+    }
+    if app.current_tab == app::Tab::Team && !team_in_flight {
+        consider(last_team_refresh + Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS));
+    }
+
+    earliest
+}
+
+#[cfg(unix)]
+async fn recv_daemon_status(
+    rx: &mut tokio::sync::mpsc::Receiver<(bool, Option<crate::daemon::protocol::StatusResult>)>,
+) -> Option<(bool, Option<crate::daemon::protocol::StatusResult>)> {
+    rx.recv().await
+}
+
+#[cfg(not(unix))]
+async fn recv_daemon_status(_rx: &mut ()) -> Option<()> {
+    std::future::pending().await
+}
+
+async fn execute_confirmed_action(
+    input: &mut TerminalInputWorker,
+    terminal: &mut TuiTerminal,
+    app: &mut app::App,
+    action: app::ConfirmationAction,
+    run_action: &mut dyn TerminalActionRunner,
+) -> Result<()> {
+    input.pause().await;
+    let action_result = run_action.run(terminal, app, action).await;
+    input.resume();
+    action_result
+}
+
+async fn run_app(
+    terminal: &mut TuiTerminal,
+    app: &mut app::App,
+    mut hooks: AppHooks,
+) -> Result<()> {
+    let mut input = (hooks.spawn_input)()?;
     let mut last_search = String::new();
     let mut next_search_id = 0;
     let mut search_request = None;
@@ -214,11 +576,17 @@ async fn run_app(
     let (search_tx, mut search_rx) = tokio::sync::mpsc::channel::<SearchCompletion>(8);
     let (team_tx, mut team_rx) =
         tokio::sync::mpsc::channel::<Option<crate::core::env::team::TeamStatus>>(1);
-    let mut history_refresh = None;
+    let (history_tx, mut history_rx) = tokio::sync::mpsc::channel::<HistoryResult>(1);
+    let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<LocalRefreshCompletion>(4);
+    let mut history_refresh_in_flight = false;
     let mut history_refresh_requested = app.external_refresh_enabled;
+    let mut metrics_refresh_in_flight = false;
+    let mut local_refresh_in_flight = false;
     #[cfg(unix)]
     let (daemon_tx, mut daemon_rx) =
         tokio::sync::mpsc::channel::<(bool, Option<crate::daemon::protocol::StatusResult>)>(1);
+    #[cfg(not(unix))]
+    let mut daemon_rx = ();
     #[cfg(unix)]
     let mut daemon_refresh_in_flight = false;
     #[cfg(unix)]
@@ -229,137 +597,20 @@ async fn run_app(
     let mut last_team_refresh = Instant::now()
         .checked_sub(Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS))
         .unwrap_or_else(Instant::now);
+    let mut needs_redraw = true;
 
     loop {
-        // Apply completed background actions before drawing. Messages arrive
-        // FIFO from a single in-flight action, so state updates stay ordered
-        // and never race with the render pass.
-        while let Ok((label, result)) = action_rx.try_recv() {
-            app.action_in_flight = false;
-            report_action_result(app, result, label);
-        }
-        while let Ok(completion) = search_rx.try_recv() {
-            let completed_request_id = completion.request_id;
-            if apply_search_completion(
+        if app.take_refresh_requested() {
+            expire_refresh_timers(
                 app,
-                search_request.as_ref().map(SearchRequest::request_id),
-                completion,
-            ) {
-                search_request = Some(SearchRequest::Completed {
-                    request_id: completed_request_id,
-                });
-            }
-        }
-        #[cfg(unix)]
-        while let Ok((connected, status)) = daemon_rx.try_recv() {
-            daemon_refresh_in_flight = false;
-            app.apply_daemon_status(connected, status);
-        }
-        while let Ok(remote_status) = team_rx.try_recv() {
-            team_refresh_in_flight = false;
-            if let Some(status) = remote_status
-                && (app.team_status.is_none() || app.team_status_is_remote)
-            {
-                app.team_status = Some(status);
-                app.team_status_is_remote = true;
-            }
+                #[cfg(unix)]
+                &mut last_daemon_refresh,
+                &mut last_team_refresh,
+                &mut history_refresh_requested,
+            );
         }
 
-        if history_refresh
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
-            && let Some(task) = history_refresh.take()
-            && let Ok(Ok(history)) = task.join()
-        {
-            app.apply_history(history);
-        }
-        if history_refresh_requested
-            && history_refresh.is_none()
-            && shows_package_history(app.current_tab)
-        {
-            history_refresh_requested = false;
-            // Dropping this thread's handle lets the terminal exit even if a
-            // package transaction still holds the history lock.
-            history_refresh = std::thread::Builder::new()
-                .name("omg-history".to_owned())
-                .spawn(app::App::read_recent_history)
-                .ok();
-        }
-
-        // Draw UI
-        terminal.draw(|f| ui::draw(f, app))?;
-
-        // Handle events with timeout for animations
-        let was_search_mode = app.search_mode;
-        let previous_tab = app.current_tab;
-        poll_input.send(())?;
-        let event = event_rx
-            .recv()
-            .await
-            .context("Terminal input worker stopped")??;
-        if let Some(Event::Key(key)) = event {
-            // Only process key press events, ignore release
-            if key.kind == KeyEventKind::Press {
-                if should_quit(key, app.search_mode) {
-                    return Ok(());
-                }
-                // Control-modified characters must never fall through to a
-                // destructive single-key action or become search text.
-                if !should_dispatch_key(key) {
-                    continue;
-                }
-
-                // While typing a query, global shortcuts must not fire AND
-                // every key must reach App::handle_key's search-input block.
-                // handle_special_key_actions is where normal keys are routed
-                // to handle_key via its catch-all, so skipping it during a
-                // query would freeze all input (audit sec2 F-09).
-                let terminal_action = if app.search_mode {
-                    app.handle_key(key.code);
-                    None
-                } else {
-                    handle_special_key_actions(app, key.code, &action_tx)
-                };
-
-                if search_session_started(was_search_mode, app.search_mode) {
-                    last_search.clear();
-                    cancel_search(&mut search_request);
-                } else if was_search_mode && !app.search_mode && app.search_query.is_empty() {
-                    cancel_search(&mut search_request);
-                }
-                if app.search_mode && app.search_query != last_search {
-                    cancel_search(&mut search_request);
-                }
-
-                // A query committed with Enter before the debounce elapsed
-                // must be fetched immediately so the shown results match the
-                // final query. (Esc clears the query, so a cancelled search
-                // can never satisfy this condition.)
-                let committed = was_search_mode
-                    && !app.search_mode
-                    && search_needs_dispatch(
-                        &app.search_query,
-                        &last_search,
-                        search_request.as_ref().map(SearchRequest::request_id),
-                    );
-                if committed {
-                    last_search.clone_from(&app.search_query);
-                    search_request = Some(dispatch_search(
-                        app,
-                        &last_search,
-                        &search_tx,
-                        &mut next_search_id,
-                    ));
-                }
-                if let Some(action) = terminal_action {
-                    run_terminal_action(terminal, app, action).await?;
-                }
-            }
-        }
-
-        // Debounce: once typing has paused, fetch even without another key
-        // event. This must run on every loop iteration — inside the key-event
-        // branch it would never fire after the final keystroke.
+        // Dispatch debounced search once typing has paused.
         if app.search_mode
             && search_needs_dispatch(
                 &app.search_query,
@@ -375,14 +626,47 @@ async fn run_app(
                 &search_tx,
                 &mut next_search_id,
             ));
+            needs_redraw = true;
         }
 
-        // Update app state
-        let last_refresh = app.last_tick;
-        app.tick()?;
-        history_refresh_requested |= app.external_refresh_enabled
+        // Offload periodic local I/O (policy/team/metrics) to blocking workers.
+        if app.external_refresh_enabled {
+            if app.last_tick.elapsed() >= Duration::from_secs(REFRESH_INTERVAL_SECS) {
+                app.last_tick = Instant::now();
+                if shows_package_history(app.current_tab) {
+                    history_refresh_requested = true;
+                }
+                if matches!(app.current_tab, app::Tab::Security | app::Tab::Team)
+                    && !local_refresh_in_flight
+                {
+                    local_refresh_in_flight =
+                        dispatch_local_refresh(app.current_tab, None, &local_tx);
+                }
+            }
+
+            if app.current_tab == app::Tab::Dashboard
+                && !metrics_refresh_in_flight
+                && app.last_update.elapsed() >= Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS)
+            {
+                app.last_update = Instant::now();
+                metrics_refresh_in_flight =
+                    dispatch_local_refresh(app::Tab::Dashboard, app.prev_cpu_sample, &local_tx);
+            }
+        }
+
+        if history_refresh_requested
+            && !history_refresh_in_flight
             && shows_package_history(app.current_tab)
-            && (app.last_tick != last_refresh || !shows_package_history(previous_tab));
+        {
+            history_refresh_requested = false;
+            match (hooks.spawn_history)(&history_tx) {
+                Ok(()) => history_refresh_in_flight = true,
+                Err(error) => {
+                    app.apply_history_error(error);
+                    needs_redraw = true;
+                }
+            }
+        }
 
         #[cfg(unix)]
         if should_refresh_daemon(daemon_refresh_in_flight, last_daemon_refresh.elapsed()) {
@@ -400,10 +684,181 @@ async fn run_app(
             &mut team_refresh_in_flight,
             &mut last_team_refresh,
             &team_tx,
-            app::App::fetch_remote_team_status,
+            || (hooks.fetch_team)(),
         );
 
-        tokio::task::yield_now().await;
+        if needs_redraw {
+            terminal.draw(|f| ui::draw(f, app))?;
+            needs_redraw = false;
+        }
+
+        let wakeup = next_wakeup_deadline(
+            app,
+            &last_search,
+            search_request.as_ref().map(SearchRequest::request_id),
+            metrics_refresh_in_flight,
+            local_refresh_in_flight,
+            history_refresh_in_flight,
+            #[cfg(unix)]
+            daemon_refresh_in_flight,
+            #[cfg(unix)]
+            last_daemon_refresh,
+            team_refresh_in_flight,
+            last_team_refresh,
+        );
+        let sleep = async {
+            match wakeup {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            maybe_event = input.event_rx.recv() => {
+                let event = maybe_event.context("Terminal input worker stopped")??;
+                match event {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if should_quit(key, app.search_mode) {
+                            return Ok(());
+                        }
+                        // Control-modified characters must never fall through to a
+                        // destructive single-key action or become search text.
+                        if !should_dispatch_key(key) {
+                            continue;
+                        }
+
+                        let was_search_mode = app.search_mode;
+                        let previous_tab = app.current_tab;
+
+                        // While typing a query, global shortcuts must not fire AND
+                        // every key must reach App::handle_key's search-input block.
+                        // handle_special_key_actions is where normal keys are routed
+                        // to handle_key via its catch-all, so skipping it during a
+                        // query would freeze all input (audit sec2 F-09).
+                        let terminal_action = if app.search_mode {
+                            app.handle_key(key.code);
+                            None
+                        } else {
+                            handle_special_key_actions_with(app, key.code, &action_tx, || {
+                                (hooks.run_audit)()
+                            })
+                        };
+
+                        if search_session_started(was_search_mode, app.search_mode) {
+                            last_search.clear();
+                            cancel_search(&mut search_request);
+                        } else if was_search_mode && !app.search_mode && app.search_query.is_empty() {
+                            cancel_search(&mut search_request);
+                        }
+                        if app.search_mode && app.search_query != last_search {
+                            cancel_search(&mut search_request);
+                        }
+
+                        // A query committed with Enter before the debounce elapsed
+                        // must be fetched immediately so the shown results match the
+                        // final query. (Esc clears the query, so a cancelled search
+                        // can never satisfy this condition.)
+                        let committed = was_search_mode
+                            && !app.search_mode
+                            && search_needs_dispatch(
+                                &app.search_query,
+                                &last_search,
+                                search_request.as_ref().map(SearchRequest::request_id),
+                            );
+                        if committed {
+                            last_search.clone_from(&app.search_query);
+                            search_request = Some(dispatch_search(
+                                app,
+                                &last_search,
+                                &search_tx,
+                                &mut next_search_id,
+                            ));
+                        }
+
+                        if app.external_refresh_enabled
+                            && shows_package_history(app.current_tab)
+                            && !shows_package_history(previous_tab)
+                        {
+                            history_refresh_requested = true;
+                        }
+
+                        if let Some(action) = terminal_action {
+                            execute_confirmed_action(
+                                &mut input,
+                                terminal,
+                                app,
+                                action,
+                                hooks.run_action.as_mut(),
+                            )
+                            .await?;
+                        }
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+            Some((label, result)) = action_rx.recv() => {
+                app.action_in_flight = false;
+                report_action_result(app, result, label);
+                needs_redraw = true;
+            }
+            Some(completion) = search_rx.recv() => {
+                let completed_request_id = completion.request_id;
+                if apply_search_completion(
+                    app,
+                    search_request.as_ref().map(SearchRequest::request_id),
+                    completion,
+                ) {
+                    search_request = Some(SearchRequest::Completed {
+                        request_id: completed_request_id,
+                    });
+                    needs_redraw = true;
+                }
+            }
+            Some(daemon_update) = recv_daemon_status(&mut daemon_rx) => {
+                #[cfg(unix)]
+                {
+                    let (connected, status) = daemon_update;
+                    daemon_refresh_in_flight = false;
+                    app.apply_daemon_status(connected, status);
+                    needs_redraw = true;
+                }
+                #[cfg(not(unix))]
+                let () = daemon_update;
+            }
+            Some(remote_status) = team_rx.recv() => {
+                team_refresh_in_flight = false;
+                if let Some(status) = remote_status
+                    && (app.team_status.is_none() || app.team_status_is_remote)
+                {
+                    app.team_status = Some(status);
+                    app.team_status_is_remote = true;
+                    needs_redraw = true;
+                }
+            }
+            Some(history_result) = history_rx.recv() => {
+                history_refresh_in_flight = false;
+                apply_history_result(app, history_result);
+                needs_redraw = true;
+            }
+            Some(local_completion) = local_rx.recv() => {
+                if local_completion.is_metrics {
+                    metrics_refresh_in_flight = false;
+                } else {
+                    local_refresh_in_flight = false;
+                }
+                if let Some(update) = local_completion.update {
+                    app.apply_local_refresh(update);
+                    needs_redraw = true;
+                }
+            }
+            () = sleep => {}
+        }
     }
 }
 
@@ -521,6 +976,7 @@ fn spawn_action(
     });
 }
 
+#[cfg(test)]
 fn handle_special_key_actions(
     app: &mut app::App,
     key_code: KeyCode,
@@ -571,7 +1027,7 @@ where
 }
 
 async fn run_terminal_action(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut TuiTerminal,
     app: &mut app::App,
     action: app::ConfirmationAction,
 ) -> Result<()> {
@@ -626,11 +1082,9 @@ fn report_action_result(app: &mut app::App, result: anyhow::Result<String>, acti
     }
 }
 
-/// Force a refresh by setting `last_tick` to a past time
+/// Force a full refresh across local, daemon, history, and team state.
 fn force_refresh(app: &mut app::App) {
-    app.last_tick = std::time::Instant::now()
-        .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS + 1))
-        .unwrap_or_else(std::time::Instant::now);
+    app.request_refresh();
 }
 
 #[cfg(test)]
@@ -892,5 +1346,559 @@ mod tests {
             sec_outcome.expect("security audit ok"),
             "2 reported vulnerabilities"
         );
+    }
+
+    #[test]
+    fn first_cleanup_error_runs_two_step_init_cleanup_unconditionally() {
+        let second_ran;
+        let err = first_cleanup_error([Err(io::Error::other("raw mode failed")), {
+            second_ran = true;
+            Ok(())
+        }])
+        .expect_err("first error must be returned");
+        assert!(second_ran);
+        assert!(err.to_string().contains("raw mode failed"));
+    }
+
+    #[test]
+    fn expire_refresh_timers_resets_daemon_team_and_history_triggers() {
+        let mut app = app::App::new_detached().with_tab(app::Tab::Team);
+        app.external_refresh_enabled = true;
+        force_refresh(&mut app);
+        assert!(app.take_refresh_requested());
+
+        let now = Instant::now();
+        #[cfg(unix)]
+        let mut last_daemon_refresh = now;
+        let mut last_team_refresh = now;
+        let mut history_requested = false;
+
+        expire_refresh_timers(
+            &mut app,
+            #[cfg(unix)]
+            &mut last_daemon_refresh,
+            &mut last_team_refresh,
+            &mut history_requested,
+        );
+
+        #[cfg(unix)]
+        assert!(should_refresh_daemon(false, last_daemon_refresh.elapsed()));
+        assert!(should_refresh_team(
+            app::Tab::Team,
+            false,
+            last_team_refresh.elapsed()
+        ));
+        assert!(!history_requested);
+
+        app.current_tab = app::Tab::Dashboard;
+        expire_refresh_timers(
+            &mut app,
+            #[cfg(unix)]
+            &mut last_daemon_refresh,
+            &mut last_team_refresh,
+            &mut history_requested,
+        );
+        assert!(history_requested);
+    }
+
+    #[test]
+    fn apply_history_result_records_errors_and_clears_them_on_success() {
+        let mut app = app::App::new_detached();
+        apply_history_result(&mut app, Err("corrupt history".to_string()));
+        assert!(!app.history_loaded);
+        assert_eq!(app.history_error.as_deref(), Some("corrupt history"));
+
+        apply_history_result(&mut app, Ok(Vec::new()));
+        assert!(app.history_loaded);
+        assert!(app.history_error.is_none());
+    }
+
+    #[test]
+    fn next_wakeup_deadline_selects_earliest_active_timer() {
+        let now = Instant::now();
+        let mut app = app::App::new_detached().with_tab(app::Tab::Packages);
+        app.search_mode = true;
+        app.search_query = "rg".to_string();
+        app.last_query_change = now;
+
+        let debounce = next_wakeup_deadline(
+            &app,
+            "",
+            None,
+            true,
+            true,
+            true,
+            #[cfg(unix)]
+            true,
+            #[cfg(unix)]
+            now,
+            true,
+            now,
+        );
+        assert_eq!(
+            debounce,
+            Some(now + Duration::from_millis(SEARCH_DEBOUNCE_MS))
+        );
+
+        app.search_mode = false;
+        let idle = next_wakeup_deadline(
+            &app,
+            "",
+            None,
+            true,
+            true,
+            true,
+            #[cfg(unix)]
+            true,
+            #[cfg(unix)]
+            now,
+            true,
+            now,
+        );
+        assert_eq!(idle, None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_local_refresh_only_runs_for_local_data_tabs() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(!dispatch_local_refresh(app::Tab::Packages, None, &tx));
+        assert!(!dispatch_local_refresh(app::Tab::Runtimes, None, &tx));
+        assert!(!dispatch_local_refresh(app::Tab::Activity, None, &tx));
+
+        assert!(dispatch_local_refresh(app::Tab::Dashboard, None, &tx));
+        let completion = rx.recv().await.expect("dashboard metrics completion");
+        assert!(completion.is_metrics);
+        assert!(matches!(
+            completion.update,
+            Some(app::LocalRefresh::SystemMetrics { .. })
+        ));
+    }
+
+    struct FailingWriter;
+
+    impl io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    fn test_terminal(backend: CrosstermBackend<TuiWriter>) -> io::Result<TuiTerminal> {
+        Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+            },
+        )
+    }
+
+    struct CountingActionRunner(Arc<std::sync::atomic::AtomicUsize>);
+    impl CountingActionRunner {
+        fn noop() -> Self {
+            Self(Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+        }
+    }
+    impl TerminalActionRunner for CountingActionRunner {
+        fn run<'a>(
+            &'a mut self,
+            _terminal: &'a mut TuiTerminal,
+            _app: &'a mut app::App,
+            _action: app::ConfirmationAction,
+        ) -> ActionFuture<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn scripted_input_worker(
+        rx: std::sync::mpsc::Receiver<Event>,
+    ) -> io::Result<TerminalInputWorker> {
+        let pending: Arc<std::sync::Mutex<Option<Event>>> = Arc::new(std::sync::Mutex::new(None));
+        let poll_pending = Arc::clone(&pending);
+        TerminalInputWorker::spawn_with(
+            move |_| match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(ev) => {
+                    *poll_pending.lock().expect("pending lock") = Some(ev);
+                    Ok(true)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    Ok(false)
+                }
+            },
+            move || {
+                let ev = pending
+                    .lock()
+                    .expect("pending lock")
+                    .take()
+                    .expect("polled event");
+                Ok(ev)
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn run_tui_with_app_rejects_unattended_terminal() {
+        if !console::user_attended() {
+            let err = run_tui_with_app(app::App::new_detached())
+                .await
+                .expect_err("unattended terminal must be rejected");
+            assert!(err.to_string().contains("interactive terminal"));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tui_with_handles_setup_cleanup_and_panic_paths() {
+        let mut app = app::App::new_detached();
+        io::Write::flush(&mut FailingWriter).expect_err("flush must fail");
+
+        let err = run_tui_with(
+            &mut app,
+            false,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(|| Err(io::Error::other("unused"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect_err("unattended must fail");
+        assert!(err.to_string().contains("interactive terminal"));
+
+        let alt_err = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Err(io::Error::other("raw cleanup failed"))),
+                make_writer: Box::new(|| Box::new(FailingWriter)),
+                create_terminal: Box::new(|_| Err(io::Error::other("unreachable"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect_err("alternate screen write must fail");
+        assert!(alt_err.to_string().contains("write failed"));
+
+        let alt_err_clean = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(FailingWriter)),
+                create_terminal: Box::new(|_| Err(io::Error::other("unreachable"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect_err("alternate screen write must fail with clean raw cleanup");
+        assert!(alt_err_clean.to_string().contains("write failed"));
+
+        let init_err = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Err(io::Error::other("raw cleanup failed"))),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(|_| Err(io::Error::other("terminal init failed"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect_err("terminal init must fail");
+        assert!(init_err.to_string().contains("terminal init failed"));
+
+        let init_err_clean = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(|_| Err(io::Error::other("terminal init failed"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect_err("terminal init must fail with clean cleanup");
+        assert!(init_err_clean.to_string().contains("terminal init failed"));
+
+        let panic_res = std::panic::AssertUnwindSafe(run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(|| -> io::Result<TerminalInputWorker> { panic!("tui boom") }),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Err(anyhow::anyhow!("restore failed"))),
+            },
+        ))
+        .catch_unwind()
+        .await;
+        assert!(panic_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_input_worker_handles_events_pause_resume_and_poll_errors() {
+        #[expect(clippy::unnecessary_wraps)]
+        fn resize_event() -> io::Result<Event> {
+            Ok(Event::Resize(1, 1))
+        }
+
+        let _ = TerminalInputWorker::spawn();
+
+        let mut err_worker =
+            TerminalInputWorker::spawn_with(|_| Err(io::Error::other("poll failed")), resize_event)
+                .expect("spawn poll-error worker");
+        let err = err_worker
+            .event_rx
+            .recv()
+            .await
+            .expect("error event")
+            .expect_err("poll error");
+        assert!(err.to_string().contains("poll failed"));
+        err_worker.pause().await;
+
+        let (buffered_ready_tx, buffered_ready_rx) = std::sync::mpsc::channel();
+        let buffered_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let buffered_polls_poll = Arc::clone(&buffered_polls);
+        let mut buffered_worker = TerminalInputWorker::spawn_with(
+            move |_| {
+                if buffered_polls_poll.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(true)
+                } else {
+                    let _ = buffered_ready_tx.send(());
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(false)
+                }
+            },
+            resize_event,
+        )
+        .expect("spawn buffered worker");
+        buffered_ready_rx.recv().expect("buffered event queued");
+        buffered_worker.pause().await;
+        drop(buffered_worker);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut worker = scripted_input_worker(rx).expect("scripted worker");
+        tx.send(Event::Resize(80, 24)).expect("send resize");
+        assert!(matches!(
+            worker.event_rx.recv().await,
+            Some(Ok(Event::Resize(80, 24)))
+        ));
+        worker.pause().await;
+        worker.resume();
+        worker.pause().await;
+        drop(worker);
+
+        let noisy = TerminalInputWorker::spawn_with(|_| Ok(true), resize_event).expect("ok");
+        drop(noisy);
+    }
+
+    #[tokio::test]
+    async fn history_and_local_refresh_workers_report_errors_and_panics() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        spawn_history_refresh(&tx).expect("spawn default history");
+        let _ = rx.recv().await;
+
+        spawn_history_refresh_with(&tx, || Ok(Vec::new())).expect("ok history");
+        assert!(rx.recv().await.expect("ok result").is_ok());
+
+        spawn_history_refresh_with(&tx, || Err(anyhow::anyhow!("corrupt"))).expect("err history");
+        assert!(
+            rx.recv()
+                .await
+                .expect("err result")
+                .expect_err("history error")
+                .contains("corrupt")
+        );
+
+        spawn_history_refresh_with(&tx, || panic!("history boom")).expect("panic history");
+        assert_eq!(
+            rx.recv()
+                .await
+                .expect("panic result")
+                .expect_err("panic error"),
+            "Package history worker panicked"
+        );
+
+        let spawn_err = finish_history_spawn::<()>(Err(io::Error::other("spawn denied")))
+            .expect_err("spawn error");
+        assert!(spawn_err.contains("spawn denied"));
+
+        let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(2);
+        assert!(dispatch_local_refresh_with(
+            app::Tab::Security,
+            None,
+            &local_tx,
+            |_, _| panic!("local boom")
+        ));
+        let completion = local_rx.recv().await.expect("local panic completion");
+        assert!(!completion.is_metrics);
+        assert!(completion.update.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_app_event_loop_covers_refreshes_actions_search_and_quit() {
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        let mut app = app::App::new_detached();
+        app.external_refresh_enabled = true;
+        app.last_tick = Instant::now()
+            .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS))
+            .unwrap_or_else(Instant::now);
+        app.last_update = Instant::now()
+            .checked_sub(Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS))
+            .unwrap_or_else(Instant::now);
+
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let history_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let history_calls_hook = Arc::clone(&history_calls);
+        let action_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let action_count_hook = Arc::clone(&action_count);
+
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(Event::Resize(80, 24));
+            let _ = event_tx.send(Event::FocusGained);
+            let _ = event_tx.send(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL,
+            )));
+            let _ = event_tx.send(press(KeyCode::Char('u')));
+            let _ = event_tx.send(press(KeyCode::Enter));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = event_tx.send(press(KeyCode::Char('4')));
+            let _ = event_tx.send(press(KeyCode::Char('r')));
+            let _ = event_tx.send(press(KeyCode::Char('a')));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(press(KeyCode::Char('6')));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(press(KeyCode::Char('2')));
+            let _ = event_tx.send(press(KeyCode::Char('/')));
+            let _ = event_tx.send(press(KeyCode::Char('a')));
+            tokio::time::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS + 60)).await;
+            let _ = event_tx.send(press(KeyCode::Esc));
+            let _ = event_tx.send(press(KeyCode::Char('5')));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(press(KeyCode::Char('q')));
+        });
+
+        run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(move || scripted_input_worker(event_rx)),
+                spawn_history: Box::new(move |tx: &tokio::sync::mpsc::Sender<HistoryResult>| {
+                    if history_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err("history unavailable".to_string())
+                    } else {
+                        let _ = tx.try_send(Ok(Vec::new()));
+                        Ok(())
+                    }
+                }),
+                fetch_team: Box::new(|| {
+                    Box::pin(async {
+                        Some(crate::core::env::team::TeamStatus {
+                            format_version:
+                                crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
+                            config: crate::core::env::team::TeamConfig {
+                                team_id: "fleet".to_string(),
+                                name: "Test Fleet".to_string(),
+                                ..Default::default()
+                            },
+                            lock_hash: String::new(),
+                            members: Vec::new(),
+                            updated_at: 0,
+                        })
+                    })
+                }),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner(action_count_hook)),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect("run_tui_with must exit cleanly");
+        feeder.await.expect("feeder task");
+
+        assert!(app.history_loaded);
+        assert!(app.security_policy.is_some());
+        assert!(app.team_status_is_remote);
+        assert_eq!(
+            app.action_summary.as_deref(),
+            Some("security audit: 0 reported vulnerabilities")
+        );
+        assert!(history_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(action_count.load(Ordering::SeqCst), 1);
+
+        let mut idle_app = app::App::new_detached().with_tab(app::Tab::Packages);
+        let (idle_tx, idle_rx) = std::sync::mpsc::channel();
+        let idle_feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = idle_tx.send(press(KeyCode::Char('q')));
+        });
+        run_tui_with(
+            &mut idle_app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(move || scripted_input_worker(idle_rx)),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect("idle run_tui_with must exit cleanly");
+        idle_feeder.await.expect("idle feeder task");
     }
 }

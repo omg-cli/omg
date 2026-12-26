@@ -121,25 +121,67 @@ pub fn cache() -> Result<()> {
     Ok(())
 }
 
+const CARGO_CYCLONEDX_VERSION: &str = "0.5.9";
+
+const RUST_AUDIT_COMMANDS: [&str; 2] = ["cargo install cargo-audit --locked", "cargo audit"];
+
+fn rust_sbom_setup_commands() -> [String; 2] {
+    [
+        format!("cargo install cargo-cyclonedx --version {CARGO_CYCLONEDX_VERSION} --locked"),
+        "cargo metadata --locked --format-version 1 > /dev/null".to_string(),
+    ]
+}
+
+const RUST_SBOM_COLLECT_COMMANDS: [&str; 5] = [
+    r#"sbom_name="rust-dependencies-$(cat /proc/sys/kernel/random/uuid).cdx""#,
+    r#"cargo cyclonedx --format json --all --override-filename "$sbom_name""#,
+    "mkdir -p security-sboms",
+    r#"find . -type f -name "$sbom_name.json" -not -path './target/*' -not -path './security-sboms/*' -exec cp --parents {} security-sboms/ \;"#,
+    r#"test -n "$(find security-sboms -type f -name "$sbom_name.json" -print -quit)""#,
+];
+
+const RUST_SBOM_LOCK_CHECK_COMMAND: &str = "git diff --exit-code -- Cargo.lock";
+
+fn indent_lines<'a>(lines: impl IntoIterator<Item = &'a str>, indent: &str) -> String {
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(indent);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn rust_sbom_full_script(indent: &str) -> String {
+    let setup = rust_sbom_setup_commands();
+    let lines = setup
+        .iter()
+        .map(String::as_str)
+        .chain(RUST_SBOM_COLLECT_COMMANDS)
+        .chain(std::iter::once(RUST_SBOM_LOCK_CHECK_COMMAND));
+    indent_lines(lines, indent)
+}
+
 /// Write a generated config file, previewing instead of overwriting.
-fn write_config_file(path: &str, config: &str) -> Result<()> {
+fn write_config_file(path: &std::path::Path, config: &str) -> Result<()> {
     let config = render_ci_config(config);
     let config = config.as_str();
-    ensure_safe_config_parent(std::path::Path::new(path))?;
+    ensure_safe_config_parent(path)?;
 
-    let created = create_new_config_file(std::path::Path::new(path), config)?;
+    let created = create_new_config_file(path, config)?;
+    let display_path = style::sanitize_terminal_text(&path.display().to_string());
 
     if created {
         println!(
             "  {} Created {}",
             style::maybe_color("✓", |t| t.green().to_string()),
-            style::maybe_color(path, |t| t.cyan().to_string())
+            style::maybe_color(&display_path, |t| t.cyan().to_string())
         );
     } else {
         println!(
             "  {} {} already exists - not overwriting",
             style::maybe_color("⚠", |t| t.yellow().to_string()),
-            path
+            display_path
         );
         println!("  Here's what we'd generate:\n");
         println!("{}", style::dim(config));
@@ -233,7 +275,10 @@ jobs:
         run: omg run test
 "#;
     let security = if advanced {
-        r#"
+        let audit_script = indent_lines(RUST_AUDIT_COMMANDS, "          ");
+        let sbom_script = rust_sbom_full_script("          ");
+        format!(
+            r#"
   security:
     name: Rust dependency audit and SBOM
     runs-on: ubuntu-latest
@@ -241,41 +286,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Require Rust project
-        run: test -f Cargo.toml || { echo "::error::Advanced security requires Cargo.toml"; exit 1; }
+        run: test -f Cargo.toml || {{ echo "::error::Advanced security requires Cargo.toml"; exit 1; }}
       - name: Audit Rust dependencies
         run: |
-          cargo install cargo-audit --locked
-          cargo audit
-      # This describes Cargo dependencies, not packages installed on the runner.
+{audit_script}      # This describes Cargo dependencies, not packages installed on the runner.
       - name: Generate Rust dependency SBOM
         run: |
-          cargo install cargo-cyclonedx --version 0.5.9 --locked
-          cargo metadata --locked --format-version 1 > /dev/null
-          sbom_name="rust-dependencies-$(cat /proc/sys/kernel/random/uuid).cdx"
-          cargo cyclonedx --format json --all --override-filename "$sbom_name"
-          mkdir -p security-sboms
-          find . -type f -name "$sbom_name.json" -not -path './target/*' -not -path './security-sboms/*' -exec cp --parents {} security-sboms/ \;
-          test -n "$(find security-sboms -type f -name "$sbom_name.json" -print -quit)"
-          git diff --exit-code -- Cargo.lock
-      - name: Upload Rust dependency SBOM
+{sbom_script}      - name: Upload Rust dependency SBOM
         uses: actions/upload-artifact@v4
         with:
           name: rust-dependencies-sbom
           path: security-sboms/
           if-no-files-found: error
 "#
+        )
     } else {
-        ""
+        String::new()
     };
-    [build, security].concat()
+    [build, &security].concat()
 }
 
 fn generate_github_actions_in(base: &std::path::Path, advanced: bool) -> Result<()> {
     let path = base.join(".github/workflows/ci.yml");
-    write_config_file(
-        path.to_str().unwrap_or(".github/workflows/ci.yml"),
-        &github_actions_config(advanced),
-    )?;
+    write_config_file(&path, &github_actions_config(advanced))?;
     println!();
     println!(
         "  {}",
@@ -327,41 +360,35 @@ test:
     - omg run test
 "#;
     let security = if advanced {
-        r#"
+        let audit_items = indent_lines(RUST_AUDIT_COMMANDS, "    - ");
+        let sbom_setup = rust_sbom_setup_commands();
+        let sbom_setup_items = indent_lines(sbom_setup.iter().map(String::as_str), "    - ");
+        let sbom_collect = indent_lines(RUST_SBOM_COLLECT_COMMANDS, "      ");
+        format!(
+            r#"
 security:
   stage: security
   image: rust:latest
   before_script: []
   script:
-    - test -f Cargo.toml || { echo "Advanced security requires Cargo.toml" >&2; exit 1; }
-    - cargo install cargo-audit --locked
-    - cargo audit
-    # This describes Cargo dependencies, not packages installed on the runner.
-    - cargo install cargo-cyclonedx --version 0.5.9 --locked
-    - cargo metadata --locked --format-version 1 > /dev/null
-    - |
-      sbom_name="rust-dependencies-$(cat /proc/sys/kernel/random/uuid).cdx"
-      cargo cyclonedx --format json --all --override-filename "$sbom_name"
-      mkdir -p security-sboms
-      find . -type f -name "$sbom_name.json" -not -path './target/*' -not -path './security-sboms/*' -exec cp --parents {} security-sboms/ \;
-      test -n "$(find security-sboms -type f -name "$sbom_name.json" -print -quit)"
-    - git diff --exit-code -- Cargo.lock
+    - test -f Cargo.toml || {{ echo "Advanced security requires Cargo.toml" >&2; exit 1; }}
+{audit_items}    # This describes Cargo dependencies, not packages installed on the runner.
+{sbom_setup_items}    - |
+{sbom_collect}    - {RUST_SBOM_LOCK_CHECK_COMMAND}
   artifacts:
     paths:
       - security-sboms/
 "#
+        )
     } else {
-        ""
+        String::new()
     };
-    [header, stages, jobs, security].concat()
+    [header, stages, jobs, &security].concat()
 }
 
 fn generate_gitlab_ci_in(base: &std::path::Path, advanced: bool) -> Result<()> {
     let path = base.join(".gitlab-ci.yml");
-    write_config_file(
-        path.to_str().unwrap_or(".gitlab-ci.yml"),
-        &gitlab_ci_config(advanced),
-    )
+    write_config_file(&path, &gitlab_ci_config(advanced))
 }
 
 fn circleci_config(advanced: bool) -> String {
@@ -393,7 +420,10 @@ jobs:
             omg run test
 "#;
     let security = if advanced {
-        r#"
+        let audit_script = indent_lines(RUST_AUDIT_COMMANDS, "            ");
+        let sbom_script = rust_sbom_full_script("            ");
+        format!(
+            r#"
   security:
     docker:
       - image: cimg/rust:1.97.1
@@ -401,29 +431,20 @@ jobs:
       - checkout
       - run:
           name: Require Rust project
-          command: test -f Cargo.toml || { echo "Advanced security requires Cargo.toml" >&2; exit 1; }
+          command: test -f Cargo.toml || {{ echo "Advanced security requires Cargo.toml" >&2; exit 1; }}
       - run:
           name: Audit Rust dependencies
           command: |
-            cargo install cargo-audit --locked
-            cargo audit
-      - run:
+{audit_script}      - run:
           name: Generate Rust dependency SBOM
           command: |
             # This describes Cargo dependencies, not packages installed on the runner.
-            cargo install cargo-cyclonedx --version 0.5.9 --locked
-            cargo metadata --locked --format-version 1 > /dev/null
-            sbom_name="rust-dependencies-$(cat /proc/sys/kernel/random/uuid).cdx"
-            cargo cyclonedx --format json --all --override-filename "$sbom_name"
-            mkdir -p security-sboms
-            find . -type f -name "$sbom_name.json" -not -path './target/*' -not -path './security-sboms/*' -exec cp --parents {} security-sboms/ \;
-            test -n "$(find security-sboms -type f -name "$sbom_name.json" -print -quit)"
-            git diff --exit-code -- Cargo.lock
-      - store_artifacts:
+{sbom_script}      - store_artifacts:
           path: security-sboms/
 "#
+        )
     } else {
-        ""
+        String::new()
     };
     let workflow = r"
 workflows:
@@ -437,15 +458,12 @@ workflows:
     } else {
         ""
     };
-    [build, security, workflow, audit_job].concat()
+    [build, &security, workflow, audit_job].concat()
 }
 
 fn generate_circleci_in(base: &std::path::Path, advanced: bool) -> Result<()> {
     let path = base.join(".circleci/config.yml");
-    write_config_file(
-        path.to_str().unwrap_or(".circleci/config.yml"),
-        &circleci_config(advanced),
-    )
+    write_config_file(&path, &circleci_config(advanced))
 }
 #[cfg(test)]
 mod tests {
@@ -577,9 +595,8 @@ mod tests {
         let directory = tempfile::tempdir_in(".").expect("fixture directory");
         let destination = std::path::Path::new(directory.path().file_name().expect("fixture name"))
             .join(".github/workflows/ci.yml");
-        let path = destination.to_str().expect("UTF-8 fixture path");
-        write_config_file(path, "original config").expect("create config");
-        write_config_file(path, "replacement config").expect("preview existing config");
+        write_config_file(&destination, "original config").expect("create config");
+        write_config_file(&destination, "replacement config").expect("preview existing config");
         assert_eq!(
             fs::read_to_string(destination).expect("config"),
             "original config"

@@ -10,7 +10,33 @@ use anyhow::Result;
 ))]
 use crate::cli::tea::Cmd;
 
+pub(crate) fn resolve_analysis_backend(
+    operation: &str,
+) -> Result<crate::package_managers::Backend> {
+    validate_analysis_backend(crate::package_managers::resolve_backend()?, operation)
+}
+
+fn validate_analysis_backend(
+    backend: crate::package_managers::Backend,
+    operation: &str,
+) -> Result<crate::package_managers::Backend> {
+    anyhow::ensure!(
+        backend != crate::package_managers::Backend::MacOS,
+        "{operation} is not implemented for Homebrew"
+    );
+    anyhow::ensure!(
+        backend != crate::package_managers::Backend::Mock,
+        "{operation} is not implemented for the mock backend"
+    );
+    Ok(backend)
+}
+
 /// Show disk usage analysis
+pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
+    let backend = resolve_analysis_backend("Package size analysis")?;
+    run_for_backend(backend, tree, limit).await
+}
+
 #[allow(
     clippy::needless_return,
     reason = "additive backend feature branches return before compiled fallbacks"
@@ -22,16 +48,11 @@ use crate::cli::tea::Cmd;
         reason = "Shared async entry point for the Fedora backend"
     )
 )]
-pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
-    let backend = crate::package_managers::resolve_backend()?;
-    anyhow::ensure!(
-        backend != crate::package_managers::Backend::MacOS,
-        "Package size analysis is not implemented for Homebrew"
-    );
-    anyhow::ensure!(
-        backend != crate::package_managers::Backend::Mock,
-        "Package size analysis is not implemented for the mock backend"
-    );
+async fn run_for_backend(
+    backend: crate::package_managers::Backend,
+    tree: Option<&str>,
+    limit: usize,
+) -> Result<()> {
     #[cfg(feature = "fedora")]
     if backend == crate::package_managers::Backend::Fedora {
         crate::cli::tea::run_report(show_sizes_fedora(tree, limit).await?)?;
@@ -42,7 +63,7 @@ pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
     }
 
     #[cfg(any(feature = "debian", feature = "debian-pure"))]
-    if crate::core::env::distro::is_debian_like() {
+    if backend == crate::package_managers::Backend::Debian {
         let cmd = if let Some(package) = tree {
             show_package_tree_debian(package, limit)?
         } else {
@@ -53,7 +74,7 @@ pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
     }
 
     #[cfg(feature = "arch")]
-    {
+    if backend == crate::package_managers::Backend::Arch {
         let cmd = if let Some(package) = tree {
             show_package_tree(package, limit)?
         } else {
@@ -63,11 +84,8 @@ pub async fn run(tree: Option<&str>, limit: usize) -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(not(feature = "arch"))]
-    {
-        let _ = (tree, limit);
-        anyhow::bail!("Size analysis requires a supported package backend");
-    }
+    let _ = (backend, tree, limit);
+    anyhow::bail!("Size analysis requires a supported package backend");
 }
 
 #[cfg(feature = "fedora")]
@@ -395,9 +413,75 @@ fn get_cache_size() -> Result<i64> {
     Ok(total)
 }
 
+#[cfg(all(
+    test,
+    not(any(
+        feature = "arch",
+        feature = "debian",
+        feature = "debian-pure",
+        feature = "fedora"
+    ))
+))]
+pub(crate) fn assert_without_backend_error(error: &anyhow::Error, macos_message: &str) {
+    use crate::core::env::distro::Distro;
+    let expected = match crate::core::env::distro::detect_distro() {
+        Distro::MacOS => macos_message,
+        Distro::Arch => {
+            "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
+        }
+        Distro::Debian => {
+            "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
+        }
+        Distro::Ubuntu => {
+            "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
+        }
+        Distro::Fedora => {
+            "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
+        }
+        Distro::Unknown => {
+            "Unsupported Linux distribution: no live package backend can be selected"
+        }
+    };
+    assert_eq!(
+        error.to_string(),
+        expected,
+        "selected backend must fail with its own unsupported-operation cause: {error}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_analysis_backend_rejects_macos_and_mock_and_accepts_linux_backends() {
+        use crate::package_managers::Backend;
+
+        let mac_err = validate_analysis_backend(Backend::MacOS, "Package size analysis")
+            .expect_err("macOS must be rejected");
+        assert_eq!(
+            mac_err.to_string(),
+            "Package size analysis is not implemented for Homebrew"
+        );
+        let mock_err = validate_analysis_backend(Backend::Mock, "Package size analysis")
+            .expect_err("mock must be rejected");
+        assert_eq!(
+            mock_err.to_string(),
+            "Package size analysis is not implemented for the mock backend"
+        );
+        assert_eq!(
+            validate_analysis_backend(Backend::Debian, "Package size analysis").expect("debian"),
+            Backend::Debian
+        );
+        assert_eq!(
+            validate_analysis_backend(Backend::Arch, "Package size analysis").expect("arch"),
+            Backend::Arch
+        );
+        assert_eq!(
+            validate_analysis_backend(Backend::Fedora, "Package size analysis").expect("fedora"),
+            Backend::Fedora
+        );
+    }
 
     #[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
     #[test]
@@ -458,29 +542,9 @@ mod tests {
     )))]
     async fn size_without_backend_fixture() {
         let error = run(None, 20).await.expect_err("size requires a backend");
-        use crate::core::env::distro::Distro;
-        let expected = match crate::core::env::distro::detect_distro() {
-            Distro::MacOS => "Package size analysis is not implemented for Homebrew",
-            Distro::Arch => {
-                "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
-            }
-            Distro::Debian => {
-                "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Ubuntu => {
-                "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Fedora => {
-                "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
-            }
-            Distro::Unknown => {
-                "Unsupported Linux distribution: no live package backend can be selected"
-            }
-        };
-        assert_eq!(
-            error.to_string(),
-            expected,
-            "selected backend must fail with its own unsupported-operation cause: {error}"
+        assert_without_backend_error(
+            &error,
+            "Package size analysis is not implemented for Homebrew",
         );
     }
 
@@ -532,5 +596,16 @@ mod tests {
         assert_eq!(format_size(-2048), "-2 KB");
         assert_eq!(format_size(1_572_864), "1.5 MB");
         assert!(format_size(i64::MIN).starts_with('-'));
+    }
+
+    #[tokio::test]
+    async fn run_for_backend_rejects_uncompiled_backend() {
+        let error = run_for_backend(crate::package_managers::Backend::Mock, None, 20)
+            .await
+            .expect_err("mock backend must fail in run_for_backend");
+        assert_eq!(
+            error.to_string(),
+            "Size analysis requires a supported package backend"
+        );
     }
 }

@@ -108,70 +108,69 @@ pub async fn create(message: Option<String>) -> Result<()> {
     println!("{} Creating snapshot...\n", style::runtime("OMG"));
 
     let state = EnvironmentState::capture().await?;
-    let (_index_lock, mut index) = load_index_for_update()?;
+    let runtime_count = state.runtimes.len();
+    let package_count = state.packages.len();
 
-    // UUID-backed IDs make collisions practically impossible; still refuse to
-    // overwrite an existing snapshot instead of silently replacing it.
-    let id = generate_snapshot_id();
-    let snapshot_path = snapshots_dir().join(format!("{id}.json"));
-    anyhow::ensure!(
-        !snapshot_path.exists(),
-        "Snapshot '{id}' already exists; refusing to overwrite it"
-    );
+    // Perform index locking, snapshot writing, and index persistence off the
+    // async executor so flock/FS operations never block Tokio worker threads.
+    let message_task = message.clone();
+    let id = tokio::task::spawn_blocking(move || -> Result<String> {
+        let (_index_lock, mut index) = load_index_for_update()?;
 
-    let snapshot = Snapshot {
-        id: id.clone(),
-        message: message.clone(),
-        created_at: jiff::Timestamp::now().as_second(),
-        state,
-    };
+        // UUID-backed IDs make collisions practically impossible; still refuse to
+        // overwrite an existing snapshot instead of silently replacing it.
+        let id = generate_snapshot_id();
+        let dir = snapshots_dir();
+        let snapshot_path = dir.join(format!("{id}.json"));
+        ensure_snapshot_path_absent(&id, &snapshot_path)?;
 
-    let snapshot_content = serde_json::to_string_pretty(&snapshot)?;
-    files::ensure_size(
-        snapshot_content.len() as u64,
-        "snapshot file",
-        &snapshot_path,
-    )?;
-    index.snapshots.push(SnapshotMeta {
-        id: id.clone(),
-        message: message.clone(),
-        created_at: snapshot.created_at,
-        hash: snapshot.state.hash.clone(),
-    });
-    let index_path = index_path();
-    let index_content = encode_index(&index, &index_path)?;
+        let snapshot = Snapshot {
+            id: id.clone(),
+            message: message_task.clone(),
+            created_at: jiff::Timestamp::now().as_second(),
+            state,
+        };
 
-    // Save snapshot file off the async executor (Tokio blocking guidelines).
-    // Claim the path with a hard link instead of `persist` rename: link fails
-    // with AlreadyExists when another `create` wins the race, so the
-    // non-overwrite guarantee holds atomically. The temp file is fully synced
-    // before linking, so no torn file lands.
-    let dir = snapshots_dir();
-    let snapshot_path_task = snapshot_path.clone();
-    let id_task = id.clone();
-    tokio::task::spawn_blocking(move || {
-        write_snapshot_file_exclusive(&dir, &snapshot_path_task, &id_task, &snapshot_content)
-    })
-    .await
-    .context("Snapshot writer task failed")??;
+        let snapshot_content = serde_json::to_string_pretty(&snapshot)?;
+        files::ensure_size(
+            snapshot_content.len() as u64,
+            "snapshot file",
+            &snapshot_path,
+        )?;
+        index.snapshots.push(SnapshotMeta {
+            id: id.clone(),
+            message: message_task,
+            created_at: snapshot.created_at,
+            hash: snapshot.state.hash,
+        });
+        let index_path = index_path();
+        let index_content = encode_index(&index, &index_path)?;
 
-    tokio::task::spawn_blocking(move || save_index(&index_path, index_content))
-        .await
-        .context("Snapshot index writer task failed")?
-        .with_context(|| {
+        // Claim the path with a hard link instead of `persist` rename: link fails
+        // with AlreadyExists when another `create` wins the race, so the
+        // non-overwrite guarantee holds atomically. The temp file is fully synced
+        // before linking, so no torn file lands.
+        write_snapshot_file_exclusive(&dir, &snapshot_path, &id, &snapshot_content)?;
+
+        save_index(&index_path, index_content).with_context(|| {
             format!(
                 "Could not confirm the index update for snapshot '{id}'. \
                  Recover the saved snapshot with `omg snapshot restore {id}`"
             )
         })?;
 
+        Ok(id)
+    })
+    .await
+    .context("Snapshot creation task failed")??;
+
     println!("  {} Snapshot created!", style::positive("✓"));
     println!("  ID: {}", style::accent(&id));
     if let Some(msg) = &message {
         println!("  Message: {}", style::sanitize_terminal_text(msg));
     }
-    println!("  Runtimes: {}", snapshot.state.runtimes.len());
-    println!("  Packages: {}", snapshot.state.packages.len());
+    println!("  Runtimes: {runtime_count}");
+    println!("  Packages: {package_count}");
     println!();
     println!(
         "  Restore with: {}",
@@ -196,7 +195,10 @@ fn write_snapshot_file_exclusive(
     let sync_ctx = format!("Failed to sync snapshot: {}", snapshot_path.display());
     temp.as_file().sync_all().context(sync_ctx)?;
     match std::fs::hard_link(temp.path(), snapshot_path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            crate::core::safe_ops::sync_parent_directory_sync(snapshot_path)?;
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it")
         }
@@ -284,6 +286,19 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
+fn ensure_snapshot_path_absent(id: &str, snapshot_path: &Path) -> Result<()> {
+    match fs::symlink_metadata(snapshot_path) {
+        Ok(_) => anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Failed to inspect snapshot path: {}",
+                snapshot_path.display()
+            )
+        }),
+    }
+}
+
 fn validate_snapshot_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.starts_with('-')
@@ -305,8 +320,49 @@ fn parse_snapshot(id: &str, content: &str, path: &Path) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
+fn load_snapshot_file(id: &str, snapshot_path: &Path) -> Result<Snapshot> {
+    match fs::symlink_metadata(snapshot_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Snapshot '{id}' not found");
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to inspect snapshot file: {}",
+                    snapshot_path.display()
+                )
+            });
+        }
+    }
+
+    let content = files::read_utf8(snapshot_path, "snapshot file", Symlinks::Refuse)?;
+    parse_snapshot(id, &content, snapshot_path)
+}
+
+fn prompt_snapshot_restore_confirm() -> dialoguer::Result<bool> {
+    dialoguer::Confirm::new()
+        .with_prompt("Do you want to apply all snapshot changes?")
+        .default(false)
+        .interact()
+}
+
 /// Restore a snapshot
 pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
+    restore_with(
+        id,
+        dry_run,
+        yes,
+        console::user_attended(),
+        prompt_snapshot_restore_confirm,
+    )
+    .await
+}
+
+async fn restore_with<F>(id: &str, dry_run: bool, yes: bool, attended: bool, ask: F) -> Result<()>
+where
+    F: FnOnce() -> dialoguer::Result<bool> + Send + 'static,
+{
     validate_snapshot_id(id)?;
 
     println!(
@@ -320,14 +376,14 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         style::caution(id)
     );
 
-    // Load snapshot
+    // Load snapshot off the async executor, using symlink_metadata so broken
+    // symlinks are refused instead of misreported as "not found".
     let snapshot_path = snapshots_dir().join(format!("{id}.json"));
-    if !snapshot_path.exists() {
-        anyhow::bail!("Snapshot '{id}' not found");
-    }
-
-    let content = files::read_utf8(&snapshot_path, "snapshot file", Symlinks::Refuse)?;
-    let snapshot = parse_snapshot(id, &content, &snapshot_path)?;
+    let id_owned = id.to_string();
+    let snapshot =
+        tokio::task::spawn_blocking(move || load_snapshot_file(&id_owned, &snapshot_path))
+            .await
+            .context("Snapshot reader task failed")??;
     anyhow::ensure!(
         snapshot.state.schema_version <= EnvironmentState::SCHEMA_VERSION,
         "Snapshot '{id}' uses schema {}, which requires a newer omg",
@@ -447,21 +503,8 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
             to_remove.len()
         );
 
-        if console::user_attended() {
-            let confirm = dialoguer::Confirm::new()
-                .with_prompt("Do you want to apply all snapshot changes?")
-                .default(false)
-                .interact()?;
-
-            if !confirm {
-                println!("  {} Snapshot restore cancelled", style::info("ℹ"));
-                return Ok(());
-            }
-        } else {
-            anyhow::bail!(
-                "This command requires an interactive terminal or the --yes flag.\n\
-                 For automation, use: omg snapshot restore {id} --yes"
-            );
+        if !confirm_snapshot_restore(id, attended, ask).await? {
+            return Ok(());
         }
     }
 
@@ -539,6 +582,28 @@ pub fn delete(id: &str) -> Result<()> {
     );
 
     Ok(())
+}
+
+async fn confirm_snapshot_restore(
+    id: &str,
+    attended: bool,
+    prompt: impl FnOnce() -> dialoguer::Result<bool> + Send + 'static,
+) -> Result<bool> {
+    if attended {
+        let confirm = tokio::task::spawn_blocking(prompt)
+            .await
+            .context("Confirmation prompt task failed")??;
+        if !confirm {
+            println!("  {} Snapshot restore cancelled", style::info("ℹ"));
+            return Ok(false);
+        }
+        Ok(true)
+    } else {
+        anyhow::bail!(
+            "This command requires an interactive terminal or the --yes flag.\n\
+             For automation, use: omg snapshot restore {id} --yes"
+        );
+    }
 }
 
 fn generate_snapshot_id() -> String {
@@ -633,5 +698,130 @@ mod tests {
         print_extra_runtimes(&extras, &current);
         print_already_satisfied(&extras);
         print_already_satisfied(&[]);
+    }
+
+    #[test]
+    fn load_snapshot_file_handles_missing_valid_and_broken_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("snap-missing.json");
+        let err = load_snapshot_file("snap-missing", &missing).expect_err("missing must fail");
+        assert!(err.to_string().contains("not found"));
+
+        let valid = dir.path().join("snap-ok.json");
+        fs::write(
+            &valid,
+            r#"{"id":"snap-ok","created_at":0,"state":{"runtimes":{},"packages":[],"timestamp":0,"hash":""}}"#,
+        )
+        .expect("write snapshot");
+        let loaded = load_snapshot_file("snap-ok", &valid).expect("valid snapshot");
+        assert_eq!(loaded.id, "snap-ok");
+
+        let inspect_err = load_snapshot_file("snap-bad", &valid.join("snap-bad.json"))
+            .expect_err("path under regular file must fail inspection");
+        assert!(
+            inspect_err
+                .to_string()
+                .contains("Failed to inspect snapshot file")
+        );
+
+        ensure_snapshot_path_absent("snap-new", &missing).expect("missing path is absent");
+        let exists_err = ensure_snapshot_path_absent("snap-ok", &valid)
+            .expect_err("existing path must be refused");
+        assert!(exists_err.to_string().contains("already exists"));
+        let absent_inspect_err =
+            ensure_snapshot_path_absent("snap-bad", &valid.join("snap-bad.json"))
+                .expect_err("path under regular file must fail inspection");
+        assert!(
+            absent_inspect_err
+                .to_string()
+                .contains("Failed to inspect snapshot path")
+        );
+
+        #[cfg(unix)]
+        {
+            let broken_link = dir.path().join("snap-link.json");
+            std::os::unix::fs::symlink(dir.path().join("nonexistent-target.json"), &broken_link)
+                .expect("create broken symlink");
+            let link_err = load_snapshot_file("snap-link", &broken_link)
+                .expect_err("broken symlink must be refused, not reported as not found");
+            assert!(
+                link_err.to_string().contains("not a regular file"),
+                "expected symlink refusal, got: {link_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_snapshot_restore_covers_attended_and_unattended_branches() {
+        assert!(
+            confirm_snapshot_restore("snap-1", true, || Ok(true))
+                .await
+                .expect("accepted restore")
+        );
+        assert!(
+            !confirm_snapshot_restore("snap-1", true, || Ok(false))
+                .await
+                .expect("cancelled restore")
+        );
+        let err = confirm_snapshot_restore("snap-1", false, || Ok(true))
+            .await
+            .expect_err("unattended restore without --yes must fail");
+        assert!(err.to_string().contains("--yes"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn restore_with_cancelled_prompt_returns_ok_without_mutating() -> Result<()> {
+        use std::io::IsTerminal as _;
+        let _ = (!std::io::stdin().is_terminal() && !std::io::stderr().is_terminal())
+            .then(prompt_snapshot_restore_confirm);
+
+        let dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        let snaps = dir.path().join("snapshots");
+        fs::create_dir_all(&snaps)?;
+        let mut state = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: vec!["zzz-snapshot-cancel-fixture".to_string()],
+            timestamp: 0,
+            hash: String::new(),
+        };
+        state.hash = state.calculate_hash();
+        let snapshot = Snapshot {
+            id: "snap-cancel".to_string(),
+            message: None,
+            created_at: 0,
+            state,
+        };
+        let payload = serde_json::to_string(&snapshot)?;
+        fs::write(snaps.join("snap-cancel.json"), payload)?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", None),
+            ],
+            || {
+                runtime.block_on(restore_with("snap-cancel", false, false, true, || {
+                    Ok(false)
+                }))
+            },
+        );
+        let err = result.as_ref().err().map(ToString::to_string);
+        let ok = err
+            .as_deref()
+            .is_none_or(|m| m.contains("inspect the current"));
+        assert!(ok);
+        Ok(())
     }
 }

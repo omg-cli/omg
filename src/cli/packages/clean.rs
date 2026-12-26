@@ -52,26 +52,20 @@ fn arch_elevated_clean_args(do_orphans: bool, do_cache: bool) -> Vec<&'static st
 }
 
 #[cfg(feature = "arch")]
-fn warn_rollback_cache_default() {
-    warn_rollback_referenced_cache_deletions(1);
-}
-
-#[cfg(feature = "arch")]
-fn clean_aur_default() -> Result<()> {
-    AurClient::new()?.clean_all()
-}
-
-#[cfg(feature = "arch")]
-#[expect(clippy::too_many_arguments)]
-async fn run_arch_clean_mutations<FConf, FAur, FElev, FOrph>(
-    opts: ArchCleanOptions,
+struct ArchCleanHooks<FConf, FAur, FElev, FOrph> {
     confirm: FConf,
     warn_rollback: fn(),
     clean_aur: FAur,
     elevate: FElev,
-    remove_orphans_op: FOrph,
+    remove_orphans: FOrph,
     preview_cache: fn(usize) -> Result<(usize, u64)>,
     apply_cache: fn(usize) -> Result<(usize, u64)>,
+}
+
+#[cfg(feature = "arch")]
+async fn run_arch_clean_mutations<FConf, FAur, FElev, FOrph>(
+    opts: ArchCleanOptions,
+    hooks: ArchCleanHooks<FConf, FAur, FElev, FOrph>,
 ) -> Result<()>
 where
     FConf: std::future::Future<Output = Result<bool>>,
@@ -80,10 +74,10 @@ where
     FOrph: std::future::Future<Output = Result<()>>,
 {
     if !opts.dry_run && opts.do_cache && !(opts.yes && opts.is_root) {
-        warn_rollback();
+        (hooks.warn_rollback)();
     }
 
-    if !opts.dry_run && !confirm.await? {
+    if !opts.dry_run && !hooks.confirm.await? {
         crate::cli::modern_ui::print_warning("Cleanup cancelled");
         return Ok(());
     }
@@ -97,12 +91,12 @@ where
                 style::accent("→")
             );
         } else {
-            clean_aur()?;
+            (hooks.clean_aur)()?;
         }
     }
 
     if opts.should_elevate() {
-        return elevate.await;
+        return hooks.elevate.await;
     }
 
     if opts.do_orphans {
@@ -131,32 +125,39 @@ where
                 );
             }
         } else {
-            remove_orphans_op.await?;
+            hooks.remove_orphans.await?;
         }
     }
 
     if opts.do_cache {
         let result = if opts.dry_run {
-            preview_cache(1)
+            (hooks.preview_cache)(1)
         } else {
             crate::cli::modern_ui::print_info("Clearing package cache...");
-            apply_cache(1)
+            (hooks.apply_cache)(1)
         };
         report_cache_clean(result, opts.dry_run)?;
     }
 
     if opts.dry_run {
-        println!();
-        println!("  {} No changes made (dry run)", style::info("ℹ"));
-        println!();
+        crate::cli::ui::print_dry_run_footer();
     } else {
         crate::cli::modern_ui::print_success("Cleanup complete!");
     }
     Ok(())
 }
 
-fn apt_cleanup_requests_unsupported_work(cache: bool, aur: bool, all: bool) -> bool {
-    cache || aur || all
+fn validate_debian_clean_flags(cache: bool, aur: bool, all: bool) -> Result<()> {
+    if aur {
+        #[cfg(feature = "arch")]
+        anyhow::bail!("AUR cleanup is not available on Debian-like systems");
+        #[cfg(not(feature = "arch"))]
+        anyhow::bail!("AUR cleanup is not available without the Arch backend");
+    }
+    if cache || all {
+        anyhow::bail!("Cache and AUR cleanup are not supported on the APT backend");
+    }
+    Ok(())
 }
 
 /// Clean up orphans and caches.
@@ -205,15 +206,7 @@ pub async fn clean(
 
     #[cfg(feature = "debian")]
     if backend == Backend::Debian {
-        if aur {
-            #[cfg(feature = "arch")]
-            anyhow::bail!("AUR cleanup is not available on Debian-like systems");
-            #[cfg(not(feature = "arch"))]
-            anyhow::bail!("AUR cleanup is not available without the Arch backend");
-        }
-        if apt_cleanup_requests_unsupported_work(cache, aur, all) {
-            anyhow::bail!("Cache and AUR cleanup are not supported on the APT backend");
-        }
+        validate_debian_clean_flags(cache, aur, all)?;
         if !orphans {
             println!(
                 "  {} To remove orphan packages: {}",
@@ -238,8 +231,7 @@ pub async fn clean(
         if orphan_list.is_empty() {
             println!("  {} No orphan packages found", style::positive("✓"));
             if dry_run {
-                println!();
-                println!("  {} No changes made (dry run)", style::info("ℹ"));
+                crate::cli::ui::print_dry_run_footer();
             }
             return Ok(());
         }
@@ -272,8 +264,7 @@ pub async fn clean(
                 "    Run: {} without --dry-run to apply",
                 style::accent("omg clean --orphans")
             );
-            println!();
-            println!("  {} No changes made (dry run)", style::info("ℹ"));
+            crate::cli::ui::print_dry_run_footer();
             return Ok(());
         }
         if !yes {
@@ -355,16 +346,28 @@ pub async fn clean(
                 test_mode: crate::core::paths::test_mode(),
                 is_root: crate::core::privilege::is_root(),
             },
-            super::common::confirm_cleanup(yes),
-            warn_rollback_cache_default,
-            clean_aur_default,
-            crate::core::privilege::run_privileged_child(&elevated_args),
-            remove_orphans(),
-            clean_cache_preview,
-            clean_cache,
+            ArchCleanHooks {
+                confirm: super::common::confirm_cleanup(yes),
+                warn_rollback: warn_rollback_default_cache_deletions,
+                clean_aur: clean_aur_cache,
+                elevate: crate::core::privilege::run_privileged_child(&elevated_args),
+                remove_orphans: remove_orphans(),
+                preview_cache: clean_cache_preview,
+                apply_cache: clean_cache,
+            },
         ))
         .await
     }
+}
+
+#[cfg(feature = "arch")]
+fn warn_rollback_default_cache_deletions() {
+    warn_rollback_referenced_cache_deletions(1);
+}
+
+#[cfg(feature = "arch")]
+fn clean_aur_cache() -> Result<()> {
+    AurClient::new()?.clean_all()
 }
 
 #[cfg(feature = "arch")]
@@ -438,10 +441,7 @@ fn clean_mock(
     let options = match distro {
         Distro::Arch => "--orphans, --cache, --aur, or --all",
         Distro::Debian | Distro::Ubuntu => {
-            anyhow::ensure!(
-                !apt_cleanup_requests_unsupported_work(cache, aur, all),
-                "Cache and AUR cleanup are not supported on the APT backend"
-            );
+            validate_debian_clean_flags(cache, aur, all)?;
             "--orphans"
         }
         Distro::Fedora => {
@@ -476,7 +476,7 @@ fn clean_mock(
             style::accent("→")
         );
     }
-    println!("  {} No changes made (dry run)", style::info("ℹ"));
+    crate::cli::ui::print_dry_run_footer();
     Ok(())
 }
 
@@ -533,7 +533,7 @@ async fn handle_fedora_clean(
         }
     }
     if dry_run {
-        println!("No changes made (dry run)");
+        crate::cli::ui::print_dry_run_footer();
     }
     Ok(())
 }
@@ -586,18 +586,29 @@ mod tests {
     #[test]
     fn mock_cleanup_respects_distribution_and_dry_run() {
         use crate::core::env::distro::Distro;
+        #[cfg(feature = "arch")]
+        const DEBIAN_AUR_ERROR: &str = "AUR cleanup is not available on Debian-like systems";
+        #[cfg(not(feature = "arch"))]
+        const DEBIAN_AUR_ERROR: &str = "AUR cleanup is not available without the Arch backend";
         for distro in [Distro::Debian, Distro::Ubuntu] {
             clean_mock(distro, true, false, false, false, true).unwrap();
-            for (cache, aur, all) in [
-                (true, false, false),
-                (false, true, false),
-                (false, false, true),
+            for (cache, aur, all, expected) in [
+                (
+                    true,
+                    false,
+                    false,
+                    "Cache and AUR cleanup are not supported on the APT backend",
+                ),
+                (false, true, false, DEBIAN_AUR_ERROR),
+                (
+                    false,
+                    false,
+                    true,
+                    "Cache and AUR cleanup are not supported on the APT backend",
+                ),
             ] {
                 let error = clean_mock(distro, true, cache, aur, all, true).unwrap_err();
-                assert_eq!(
-                    error.to_string(),
-                    "Cache and AUR cleanup are not supported on the APT backend"
-                );
+                assert_eq!(error.to_string(), expected);
             }
         }
         clean_mock(Distro::Fedora, false, false, false, true, true).unwrap();
@@ -634,14 +645,6 @@ mod tests {
     fn arch_clean_dry_run_aur_and_rollback_warning_paths() {
         use std::collections::HashSet;
 
-        struct RestoreAlpm;
-        impl Drop for RestoreAlpm {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-            }
-        }
-
         let noop_warn: fn() = || {};
         let ok_unit = || Ok(());
         let ok_cache: fn(usize) -> Result<(usize, u64)> = |_| Ok((1, 1024));
@@ -661,7 +664,7 @@ mod tests {
             ["clean", "--yes", "--orphans", "--cache"]
         );
         assert_eq!(arch_elevated_clean_args(false, false), ["clean", "--yes"]);
-        warn_rollback_cache_default();
+        warn_rollback_default_cache_deletions();
         warn_rollback_referenced_cache_deletions_with(Ok(Vec::new()), Ok(HashSet::new()));
         warn_rollback_referenced_cache_deletions_with(
             Err(anyhow::anyhow!("corrupt history")),
@@ -680,15 +683,8 @@ mod tests {
             Ok(HashSet::from([("foo".into(), "1.0-1".into())])),
         );
 
-        let dir = tempfile::tempdir().expect("arch clean fixture");
-        let root = dir.path().join("root");
-        let db = dir.path().join("db");
+        let (dir, root, db) = super::super::test_support::create_alpm_fixture();
         let local = db.join("local");
-        let sync = db.join("sync");
-        std::fs::create_dir_all(&root).expect("root dir");
-        std::fs::create_dir_all(&local).expect("local dir");
-        std::fs::create_dir_all(&sync).expect("sync dir");
-        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
         for idx in 0..11 {
             let pkg_dir = local.join(format!("orphan-{idx:02}-1.0-1"));
             std::fs::create_dir_all(&pkg_dir).expect("orphan dir");
@@ -701,7 +697,7 @@ mod tests {
             .expect("orphan desc");
         }
 
-        let _restore = RestoreAlpm;
+        let _restore = super::super::test_support::RestoreAlpm;
         crate::package_managers::alpm_direct::clear_alpm_cache();
         crate::core::paths::set_test_overrides(Some(root), Some(db));
 
@@ -723,7 +719,7 @@ mod tests {
                 ),
             ],
             || {
-                clean_aur_default().expect("isolated AUR clean");
+                clean_aur_cache().expect("isolated AUR clean");
                 rt.block_on(async {
                     clean(false, false, false, false, false, true)
                         .await
@@ -741,13 +737,15 @@ mod tests {
                             test_mode: false,
                             is_root: false,
                         },
-                        std::future::ready(Ok(false)),
-                        noop_warn,
-                        ok_unit,
-                        std::future::ready(Ok(())),
-                        std::future::ready(Ok(())),
-                        ok_cache,
-                        ok_cache,
+                        ArchCleanHooks {
+                            confirm: std::future::ready(Ok(false)),
+                            warn_rollback: noop_warn,
+                            clean_aur: ok_unit,
+                            elevate: std::future::ready(Ok(())),
+                            remove_orphans: std::future::ready(Ok(())),
+                            preview_cache: ok_cache,
+                            apply_cache: ok_cache,
+                        },
                     )
                     .await
                     .expect("cancelled cleanup path");
@@ -761,13 +759,15 @@ mod tests {
                             test_mode: false,
                             is_root: false,
                         },
-                        std::future::ready(Ok(true)),
-                        noop_warn,
-                        ok_unit,
-                        std::future::ready(Ok(())),
-                        std::future::ready(Ok(())),
-                        ok_cache,
-                        ok_cache,
+                        ArchCleanHooks {
+                            confirm: std::future::ready(Ok(true)),
+                            warn_rollback: noop_warn,
+                            clean_aur: ok_unit,
+                            elevate: std::future::ready(Ok(())),
+                            remove_orphans: std::future::ready(Ok(())),
+                            preview_cache: ok_cache,
+                            apply_cache: ok_cache,
+                        },
                     )
                     .await
                     .expect("elevated non-root path");
@@ -781,13 +781,15 @@ mod tests {
                             test_mode: false,
                             is_root: true,
                         },
-                        std::future::ready(Ok(true)),
-                        noop_warn,
-                        ok_unit,
-                        std::future::ready(Ok(())),
-                        std::future::ready(Ok(())),
-                        ok_cache,
-                        ok_cache,
+                        ArchCleanHooks {
+                            confirm: std::future::ready(Ok(true)),
+                            warn_rollback: noop_warn,
+                            clean_aur: ok_unit,
+                            elevate: std::future::ready(Ok(())),
+                            remove_orphans: std::future::ready(Ok(())),
+                            preview_cache: ok_cache,
+                            apply_cache: ok_cache,
+                        },
                     )
                     .await
                     .expect("root in-process clean path");
@@ -801,13 +803,15 @@ mod tests {
                             test_mode: false,
                             is_root: true,
                         },
-                        std::future::ready(Ok(true)),
-                        noop_warn,
-                        ok_unit,
-                        std::future::ready(Ok(())),
-                        std::future::ready(Ok(())),
-                        ok_cache,
-                        ok_cache,
+                        ArchCleanHooks {
+                            confirm: std::future::ready(Ok(true)),
+                            warn_rollback: noop_warn,
+                            clean_aur: ok_unit,
+                            elevate: std::future::ready(Ok(())),
+                            remove_orphans: std::future::ready(Ok(())),
+                            preview_cache: ok_cache,
+                            apply_cache: ok_cache,
+                        },
                     )
                     .await
                     .expect("noop flags path");
@@ -847,25 +851,9 @@ mod tests {
         let error = clean(true, false, false, false, false, true)
             .await
             .expect_err("orphan removal with no backend must not look like success");
-        use crate::core::env::distro::Distro;
-        let expected = match crate::core::env::distro::detect_distro() {
-            Distro::MacOS => "Package cleanup is not implemented for the Homebrew backend",
-            Distro::Arch => {
-                "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
-            }
-            Distro::Debian => {
-                "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Ubuntu => {
-                "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Fedora => {
-                "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
-            }
-            Distro::Unknown => {
-                "Unsupported Linux distribution: no live package backend can be selected"
-            }
-        };
+        let expected = super::super::test_support::expected_missing_backend_error(
+            crate::core::env::distro::detect_distro(),
+        );
         assert_eq!(
             error.to_string(),
             expected,
@@ -897,25 +885,9 @@ mod tests {
         let error = clean(false, true, false, false, false, true)
             .await
             .expect_err("cache cleanup with no backend must not look like success");
-        use crate::core::env::distro::Distro;
-        let expected = match crate::core::env::distro::detect_distro() {
-            Distro::MacOS => "Package cleanup is not implemented for the Homebrew backend",
-            Distro::Arch => {
-                "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
-            }
-            Distro::Debian => {
-                "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Ubuntu => {
-                "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Fedora => {
-                "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
-            }
-            Distro::Unknown => {
-                "Unsupported Linux distribution: no live package backend can be selected"
-            }
-        };
+        let expected = super::super::test_support::expected_missing_backend_error(
+            crate::core::env::distro::detect_distro(),
+        );
         assert_eq!(
             error.to_string(),
             expected,
@@ -938,8 +910,8 @@ mod tests {
             .await
             .expect_err("AUR cleanup without the Arch backend must not look like success");
         use crate::core::env::distro::Distro;
-        let expected = match crate::core::env::distro::detect_distro() {
-            Distro::MacOS => "Package cleanup is not implemented for the Homebrew backend",
+        let distro = crate::core::env::distro::detect_distro();
+        let expected = match distro {
             Distro::Debian | Distro::Ubuntu if cfg!(feature = "debian") => {
                 "AUR cleanup is not available without the Arch backend"
             }
@@ -947,21 +919,7 @@ mod tests {
                 "The Debian indexing feature is not a live APT backend. Install the Debian/Ubuntu omg build, or rebuild with --no-default-features --features debian,pgp,license"
             }
             Distro::Fedora if cfg!(feature = "fedora") => "AUR cleanup is not available on Fedora",
-            Distro::Arch => {
-                "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
-            }
-            Distro::Debian => {
-                "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Ubuntu => {
-                "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Fedora => {
-                "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
-            }
-            Distro::Unknown => {
-                "Unsupported Linux distribution: no live package backend can be selected"
-            }
+            other => super::super::test_support::expected_missing_backend_error(other),
         };
         assert_eq!(
             error.to_string(),

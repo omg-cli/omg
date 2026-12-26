@@ -73,14 +73,6 @@ mod tests {
                     "native removal fixture requires Arch"
                 );
 
-                struct Restore;
-                impl Drop for Restore {
-                    fn drop(&mut self) {
-                        crate::core::paths::reset_test_overrides();
-                        crate::package_managers::alpm_direct::clear_alpm_cache();
-                    }
-                }
-
                 let directory = tempfile::tempdir().expect("native removal fixture");
                 let root = directory.path().join("root");
                 let database = root.join("var/lib/pacman");
@@ -126,7 +118,7 @@ mod tests {
                 )
                 .expect("private pacman configuration");
 
-                let _restore = Restore;
+                let _restore = super::super::super::test_support::RestoreAlpm;
                 crate::package_managers::alpm_direct::clear_alpm_cache();
                 crate::core::paths::set_test_overrides(Some(root), Some(database));
                 temp_env::with_vars(

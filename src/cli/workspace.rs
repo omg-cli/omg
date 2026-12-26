@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,7 @@ pub struct Workspace {
     pub name: String,
     /// Projects in the workspace
     #[serde(default)]
-    pub projects: HashMap<String, WorkspaceProject>,
+    pub projects: BTreeMap<String, WorkspaceProject>,
     /// Created timestamp
     pub created_at: String,
 }
@@ -38,14 +38,14 @@ pub struct WorkspaceProject {
     pub depends_on: Vec<String>,
     /// Project-specific commands
     #[serde(default)]
-    pub commands: HashMap<String, String>,
+    pub commands: BTreeMap<String, String>,
 }
 
 impl Default for Workspace {
     fn default() -> Self {
         Self {
             name: "workspace".to_string(),
-            projects: HashMap::new(),
+            projects: BTreeMap::new(),
             created_at: jiff::Timestamp::now().to_string(),
         }
     }
@@ -77,9 +77,7 @@ impl Workspace {
         let mut visited = HashSet::new();
         let mut temp_mark = HashSet::new();
 
-        let mut names: Vec<&String> = self.projects.keys().collect();
-        names.sort();
-        for name in names {
+        for name in self.projects.keys() {
             self.visit_project(name, &mut visited, &mut temp_mark, &mut result)?;
         }
 
@@ -282,10 +280,9 @@ pub async fn run(
         style::sanitize_terminal_text(command)
     );
 
-    let sorted = workspace.sorted_projects()?;
-
-    let projects: Vec<&str> = sorted
-        .iter()
+    let projects: Vec<&str> = workspace
+        .projects
+        .keys()
         .filter(|name| filter.is_none_or(|f| name.contains(f)))
         .map(String::as_str)
         .collect();
@@ -295,11 +292,8 @@ pub async fn run(
         return Ok(());
     }
 
-    if parallel {
-        run_parallel(&workspace, &projects, command, args).await
-    } else {
-        run_sequential(&workspace, &projects, command, args)
-    }
+    let levels = dependency_levels(&workspace, &projects)?;
+    run_levels(&workspace, levels, command, args, parallel).await
 }
 
 /// Print the outcome summary and fail loudly when anything failed.
@@ -324,58 +318,6 @@ fn print_summary(command: &str, success: usize, failed: usize) -> Result<()> {
     }
 }
 
-fn run_sequential(
-    workspace: &Workspace,
-    projects: &[&str],
-    command: &str,
-    args: &[String],
-) -> Result<()> {
-    let mut success = 0;
-    let mut failed = 0;
-    let mut failed_projects = HashSet::new();
-
-    for name in dependency_levels(workspace, projects)?
-        .into_iter()
-        .flatten()
-    {
-        if let Some(project) = workspace.projects.get(&name) {
-            let safe_name = style::sanitize_terminal_text(&name);
-            if dependency_failed(project, &failed_projects) {
-                println!(
-                    "{} {} skipped because a dependency failed",
-                    style::error("✗"),
-                    style::package(&safe_name)
-                );
-                failed_projects.insert(name);
-                failed += 1;
-                continue;
-            }
-            println!("{} {}", style::arrow("→"), style::package(&safe_name));
-
-            let result = run_project_command(project, command, args);
-
-            match result {
-                Ok(()) => {
-                    println!("  {}", style::success("✓ completed"));
-                    success += 1;
-                }
-                Err(e) => {
-                    println!(
-                        "  {} {}",
-                        style::error("✗"),
-                        style::sanitize_terminal_text(&e.to_string())
-                    );
-                    failed_projects.insert(name);
-                    failed += 1;
-                }
-            }
-            println!();
-        }
-    }
-
-    print_summary(command, success, failed)
-}
-
 fn dependency_failed(project: &WorkspaceProject, failed: &HashSet<String>) -> bool {
     project
         .depends_on
@@ -384,8 +326,23 @@ fn dependency_failed(project: &WorkspaceProject, failed: &HashSet<String>) -> bo
 }
 
 fn dependency_levels(workspace: &Workspace, projects: &[&str]) -> Result<Vec<Vec<String>>> {
-    let mut remaining: std::collections::BTreeSet<String> =
-        projects.iter().map(|name| (*name).to_string()).collect();
+    for name in projects {
+        let Some(project) = workspace.projects.get(*name) else {
+            anyhow::bail!(
+                "Unknown project '{name}' referenced in depends_on; add it with \
+                 'omg workspace add' or fix the reference"
+            );
+        };
+        for dep in &project.depends_on {
+            anyhow::ensure!(
+                workspace.projects.contains_key(dep),
+                "Unknown project '{dep}' referenced in depends_on; add it with \
+                 'omg workspace add' or fix the reference"
+            );
+        }
+    }
+
+    let mut remaining: BTreeSet<String> = projects.iter().map(|name| (*name).to_string()).collect();
     let mut levels = Vec::new();
 
     while !remaining.is_empty() {
@@ -401,7 +358,7 @@ fn dependency_levels(workspace: &Workspace, projects: &[&str]) -> Result<Vec<Vec
             .collect();
         anyhow::ensure!(
             !ready.is_empty(),
-            "Circular dependency detected while scheduling parallel workspace tasks"
+            "Circular dependency detected while scheduling workspace tasks"
         );
         for name in &ready {
             remaining.remove(name);
@@ -412,68 +369,129 @@ fn dependency_levels(workspace: &Workspace, projects: &[&str]) -> Result<Vec<Vec
     Ok(levels)
 }
 
-async fn run_parallel(
+async fn run_levels(
     workspace: &Workspace,
-    projects: &[&str],
+    levels: Vec<Vec<String>>,
     command: &str,
     args: &[String],
+    parallel: bool,
 ) -> Result<()> {
     use tokio::task;
 
-    let levels = dependency_levels(workspace, projects)?;
     let mut failed_projects = HashSet::new();
     let mut success = 0;
     let mut failed = 0;
 
     for level in levels {
-        let mut handles = Vec::new();
+        let mut runnable = Vec::new();
         for name in level {
-            let project = &workspace.projects[&name];
+            let Some(project) = workspace.projects.get(&name) else {
+                continue;
+            };
+            let safe_name = style::sanitize_terminal_text(&name);
             if dependency_failed(project, &failed_projects) {
                 println!(
                     "{} {} {}",
                     style::error("✗"),
-                    style::package(&style::sanitize_terminal_text(&name)),
+                    style::package(&safe_name),
                     style::dim("skipped because a dependency failed")
                 );
                 failed_projects.insert(name);
                 failed += 1;
                 continue;
             }
-
-            let project = project.clone();
-            let command = command.to_string();
-            let args = args.to_vec();
-            handles.push(task::spawn_blocking(move || {
-                let result = run_project_command(&project, &command, &args);
-                (name, result)
-            }));
+            runnable.push((name, project.clone()));
         }
 
-        // Wait for the complete dependency level before starting dependents.
-        for handle in handles {
-            let (name, result) = handle.await?;
-            let safe_name = style::sanitize_terminal_text(&name);
-            match result {
-                Ok(()) => {
-                    println!(
-                        "{} {} {}",
-                        style::success("✓"),
-                        style::package(&safe_name),
-                        style::dim("completed")
-                    );
-                    success += 1;
+        if parallel {
+            // Collect interactive consent sequentially before spawning parallel
+            // workers so concurrent threads never race on the shared TTY/stdin.
+            let mut approved = Vec::with_capacity(runnable.len());
+            for (name, project) in runnable {
+                if project.commands.contains_key(command) {
+                    let project_for_confirm = project.clone();
+                    let command_for_confirm = command.to_string();
+                    let consent = task::spawn_blocking(move || {
+                        confirm_repo_command(&project_for_confirm, &command_for_confirm)
+                    })
+                    .await?;
+                    if let Err(error) = consent {
+                        let safe_name = style::sanitize_terminal_text(&name);
+                        println!(
+                            "{} {} {}",
+                            style::error("✗"),
+                            style::package(&safe_name),
+                            style::sanitize_terminal_text(&error.to_string())
+                        );
+                        failed_projects.insert(name);
+                        failed += 1;
+                        continue;
+                    }
                 }
-                Err(error) => {
-                    println!(
-                        "{} {} {}",
-                        style::error("✗"),
-                        style::package(&safe_name),
-                        style::sanitize_terminal_text(&error.to_string())
-                    );
-                    failed_projects.insert(name);
-                    failed += 1;
+                approved.push((name, project));
+            }
+
+            let mut handles = Vec::with_capacity(approved.len());
+            for (name, project) in approved {
+                let command = command.to_string();
+                let args = args.to_vec();
+                handles.push(task::spawn_blocking(move || {
+                    let result = run_project_command_with_consent(&project, &command, &args, true);
+                    (name, result)
+                }));
+            }
+
+            // Wait for the complete dependency level before starting dependents.
+            for handle in handles {
+                let (name, result) = handle.await?;
+                let safe_name = style::sanitize_terminal_text(&name);
+                match result {
+                    Ok(()) => {
+                        println!(
+                            "{} {} {}",
+                            style::success("✓"),
+                            style::package(&safe_name),
+                            style::dim("completed")
+                        );
+                        success += 1;
+                    }
+                    Err(error) => {
+                        println!(
+                            "{} {} {}",
+                            style::error("✗"),
+                            style::package(&safe_name),
+                            style::sanitize_terminal_text(&error.to_string())
+                        );
+                        failed_projects.insert(name);
+                        failed += 1;
+                    }
                 }
+            }
+        } else {
+            for (name, project) in runnable {
+                let safe_name = style::sanitize_terminal_text(&name);
+                println!("{} {}", style::arrow("→"), style::package(&safe_name));
+                let command = command.to_string();
+                let args = args.to_vec();
+                let result =
+                    task::spawn_blocking(move || run_project_command(&project, &command, &args))
+                        .await?;
+                match result {
+                    Ok(()) => {
+                        println!("  {}", style::success("✓ completed"));
+                        success += 1;
+                    }
+                    Err(error) => {
+                        println!(
+                            "  {} {}",
+                            style::error("✗"),
+                            style::sanitize_terminal_text(&error.to_string())
+                        );
+                        failed_projects.insert(name);
+                        failed += 1;
+                    }
+                }
+                println!();
             }
         }
     }
@@ -481,28 +499,64 @@ async fn run_parallel(
     print_summary(command, success, failed)
 }
 
+fn prompt_repo_command_confirm(prompt: String) -> dialoguer::Result<bool> {
+    dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()
+}
+
+fn confirm_repo_command(project: &WorkspaceProject, command: &str) -> Result<()> {
+    confirm_repo_command_with(
+        project,
+        command,
+        console::user_attended(),
+        prompt_repo_command_confirm,
+    )
+}
+
+fn confirm_repo_command_with(
+    project: &WorkspaceProject,
+    command: &str,
+    attended: bool,
+    prompt: impl FnOnce(String) -> dialoguer::Result<bool>,
+) -> Result<()> {
+    let Some(custom_cmd) = project.commands.get(command) else {
+        return Ok(());
+    };
+    let path = &project.path;
+    println!(
+        "  {} Running repo-defined command: {}",
+        style::arrow("→"),
+        consent_text(custom_cmd)
+    );
+    // Fail closed without a terminal: a planted workspace file must not
+    // auto-execute in CI. Only an explicit --yes opts in.
+    if !attended && !crate::core::privilege::get_yes_flag() {
+        anyhow::bail!(
+            "Refusing to run '{command}' from the workspace file in '{path}' without an interactive terminal (re-run with --yes to allow it explicitly)"
+        );
+    }
+    if attended && !prompt(consent_prompt(command, path))? {
+        anyhow::bail!("Cancelled '{command}' in '{path}'");
+    }
+    Ok(())
+}
+
 fn run_project_command(project: &WorkspaceProject, command: &str, args: &[String]) -> Result<()> {
+    run_project_command_with_consent(project, command, args, false)
+}
+
+fn run_project_command_with_consent(
+    project: &WorkspaceProject,
+    command: &str,
+    args: &[String],
+    already_confirmed: bool,
+) -> Result<()> {
     let path = &project.path;
     if let Some(custom_cmd) = project.commands.get(command) {
-        println!(
-            "  {} Running repo-defined command: {}",
-            style::arrow("→"),
-            consent_text(custom_cmd)
-        );
-        // Fail closed without a terminal: a planted workspace file must not
-        // auto-execute in CI. Only an explicit --yes opts in.
-        if !console::user_attended() && !crate::core::privilege::get_yes_flag() {
-            anyhow::bail!(
-                "Refusing to run '{command}' from the workspace file in '{path}' without an interactive terminal (re-run with --yes to allow it explicitly)"
-            );
-        }
-        if console::user_attended()
-            && !dialoguer::Confirm::new()
-                .with_prompt(consent_prompt(command, path))
-                .default(false)
-                .interact()?
-        {
-            anyhow::bail!("Cancelled '{command}' in '{path}'");
+        if !already_confirmed {
+            confirm_repo_command(project, command)?;
         }
         // POSIX sh: operands after the -c command string become positional
         // parameters ($1, "$@", ...) inside the script, so extra args reach the
@@ -608,12 +662,7 @@ fn diff_workspace(workspace: &Workspace, branch: &str) -> Result<()> {
         style::sanitize_terminal_text(branch)
     );
 
-    // Sort names so output order is deterministic despite HashMap iteration
-    let mut names: Vec<&String> = workspace.projects.keys().collect();
-    names.sort();
-
-    for name in names {
-        let project = &workspace.projects[name];
+    for (name, project) in &workspace.projects {
         println!(
             "{} {}",
             style::arrow("→"),
@@ -746,12 +795,7 @@ fn check_workspace_with(
     let mut attention_count = 0usize;
     let mut error_count = 0usize;
 
-    // Sort names so output order is deterministic despite HashMap iteration
-    let mut names: Vec<&String> = workspace.projects.keys().collect();
-    names.sort();
-
-    for name in names {
-        let project = &workspace.projects[name];
+    for (name, project) in &workspace.projects {
         println!(
             "{} {}",
             style::arrow("→"),
@@ -817,12 +861,7 @@ pub fn status() -> Result<()> {
     let mut healthy = 0;
     let mut needs_attention = 0;
 
-    // Sort names so output order is deterministic despite HashMap iteration
-    let mut names: Vec<&String> = workspace.projects.keys().collect();
-    names.sort();
-
-    for name in names {
-        let project = &workspace.projects[name];
+    for (name, project) in &workspace.projects {
         let project_path = PathBuf::from(&project.path);
         let lock_path = project_path.join("omg.lock");
 
@@ -867,7 +906,7 @@ pub fn status() -> Result<()> {
 }
 
 /// Detect project commands based on files present
-fn detect_project_commands(path: &Path) -> Result<HashMap<String, String>> {
+fn detect_project_commands(path: &Path) -> Result<BTreeMap<String, String>> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("Failed to inspect project path: {}", path.display()))?;
     anyhow::ensure!(
@@ -875,39 +914,44 @@ fn detect_project_commands(path: &Path) -> Result<HashMap<String, String>> {
         "Project path is not a directory: {}",
         path.display()
     );
-    let mut commands = HashMap::new();
+    let mut commands = BTreeMap::new();
+    let mut add_default = |name: &str, cmd: &str| {
+        commands
+            .entry(name.to_string())
+            .or_insert_with(|| cmd.to_string());
+    };
 
     // Node.js (package.json)
     if path.join("package.json").exists() {
-        commands.insert("build".to_string(), "npm run build".to_string());
-        commands.insert("test".to_string(), "npm test".to_string());
-        commands.insert("lint".to_string(), "npm run lint".to_string());
+        add_default("build", "npm run build");
+        add_default("test", "npm test");
+        add_default("lint", "npm run lint");
     }
 
     // Rust (Cargo.toml)
     if path.join("Cargo.toml").exists() {
-        commands.insert("build".to_string(), "cargo build".to_string());
-        commands.insert("test".to_string(), "cargo test".to_string());
-        commands.insert("lint".to_string(), "cargo clippy".to_string());
+        add_default("build", "cargo build");
+        add_default("test", "cargo test");
+        add_default("lint", "cargo clippy");
     }
 
     // Python (pyproject.toml or setup.py)
     if path.join("pyproject.toml").exists() || path.join("setup.py").exists() {
-        commands.insert("test".to_string(), "pytest".to_string());
-        commands.insert("lint".to_string(), "ruff check .".to_string());
+        add_default("test", "pytest");
+        add_default("lint", "ruff check .");
     }
 
     // Go (go.mod)
     if path.join("go.mod").exists() {
-        commands.insert("build".to_string(), "go build ./...".to_string());
-        commands.insert("test".to_string(), "go test ./...".to_string());
-        commands.insert("lint".to_string(), "golangci-lint run".to_string());
+        add_default("build", "go build ./...");
+        add_default("test", "go test ./...");
+        add_default("lint", "golangci-lint run");
     }
 
-    // Makefile
+    // Makefile (fallback only when a primary language manifest did not define build/test)
     if path.join("Makefile").exists() {
-        commands.insert("build".to_string(), "make build".to_string());
-        commands.insert("test".to_string(), "make test".to_string());
+        add_default("build", "make build");
+        add_default("test", "make test");
     }
 
     Ok(commands)
@@ -958,8 +1002,49 @@ mod tests {
         WorkspaceProject {
             path: path.to_string(),
             depends_on: depends_on.iter().map(|name| (*name).to_string()).collect(),
-            commands: HashMap::new(),
+            commands: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn detect_project_commands_preserves_language_commands_over_makefile() -> Result<()> {
+        let rust_with_make = tempfile::tempdir()?;
+        fs::write(rust_with_make.path().join("Cargo.toml"), "")?;
+        fs::write(rust_with_make.path().join("Makefile"), "")?;
+        let commands = detect_project_commands(rust_with_make.path())?;
+        assert_eq!(
+            commands.get("build").map(String::as_str),
+            Some("cargo build")
+        );
+        assert_eq!(commands.get("test").map(String::as_str), Some("cargo test"));
+        assert_eq!(
+            commands.get("lint").map(String::as_str),
+            Some("cargo clippy")
+        );
+
+        let make_only = tempfile::tempdir()?;
+        fs::write(make_only.path().join("Makefile"), "")?;
+        let make_commands = detect_project_commands(make_only.path())?;
+        assert_eq!(
+            make_commands.get("build").map(String::as_str),
+            Some("make build")
+        );
+        assert_eq!(
+            make_commands.get("test").map(String::as_str),
+            Some("make test")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_levels_rejects_unknown_dependencies() {
+        let mut workspace = Workspace::default();
+        workspace
+            .projects
+            .insert("web".to_string(), project("web", &["missing"]));
+        let err =
+            dependency_levels(&workspace, &["web"]).expect_err("unknown dependency must fail");
+        assert!(err.to_string().contains("Unknown project 'missing'"));
     }
 
     #[test]
@@ -1006,11 +1091,8 @@ mod tests {
                 workspace.projects.insert(name.into(), entry);
             }
             let projects = ["bad", "child", "grandchild", "independent"];
-            let result = if parallel {
-                run_parallel(&workspace, &projects, "probe", &[]).await
-            } else {
-                run_sequential(&workspace, &projects, "probe", &[])
-            };
+            let levels = dependency_levels(&workspace, &projects).unwrap();
+            let result = run_levels(&workspace, levels, "probe", &[], parallel).await;
             assert!(result.is_err());
             assert!(directory.path().join("independent").exists());
             assert!(
@@ -1059,7 +1141,7 @@ mod tests {
         let _guard = YesFlagGuard(crate::core::privilege::get_yes_flag());
         crate::core::privilege::set_yes_flag(false);
         let directory = tempfile::tempdir().expect("temp directory");
-        let mut commands = HashMap::new();
+        let mut commands = BTreeMap::new();
         commands.insert("evil".to_string(), "touch pwned".to_string());
         let project = WorkspaceProject {
             path: directory.path().to_string_lossy().into_owned(),
@@ -1078,7 +1160,7 @@ mod tests {
         let _guard = YesFlagGuard(crate::core::privilege::get_yes_flag());
         crate::core::privilege::set_yes_flag(true);
         let directory = tempfile::tempdir().expect("temp directory");
-        let mut commands = HashMap::new();
+        let mut commands = BTreeMap::new();
         commands.insert("ok".to_string(), "exit 0".to_string());
         let project = WorkspaceProject {
             path: directory.path().to_string_lossy().into_owned(),
@@ -1231,7 +1313,7 @@ mod tests {
         assert!(!should_append_positional_args("touch a; ls"));
 
         let directory = tempfile::tempdir().expect("temp directory");
-        let mut commands = HashMap::new();
+        let mut commands = BTreeMap::new();
         commands.insert("mk".to_string(), "touch".to_string());
         let entry = WorkspaceProject {
             path: directory.path().to_string_lossy().into_owned(),
@@ -1334,5 +1416,88 @@ mod tests {
         let err = check_workspace_with(&workspace, |_| Err(anyhow::anyhow!("boom\u{1b}]0;x\u{7}")))
             .expect_err("command error must fail workspace check");
         assert!(err.to_string().contains("1 failed to check"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn workspace_levels_consent_and_manifest_detection_cover_remaining_branches() -> Result<()>
+    {
+        let _guard = YesFlagGuard(crate::core::privilege::get_yes_flag());
+        crate::core::privilege::set_yes_flag(false);
+
+        let mut workspace = Workspace::default();
+        assert!(dependency_levels(&workspace, &["unknown"]).is_err());
+
+        run_levels(
+            &workspace,
+            vec![vec!["ghost".to_string()]],
+            "build",
+            &[],
+            false,
+        )
+        .await?;
+
+        let dir = tempfile::tempdir()?;
+        let mut commands = BTreeMap::new();
+        commands.insert("custom".to_string(), "true".to_string());
+        let entry = WorkspaceProject {
+            path: dir.path().to_string_lossy().into_owned(),
+            depends_on: Vec::new(),
+            commands,
+        };
+        workspace.projects.insert("app".to_string(), entry.clone());
+
+        assert!(
+            run_levels(
+                &workspace,
+                vec![vec!["app".to_string()]],
+                "custom",
+                &[],
+                true
+            )
+            .await
+            .is_err()
+        );
+        confirm_repo_command(&entry, "missing")?;
+        {
+            use std::io::IsTerminal as _;
+            let _ = (!std::io::stdin().is_terminal() && !std::io::stderr().is_terminal())
+                .then(|| prompt_repo_command_confirm("test".into()));
+        }
+        assert!(
+            confirm_repo_command_with(&entry, "custom", true, |_| Ok(false))
+                .expect_err("declined prompt must cancel")
+                .to_string()
+                .contains("Cancelled")
+        );
+        confirm_repo_command_with(&entry, "custom", true, |_| Ok(true))?;
+
+        let node_dir = tempfile::tempdir()?;
+        fs::write(node_dir.path().join("package.json"), "{}")?;
+        assert_eq!(
+            detect_project_commands(node_dir.path())?
+                .get("build")
+                .map(String::as_str),
+            Some("npm run build")
+        );
+
+        let py_dir = tempfile::tempdir()?;
+        fs::write(py_dir.path().join("pyproject.toml"), "")?;
+        assert_eq!(
+            detect_project_commands(py_dir.path())?
+                .get("test")
+                .map(String::as_str),
+            Some("pytest")
+        );
+
+        let go_dir = tempfile::tempdir()?;
+        fs::write(go_dir.path().join("go.mod"), "module example.com/app\n")?;
+        assert_eq!(
+            detect_project_commands(go_dir.path())?
+                .get("lint")
+                .map(String::as_str),
+            Some("golangci-lint run")
+        );
+        Ok(())
     }
 }

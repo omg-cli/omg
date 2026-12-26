@@ -16,10 +16,40 @@ impl LocalCommandRunner for FleetCommands {
 }
 
 /// Show fleet status
-pub async fn status(_ctx: &CliContext) -> Result<()> {
+pub async fn status(ctx: &CliContext) -> Result<()> {
+    status_with(ctx, license::fetch_team_members()).await
+}
+
+async fn status_with(
+    ctx: &CliContext,
+    members: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    execute_cmd(fleet_status_view(&license::fetch_team_members().await?))
+    let members = members.await?;
+    if ctx.json {
+        let now = jiff::Timestamp::now().as_second();
+        let body = serde_json::to_string_pretty(&fleet_status_json(&members, now))?;
+        println!("{body}");
+        return Ok(());
+    }
+    execute_cmd(fleet_status_view(&members))
+}
+
+fn fleet_status_json(members: &[license::TeamMember], now: i64) -> serde_json::Value {
+    let total_machines = members.len();
+    let active_machines = members.iter().filter(|m| m.is_active).count();
+    let online_machines = members
+        .iter()
+        .filter(|m| online_in_last_day(&m.last_seen_at, now))
+        .count();
+    serde_json::json!({
+        "total_machines": total_machines,
+        "online_machines": online_machines,
+        "active_machines": active_machines,
+        "inactive_machines": total_machines.saturating_sub(active_machines),
+        "members": members,
+    })
 }
 
 fn fleet_status_view(members: &[license::TeamMember]) -> Cmd<()> {
@@ -144,5 +174,39 @@ mod tests {
         assert!(rows[9].starts_with("💻 host-19 "));
         assert_eq!(rows[10], "... and 2 more");
         assert!(rows.iter().all(|row| !row.chars().any(char::is_control)));
+
+        let json = fleet_status_json(&members, 86_400);
+        assert_eq!(json["total_machines"], 24);
+        assert_eq!(json["active_machines"], 12);
+        assert_eq!(json["inactive_machines"], 12);
+        assert_eq!(json["online_machines"], 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn status_and_status_with_cover_json_human_and_unlinked_paths() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(status_with(&CliContext { json: true }, async {
+            Ok(Vec::new())
+        }))
+        .expect("json fleet status");
+        rt.block_on(status_with(&CliContext { json: false }, async {
+            Ok(Vec::new())
+        }))
+        .expect("human fleet status");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || {
+                assert!(rt.block_on(status(&CliContext { json: false })).is_err());
+            },
+        );
     }
 }

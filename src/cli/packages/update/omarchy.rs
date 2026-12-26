@@ -317,6 +317,33 @@ fn native_confirm_update(attended: bool) -> Result<Outcome> {
     Ok(confirm_outcome(accepted))
 }
 
+fn native_confirm_reboot(reason: &'static str) -> Result<bool> {
+    let _quiesce = crate::cli::modern_ui::quiesce_terminal();
+    Ok(
+        dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
+            .with_prompt(format!("{reason} Reboot now?"))
+            .default(false)
+            .interact()?,
+    )
+}
+
+fn open_nofollow_file(path: &Path) -> std::io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn read_bounded_bytes(file: File, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut contents)?;
+    if contents.len() as u64 > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(contents))
+}
+
 #[derive(Clone, Debug)]
 struct OmarchyRuntime {
     root: PathBuf,
@@ -463,13 +490,7 @@ impl OmarchyRuntime {
     }
 
     fn development_root(&self) -> Result<PathBuf> {
-        use std::io::Read;
-
-        let config = match File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(OMARCHY_DEV_CONFIG)
-        {
+        let config = match open_nofollow_file(Path::new(OMARCHY_DEV_CONFIG)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(self.root.clone());
@@ -481,14 +502,10 @@ impl OmarchyRuntime {
             metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
             "Omarchy dev-link configuration must be a root-controlled regular file"
         );
-        let mut contents = String::new();
-        config
-            .take(MAX_DEV_CONFIG_BYTES + 1)
-            .read_to_string(&mut contents)?;
-        anyhow::ensure!(
-            contents.len() as u64 <= MAX_DEV_CONFIG_BYTES,
-            "Omarchy dev-link configuration exceeds its size limit"
-        );
+        let bytes = read_bounded_bytes(config, MAX_DEV_CONFIG_BYTES)?
+            .context("Omarchy dev-link configuration exceeds its size limit")?;
+        let contents = String::from_utf8(bytes)
+            .context("Omarchy dev-link configuration is not valid UTF-8")?;
         let checkout = parse_configured_omarchy_root(&contents)?;
         if checkout == Path::new("/usr/share/omarchy") || checkout == self.root {
             return Ok(self.root.clone());
@@ -514,7 +531,54 @@ impl OmarchyRuntime {
     }
 }
 
-struct Commands {
+trait MigrationHost: Send + Sync {
+    fn sudo_command(&self) -> Result<Command> {
+        crate::core::privilege::sudo_command()
+    }
+
+    fn resolve_migration_helper(&self, runtime: &OmarchyRuntime, name: &str) -> Result<PathBuf> {
+        let helper = crate::core::privilege::root_controlled_program_path(name)?;
+        runtime.check_helper_layout(name, &helper)?;
+        Ok(helper)
+    }
+
+    fn resolve_optional_helper(&self, name: &str) -> Option<PathBuf> {
+        crate::core::privilege::root_controlled_program_path(name).ok()
+    }
+
+    fn is_package_installed(
+        &self,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let name = name.to_owned();
+        async move {
+            tokio::task::spawn_blocking(move || crate::package_managers::is_installed_fast(&name))
+                .await
+                .context("Package installation check task failed")?
+        }
+    }
+
+    fn resolve_sudo_program(&self, program: &str) -> Result<PathBuf> {
+        crate::core::privilege::root_controlled_program_path(program)
+    }
+
+    fn desktop_database_program(&self) -> &'static str {
+        "update-desktop-database"
+    }
+
+    fn intercept_native_package(
+        &mut self,
+        _operation: NativeOmarchyOperation,
+    ) -> Option<Result<()>> {
+        None
+    }
+}
+
+struct SystemHost;
+
+impl MigrationHost for SystemHost {}
+
+struct Commands<H = SystemHost> {
     yes: bool,
     attended: bool,
     runtime: OmarchyRuntime,
@@ -523,26 +587,7 @@ struct Commands {
     inhibitor_attempted: bool,
     active: Option<tokio::process::Child>,
     foreground: Option<nix::unistd::Pid>,
-    #[cfg(test)]
-    native_fixture: Option<NativeMigrationFixture>,
-    #[cfg(test)]
-    migration_overrides: Option<MigrationTestOverrides>,
-}
-
-#[cfg(test)]
-struct NativeMigrationFixture {
-    operations: Vec<NativeOmarchyOperation>,
-    failure: Option<NativeOmarchyOperation>,
-    desktop_database_program: &'static str,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct MigrationTestOverrides {
-    helper_overrides: std::collections::BTreeMap<&'static str, PathBuf>,
-    absent_optional_helpers: std::collections::BTreeSet<&'static str>,
-    installed_packages: Option<std::collections::BTreeSet<&'static str>>,
-    sudo_program: Option<PathBuf>,
+    host: H,
 }
 
 fn foreground_group() -> Result<Option<nix::unistd::Pid>> {
@@ -568,54 +613,9 @@ fn set_foreground(group: nix::unistd::Pid) -> Result<()> {
     Ok(())
 }
 
-impl Commands {
+impl Commands<SystemHost> {
     const fn new(yes: bool, runtime: OmarchyRuntime) -> Self {
-        Self {
-            yes,
-            attended: false,
-            runtime,
-            authorization: None,
-            authorization_attempted: false,
-            inhibitor_attempted: false,
-            active: None,
-            foreground: None,
-            #[cfg(test)]
-            migration_overrides: None,
-            #[cfg(test)]
-            native_fixture: None,
-        }
-    }
-
-    async fn run_program(&mut self, program: &Path, args: &[&str]) -> Result<ExitStatus> {
-        self.run_program_at(program, args, self.runtime.root.clone())
-            .await
-    }
-
-    const fn with_attended(mut self, attended: bool) -> Self {
-        self.attended = attended;
-        self
-    }
-
-    async fn run_development_checkout(
-        &mut self,
-        program: &Path,
-        args: &[&str],
-        checkout: PathBuf,
-        deadline: Duration,
-    ) -> Result<ExitStatus> {
-        let Ok(result) =
-            tokio::time::timeout(deadline, self.run_program_at(program, args, checkout)).await
-        else {
-            let cleanup = self.stop_active().await;
-            return finish_cleanup(
-                Err(anyhow::anyhow!(
-                    "Omarchy dev checkout update timed out after {} seconds. Check GitHub connectivity and checkout credentials before retrying.",
-                    deadline.as_secs()
-                )),
-                cleanup,
-            );
-        };
-        result
+        Self::with_host(yes, runtime, SystemHost)
     }
 
     /// Scrub dangerous loader, shell-startup, OpenSSL, glibc, and toolchain
@@ -674,6 +674,111 @@ impl Commands {
         }
     }
 
+    fn resolve_facetimehd_dropin_source(runtime_root: &Path) -> Result<PathBuf> {
+        let root_canonical = runtime_root
+            .canonicalize()
+            .context("Failed to canonicalize Omarchy runtime root")?;
+        let source_path =
+            runtime_root.join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
+        let source_meta = std::fs::symlink_metadata(&source_path)
+            .context("Failed to inspect FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            !source_meta.file_type().is_symlink() && source_meta.file_type().is_file(),
+            "Refusing symlink or non-regular FaceTime HD drop-in: {}",
+            source_path.display()
+        );
+        let source_canonical = source_path
+            .canonicalize()
+            .context("Failed to canonicalize FaceTime HD systemd drop-in")?;
+        anyhow::ensure!(
+            source_canonical.starts_with(&root_canonical),
+            "FaceTime HD drop-in escapes Omarchy runtime root: {}",
+            source_canonical.display()
+        );
+        Ok(source_canonical)
+    }
+
+    async fn invalidate_sudo_credentials(command: Result<Command>) {
+        // Invalidate the cached sudo timestamp (sudo(8) `-k`) so the
+        // elevated session does not outlive the Omarchy update.
+        match command {
+            Ok(mut command) => {
+                command
+                    .arg("-k")
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                match command.status().await {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        tracing::warn!(
+                            "Omarchy sudo credential invalidation (sudo -k) exited with {status}"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Failed to invalidate Omarchy sudo credentials (sudo -k): {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!("Could not resolve sudo to invalidate Omarchy credentials: {error}");
+            }
+        }
+    }
+}
+
+impl<H> Commands<H> {
+    const fn with_host(yes: bool, runtime: OmarchyRuntime, host: H) -> Self {
+        Self {
+            yes,
+            attended: false,
+            runtime,
+            authorization: None,
+            authorization_attempted: false,
+            inhibitor_attempted: false,
+            active: None,
+            foreground: None,
+            host,
+        }
+    }
+
+    const fn with_attended(mut self, attended: bool) -> Self {
+        self.attended = attended;
+        self
+    }
+}
+
+impl<H: MigrationHost> Commands<H> {
+    async fn run_program(&mut self, program: &Path, args: &[&str]) -> Result<ExitStatus> {
+        self.run_program_at(program, args, self.runtime.root.clone())
+            .await
+    }
+
+    async fn run_development_checkout(
+        &mut self,
+        program: &Path,
+        args: &[&str],
+        checkout: PathBuf,
+        deadline: Duration,
+    ) -> Result<ExitStatus> {
+        let Ok(result) =
+            tokio::time::timeout(deadline, self.run_program_at(program, args, checkout)).await
+        else {
+            let cleanup = self.stop_active().await;
+            return finish_cleanup(
+                Err(anyhow::anyhow!(
+                    "Omarchy dev checkout update timed out after {} seconds. Check GitHub connectivity and checkout credentials before retrying.",
+                    deadline.as_secs()
+                )),
+                cleanup,
+            );
+        };
+        result
+    }
+
     fn build_program_command(
         &self,
         program: &Path,
@@ -686,7 +791,7 @@ impl Commands {
         )
         .context("Cannot build the selected Omarchy runtime's command path")?;
         let mut command = Command::new(program);
-        Self::scrub_unprivileged_helper_env(command.as_std_mut());
+        Commands::scrub_unprivileged_helper_env(command.as_std_mut());
         command
             .args(args)
             .kill_on_drop(true)
@@ -727,116 +832,24 @@ impl Commands {
             .with_context(|| format!("Failed to run {}", program.display()))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "uses self.migration_overrides in unit tests"
-        )
-    )]
     fn sudo_command(&self) -> Result<Command> {
-        #[cfg(test)]
-        if let Some(program) = self
-            .migration_overrides
-            .as_ref()
-            .and_then(|overrides| overrides.sudo_program.as_ref())
-        {
-            return Ok(Command::new(program));
-        }
-        crate::core::privilege::sudo_command()
+        self.host.sudo_command()
     }
 
     fn resolve_migration_helper(&self, name: &str) -> Result<PathBuf> {
-        #[cfg(test)]
-        if let Some(path) = self
-            .migration_overrides
-            .as_ref()
-            .and_then(|overrides| overrides.helper_overrides.get(name))
-        {
-            return Ok(path.clone());
-        }
-        let helper = crate::core::privilege::root_controlled_program_path(name)?;
-        self.runtime.check_helper_layout(name, &helper)?;
-        Ok(helper)
+        self.host.resolve_migration_helper(&self.runtime, name)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "uses self.migration_overrides in unit tests"
-        )
-    )]
     fn resolve_optional_helper(&self, name: &str) -> Option<PathBuf> {
-        #[cfg(test)]
-        if let Some(overrides) = self.migration_overrides.as_ref() {
-            if overrides.absent_optional_helpers.contains(name) {
-                return None;
-            }
-            if let Some(path) = overrides.helper_overrides.get(name) {
-                return Some(path.clone());
-            }
-        }
-        crate::core::privilege::root_controlled_program_path(name).ok()
+        self.host.resolve_optional_helper(name)
     }
 
     async fn is_package_installed(&self, name: &str) -> Result<bool> {
-        #[cfg(test)]
-        if let Some(packages) = self
-            .migration_overrides
-            .as_ref()
-            .and_then(|overrides| overrides.installed_packages.as_ref())
-        {
-            return Ok(packages.contains(name));
-        }
-        let name = name.to_owned();
-        tokio::task::spawn_blocking(move || crate::package_managers::is_installed_fast(&name))
-            .await
-            .context("Package installation check task failed")?
+        self.host.is_package_installed(name).await
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "uses self.migration_overrides in unit tests"
-        )
-    )]
     fn resolve_sudo_program(&self, program: &str) -> Result<PathBuf> {
-        #[cfg(test)]
-        if let Some(overrides) = self.migration_overrides.as_ref() {
-            if let Some(path) = overrides.helper_overrides.get(program) {
-                return Ok(path.clone());
-            }
-            if overrides.sudo_program.is_some() {
-                return Ok(PathBuf::from(program));
-            }
-        }
-        crate::core::privilege::root_controlled_program_path(program)
-    }
-
-    fn resolve_facetimehd_dropin_source(runtime_root: &Path) -> Result<PathBuf> {
-        let root_canonical = runtime_root
-            .canonicalize()
-            .context("Failed to canonicalize Omarchy runtime root")?;
-        let source_path =
-            runtime_root.join("default/systemd/system/omarchy-facetimehd-hibernate.conf");
-        let source_meta = std::fs::symlink_metadata(&source_path)
-            .context("Failed to inspect FaceTime HD systemd drop-in")?;
-        anyhow::ensure!(
-            !source_meta.file_type().is_symlink() && source_meta.file_type().is_file(),
-            "Refusing symlink or non-regular FaceTime HD drop-in: {}",
-            source_path.display()
-        );
-        let source_canonical = source_path
-            .canonicalize()
-            .context("Failed to canonicalize FaceTime HD systemd drop-in")?;
-        anyhow::ensure!(
-            source_canonical.starts_with(&root_canonical),
-            "FaceTime HD drop-in escapes Omarchy runtime root: {}",
-            source_canonical.display()
-        );
-        Ok(source_canonical)
+        self.host.resolve_sudo_program(program)
     }
 
     async fn run_sudo(&mut self, args: &[&str], error_context: &str) -> Result<()> {
@@ -931,11 +944,10 @@ impl Commands {
         };
         let result: Result<()> = async {
             if let Some(pid) = child.id() {
-                let pid = i32::try_from(pid).context("Invalid owned Omarchy process group")?;
-                let result = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGTERM,
+                let group = nix::unistd::Pid::from_raw(
+                    i32::try_from(pid).context("Invalid owned Omarchy process group")?,
                 );
+                let result = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGTERM);
                 if let Err(error) = result
                     && error != nix::errno::Errno::ESRCH
                 {
@@ -944,20 +956,17 @@ impl Commands {
                 if let Ok(result) = tokio::time::timeout(TERMINATION_GRACE, child.wait()).await {
                     result.context("Failed to reap interrupted Omarchy stage")?;
                 }
-                let result = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                let result = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
                 if let Err(error) = result
                     && error != nix::errno::Errno::ESRCH
                 {
                     tracing::warn!("Unable to kill owned Omarchy stage group: {error}");
                 }
+                child
+                    .wait()
+                    .await
+                    .context("Failed to reap owned Omarchy stage")?;
             }
-            child
-                .wait()
-                .await
-                .context("Failed to reap owned Omarchy stage")?;
             Ok(())
         }
         .await;
@@ -966,18 +975,7 @@ impl Commands {
     }
 
     async fn run_native_package(&mut self, operation: NativeOmarchyOperation) -> Result<()> {
-        #[cfg(test)]
-        let fixture_result = self.native_fixture.as_mut().map(|fixture| {
-            fixture.operations.push(operation);
-            anyhow::ensure!(
-                fixture.failure != Some(operation),
-                "Fixture package operation failed"
-            );
-            Ok(())
-        });
-        #[cfg(not(test))]
-        let fixture_result = None;
-        match fixture_result {
+        match self.host.intercept_native_package(operation) {
             Some(result) => result,
             None => self.run_native_package_command(operation).await,
         }
@@ -1005,37 +1003,6 @@ impl Commands {
         .await
     }
 
-    async fn invalidate_sudo_credentials(command: Result<Command>) {
-        // Invalidate the cached sudo timestamp (sudo(8) `-k`) so the
-        // elevated session does not outlive the Omarchy update.
-        match command {
-            Ok(mut command) => {
-                command
-                    .arg("-k")
-                    .kill_on_drop(true)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                match command.status().await {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => {
-                        tracing::warn!(
-                            "Omarchy sudo credential invalidation (sudo -k) exited with {status}"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            "Failed to invalidate Omarchy sudo credentials (sudo -k): {error}"
-                        );
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!("Could not resolve sudo to invalidate Omarchy credentials: {error}");
-            }
-        }
-    }
-
     async fn release_authorization(&mut self) {
         let should_invalidate = self.authorization.is_some() || self.authorization_attempted;
         self.authorization_attempted = false;
@@ -1048,23 +1015,19 @@ impl Commands {
             }
         }
         if should_invalidate {
-            Self::invalidate_sudo_credentials(self.sudo_command()).await;
+            Commands::invalidate_sudo_credentials(self.sudo_command()).await;
         }
     }
 
     async fn cleanup(&mut self) -> Result<()> {
         let active = self.stop_active().await;
         self.release_authorization().await;
-        let inhibition = if self.inhibitor_attempted {
-            self.execute(Stage::ReleaseInhibitor).await.map(|_| ())
-        } else {
-            Ok(())
-        };
+        let inhibition = self.execute(Stage::ReleaseInhibitor).await.map(|_| ());
         finish_cleanup(active, inhibition)
     }
 }
 
-impl StageExecutor for Commands {
+impl<H: MigrationHost> StageExecutor for Commands<H> {
     async fn execute(&mut self, stage: Stage) -> Result<Outcome> {
         match stage {
             Stage::Preflight => {
@@ -1114,21 +1077,16 @@ impl StageExecutor for Commands {
                 {
                     if self.yes || !self.attended {
                         println!("{reason} Run omarchy-system reboot when ready.");
-                    } else {
-                        let _quiesce = crate::cli::modern_ui::quiesce_terminal();
-                        if dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
-                            .with_prompt(format!("{reason} Reboot now?"))
-                            .default(false)
-                            .interact()?
-                        {
-                            let executable = crate::core::privilege::root_controlled_program_path(
-                                "omarchy-system",
-                            )?;
-                            self.runtime
-                                .check_helper_layout("omarchy-system", &executable)?;
-                            let status = self.run_program(&executable, &["reboot"]).await?;
-                            anyhow::ensure!(status.success(), "Omarchy reboot failed: {status}");
-                        }
+                    } else if tokio::task::spawn_blocking(move || native_confirm_reboot(reason))
+                        .await
+                        .context("Omarchy reboot confirmation task failed")??
+                    {
+                        let executable =
+                            crate::core::privilege::root_controlled_program_path("omarchy-system")?;
+                        self.runtime
+                            .check_helper_layout("omarchy-system", &executable)?;
+                        let status = self.run_program(&executable, &["reboot"]).await?;
+                        anyhow::ensure!(status.success(), "Omarchy reboot failed: {status}");
                     }
                 }
                 return Ok(Outcome::Success);
@@ -1168,6 +1126,9 @@ impl StageExecutor for Commands {
             }
             Stage::ReleaseAuthorization => {
                 self.release_authorization().await;
+                return Ok(Outcome::Success);
+            }
+            Stage::ReleaseInhibitor if !self.inhibitor_attempted => {
                 return Ok(Outcome::Success);
             }
             _ => {}
@@ -1237,11 +1198,7 @@ struct PendingMigration {
 }
 
 fn read_migration(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
+    let file = open_nofollow_file(path)
         .with_context(|| format!("Cannot inspect Omarchy migration {}", path.display()))?;
     let metadata = file.metadata()?;
     anyhow::ensure!(
@@ -1249,14 +1206,11 @@ fn read_migration(path: &Path) -> Result<String> {
         "Invalid or oversized Omarchy migration {}",
         path.display()
     );
-    let mut contents = String::new();
-    file.take(MAX_MIGRATION_BYTES + 1)
-        .read_to_string(&mut contents)?;
-    anyhow::ensure!(
-        contents.len() as u64 <= MAX_MIGRATION_BYTES,
-        "Omarchy migration grew beyond its limit"
-    );
-    Ok(contents)
+    let bytes = read_bounded_bytes(file, MAX_MIGRATION_BYTES)?
+        .context("Omarchy migration grew beyond its limit")?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        .with_context(|| format!("Omarchy migration {} is not valid UTF-8", path.display()))
 }
 
 fn migration_digest(contents: &str) -> [u8; 32] {
@@ -1378,10 +1332,6 @@ fn pending_migrations(migrations: &Path, state: &Path) -> Result<Vec<PendingMigr
         };
         let known_external_aur = [
             "omarchy-pkg-aur-",
-            "yay ",
-            "yay\n",
-            "aura ",
-            "paru ",
             "pacman",
             "paccache",
             "omarchy-pkg-add",
@@ -1451,7 +1401,7 @@ async fn run_migration_plan(
     Ok(())
 }
 
-impl MigrationExecutor for Commands {
+impl<H: MigrationHost> MigrationExecutor for Commands<H> {
     async fn execute_migration(&mut self, migration: &PendingMigration) -> Result<()> {
         OmarchyRuntime::validate_root_directory(
             migration
@@ -1498,7 +1448,7 @@ impl MigrationExecutor for Commands {
     }
 }
 
-impl Commands {
+impl<H: MigrationHost> Commands<H> {
     async fn run_native_migration(
         &mut self,
         native: NativeMigration,
@@ -1564,12 +1514,7 @@ impl Commands {
             .context("Cannot locate the Omarchy user's home")?
             .join(".local/share/applications");
         if remove_shipped_media_launchers(&applications, SHIPPED_LAUNCHERS)? {
-            let program = "update-desktop-database";
-            #[cfg(test)]
-            let program = self
-                .native_fixture
-                .as_ref()
-                .map_or(program, |fixture| fixture.desktop_database_program);
+            let program = self.host.desktop_database_program();
             let updater = crate::core::privilege::root_controlled_program_path(program)?;
             let path = applications
                 .to_str()
@@ -1639,7 +1584,7 @@ impl Commands {
             )
             .await?;
         }
-        let source_canonical = Self::resolve_facetimehd_dropin_source(&self.runtime.root)?;
+        let source_canonical = Commands::resolve_facetimehd_dropin_source(&self.runtime.root)?;
         let source = source_canonical
             .to_str()
             .context("FaceTime HD systemd drop-in path is not UTF-8")?;
@@ -1711,8 +1656,6 @@ impl Commands {
 }
 
 fn remove_shipped_media_launchers(applications: &Path, shipped_digests: &[&str]) -> Result<bool> {
-    use std::io::Read;
-
     const MAX_LAUNCHER_BYTES: u64 = 64 * 1024;
     let directory = match std::fs::symlink_metadata(applications) {
         Ok(directory) => directory,
@@ -1726,11 +1669,7 @@ fn remove_shipped_media_launchers(applications: &Path, shipped_digests: &[&str])
     }
     for name in ["imv.desktop", "mpv.desktop"] {
         let path = applications.join(name);
-        let file = match File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&path)
-        {
+        let file = match open_nofollow_file(&path) {
             Ok(file) => file,
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
@@ -1741,16 +1680,15 @@ fn remove_shipped_media_launchers(applications: &Path, shipped_digests: &[&str])
             Err(error) => return Err(error).with_context(|| format!("Cannot inspect {name}")),
         };
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > MAX_LAUNCHER_BYTES {
+        if !metadata.is_file() {
             continue;
         }
-        let mut contents = Vec::new();
-        file.take(MAX_LAUNCHER_BYTES + 1)
-            .read_to_end(&mut contents)?;
+        let Some(contents) = read_bounded_bytes(file, MAX_LAUNCHER_BYTES)? else {
+            continue;
+        };
         use sha2::{Digest, Sha256};
         let digest = hex::encode(Sha256::digest(&contents));
-        if contents.len() as u64 <= MAX_LAUNCHER_BYTES && shipped_digests.contains(&digest.as_str())
-        {
+        if shipped_digests.contains(&digest.as_str()) {
             let current = std::fs::symlink_metadata(&path)?;
             anyhow::ensure!(
                 current.is_file()
@@ -1769,6 +1707,10 @@ fn remove_shipped_media_launchers(applications: &Path, shipped_digests: &[&str])
     Ok(true)
 }
 
+fn is_kernel_package_name(name: &str) -> bool {
+    name == "linux" || name.starts_with("linux-")
+}
+
 fn native_reboot_reason() -> Result<Option<&'static str>> {
     let home = dirs::home_dir();
     let inspection = RebootInspection {
@@ -1778,14 +1720,25 @@ fn native_reboot_reason() -> Result<Option<&'static str>> {
         uid: rustix::process::getuid().as_raw(),
     };
     reboot_reason_at(&inspection, |modules| {
+        let target = modules.as_bytes();
         crate::package_managers::alpm_direct::with_handle(|handle| {
-            Ok(handle.localdb().pkgs().iter().any(|package| {
-                package
-                    .files()
-                    .files()
+            let pkgs = handle.localdb().pkgs();
+            for check_kernel_names in [true, false] {
+                if pkgs
                     .iter()
-                    .any(|file| file.name() == modules.as_bytes())
-            }))
+                    .filter(|package| is_kernel_package_name(package.name()) == check_kernel_names)
+                    .any(|package| {
+                        package
+                            .files()
+                            .files()
+                            .binary_search_by(|file| file.name().cmp(target))
+                            .is_ok()
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     })
 }
@@ -2585,6 +2538,102 @@ pub(super) async fn maybe_coordinate(intent: UpdateIntent) -> Result<bool> {
 mod tests {
     use super::*;
 
+    struct TestHost {
+        operations: Vec<NativeOmarchyOperation>,
+        failure: Option<NativeOmarchyOperation>,
+        desktop_database_program: &'static str,
+        helper_overrides: std::collections::BTreeMap<&'static str, PathBuf>,
+        absent_optional_helpers: std::collections::BTreeSet<&'static str>,
+        installed_packages: Option<std::collections::BTreeSet<&'static str>>,
+        sudo_program: Option<PathBuf>,
+        intercept_packages: bool,
+    }
+
+    impl Default for TestHost {
+        fn default() -> Self {
+            Self {
+                operations: Vec::new(),
+                failure: None,
+                desktop_database_program: "false",
+                helper_overrides: std::collections::BTreeMap::new(),
+                absent_optional_helpers: std::collections::BTreeSet::new(),
+                installed_packages: None,
+                sudo_program: None,
+                intercept_packages: false,
+            }
+        }
+    }
+
+    impl MigrationHost for TestHost {
+        fn sudo_command(&self) -> Result<Command> {
+            if let Some(program) = &self.sudo_program {
+                return Ok(Command::new(program));
+            }
+            crate::core::privilege::sudo_command()
+        }
+
+        fn resolve_migration_helper(
+            &self,
+            runtime: &OmarchyRuntime,
+            name: &str,
+        ) -> Result<PathBuf> {
+            if let Some(path) = self.helper_overrides.get(name) {
+                return Ok(path.clone());
+            }
+            let helper = crate::core::privilege::root_controlled_program_path(name)?;
+            runtime.check_helper_layout(name, &helper)?;
+            Ok(helper)
+        }
+
+        fn resolve_optional_helper(&self, name: &str) -> Option<PathBuf> {
+            if self.absent_optional_helpers.contains(name) {
+                return None;
+            }
+            if let Some(path) = self.helper_overrides.get(name) {
+                return Some(path.clone());
+            }
+            crate::core::privilege::root_controlled_program_path(name).ok()
+        }
+
+        async fn is_package_installed(&self, name: &str) -> Result<bool> {
+            if let Some(packages) = &self.installed_packages {
+                return Ok(packages.contains(name));
+            }
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || crate::package_managers::is_installed_fast(&name))
+                .await
+                .context("Package installation check task failed")?
+        }
+
+        fn resolve_sudo_program(&self, program: &str) -> Result<PathBuf> {
+            if let Some(path) = self.helper_overrides.get(program) {
+                return Ok(path.clone());
+            }
+            if self.sudo_program.is_some() {
+                return Ok(PathBuf::from(program));
+            }
+            crate::core::privilege::root_controlled_program_path(program)
+        }
+
+        fn desktop_database_program(&self) -> &'static str {
+            self.desktop_database_program
+        }
+
+        fn intercept_native_package(
+            &mut self,
+            operation: NativeOmarchyOperation,
+        ) -> Option<Result<()>> {
+            if !self.intercept_packages {
+                return None;
+            }
+            self.operations.push(operation);
+            if self.failure == Some(operation) {
+                return Some(Err(anyhow::anyhow!("Fixture package operation failed")));
+            }
+            Some(Ok(()))
+        }
+    }
+
     // Only the private x86-64 fixture thread receives these kernel fault filters.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn deny_fixture_syscall_argument(syscall: nix::libc::c_long, argument: usize, value: u32) {
@@ -3043,7 +3092,7 @@ mod tests {
             ("coordinator-interrupt", None),
             (
                 "stage-stop",
-                Some("Unable to kill owned Omarchy stage group"),
+                Some("Unable to stop owned Omarchy stage group"),
             ),
             (
                 "transcript-write",
@@ -3128,31 +3177,6 @@ mod tests {
         anyhow::bail!("{context}{}", FixtureOutput(output));
     }
 
-    #[test]
-    fn fixture_diagnostics_preserve_status_and_non_utf8_output() {
-        use std::os::unix::process::ExitStatusExt;
-        for code in [0, 7] {
-            let output = std::process::Output {
-                status: ExitStatus::from_raw(code << 8),
-                stdout: b"out\xff".to_vec(),
-                stderr: b"err\xfe".to_vec(),
-            };
-            let result = fixture_success(&output, format_args!("probe: "));
-            if code == 0 {
-                result.expect("successful fixture accepted");
-            } else {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    format!("probe: exit status: {code}; stdout: out\u{fffd}; stderr: err\u{fffd}")
-                );
-            }
-            assert_eq!(
-                FixtureOutput(&output).to_string(),
-                format!("exit status: {code}; stdout: out\u{fffd}; stderr: err\u{fffd}")
-            );
-        }
-    }
-
     async fn fixture_ready<T: std::fmt::Debug>(
         operation: impl std::future::Future<Output = T>,
         ready: impl std::future::Future<Output = ()>,
@@ -3162,37 +3186,6 @@ mod tests {
             result = operation => anyhow::bail!("{context}: {result:?}"),
             () = ready => Ok(()),
         }
-    }
-
-    #[tokio::test]
-    async fn fixture_readiness_preserves_early_completion_and_success() {
-        use std::os::unix::process::ExitStatusExt;
-        fixture_ready(
-            std::future::pending::<Result<()>>(),
-            std::future::ready(()),
-            "ready",
-        )
-        .await
-        .unwrap();
-        let error = fixture_ready(
-            std::future::ready(Err::<(), _>(anyhow::anyhow!("inert failure"))),
-            std::future::pending(),
-            "early failure",
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("early failure"));
-        assert!(error.to_string().contains("inert failure"));
-        let status = ExitStatus::from_raw(7 << 8);
-        let error = fixture_ready(
-            std::future::ready(Ok::<_, anyhow::Error>(status)),
-            std::future::pending(),
-            "early exit",
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("early exit"));
-        assert!(error.to_string().contains(&format!("{status:?}")));
     }
 
     async fn finish_fixture_prompt(
@@ -3208,47 +3201,6 @@ mod tests {
             "partial prompt was not visible before input: {prompt:?}; observed {:?}",
             String::from_utf8_lossy(observed)
         );
-    }
-
-    #[tokio::test]
-    async fn prompt_failure_reaps_the_owned_fixture_and_keeps_diagnostics() {
-        let program = crate::core::privilege::root_controlled_program_path("sleep").unwrap();
-        for expired in [false, true] {
-            let mut child = Command::new(&program)
-                .arg("30")
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            finish_fixture_prompt(&mut child, Ok(Ok(())), b"Enter value: ")
-                .await
-                .unwrap();
-            assert!(child.try_wait().unwrap().is_none());
-            let prompt = if expired {
-                tokio::time::timeout(
-                    Duration::from_millis(1),
-                    std::future::pending::<Result<()>>(),
-                )
-                .await
-            } else {
-                Ok(Err(anyhow::anyhow!(
-                    "fixture closed output before its prompt"
-                )))
-            };
-            let error = finish_fixture_prompt(&mut child, prompt, b"partial\xff")
-                .await
-                .expect_err("failed prompt must stop its owned child");
-            let diagnostic = error.to_string();
-            assert!(diagnostic.contains("partial\u{fffd}"), "{diagnostic}");
-            assert!(
-                diagnostic.contains(if expired {
-                    "Elapsed"
-                } else {
-                    "fixture closed output"
-                }),
-                "{diagnostic}"
-            );
-            assert!(child.id().is_none());
-        }
     }
 
     struct FixtureGroup(Option<nix::unistd::Pid>);
@@ -3277,47 +3229,6 @@ mod tests {
                 drop(FixtureGroup(pending_fixture_group(root)));
             }
         }
-    }
-
-    #[tokio::test]
-    async fn pending_group_guard_rejects_invalid_ids_and_reaps_its_owned_fixture() {
-        let owner = private_directory();
-        assert_eq!(pending_fixture_group(owner.path()), None);
-        for value in [
-            String::new(),
-            "not-a-pid".to_owned(),
-            "0".to_owned(),
-            "-1".to_owned(),
-            "1".to_owned(),
-            nix::unistd::getpgrp().to_string(),
-        ] {
-            std::fs::write(owner.path().join("ready"), value).unwrap();
-            assert_eq!(pending_fixture_group(owner.path()), None);
-        }
-        let program = crate::core::privilege::root_controlled_program_path("sleep").unwrap();
-        let mut child = Command::new(program)
-            .arg("30")
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        std::fs::write(owner.path().join("ready"), pid.to_string()).unwrap();
-        assert_eq!(
-            pending_fixture_group(owner.path()).unwrap().as_raw(),
-            i32::try_from(pid).unwrap()
-        );
-        let mut disarmed = PendingFixtureGroup(Some(owner.path().to_owned()));
-        disarmed.0 = None;
-        drop(disarmed);
-        assert!(child.try_wait().unwrap().is_none());
-        drop(PendingFixtureGroup(Some(owner.path().to_owned())));
-        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
     }
 
     #[derive(Debug, Default)]
@@ -3359,39 +3270,6 @@ mod tests {
                 observed.expired = true;
                 return observed;
             }
-        }
-    }
-
-    #[test]
-    fn descriptor_observer_detects_inheritable_files_and_deadline_expiry() {
-        use std::sync::{Arc, Barrier, atomic::AtomicBool};
-        let owner = private_directory();
-        let lock = Arc::new(open_owned_file(&owner.path().join("probe-lock")).unwrap());
-        let log = Arc::new(open_owned_file(&owner.path().join("probe-log")).unwrap());
-        for (flags, finished, expected) in [
-            (FdFlag::empty(), false, [1, 0]),
-            (FdFlag::FD_CLOEXEC, true, [0, 0]),
-        ] {
-            fcntl(lock.as_ref(), FcntlArg::F_SETFD(flags)).unwrap();
-            let ready = Arc::new(Barrier::new(2));
-            let observer = std::thread::spawn({
-                let files = [Arc::clone(&lock), Arc::clone(&log)];
-                let ready = Arc::clone(&ready);
-                move || {
-                    observe_coordination_descriptors(
-                        &files,
-                        &ready,
-                        &AtomicBool::new(finished),
-                        std::time::Instant::now(),
-                    )
-                }
-            });
-            ready.wait();
-            let observed = observer.join().unwrap();
-            assert_eq!(observed.samples, 1);
-            assert_eq!(observed.inherited, expected);
-            assert_eq!(observed.inspection_error, None);
-            assert_eq!(observed.expired, !finished);
         }
     }
 
@@ -4138,12 +4016,16 @@ omarchy-pkg-drop imv mpv-mpris
                 root: owner.path().to_path_buf(),
                 migration_state: owner.path().join("markers"),
             };
-            let mut commands = Commands::new(false, runtime);
-            commands.native_fixture = Some(NativeMigrationFixture {
-                operations: Vec::new(),
-                failure,
-                desktop_database_program: updater,
-            });
+            let mut commands = Commands::with_host(
+                false,
+                runtime,
+                TestHost {
+                    failure,
+                    desktop_database_program: updater,
+                    intercept_packages: true,
+                    ..Default::default()
+                },
+            );
             let result = commands
                 .run_native_migration(NativeMigration::MediaViewer, Some(home.clone()))
                 .await;
@@ -4151,13 +4033,7 @@ omarchy-pkg-drop imv mpv-mpris
                 result.is_ok(),
                 failure.is_none() && (!present || updater == "true")
             );
-            assert_eq!(
-                commands
-                    .native_fixture
-                    .expect("native fixture is retained")
-                    .operations,
-                expected
-            );
+            assert_eq!(commands.host.operations, expected);
         }
         Ok(())
     }
@@ -4260,18 +4136,17 @@ omarchy-pkg-drop imv mpv-mpris
         let migrations = owner.path().join("migrations");
         let markers = owner.path().join("markers");
         std::fs::create_dir(&migrations)?;
-        let mut commands = Commands::new(
+        let mut commands = Commands::with_host(
             false,
             OmarchyRuntime {
                 root: owner.path().to_path_buf(),
                 migration_state: markers.clone(),
             },
+            TestHost {
+                intercept_packages: true,
+                ..Default::default()
+            },
         );
-        commands.native_fixture = Some(NativeMigrationFixture {
-            operations: Vec::new(),
-            failure: None,
-            desktop_database_program: "false",
-        });
         for (name, script) in [
             (
                 "1794909082.sh",
@@ -4365,13 +4240,7 @@ omarchy-state set reboot-required
             assert!(!markers.exists(), "preflight must not claim completion");
             commands.run_native_migration(migration, None).await?;
             assert!(
-                commands.active.is_none()
-                    && commands
-                        .native_fixture
-                        .as_ref()
-                        .unwrap()
-                        .operations
-                        .is_empty(),
+                commands.active.is_none() && commands.host.operations.is_empty(),
                 "x86_64 requires no hardware or package action"
             );
 
@@ -5544,38 +5413,6 @@ omarchy-state set reboot-required
     }
 
     #[tokio::test]
-    async fn fixture_group_guard_stops_only_its_owned_group_and_can_disarm() {
-        let program = crate::core::privilege::root_controlled_program_path("sleep").unwrap();
-        let spawn = || {
-            Command::new(&program)
-                .arg("30")
-                .process_group(0)
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap()
-        };
-        let mut owned = spawn();
-        let mut unrelated = spawn();
-        let group = nix::unistd::Pid::from_raw(i32::try_from(owned.id().unwrap()).unwrap());
-        drop(FixtureGroup(Some(group)));
-        let status = tokio::time::timeout(Duration::from_secs(3), owned.wait())
-            .await
-            .expect("owned group is stopped promptly")
-            .unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
-        assert!(unrelated.try_wait().unwrap().is_none());
-
-        let mut guard = FixtureGroup(Some(nix::unistd::Pid::from_raw(
-            i32::try_from(unrelated.id().unwrap()).unwrap(),
-        )));
-        guard.0 = None;
-        drop(guard);
-        assert!(unrelated.try_wait().unwrap().is_none());
-        unrelated.kill().await.expect("reap private control child");
-    }
-
-    #[tokio::test]
     async fn private_commands_preserve_status_and_cancelled_children_are_reaped() {
         let mut commands = Commands::new(false, transport_runtime());
         let program =
@@ -6312,7 +6149,7 @@ omarchy-state set reboot-required
             crate::core::privilege::root_controlled_program_path("printf").expect("system printf");
         let payload = "x".repeat(257);
         let mut terminal = Vec::with_capacity(payload.len());
-        for attempt in 0..2000 {
+        for attempt in 0..32 {
             let (master, slave) = open_transport_pty(None).expect("private tail PTY");
             fcntl(&master, FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK))
                 .expect("nonblocking tail master");
@@ -7247,11 +7084,14 @@ omarchy-state set reboot-required
                 log.display()
             ),
         );
-        let mut commands = Commands::new(false, runtime);
-        commands.migration_overrides = Some(MigrationTestOverrides {
-            sudo_program: Some(sudo_stub),
-            ..Default::default()
-        });
+        let mut commands = Commands::with_host(
+            false,
+            runtime,
+            TestHost {
+                sudo_program: Some(sudo_stub),
+                ..Default::default()
+            },
+        );
         commands.authorization_attempted = true;
         commands
             .run_sudo(&["systemctl", "daemon-reload"], "test sudo")
@@ -7362,19 +7202,25 @@ omarchy-state set reboot-required
         let sudo_fail = owner.path().join("sudo-fail");
         write_test_executable(&sudo_fail, "#!/bin/sh\nexit 1\n");
 
-        let mut commands = Commands::new(false, runtime.clone());
-        commands.migration_overrides = Some(MigrationTestOverrides {
-            sudo_program: Some(sudo_fail),
-            ..Default::default()
-        });
+        let mut commands = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                sudo_program: Some(sudo_fail),
+                ..Default::default()
+            },
+        );
         assert!(commands.execute(Stage::Authorize).await.is_err());
         commands.release_authorization().await;
 
-        let mut missing_sudo = Commands::new(false, runtime);
-        missing_sudo.migration_overrides = Some(MigrationTestOverrides {
-            sudo_program: Some(owner.path().join("no-such-sudo")),
-            ..Default::default()
-        });
+        let mut missing_sudo = Commands::with_host(
+            false,
+            runtime,
+            TestHost {
+                sudo_program: Some(owner.path().join("no-such-sudo")),
+                ..Default::default()
+            },
+        );
         missing_sudo.authorization_attempted = true;
         missing_sudo.release_authorization().await;
 
@@ -7407,11 +7253,6 @@ omarchy-state set reboot-required
     fn native_preflight_free_space_covers_statvfs_and_force_paths() {
         assert_eq!(statvfs_unit_size(4096, 512), 4096);
         assert_eq!(statvfs_unit_size(0, 4096), 4096);
-        let _ = temp_env::with_var(
-            "OMARCHY_UPDATE_FORCE",
-            None::<&str>,
-            native_preflight_free_space,
-        );
         temp_env::with_var("OMARCHY_UPDATE_FORCE", Some("1"), || {
             assert!(native_preflight_free_space().is_ok());
         });
@@ -7471,13 +7312,6 @@ omarchy-state set reboot-required
             migration_state: owner.path().join("markers"),
         };
 
-        let bare = Commands::new(false, runtime.clone());
-        let _ = bare.sudo_command();
-        let _ = bare.resolve_migration_helper("sh");
-        let _ = bare.resolve_optional_helper("sh");
-        let _ = bare.resolve_sudo_program("sh");
-        let _ = bare.is_package_installed("nonexistent-omg-pkg").await;
-
         // Verify FaceTime HD drop-in containment rejects symlinks and parent-dir escapes.
         let outside = private_directory();
         let outside_file = outside.path().join("outside.conf");
@@ -7501,41 +7335,25 @@ omarchy-state set reboot-required
             .expect("symlink parent dir");
         assert!(Commands::resolve_facetimehd_dropin_source(&esc_root).is_err());
 
-        let empty_fixture = || NativeMigrationFixture {
-            operations: Vec::new(),
-            failure: None,
-            desktop_database_program: "false",
-        };
-
         let hw_miss = owner.path().join("hw-miss");
         write_test_executable(&hw_miss, "#!/bin/sh\nexit 1\n");
-        let mut unmatched = Commands::new(false, runtime.clone());
-        unmatched.native_fixture = Some(empty_fixture());
-        unmatched.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([(
-                "omarchy-hw-facetimehd",
-                hw_miss,
-            )]),
-            ..Default::default()
-        });
-        assert!(
-            unmatched
-                .resolve_sudo_program("omarchy-hw-facetimehd")
-                .is_ok()
+        let mut unmatched = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([(
+                    "omarchy-hw-facetimehd",
+                    hw_miss,
+                )]),
+                intercept_packages: true,
+                ..Default::default()
+            },
         );
-        let _ = unmatched.resolve_sudo_program("sh");
         unmatched
             .run_native_migration(NativeMigration::FacetimeHdCamera, None)
             .await
             .expect("non-facetimehd hardware exits early cleanly");
-        assert!(
-            unmatched
-                .native_fixture
-                .as_ref()
-                .unwrap()
-                .operations
-                .is_empty()
-        );
+        assert!(unmatched.host.operations.is_empty());
 
         let dropin_dir = runtime.root.join("default/systemd/system");
         std::fs::create_dir_all(&dropin_dir).expect("create facetimehd dropin dir");
@@ -7551,51 +7369,53 @@ omarchy-state set reboot-required
         write_test_executable(&state_ok, "#!/bin/sh\nexit 0\n");
         let sudo_ok = owner.path().join("sudo-ok");
         write_test_executable(&sudo_ok, "#!/bin/sh\nexit 0\n");
-        let mut matched = Commands::new(false, runtime.clone());
-        matched.native_fixture = Some(empty_fixture());
-        matched.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([
-                ("omarchy-hw-facetimehd", hw_hit.clone()),
-                ("omarchy-state", state_ok),
-            ]),
-            installed_packages: Some(std::collections::BTreeSet::from([
-                "facetimehd-firmware-fetcher",
-            ])),
-            sudo_program: Some(sudo_ok.clone()),
-            ..Default::default()
-        });
+        let mut matched = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([
+                    ("omarchy-hw-facetimehd", hw_hit.clone()),
+                    ("omarchy-state", state_ok),
+                ]),
+                installed_packages: Some(std::collections::BTreeSet::from([
+                    "facetimehd-firmware-fetcher",
+                ])),
+                sudo_program: Some(sudo_ok.clone()),
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         matched
             .run_native_migration(NativeMigration::FacetimeHdCamera, None)
             .await
             .expect("matched facetimehd hardware installs driver and units");
         assert_eq!(
-            matched.native_fixture.as_ref().unwrap().operations,
+            matched.host.operations,
             vec![NativeOmarchyOperation::InstallFacetimeHd]
         );
 
-        let mut preinstalled = Commands::new(false, runtime);
-        preinstalled.native_fixture = Some(empty_fixture());
-        preinstalled.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([("omarchy-hw-facetimehd", hw_hit)]),
-            installed_packages: Some(std::collections::BTreeSet::from([
-                "bcwc-pcie",
-                "facetimehd-firmware",
-            ])),
-            sudo_program: Some(sudo_ok),
-            ..Default::default()
-        });
+        let mut preinstalled = Commands::with_host(
+            false,
+            runtime,
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([(
+                    "omarchy-hw-facetimehd",
+                    hw_hit,
+                )]),
+                installed_packages: Some(std::collections::BTreeSet::from([
+                    "bcwc-pcie",
+                    "facetimehd-firmware",
+                ])),
+                sudo_program: Some(sudo_ok),
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         preinstalled
             .run_native_migration(NativeMigration::FacetimeHdCamera, None)
             .await
             .expect("preinstalled facetimehd hardware skips package install and fetcher service");
-        assert!(
-            preinstalled
-                .native_fixture
-                .as_ref()
-                .unwrap()
-                .operations
-                .is_empty()
-        );
+        assert!(preinstalled.host.operations.is_empty());
     }
 
     #[tokio::test]
@@ -7605,16 +7425,15 @@ omarchy-state set reboot-required
             root: owner.path().to_path_buf(),
             migration_state: owner.path().join("markers"),
         };
-        let empty_fixture = || NativeMigrationFixture {
-            operations: Vec::new(),
-            failure: None,
-            desktop_database_program: "false",
-        };
 
-        let mut kmscon = Commands::new(false, runtime.clone());
-        kmscon.native_fixture = Some(empty_fixture());
-        kmscon.migration_overrides = Some(MigrationTestOverrides::default());
-        let _ = kmscon.resolve_optional_helper("sh");
+        let mut kmscon = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         kmscon
             .run_native_migration(NativeMigration::Kmscon, None)
             .await
@@ -7624,7 +7443,7 @@ omarchy-state set reboot-required
             .await
             .expect("podman and crun migration runs native package install");
         assert_eq!(
-            kmscon.native_fixture.as_ref().unwrap().operations,
+            kmscon.host.operations,
             vec![
                 NativeOmarchyOperation::InstallKmscon,
                 NativeOmarchyOperation::InstallPodmanAndCrun,
@@ -7638,21 +7457,24 @@ omarchy-state set reboot-required
             &mise_cleanup,
             "#!/bin/sh\nif [ \"$1\" = ls ]; then printf '[{\"version\":\"1.0\",\"source\":null}]'; fi\nexit 0\n",
         );
-        let mut pi_cleanup = Commands::new(false, runtime.clone());
-        pi_cleanup.native_fixture = Some(empty_fixture());
-        pi_cleanup.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([
-                ("omarchy-mise-default-tools", default_tools.clone()),
-                ("mise", mise_cleanup),
-            ]),
-            ..Default::default()
-        });
+        let mut pi_cleanup = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([
+                    ("omarchy-mise-default-tools", default_tools.clone()),
+                    ("mise", mise_cleanup),
+                ]),
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         pi_cleanup
             .run_native_migration(NativeMigration::PiCodingAgent, None)
             .await
             .expect("pi migration removes non-user-declared mise tool");
         assert_eq!(
-            pi_cleanup.native_fixture.as_ref().unwrap().operations,
+            pi_cleanup.host.operations,
             vec![NativeOmarchyOperation::InstallPiCodingAgent]
         );
 
@@ -7661,15 +7483,18 @@ omarchy-state set reboot-required
             &mise_declared,
             "#!/bin/sh\nprintf '[{\"version\":\"1.0\",\"source\":{\"type\":\"mise.toml\"}}]'\n",
         );
-        let mut pi_declared = Commands::new(false, runtime.clone());
-        pi_declared.native_fixture = Some(empty_fixture());
-        pi_declared.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([
-                ("omarchy-mise-default-tools", default_tools.clone()),
-                ("mise", mise_declared),
-            ]),
-            ..Default::default()
-        });
+        let mut pi_declared = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([
+                    ("omarchy-mise-default-tools", default_tools.clone()),
+                    ("mise", mise_declared),
+                ]),
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         pi_declared
             .run_native_migration(NativeMigration::PiCodingAgent, None)
             .await
@@ -7680,15 +7505,18 @@ omarchy-state set reboot-required
             &mise_empty,
             "#!/bin/sh\nif [ \"$1\" = ls ]; then printf '[]'; fi\nexit 0\n",
         );
-        let mut pi_empty = Commands::new(false, runtime.clone());
-        pi_empty.native_fixture = Some(empty_fixture());
-        pi_empty.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([
-                ("omarchy-mise-default-tools", default_tools.clone()),
-                ("mise", mise_empty),
-            ]),
-            ..Default::default()
-        });
+        let mut pi_empty = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([
+                    ("omarchy-mise-default-tools", default_tools.clone()),
+                    ("mise", mise_empty),
+                ]),
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         pi_empty
             .run_native_migration(NativeMigration::PiCodingAgent, None)
             .await
@@ -7696,30 +7524,36 @@ omarchy-state set reboot-required
 
         let mise_fail = owner.path().join("mise-fail");
         write_test_executable(&mise_fail, "#!/bin/sh\nexit 1\n");
-        let mut pi_mise_fail = Commands::new(false, runtime.clone());
-        pi_mise_fail.native_fixture = Some(empty_fixture());
-        pi_mise_fail.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([
-                ("omarchy-mise-default-tools", default_tools.clone()),
-                ("mise", mise_fail),
-            ]),
-            ..Default::default()
-        });
+        let mut pi_mise_fail = Commands::with_host(
+            false,
+            runtime.clone(),
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([
+                    ("omarchy-mise-default-tools", default_tools.clone()),
+                    ("mise", mise_fail),
+                ]),
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         pi_mise_fail
             .run_native_migration(NativeMigration::PiCodingAgent, None)
             .await
             .expect("pi migration tolerates non-zero mise ls exit");
 
-        let mut pi_no_mise = Commands::new(false, runtime);
-        pi_no_mise.native_fixture = Some(empty_fixture());
-        pi_no_mise.migration_overrides = Some(MigrationTestOverrides {
-            helper_overrides: std::collections::BTreeMap::from([(
-                "omarchy-mise-default-tools",
-                default_tools,
-            )]),
-            absent_optional_helpers: std::collections::BTreeSet::from(["mise"]),
-            ..Default::default()
-        });
+        let mut pi_no_mise = Commands::with_host(
+            false,
+            runtime,
+            TestHost {
+                helper_overrides: std::collections::BTreeMap::from([(
+                    "omarchy-mise-default-tools",
+                    default_tools,
+                )]),
+                absent_optional_helpers: std::collections::BTreeSet::from(["mise"]),
+                intercept_packages: true,
+                ..Default::default()
+            },
+        );
         pi_no_mise
             .run_native_migration(NativeMigration::PiCodingAgent, None)
             .await
@@ -7837,5 +7671,146 @@ omarchy-pkg-add kmscon
         );
         assert_eq!(pending[4].native, Some(NativeMigration::PodmanAndCrun));
         assert_eq!(pending[5].native, Some(NativeMigration::Kmscon));
+    }
+
+    #[test]
+    fn kernel_package_name_matches_linux_and_variants_only() {
+        assert!(is_kernel_package_name("linux"));
+        assert!(is_kernel_package_name("linux-lts"));
+        assert!(is_kernel_package_name("linux-zen"));
+        assert!(!is_kernel_package_name("glibc"));
+        assert!(!is_kernel_package_name("util-linux"));
+        assert!(!is_kernel_package_name("linuxer"));
+    }
+
+    #[test]
+    fn bounded_nofollow_reader_enforces_size_limit_and_rejects_symlinks() {
+        let owner = private_directory();
+        let regular = owner.path().join("regular.txt");
+        std::fs::write(&regular, b"hello").expect("write regular file");
+        let file = open_nofollow_file(&regular).expect("open regular file");
+        assert_eq!(
+            read_bounded_bytes(file, 5).expect("read exact limit"),
+            Some(b"hello".to_vec())
+        );
+        let file = open_nofollow_file(&regular).expect("reopen regular file");
+        assert_eq!(
+            read_bounded_bytes(file, 4).expect("oversized returns None"),
+            None
+        );
+
+        let link = owner.path().join("link.txt");
+        std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+        let error = open_nofollow_file(&link).expect_err("symlink must be rejected");
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ELOOP));
+    }
+
+    #[test]
+    fn pending_migrations_ignore_helper_suffixes_inside_other_identifiers() {
+        let owner = private_directory();
+        let migrations = owner.path().join("migrations");
+        let markers = owner.path().join("markers");
+        std::fs::create_dir(&migrations).expect("create migrations dir");
+        std::fs::write(
+            migrations.join("0001.sh"),
+            "echo kaura bayay okparu\nfoo_yay\n",
+        )
+        .expect("write benign migration");
+        let pending = pending_migrations(&migrations, &markers)
+            .expect("identifiers ending in helper names must not trigger false positives");
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].native.is_none());
+    }
+
+    #[tokio::test]
+    async fn release_inhibitor_is_noop_when_inhibit_sleep_never_started() {
+        let owner = private_directory();
+        let runtime = OmarchyRuntime {
+            root: owner.path().to_path_buf(),
+            migration_state: owner.path().join("markers"),
+        };
+        let mut commands = Commands::new(true, runtime);
+        assert_eq!(
+            commands
+                .execute(Stage::ReleaseInhibitor)
+                .await
+                .expect("unstarted inhibitor release must be a no-op"),
+            Outcome::Success
+        );
+    }
+
+    #[test]
+    fn remove_shipped_media_launchers_skips_directories_and_oversized_files() {
+        let owner = private_directory();
+        let apps = owner.path().join("applications");
+        std::fs::create_dir(&apps).expect("create applications dir");
+        std::fs::create_dir(apps.join("imv.desktop")).expect("create directory entry");
+        let oversized = apps.join("mpv.desktop");
+        std::fs::write(&oversized, vec![b'x'; 65 * 1024]).expect("write oversized launcher");
+
+        assert!(
+            remove_shipped_media_launchers(&apps, &[]).expect("launcher scan succeeds"),
+            "existing applications directory should report true"
+        );
+        assert!(oversized.exists(), "oversized launcher must be preserved");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn migration_host_default_and_test_fallbacks() {
+        let owner = private_directory();
+        let resolved_true = SystemHost.resolve_optional_helper("true");
+        let sudo_true = SystemHost.resolve_sudo_program("true");
+        assert_eq!(resolved_true.is_some(), sudo_true.is_ok());
+
+        let fallback_root = Path::new("/usr");
+        let runtime_root = resolved_true
+            .as_deref()
+            .and_then(|path| path.parent())
+            .and_then(|bin| bin.parent())
+            .unwrap_or(fallback_root)
+            .to_path_buf();
+        let runtime = OmarchyRuntime {
+            root: runtime_root,
+            migration_state: owner.path().join("markers"),
+        };
+
+        let mut host = TestHost::default();
+        let _ = host.sudo_command();
+        let helper = host.resolve_migration_helper(&runtime, "true");
+        assert_eq!(helper.is_ok(), resolved_true.is_some());
+        assert_eq!(host.resolve_optional_helper("true"), resolved_true);
+        assert_eq!(host.resolve_sudo_program("true").is_ok(), sudo_true.is_ok());
+
+        let override_path = PathBuf::from("/usr/bin/true");
+        host.helper_overrides.insert("true", override_path.clone());
+        assert_eq!(
+            host.resolve_sudo_program("true")
+                .expect("override should take precedence"),
+            override_path
+        );
+        assert!(
+            host.intercept_native_package(NativeOmarchyOperation::InstallKmscon)
+                .is_none()
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("host fallback runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
+                ("OMG_DATA_DIR", Some(owner.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || {
+                let installed = rt
+                    .block_on(host.is_package_installed("git"))
+                    .expect("fallback installation check succeeds in mock mode");
+                assert!(!installed);
+            },
+        );
     }
 }

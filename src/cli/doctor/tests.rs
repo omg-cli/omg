@@ -49,8 +49,9 @@ fn native_capability_probe_recognizes_an_empty_capability_attribute() {
 #[test]
 fn doctor_network_targets_match_selected_backend() {
     let (mac_endpoints, mac_dns) = network_targets(Distro::MacOS);
+    let mac_pairs: Vec<_> = mac_endpoints.iter().map(|e| (e.name, e.url)).collect();
     assert_eq!(
-        mac_endpoints,
+        mac_pairs,
         [
             (
                 "Homebrew formula API",
@@ -63,6 +64,24 @@ fn doctor_network_targets_match_selected_backend() {
             ("GitHub", "https://github.com"),
         ]
     );
+    #[cfg(any(feature = "macos", target_os = "macos"))]
+    {
+        use crate::package_managers::homebrew::HomebrewIndexKind;
+        assert_eq!(
+            mac_endpoints[0].probe,
+            MirrorProbeKind::HomebrewIndex(HomebrewIndexKind::Formula)
+        );
+        assert_eq!(
+            mac_endpoints[1].probe,
+            MirrorProbeKind::HomebrewIndex(HomebrewIndexKind::Cask)
+        );
+    }
+    #[cfg(not(any(feature = "macos", target_os = "macos")))]
+    {
+        assert_eq!(mac_endpoints[0].probe, MirrorProbeKind::Reachability);
+        assert_eq!(mac_endpoints[1].probe, MirrorProbeKind::Reachability);
+    }
+    assert_eq!(mac_endpoints[2].probe, MirrorProbeKind::Reachability);
     assert_eq!(mac_dns, ["formulae.brew.sh", "github.com"]);
     assert_eq!(network_targets(Distro::Arch).0, ARCH_MIRROR_ENDPOINTS);
     assert_eq!(network_targets(Distro::Fedora).0, GENERIC_MIRROR_ENDPOINTS);
@@ -335,7 +354,7 @@ async fn mirror_check_counts_transport_errors_with_local_http() {
             &client,
             "local malformed mirror",
             &url,
-            false,
+            MirrorProbeKind::Reachability,
             Duration::from_secs(2)
         )
         .await,
@@ -364,7 +383,14 @@ async fn mirror_check_counts_status_failures_without_rejecting_success() {
     ] {
         let (url, server) = serve_probe_response(wire, Duration::ZERO).await;
         assert_eq!(
-            check_mirror(&client, "local mirror", &url, false, Duration::from_secs(2)).await,
+            check_mirror(
+                &client,
+                "local mirror",
+                &url,
+                MirrorProbeKind::Reachability,
+                Duration::from_secs(2)
+            )
+            .await,
             issues
         );
         finish_probe_server(server).await;
@@ -413,7 +439,13 @@ async fn mirror_check_counts_outer_deadline_after_request_delivery() {
         std::thread::sleep(Duration::from_millis(50));
         let _ = ready.send(());
     });
-    let check = check_mirror(&client, "local stalled mirror", &url, false, deadline);
+    let check = check_mirror(
+        &client,
+        "local stalled mirror",
+        &url,
+        MirrorProbeKind::Reachability,
+        deadline,
+    );
     tokio::pin!(check);
     tokio::select! {
         arrived = delivery => { arrived.expect("complete mirror request delivered"); }
@@ -621,8 +653,6 @@ async fn failed_connectivity_probes_preserve_each_endpoint_status() {
 
 #[tokio::test]
 async fn basic_connectivity_retries_once_after_transient_outage() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -1036,13 +1066,26 @@ fn supported_distros_are_healthy_and_unknown_is_an_issue() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_distro_vocabulary_matches_mock_backend() {
-    assert_eq!(parse_test_distro("arch"), Distro::Arch);
-    assert_eq!(parse_test_distro("debian"), Distro::Debian);
-    assert_eq!(parse_test_distro("ubuntu"), Distro::Ubuntu);
-    assert_eq!(parse_test_distro("rhel"), Distro::Fedora);
-    assert_eq!(parse_test_distro("darwin"), Distro::MacOS);
-    assert_eq!(parse_test_distro("nonsense"), Distro::Unknown);
+    for (value, expected) in [
+        ("arch", Distro::Arch),
+        ("debian", Distro::Debian),
+        ("ubuntu", Distro::Ubuntu),
+        ("rhel", Distro::Fedora),
+        ("darwin", Distro::MacOS),
+        ("nonsense", Distro::Unknown),
+    ] {
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some(value)),
+            ],
+            || {
+                assert_eq!(detect_distro(), expected, "OMG_TEST_DISTRO={value}");
+            },
+        );
+    }
 }
 
 // W3-A-03: exit contract — 0 issues is Ok (exit 0); any issue count is
@@ -1122,6 +1165,37 @@ fn path_rejects_a_directory_named_omg_and_keeps_searching() {
         status(),
         PathStatus::Current,
         "a runnable omg later on PATH must still be found"
+    );
+
+    let missing_dir = fixture.path().join("does-not-exist");
+    let joined = std::env::join_paths([&missing_dir, &decoy, &real]).expect("join PATH");
+    assert_eq!(
+        path_status(
+            &joined,
+            fixture.path(),
+            &fixture.path().join("missing-current-exe"),
+        ),
+        PathStatus::Unverifiable,
+        "a missing current executable must report Unverifiable after skipping missing/dir entries"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn path_status_skips_fifo_named_omg() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    nix::unistd::mkfifo(
+        &dir.path().join("omg"),
+        nix::sys::stat::Mode::from_bits_truncate(0o755),
+    )
+    .expect("fifo named omg");
+    assert_eq!(
+        path_status(
+            dir.path().as_os_str(),
+            dir.path(),
+            std::path::Path::new("/nonexistent/omg"),
+        ),
+        PathStatus::Missing
     );
 }
 

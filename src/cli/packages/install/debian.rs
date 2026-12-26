@@ -155,28 +155,6 @@ fn resolve_apt_review_inventory(
     }
 }
 
-async fn review_apt_inventory(
-    policy: &crate::core::security::SecurityPolicy,
-    vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
-    install_targets: &[String],
-    inventory: &[crate::package_managers::types::SecurityPackage],
-    gaps: &[String],
-) -> Result<()> {
-    if policy.advisory_requirement
-        == crate::core::security::policy::AdvisoryRequirement::FreshSnapshot
-    {
-        return Err(crate::core::security::PolicyError::PreparedAdmissionRequired.into());
-    }
-    let context = serde_json::to_string(&("apt-install", install_targets))?;
-    let _review = crate::core::security::package_review::review_async(
-        inventory,
-        &context,
-        gaps,
-        vulnerability_scanner,
-    )
-    .await?;
-    Ok(())
-}
 pub async fn install(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     let pm = get_package_manager()?;
@@ -287,7 +265,8 @@ pub async fn install(packages: &[String]) -> Result<()> {
         })
         .await
         .context("APT source lookup failed")??;
-        review_apt_inventory(
+        super::review_install_inventory(
+            "apt-install",
             &policy,
             &vulnerability_scanner,
             &repo_targets,
@@ -297,19 +276,8 @@ pub async fn install(packages: &[String]) -> Result<()> {
         .await?;
     }
 
-    modern_ui::print_phase_header(
-        "📦",
-        "Install",
-        &format!(
-            "{} {}",
-            packages.len(),
-            if packages.len() == 1 {
-                "package"
-            } else {
-                "packages"
-            }
-        ),
-    );
+    let pkg_count = crate::cli::packages::common::pluralize_packages(packages.len());
+    modern_ui::print_phase_header("📦", "Install", &pkg_count);
 
     pm.install(&install_targets).await?;
 
@@ -317,18 +285,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
         .iter()
         .map(|package| crate::core::security::artifact::display_target(package).to_owned())
         .collect::<Vec<_>>();
-    modern_ui::print_success_with_packages(
-        &format!(
-            "Installed {} {}",
-            packages.len(),
-            if packages.len() == 1 {
-                "package"
-            } else {
-                "packages"
-            }
-        ),
-        &labels,
-    );
+    modern_ui::print_success_with_packages(&format!("Installed {pkg_count}"), &labels);
     crate::core::usage::track_install_result(&labels, true);
     Ok(())
 }
@@ -363,27 +320,17 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         println!("{}", style::sanitize_terminal_text(line));
     }
-    println!(
-        "  {} {} No changes will be made (dry run)",
-        style::info("ℹ"),
-        style::dim("•")
-    );
+    crate::cli::ui::print_dry_run_preview_footer();
     Ok(())
 }
 
 fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
-    use comfy_table::{Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
-
     use crate::package_managers::debian_db;
     use crate::package_managers::debian_db::resolver::DependencyResolver;
 
     modern_ui::print_phase_header("📋", "Install Preview", "dry run");
 
-    let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_header(vec!["Package", "Version", "Size", "Status"]);
+    let mut table = super::install_preview_table();
 
     let mut resolver = DependencyResolver::new()?;
     for pkg in packages {
@@ -409,15 +356,15 @@ fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
                 };
 
                 table.add_row(vec![
-                    style::emphasis(&info.name),
-                    style::accent(&info.version.to_string()),
+                    style::emphasis(&style::sanitize_terminal_text(&info.name)),
+                    style::accent(&style::sanitize_terminal_text(&info.version.to_string())),
                     "--".to_string(),
                     status,
                 ]);
             }
             None => {
                 table.add_row(vec![
-                    style::emphasis(pkg_name),
+                    style::emphasis(&style::sanitize_terminal_text(pkg_name)),
                     String::new(),
                     String::new(),
                     format!("{} Not found", style::negative("!")),
@@ -444,13 +391,7 @@ fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
             resolution.to_upgrade.len()
         );
     }
-    println!();
-    println!(
-        "  {} {} No changes will be made (dry run)",
-        style::info("ℹ"),
-        style::dim("•")
-    );
-    println!();
+    crate::cli::ui::print_dry_run_preview_footer();
 
     Ok(())
 }
@@ -459,7 +400,7 @@ fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
 mod tests {
     use super::{
         extract_deb_package_name, parse_apt_simulation_inventory, parse_deb_control_package_name,
-        repo_targets_for_review, resolve_apt_review_inventory, review_apt_inventory,
+        repo_targets_for_review, resolve_apt_review_inventory,
     };
     use crate::core::security::policy::{AdvisoryRequirement, SecurityPolicy};
     use crate::core::security::vulnerability::VulnerabilityScanner;
@@ -627,7 +568,8 @@ Conf libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
             ..Default::default()
         };
         let scanner = VulnerabilityScanner::new();
-        let err = review_apt_inventory(
+        let err = super::super::review_install_inventory(
+            "apt-install",
             &strict_policy,
             &scanner,
             &["jq=1.7.1".to_string()],
@@ -646,10 +588,16 @@ Conf libonig5 (6.9.9-1build1 Ubuntu:24.04/noble [amd64])
             advisory_requirement: AdvisoryRequirement::Optional,
             ..Default::default()
         };
-        let empty_err =
-            review_apt_inventory(&open_policy, &scanner, &["jq=1.7.1".to_string()], &[], &[])
-                .await
-                .expect_err("package_review must reject an empty proposed inventory");
+        let empty_err = super::super::review_install_inventory(
+            "apt-install",
+            &open_policy,
+            &scanner,
+            &["jq=1.7.1".to_string()],
+            &[],
+            &[],
+        )
+        .await
+        .expect_err("package_review must reject an empty proposed inventory");
         assert!(
             empty_err
                 .to_string()

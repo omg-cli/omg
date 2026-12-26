@@ -228,7 +228,7 @@ fn execute_output_cmd<M>(renderer: &mut Renderer, cmd: Cmd<M>) -> io::Result<()>
 /// Render one [`View`] against a renderer. The single home for
 /// presentation dispatch; both the Elm runtime and the fallback executor
 /// route through here in spirit, each with its own error type.
-fn execute_view(renderer: &mut Renderer, view: View) -> io::Result<()> {
+fn execute_view<W: io::Write>(renderer: &mut Renderer<W>, view: View) -> io::Result<()> {
     match view {
         View::PrintLn(output) => {
             renderer.println(&output)?;
@@ -250,9 +250,7 @@ fn execute_view(renderer: &mut Renderer, view: View) -> io::Result<()> {
             renderer.card(&title, &content)?;
         }
         View::StyledText(config) => {
-            // No style renderer in this path; print the text so it is not
-            // silently dropped (matches the fallback renderer behavior).
-            renderer.println(&config.text)?;
+            renderer.styled_text(&config)?;
         }
         View::Spacer => {
             renderer.println("")?;
@@ -533,5 +531,28 @@ mod tests {
         ]))
         .expect_err("first Cmd::Error in a batch must fail the run");
         assert!(err.to_string().contains("not installed"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn execute_view_renders_styled_text_with_style() {
+        temp_env::with_vars([("NO_COLOR", None), ("OMG_COLORS", Some("always"))], || {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            execute_view(
+                &mut renderer,
+                View::StyledText(StyledTextConfig {
+                    text: "muted note".to_string(),
+                    style: TextStyle::Muted,
+                }),
+            )
+            .unwrap();
+            let output = String::from_utf8(cursor.into_inner()).unwrap();
+            assert!(
+                output.contains("\u{1b}["),
+                "expected ANSI style: {output:?}"
+            );
+            assert_eq!(console::strip_ansi_codes(&output), "  muted note\n");
+        });
     }
 }

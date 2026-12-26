@@ -34,9 +34,7 @@ impl Components {
             Cmd::card(t.into(), content)
         } else {
             // For untitled KV lists, just print each line
-            content.into_iter().fold(Cmd::<M>::none(), |acc, c| {
-                Cmd::batch(vec![acc, Cmd::println(c)])
-            })
+            Cmd::batch(content.into_iter().map(Cmd::println))
         }
     }
 
@@ -143,6 +141,18 @@ mod tests {
             }
             other => panic!("expected card, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn untitled_kv_list_produces_flat_batch() {
+        let cmd: Cmd<()> = Components::kv_list(None::<&str>, vec![("a", "1"), ("b", "2")]);
+        assert!(matches!(
+            cmd,
+            Cmd::Batch(ref cmds)
+                if cmds.len() == 2
+                    && matches!(&cmds[0], Cmd::View(View::PrintLn(line)) if line == "a: 1")
+                    && matches!(&cmds[1], Cmd::View(View::PrintLn(line)) if line == "b: 2")
+        ));
     }
 
     #[test]

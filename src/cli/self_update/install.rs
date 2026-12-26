@@ -197,11 +197,22 @@ async fn probe_update_binary(
             // may fork a helper which inherits the output pipes and otherwise
             // keeps the timed-out probe alive after its direct child exits.
             #[cfg(unix)]
-            kill_probe_group(probe_group)?;
-            child
-                .wait()
-                .await
-                .with_context(|| format!("Failed to reap {name} version probe after {error:#}"))?;
+            {
+                kill_probe_group(probe_group)?;
+                let reap_err = format!("Failed to reap {name} version probe after {error:#}");
+                child.wait().await.context(reap_err)?;
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::time::timeout(Duration::from_secs(2), child.kill())
+                    .await
+                    .with_context(|| {
+                        format!("Timed out stopping {name} version probe after {error:#}")
+                    })?
+                    .with_context(|| {
+                        format!("Failed to stop {name} version probe after {error:#}")
+                    })?;
+            }
             return Err(error);
         }
     };
@@ -317,16 +328,25 @@ pub(super) fn kill_probe_group(group: u32) -> Result<()> {
     map_killpg_result(killpg(group_pid, Signal::SIGKILL))
 }
 
+pub(super) fn extract_update_pair_from_reader(
+    reader: impl std::io::Read,
+    directory: &Path,
+    archive_name: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let (cli, daemon) = extract_update_binaries_from_reader(reader, directory, archive_name)?;
+    let cli = cli.context("Update archive did not contain an 'omg' binary")?;
+    let daemon = daemon
+        .context("Update archive did not contain an 'omgd' binary; refusing a partial update")?;
+    Ok((cli, daemon))
+}
+
+#[cfg(test)]
 pub(super) fn extract_update_pair(
     bytes: &[u8],
     directory: &Path,
     archive_name: &str,
 ) -> Result<(PathBuf, PathBuf)> {
-    let (cli, daemon) = extract_update_binaries(bytes, directory, archive_name)?;
-    let cli = cli.context("Update archive did not contain an 'omg' binary")?;
-    let daemon = daemon
-        .context("Update archive did not contain an 'omgd' binary; refusing a partial update")?;
-    Ok((cli, daemon))
+    extract_update_pair_from_reader(bytes, directory, archive_name)
 }
 
 // Two renames are not an atomic pair. Stage everything first and roll back
@@ -437,8 +457,17 @@ pub(super) fn install_update_pair_with(
 /// and special entries fail closed instead of being created, so a malicious
 /// archive cannot stage link-traversal writes or plant entries outside the
 /// temp dir, and the decompression budget stops bombs.
+#[cfg(test)]
 pub(super) fn extract_update_binaries(
     bytes: &[u8],
+    extract_dir: &Path,
+    archive_name: &str,
+) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    extract_update_binaries_from_reader(bytes, extract_dir, archive_name)
+}
+
+fn extract_update_binaries_from_reader(
+    reader: impl std::io::Read,
     extract_dir: &Path,
     archive_name: &str,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
@@ -449,8 +478,7 @@ pub(super) fn extract_update_binaries(
     let daemon_wrapper = wrapper.as_ref().map(|path| path.with_file_name("omgd"));
     let daemon_flat = PathBuf::from("omgd");
 
-    let cursor = std::io::Cursor::new(bytes);
-    let decoder = flate2::read::MultiGzDecoder::new(cursor);
+    let decoder = flate2::read::MultiGzDecoder::new(reader);
     let budgeted =
         crate::runtimes::common::BudgetedReader::new(decoder, MAX_UPDATE_DECOMPRESSED_BYTES);
     let mut archive = tar::Archive::new(budgeted);
@@ -539,7 +567,6 @@ pub(super) fn extract_update_binaries(
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
-    use std::io::Write as _;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -670,11 +697,8 @@ mod coverage_tests {
                 .append_data(&mut header, name, body)
                 .expect("append binary");
         }
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder
-            .write_all(&builder.into_inner().expect("tar bytes"))
-            .expect("gzip write");
-        let gz = encoder.finish().expect("gzip finish");
+        let gz =
+            crate::cli::self_update::tests::gzip_bytes(&builder.into_inner().expect("tar bytes"));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let (cli, daemon) =

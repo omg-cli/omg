@@ -3,7 +3,7 @@
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::cli::tea::{Cmd, UpdateType};
+use crate::cli::tea::{Cmd, StyledTextConfig, TextStyle, UpdateType};
 use crate::core::packages::PackageService;
 use crate::package_managers::types::qualified_package_name;
 use crate::package_managers::{manager_for, resolve_backend};
@@ -70,6 +70,45 @@ impl UpdateGroups<'_> {
     fn total(&self) -> usize {
         self.major.len() + self.minor.len() + self.patch.len() + self.unknown.len()
     }
+}
+
+fn format_version_row(p: &OutdatedPackage, include_repo: bool) -> String {
+    use crate::cli::style::sanitize_terminal_text;
+    let label = sanitize_terminal_text(&p.package_label());
+    let current = sanitize_terminal_text(&p.current_version);
+    let new = sanitize_terminal_text(&p.new_version);
+    if include_repo {
+        format!(
+            "{label} {current} → {new} ({})",
+            sanitize_terminal_text(&p.repo)
+        )
+    } else {
+        format!("{label} {current} → {new}")
+    }
+}
+
+fn push_update_section(
+    commands: &mut Vec<Cmd<()>>,
+    title: &str,
+    kind: &str,
+    items: &[&OutdatedPackage],
+    limit: usize,
+    format_row: impl Fn(&OutdatedPackage) -> String,
+) {
+    if items.is_empty() {
+        return;
+    }
+    commands.push(Cmd::card(
+        title.to_string(),
+        items.iter().take(limit).map(|p| format_row(p)).collect(),
+    ));
+    if items.len() > limit {
+        commands.push(Cmd::styled_text(StyledTextConfig {
+            text: format!("... and {} more {kind} updates", items.len() - limit),
+            style: TextStyle::Muted,
+        }));
+    }
+    commands.push(Cmd::spacer());
 }
 
 fn group_updates(updates: &[OutdatedPackage]) -> UpdateGroups<'_> {
@@ -217,115 +256,38 @@ pub async fn run(json: bool) -> Result<()> {
         Cmd::spacer(),
     ];
 
-    if !groups.major.is_empty() {
-        let major_shown = groups.major.len().min(15);
-        commands.push(Cmd::card(
-            "Major Updates (may have breaking changes)".to_string(),
-            groups
-                .major
-                .iter()
-                .take(major_shown)
-                .map(|p| {
-                    format!(
-                        "{} {} → {} ({})",
-                        crate::cli::style::sanitize_terminal_text(&p.package_label()),
-                        crate::cli::style::sanitize_terminal_text(&p.current_version),
-                        crate::cli::style::sanitize_terminal_text(&p.new_version),
-                        crate::cli::style::sanitize_terminal_text(&p.repo)
-                    )
-                })
-                .collect(),
-        ));
-        if groups.major.len() > 15 {
-            use crate::cli::tea::{StyledTextConfig, TextStyle};
-            commands.push(Cmd::styled_text(StyledTextConfig {
-                text: format!("... and {} more major updates", groups.major.len() - 15),
-                style: TextStyle::Muted,
-            }));
-        }
-        commands.push(Cmd::spacer());
-    }
-
-    // Minor updates
-    if !groups.minor.is_empty() {
-        let minor_count = groups.minor.len().min(10);
-        commands.push(Cmd::card(
-            "Minor Updates (new features)".to_string(),
-            groups
-                .minor
-                .iter()
-                .take(minor_count)
-                .map(|p| {
-                    format!(
-                        "{} {} → {}",
-                        crate::cli::style::sanitize_terminal_text(&p.package_label()),
-                        crate::cli::style::sanitize_terminal_text(&p.current_version),
-                        crate::cli::style::sanitize_terminal_text(&p.new_version)
-                    )
-                })
-                .collect(),
-        ));
-
-        if groups.minor.len() > 10 {
-            use crate::cli::tea::{StyledTextConfig, TextStyle};
-            commands.push(Cmd::styled_text(StyledTextConfig {
-                text: format!("... and {} more minor updates", groups.minor.len() - 10),
-                style: TextStyle::Muted,
-            }));
-        }
-        commands.push(Cmd::spacer());
-    }
-
-    // Patch updates
-    if !groups.patch.is_empty() {
-        let patch_count = groups.patch.len().min(5);
-        commands.push(Cmd::card(
-            "Patch Updates (bug fixes)".to_string(),
-            groups
-                .patch
-                .iter()
-                .take(patch_count)
-                .map(|p| {
-                    format!(
-                        "{} {} → {}",
-                        crate::cli::style::sanitize_terminal_text(&p.package_label()),
-                        crate::cli::style::sanitize_terminal_text(&p.current_version),
-                        crate::cli::style::sanitize_terminal_text(&p.new_version)
-                    )
-                })
-                .collect(),
-        ));
-
-        if groups.patch.len() > 5 {
-            use crate::cli::tea::{StyledTextConfig, TextStyle};
-            commands.push(Cmd::styled_text(StyledTextConfig {
-                text: format!("... and {} more patch updates", groups.patch.len() - 5),
-                style: TextStyle::Muted,
-            }));
-        }
-        commands.push(Cmd::spacer());
-    }
-
-    if !groups.unknown.is_empty() {
-        let unknown_shown = groups.unknown.len().min(15);
-        commands.push(Cmd::card(
-            "Other Updates".to_string(),
-            groups
-                .unknown
-                .iter()
-                .take(unknown_shown)
-                .map(|package| package.other_update_line())
-                .collect(),
-        ));
-        if groups.unknown.len() > 15 {
-            use crate::cli::tea::{StyledTextConfig, TextStyle};
-            commands.push(Cmd::styled_text(StyledTextConfig {
-                text: format!("... and {} more other updates", groups.unknown.len() - 15),
-                style: TextStyle::Muted,
-            }));
-        }
-        commands.push(Cmd::spacer());
-    }
+    push_update_section(
+        &mut commands,
+        "Major Updates (may have breaking changes)",
+        "major",
+        &groups.major,
+        15,
+        |p| format_version_row(p, true),
+    );
+    push_update_section(
+        &mut commands,
+        "Minor Updates (new features)",
+        "minor",
+        &groups.minor,
+        10,
+        |p| format_version_row(p, false),
+    );
+    push_update_section(
+        &mut commands,
+        "Patch Updates (bug fixes)",
+        "patch",
+        &groups.patch,
+        5,
+        |p| format_version_row(p, false),
+    );
+    push_update_section(
+        &mut commands,
+        "Other Updates",
+        "other",
+        &groups.unknown,
+        15,
+        OutdatedPackage::other_update_line,
+    );
 
     // Summary
     commands.push(Components::kv_list(
@@ -437,5 +399,52 @@ mod tests {
             classify_update("1.0.0", "1.0.1"),
             UpdateType::Patch
         ));
+    }
+
+    #[test]
+    fn push_update_section_handles_empty_exact_and_truncated_lists() {
+        let packages: Vec<OutdatedPackage> = (0..3)
+            .map(|i| OutdatedPackage {
+                name: format!("pkg-{i}"),
+                architecture: None,
+                current_version: "1.0.0".to_string(),
+                new_version: "2.0.0".to_string(),
+                update_type: UpdateType::Major,
+                repo: "core".to_string(),
+                #[cfg(feature = "fedora")]
+                replaces: Vec::new(),
+            })
+            .collect();
+        let refs: Vec<&OutdatedPackage> = packages.iter().collect();
+
+        let fmt_with_repo = |p: &OutdatedPackage| format_version_row(p, true);
+        let mut empty_cmds = Vec::new();
+        push_update_section(&mut empty_cmds, "Major", "major", &[], 2, fmt_with_repo);
+        assert!(empty_cmds.is_empty());
+
+        let mut within_cmds = Vec::new();
+        push_update_section(&mut within_cmds, "Minor", "minor", &refs[..2], 2, |p| {
+            format_version_row(p, false)
+        });
+        assert_eq!(within_cmds.len(), 2); // card + spacer, no overflow text
+
+        let mut truncated_cmds = Vec::new();
+        push_update_section(
+            &mut truncated_cmds,
+            "Major",
+            "major",
+            &refs,
+            2,
+            fmt_with_repo,
+        );
+        assert_eq!(truncated_cmds.len(), 3); // card + overflow styled_text + spacer
+        assert_eq!(
+            format_version_row(&packages[0], true),
+            "pkg-0 1.0.0 → 2.0.0 (core)"
+        );
+        assert_eq!(
+            format_version_row(&packages[0], false),
+            "pkg-0 1.0.0 → 2.0.0"
+        );
     }
 }

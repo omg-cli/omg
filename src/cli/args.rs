@@ -560,18 +560,6 @@ pub enum HookShellKind {
     Fish,
 }
 
-impl HookShellKind {
-    /// Canonical shell name understood by `hooks::print_hook` and `hooks::hook_env`.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HookShellKind::Bash => "bash",
-            HookShellKind::Zsh => "zsh",
-            HookShellKind::Fish => "fish",
-        }
-    }
-}
-
 /// Shells supported by `omg completions`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ShellKind {
@@ -581,20 +569,6 @@ pub enum ShellKind {
     #[value(alias = "pwsh")]
     Powershell,
     Elvish,
-}
-
-impl ShellKind {
-    /// Canonical shell name understood by `hooks::completions`.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ShellKind::Bash => "bash",
-            ShellKind::Zsh => "zsh",
-            ShellKind::Fish => "fish",
-            ShellKind::Powershell => "powershell",
-            ShellKind::Elvish => "elvish",
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -683,6 +657,18 @@ macro_rules! impl_cli_value_name {
     };
 }
 
+impl_cli_value_name!(HookShellKind, {
+    HookShellKind::Bash => "bash",
+    HookShellKind::Zsh => "zsh",
+    HookShellKind::Fish => "fish",
+});
+impl_cli_value_name!(ShellKind, {
+    ShellKind::Bash => "bash",
+    ShellKind::Zsh => "zsh",
+    ShellKind::Fish => "fish",
+    ShellKind::Powershell => "powershell",
+    ShellKind::Elvish => "elvish",
+});
 impl_cli_value_name!(ProjectStack, {
     ProjectStack::Rust => "rust",
     ProjectStack::React => "react",
@@ -847,18 +833,26 @@ pub enum PrivacyCommands {
     OptIn,
 }
 
+const PORTABLE_TARGETS: [&str; 5] = [
+    "arch-x86_64",
+    "debian-x86_64",
+    "ubuntu-x86_64",
+    "fedora-x86_64",
+    "macos-aarch64",
+];
+
 #[derive(Subcommand, Debug)]
 pub enum EnvCommands {
     /// Print a starter .omg.toml environment section from an existing omg.lock
     Export {
         /// Platform where the lockfile was captured (not the destination)
-        #[arg(long, value_parser = ["arch-x86_64", "debian-x86_64", "ubuntu-x86_64", "fedora-x86_64", "macos-aarch64"])]
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(PORTABLE_TARGETS))]
         source_target: String,
     },
     /// Preview portable environment requirements without installing or copying files
     Plan {
         /// Target platform and architecture
-        #[arg(long, value_parser = ["arch-x86_64", "debian-x86_64", "ubuntu-x86_64", "fedora-x86_64", "macos-aarch64"])]
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(PORTABLE_TARGETS))]
         target: String,
     },
     /// Capture current environment state to omg.lock
@@ -1576,9 +1570,36 @@ mod tests {
 
     #[test]
     fn hook_shell_kind_as_str_covers_all_shells() {
-        assert_eq!(HookShellKind::Bash.as_str(), "bash");
-        assert_eq!(HookShellKind::Zsh.as_str(), "zsh");
-        assert_eq!(HookShellKind::Fish.as_str(), "fish");
+        for (kind, expected) in [
+            (HookShellKind::Bash, "bash"),
+            (HookShellKind::Zsh, "zsh"),
+            (HookShellKind::Fish, "fish"),
+        ] {
+            assert_eq!(kind.as_str(), expected);
+            assert_eq!(kind.to_string(), expected);
+        }
+
+        for (kind, expected) in [
+            (ShellKind::Bash, "bash"),
+            (ShellKind::Zsh, "zsh"),
+            (ShellKind::Fish, "fish"),
+            (ShellKind::Powershell, "powershell"),
+            (ShellKind::Elvish, "elvish"),
+        ] {
+            assert_eq!(kind.as_str(), expected);
+            assert_eq!(kind.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn all_commands_flag_is_global() {
+        let root = Cli::command();
+        let flag = root
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("all-commands"))
+            .expect("root command must expose --all-commands");
+        assert!(flag.is_global_set());
+        assert!(Cli::try_parse_from(["omg", "install", "--all-commands", "ripgrep"]).is_ok());
     }
 
     #[test]

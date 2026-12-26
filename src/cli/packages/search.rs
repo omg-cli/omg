@@ -57,30 +57,43 @@ fn group_langpacks(
     names_lower: &[String],
     name_kind: SearchNameKind,
 ) -> Vec<DisplayPackage> {
+    use std::collections::hash_map::Entry;
+
     debug_assert_eq!(packages.len(), names_lower.len());
     let query_lower = query.to_lowercase();
-    let mut grouped: Vec<DisplayPackage> = Vec::with_capacity(packages.len());
-    let mut positions = std::collections::HashMap::<String, Vec<(String, usize)>>::new();
-    for (pkg, name_lower) in packages.into_iter().zip(names_lower) {
+    let mut positions = std::collections::HashMap::<(&str, &str), usize>::new();
+    let mut extras = vec![0usize; packages.len()];
+    let mut keep = vec![true; packages.len()];
+    for (idx, (pkg, name_lower)) in packages.iter().zip(names_lower).enumerate() {
         if let Some(base) = group_base(&pkg.name)
             && pkg
                 .name_kind(name_kind)
                 .exact_key(&query_lower, name_lower)
                 .is_none()
         {
-            if let Some(entries) = positions.get_mut(base) {
-                if let Some((_, index)) = entries.iter().find(|(source, _)| source == &pkg.source) {
-                    grouped[*index].extra_language_packs += 1;
-                    continue;
+            match positions.entry((base, pkg.source.as_str())) {
+                Entry::Occupied(entry) => {
+                    extras[*entry.get()] += 1;
+                    keep[idx] = false;
                 }
-                entries.push((pkg.source.clone(), grouped.len()));
-            } else {
-                positions.insert(base.to_owned(), vec![(pkg.source.clone(), grouped.len())]);
+                Entry::Vacant(entry) => {
+                    entry.insert(idx);
+                }
             }
         }
-        grouped.push(pkg);
     }
-    grouped
+    packages
+        .into_iter()
+        .zip(keep)
+        .zip(extras)
+        .filter_map(|((mut pkg, kept), extra)| {
+            if !kept {
+                return None;
+            }
+            pkg.extra_language_packs += extra;
+            Some(pkg)
+        })
+        .collect()
 }
 
 /// Rank every path the same way. Collapse language-pack floods only for
@@ -490,7 +503,7 @@ pub fn search_sync_cli_with_limit(
     no_aur: bool,
     limit: usize,
 ) -> Result<bool> {
-    if !crate::cli::packages::common::is_valid_search_query(query) {
+    if validate_search_query(query).is_err() {
         return Ok(false);
     }
     let backend = crate::package_managers::resolve_backend()?;
@@ -869,21 +882,22 @@ mod tests {
         Ok(())
     }
 
+    struct FailAfter(usize);
+    impl std::io::Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("broken pipe"));
+            }
+            self.0 -= 1;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn search_helpers_cover_aur_warning_picker_details_and_write_errors() {
-        struct FailAfter(usize);
-        impl std::io::Write for FailAfter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if self.0 == 0 {
-                    return Err(std::io::Error::other("broken pipe"));
-                }
-                self.0 -= 1;
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let pick_git = |_: &[(String, String)]| Ok(Some("git".into()));
 
         warn_aur_search_unavailable(false);
@@ -1458,24 +1472,6 @@ mod tests {
         }
     }
 
-    struct FailAfterWrites {
-        remaining_ok: usize,
-    }
-
-    impl Write for FailAfterWrites {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if self.remaining_ok == 0 {
-                return Err(std::io::Error::other("write failed"));
-            }
-            self.remaining_ok -= 1;
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     #[serial_test::serial]
     fn picker_show_info_and_write_search_results_remaining_error_are_covered() {
@@ -1512,7 +1508,7 @@ mod tests {
             },
         );
         for remaining_ok in 0..20 {
-            let mut writer = FailAfterWrites { remaining_ok };
+            let mut writer = FailAfter(remaining_ok);
             let _ = write_search_results(&mut writer, "git", std::slice::from_ref(&pkg), 10);
             writer.flush().expect("flush");
         }

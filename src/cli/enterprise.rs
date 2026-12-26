@@ -51,25 +51,44 @@ fn write_report_file(path: &Path, report: &Report) -> Result<()> {
 }
 
 /// Generate executive reports
-pub async fn reports(report_type: &str, _ctx: &CliContext) -> Result<()> {
-    reports_with(report_type, Path::new("."), license::fetch_team_members()).await
+pub async fn reports(report_type: &str, ctx: &CliContext) -> Result<()> {
+    reports_with(
+        report_type,
+        Path::new("."),
+        license::fetch_team_members(),
+        ctx.json,
+    )
+    .await
 }
 
 async fn reports_with(
     report_type: &str,
     output_dir: &Path,
     members: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+    json: bool,
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    execute_cmd(Components::loading(format!(
-        "Generating {report_type} report..."
-    )))?;
+    if !json {
+        let msg = format!("Generating {report_type} report...");
+        execute_cmd(Components::loading(msg))?;
+    }
 
     let report = generate_report_with(report_type, members).await?;
     let filename = format!("omg-report-{report_type}-{}.json", artifact_stamp());
 
     write_report_file(&output_dir.join(&filename), &report)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "file": filename,
+                "report": report,
+            }))?
+        );
+        return Ok(());
+    }
 
     let report_sections = vec![
         "Observed fleet machine count".to_string(),
@@ -112,7 +131,7 @@ pub fn audit_export(
     format: &str,
     period: Option<&str>,
     output: &str,
-    _ctx: &CliContext,
+    ctx: &CliContext,
 ) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
@@ -123,13 +142,15 @@ pub fn audit_export(
     }
     ensure_safe_audit_export_dir(output)?;
 
-    execute_cmd(Components::loading(format!(
-        "Exporting {format} audit evidence..."
-    )))?;
+    if !ctx.json {
+        let msg = format!("Exporting {format} audit evidence...");
+        execute_cmd(Components::loading(msg))?;
+    }
 
     let period_str = period.unwrap_or("current");
     // Resolve every source before creating the export directory. An
     // unsupported backend must not leave a misleading empty evidence path.
+    let (installed_csv, sbom_json) = generate_installed_package_artifacts()?;
     let files = vec![
         (
             "limitations.json",
@@ -137,20 +158,55 @@ pub fn audit_export(
         ),
         ("change-log.json", generate_change_log_json()?),
         ("policy-enforcement.json", generate_policy_json()?),
-        ("installed-packages.csv", generate_installed_packages_csv()?),
-        ("sbom-inventory.json", generate_sbom_json()?),
+        ("installed-packages.csv", installed_csv),
+        ("sbom-inventory.json", sbom_json),
     ];
     fs::create_dir_all(output)?;
 
-    let mut file_list = vec![];
+    let mut raw_file_list = vec![];
+    let mut safe_file_list = vec![];
     for (filename, content) in &files {
         let path = Path::new(output).join(filename);
         // Inventory-bearing exports use the same owner-only writer as
         // `omg audit export`: contents must never inherit a permissive mode.
         crate::core::safe_ops::atomic_write_file_sync_private(&path, content)?;
-        file_list.push(path.display().to_string());
+        let displayed = path.display().to_string();
+        safe_file_list.push(crate::cli::style::sanitize_terminal_text(&displayed));
+        raw_file_list.push(displayed);
     }
 
+    render_audit_export_result(
+        format,
+        period_str,
+        output,
+        &raw_file_list,
+        safe_file_list,
+        ctx.json,
+    )
+}
+
+fn render_audit_export_result(
+    format: &str,
+    period_str: &str,
+    output: &str,
+    raw_file_list: &[String],
+    safe_file_list: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+
+    if json {
+        let body = serde_json::to_string_pretty(&serde_json::json!({
+            "framework": format,
+            "period_label": period_str,
+            "output": output,
+            "files": raw_file_list,
+        }))?;
+        println!("{body}");
+        return Ok(());
+    }
+
+    let safe_output = crate::cli::style::sanitize_terminal_text(output);
     execute_cmd(Cmd::batch([
         Cmd::success("Audit evidence exported"),
         Cmd::spacer(),
@@ -159,11 +215,11 @@ pub fn audit_export(
             vec![
                 ("Framework", format),
                 ("Period label", period_str),
-                ("Output", output),
+                ("Output", safe_output.as_str()),
             ],
         ),
         Cmd::spacer(),
-        Cmd::card("Generated Files", file_list),
+        Cmd::card("Generated Files", safe_file_list),
         Cmd::spacer(),
         Cmd::warning(format!(
             "Current snapshots and up to {CHANGE_LOG_LIMIT} recent audit entries. The period label does not filter evidence."
@@ -181,13 +237,27 @@ fn serialize_license_export(scan: &LicenseScan, format: &str) -> Result<String> 
     }
 }
 
+fn license_export_filename(stamp: &str, format: &str) -> String {
+    format!("license-scan-{stamp}.{}", format.to_ascii_lowercase())
+}
+
 fn render_license_scan_cmd(scan: LicenseScan, export_result: Cmd<()>) -> Cmd<()> {
     let license_inventory = license_inventory_rows(&scan);
 
     let mut violations = vec![];
     for violation in &scan.violations {
-        violations.push(format!("{} - {}", violation.package, violation.reason));
+        violations.push(format!(
+            "{} - {}",
+            crate::cli::style::sanitize_terminal_text(&violation.package),
+            crate::cli::style::sanitize_terminal_text(&violation.reason)
+        ));
     }
+
+    let safe_unknown: Vec<String> = scan
+        .unknown
+        .into_iter()
+        .map(|pkg| crate::cli::style::sanitize_terminal_text(&pkg))
+        .collect();
 
     Cmd::batch([
         Cmd::header(
@@ -201,7 +271,7 @@ fn render_license_scan_cmd(scan: LicenseScan, export_result: Cmd<()>) -> Cmd<()>
             vec![format!(
                 "{} unresolved assignments; {} packages without license metadata",
                 scan.unresolved_review.len(),
-                scan.unknown.len()
+                safe_unknown.len()
             )],
         ),
         if violations.is_empty() {
@@ -212,12 +282,12 @@ fn render_license_scan_cmd(scan: LicenseScan, export_result: Cmd<()>) -> Cmd<()>
                 Components::limited_card("Policy Violations", violations, 20),
             ])
         },
-        if scan.unknown.is_empty() {
+        if safe_unknown.is_empty() {
             Cmd::none()
         } else {
             Cmd::batch([
                 Cmd::spacer(),
-                Components::limited_card("Unknown Licenses", scan.unknown, 5),
+                Components::limited_card("Unknown Licenses", safe_unknown, 5),
             ])
         },
         export_result,
@@ -225,9 +295,7 @@ fn render_license_scan_cmd(scan: LicenseScan, export_result: Cmd<()>) -> Cmd<()>
 }
 
 /// Scan for license compliance issues
-pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
-    use crate::cli::packages::execute_cmd;
-
+pub fn license_scan(export: Option<&str>, ctx: &CliContext) -> Result<()> {
     if let Some(fmt) = export {
         // Only formats with real serializers are offered; 'spdx' previously
         // emitted JSON under an .spdx name, misrepresenting the artifact.
@@ -238,16 +306,47 @@ pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
 
     let scan = perform_license_scan()?;
 
-    let export_result = if let Some(format) = export {
-        let filename = format!("license-scan-{}.{}", artifact_stamp(), format);
+    let exported_file = if let Some(format) = export {
+        let filename = license_export_filename(&artifact_stamp(), format);
         let content = serialize_license_export(&scan, format)?;
         crate::core::safe_ops::atomic_write_file_sync_private(&filename, content)?;
-        Cmd::batch([
+        Some(filename)
+    } else {
+        None
+    };
+
+    render_license_scan_output(scan, exported_file, ctx.json)
+}
+
+fn render_license_scan_output(
+    scan: LicenseScan,
+    exported_file: Option<String>,
+    json: bool,
+) -> Result<()> {
+    use crate::cli::packages::execute_cmd;
+
+    if json {
+        #[derive(Serialize)]
+        struct LicenseScanJson<'a> {
+            #[serde(flatten)]
+            scan: &'a LicenseScan,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            exported_file: Option<&'a str>,
+        }
+        let body = serde_json::to_string_pretty(&LicenseScanJson {
+            scan: &scan,
+            exported_file: exported_file.as_deref(),
+        })?;
+        println!("{body}");
+        return Ok(());
+    }
+
+    let export_result = match exported_file {
+        Some(filename) => Cmd::batch([
             Cmd::spacer(),
             Cmd::success(format!("Exported to {filename}")),
-        ])
-    } else {
-        Cmd::none()
+        ]),
+        None => Cmd::none(),
     };
 
     execute_cmd(render_license_scan_cmd(scan, export_result))
@@ -257,9 +356,41 @@ pub fn license_scan(export: Option<&str>, _ctx: &CliContext) -> Result<()> {
 pub mod policy {
     use super::{CliContext, Result, license};
     use crate::cli::packages::execute_cmd;
+    use crate::cli::style::sanitize_terminal_text;
     use crate::cli::tea::Cmd;
 
-    pub async fn show(scope: Option<&str>, _ctx: &CliContext) -> Result<()> {
+    pub(super) fn format_policy_rows(
+        policies: &[license::PolicyRule],
+        scope: Option<&str>,
+    ) -> Vec<String> {
+        let mut policy_list = vec![];
+        for p in policies {
+            if let Some(s) = scope
+                && p.scope != s
+            {
+                continue;
+            }
+
+            let enforced = if p.enforced { "Yes" } else { "No (Audit only)" };
+            policy_list.push(format!(
+                "{} (Scope: {}) - Enforced: {}",
+                sanitize_terminal_text(&p.rule),
+                sanitize_terminal_text(&p.scope),
+                enforced
+            ));
+        }
+        policy_list
+    }
+
+    pub async fn show(scope: Option<&str>, ctx: &CliContext) -> Result<()> {
+        show_with(scope, ctx, license::fetch_policies()).await
+    }
+
+    pub(super) async fn show_with(
+        scope: Option<&str>,
+        ctx: &CliContext,
+        policies: impl std::future::Future<Output = Result<Vec<license::PolicyRule>>>,
+    ) -> Result<()> {
         if let Some(s) = scope
             && (s.len() > 64
                 || s.chars()
@@ -268,7 +399,17 @@ pub mod policy {
             anyhow::bail!("Invalid policy scope");
         }
 
-        let policies = license::fetch_policies().await?;
+        let policies = policies.await?;
+
+        if ctx.json {
+            let filtered: Vec<&license::PolicyRule> = policies
+                .iter()
+                .filter(|p| scope.is_none_or(|s| p.scope == s))
+                .collect();
+            let body = serde_json::to_string_pretty(&filtered)?;
+            println!("{body}");
+            return Ok(());
+        }
 
         if policies.is_empty() {
             execute_cmd(Cmd::batch([
@@ -279,21 +420,7 @@ pub mod policy {
             return Ok(());
         }
 
-        let mut policy_list = vec![];
-        for p in &policies {
-            if let Some(s) = scope
-                && p.scope != s
-            {
-                continue;
-            }
-
-            let enforced = if p.enforced { "Yes" } else { "No (Audit only)" };
-            policy_list.push(format!(
-                "{} (Scope: {}) - Enforced: {}",
-                p.rule, p.scope, enforced
-            ));
-        }
-
+        let policy_list = format_policy_rows(&policies, scope);
         let policy_count = policy_list.len();
         execute_cmd(Cmd::batch([
             Cmd::header(
@@ -440,52 +567,50 @@ fn serialize_installed_packages_csv_rows(
     String::from_utf8(bytes).context("Installed-package CSV was not UTF-8")
 }
 
-fn generate_installed_packages_csv() -> Result<String> {
+#[cfg(any(feature = "arch", test))]
+fn serialize_sbom_json_components(
+    packages: &[crate::package_managers::LocalPackage],
+) -> Result<String> {
+    let components: Vec<serde_json::Value> = packages
+        .iter()
+        .map(|pkg| {
+            serde_json::json!({
+                "type": "library",
+                "name": pkg.name,
+                "version": pkg.version.to_string(),
+                "description": pkg.description,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "components": components,
+    }))
+    .context("Failed to serialize SBOM inventory")
+}
+
+fn generate_installed_package_artifacts() -> Result<(String, String)> {
     #[cfg(feature = "arch")]
     {
         let packages = crate::package_managers::list_installed_fast()
             .context("Failed to list installed packages for enterprise export")?;
-        serialize_installed_packages_csv_rows(packages.into_iter().map(|package| {
+        let csv = serialize_installed_packages_csv_rows(packages.iter().map(|package| {
             (
-                package.name,
+                package.name.clone(),
                 package.version.to_string(),
-                package.description,
+                package.description.clone(),
             )
-        }))
+        }))?;
+        let sbom = serialize_sbom_json_components(&packages)?;
+        Ok((csv, sbom))
     }
 
     #[cfg(not(feature = "arch"))]
     {
         anyhow::bail!("Installed-package export requires the Arch package backend");
     }
-}
-
-fn generate_sbom_json() -> Result<String> {
-    #[cfg(feature = "arch")]
-    {
-        let packages = crate::package_managers::list_installed_fast()
-            .context("Failed to list installed packages for SBOM export")?;
-        let components: Vec<serde_json::Value> = packages
-            .into_iter()
-            .map(|pkg| {
-                serde_json::json!({
-                    "type": "library",
-                    "name": pkg.name,
-                    "version": pkg.version.to_string(),
-                    "description": pkg.description,
-                })
-            })
-            .collect();
-        serde_json::to_string_pretty(&serde_json::json!({
-            "bomFormat": "CycloneDX",
-            "specVersion": "1.5",
-            "version": 1,
-            "components": components,
-        }))
-        .context("Failed to serialize SBOM inventory")
-    }
-    #[cfg(not(feature = "arch"))]
-    anyhow::bail!("SBOM inventory export requires the Arch package backend")
 }
 
 #[derive(Debug, Serialize)]
@@ -592,7 +717,8 @@ fn license_inventory_rows(scan: &LicenseScan) -> Vec<String> {
             } else {
                 ""
             };
-            format!("{license}: {count} assignments ({percentage:.0}%){review}")
+            let safe_license = crate::cli::style::sanitize_terminal_text(license);
+            format!("{safe_license}: {count} assignments ({percentage:.0}%){review}")
         })
         .collect::<Vec<_>>();
     rows.sort_unstable();
@@ -856,9 +982,58 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("report dir");
-        reports_with("executive", dir.path(), async { Ok(Vec::new()) })
+        reports_with("executive", dir.path(), async { Ok(Vec::new()) }, false)
             .await
             .expect("reports_with writes private report");
+        reports_with("executive", dir.path(), async { Ok(Vec::new()) }, true)
+            .await
+            .expect("reports_with json mode writes private report");
+        assert_eq!(
+            license_export_filename("123", "JSON"),
+            "license-scan-123.json"
+        );
+        assert_eq!(
+            license_export_filename("123", "CSV"),
+            "license-scan-123.csv"
+        );
+        let policy_rows = policy::format_policy_rows(
+            &[license::PolicyRule {
+                scope: "team\x1b[31m".to_string(),
+                rule: "deny-agpl\u{202e}".to_string(),
+                enforced: true,
+            }],
+            None,
+        );
+        assert_eq!(policy_rows.len(), 1);
+        assert!(!policy_rows[0].contains('\x1b'));
+        assert!(!policy_rows[0].contains('\u{202e}'));
+
+        let hostile_scan = LicenseScan {
+            total: 1,
+            by_license: HashMap::from([("MIT\x1b[31m".to_string(), 1)]),
+            violations: vec![LicenseViolation {
+                package: "evil\x1b[31m".to_string(),
+                license: "AGPL-3.0".to_string(),
+                reason: "bad\u{202e}".to_string(),
+            }],
+            unknown: vec!["mystery\x07".to_string()],
+            unresolved_review: Vec::new(),
+        };
+        let inv_rows = license_inventory_rows(&hostile_scan);
+        assert!(!inv_rows[0].contains('\x1b'));
+        let _ = render_license_scan_cmd(hostile_scan, Cmd::none());
+
+        let sbom = serialize_sbom_json_components(&[crate::package_managers::LocalPackage {
+            name: "zlib".to_string(),
+            version: crate::package_managers::parse_version_or_zero("1.3.1"),
+            description: "compression".to_string(),
+            install_size: 0,
+            reason: "explicit",
+            licenses: Vec::new(),
+        }])
+        .expect("sbom json");
+        assert!(sbom.contains("\"bomFormat\": \"CycloneDX\""));
+        assert!(sbom.contains("\"name\": \"zlib\""));
         let ctx = CliContext { json: false };
         let err = license_scan(Some("spdx"), &ctx)
             .expect_err("unsupported license export format must fail");
@@ -879,5 +1054,132 @@ mod tests {
                 .expect_err("symlinked audit export target must be rejected");
             assert!(err.to_string().contains("symlinked"));
         }
+
+        let export_dir = dir.path().join("soc2-export");
+        let export_str = export_dir.to_str().expect("utf8");
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            export_str,
+            &CliContext { json: false },
+        );
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            export_str,
+            &CliContext { json: true },
+        );
+        render_audit_export_result(
+            "soc2",
+            "2025-Q1",
+            export_str,
+            &[format!("{export_str}/limitations.json")],
+            vec![format!("{export_str}/limitations.json")],
+            true,
+        )
+        .expect("audit export json render");
+        render_audit_export_result(
+            "soc2",
+            "2025-Q1",
+            export_str,
+            &[format!("{export_str}/limitations.json")],
+            vec![format!("{export_str}/limitations.json")],
+            false,
+        )
+        .expect("audit export human render");
+
+        let _ = license_scan(None, &CliContext { json: true });
+        render_license_scan_output(
+            LicenseScan {
+                total: 1,
+                by_license: HashMap::from([("MIT".to_string(), 1)]),
+                violations: Vec::new(),
+                unknown: Vec::new(),
+                unresolved_review: Vec::new(),
+            },
+            Some("license-scan-1.json".to_string()),
+            true,
+        )
+        .expect("license scan json output");
+        render_license_scan_output(
+            LicenseScan {
+                total: 1,
+                by_license: HashMap::from([("MIT".to_string(), 1)]),
+                violations: Vec::new(),
+                unknown: Vec::new(),
+                unresolved_review: Vec::new(),
+            },
+            Some("license-scan-1.csv".to_string()),
+            false,
+        )
+        .expect("license scan human output with file");
+        render_license_scan_output(
+            LicenseScan {
+                total: 0,
+                by_license: HashMap::new(),
+                violations: Vec::new(),
+                unknown: Vec::new(),
+                unresolved_review: Vec::new(),
+            },
+            None,
+            false,
+        )
+        .expect("license scan human output without file");
+
+        let rules = vec![
+            license::PolicyRule {
+                scope: "team".to_string(),
+                rule: "deny-agpl".to_string(),
+                enforced: true,
+            },
+            license::PolicyRule {
+                scope: "global".to_string(),
+                rule: "audit-gpl".to_string(),
+                enforced: false,
+            },
+        ];
+        assert_eq!(policy::format_policy_rows(&rules, Some("team")).len(), 1);
+        policy::show_with(Some("team"), &CliContext { json: true }, async {
+            Ok(rules.clone())
+        })
+        .await
+        .expect("policy show json");
+        policy::show_with(None, &CliContext { json: false }, async { Ok(Vec::new()) })
+            .await
+            .expect("policy show empty");
+        policy::show_with(Some("team"), &CliContext { json: false }, async {
+            Ok(rules)
+        })
+        .await
+        .expect("policy show filtered");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn audit_export_relative_path_covers_json_and_human_modes() {
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original_cwd = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(dir.path()).expect("chdir tempdir");
+        let _guard = CwdGuard(original_cwd);
+
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            "soc2-export-human",
+            &CliContext { json: false },
+        );
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            "soc2-export-json",
+            &CliContext { json: true },
+        );
     }
 }

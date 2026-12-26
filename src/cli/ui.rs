@@ -177,72 +177,91 @@ pub fn print_spacer() {
 
 /// A list item with a "Charm-style" bullet.
 pub fn print_list_item(item: &str, metadata: Option<&str>) {
+    let item = crate::cli::style::sanitize_terminal_text(item);
     let bullet = Style::new()
         .foreground(Color::Accent)
         .bold(true)
         .render("•");
-    if let Some(meta) = metadata {
+    let line = if let Some(meta) = metadata {
+        let meta = crate::cli::style::sanitize_terminal_text(meta);
         let meta_style = Style::new().foreground(Color::Gray);
-        println!("  {} {} {}", bullet, item, meta_style.render(meta));
+        format!("  {} {} {}", bullet, item, meta_style.render(&meta))
     } else {
-        println!("  {bullet} {item}");
-    }
+        format!("  {bullet} {item}")
+    };
+    crate::cli::modern_ui::emit_or_defer(line);
 }
 
 /// A high-contrast Lipgloss contextual header with a true-color pill badge.
 /// Degrades to `[context] title` when colors are disabled.
 pub fn print_header(context: &str, title: &str) {
-    if !crate::cli::style::colors_enabled() {
-        println!("\n[{context}] {title}");
-        return;
-    }
+    let context = crate::cli::style::sanitize_terminal_text(context);
+    let title = crate::cli::style::sanitize_terminal_text(title);
+    let line = if crate::cli::style::colors_enabled() {
+        let ctx_style = Style::new()
+            .background(Color::Accent)
+            .foreground(Color::Black)
+            .bold(true)
+            .padding_left(1)
+            .padding_right(1);
 
-    let ctx_style = Style::new()
-        .background(Color::Accent)
-        .foreground(Color::Black)
-        .bold(true)
-        .padding_left(1)
-        .padding_right(1);
+        let title_style = Style::new().foreground(Color::White).bold(true);
 
-    let title_style = Style::new().foreground(Color::White).bold(true);
-
-    println!(
-        "\n{} {}",
-        ctx_style.render(context),
-        title_style.render(title)
-    );
+        format!(
+            "\n{} {}",
+            ctx_style.render(&context),
+            title_style.render(&title)
+        )
+    } else {
+        format!("\n[{context}] {title}")
+    };
+    crate::cli::modern_ui::emit_or_defer(line);
 }
 
 /// A standard info message with a Charm-styled icon.
 pub fn print_info(msg: impl Display) {
+    if crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet {
+        return;
+    }
+    let msg = crate::cli::style::sanitize_terminal_multiline(&msg.to_string());
     let icon_style = Style::new().foreground(Color::Cyan).bold(true);
-    println!("  {} {}", icon_style.render("ℹ"), msg);
+    crate::cli::modern_ui::emit_or_defer(format!("  {} {}", icon_style.render("ℹ"), msg));
 }
 
 /// A standard success message with an emerald Lipgloss icon.
 pub fn print_success(msg: impl Display) {
+    if crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet {
+        return;
+    }
+    let msg = crate::cli::style::sanitize_terminal_multiline(&msg.to_string());
     let icon_style = Style::new().foreground(Color::Green).bold(true);
-    println!("  {} {}", icon_style.render("✓"), msg);
+    crate::cli::modern_ui::emit_or_defer(format!("  {} {}", icon_style.render("✓"), msg));
 }
 
-/// A standard warning message with an amber Lipgloss icon.
+/// A standard warning message with an amber Lipgloss icon (routed to `stderr`).
 pub fn print_warning(msg: impl Display) {
+    let msg = crate::cli::style::sanitize_terminal_multiline(&msg.to_string());
     let icon_style = Style::new().foreground(Color::Yellow).bold(true);
     let text_style = Style::new().foreground(Color::Yellow);
-    println!("  {} {}", icon_style.render("⚠"), text_style.render(msg));
-}
-
-/// A standard error message with a vivid crimson Lipgloss icon (routed to `stderr`).
-pub fn print_error(msg: impl Display) {
-    let icon_style = Style::new().foreground(Color::Red).bold(true);
-    let text_style = Style::new().foreground(Color::Red).bold(true);
-    eprintln!("  {} {}", icon_style.render("✗"), text_style.render(msg));
+    crate::cli::modern_ui::emit_or_defer(format!(
+        "  {} {}",
+        icon_style.render("⚠"),
+        text_style.render(&msg)
+    ));
 }
 
 /// Dry-run footer: confirms no mutations occurred.
 pub fn print_dry_run_footer() {
     println!(
         "\n  {} No changes made (dry run)",
+        crate::cli::style::dim("ℹ")
+    );
+}
+
+/// Dry-run preview footer for install commands: confirms no mutations will occur.
+pub fn print_dry_run_preview_footer() {
+    println!(
+        "\n  {} • No changes will be made (dry run)",
         crate::cli::style::dim("ℹ")
     );
 }
@@ -370,9 +389,6 @@ pub enum BadgeTone {
     Critical,
     Warning,
     Info,
-    Success,
-    Malware,
-    Eol,
     Neutral,
 }
 
@@ -380,10 +396,8 @@ impl BadgeTone {
     const fn border_color(self) -> Color {
         match self {
             Self::Critical => Color::Red,
-            Self::Malware => Color::Rgb(0xff, 0x33, 0x66),
-            Self::Warning | Self::Eol => Color::Yellow,
+            Self::Warning => Color::Yellow,
             Self::Info => Color::Accent,
-            Self::Success => Color::Green,
             Self::Neutral => Color::Muted,
         }
     }
@@ -391,10 +405,8 @@ impl BadgeTone {
     const fn title_color(self) -> Color {
         match self {
             Self::Critical => Color::Red,
-            Self::Malware => Color::Rgb(0xff, 0x4d, 0x79),
-            Self::Warning | Self::Eol => Color::Yellow,
+            Self::Warning => Color::Yellow,
             Self::Info => Color::Accent,
-            Self::Success => Color::Green,
             Self::Neutral => Color::White,
         }
     }
@@ -402,10 +414,8 @@ impl BadgeTone {
     const fn pill_colors(self) -> (Color, Color) {
         match self {
             Self::Critical => (Color::Rgb(0xd9, 0x38, 0x55), Color::White),
-            Self::Malware => (Color::Rgb(0xe1, 0x1d, 0x48), Color::White),
-            Self::Warning | Self::Eol => (Color::Yellow, Color::Black),
+            Self::Warning => (Color::Yellow, Color::Black),
             Self::Info => (Color::Cyan, Color::Black),
-            Self::Success => (Color::Green, Color::Black),
             Self::Neutral => (Color::Muted, Color::White),
         }
     }
@@ -429,11 +439,14 @@ pub fn render_badge(tone: BadgeTone, label: &str) -> String {
 }
 
 fn clamp_panel_width(term_cols: usize, content_max: usize) -> usize {
-    let max_inner = if term_cols >= 64 {
-        term_cols.saturating_sub(4).clamp(60, 88)
-    } else {
-        72
-    };
+    if term_cols == 0 {
+        return content_max.saturating_add(2).clamp(60, 72);
+    }
+    if term_cols < 64 {
+        let max_inner = term_cols.saturating_sub(4).max(20);
+        return content_max.saturating_add(2).clamp(20, max_inner);
+    }
+    let max_inner = term_cols.saturating_sub(4).clamp(60, 88);
     content_max.saturating_add(2).clamp(60, max_inner)
 }
 
@@ -677,16 +690,6 @@ pub(crate) fn render_security_review_card(
     card
 }
 
-/// Print a vivid amber Lipgloss warning callout card.
-pub fn print_warning_card(title: &str, body: &str) {
-    let title = crate::cli::style::sanitize_terminal_multiline(title);
-    let body = crate::cli::style::sanitize_terminal_multiline(body);
-    print!(
-        "{}",
-        render_panel(BadgeTone::Warning, "WARNING", &title, &body, None)
-    );
-}
-
 /// Print a vivid crimson Lipgloss critical alert callout card.
 pub fn print_critical_card(title: &str, body: &str) {
     let title = crate::cli::style::sanitize_terminal_multiline(title);
@@ -724,10 +727,11 @@ pub fn prompt_theme() -> dialoguer::theme::ColorfulTheme {
 
 /// Wrap a block of text in a fast Lipgloss rounded bordered card.
 pub fn print_card(title: &str, content: &[String]) {
+    let title = crate::cli::style::sanitize_terminal_text(title);
     let body = content.join("\n");
     print!(
         "{}",
-        render_panel(BadgeTone::Neutral, "", title, &body, None)
+        render_panel(BadgeTone::Neutral, "", &title, &body, None)
     );
 }
 
@@ -895,11 +899,8 @@ mod tests {
 
                 for tone in [
                     BadgeTone::Critical,
-                    BadgeTone::Malware,
                     BadgeTone::Warning,
-                    BadgeTone::Eol,
                     BadgeTone::Info,
-                    BadgeTone::Success,
                     BadgeTone::Neutral,
                 ] {
                     let badge = render_badge(tone, "TAG");
@@ -917,15 +918,63 @@ mod tests {
                 print_info("info");
                 print_success("ok");
                 print_warning("warn");
-                print_error("err");
-                print_warning_card("Warn", "Details");
                 print_critical_card("Crit", "Details");
                 print_card("Card", &["Row 1".to_owned()]);
-                assert_eq!(clamp_panel_width(40, 20), 60);
+                assert_eq!(clamp_panel_width(0, 20), 60);
+                assert_eq!(clamp_panel_width(0, 80), 72);
+                assert_eq!(clamp_panel_width(40, 20), 22);
+                assert_eq!(clamp_panel_width(40, 50), 36);
+                assert_eq!(clamp_panel_width(10, 5), 20);
                 assert_eq!(clamp_panel_width(120, 70), 72);
                 let _theme = prompt_theme();
             },
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ui_printers_route_warnings_to_stderr_respect_quiet_and_sanitize() {
+        use crate::cli::modern_ui::{self, OutputStream};
+
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            modern_ui::configure_output(0, false);
+            let guard = modern_ui::quiesce_terminal();
+            print_info("info\x1b[31m");
+            print_success("ok\u{202e}");
+            print_warning("warn\x1b]0;pwn\x07");
+            print_header("Ctx\x1b[31m", "Title\u{202e}");
+            print_list_item("item\x1b[31m", Some("meta\u{202e}"));
+
+            let deferred = modern_ui::deferred_snapshot_for_test();
+            assert_eq!(deferred.len(), 5);
+            assert_eq!(deferred[0].0, OutputStream::Stdout);
+            assert!(deferred[0].1.contains("info[31m"));
+            assert_eq!(deferred[1].0, OutputStream::Stdout);
+            assert!(deferred[1].1.contains("ok"));
+            assert_eq!(deferred[2].0, OutputStream::Stdout);
+            assert!(deferred[2].1.contains("warn]0;pwn"));
+            assert_eq!(deferred[3].0, OutputStream::Stdout);
+            assert!(deferred[3].1.contains("[Ctx[31m] Title"));
+            assert_eq!(deferred[4].0, OutputStream::Stdout);
+            assert!(deferred[4].1.contains("item[31m"));
+            for (_, line) in &deferred {
+                assert!(!line.contains('\u{1b}'), "{line:?}");
+                assert!(!line.contains('\u{202e}'), "{line:?}");
+            }
+            drop(guard);
+
+            modern_ui::configure_output(0, true);
+            let quiet_guard = modern_ui::quiesce_terminal();
+            print_info("suppressed");
+            print_success("suppressed");
+            print_warning("still emitted");
+            let quiet_deferred = modern_ui::deferred_snapshot_for_test();
+            assert_eq!(quiet_deferred.len(), 1);
+            assert_eq!(quiet_deferred[0].0, OutputStream::Stdout);
+            assert!(quiet_deferred[0].1.contains("still emitted"));
+            drop(quiet_guard);
+            modern_ui::configure_output(0, false);
+        });
     }
 
     #[test]

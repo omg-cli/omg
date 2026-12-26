@@ -200,22 +200,8 @@ async fn extracted_update_pair_passes_preflight_and_installs_with_safe_modes() {
     // Other parallel fixtures spawn probe children while writing files.
     // Run this extraction-to-execution boundary without inherited writable
     // candidate descriptors from an unrelated fork in the test harness.
-    if env::var_os("OMG_EXTRACTED_UPDATE_PROBE_CHILD").is_none() {
-        let output = std::process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "cli::self_update::tests::extracted_update_pair_passes_preflight_and_installs_with_safe_modes",
-                "--nocapture",
-            ])
-            .env("OMG_EXTRACTED_UPDATE_PROBE_CHILD", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "isolated extracted update probe failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    const NAME: &str = "cli::self_update::tests::extracted_update_pair_passes_preflight_and_installs_with_safe_modes";
+    if crate::core::testing::run_isolated_test(NAME) {
         return;
     }
 
@@ -223,17 +209,12 @@ async fn extracted_update_pair_passes_preflight_and_installs_with_safe_modes() {
     const CLI: &[u8] = b"#!/bin/sh\nprintf 'omg 1.2.3\\n'\n";
     const DAEMON: &[u8] = b"#!/bin/sh\nprintf 'omgd 1.2.3\\n'\n";
     for prefix in ["", "omg-v1.2.3-x86_64-linux-fedora/"] {
-        let mut builder = tar::Builder::new(Vec::new());
-        for (name, content) in [("omg", CLI), ("omgd", DAEMON)] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(content.len() as u64);
-            header.set_mode(0o7777);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, format!("{prefix}{name}"), content)
-                .unwrap();
-        }
-        let bytes = gzip_bytes(&builder.into_inner().unwrap());
+        let cli_name = format!("{prefix}omg");
+        let daemon_name = format!("{prefix}omgd");
+        let bytes = gzip_bytes(&update_test_tar_with_mode(
+            &[(&cli_name, CLI), (&daemon_name, DAEMON)],
+            0o7777,
+        ));
         let root = tempfile::tempdir().unwrap();
         let extracted = root.path().join("extracted");
         let installed = root.path().join("installed");
@@ -678,7 +659,8 @@ fn parse_checksum_rejects_invalid_payloads() {
 fn download_size_accepts_the_limit_and_rejects_larger_payloads() {
     assert!(check_download_size(MAX_DOWNLOAD_BYTES, 0).is_ok());
     assert!(check_download_size(MAX_DOWNLOAD_BYTES - 1, 1).is_ok());
-    assert!(check_download_size(MAX_DOWNLOAD_BYTES, 1).is_err());
+    let over = check_download_size(MAX_DOWNLOAD_BYTES, 1).expect_err("over limit must fail");
+    assert!(over.to_string().contains("256 MiB size cap"));
     assert!(check_download_size(usize::MAX, 1).is_err());
 }
 
@@ -759,12 +741,12 @@ fn install_binary_stages_replacement_in_destination_directory() {
     }
 }
 
-fn update_test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn update_test_tar_with_mode(entries: &[(&str, &[u8])], mode: u32) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for (name, content) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_size(content.len() as u64);
-        header.set_mode(0o755);
+        header.set_mode(mode);
         header.set_cksum();
         builder
             .append_data(&mut header, name, *content)
@@ -773,11 +755,45 @@ fn update_test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     builder.into_inner().expect("finish tar")
 }
 
-fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+pub(super) fn update_test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    update_test_tar_with_mode(entries, 0o755)
+}
+
+pub(super) fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
     use std::io::Write as _;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(raw).expect("gzip tar");
     encoder.finish().expect("finish gzip")
+}
+
+pub(super) fn http_response(status: &str, content_length: usize, body: &[u8]) -> Vec<u8> {
+    let mut raw = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    raw.extend_from_slice(body);
+    raw
+}
+
+pub(super) async fn serve_responses(
+    responses: Vec<Vec<u8>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let server = tokio::spawn(async move {
+        for response in responses {
+            let (mut stream, _) = listener.accept().await.expect("accept connection");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await.expect("read request");
+            stream.write_all(&response).await.expect("write response");
+            stream.shutdown().await.expect("shutdown stream");
+        }
+    });
+    (base_url, server)
 }
 
 #[test]
@@ -817,7 +833,7 @@ fn gzip_finalization_rejects_invalid_update_streams() {
     }
 }
 
-fn update_test_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn update_test_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     gzip_bytes(&update_test_tar(entries))
 }
 
@@ -1129,7 +1145,6 @@ fn update_extraction_refuses_traversal_entry() {
 
 #[test]
 fn update_extraction_refuses_symlink_binary() {
-    use std::io::Write as _;
     let raw = {
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -1145,9 +1160,7 @@ fn update_extraction_refuses_symlink_binary() {
             .expect("append symlink");
         builder.into_inner().expect("finish tar")
     };
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(&raw).expect("gzip tar");
-    let bytes = encoder.finish().expect("finish gzip");
+    let bytes = gzip_bytes(&raw);
     let tmp = tempfile::tempdir().expect("temp dir");
     extract_update_binaries(&bytes, tmp.path(), "omg-v1.2.3-x86_64-linux-arch.tar.gz")
         .expect_err("symlink binary must fail closed");
@@ -1357,12 +1370,9 @@ async fn with_release_fixture<T>(
         stream.read_line(&mut request_line).await?;
         anyhow::ensure!(request_line == format!("GET {path} HTTP/1.1\r\n"));
         let mut stream = stream.into_inner();
-        let headers = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(headers.as_bytes()).await?;
-        stream.write_all(body).await?;
+        stream
+            .write_all(&http_response(status, body.len(), body))
+            .await?;
         Result::<()>::Ok(())
     };
     let (value, served) = tokio::time::timeout(std::time::Duration::from_secs(5), async {

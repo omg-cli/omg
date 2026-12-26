@@ -171,12 +171,25 @@ fn verify_hook_ownership_and_mode(path: &Path, metadata: &fs::Metadata) -> Resul
     )
 }
 
+fn verify_hooks_dir_safe(hooks_dir: &Path, action: &str) -> Result<()> {
+    let dir_meta = fs::symlink_metadata(hooks_dir)
+        .with_context(|| format!("Failed to inspect hooks directory {}", hooks_dir.display()))?;
+    anyhow::ensure!(
+        !dir_meta.file_type().is_symlink() && dir_meta.file_type().is_dir(),
+        "Refusing to {action} hooks in symlinked or non-directory hooks path: {}",
+        hooks_dir.display()
+    );
+    #[cfg(unix)]
+    verify_hook_ownership_and_mode(hooks_dir, &dir_meta)?;
+    Ok(())
+}
+
 /// Get the hooks directory for the current repository.
 fn get_hooks_dir() -> Result<PathBuf> {
     get_hooks_dir_at(&std::env::current_dir().context("Failed to read current directory")?)
 }
 
-fn read_hook_file(path: &Path) -> Result<Option<String>> {
+fn read_hook_file_with_metadata(path: &Path) -> Result<Option<(String, fs::Metadata)>> {
     const MAX_HOOK_BYTES: u64 = 64 * 1024;
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -211,7 +224,11 @@ fn read_hook_file(path: &Path) -> Result<Option<String>> {
         "Git hook exceeds inspection limit: {}",
         path.display()
     );
-    Ok(Some(content))
+    Ok(Some((content, metadata)))
+}
+
+fn read_hook_file(path: &Path) -> Result<Option<String>> {
+    Ok(read_hook_file_with_metadata(path)?.map(|(content, _)| content))
 }
 
 const MANAGED_HOOKS: &[(&str, &str)] = &[
@@ -225,7 +242,11 @@ pub fn install(force: bool) -> Result<()> {
     println!("{} Installing Git hooks...\n", style::header("OMG"));
 
     let hooks_dir = get_hooks_dir()?;
+    if fs::symlink_metadata(&hooks_dir).is_ok() {
+        verify_hooks_dir_safe(&hooks_dir, "install")?;
+    }
     fs::create_dir_all(&hooks_dir)?;
+    verify_hooks_dir_safe(&hooks_dir, "install")?;
 
     let mut installed = 0;
     let mut skipped = 0;
@@ -318,6 +339,9 @@ pub fn uninstall() -> Result<()> {
 }
 
 fn uninstall_from(hooks_dir: &Path) -> Result<()> {
+    if fs::symlink_metadata(hooks_dir).is_ok() {
+        verify_hooks_dir_safe(hooks_dir, "uninstall")?;
+    }
     println!("{} Uninstalling Git hooks...\n", style::header("OMG"));
 
     let mut removed = 0;
@@ -434,15 +458,13 @@ fn run_hook_in(cwd: &Path, hook_name: &str) -> Result<()> {
     verify_hook_ownership_and_mode(&hooks_dir, &dir_meta)?;
 
     let hook_path = hooks_dir.join(hook_name);
-    let Some(content) = read_hook_file(&hook_path)? else {
+    let Some((content, hook_meta)) = read_hook_file_with_metadata(&hook_path)? else {
         anyhow::bail!("Hook '{hook_name}' is not installed");
     };
+    #[cfg(not(unix))]
+    let _ = hook_meta;
     #[cfg(unix)]
-    {
-        // `read_hook_file` already opens with `O_NOFOLLOW` and checks `is_file()`.
-        let hook_meta = fs::symlink_metadata(&hook_path)?;
-        verify_hook_ownership_and_mode(&hook_path, &hook_meta)?;
-    }
+    verify_hook_ownership_and_mode(&hook_path, &hook_meta)?;
     anyhow::ensure!(
         content == expected_script,
         "Refusing to execute modified or non-OMG hook '{hook_name}': {}",
@@ -741,6 +763,26 @@ mod tests {
         // Non-git directory fails get_repo_default_hooks_dir_at.
         let non_git = tempfile::tempdir()?;
         assert!(get_repo_default_hooks_dir_at(non_git.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_rejects_symlinked_hooks_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("real-hooks");
+        fs::create_dir(&target)?;
+        fs::write(target.join("pre-commit"), PRE_COMMIT_HOOK)?;
+        let link = dir.path().join("linked-hooks");
+        std::os::unix::fs::symlink(&target, &link)?;
+
+        let err = uninstall_from(&link).expect_err("symlinked hooks dir must be rejected");
+        assert!(err.to_string().contains("symlinked or non-directory"));
+        assert!(target.join("pre-commit").is_file());
+
+        uninstall_from(&target)?;
+        assert!(!target.join("pre-commit").exists());
+        uninstall_from(&dir.path().join("missing-hooks"))?;
         Ok(())
     }
 }

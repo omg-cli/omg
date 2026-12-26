@@ -126,7 +126,7 @@ pub(super) async fn check_fedora_installed_db(
     // RPM loads per-user macros from HOME, which can redirect _dbpath away
     // from the system database. system_command also removes XDG_CONFIG_HOME.
     command.env("HOME", "/").arg("-qa");
-    match fedora_package_probe(command, deadline, "RPM installed package query").await {
+    match bounded_command_probe(command, deadline, "RPM installed package query").await {
         Ok(output)
             if output.status.success() && !output.stdout.iter().all(u8::is_ascii_whitespace) =>
         {
@@ -208,7 +208,7 @@ pub(super) async fn fedora_package_db_output(
         scratch.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let scratch = scratch
-        .tempdir_in("/tmp")
+        .tempdir()
         .context("Could not prepare isolated DNF check state")?;
     let mut command = tokio::process::Command::from(command);
     // Match the system RPM inventory probe. DNF5 still needs writable XDG
@@ -223,10 +223,10 @@ pub(super) async fn fedora_package_db_output(
         command.arg("--disablerepo=*");
     }
     command.arg("check");
-    fedora_package_probe(command, deadline, "DNF local package database check").await
+    bounded_command_probe(command, deadline, "DNF local package database check").await
 }
 
-async fn fedora_package_probe(
+async fn bounded_command_probe(
     mut command: tokio::process::Command,
     deadline: Duration,
     probe: &str,
@@ -285,10 +285,8 @@ async fn fedora_package_probe(
     .and_then(std::convert::identity);
     if result.is_err() {
         let _ = child.start_kill();
-        child
-            .wait()
-            .await
-            .with_context(|| format!("Could not reap {probe}"))?;
+        // Best-effort reap without masking the original timeout or limit error.
+        let _ = child.wait().await;
     }
     result
 }
@@ -305,12 +303,9 @@ pub(super) fn dnf_check_details(stdout: &[u8], stderr: &[u8]) -> Vec<String> {
             .filter(|line| !line.is_empty())
             .take(limit)
         {
-            details.push(
-                style::sanitize_terminal_diagnostic(line)
-                    .chars()
-                    .take(160)
-                    .collect(),
-            );
+            details.push(super::truncate_diagnostic_chars(
+                &style::sanitize_terminal_diagnostic(line),
+            ));
         }
     }
     details
@@ -343,7 +338,10 @@ pub(super) async fn check_homebrew_paths(
     brew: &std::path::Path,
     expected: [(&str, &std::path::Path); 3],
 ) -> usize {
-    if !brew.is_file() {
+    if !tokio::fs::metadata(brew)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+    {
         println!(
             "  {} Homebrew executable missing ({})",
             style::error("✗"),
@@ -358,7 +356,7 @@ pub(super) async fn check_homebrew_paths(
         match query_homebrew_path(brew, option, Duration::from_secs(5)).await {
             Ok(actual) if actual == path => {
                 if option != "--prefix" {
-                    match std::fs::read_dir(path) {
+                    match tokio::fs::read_dir(path).await {
                         Ok(_) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
@@ -381,10 +379,7 @@ pub(super) async fn check_homebrew_paths(
                 println!(
                     "  {} Homebrew {option} differs from backend: brew={}, omg={safe_path}",
                     style::error("✗"),
-                    style::sanitize_terminal_text(&actual.display().to_string())
-                        .chars()
-                        .take(160)
-                        .collect::<String>(),
+                    super::truncate_sanitized(&actual.display().to_string()),
                 );
                 issues += 1;
             }
@@ -410,14 +405,10 @@ pub(super) async fn query_homebrew_path(
     use anyhow::{bail, ensure};
 
     let mut command = tokio::process::Command::new(brew);
-    command.arg(option).kill_on_drop(true);
-    let output = tokio::time::timeout(deadline, command.output())
-        .await
-        .with_context(|| format!("{option} timed out after {deadline:?}"))?
-        .with_context(|| format!("could not execute {option}"))?;
+    command.arg(option);
+    let output = bounded_command_probe(command, deadline, option).await?;
     if !output.status.success() {
-        let detail = style::sanitize_terminal_text(&String::from_utf8_lossy(&output.stderr));
-        let detail: String = detail.chars().take(160).collect();
+        let detail = super::truncate_sanitized(&String::from_utf8_lossy(&output.stderr));
         bail!("exit {}: {detail}", output.status);
     }
     let value = String::from_utf8(output.stdout).context("Homebrew path was not UTF-8")?;
@@ -459,33 +450,13 @@ async fn check_arch_infra_at(
     let mut issues = 0;
 
     let safe_conf_path = style::sanitize_terminal_text(&conf_path.display().to_string());
-    let mut db_path: Option<String> = None;
-    if conf_path.exists() {
-        match crate::core::pacman_conf::PacmanConfig::parse(conf_path) {
-            Ok(config) => {
-                println!(
-                    "  {} pacman configuration ({safe_conf_path}, {} repos configured)",
-                    style::success("✓"),
-                    config.repos.len()
-                );
-                db_path = config.db_path;
-            }
-            Err(e) => {
-                println!(
-                    "  {} invalid pacman configuration ({safe_conf_path}): {}",
-                    style::error("✗"),
-                    style::sanitize_terminal_text(&e.to_string())
-                );
-                issues += 1;
-            }
-        }
-    } else {
-        println!(
-            "  {} pacman configuration missing ({safe_conf_path})",
-            style::error("✗"),
-        );
-        issues += 1;
-    }
+    let conf_path_owned = conf_path.to_path_buf();
+    let parsed_config = tokio::task::spawn_blocking(move || {
+        crate::core::pacman_conf::PacmanConfig::parse(&conf_path_owned)
+    })
+    .await;
+    let (config_issues, db_path) = handle_pacman_config_result(&safe_conf_path, parsed_config);
+    issues += config_issues;
 
     let local_dir = match local_dir_result {
         Ok(path) => path,
@@ -495,42 +466,48 @@ async fn check_arch_infra_at(
                 style::error("✗"),
                 style::sanitize_terminal_text(&error.to_string())
             );
-            return issues + 1 + check_pacman_lock(db_path.as_deref());
+            return issues + 1 + check_pacman_lock_async(db_path).await;
         }
     };
     let safe_local_dir = style::sanitize_terminal_text(&local_dir.display().to_string());
-    if local_dir.is_dir() {
+    if tokio::fs::metadata(&local_dir)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
         let health = check_health(&local_dir).await;
         issues += alpm_health_issue_count(&health);
         match health {
             Ok(observed) => {
                 let packages = observed.packages;
-                if let Err(error) = &observed.native {
-                    println!(
-                        "  {} ALPM native database check failed ({safe_local_dir}): {}",
-                        style::error("✗"),
-                        style::sanitize_terminal_text(&error.to_string())
-                    );
-                    for entry in &observed.missing {
+                match &observed.native {
+                    Ok(()) => {
                         println!(
-                            "  {} ALPM dependency unsatisfied: {} requires {}",
-                            style::error("✗"),
-                            style::sanitize_terminal_text(&entry.package),
-                            style::sanitize_terminal_text(&entry.dependency)
+                            "  {} ALPM local package database ({safe_local_dir}, {packages} packages verified), dependencies/conflicts/ownership verified",
+                            style::success("✓"),
                         );
                     }
-                }
-                if observed.native.is_ok() {
-                    println!(
-                        "  {} ALPM local package database ({safe_local_dir}, {packages} packages verified), dependencies/conflicts/ownership verified",
-                        style::success("✓"),
-                    );
-                } else if !observed.missing.is_empty() {
-                    println!(
-                        "  {} ALPM local package database inconsistent: {} of {packages} dependencies unmet ({safe_local_dir})",
-                        style::error("✗"),
-                        observed.missing.len(),
-                    );
+                    Err(error) => {
+                        println!(
+                            "  {} ALPM native database check failed ({safe_local_dir}): {}",
+                            style::error("✗"),
+                            style::sanitize_terminal_text(&error.to_string())
+                        );
+                        for entry in &observed.missing {
+                            println!(
+                                "  {} ALPM dependency unsatisfied: {} requires {}",
+                                style::error("✗"),
+                                style::sanitize_terminal_text(&entry.package),
+                                style::sanitize_terminal_text(&entry.dependency)
+                            );
+                        }
+                        if !observed.missing.is_empty() {
+                            println!(
+                                "  {} ALPM local package database inconsistent: {} unmet dependencies across {packages} packages ({safe_local_dir})",
+                                style::error("✗"),
+                                observed.missing.len(),
+                            );
+                        }
+                    }
                 }
             }
             Err(error) => println!(
@@ -547,9 +524,78 @@ async fn check_arch_infra_at(
         issues += 1;
     }
 
-    issues += check_pacman_lock(db_path.as_deref());
+    issues += check_pacman_lock_async(db_path).await;
 
     issues
+}
+
+#[cfg(feature = "arch")]
+fn handle_pacman_config_result(
+    safe_conf_path: &str,
+    parsed_config: std::result::Result<
+        Result<crate::core::pacman_conf::PacmanConfig>,
+        tokio::task::JoinError,
+    >,
+) -> (usize, Option<String>) {
+    match parsed_config {
+        Ok(Ok(config)) => {
+            println!(
+                "  {} pacman configuration ({safe_conf_path}, {} repos configured)",
+                style::success("✓"),
+                config.repos.len()
+            );
+            (0, config.db_path)
+        }
+        Ok(Err(e))
+            if e.root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            println!(
+                "  {} pacman configuration missing ({safe_conf_path})",
+                style::error("✗"),
+            );
+            (1, None)
+        }
+        Ok(Err(e)) => {
+            println!(
+                "  {} invalid pacman configuration ({safe_conf_path}): {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&e.to_string())
+            );
+            (1, None)
+        }
+        Err(e) => {
+            println!(
+                "  {} failed to read pacman configuration ({safe_conf_path}): {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&e.to_string())
+            );
+            (1, None)
+        }
+    }
+}
+
+#[cfg(feature = "arch")]
+async fn check_pacman_lock_async(db_path: Option<String>) -> usize {
+    handle_pacman_lock_join(
+        tokio::task::spawn_blocking(move || check_pacman_lock(db_path.as_deref())).await,
+    )
+}
+
+#[cfg(feature = "arch")]
+fn handle_pacman_lock_join(result: std::result::Result<usize, tokio::task::JoinError>) -> usize {
+    match result {
+        Ok(issues) => issues,
+        Err(error) => {
+            println!(
+                "  {} Database lock check failed: {}",
+                style::error("✗"),
+                style::sanitize_terminal_text(&error.to_string())
+            );
+            1
+        }
+    }
 }
 
 #[cfg(feature = "arch")]
@@ -786,8 +832,18 @@ mod coverage_tests {
         .await;
         assert_eq!(issues, 2);
 
-        // 6. Exercise check_arch_infra() and check_fedora_infra() non-test-mode entries
-        let _ = check_arch_infra().await;
-        let _ = check_fedora_infra().await;
+        // 6. JoinError branches for config parse and database lock tasks
+        let cfg_join_err =
+            tokio::task::spawn_blocking(|| -> Result<crate::core::pacman_conf::PacmanConfig> {
+                panic!("simulated cfg panic")
+            })
+            .await;
+        assert_eq!(
+            handle_pacman_config_result("/etc/pacman.conf", cfg_join_err),
+            (1, None)
+        );
+        let lock_join_err =
+            tokio::task::spawn_blocking(|| -> usize { panic!("simulated lock panic") }).await;
+        assert_eq!(handle_pacman_lock_join(lock_join_err), 1);
     }
 }

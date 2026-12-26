@@ -1523,7 +1523,13 @@ exit 1
     def local_fixture_product():
         source = (ROOT / 'src/cli/tool.rs').read_text()
         start = source.index('const TOOL_REGISTRY:')
-        records = re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)', source[start:source.index('];', start)])
+        records = [
+            (name, f'{manager.lower()}:{package}', desc, cat)
+            for name, manager, package, desc, cat in re.findall(
+                r'reg\(\s*"([^"]+)"\s*,\s*ToolManager::(\w+)\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)',
+                source[start:source.index('];', start)],
+            )
+        ]
         return 'python3 - "$@" <<\'PY\'\nREGISTRY = ' + repr(records) + '\n' + r'''
 import datetime, hashlib, json, os, pathlib, pwd, subprocess, time, tomllib
 mutant = 'none'

@@ -13,22 +13,16 @@ use super::{MAX_REPLACEMENT_HOPS, enforce_install_policy};
 
 pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> Result<()> {
     let pm = get_package_manager()?;
-    let policy =
-        crate::core::security::SecurityPolicy::load_default().map_err(anyhow::Error::from)?;
-    let vulnerability_scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
+    let policy = std::sync::Arc::new(
+        crate::core::security::SecurityPolicy::load_default().map_err(anyhow::Error::from)?,
+    );
+    let vulnerability_scanner =
+        std::sync::Arc::new(crate::core::security::vulnerability::VulnerabilityScanner::new());
 
     modern_ui::print_phase_header(
         "📦",
         "Install",
-        &format!(
-            "{} {}",
-            packages.len(),
-            if packages.len() == 1 {
-                "package"
-            } else {
-                "packages"
-            }
-        ),
+        &crate::cli::packages::common::pluralize_packages(packages.len()),
     );
 
     let pb = modern_ui::modern_spinner("Resolving", "package sources");
@@ -60,7 +54,7 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
         if let Some(info) = official_info {
             enforce_install_policy(
                 &policy,
-                &vulnerability_scanner,
+                vulnerability_scanner.as_ref(),
                 &info.name,
                 &info.version,
                 policy.arch_repository_origin(&info.repo),
@@ -101,6 +95,8 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
                 error,
                 yes,
                 replacement_hops,
+                &policy,
+                &vulnerability_scanner,
             )
             .await?;
         }
@@ -111,6 +107,8 @@ pub async fn install(packages: &[String], yes: bool, replacement_hops: u32) -> R
                 anyhow::anyhow!("Package not found in official repos"),
                 yes,
                 replacement_hops,
+                std::sync::Arc::clone(&policy),
+                std::sync::Arc::clone(&vulnerability_scanner),
             )
             .await?;
         }
@@ -132,6 +130,10 @@ async fn handle_official_install_error(
     error: anyhow::Error,
     yes: bool,
     replacement_hops: u32,
+    policy: &std::sync::Arc<crate::core::security::SecurityPolicy>,
+    vulnerability_scanner: &std::sync::Arc<
+        crate::core::security::vulnerability::VulnerabilityScanner,
+    >,
 ) -> Result<()> {
     let Some(name) = extract_missing_package(&error.to_string(), recorded_official)
         .filter(|name| !name.contains('/'))
@@ -143,15 +145,23 @@ async fn handle_official_install_error(
         pm,
         recorded_official,
         &name,
-        handle_missing_package(name.clone(), error, yes, replacement_hops),
+        handle_missing_package(
+            name.clone(),
+            error,
+            yes,
+            replacement_hops,
+            std::sync::Arc::clone(policy),
+            std::sync::Arc::clone(vulnerability_scanner),
+        ),
     )
     .await
 }
 
 fn packages_excluding(packages: &[String], excluded: &[String]) -> Vec<String> {
+    let excluded: std::collections::HashSet<&str> = excluded.iter().map(String::as_str).collect();
     packages
         .iter()
-        .filter(|package| !excluded.contains(*package))
+        .filter(|package| !excluded.contains(package.as_str()))
         .cloned()
         .collect()
 }
@@ -193,18 +203,17 @@ fn history_package_name(package: &str) -> String {
             .to_owned();
     }
 
-    try_local_package_name(package).unwrap_or_else(|error| {
-        // History must retain the package operation's original error even when
-        // an invalid local archive has no readable metadata.
-        tracing::warn!("Could not read local package name for history: {error}");
-        crate::core::security::artifact::handoff_original(package)
-            .unwrap_or(package)
-            .to_string()
-    })
-}
-
-fn try_local_package_name(package: &str) -> Result<String> {
-    Ok(crate::package_managers::alpm_ops::load_local_package_metadata(package)?.name)
+    crate::package_managers::alpm_ops::load_local_package_metadata(package).map_or_else(
+        |error| {
+            // History must retain the package operation's original error even when
+            // an invalid local archive has no readable metadata.
+            tracing::warn!("Could not read local package name for history: {error}");
+            crate::core::security::artifact::handoff_original(package)
+                .unwrap_or(package)
+                .to_string()
+        },
+        |metadata| metadata.name,
+    )
 }
 
 fn local_archive_preview(
@@ -218,23 +227,17 @@ fn local_archive_preview(
 }
 
 pub async fn install_dry_run(packages: &[String]) -> Result<()> {
-    use comfy_table::{Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
-
     modern_ui::print_phase_header("📋", "Install Preview", "dry run");
 
-    let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_header(vec!["Package", "Version", "Size", "Status"]);
+    let mut table = super::install_preview_table();
 
     let mut total_size: u64 = 0;
     for pkg_name in packages {
         if let Some(info) = local_archive_preview(pkg_name)? {
             let size_mb = info.installed_size as f64 / 1024.0 / 1024.0;
             table.add_row(vec![
-                style::emphasis(&info.name),
-                style::accent(&info.version.to_string()),
+                style::emphasis(&style::sanitize_terminal_text(&info.name)),
+                style::accent(&style::sanitize_terminal_text(&info.version.to_string())),
                 format!("{size_mb:.2} MB installed"),
                 format!("{} Local archive", style::positive("✓")),
             ]);
@@ -247,24 +250,26 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
                 total_size += info.download_size.unwrap_or(0);
 
                 table.add_row(vec![
-                    style::emphasis(&info.name),
-                    style::accent(&info.version.to_string()),
+                    style::emphasis(&style::sanitize_terminal_text(&info.name)),
+                    style::accent(&style::sanitize_terminal_text(&info.version.to_string())),
                     format!("{size_mb:.2} MB"),
                     format!("{} Official", style::positive("✓")),
                 ]);
             }
             Ok(None) => {
                 if pkg_name.contains('/')
-                    || !permits_live_lookup(crate::package_managers::resolve_backend()?)
+                    || crate::package_managers::resolve_backend()?
+                        == crate::package_managers::Backend::Mock
                 {
                     anyhow::bail!("Package '{pkg_name}' was not found");
                 }
-                let (info, _) = resolve_aur_package(pkg_name)
+                let aur = AurClient::new()?;
+                let (info, _) = resolve_aur_package(&aur, pkg_name)
                     .await
                     .with_context(|| format!("Package '{pkg_name}' was not found"))?;
                 table.add_row(vec![
-                    style::emphasis(&info.name),
-                    style::community(&info.version.to_string()),
+                    style::emphasis(&style::sanitize_terminal_text(&info.name)),
+                    style::community(&style::sanitize_terminal_text(&info.version.to_string())),
                     String::new(),
                     format!("{} AUR", style::positive("✓")),
                 ]);
@@ -280,13 +285,7 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
         style::accent("→"),
         style::emphasis(&format!("{:.2} MB", total_size as f64 / 1024.0 / 1024.0))
     );
-    println!();
-    println!(
-        "  {} {} No changes will be made (dry run)",
-        style::info("ℹ"),
-        style::dim("•")
-    );
-    println!();
+    ui::print_dry_run_preview_footer();
 
     Ok(())
 }
@@ -335,13 +334,27 @@ fn handle_missing_package(
     original_error: anyhow::Error,
     yes: bool,
     replacement_hops: u32,
+    policy: std::sync::Arc<crate::core::security::SecurityPolicy>,
+    vulnerability_scanner: std::sync::Arc<
+        crate::core::security::vulnerability::VulnerabilityScanner,
+    >,
 ) -> BoxFuture<'static, Result<()>> {
     Box::pin(async move {
-        if !permits_live_lookup(crate::package_managers::resolve_backend()?) {
+        if crate::package_managers::resolve_backend()? == crate::package_managers::Backend::Mock {
             return Err(mock_missing_error(&pkg_name, original_error));
         }
-        match try_aur_package(&pkg_name).await {
-            Ok(aur_pkg) => return handle_aur_package(aur_pkg, yes).await,
+        let aur_client = AurClient::new()?;
+        match try_aur_package(&aur_client, &pkg_name).await {
+            Ok(aur_pkg) => {
+                return handle_aur_package(
+                    aur_pkg,
+                    yes,
+                    &policy,
+                    &vulnerability_scanner,
+                    Some(&aur_client),
+                )
+                .await;
+            }
             Err(error) if is_aur_not_found(&error) => {}
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -409,10 +422,6 @@ fn handle_missing_package(
     })
 }
 
-fn permits_live_lookup(backend: crate::package_managers::Backend) -> bool {
-    backend != crate::package_managers::Backend::Mock
-}
-
 fn mock_missing_error(package: &str, original_error: anyhow::Error) -> anyhow::Error {
     original_error.context(format!(
         "Package '{package}' not found. Suggestion: use 'omg search' to check available package names"
@@ -468,21 +477,23 @@ fn select_aur_candidate(
         .or_else(|| exact_match.cloned().map(|package| (package, false)))
 }
 
-async fn resolve_aur_package(pkg_name: &str) -> Result<(crate::core::Package, bool)> {
-    let aur = AurClient::new()?;
+async fn resolve_aur_package(
+    aur: &AurClient,
+    pkg_name: &str,
+) -> Result<(crate::core::Package, bool)> {
     let results = aur.search(pkg_name).await?;
     select_aur_candidate(&results, pkg_name).ok_or_else(|| AurLookupError::NotFound.into())
 }
 
-async fn try_aur_package(pkg_name: &str) -> Result<crate::core::Package> {
-    let (package, preferred_binary) = resolve_aur_package(pkg_name).await?;
+async fn try_aur_package(aur: &AurClient, pkg_name: &str) -> Result<crate::core::Package> {
+    let (package, preferred_binary) = resolve_aur_package(aur, pkg_name).await?;
 
     if preferred_binary {
         println!();
         println!(
             "  {} Found pre-built binary package: {}",
             style::accent("→"),
-            style::positive(&package.name)
+            style::positive(&style::sanitize_terminal_text(&package.name))
         );
         println!(
             "  {} This installs in seconds instead of compiling from source",
@@ -493,13 +504,59 @@ async fn try_aur_package(pkg_name: &str) -> Result<crate::core::Package> {
     Ok(package)
 }
 
-async fn handle_aur_package(aur_pkg: crate::core::Package, yes: bool) -> Result<()> {
-    let policy =
-        crate::core::security::SecurityPolicy::load_default().map_err(anyhow::Error::from)?;
-    let vulnerability_scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
+async fn handle_aur_package(
+    aur_pkg: crate::core::Package,
+    yes: bool,
+    policy: &crate::core::security::SecurityPolicy,
+    vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
+    aur_client: Option<&AurClient>,
+) -> Result<()> {
+    let confirm_label = format!(
+        "Install {} from AUR?",
+        style::sanitize_terminal_text(&aur_pkg.name)
+    );
+    handle_aur_package_with(
+        aur_pkg,
+        yes,
+        policy,
+        vulnerability_scanner,
+        crate::cli::packages::common::confirm_prompt(
+            confirm_label,
+            false,
+            yes,
+            console::user_attended(),
+            "AUR installation",
+        ),
+        |name| async move {
+            let owned_client;
+            let aur_client = if let Some(client) = aur_client {
+                client
+            } else {
+                owned_client = AurClient::new()?;
+                &owned_client
+            };
+            aur_client.install(&name).await
+        },
+    )
+    .await
+}
+
+async fn handle_aur_package_with<C, I, Fut>(
+    aur_pkg: crate::core::Package,
+    yes: bool,
+    policy: &crate::core::security::SecurityPolicy,
+    vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
+    confirm: C,
+    install_fn: I,
+) -> Result<()>
+where
+    C: std::future::Future<Output = Result<bool>>,
+    I: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     enforce_install_policy(
-        &policy,
-        &vulnerability_scanner,
+        policy,
+        vulnerability_scanner,
         &aur_pkg.name,
         &aur_pkg.version,
         crate::package_managers::types::SecurityOrigin::AurArchive,
@@ -512,24 +569,10 @@ async fn handle_aur_package(aur_pkg: crate::core::Package, yes: bool) -> Result<
         &aur_pkg.description,
     );
 
-    // The confirmation prompt performs blocking TTY reads; run it on a
-    // blocking thread so the async executor is never stalled.
-    let should_install = if yes {
+    if yes {
         modern_ui::print_info("Auto-accepting (--yes flag)");
-        true
-    } else if console::user_attended() {
-        let prompt = format!("Install {} from AUR?", aur_pkg.name);
-        tokio::task::spawn_blocking(move || {
-            dialoguer::Confirm::with_theme(&ui::prompt_theme())
-                .with_prompt(prompt)
-                .default(false)
-                .interact()
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("Confirmation prompt task failed: {error}"))??
-    } else {
-        false
-    };
+    }
+    let should_install = confirm.await?;
 
     if !should_install {
         modern_ui::print_error("Installation cancelled");
@@ -542,13 +585,15 @@ async fn handle_aur_package(aur_pkg: crate::core::Package, yes: bool) -> Result<
 
     modern_ui::print_aur_build_phase("Building", &aur_pkg.name);
 
-    let aur_client = AurClient::new()?;
-    let outcome = aur_client.install(&aur_pkg.name).await;
+    let outcome = install_fn(aur_pkg.name.clone()).await;
     // Record with the identity actually present in the local database: AUR
     // builds can produce package names/versions that differ from the AUR
     // metadata the user requested.
     let installed_version = if outcome.is_ok() {
-        installed_package_version(&aur_pkg.name)
+        let name = aur_pkg.name.clone();
+        tokio::task::spawn_blocking(move || installed_package_version(&name))
+            .await
+            .unwrap_or(None)
     } else {
         None
     };
@@ -605,9 +650,8 @@ fn installed_package_version(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_double::{StubOutcome, StubScanner};
     use super::*;
-    use std::future::Future;
-    use std::pin::Pin;
 
     #[test]
     fn installed_package_version_returns_none_for_absent_package() {
@@ -649,20 +693,6 @@ mod tests {
     }
 
     #[test]
-    fn selected_mock_cannot_enter_live_lookup() {
-        use crate::package_managers::Backend;
-        assert!(!permits_live_lookup(Backend::Mock));
-        for backend in [
-            Backend::Arch,
-            Backend::Debian,
-            Backend::Fedora,
-            Backend::MacOS,
-        ] {
-            assert!(permits_live_lookup(backend));
-        }
-    }
-
-    #[test]
     fn mock_missing_keeps_original_operation_error() {
         let original =
             std::io::Error::new(std::io::ErrorKind::NotFound, "official fixture missing");
@@ -677,73 +707,6 @@ mod tests {
             .expect("original I/O error remains in the chain");
         assert_eq!(original.kind(), std::io::ErrorKind::NotFound);
         assert!(format!("{error:#}").contains("official fixture missing"));
-    }
-
-    struct FixtureSource {
-        calls: std::sync::atomic::AtomicUsize,
-        vulnerable: bool,
-    }
-
-    impl crate::core::security::vulnerability::VulnerabilitySource for FixtureSource {
-        fn assess_packages<'a>(
-            &'a self,
-            packages: &'a [crate::package_managers::types::SecurityPackage],
-            evidence_use: crate::core::security::vulnerability::AssessmentUse,
-        ) -> Pin<
-            Box<
-                dyn Future<
-                        Output = std::result::Result<
-                            Vec<crate::core::security::vulnerability::PackageAssessment>,
-                            crate::core::security::vulnerability::VulnerabilityError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            assert_eq!(packages.len(), 1);
-            assert_eq!(packages[0].name, "example");
-            assert_eq!(packages[0].version, "1.0-1");
-            assert_eq!(
-                evidence_use,
-                crate::core::security::vulnerability::AssessmentUse::Admission
-            );
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async move {
-                Ok(packages
-                    .iter()
-                    .cloned()
-                    .map(|package| {
-                        let findings = if self.vulnerable {
-                            vec![crate::core::security::scan::Vulnerability {
-                                id: "CVE-test".into(),
-                                summary: "known vulnerability".into(),
-                                score: None,
-                                advisory_severity: None,
-                                native_advisory: None,
-                                applicability:
-                                    crate::core::security::scan::FindingApplicability::Applicable,
-                                affected_installed: vec![
-                                    crate::core::security::scan::InstalledIdentity::from(&package),
-                                ],
-                            }]
-                        } else {
-                            Vec::new()
-                        };
-                        crate::core::security::vulnerability::PackageAssessment {
-                            package,
-                            coverage:
-                                crate::core::security::vulnerability::PackageCoverage::Assessed {
-                                    provenance:
-                                        crate::core::security::scan::AdvisoryProvenance::Osv {
-                                            ecosystem: "fixture".into(),
-                                        },
-                                },
-                            findings,
-                        }
-                    })
-                    .collect())
-            })
-        }
     }
 
     #[test]
@@ -796,10 +759,7 @@ mod tests {
         for (mut policy, origin, license) in cases {
             policy.advisory_requirement =
                 crate::core::security::policy::AdvisoryRequirement::Review;
-            let scanner = FixtureSource {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                vulnerable: false,
-            };
+            let scanner = StubScanner::new(StubOutcome::Clean);
             let error = runtime
                 .block_on(enforce_install_policy(
                     &policy, &scanner, "example", &version, origin, license,
@@ -833,10 +793,7 @@ mod tests {
             ..SecurityPolicy::default()
         };
         let version = crate::package_managers::parse_version_or_zero("1.0-1");
-        let scanner = FixtureSource {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            vulnerable: false,
-        };
+        let scanner = StubScanner::new(StubOutcome::Clean);
         temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
             let error = runtime
                 .block_on(enforce_install_policy(
@@ -892,10 +849,7 @@ mod tests {
                     advisory_requirement: AdvisoryRequirement::FreshSnapshot,
                     ..SecurityPolicy::default()
                 };
-                let scanner = FixtureSource {
-                    calls: std::sync::atomic::AtomicUsize::new(0),
-                    vulnerable: false,
-                };
+                let scanner = StubScanner::new(StubOutcome::Clean);
                 let version = crate::package_managers::parse_version_or_zero("1.0-1");
                 let origin = SecurityOrigin::ArchRepository {
                     repository: "core".into(),
@@ -950,10 +904,7 @@ mod tests {
                 ..crate::core::security::SecurityPolicy::default()
             };
             let version = crate::package_managers::parse_version_or_zero("1.0-1");
-            let scanner = FixtureSource {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                vulnerable: true,
-            };
+            let scanner = StubScanner::new(StubOutcome::Vulnerable);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1003,10 +954,7 @@ mod tests {
             ));
             assert_eq!(scanner.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-            let clean_scanner = FixtureSource {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                vulnerable: false,
-            };
+            let clean_scanner = StubScanner::new(StubOutcome::Clean);
             runtime
                 .block_on(enforce_install_policy(
                     &policy,
@@ -1039,17 +987,11 @@ mod tests {
         let local = database.join("local");
         std::fs::create_dir_all(&local).expect("private package database");
         std::fs::write(local.join("ALPM_DB_VERSION"), b"9\n").expect("database version");
-        struct ResetPaths;
-        impl Drop for ResetPaths {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-            }
-        }
         crate::core::paths::set_test_overrides(
             Some(directory.path().to_path_buf()),
             Some(database.clone()),
         );
-        let _reset = ResetPaths;
+        let _reset = super::super::super::test_support::RestoreAlpm;
         let handle =
             crate::package_managers::alpm_ops::open_default_alpm().expect("private ALPM handle");
         assert_eq!(std::path::Path::new(handle.root()), directory.path());
@@ -1101,9 +1043,18 @@ mod tests {
                 ("OMG_CACHE_DIR", Some(cache.as_os_str())),
             ],
             || {
+                let policy = crate::core::security::SecurityPolicy::load_default()
+                    .expect("load fixture policy");
+                let scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
                 for yes in [false, true] {
                     let error = runtime
-                        .block_on(handle_aur_package(aur_package("policy-denied-aur"), yes))
+                        .block_on(handle_aur_package(
+                            aur_package("policy-denied-aur"),
+                            yes,
+                            &policy,
+                            &scanner,
+                            None,
+                        ))
                         .expect_err("source policy must refuse before confirmation or build");
                     assert!(
                         matches!(
@@ -1286,7 +1237,7 @@ mod tests {
                         }
                         let result = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            resolve_aur_package("ztool"),
+                            resolve_aur_package(&client, "ztool"),
                         )
                         .await?;
                         if let Some((name, version, preferred)) = expected {
@@ -1493,6 +1444,9 @@ mod tests {
         let pm: std::sync::Arc<dyn crate::package_managers::PackageManager> = std::sync::Arc::new(
             crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path()),
         );
+        let policy = std::sync::Arc::new(crate::core::security::SecurityPolicy::default());
+        let scanner =
+            std::sync::Arc::new(crate::core::security::vulnerability::VulnerabilityScanner::new());
         let mut unrelated = vec!["vim".to_string()];
         let passthrough = handle_official_install_error(
             &pm,
@@ -1500,6 +1454,8 @@ mod tests {
             anyhow::anyhow!("other error"),
             true,
             0,
+            &policy,
+            &scanner,
         )
         .await
         .expect_err("unrelated error must propagate");
@@ -1521,10 +1477,194 @@ mod tests {
                     err,
                     true,
                     0,
+                    &policy,
+                    &scanner,
                 ))
             },
         );
         assert!(result.is_err());
         assert!(recorded.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn aur_dry_run_missing_package_and_handler_cover_offline_paths() -> Result<()> {
+        const NAME: &str = "cli::packages::install::arch::tests::aur_dry_run_missing_package_and_handler_cover_offline_paths";
+        (!crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME))
+        .then(aur_dry_run_missing_package_and_handler_cover_offline_paths_inner)
+        .transpose()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn aur_dry_run_missing_package_and_handler_cover_offline_paths_inner() -> Result<()> {
+        use std::io::Write as _;
+
+        let (_alpm_dir, root, db) = super::super::super::test_support::create_alpm_fixture();
+        let mut core_db = flate2::write::GzEncoder::new(
+            std::fs::File::create(db.join("sync/core.db"))?,
+            flate2::Compression::fast(),
+        );
+        core_db.write_all(&[0u8; 1024])?;
+        core_db.finish()?;
+        let _restore = super::super::super::test_support::RestoreAlpm;
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+        crate::core::paths::set_test_overrides(Some(root.clone()), Some(db.clone()));
+
+        let directory = tempfile::tempdir()?;
+        let pacman_conf = directory.path().join("pacman.conf");
+        let pacman_conf_body = format!(
+            "[options]\nRootDir = {}\nDBPath = {}\nSigLevel = Never\n\n[core]\nServer = file:///nonexistent\n",
+            root.display(),
+            db.display()
+        );
+        std::fs::write(&pacman_conf, pacman_conf_body)?;
+        let cache = directory.path().join("cache");
+        let meta_dir = cache.join("aur/_meta");
+        let config = directory.path().join("config");
+        let data = directory.path().join("data");
+        std::fs::create_dir_all(&meta_dir)?;
+        std::fs::create_dir_all(&config)?;
+        std::fs::create_dir_all(&data)?;
+        let config_body = "[aur]\nuse_metadata_archive = true\nmetadata_cache_ttl_secs = 300\n";
+        std::fs::write(config.join("config.toml"), config_body)?;
+
+        let archive_path = meta_dir.join("packages-meta-ext-v1.json.gz");
+        let index_path = meta_dir.join("packages-meta-ext-v1.rkyv");
+        let records = vec![
+            serde_json::json!({
+                "Name": "ztool",
+                "Version": "1.0-1",
+                "Description": "source fixture",
+                "Maintainer": null,
+                "LastModified": 1
+            }),
+            serde_json::json!({
+                "Name": "ztool-bin",
+                "Version": "2.0-1",
+                "Description": "binary fixture",
+                "Maintainer": null,
+                "LastModified": 1
+            }),
+        ];
+        let mut gzip = flate2::write::GzEncoder::new(
+            std::fs::File::create(&archive_path)?,
+            flate2::Compression::fast(),
+        );
+        gzip.write_all(&serde_json::to_vec(&records)?)?;
+        gzip.finish()?;
+        crate::package_managers::build_test_aur_index(&archive_path, &index_path)?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        temp_env::with_vars(
+            [
+                ("OMG_CACHE_DIR", Some(cache.as_os_str())),
+                ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                ("OMG_DATA_DIR", Some(data.as_os_str())),
+                ("OMG_PACMAN_CONF", Some(pacman_conf.as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_MODE", None),
+                ("OMG_TEST_DISTRO", None),
+                ("SUDO_USER", None),
+                ("SUDO_HOME", None),
+                ("DOAS_USER", None),
+            ],
+            || -> Result<()> {
+                crate::package_managers::aur_metadata::publish_test_metadata(&archive_path)?;
+                runtime.block_on(async {
+                    install_dry_run(&["ztool".to_string()]).await?;
+
+                    let scanner = std::sync::Arc::new(
+                        crate::core::security::vulnerability::VulnerabilityScanner::new(),
+                    );
+                    let deny_aur = std::sync::Arc::new(crate::core::security::SecurityPolicy {
+                        allow_aur: false,
+                        ..crate::core::security::SecurityPolicy::default()
+                    });
+                    let denied = handle_missing_package(
+                        "ztool".to_string(),
+                        anyhow::anyhow!("missing official"),
+                        true,
+                        0,
+                        deny_aur,
+                        std::sync::Arc::clone(&scanner),
+                    )
+                    .await
+                    .expect_err("AUR policy denial must stop before build");
+                    assert!(
+                        denied
+                            .downcast_ref::<crate::core::security::PolicyError>()
+                            .is_some()
+                    );
+
+                    let allow_aur =
+                        std::sync::Arc::new(crate::core::security::SecurityPolicy::default());
+                    let absent = handle_missing_package(
+                        "absent-aur-coverage-fixture".to_string(),
+                        anyhow::anyhow!("missing official"),
+                        true,
+                        0,
+                        std::sync::Arc::clone(&allow_aur),
+                        std::sync::Arc::clone(&scanner),
+                    )
+                    .await
+                    .expect_err("absent AUR package must propagate original error");
+                    assert!(absent.to_string().contains("missing official"));
+
+                    let aur_client = AurClient::new()?;
+                    let _ = handle_aur_package(
+                        aur_package("../invalid"),
+                        true,
+                        &allow_aur,
+                        &scanner,
+                        None,
+                    )
+                    .await
+                    .expect_err("invalid AUR package name must fail offline");
+                    let _ = handle_aur_package(
+                        aur_package("../invalid"),
+                        true,
+                        &allow_aur,
+                        &scanner,
+                        Some(&aur_client),
+                    )
+                    .await
+                    .expect_err("invalid AUR package name with client must fail offline");
+
+                    fn noop_aur_install(_: String) -> std::future::Ready<Result<()>> {
+                        std::future::ready(Ok(()))
+                    }
+
+                    let cancelled = handle_aur_package_with(
+                        aur_package("demo-aur"),
+                        false,
+                        &allow_aur,
+                        &scanner,
+                        std::future::ready(Ok(false)),
+                        noop_aur_install,
+                    )
+                    .await
+                    .expect_err("cancelled AUR install must return error");
+                    assert!(cancelled.to_string().contains("cancelled"));
+
+                    handle_aur_package_with(
+                        aur_package("demo-aur"),
+                        true,
+                        &allow_aur,
+                        &scanner,
+                        std::future::ready(Ok(true)),
+                        noop_aur_install,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            },
+        )
     }
 }
