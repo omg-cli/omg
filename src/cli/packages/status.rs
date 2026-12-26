@@ -250,3 +250,39 @@ fn write_status_report(report: &StatusData) -> Result<()> {
     stdout.flush()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn fast_status_fallback_renders_report_via_mock_backend() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let missing_socket = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                missing_socket.path(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .expect("private tempdir");
+        }
+        let sock = missing_socket.path().join("absent.sock");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_BACKEND", Some("mock")),
+                ("OMG_DATA_DIR", missing_socket.path().to_str()),
+                ("OMG_SOCKET_PATH", sock.to_str()),
+            ],
+            || {
+                rt.block_on(status(true)).expect("fast status succeeds");
+            },
+        );
+    }
+}

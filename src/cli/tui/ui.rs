@@ -2404,4 +2404,35 @@ mod tests {
         assert!(frame.contains("3.12.9-custom-…"), "{frame}");
         assert!(frame.contains("● Active"), "{frame}");
     }
+
+    #[test]
+    fn recent_activity_renders_succeeded_and_failed_transactions() {
+        use crate::core::history::{Transaction, TransactionType};
+
+        let mut app = app_on(Tab::Dashboard);
+        let now = jiff::Timestamp::now();
+        app.history = vec![
+            Transaction {
+                id: "tx-ok".to_string(),
+                timestamp: now,
+                transaction_type: TransactionType::Install,
+                changes: Vec::new(),
+                success: true,
+            },
+            Transaction {
+                id: "tx-fail".to_string(),
+                timestamp: now,
+                transaction_type: TransactionType::Remove,
+                changes: Vec::new(),
+                success: false,
+            },
+        ];
+        app.history_loaded = true;
+
+        let frame = render_app(&app, 160, 40);
+        assert!(frame.contains("Install"), "{frame}");
+        assert!(frame.contains("Remove"), "{frame}");
+        assert!(frame.contains('✓'), "{frame}");
+        assert!(frame.contains('✗'), "{frame}");
+    }
 }
