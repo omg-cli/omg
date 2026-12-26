@@ -1946,7 +1946,18 @@ async fn fetch_aur_rpc<R: DeserializeOwned>(url: &str) -> Result<R> {
                     Err(error) => return Err(error),
                 }
             }
-            Err(error) if crate::core::http::is_retryable_error(&error) => {
+            Err(error)
+                if crate::core::http::is_retryable_error(&error)
+                    && !std::iter::successors(Some(&error as &dyn std::error::Error), |e| {
+                        e.source()
+                    })
+                    .any(|e| {
+                        let msg = e.to_string();
+                        msg.contains("certificate")
+                            || msg.contains("TLS")
+                            || msg.contains("UnknownIssuer")
+                    }) =>
+            {
                 last_error = Some(redact_aur_transport_error(error));
             }
             Err(error) => return Err(redact_aur_transport_error(error)),
