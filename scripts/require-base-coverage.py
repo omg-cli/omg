@@ -229,7 +229,7 @@ def download(run, commit, destination, name="coverage-lcov", *, artifact=None):
             if (len(members) != 1 or members[0].filename != leaf
                     or members[0].is_dir() or not 0 < members[0].file_size <= MAX_REPORT
                     or stat.S_IFMT(members[0].external_attr >> 16) not in (0, stat.S_IFREG)):
-                raise ValueError("Coverage artifact must contain one bounded lcov.info report")
+                raise ValueError(f"Coverage artifact must contain one bounded {leaf} report")
             payload = archive.read(members[0])
     except (zipfile.BadZipFile, RuntimeError) as error:
         raise ValueError("Invalid coverage artifact archive") from error
@@ -279,14 +279,8 @@ def main():
     head_pair, head_attempt, head_job = coverage_artifacts(current, head_sha)
     base_artifact, base_report = download(base, base_sha, root / "base", artifact=base_pair["coverage-lcov"])
     head_artifact, head_report = download(current, head_sha, root / "head", artifact=head_pair["coverage-lcov"])
-    base_regions_artifact, base_regions = download(base, base_sha, root / "base-regions", "coverage-regions",
-                                                  artifact=base_pair["coverage-regions"])
-    head_regions_artifact, head_regions = download(current, head_sha, root / "head-regions", "coverage-regions",
-                                                  artifact=head_pair["coverage-regions"])
     receipt = {"base_producer_attempt": base_attempt, "head_producer_attempt": head_attempt,
                "base_producer_job": base_job, "head_producer_job": head_job,
-               "base_regions_artifact": base_regions_artifact["id"],
-               "head_regions_artifact": head_regions_artifact["id"],
                "base_sha": base_sha, "head_sha": head_sha,
                "base_run": base["id"], "head_run": current_id,
                "base_artifact": base_artifact["id"], "head_artifact": head_artifact["id"]}

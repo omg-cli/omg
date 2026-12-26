@@ -241,11 +241,12 @@ class DownloadMemberBehaviorTests(unittest.TestCase):
                                      "a" * 40, destination, kind)
 
     def test_download_refuses_unexpected_artifact_member(self):
-        with tempfile.TemporaryDirectory() as directory:
-            destination = Path(directory) / "download"
-            with self.assertRaisesRegex(
-                    ValueError, "^Coverage artifact must contain one bounded lcov[.]info report$"):
-                self.download(destination, extra=True)
+        for kind, leaf in (("coverage-lcov", "lcov.info"), ("coverage-regions", "coverage-regions.json.gz")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "download"
+                with self.assertRaisesRegex(
+                        ValueError, f"^Coverage artifact must contain one bounded {leaf.replace('.', '[.]')} report$"):
+                    self.download(destination, extra=True, kind=kind)
 
     def test_download_returns_exact_single_payload(self):
         with tempfile.TemporaryDirectory() as directory:
