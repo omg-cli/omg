@@ -1495,10 +1495,23 @@ mod tests {
         )
     }
 
-    struct CountingActionRunner(Arc<std::sync::atomic::AtomicUsize>);
+    struct CountingActionRunner {
+        count: Arc<std::sync::atomic::AtomicUsize>,
+        notify: Arc<tokio::sync::Notify>,
+    }
     impl CountingActionRunner {
+        fn new(
+            count: Arc<std::sync::atomic::AtomicUsize>,
+            notify: Arc<tokio::sync::Notify>,
+        ) -> Self {
+            Self { count, notify }
+        }
+
         fn noop() -> Self {
-            Self(Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+            Self {
+                count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                notify: Arc::new(tokio::sync::Notify::new()),
+            }
         }
     }
     impl TerminalActionRunner for CountingActionRunner {
@@ -1508,7 +1521,8 @@ mod tests {
             _app: &'a mut app::App,
             _action: app::ConfirmationAction,
         ) -> ActionFuture<'a> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_one();
             Box::pin(async { Ok(()) })
         }
     }
@@ -1795,9 +1809,19 @@ mod tests {
         let history_calls_hook = Arc::clone(&history_calls);
         let action_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let action_count_hook = Arc::clone(&action_count);
+        let history_first_done = Arc::new(tokio::sync::Notify::new());
+        let history_first_hook = Arc::clone(&history_first_done);
+        let history_second_done = Arc::new(tokio::sync::Notify::new());
+        let history_second_hook = Arc::clone(&history_second_done);
+        let action_done = Arc::new(tokio::sync::Notify::new());
+        let action_done_hook = Arc::clone(&action_done);
+        let audit_done = Arc::new(tokio::sync::Notify::new());
+        let audit_done_hook = Arc::clone(&audit_done);
+        let team_done = Arc::new(tokio::sync::Notify::new());
+        let team_done_hook = Arc::clone(&team_done);
 
         let feeder = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            history_first_done.notified().await;
             let _ = event_tx.send(Event::Resize(80, 24));
             let _ = event_tx.send(Event::FocusGained);
             let _ = event_tx.send(Event::Key(KeyEvent::new(
@@ -1806,20 +1830,22 @@ mod tests {
             )));
             let _ = event_tx.send(press(KeyCode::Char('u')));
             let _ = event_tx.send(press(KeyCode::Enter));
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            action_done.notified().await;
             let _ = event_tx.send(press(KeyCode::Char('4')));
             let _ = event_tx.send(press(KeyCode::Char('r')));
             let _ = event_tx.send(press(KeyCode::Char('a')));
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            audit_done.notified().await;
             let _ = event_tx.send(press(KeyCode::Char('6')));
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            team_done.notified().await;
             let _ = event_tx.send(press(KeyCode::Char('2')));
             let _ = event_tx.send(press(KeyCode::Char('/')));
             let _ = event_tx.send(press(KeyCode::Char('a')));
             tokio::time::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS + 60)).await;
             let _ = event_tx.send(press(KeyCode::Esc));
             let _ = event_tx.send(press(KeyCode::Char('5')));
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            history_second_done.notified().await;
+            let _ = event_tx.send(Event::FocusGained);
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let _ = event_tx.send(press(KeyCode::Char('q')));
         });
 
@@ -1834,14 +1860,18 @@ mod tests {
                 spawn_input: Box::new(move || scripted_input_worker(event_rx)),
                 spawn_history: Box::new(move |tx: &tokio::sync::mpsc::Sender<HistoryResult>| {
                     if history_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                        history_first_hook.notify_one();
                         Err("history unavailable".to_string())
                     } else {
                         let _ = tx.try_send(Ok(Vec::new()));
+                        history_second_hook.notify_one();
                         Ok(())
                     }
                 }),
-                fetch_team: Box::new(|| {
-                    Box::pin(async {
+                fetch_team: Box::new(move || {
+                    let team_done_hook = Arc::clone(&team_done_hook);
+                    Box::pin(async move {
+                        team_done_hook.notify_one();
                         Some(crate::core::env::team::TeamStatus {
                             format_version:
                                 crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
@@ -1856,8 +1886,17 @@ mod tests {
                         })
                     })
                 }),
-                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
-                run_action: Box::new(CountingActionRunner(action_count_hook)),
+                run_audit: Box::new(move || {
+                    let audit_done_hook = Arc::clone(&audit_done_hook);
+                    Box::pin(async move {
+                        audit_done_hook.notify_one();
+                        Ok(0)
+                    })
+                }),
+                run_action: Box::new(CountingActionRunner::new(
+                    action_count_hook,
+                    action_done_hook,
+                )),
                 restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
