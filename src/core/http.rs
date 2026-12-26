@@ -232,9 +232,7 @@ pub(crate) async fn fetch_public_download_fresh(
     drop(result);
     let sleep_duration = remaining_before_deadline(deadline)?
         .map_or(RETRY_BACKOFF, |remaining| RETRY_BACKOFF.min(remaining / 2));
-    if !sleep_duration.is_zero() {
-        tokio::time::sleep(sleep_duration).await;
-    }
+    tokio::time::sleep(sleep_duration).await;
     fetch_public_download_with_deadline(raw, user_agent, deadline, None, false, true).await
 }
 

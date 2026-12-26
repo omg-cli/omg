@@ -568,44 +568,39 @@ fn execute_process_in(
         working_dir,
         &runtime_admissions,
         |c, cmd, dir, verify| project_manager::execute(c, cmd, dir, verify),
-        |command| {
-            let project = project_install::review(cmd, command, working_dir)?;
-            verify_runtime_admissions(&runtime_admissions)?;
-            let status = command
-                .status()
-                .with_context(|| format!("Failed to execute '{cmd}'"))?;
-
-            if let Some(project) = project {
-                project.report_changes(working_dir);
-            }
-            anyhow::ensure!(
-                status.success(),
-                "Task failed with exit code: {:?}",
-                status.code()
-            );
-
-            Ok(())
-        },
     )
 }
 
-fn run_project_manager_or_continue<F, R>(
+fn run_project_manager_or_continue<F>(
     cmd: &str,
     command: &mut Command,
     working_dir: &Path,
     runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
     execute_fn: F,
-    run_rest: R,
 ) -> Result<()>
 where
     F: FnOnce(&str, &Command, &Path, &dyn Fn() -> Result<()>) -> Result<bool>,
-    R: FnOnce(&mut Command) -> Result<()>,
 {
     let verify = || verify_runtime_admissions(runtime_admissions);
     if execute_fn(cmd, command, working_dir, &verify)? {
         return Ok(());
     }
-    run_rest(command)
+    let project = project_install::review(cmd, command, working_dir)?;
+    verify()?;
+    let status = command
+        .status()
+        .with_context(|| format!("Failed to execute '{cmd}'"))?;
+
+    if let Some(project) = project {
+        project.report_changes(working_dir);
+    }
+    anyhow::ensure!(
+        status.success(),
+        "Task failed with exit code: {:?}",
+        status.code()
+    );
+
+    Ok(())
 }
 
 fn verify_runtime_admissions(
@@ -850,31 +845,11 @@ mod coverage_tests {
                     .contains("Interactive confirmation required")
             );
         });
-        #[expect(clippy::unnecessary_wraps)]
-        fn noop_rest(_: &mut Command) -> Result<()> {
-            Ok(())
-        }
         let mut fake_pnpm = Command::new("pnpm");
-        run_project_manager_or_continue(
-            "pnpm",
-            &mut fake_pnpm,
-            root.path(),
-            &[],
-            |_, _, _, v| {
-                v()?;
-                Ok(true)
-            },
-            noop_rest,
-        )
+        run_project_manager_or_continue("pnpm", &mut fake_pnpm, root.path(), &[], |_, _, _, v| {
+            v()?;
+            Ok(true)
+        })
         .expect("project manager dispatch invokes verify closure and returns early");
-        run_project_manager_or_continue(
-            "pnpm",
-            &mut fake_pnpm,
-            root.path(),
-            &[],
-            |_, _, _, _| Ok(false),
-            noop_rest,
-        )
-        .expect("project manager dispatch falls through when unhandled");
     }
 }
