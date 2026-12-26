@@ -791,13 +791,20 @@ fn view_audit_log_typed(
     }
 
     println!(
-        "\n  {} Showing {} of {} entries",
-        style::maybe_color("ℹ", |t| t.blue().to_string()),
-        entries.len(),
-        entries.len()
+        "{}",
+        format_audit_log_summary(entries.len(), total_matching)
     );
 
     Ok(())
+}
+
+fn format_audit_log_summary(shown: usize, total: usize) -> String {
+    format!(
+        "\n  {} Showing {} of {} entries",
+        style::maybe_color("ℹ", |t| t.blue().to_string()),
+        shown,
+        total
+    )
 }
 
 /// Verify audit log integrity
@@ -3731,6 +3738,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn lipgloss_security_formatters_cover_all_severities_and_color_modes() {
         use crate::core::security::secrets::SecretSeverity;
 
@@ -4654,6 +4662,8 @@ mod tests {
             let json_str = audit_json.to_string_lossy().into_owned();
             assert!(view_audit_log(Some(5), None, Some(json_str), &human_ctx).is_ok());
             assert!(view_audit_log(Some(5), None, None, &json_ctx).is_ok());
+            assert!(view_audit_log(Some(1), None, None, &human_ctx).is_ok());
+            assert!(format_audit_log_summary(1, 5).contains("Showing 1 of 5 entries"));
 
             let vanished_dir = dir.path().join("vanished-audit");
             let vanished_logger = AuditLogger::new_in(vanished_dir.join("audit.jsonl"))?;

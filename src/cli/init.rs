@@ -1121,7 +1121,7 @@ fn print_completion(stdout: &mut io::Stdout, state: &WizardState) -> Result<()> 
     write_styled(
         stdout,
         Color::DarkGrey,
-        "  Full docs: https://github.com/PyRo1121/omg/tree/main/docs\n",
+        "  Full docs: https://github.com/omg-cli/omg/tree/main/docs\n",
     )?;
 
     Ok(())
@@ -1539,6 +1539,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn create_systemd_service_with_writes_unit_and_invokes_systemctl_safely() {
         use std::os::unix::fs::PermissionsExt as _;
 

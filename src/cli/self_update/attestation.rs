@@ -343,6 +343,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
     fn attestation_command_strips_proxy_and_ca_overrides() {
         temp_env::with_vars(
             [

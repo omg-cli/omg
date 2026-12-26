@@ -578,13 +578,17 @@ fn status_requires_backend() -> Result<StatusSnapshot> {
 }
 
 pub fn status_sync() -> Result<()> {
+    status_sync_with_fast(false)
+}
+
+pub fn status_sync_with_fast(fast: bool) -> Result<()> {
     #[cfg(all(unix, feature = "fedora"))]
     if matches!(
         crate::package_managers::resolve_backend(),
         Ok(crate::package_managers::Backend::Fedora)
     ) {
         return crate::cli::tea::async_bridge::run_blocking_future(crate::cli::packages::status(
-            false,
+            fast,
         ))?;
     }
 
@@ -596,6 +600,7 @@ pub fn status_sync() -> Result<()> {
         explicit_packages: explicit,
         orphan_packages: orphans,
         updates_available: updates,
+        fast_mode: fast,
         advisory_coverage: security_vulnerabilities,
         ..crate::cli::tea::StatusData::default()
     };

@@ -68,28 +68,28 @@ jobs:
           - distro: debian
             arch: x86_64
             runner: blacksmith-4vcpu-ubuntu-2404
-            image: debian:bookworm
+            image: debian:bookworm@sha256:813017f3d62be4b5891a7acca6a01bdcd4b8513daa81b1ab99d3a50385b26931
             features: "debian,pgp,license"
           - distro: debian-trixie
             arch: x86_64
             runner: blacksmith-4vcpu-ubuntu-2404
-            image: debian:trixie
+            image: debian:trixie@sha256:34cd9e9fd437c0a095ec39cb2e73422c9f30821b0d0848ed74fd0d43bae4d958
             features: "debian,pgp,license"
           - distro: ubuntu
             arch: x86_64
             runner: blacksmith-4vcpu-ubuntu-2404
-            image: ubuntu:24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
             features: "debian,pgp,license"
           # Native ARM64 lanes — run directly on GitHub's ubuntu-24.04-arm runner without /dev/kvm!
           - distro: debian
             arch: aarch64
             runner: blacksmith-4vcpu-ubuntu-2404-arm
-            image: debian:bookworm
+            image: debian:bookworm@sha256:813017f3d62be4b5891a7acca6a01bdcd4b8513daa81b1ab99d3a50385b26931
             features: "debian,pgp,license"
           - distro: ubuntu
             arch: aarch64
             runner: blacksmith-4vcpu-ubuntu-2404-arm
-            image: ubuntu:24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
             features: "debian,pgp,license"
           - distro: fedora
             arch: aarch64

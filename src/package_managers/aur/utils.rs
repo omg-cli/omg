@@ -878,6 +878,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn ensure_lock_owner_reports_original_and_effective_user_mismatches() {
         ensure_lock_owner(1000, 1000, false).expect("matching uid succeeds");
         let effective_err =

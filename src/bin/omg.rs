@@ -779,17 +779,26 @@ fn try_fast_list(args: &[String]) -> Result<bool> {
     Ok(false)
 }
 
-/// Ultra-fast path for status command
-fn try_fast_status(args: &[String]) -> Result<bool> {
+fn parse_fast_status(args: &[String]) -> Option<bool> {
     if has_help_flag(args) {
-        return Ok(false);
+        return None;
     }
 
-    if args.len() == 2 && args[1] == "status" {
-        commands::status_sync().context("Status check failed")?;
-        return Ok(true);
+    match args {
+        [_, cmd] if cmd == "status" => Some(false),
+        [_, cmd, flag] if cmd == "status" && matches!(flag.as_str(), "--fast" | "-f") => Some(true),
+        _ => None,
     }
-    Ok(false)
+}
+
+/// Ultra-fast path for status command
+fn try_fast_status(args: &[String]) -> Result<bool> {
+    let Some(fast) = parse_fast_status(args) else {
+        return Ok(false);
+    };
+
+    commands::status_sync_with_fast(fast).context("Status check failed")?;
+    Ok(true)
 }
 
 fn parse_fast_hook_env_shell(tail: &[String]) -> Option<&str> {
@@ -3204,5 +3213,23 @@ mod tests {
         );
         assert_eq!(finish_with_exit(Ok(()), &[]), 0);
         assert_eq!(finish_with_exit(Err(anyhow::anyhow!("boom")), &[]), 1);
+    }
+
+    #[test]
+    fn parse_fast_status_accepts_plain_and_fast_flags_only() {
+        let s = |args: &[&str]| {
+            args.iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parse_fast_status(&s(&["omg", "status"])), Some(false));
+        assert_eq!(
+            parse_fast_status(&s(&["omg", "status", "--fast"])),
+            Some(true)
+        );
+        assert_eq!(parse_fast_status(&s(&["omg", "status", "-f"])), Some(true));
+        assert_eq!(parse_fast_status(&s(&["omg", "status", "--json"])), None);
+        assert_eq!(parse_fast_status(&s(&["omg", "status", "--help"])), None);
+        assert_eq!(parse_fast_status(&s(&["omg", "list"])), None);
     }
 }

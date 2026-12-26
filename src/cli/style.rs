@@ -598,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_unicode_icons() {
         temp_env::with_var("OMG_UNICODE", Some("1"), || {
             assert_eq!(icon("✓", "OK"), "✓");
