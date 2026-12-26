@@ -562,9 +562,13 @@ fn execute_process_in(
     }
     verify_runtime_admissions(&runtime_admissions)?;
     drop(setup_guard);
-    if project_manager::execute(cmd, &command, working_dir, || {
-        verify_runtime_admissions(&runtime_admissions)
-    })? {
+    if run_project_manager(
+        cmd,
+        &command,
+        working_dir,
+        &runtime_admissions,
+        |c, cmd, dir, verify| project_manager::execute(c, cmd, dir, verify),
+    )? {
         return Ok(());
     }
     let project = project_install::review(cmd, &command, working_dir)?;
@@ -583,6 +587,20 @@ fn execute_process_in(
     );
 
     Ok(())
+}
+
+fn run_project_manager<F>(
+    cmd: &str,
+    command: &Command,
+    working_dir: &Path,
+    runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
+    execute_fn: F,
+) -> Result<bool>
+where
+    F: FnOnce(&str, &Command, &Path, &dyn Fn() -> Result<()>) -> Result<bool>,
+{
+    let verify = || verify_runtime_admissions(runtime_admissions);
+    execute_fn(cmd, command, working_dir, &verify)
 }
 
 fn verify_runtime_admissions(
@@ -827,5 +845,18 @@ mod coverage_tests {
                     .contains("Interactive confirmation required")
             );
         });
+        assert!(
+            run_project_manager(
+                "pnpm",
+                &Command::new("pnpm"),
+                root.path(),
+                &[],
+                |_, _, _, v| {
+                    v()?;
+                    Ok(true)
+                }
+            )
+            .expect("project manager dispatch invokes verify closure")
+        );
     }
 }

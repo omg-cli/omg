@@ -318,9 +318,14 @@ impl CompletionEngine {
 
     /// Get AUR package names from cache or refresh if needed
     pub async fn get_aur_package_names(&self) -> Result<Vec<String>> {
+        self.get_aur_package_names_at("https://aur.archlinux.org/packages.gz")
+            .await
+    }
+
+    async fn get_aur_package_names_at(&self, url: &str) -> Result<Vec<String>> {
         Self::get_aur_package_names_with(
             Self::cached_aur_package_names,
-            Self::fetch_aur_names,
+            || Self::fetch_aur_names_from(url),
             PersistedCompletionCache::save,
         )
         .await
@@ -357,8 +362,7 @@ impl CompletionEngine {
         Ok(names)
     }
 
-    async fn fetch_aur_names() -> Result<Vec<String>> {
-        let url = "https://aur.archlinux.org/packages.gz";
+    async fn fetch_aur_names_from(url: &str) -> Result<Vec<String>> {
         // Shared client: bounded timeouts (a bare reqwest::get has none and
         // hung shell completions when aur.archlinux.org black-holed).
         let response = crate::core::http::shared_client()
@@ -558,6 +562,33 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(ok, vec!["bat".to_string()]);
+
+            // Cover fetch_aur_names_from against a local gzip fixture.
+            use flate2::{Compression, write::GzEncoder};
+            use std::io::Write as _;
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(b"# comment\nripgrep\nfd\n").unwrap();
+            let body = encoder.finish().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0_u8; 512];
+                let _ = stream.read(&mut req).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+            let fetched =
+                CompletionEngine::fetch_aur_names_from(&format!("http://{addr}/packages.gz"))
+                    .await
+                    .unwrap();
+            assert_eq!(fetched, vec!["ripgrep".to_string(), "fd".to_string()]);
+            server.await.unwrap();
 
             let err =
                 CompletionEngine::get_aur_package_names_with(|| None, fetch_fixture, save_err)

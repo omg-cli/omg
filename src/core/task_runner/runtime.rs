@@ -998,13 +998,12 @@ mod tests {
                 assert!(install_node_version(&NodeManager::new(), "../invalid").is_err());
                 assert!(install_bun_version(&BunManager::new(), "../invalid").is_err());
             });
-
-            // nvm_resolve_version_in(None, ...) returns Ok(None) deterministically.
-            assert!(
-                nvm_resolve_version_in(None, "20")
-                    .expect("no nvm dir")
-                    .is_none()
-            );
         }
+        // nvm_resolve_version_in(None, ...) returns Ok(None) deterministically.
+        assert!(
+            nvm_resolve_version_in(None, "20")
+                .expect("no nvm dir")
+                .is_none()
+        );
     }
 }
