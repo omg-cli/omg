@@ -562,45 +562,50 @@ fn execute_process_in(
     }
     verify_runtime_admissions(&runtime_admissions)?;
     drop(setup_guard);
-    if run_project_manager(
+    run_project_manager_or_continue(
         cmd,
         &command,
         working_dir,
         &runtime_admissions,
         |c, cmd, dir, verify| project_manager::execute(c, cmd, dir, verify),
-    )? {
-        return Ok(());
-    }
-    let project = project_install::review(cmd, &command, working_dir)?;
-    verify_runtime_admissions(&runtime_admissions)?;
-    let status = command
-        .status()
-        .with_context(|| format!("Failed to execute '{cmd}'"))?;
+        || {
+            let project = project_install::review(cmd, &command, working_dir)?;
+            verify_runtime_admissions(&runtime_admissions)?;
+            let status = command
+                .status()
+                .with_context(|| format!("Failed to execute '{cmd}'"))?;
 
-    if let Some(project) = project {
-        project.report_changes(working_dir);
-    }
-    anyhow::ensure!(
-        status.success(),
-        "Task failed with exit code: {:?}",
-        status.code()
-    );
+            if let Some(project) = project {
+                project.report_changes(working_dir);
+            }
+            anyhow::ensure!(
+                status.success(),
+                "Task failed with exit code: {:?}",
+                status.code()
+            );
 
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
-fn run_project_manager<F>(
+fn run_project_manager_or_continue<F, R>(
     cmd: &str,
     command: &Command,
     working_dir: &Path,
     runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
     execute_fn: F,
-) -> Result<bool>
+    run_rest: R,
+) -> Result<()>
 where
     F: FnOnce(&str, &Command, &Path, &dyn Fn() -> Result<()>) -> Result<bool>,
+    R: FnOnce() -> Result<()>,
 {
     let verify = || verify_runtime_admissions(runtime_admissions);
-    execute_fn(cmd, command, working_dir, &verify)
+    if execute_fn(cmd, command, working_dir, &verify)? {
+        return Ok(());
+    }
+    run_rest()
 }
 
 fn verify_runtime_admissions(
@@ -845,18 +850,30 @@ mod coverage_tests {
                     .contains("Interactive confirmation required")
             );
         });
-        assert!(
-            run_project_manager(
-                "pnpm",
-                &Command::new("pnpm"),
-                root.path(),
-                &[],
-                |_, _, _, v| {
-                    v()?;
-                    Ok(true)
-                }
-            )
-            .expect("project manager dispatch invokes verify closure")
-        );
+        #[expect(clippy::unnecessary_wraps)]
+        fn noop_rest() -> Result<()> {
+            Ok(())
+        }
+        run_project_manager_or_continue(
+            "pnpm",
+            &Command::new("pnpm"),
+            root.path(),
+            &[],
+            |_, _, _, v| {
+                v()?;
+                Ok(true)
+            },
+            noop_rest,
+        )
+        .expect("project manager dispatch invokes verify closure and returns early");
+        run_project_manager_or_continue(
+            "pnpm",
+            &Command::new("pnpm"),
+            root.path(),
+            &[],
+            |_, _, _, _| Ok(false),
+            noop_rest,
+        )
+        .expect("project manager dispatch falls through when unhandled");
     }
 }

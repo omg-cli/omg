@@ -230,13 +230,10 @@ pub(crate) async fn fetch_public_download_fresh(
         return result;
     }
     drop(result);
-    if let Some(remaining) = remaining_before_deadline(deadline)? {
-        let sleep_duration = RETRY_BACKOFF.min(remaining / 2);
-        if !sleep_duration.is_zero() {
-            tokio::time::sleep(sleep_duration).await;
-        }
-    } else {
-        tokio::time::sleep(RETRY_BACKOFF).await;
+    let sleep_duration = remaining_before_deadline(deadline)?
+        .map_or(RETRY_BACKOFF, |remaining| RETRY_BACKOFF.min(remaining / 2));
+    if !sleep_duration.is_zero() {
+        tokio::time::sleep(sleep_duration).await;
     }
     fetch_public_download_with_deadline(raw, user_agent, deadline, None, false, true).await
 }

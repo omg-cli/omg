@@ -602,6 +602,51 @@ mod tests {
                     .unwrap();
             assert_eq!(panicked, vec!["bat".to_string()]);
         });
+
+        // Also cover get_aur_package_names_at cache-miss closure.
+        let miss_dir = TempDir::new().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(miss_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(miss_dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || {
+                runtime.block_on(async {
+                    use flate2::{Compression, write::GzEncoder};
+                    use std::io::Write as _;
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                    encoder.write_all(b"ripgrep\nfd\n").unwrap();
+                    let body = encoder.finish().unwrap();
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let server = tokio::spawn(async move {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut req = [0_u8; 512];
+                        let _ = stream.read(&mut req).await;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                    let url = format!("http://{addr}/packages.gz");
+                    let fetched = CompletionEngine::new()
+                        .get_aur_package_names_at(&url)
+                        .await
+                        .unwrap();
+                    assert_eq!(fetched, vec!["ripgrep".to_string(), "fd".to_string()]);
+                    server.await.unwrap();
+                });
+            },
+        );
     }
 
     #[test]
