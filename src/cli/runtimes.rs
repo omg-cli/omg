@@ -615,11 +615,11 @@ pub fn list_versions_sync(runtime: Option<&str>, json: bool) -> Result<()> {
     }
 
     if let Some(rt) = runtime {
+        ui::print_header("OMG", &format!("{rt} versions"));
+        ui::print_spacer();
         let Some((canonical, installed, current)) = native_version_info(rt) else {
             anyhow::bail!("Unsupported runtime '{rt}'");
         };
-        ui::print_header("OMG", &format!("{rt} versions"));
-        ui::print_spacer();
         print_listed_versions(&canonical, installed, current.as_deref())?;
     } else {
         ui::print_header("OMG", "Installed runtime versions");

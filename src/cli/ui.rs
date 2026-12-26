@@ -252,7 +252,7 @@ pub fn print_warning(msg: impl Display) {
 /// Dry-run footer: confirms no mutations occurred.
 pub fn print_dry_run_footer() {
     println!(
-        "\n  {} No changes will be made (dry run)",
+        "\n  {} No changes made (dry run)",
         crate::cli::style::dim("ℹ")
     );
 }

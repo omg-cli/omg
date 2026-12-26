@@ -4315,11 +4315,18 @@ mod tests {
         let human_ctx = CliContext { json: false };
         let json_ctx = CliContext { json: true };
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+
         temp_env::with_vars(
             [
                 ("NO_COLOR", None::<&str>),
                 ("OMG_COLORS", Some("always")),
                 ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8 dir"))),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
             ],
             || -> Result<()> {
                 export_sbom_report(

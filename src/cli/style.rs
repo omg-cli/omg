@@ -113,11 +113,7 @@ fn icon(unicode: &str, ascii: &str) -> String {
 /// Header with arrow prefix (e.g., "==> Installing packages")
 #[must_use]
 pub fn header(msg: &str) -> String {
-    format!(
-        "{} {}",
-        maybe_color("==>", |prefix| prefix.magenta().bold().to_string()),
-        maybe_color(msg, |m| m.bold().to_string())
-    )
+    maybe_color(msg, |m| format!("{} {}", "==>".magenta().bold(), m.bold()))
 }
 
 fn strip_status_prefix<'a>(message: &'a str, unicode: &str) -> &'a str {
@@ -127,14 +123,16 @@ fn strip_status_prefix<'a>(message: &'a str, unicode: &str) -> &'a str {
 }
 
 fn format_status(msg: &str, unicode: &str, ascii: &str, color: impl Fn(&str) -> String) -> String {
-    let message = strip_status_prefix(msg, unicode);
-    let glyph = icon(unicode, ascii);
-    let styled_icon = maybe_color(&glyph, color);
-    if message.is_empty() {
-        styled_icon
-    } else {
-        format!("{styled_icon} {message}")
-    }
+    maybe_color(msg, |message| {
+        let message = strip_status_prefix(message, unicode);
+        let glyph = icon(unicode, ascii);
+        let styled_icon = color(&glyph);
+        if message.is_empty() {
+            styled_icon
+        } else {
+            format!("{styled_icon} {message}")
+        }
+    })
 }
 
 /// Success message with checkmark

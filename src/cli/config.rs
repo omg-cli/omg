@@ -326,7 +326,7 @@ pub fn validate() -> Result<()> {
                     style::error("✗"),
                     style::sanitize_terminal_text(&format!("{e:#}"))
                 );
-                issues += 1;
+                return Err(e).context("Configuration validation failed");
             }
         }
     }

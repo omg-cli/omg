@@ -185,7 +185,7 @@ struct CaskInfo {
 }
 
 /// The two full-index responses consumed by the live Homebrew backend.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HomebrewIndexKind {
     Formula,
     Cask,

@@ -166,8 +166,7 @@ pub(super) mod test_support {
         (dir, root, db)
     }
 
-    #[cfg(not(feature = "arch"))]
-    #[allow(dead_code, reason = "used by Linux feature-matrix tests without arch")]
+    #[cfg(all(target_os = "linux", not(feature = "arch")))]
     pub(crate) fn expected_missing_backend_error(
         distro: crate::core::env::distro::Distro,
     ) -> &'static str {
