@@ -564,12 +564,12 @@ fn execute_process_in(
     drop(setup_guard);
     run_project_manager_or_continue(
         cmd,
-        &command,
+        &mut command,
         working_dir,
         &runtime_admissions,
         |c, cmd, dir, verify| project_manager::execute(c, cmd, dir, verify),
-        || {
-            let project = project_install::review(cmd, &command, working_dir)?;
+        |command| {
+            let project = project_install::review(cmd, command, working_dir)?;
             verify_runtime_admissions(&runtime_admissions)?;
             let status = command
                 .status()
@@ -591,7 +591,7 @@ fn execute_process_in(
 
 fn run_project_manager_or_continue<F, R>(
     cmd: &str,
-    command: &Command,
+    command: &mut Command,
     working_dir: &Path,
     runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
     execute_fn: F,
@@ -599,13 +599,13 @@ fn run_project_manager_or_continue<F, R>(
 ) -> Result<()>
 where
     F: FnOnce(&str, &Command, &Path, &dyn Fn() -> Result<()>) -> Result<bool>,
-    R: FnOnce() -> Result<()>,
+    R: FnOnce(&mut Command) -> Result<()>,
 {
     let verify = || verify_runtime_admissions(runtime_admissions);
     if execute_fn(cmd, command, working_dir, &verify)? {
         return Ok(());
     }
-    run_rest()
+    run_rest(command)
 }
 
 fn verify_runtime_admissions(
@@ -851,12 +851,13 @@ mod coverage_tests {
             );
         });
         #[expect(clippy::unnecessary_wraps)]
-        fn noop_rest() -> Result<()> {
+        fn noop_rest(_: &mut Command) -> Result<()> {
             Ok(())
         }
+        let mut fake_pnpm = Command::new("pnpm");
         run_project_manager_or_continue(
             "pnpm",
-            &Command::new("pnpm"),
+            &mut fake_pnpm,
             root.path(),
             &[],
             |_, _, _, v| {
@@ -868,7 +869,7 @@ mod coverage_tests {
         .expect("project manager dispatch invokes verify closure and returns early");
         run_project_manager_or_continue(
             "pnpm",
-            &Command::new("pnpm"),
+            &mut fake_pnpm,
             root.path(),
             &[],
             |_, _, _, _| Ok(false),
