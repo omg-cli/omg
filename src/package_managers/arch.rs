@@ -127,6 +127,10 @@ pub fn execute_native_omarchy_operation(
                         metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
                         "Platform keyring list must be a root-controlled regular file"
                     );
+                    anyhow::ensure!(
+                        metadata.len() <= MAX_KEYRING_LIST_BYTES as u64,
+                        "Platform keyring list exceeds its limit"
+                    );
                     Ok(true)
                 })
                 .context("Cannot read platform keyring packages")?

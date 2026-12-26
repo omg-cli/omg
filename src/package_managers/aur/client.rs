@@ -5106,9 +5106,7 @@ impl AurClient {
             anyhow::bail!("AUR build produced no package archives to install");
         }
 
-        let settings = tokio::task::spawn_blocking(Settings::load)
-            .await
-            .context("AUR settings load task failed")??;
+        let settings = Settings::load()?;
         settings.aur.validate_security_profile()?;
         let profile = settings.aur.security_profile;
         let total_archives: usize = batches.iter().map(BuiltPackages::len).sum();
@@ -5171,9 +5169,7 @@ impl AurClient {
         if let Some(sl) = sudoloop {
             sl.refresh_now().await;
         }
-        let settings = tokio::task::spawn_blocking(Settings::load)
-            .await
-            .context("AUR settings load task failed")??;
+        let settings = Settings::load()?;
         settings.aur.validate_security_profile()?;
         let current_profile = settings.aur.security_profile;
         for batch in batches {
