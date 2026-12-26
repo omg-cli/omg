@@ -373,6 +373,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "arch"))]
+    #[serial_test::serial]
     #[test]
     fn unsupported_backends_reject_recursive_removal() {
         if let Err(selection_error) = crate::package_managers::resolve_backend() {

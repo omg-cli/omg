@@ -122,6 +122,31 @@ struct TerminalHooks<W, E, D, M, C, I, H, A, R> {
     _writer: std::marker::PhantomData<fn() -> W>,
 }
 
+type ActionFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
+trait TerminalActionRunner<W: io::Write + Send>: Send {
+    fn run<'a>(
+        &'a mut self,
+        terminal: &'a mut Terminal<CrosstermBackend<W>>,
+        app: &'a mut app::App,
+        action: app::ConfirmationAction,
+    ) -> ActionFuture<'a>;
+}
+
+struct LiveTerminalActionRunner;
+
+impl TerminalActionRunner<io::Stdout> for LiveTerminalActionRunner {
+    fn run<'a>(
+        &'a mut self,
+        terminal: &'a mut Terminal<CrosstermBackend<io::Stdout>>,
+        app: &'a mut app::App,
+        action: app::ConfirmationAction,
+    ) -> ActionFuture<'a> {
+        Box::pin(run_terminal_action(terminal, app, action))
+    }
+}
+
 /// Centralized TUI setup and teardown to avoid code duplication
 async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     let hooks = TerminalHooks {
@@ -131,7 +156,7 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
         create_terminal: Terminal::new,
         spawn_input: TerminalInputWorker::spawn,
         spawn_history: spawn_history_refresh,
-        run_action: run_terminal_action,
+        run_action: LiveTerminalActionRunner,
         restore: restore_terminal,
         _writer: std::marker::PhantomData,
     };
@@ -144,19 +169,15 @@ async fn run_tui_with<W, E, D, M, C, I, H, A, R>(
     mut hooks: TerminalHooks<W, E, D, M, C, I, H, A, R>,
 ) -> Result<()>
 where
-    W: io::Write,
-    E: FnOnce() -> io::Result<()>,
-    D: Fn() -> io::Result<()>,
-    M: FnMut() -> W,
-    C: FnOnce(CrosstermBackend<W>) -> io::Result<Terminal<CrosstermBackend<W>>>,
-    I: FnOnce() -> io::Result<TerminalInputWorker>,
-    H: FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>,
-    A: AsyncFnMut(
-        &mut Terminal<CrosstermBackend<W>>,
-        &mut app::App,
-        app::ConfirmationAction,
-    ) -> Result<()>,
-    R: FnMut(&mut Terminal<CrosstermBackend<W>>) -> Result<()>,
+    W: io::Write + Send,
+    E: FnOnce() -> io::Result<()> + Send,
+    D: Fn() -> io::Result<()> + Send,
+    M: FnMut() -> W + Send,
+    C: FnOnce(CrosstermBackend<W>) -> io::Result<Terminal<CrosstermBackend<W>>> + Send,
+    I: FnOnce() -> io::Result<TerminalInputWorker> + Send,
+    H: FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String> + Send,
+    A: TerminalActionRunner<W>,
+    R: FnMut(&mut Terminal<CrosstermBackend<W>>) -> Result<()> + Send,
 {
     anyhow::ensure!(
         attended,
@@ -521,18 +542,15 @@ async fn recv_daemon_status(_rx: &mut ()) -> Option<()> {
     std::future::pending().await
 }
 
-async fn run_app<W: io::Write>(
+async fn run_app<W: io::Write + Send>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     app: &mut app::App,
-    spawn_input: impl FnOnce() -> io::Result<TerminalInputWorker>,
+    spawn_input: impl FnOnce() -> io::Result<TerminalInputWorker> + Send,
     mut spawn_history: impl FnMut(
         &tokio::sync::mpsc::Sender<HistoryResult>,
-    ) -> std::result::Result<(), String>,
-    mut run_action: impl AsyncFnMut(
-        &mut Terminal<CrosstermBackend<W>>,
-        &mut app::App,
-        app::ConfirmationAction,
-    ) -> Result<()>,
+    ) -> std::result::Result<(), String>
+    + Send,
+    mut run_action: impl TerminalActionRunner<W>,
 ) -> Result<()> {
     let mut input = spawn_input()?;
     let mut last_search = String::new();
@@ -750,7 +768,7 @@ async fn run_app<W: io::Write>(
 
                         if let Some(action) = terminal_action {
                             input.pause().await;
-                            let action_result = run_action(terminal, app, action).await;
+                            let action_result = run_action.run(terminal, app, action).await;
                             input.resume();
                             action_result?;
                         }
@@ -1456,12 +1474,29 @@ mod tests {
         )
     }
 
-    async fn noop_terminal_action<W: io::Write>(
-        _terminal: &mut Terminal<CrosstermBackend<W>>,
-        _app: &mut app::App,
-        _action: app::ConfirmationAction,
-    ) -> Result<()> {
-        Ok(())
+    struct NoopActionRunner;
+    impl<W: io::Write + Send> TerminalActionRunner<W> for NoopActionRunner {
+        fn run<'a>(
+            &'a mut self,
+            _terminal: &'a mut Terminal<CrosstermBackend<W>>,
+            _app: &'a mut app::App,
+            _action: app::ConfirmationAction,
+        ) -> ActionFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct CountingActionRunner(Arc<std::sync::atomic::AtomicUsize>);
+    impl<W: io::Write + Send> TerminalActionRunner<W> for CountingActionRunner {
+        fn run<'a>(
+            &'a mut self,
+            _terminal: &'a mut Terminal<CrosstermBackend<W>>,
+            _app: &'a mut app::App,
+            _action: app::ConfirmationAction,
+        ) -> ActionFuture<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
     }
 
     fn scripted_input_worker(
@@ -1516,7 +1551,7 @@ mod tests {
                 create_terminal: test_terminal,
                 spawn_input: || Err(io::Error::other("unused")),
                 spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: noop_terminal_action::<Vec<u8>>,
+                run_action: NoopActionRunner,
                 restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
                 _writer: std::marker::PhantomData,
             },
@@ -1537,7 +1572,7 @@ mod tests {
                 },
                 spawn_input: || Err(io::Error::other("unreachable")),
                 spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: noop_terminal_action::<FailingWriter>,
+                run_action: NoopActionRunner,
                 restore: |_: &mut Terminal<CrosstermBackend<FailingWriter>>| Ok(()),
                 _writer: std::marker::PhantomData,
             },
@@ -1558,7 +1593,7 @@ mod tests {
                 },
                 spawn_input: || Err(io::Error::other("unreachable")),
                 spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: noop_terminal_action::<Vec<u8>>,
+                run_action: NoopActionRunner,
                 restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
                 _writer: std::marker::PhantomData,
             },
@@ -1577,7 +1612,7 @@ mod tests {
                 create_terminal: test_terminal,
                 spawn_input: || -> io::Result<TerminalInputWorker> { panic!("tui boom") },
                 spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: noop_terminal_action::<Vec<u8>>,
+                run_action: NoopActionRunner,
                 restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| {
                     Err(anyhow::anyhow!("restore failed"))
                 },
@@ -1721,13 +1756,7 @@ mod tests {
                         Ok(())
                     }
                 },
-                run_action:
-                    async move |_terminal: &mut Terminal<CrosstermBackend<Vec<u8>>>,
-                                _app: &mut app::App,
-                                _action: app::ConfirmationAction| {
-                        action_count_hook.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    },
+                run_action: CountingActionRunner(action_count_hook),
                 restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
                 _writer: std::marker::PhantomData,
             },
@@ -1757,7 +1786,7 @@ mod tests {
                 create_terminal: test_terminal,
                 spawn_input: move || scripted_input_worker(idle_rx),
                 spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: noop_terminal_action::<Vec<u8>>,
+                run_action: NoopActionRunner,
                 restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
                 _writer: std::marker::PhantomData,
             },
