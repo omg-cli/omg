@@ -2181,10 +2181,9 @@ impl AurClient {
         let results: Vec<AurJsonPackage> = match fetch_aur_rpc(&url).await {
             Ok(results) => results,
             Err(error) => {
-                if matches!(
-                    error.downcast_ref::<AurRpcRequestError>(),
-                    Some(AurRpcRequestError::Transport)
-                ) {
+                if let Some(AurRpcRequestError::Transport) =
+                    error.downcast_ref::<AurRpcRequestError>()
+                {
                     let rendered = error.to_string();
                     tracing::warn!("AUR search network error: {rendered}");
                 }
@@ -13719,6 +13718,33 @@ mod update_error_tests {
             err.downcast_ref::<AurRpcRequestError>(),
             Some(AurRpcRequestError::Transport)
         ));
+
+        // Also cover non-transport RPC error path (skips transport warning).
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut req = [0_u8; 512];
+            let _ = stream.read(&mut req).await;
+            let body =
+                br#"{"version":5,"type":"error","resultcount":0,"results":[],"error":"boom"}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+        });
+        let api_err = client
+            .search_at(&format!("http://{addr}/rpc"), "demo")
+            .await
+            .expect_err("API error must propagate");
+        assert!(!matches!(
+            api_err.downcast_ref::<AurRpcRequestError>(),
+            Some(AurRpcRequestError::Transport)
+        ));
+        server.await.expect("server");
         Ok(())
     }
 
