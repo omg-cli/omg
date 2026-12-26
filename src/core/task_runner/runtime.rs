@@ -940,11 +940,6 @@ mod tests {
                 .contains("Bun setup cancelled")
             );
 
-            temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
-                assert!(install_node_version(&NodeManager::new(), "../invalid").is_err());
-                assert!(install_bun_version(&BunManager::new(), "../invalid").is_err());
-            });
-
             assert!(
                 confirm_interactively_with("Install now?", true, &console::Term::buffered_stderr())
                     .is_err()
@@ -998,6 +993,11 @@ mod tests {
                     },
                 );
             }
+
+            temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+                assert!(install_node_version(&NodeManager::new(), "../invalid").is_err());
+                assert!(install_bun_version(&BunManager::new(), "../invalid").is_err());
+            });
 
             // nvm_resolve_version_in(None, ...) returns Ok(None) deterministically.
             assert!(

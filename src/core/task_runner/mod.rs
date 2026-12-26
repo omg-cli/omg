@@ -822,6 +822,10 @@ mod coverage_tests {
                 b"lockfileVersion: '9.0'\n",
             )
             .expect("write pnpm-lock.yaml");
+            let node_path = bin_dir.join("node");
+            fs::write(&node_path, "#!/bin/sh\necho v22.0.0\n").expect("write node");
+            fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755))
+                .expect("chmod node");
             temp_env::with_vars(
                 [
                     ("HOME", Some(home.as_os_str())),
