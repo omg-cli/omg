@@ -20,8 +20,7 @@ class ReleaseRecipeAlignment(unittest.TestCase):
             with self.subTest(distro=distro):
                 tagged_job = job_block(tagged, 'build-' + distro)
                 if distro == 'ubuntu':
-                    self.assertEqual(image, 'ubuntu-24.04')
-                    self.assertIn('runs-on: blacksmith-4vcpu-ubuntu-2404', tagged_job)
+                    self.assertIn('runs-on: ' + image, tagged_job)
                     self.assertIn('--image ' + image, job_block(ci, 'ubuntu'))
                 else:
                     self.assertTrue({f'    container: {image}', f'      image: {image}'}

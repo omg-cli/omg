@@ -13,11 +13,11 @@ permissions:
 jobs:
   deploy:
     if: github.repository == 'omg-cli/omg' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     environment: cloudflare-ci-artifacts
     timeout-minutes: 15
     steps:
-      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
