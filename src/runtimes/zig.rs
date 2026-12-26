@@ -34,7 +34,7 @@ pub(crate) struct ZigVersion {
 pub(crate) struct ZigManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
     publisher_key: &'static str,
 }
 
@@ -43,7 +43,7 @@ impl ZigManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/zig"),
-            client: download_client(),
+            client: download_client().clone(),
             publisher_key: ZIG_MINISIGN_KEY,
         }
     }
@@ -114,7 +114,7 @@ impl ZigManager {
         println!("{} Downloading {filename}...", style::informative("→"));
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&filename);
-        download_with_progress(self.client, url.as_str(), &download_path, &checksum).await?;
+        download_with_progress(&self.client, url.as_str(), &download_path, &checksum).await?;
 
         let archive_path = download_path.clone();
         let publisher_key = self.publisher_key;
@@ -420,7 +420,7 @@ mod tests {
         let manager = ZigManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
             publisher_key: FIXTURE_KEY,
         };
         let _ = manager.current_version();
@@ -623,7 +623,7 @@ mod tests {
         let mut manager = ZigManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
             publisher_key: FIXTURE_KEY,
         };
         let url = "https://ziglang.org/download/0.15.0/zig.tar.xz";
@@ -717,7 +717,7 @@ mod tests {
         let manager = ZigManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            client: fixture.client(true).expect("fixture client"),
             publisher_key: FIXTURE_KEY,
         };
         let error = manager

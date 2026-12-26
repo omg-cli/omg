@@ -122,16 +122,13 @@ fn verify_module_files(
                     !relative.contains('\n'),
                     "Go module source has an ambiguous checksum path"
                 );
-                let bytes = artifacts::read(&path, 256 * 1024 * 1024)?;
-                total += bytes.len() as u64;
+                let (hash, len) = super::security::file_digest(&path, 256 * 1024 * 1024)?;
+                total += len;
                 ensure!(
                     total <= 1024 * 1024 * 1024,
                     "Go module source exceeds its byte bound"
                 );
-                rows.insert(
-                    format!("{module}@{version}/{relative}"),
-                    artifacts::hash(&bytes),
-                );
+                rows.insert(format!("{module}@{version}/{relative}"), hash);
             }
         }
     }
@@ -334,7 +331,7 @@ pub(crate) fn install_reviewed(
         archive.canonicalize()?.starts_with(&cache),
         "Go module archive escaped its private cache"
     );
-    let archive_sha256 = artifacts::hash(&artifacts::read(archive, 256 * 1024 * 1024)?);
+    let (archive_sha256, _) = super::security::file_digest(archive, 256 * 1024 * 1024)?;
     artifacts::tree(&extracted)?;
     let project = work.join("source");
     super::common::copy_regular_tree(&extracted, &project, false)?;

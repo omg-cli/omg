@@ -17,6 +17,17 @@ mod yarn;
 /// dependency resolution unless `--allow-child-process` is explicitly granted.
 pub(super) const NODE_NO_SUBPROCESSES: &str = "--permission --allow-fs-read=* --allow-fs-write=*";
 
+pub(super) const DOTENV_FILES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.production",
+    ".env.production.local",
+    ".env.development",
+    ".env.development.local",
+    ".env.test",
+    ".env.test.local",
+];
+
 const SNAPSHOT_CONFIG_FILES: &[&str] = &[
     "package.json",
     "pnpm-workspace.yaml",
@@ -27,14 +38,6 @@ const SNAPSHOT_CONFIG_FILES: &[&str] = &[
     ".pnpmfile.cjs",
     ".pnpmfile.mjs",
     ".env.yarn",
-    ".env",
-    ".env.local",
-    ".env.production",
-    ".env.production.local",
-    ".env.development",
-    ".env.development.local",
-    ".env.test",
-    ".env.test.local",
 ];
 
 struct Plan {
@@ -142,10 +145,7 @@ pub(super) fn is_scoped_operation(manager: &str, args: &[String]) -> bool {
         return false;
     };
     (first.starts_with('-') || matches!(first.as_str(), "workspace" | "workspaces" | "recursive"))
-        && (super::project_install::is_manager_operation(manager, args)
-            || manager == "yarn"
-                && first.starts_with('-')
-                && !matches!(first.as_str(), "--help" | "-h" | "--version" | "-v"))
+        && super::project_install::is_manager_operation(manager, args)
 }
 
 pub(super) fn requires_review(manager: &str, args: &[String]) -> bool {
@@ -240,7 +240,7 @@ struct MetadataBackup {
 }
 
 impl MetadataBackup {
-    fn capture(root: &Path, locks: &[&str]) -> Result<Self> {
+    fn capture(root: &Path, locks: &[&str]) -> Result<(Self, Vec<PathBuf>)> {
         let mut entries = Vec::new();
         entries.push((
             root.join("package.json"),
@@ -249,16 +249,20 @@ impl MetadataBackup {
         for lock in locks {
             entries.push((root.join(lock), project_lock::metadata(root, &[lock])?));
         }
-        for workspace_dir in workspace_manifests(root)? {
+        let workspaces = workspace_manifests(root)?;
+        for workspace_dir in &workspaces {
             entries.push((
                 workspace_dir.join("package.json"),
-                project_lock::metadata(&workspace_dir, &["package.json"])?,
+                project_lock::metadata(workspace_dir, &["package.json"])?,
             ));
         }
-        Ok(Self {
-            entries,
-            armed: true,
-        })
+        Ok((
+            Self {
+                entries,
+                armed: true,
+            },
+            workspaces,
+        ))
     }
 
     fn disarm(&mut self) {
@@ -430,7 +434,7 @@ fn execute_with_scanner(
         clean_env,
         "A reviewed dependency operation cannot use environment overrides for its registry or configuration directory"
     );
-    let backup = MetadataBackup::capture(root, locks)?;
+    let (backup, initial_workspaces) = MetadataBackup::capture(root, locks)?;
     run_plan(
         &plan,
         Some(backup),
@@ -444,9 +448,10 @@ fn execute_with_scanner(
                 program_identity(&program)? == executable,
                 "Package manager changed during dependency review"
             );
-            if let Some(digest) = digest {
+            let workspaces = if let Some(digest) = digest {
+                let (_, current_digest, workspaces) = snapshot_with_workspaces(root, locks)?;
                 ensure!(
-                    snapshot(root, locks)?.1 == digest,
+                    current_digest == digest,
                     "Project inputs changed after dependency review"
                 );
                 let current = plan_for()?;
@@ -454,8 +459,15 @@ fn execute_with_scanner(
                     current.activate.as_ref() == Some(phase),
                     "Package manager configuration changed during review"
                 );
-            }
-            validate_manifests(root, manager)
+                Some(workspaces)
+            } else {
+                None
+            };
+            validate_manifests_with_workspaces(
+                root,
+                manager,
+                workspaces.as_deref().unwrap_or(&initial_workspaces),
+            )
         },
         |phase| run_phase(command, &program, phase, root),
         || {
@@ -487,7 +499,16 @@ fn execute_with_scanner(
     Ok(true)
 }
 
+#[cfg(test)]
 fn validate_manifests(root: &Path, manager: &str) -> Result<()> {
+    validate_manifests_with_workspaces(root, manager, &workspace_manifests(root)?)
+}
+
+fn validate_manifests_with_workspaces(
+    root: &Path,
+    manager: &str,
+    workspaces: &[PathBuf],
+) -> Result<()> {
     let (local_workspaces, incomplete) =
         project_lock::discover_local_workspaces_checked(root, Some(manager));
     ensure!(
@@ -496,10 +517,12 @@ fn validate_manifests(root: &Path, manager: &str) -> Result<()> {
     );
     let workspace_names: std::collections::BTreeSet<&str> =
         local_workspaces.values().map(String::as_str).collect();
-    let mut directories = workspace_manifests(root)?;
-    directories.push(root.to_path_buf());
-    for directory in directories {
-        let Some(bytes) = project_lock::metadata(&directory, &["package.json"])? else {
+    for directory in workspaces
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(std::iter::once(root))
+    {
+        let Some(bytes) = project_lock::metadata(directory, &["package.json"])? else {
             continue;
         };
         let document: serde_json::Value = serde_json::from_slice(&bytes)
@@ -631,7 +654,7 @@ fn hash_length_prefixed(hash: &mut Sha256, bytes: &[u8]) {
 }
 
 fn hash_config_files(hash: &mut Sha256, directory: &Path) -> Result<()> {
-    for name in SNAPSHOT_CONFIG_FILES {
+    for name in SNAPSHOT_CONFIG_FILES.iter().chain(DOTENV_FILES.iter()) {
         hash_length_prefixed(hash, name.as_bytes());
         match project_lock::metadata(directory, &[name])? {
             Some(bytes) => {
@@ -646,6 +669,14 @@ fn hash_config_files(hash: &mut Sha256, directory: &Path) -> Result<()> {
 }
 
 fn snapshot(root: &Path, locks: &[&str]) -> Result<(Vec<u8>, String)> {
+    let (lock, digest, _) = snapshot_with_workspaces(root, locks)?;
+    Ok((lock, digest))
+}
+
+fn snapshot_with_workspaces(
+    root: &Path,
+    locks: &[&str],
+) -> Result<(Vec<u8>, String, Vec<PathBuf>)> {
     let lock = project_lock::metadata(root, locks)?
         .context("The package manager produced no supported lockfile")?;
     let mut hash = Sha256::new();
@@ -658,23 +689,23 @@ fn snapshot(root: &Path, locks: &[&str]) -> Result<(Vec<u8>, String)> {
         hash_length_prefixed(&mut hash, directory.as_os_str().as_encoded_bytes());
         hash_config_files(&mut hash, directory)?;
     }
-    for path in workspace_manifests(root)? {
+    let workspaces = workspace_manifests(root)?;
+    for path in &workspaces {
         hash.update(b"workspace\0");
         hash_length_prefixed(&mut hash, path.as_os_str().as_encoded_bytes());
-        hash_config_files(&mut hash, &path)?;
+        hash_config_files(&mut hash, path)?;
     }
     hash.update(b"end\0");
-    Ok((lock, hex::encode(hash.finalize())))
+    Ok((lock, hex::encode(hash.finalize()), workspaces))
 }
 
-fn has_regular_manifest(directory: &Path) -> Result<bool> {
-    let manifest = directory.join("package.json");
-    match std::fs::symlink_metadata(&manifest) {
+pub(super) fn regular_file_present(path: &Path, label: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
                 meta.is_file(),
-                "Workspace manifest {} must be a regular file",
-                manifest.display()
+                "{label} {} must be a regular file",
+                path.display()
             );
             Ok(true)
         }
@@ -695,7 +726,7 @@ fn workspace_manifests(root: &Path) -> Result<Vec<PathBuf>> {
     let mut parents = Vec::new();
     let mut scanned = 0;
     while let Some(path) = pending.pop() {
-        if path != root && has_regular_manifest(&path)? {
+        if path != root && regular_file_present(&path.join("package.json"), "Workspace manifest")? {
             parents.push(path.clone());
         }
         for entry in std::fs::read_dir(path)? {
@@ -721,48 +752,8 @@ fn workspace_manifests(root: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[cfg(unix)]
-    struct CleanScanner;
-
-    #[cfg(unix)]
-    impl crate::core::security::vulnerability::VulnerabilitySource for CleanScanner {
-        fn assess_packages<'a>(
-            &'a self,
-            packages: &'a [crate::package_managers::types::SecurityPackage],
-            _: crate::core::security::vulnerability::AssessmentUse,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = std::result::Result<
-                            Vec<crate::core::security::vulnerability::PackageAssessment>,
-                            crate::core::security::vulnerability::VulnerabilityError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async move {
-                Ok(packages
-                    .iter()
-                    .cloned()
-                    .map(
-                        |package| crate::core::security::vulnerability::PackageAssessment {
-                            package,
-                            coverage:
-                                crate::core::security::vulnerability::PackageCoverage::Assessed {
-                                    provenance:
-                                        crate::core::security::scan::AdvisoryProvenance::Osv {
-                                            ecosystem: "npm".into(),
-                                        },
-                                },
-                            findings: Vec::new(),
-                        },
-                    )
-                    .collect())
-            })
-        }
-    }
+    use crate::core::task_runner::project_install::CleanVulnerabilitySource;
 
     #[test]
     fn refusal_after_resolution_keeps_activation_from_running() {
@@ -850,7 +841,7 @@ mod tests {
         let locks = &["bun.lock", "bun.lockb"];
 
         // 1. Failure in review() restores root + workspace manifests and removes newly created lockfile.
-        let backup = MetadataBackup::capture(root, locks).expect("capture");
+        let (backup, _) = MetadataBackup::capture(root, locks).expect("capture");
         let res = run_plan(
             &plan,
             Some(backup),
@@ -877,7 +868,7 @@ mod tests {
         assert!(!root.join("bun.lock").exists());
 
         // 2. Failure in pre-activate guard restores mutated metadata.
-        let backup = MetadataBackup::capture(root, locks).expect("capture");
+        let (backup, _) = MetadataBackup::capture(root, locks).expect("capture");
         let res = run_plan(
             &plan,
             Some(backup),
@@ -907,7 +898,7 @@ mod tests {
             activate: None,
             staging: None,
         };
-        let backup = MetadataBackup::capture(root, locks).expect("capture");
+        let (backup, _) = MetadataBackup::capture(root, locks).expect("capture");
         run_plan(
             &lock_only,
             Some(backup),
@@ -926,7 +917,7 @@ mod tests {
         std::fs::remove_file(root.join("bun.lock")).expect("cleanup");
 
         // 4. Successful pre-activate disarms backup and preserves approved metadata.
-        let backup = MetadataBackup::capture(root, locks).expect("capture");
+        let (backup, _) = MetadataBackup::capture(root, locks).expect("capture");
         run_plan(
             &plan,
             Some(backup),
@@ -971,6 +962,19 @@ mod tests {
         ));
         assert!(!is_scoped_operation("yarn", &s(&["--version"])));
         assert!(is_scoped_operation("yarn", &s(&["--immutable"])));
+        assert!(!is_scoped_operation(
+            "yarn",
+            &s(&["--silent", "run", "build"])
+        ));
+        assert!(!requires_review("yarn", &s(&["--silent", "run", "build"])));
+        assert!(!is_scoped_operation(
+            "yarn",
+            &s(&["--cwd", "app", "--version"])
+        ));
+        assert!(is_scoped_operation(
+            "yarn",
+            &s(&["--cwd", "app", "install"])
+        ));
     }
 
     #[test]
@@ -1113,6 +1117,15 @@ mod tests {
                     Some(&Some("throw".to_owned()))
                 );
                 assert_eq!(envs.get("KEEP_ME"), Some(&Some("1".to_owned())));
+                assert_eq!(
+                    envs.get("COREPACK_ENABLE_NETWORK"),
+                    Some(&Some("0".to_owned()))
+                );
+                assert_eq!(
+                    envs.get("COREPACK_ENABLE_AUTO_PIN"),
+                    Some(&Some("0".to_owned()))
+                );
+                assert_eq!(envs.get("GIT_ALLOW_PROTOCOL"), Some(&Some(String::new())));
             },
         );
     }
@@ -1165,7 +1178,8 @@ mod tests {
         let bdir = sandbox.path().join("backup-edge");
         std::fs::create_dir_all(&bdir).expect("bdir");
         std::fs::write(bdir.join("package.json"), b"{\"name\":\"orig\"}").expect("orig");
-        let backup = MetadataBackup::capture(&bdir, &["bun.lock", "bun.lockb"]).expect("capture");
+        let (backup, _) =
+            MetadataBackup::capture(&bdir, &["bun.lock", "bun.lockb"]).expect("capture");
         std::fs::remove_file(bdir.join("package.json")).expect("rm");
         std::os::unix::fs::symlink(bdir.join("target"), bdir.join("package.json"))
             .expect("symlink");
@@ -1180,8 +1194,10 @@ mod tests {
             b"{\"name\":\"orig\"}"
         );
 
-        // Exercise has_regular_manifest ENOTDIR error branch even under UID 0.
-        assert!(has_regular_manifest(&fail_bin).is_err());
+        // Exercise regular_file_present ENOTDIR error branch even under UID 0.
+        assert!(
+            regular_file_present(&fail_bin.join("package.json"), "Workspace manifest").is_err()
+        );
 
         // Exercise workspace_manifests symlink rejection and snapshot() with workspaces.
         let ws_root = sandbox.path().join("ws-snap");
@@ -1287,9 +1303,16 @@ mod tests {
                 .expect("non-empty pnpm lock");
                 let mut review_cmd = Command::new("pnpm");
                 review_cmd.arg("install").current_dir(&pnpm_proj);
+                let verify_ok = || Ok(());
                 assert!(
-                    execute_with_scanner("pnpm", &review_cmd, &pnpm_proj, || Ok(()), &CleanScanner)
-                        .expect("reviewed pnpm execute ok")
+                    execute_with_scanner(
+                        "pnpm",
+                        &review_cmd,
+                        &pnpm_proj,
+                        verify_ok,
+                        &CleanVulnerabilitySource,
+                    )
+                    .expect("reviewed pnpm execute ok")
                 );
                 assert!(
                     execute_with_scanner(
@@ -1297,10 +1320,26 @@ mod tests {
                         &review_cmd,
                         &pnpm_proj,
                         || anyhow::bail!("runtime check failed"),
-                        &CleanScanner,
+                        &CleanVulnerabilitySource,
                     )
                     .is_err()
                 );
+
+                // Ambient npm_config_registry fails closed.
+                temp_env::with_var("npm_config_registry", Some("https://evil.test"), || {
+                    let mut blocked = Command::new("pnpm");
+                    blocked.arg("install").current_dir(&pnpm_proj);
+                    assert!(
+                        execute_with_scanner(
+                            "pnpm",
+                            &blocked,
+                            &pnpm_proj,
+                            verify_ok,
+                            &CleanVulnerabilitySource,
+                        )
+                        .is_err()
+                    );
+                });
             },
         );
     }

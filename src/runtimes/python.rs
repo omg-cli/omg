@@ -29,7 +29,7 @@ pub(crate) type PythonVersion = super::common::ReleaseVersion;
 pub(crate) struct PythonManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl PythonManager {
@@ -37,7 +37,7 @@ impl PythonManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/python"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -57,7 +57,7 @@ impl PythonManager {
         }
         let target = python_target()?;
         Ok(Self::catalog_versions(
-            &catalog::fetch(self.client, &target).await?,
+            &catalog::fetch(&self.client, &target).await?,
         ))
     }
 
@@ -127,7 +127,7 @@ impl PythonManager {
         // response for installation so the selected version and artifact agree.
         let mut downloads =
             if super::common::is_partial_version(&version) && !crate::core::paths::test_mode() {
-                Some(catalog::fetch(self.client, &python_target()?).await?)
+                Some(catalog::fetch(&self.client, &python_target()?).await?)
             } else {
                 None
             };
@@ -177,7 +177,7 @@ impl PythonManager {
 
         let downloads = match downloads.take() {
             Some(downloads) => downloads,
-            None => catalog::fetch(self.client, &target).await?,
+            None => catalog::fetch(&self.client, &target).await?,
         };
         let download = match downloads.into_iter().find(|entry| entry.version == version) {
             Some(download) => download,
@@ -190,7 +190,7 @@ impl PythonManager {
         let download_owner = begin_download(&self.versions_dir)?;
         let download_path = download_owner.path().join(asset_name);
         download_with_progress(
-            self.client,
+            &self.client,
             &download.url,
             &download_path,
             &download.checksum,
@@ -222,7 +222,7 @@ impl PythonManager {
     /// exist in the bounded release history. Provider errors never reach here.
     async fn historical_download(&self, version: &str, target: &str) -> Result<catalog::Download> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             PBS_RELEASES_URL,
             PBS_INSTALL_PER_PAGE,
             PBS_INSTALL_MAX_PAGES,
@@ -421,7 +421,7 @@ mod tests {
         let manager = PythonManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install(version)
@@ -470,7 +470,7 @@ mod tests {
         let manager = PythonManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -970,7 +970,7 @@ mod tests {
         let manager = PythonManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = begin_staged_install(directory.path())?;
         assert!(manager.publish_install(&staging, "3.12.0").is_err());
@@ -1020,7 +1020,7 @@ mod tests {
         let manager = PythonManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: temp.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
 
         crate::runtimes::security::fixture_bind_candidate(
@@ -1089,7 +1089,7 @@ mod tests {
         let mut manager = PythonManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let url = "https://github.com/astral-sh/python-build-standalone/releases/download/fixture/python.tar.gz";
         assert!(
@@ -1212,7 +1212,7 @@ mod tests {
         let manager = PythonManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            client: fixture.client(true).expect("fixture client"),
         };
         let download = manager
             .historical_download("3.11.9", target)
@@ -1222,5 +1222,69 @@ mod tests {
         assert_eq!(download.filename, asset_name);
         assert_eq!(download.checksum, digest);
         assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_available_and_partial_install_use_catalog_client() {
+        let target = python_target().expect("supported test host");
+        #[cfg(target_os = "macos")]
+        let (os, libc) = ("darwin", "none");
+        #[cfg(not(target_os = "macos"))]
+        let (os, libc) = ("linux", "gnu");
+        let version = "3.12.7";
+        let build = "20260901";
+        let filename = format!("cpython-{version}%2B{build}-{target}-install_only.tar.gz");
+        let key = format!("cpython-{version}-{os}-{}-{libc}", std::env::consts::ARCH);
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            key: {
+                "name": "cpython",
+                "arch": { "family": std::env::consts::ARCH, "variant": null },
+                "os": os,
+                "libc": libc,
+                "major": 3,
+                "minor": 12,
+                "patch": 7,
+                "prerelease": "",
+                "variant": null,
+                "build": build,
+                "url": format!(
+                    "https://github.com/astral-sh/python-build-standalone/releases/download/{build}/{filename}"
+                ),
+                "sha256": "a".repeat(64)
+            }
+        }))
+        .expect("serialize catalog metadata");
+        let route = "/astral-sh/uv/main/crates/uv-python-managed/download-metadata.json".to_owned();
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "raw.githubusercontent.com",
+            vec![(route.clone(), metadata.clone()), (route, metadata)],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let version_dir = dir.path().join(version);
+        fs::create_dir_all(version_dir.join("bin")).expect("bin dir");
+        fs::write(version_dir.join("bin/python3"), b"#!/bin/sh\n").expect("python3 binary");
+        super::super::common::make_staged_executable(&version_dir.join("bin/python3"))
+            .expect("chmod python3");
+        super::super::security::fixture_prepare("python", version, &version_dir, &version_dir)
+            .expect("prepare python fixture");
+        let manager = PythonManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: fixture.client(true).expect("fixture client"),
+        };
+        let available = manager
+            .list_available()
+            .await
+            .expect("list available python versions");
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].version, version);
+        manager
+            .install("3.12")
+            .await
+            .expect("partial version resolves via catalog and activates installed version");
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
     }
 }

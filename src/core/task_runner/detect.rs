@@ -531,7 +531,7 @@ impl TaskDetector {
         let mut tasks = Vec::new();
         let selected = |ecosystem: Ecosystem| using.is_none_or(|name| ecosystem.matches(name));
 
-        if selected(Ecosystem::Node) {
+        if selected(Ecosystem::Node) || selected(Ecosystem::Bun) {
             self.detect_js_tasks(&mut tasks)?;
         }
         if selected(Ecosystem::Deno) {
@@ -556,9 +556,10 @@ impl TaskDetector {
             self.detect_mise_tasks(&mut tasks)?;
         }
 
-        if let Some(source) = ["Taskfile.yml", "Taskfile.yaml"]
-            .into_iter()
-            .find(|file| self.current_dir.join(file).exists())
+        if selected(Ecosystem::Go)
+            && let Some(source) = ["Taskfile.yml", "Taskfile.yaml"]
+                .into_iter()
+                .find(|file| self.current_dir.join(file).exists())
         {
             tasks.push(Task {
                 name: "list".to_string(),
@@ -569,7 +570,7 @@ impl TaskDetector {
             });
         }
 
-        if self.current_dir.join("Rakefile").exists() {
+        if selected(Ecosystem::Ruby) && self.current_dir.join("Rakefile").exists() {
             tasks.push(Task {
                 name: "tasks".to_string(),
                 command: "rake".to_string(),
@@ -838,5 +839,39 @@ mod tests {
         let oversized = read_bounded_reader(&b"abcdef"[..], Path::new("fake.json"), 3)
             .expect_err("oversized stream must fail");
         assert!(oversized.to_string().contains("exceeds 3 bytes"));
+    }
+
+    #[test]
+    fn detect_for_selects_bun_and_gates_taskfile_and_rakefile_by_ecosystem() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"packageManager":"bun@1.2.0","scripts":{"dev":"bun run index.ts"}}"#,
+        )
+        .expect("write package.json");
+        fs::write(dir.path().join("Taskfile.yml"), "version: '3'\n").expect("write Taskfile.yml");
+        fs::write(dir.path().join("Rakefile"), "task :default\n").expect("write Rakefile");
+
+        let detector = TaskDetector::new(dir.path().to_path_buf()).expect("detector");
+
+        let bun_resolved = detector
+            .resolve("dev", Some("bun"), false)
+            .expect("resolve bun task with --using bun");
+        assert_eq!(bun_resolved.len(), 1);
+        assert_eq!(bun_resolved[0].ecosystem, Ecosystem::Bun);
+        assert_eq!(bun_resolved[0].command, "bun");
+
+        let bun_tasks = detector.detect_for(Some("bun")).expect("detect bun");
+        assert!(bun_tasks.iter().all(|t| t.ecosystem == Ecosystem::Bun));
+
+        let go_tasks = detector.detect_for(Some("go")).expect("detect go");
+        assert_eq!(go_tasks.len(), 1);
+        assert_eq!(go_tasks[0].ecosystem, Ecosystem::Go);
+        assert_eq!(go_tasks[0].name, "list");
+
+        let ruby_tasks = detector.detect_for(Some("ruby")).expect("detect ruby");
+        assert_eq!(ruby_tasks.len(), 1);
+        assert_eq!(ruby_tasks[0].ecosystem, Ecosystem::Ruby);
+        assert_eq!(ruby_tasks[0].name, "tasks");
     }
 }

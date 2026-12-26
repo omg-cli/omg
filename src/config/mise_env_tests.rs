@@ -5,9 +5,9 @@ fn mise_config_reads_are_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mise.toml");
     std::fs::write(&path, "#".repeat(1024 * 1024 + 1)).unwrap();
-    assert!(load_mise_env_chain(dir.path(), &HashMap::new(), Strictness::Strict).is_err());
+    assert!(load_mise_env_chain(dir.path(), &HashMap::new()).is_err());
     std::fs::write(&path, "[env]\nLEGITIMATE = 'preserved'\n").unwrap();
-    let env = load_mise_env_chain(dir.path(), &HashMap::new(), Strictness::Strict).unwrap();
+    let env = load_mise_env_chain(dir.path(), &HashMap::new()).unwrap();
     assert_eq!(env.set, [("LEGITIMATE".into(), "preserved".into())]);
 }
 
@@ -86,11 +86,7 @@ fn parse_env(toml_text: &str, root: &Path) -> MiseEnv {
     parse_mise_env(&document, root).expect("test [env] parses")
 }
 
-fn resolve_text(
-    toml_text: &str,
-    base_map: &HashMap<String, String>,
-    strict: Strictness,
-) -> ResolvedEnv {
+fn resolve_text(toml_text: &str, base_map: &HashMap<String, String>) -> ResolvedEnv {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let parsed = parse_env(toml_text, dir.path());
     resolve_one(
@@ -99,7 +95,6 @@ fn resolve_text(
         base_map,
         dir.path(),
         &parsed.redactions,
-        strict,
         false,
     )
     .expect("test resolve succeeds")
@@ -115,11 +110,7 @@ fn get(resolved: &ResolvedEnv, name: &str) -> Option<String> {
 
 #[test]
 fn plain_string_int_and_unset() {
-    let resolved = resolve_text(
-        "[env]\nA = \"1\"\nB = 42\nC = false\n",
-        &base(&[]),
-        Strictness::Strict,
-    );
+    let resolved = resolve_text("[env]\nA = \"1\"\nB = 42\nC = false\n", &base(&[]));
     assert_eq!(get(&resolved, "A").as_deref(), Some("1"));
     assert_eq!(get(&resolved, "B").as_deref(), Some("42"));
     assert!(resolved.unset.contains(&"C".to_string()));
@@ -142,49 +133,27 @@ fn default_fills_only_gaps() {
     let blank = base(&[("MODE", "")]);
     let text = "[env]\nMODE = { default = \"dev\" }\n";
     assert_eq!(
-        get(&resolve_text(text, &empty, Strictness::Strict), "MODE").as_deref(),
+        get(&resolve_text(text, &empty), "MODE").as_deref(),
         Some("dev")
     );
     assert_eq!(
-        get(&resolve_text(text, &present, Strictness::Strict), "MODE").as_deref(),
+        get(&resolve_text(text, &present), "MODE").as_deref(),
         Some("prod")
     );
     assert_eq!(
-        get(&resolve_text(text, &blank, Strictness::Strict), "MODE").as_deref(),
+        get(&resolve_text(text, &blank), "MODE").as_deref(),
         Some("dev")
     );
 }
 
 #[test]
-fn required_strict_fails_lenient_skips() {
+fn required_fails_when_missing_and_passes_when_present() {
     let text = "[env]\nTOKEN = { required = true }\n";
     let empty = base(&[]);
     let dir = tempfile::TempDir::new().expect("tempdir");
     let parsed = parse_env(text, dir.path());
-    assert!(
-        resolve_one(
-            &parsed,
-            &[],
-            &empty,
-            dir.path(),
-            &[],
-            Strictness::Strict,
-            false
-        )
-        .is_err()
-    );
-    let lenient = resolve_one(
-        &parsed,
-        &[],
-        &empty,
-        dir.path(),
-        &[],
-        Strictness::Lenient,
-        false,
-    )
-    .expect("skips");
-    assert!(get(&lenient, "TOKEN").is_none());
-    let filled = resolve_text(text, &base(&[("TOKEN", "s3cret")]), Strictness::Strict);
+    assert!(resolve_one(&parsed, &[], &empty, dir.path(), &[], false).is_err());
+    let filled = resolve_text(text, &base(&[("TOKEN", "s3cret")]));
     assert_eq!(get(&filled, "TOKEN").as_deref(), Some("s3cret"));
 }
 
@@ -192,7 +161,7 @@ fn required_strict_fails_lenient_skips() {
 fn templates_expand_from_base_and_earlier_entries() {
     let text =
         "[env]\nROOT = \"/opt/app\"\nBIN = \"{{env.ROOT}}/bin\"\nHOME_BIN = \"{{env.HOME}}/bin\"\n";
-    let resolved = resolve_text(text, &base(&[("HOME", "/root")]), Strictness::Strict);
+    let resolved = resolve_text(text, &base(&[("HOME", "/root")]));
     assert_eq!(get(&resolved, "BIN").as_deref(), Some("/opt/app/bin"));
     assert_eq!(get(&resolved, "HOME_BIN").as_deref(), Some("/root/bin"));
 }
@@ -207,16 +176,7 @@ fn unknown_and_unclosed_templates_fail() {
     ] {
         let parsed = parse_env(text, dir.path());
         assert!(
-            resolve_one(
-                &parsed,
-                &[],
-                &base(&[]),
-                dir.path(),
-                &[],
-                Strictness::Strict,
-                false,
-            )
-            .is_err(),
+            resolve_one(&parsed, &[], &base(&[]), dir.path(), &[], false).is_err(),
             "must fail: {text}"
         );
     }
@@ -384,7 +344,7 @@ fn standalone_redactions_cover_both_earlier_and_later_assignments() {
     let child = dir.path().join("child");
     std::fs::create_dir(&child).unwrap();
     std::fs::write(child.join("mise.toml"), "[env]\nB_TOKEN = 'b'").unwrap();
-    let resolved = load_mise_env_chain(&child, &base(&[]), Strictness::Strict).unwrap();
+    let resolved = load_mise_env_chain(&child, &base(&[])).unwrap();
     assert!(resolved.redacted.contains("A_TOKEN"));
     assert!(resolved.redacted.contains("B_TOKEN"));
 }
@@ -412,7 +372,7 @@ fn redaction_flags_and_patterns() {
     }
 
     let text = "redactions = [\"*_TOKEN\"]\n[env]\nA = \"1\"\nB = { value = \"s\", redact = true }\nC = \"x\"\n";
-    let resolved = resolve_text(text, &base(&[]), Strictness::Strict);
+    let resolved = resolve_text(text, &base(&[]));
     assert!(!resolved.redacted.contains("A"));
     assert!(resolved.redacted.contains("B"));
     assert!(!resolved.redacted.contains("C"));
@@ -423,7 +383,6 @@ fn redaction_patterns_match_repeated_suffixes_without_changing_values() {
     let resolved = resolve_text(
         "redactions = ['*_TOKEN']\n[env]\nAPI_TOKEN = 'first'\nAPI_TOKEN_OLD_TOKEN = 'repeated'\nAPI_TOKEN_SUFFIX = 'visible'\nTOKEN = 'plain'\nFLAGGED = { value = 'explicit', redact = true }\n",
         &base(&[]),
-        Strictness::Strict,
     );
     assert_eq!(
         resolved.set.into_iter().collect::<HashMap<_, _>>(),
@@ -474,8 +433,7 @@ fn chain_child_overrides_parent_and_unset_wins() {
     let child = dir.path().join("child");
     std::fs::create_dir(&child).expect("child dir");
     std::fs::write(child.join("mise.toml"), "[env]\nA = \"child\"\nB = false\n").expect("child");
-    let resolved =
-        load_mise_env_chain(&child, &base(&[]), Strictness::Strict).expect("chain resolves");
+    let resolved = load_mise_env_chain(&child, &base(&[])).expect("chain resolves");
     assert_eq!(get(&resolved, "A").as_deref(), Some("child"));
     assert!(get(&resolved, "B").is_none());
     assert!(resolved.unset.contains(&"B".to_string()));
@@ -501,8 +459,8 @@ fn chain_parent_source_supplies_child_templates_and_requirements() {
     let log = dir.path().join("source.log");
     let mut environment: HashMap<_, _> = std::env::vars().collect();
     environment.insert("SOURCE_LOG".into(), log.display().to_string());
-    let resolved = load_mise_env_chain(&child, &environment, Strictness::Strict)
-        .expect("source precedes child resolution");
+    let resolved =
+        load_mise_env_chain(&child, &environment).expect("source precedes child resolution");
     assert_eq!(get(&resolved, "COPY").as_deref(), Some("parent"));
     assert_eq!(get(&resolved, "MODE").as_deref(), Some("child"));
     assert_eq!(std::fs::read_to_string(log).unwrap(), "x");
@@ -526,6 +484,31 @@ fn child_assignment_replaces_parent_removal() {
 }
 
 #[test]
+fn ordered_env_map_preserves_order_across_assign_remove_and_reassign() {
+    let mut env = OrderedEnvMap::default();
+    env.assign("A".into(), "1".into());
+    env.assign("B".into(), "2".into());
+    env.assign("C".into(), "3".into());
+    env.remove("B".into());
+    assert!(env.is_unset("B"));
+    assert_eq!(env.get("B"), None);
+    assert_eq!(env.get("C"), Some("3"));
+    env.assign("A".into(), "1_updated".into());
+    env.assign("B".into(), "2_restored".into());
+    assert!(!env.is_unset("B"));
+    let (set, unset) = env.into_parts();
+    assert_eq!(
+        set,
+        vec![
+            ("A".into(), "1_updated".into()),
+            ("C".into(), "3".into()),
+            ("B".into(), "2_restored".into()),
+        ]
+    );
+    assert!(unset.is_empty());
+}
+
+#[test]
 #[cfg(unix)]
 fn sourced_script_errors_fail_closed() {
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -537,17 +520,14 @@ fn sourced_script_errors_fail_closed() {
 }
 
 #[test]
-fn missing_file_strict_fails_lenient_skips() {
+fn missing_file_fails_closed() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(
         dir.path().join("mise.toml"),
         "[env]\n_.file = \"gone.env\"\nA = \"1\"\n",
     )
     .expect("mise.toml");
-    assert!(load_mise_env_chain(dir.path(), &base(&[]), Strictness::Strict).is_err());
-    let lenient =
-        load_mise_env_chain(dir.path(), &base(&[]), Strictness::Lenient).expect("lenient skips");
-    assert_eq!(get(&lenient, "A").as_deref(), Some("1"));
+    assert!(load_mise_env_chain(dir.path(), &base(&[])).is_err());
 }
 
 #[test]
@@ -786,4 +766,99 @@ fn reviewed_dependency_ops_block_dangerous_env_overrides_and_path_directives() {
     assert_eq!(get(&resolved, "APP_ENV").as_deref(), Some("test"));
     assert_eq!(get(&resolved, "NODE_ENV").as_deref(), Some("development"));
     assert_eq!(get(&resolved, "FOO").as_deref(), Some("bar"));
+}
+
+#[test]
+fn parser_rejects_unsupported_shapes_and_handles_file_arrays_and_expand() {
+    let mut bad_default = toml::Table::new();
+    bad_default.insert("default".into(), toml::Value::Boolean(true));
+    assert!(parse_entry("A", &toml::Value::Table(bad_default)).is_err());
+    assert!(parse_entry("A", &toml::Value::Array(vec![])).is_err());
+    assert!(directive_paths(&toml::Value::Integer(1), "_.path").is_err());
+    assert!(parse_file_directive(&toml::Value::Integer(1)).is_err());
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join(".env.a"), "BASE=hello\n").expect("write .env.a");
+    std::fs::write(dir.path().join(".env.b"), "DERIVED=$BASE/world\n").expect("write .env.b");
+    std::fs::write(
+        dir.path().join("mise.toml"),
+        "[env._]\nfile = [\".env.a\", { path = \".env.b\", expand = true }]\n",
+    )
+    .expect("write mise.toml");
+
+    let resolved =
+        load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), Strictness::Strict, false)
+            .expect("safe _.file array with expand succeeds");
+    assert!(
+        resolved
+            .set
+            .contains(&("DERIVED".to_owned(), "hello/world".to_owned()))
+    );
+}
+
+#[test]
+fn required_entries_enforce_presence_and_redaction() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("mise.toml"),
+        "[env]\nSECRET_TOKEN = { required = true, redact = true }\nSECOND_REQUIRED = { required = true }\n",
+    )
+    .expect("write mise.toml");
+
+    assert!(
+        load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), Strictness::Strict, true)
+            .is_err()
+    );
+
+    let base = HashMap::from([
+        ("SECRET_TOKEN".to_owned(), "s3cr3t".to_owned()),
+        ("SECOND_REQUIRED".to_owned(), "ok".to_owned()),
+    ]);
+    let present = load_mise_env_chain_with_sources(dir.path(), &base, Strictness::Strict, true)
+        .expect("present required succeeds");
+    assert!(present.redacted.contains("SECRET_TOKEN"));
+}
+
+#[test]
+fn validate_reviewed_env_pairs_allows_any_keys_when_sources_permitted() {
+    validate_reviewed_env_pairs(
+        true,
+        &[("LD_PRELOAD".to_owned(), "/tmp/lib.so".to_owned())],
+        Path::new(".env"),
+    )
+    .expect("allow_sources skips dangerous key check");
+}
+
+#[cfg(unix)]
+#[test]
+fn sourced_script_rejects_early_exit_and_oversized_stdout() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let env: HashMap<String, String> = std::env::vars().collect();
+
+    let early = dir.path().join("early.sh");
+    std::fs::write(&early, "exit 0\n").expect("write early exit script");
+    assert!(eval_sourced_file(&early, &env).is_err());
+
+    use std::fmt::Write as _;
+    let huge = dir.path().join("huge.sh");
+    let chunk = "x".repeat(60 * 1024);
+    let mut script = String::new();
+    for idx in 0..20 {
+        writeln!(script, "export OMG_BIG_{idx}='{chunk}'").expect("append export");
+    }
+    std::fs::write(&huge, script).expect("write oversized env script");
+    assert!(eval_sourced_file(&huge, &env).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn poll_child_exit_propagates_wait_errors() {
+    let err = poll_child_exit(
+        || Err(std::io::Error::other("waitpid fault")),
+        Path::new("/bin/sh"),
+        "test wait",
+        std::time::Duration::from_millis(50),
+    )
+    .expect_err("wait error must propagate");
+    assert!(err.to_string().contains("Failed to wait"));
 }

@@ -381,16 +381,6 @@ fn recheck_lock_inventory(recheck: &LockRecheck<'_>) -> Result<()> {
 }
 
 impl ReviewedProject {
-    #[cfg(test)]
-    pub(super) fn test_stub() -> Self {
-        Self {
-            manager: "npm",
-            locks: &["package-lock.json"],
-            digest: String::new(),
-            clean_env: true,
-        }
-    }
-
     pub(super) fn report_changes(&self, root: &Path) {
         if let Err(error) = self.audit_changed_lock(root) {
             crate::cli::ui::print_warning(format!(
@@ -422,6 +412,46 @@ impl ReviewedProject {
         })?;
         crate::cli::security::print_project_audit(manager, &result, incomplete);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) struct CleanVulnerabilitySource;
+
+#[cfg(test)]
+impl crate::core::security::vulnerability::VulnerabilitySource for CleanVulnerabilitySource {
+    fn assess_packages<'a>(
+        &'a self,
+        inventory: &'a [SecurityPackage],
+        _evidence_use: crate::core::security::vulnerability::AssessmentUse,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        Vec<crate::core::security::vulnerability::PackageAssessment>,
+                        crate::core::security::vulnerability::VulnerabilityError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(inventory
+                .iter()
+                .cloned()
+                .map(
+                    |package| crate::core::security::vulnerability::PackageAssessment {
+                        package,
+                        coverage: crate::core::security::vulnerability::PackageCoverage::Assessed {
+                            provenance: crate::core::security::scan::AdvisoryProvenance::Osv {
+                                ecosystem: "npm".into(),
+                            },
+                        },
+                        findings: Vec::new(),
+                    },
+                )
+                .collect())
+        })
     }
 }
 
@@ -553,46 +583,6 @@ mod tests {
         assert!(recheck_err.to_string().contains("dependency review limit"));
     }
 
-    struct CleanSource;
-
-    impl crate::core::security::vulnerability::VulnerabilitySource for CleanSource {
-        fn assess_packages<'a>(
-            &'a self,
-            inventory: &'a [SecurityPackage],
-            _evidence_use: crate::core::security::vulnerability::AssessmentUse,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = std::result::Result<
-                            Vec<crate::core::security::vulnerability::PackageAssessment>,
-                            crate::core::security::vulnerability::VulnerabilityError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async move {
-                Ok(inventory
-                    .iter()
-                    .cloned()
-                    .map(
-                        |package| crate::core::security::vulnerability::PackageAssessment {
-                            package,
-                            coverage:
-                                crate::core::security::vulnerability::PackageCoverage::Assessed {
-                                    provenance:
-                                        crate::core::security::scan::AdvisoryProvenance::Osv {
-                                            ecosystem: "npm".into(),
-                                        },
-                                },
-                            findings: Vec::new(),
-                        },
-                    )
-                    .collect())
-            })
-        }
-    }
-
     #[test]
     fn extract_operation_covers_scoping_delimiters_and_fallback_branches() {
         assert!(extract_operation("npm", &[None, Some("install")]).is_some());
@@ -669,17 +659,28 @@ mod tests {
         for (key, _) in std::env::vars_os() {
             npm_ci.env_remove(&key);
         }
-        let reviewed = review_with_source("npm", &npm_ci, root, &default_policy, &CleanSource)
-            .expect("clean npm ci review")
-            .expect("reviewed project");
+        let reviewed = review_with_source(
+            "npm",
+            &npm_ci,
+            root,
+            &default_policy,
+            &CleanVulnerabilitySource,
+        )
+        .expect("clean npm ci review")
+        .expect("reviewed project");
         // Unchanged lockfile returns immediately.
         reviewed.report_changes(root);
 
         // Workspace review exercises root != lock_root manifest binding.
-        let ws_reviewed =
-            review_with_source("npm", &npm_ci, &workspace, &default_policy, &CleanSource)
-                .expect("clean workspace npm ci review")
-                .expect("ws reviewed");
+        let ws_reviewed = review_with_source(
+            "npm",
+            &npm_ci,
+            &workspace,
+            &default_policy,
+            &CleanVulnerabilitySource,
+        )
+        .expect("clean workspace npm ci review")
+        .expect("ws reviewed");
         assert_eq!(ws_reviewed.manager, "npm");
 
         // Changed lockfile with empty packages exercises audit_changed_lock + print_project_audit.
@@ -695,9 +696,15 @@ mod tests {
         reviewed.report_changes(root);
 
         // Missing lockfile exercises incomplete/empty inventory warning & gap path.
-        let err = review_with_source("npm", &npm_ci, root, &default_policy, &CleanSource)
-            .err()
-            .expect("missing lockfile requires interactive consent");
+        let err = review_with_source(
+            "npm",
+            &npm_ci,
+            root,
+            &default_policy,
+            &CleanVulnerabilitySource,
+        )
+        .err()
+        .expect("missing lockfile requires interactive consent");
         assert!(err.to_string().contains("Project dependency review failed"));
 
         // Frozen flag checks for yarn, bun, and pnpm.
@@ -705,18 +712,41 @@ mod tests {
         let mut yarn_cmd = Command::new("yarn");
         yarn_cmd.arg("--immutable");
         assert!(
-            review_with_source("yarn", &yarn_cmd, root, &default_policy, &CleanSource).is_err()
+            review_with_source(
+                "yarn",
+                &yarn_cmd,
+                root,
+                &default_policy,
+                &CleanVulnerabilitySource
+            )
+            .is_err()
         );
 
         std::fs::write(root.join("bun.lock"), b"{}").expect("bun.lock");
         let mut bun_ci = Command::new("bun");
         bun_ci.arg("ci");
-        assert!(review_with_source("bun", &bun_ci, root, &default_policy, &CleanSource).is_err());
+        assert!(
+            review_with_source(
+                "bun",
+                &bun_ci,
+                root,
+                &default_policy,
+                &CleanVulnerabilitySource
+            )
+            .is_err()
+        );
 
         let mut bun_frozen = Command::new("bun");
         bun_frozen.args(["install", "--frozen-lockfile"]);
         assert!(
-            review_with_source("bun", &bun_frozen, root, &default_policy, &CleanSource).is_err()
+            review_with_source(
+                "bun",
+                &bun_frozen,
+                root,
+                &default_policy,
+                &CleanVulnerabilitySource
+            )
+            .is_err()
         );
 
         std::fs::write(root.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n")
@@ -724,13 +754,26 @@ mod tests {
         let mut pnpm_cmd = Command::new("pnpm");
         pnpm_cmd.args(["install", "--frozen-lockfile"]);
         assert!(
-            review_with_source("pnpm", &pnpm_cmd, root, &default_policy, &CleanSource).is_err()
+            review_with_source(
+                "pnpm",
+                &pnpm_cmd,
+                root,
+                &default_policy,
+                &CleanVulnerabilitySource
+            )
+            .is_err()
         );
 
         // FreshSnapshot policy fails closed before lockfile inspection.
-        let policy_err = review_with_source("npm", &npm_ci, root, &fresh_policy, &CleanSource)
-            .err()
-            .expect("fresh_snapshot must fail");
+        let policy_err = review_with_source(
+            "npm",
+            &npm_ci,
+            root,
+            &fresh_policy,
+            &CleanVulnerabilitySource,
+        )
+        .err()
+        .expect("fresh_snapshot must fail");
         assert!(policy_err.to_string().contains("fresh snapshot policy"));
     }
 }

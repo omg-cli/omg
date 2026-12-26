@@ -4,9 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 /// Trailing window, in milliseconds, used by the health-oriented failure
 /// count. Failures older than this are forgotten, so a long-lived daemon is
@@ -16,12 +16,26 @@ pub const FAILURE_HEALTH_WINDOW_MS: u64 = 300_000;
 /// Maximum number of timestamps retained in the rolling failure window.
 const MAX_TRACKED_FAILURE_TIMESTAMPS: usize = 10_000;
 
-/// Wall-clock milliseconds since the Unix epoch, saturating at 0 if the system
-/// clock is set before 1970.
+/// Monotonic clock origin for process-local failure window timestamps.
+static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic milliseconds elapsed since the first metrics call in this process.
+/// Using a monotonic clock ensures timestamps are non-decreasing and immune to
+/// backward wall-clock steps.
 fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+    let origin = *MONOTONIC_ORIGIN.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Evict expired timestamps from the front of a non-decreasing deque in
+/// amortized O(1) time.
+fn evict_expired(timestamps: &mut VecDeque<u64>, now_ms: u64) {
+    while timestamps
+        .front()
+        .is_some_and(|&ts| now_ms.saturating_sub(ts) >= FAILURE_HEALTH_WINDOW_MS)
+    {
+        timestamps.pop_front();
+    }
 }
 
 /// Snapshot of current metrics state
@@ -96,7 +110,7 @@ impl Metrics {
         self.record_request_failure_at(now_millis());
     }
 
-    /// Records a failed request at an explicit epoch-millisecond timestamp.
+    /// Records a failed request at an explicit millisecond timestamp.
     /// Split out from [`Metrics::inc_requests_failed`] so the trailing-window
     /// behaviour can be exercised deterministically without sleeping.
     pub(crate) fn record_request_failure_at(&self, now_ms: u64) {
@@ -104,11 +118,17 @@ impl Metrics {
             .recent_failure_timestamps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        timestamps.retain(|&ts| now_ms.saturating_sub(ts) < FAILURE_HEALTH_WINDOW_MS);
+        evict_expired(&mut timestamps, now_ms);
         if timestamps.len() >= MAX_TRACKED_FAILURE_TIMESTAMPS {
             timestamps.pop_front();
         }
-        timestamps.push_back(now_ms);
+        // Maintain non-decreasing order even if a synthetic caller supplies a
+        // backward timestamp, so front-eviction stays exact.
+        let monotonic_ts = timestamps
+            .back()
+            .copied()
+            .map_or(now_ms, |last| last.max(now_ms));
+        timestamps.push_back(monotonic_ts);
     }
 
     /// Failed requests recorded within the trailing
@@ -118,7 +138,7 @@ impl Metrics {
             .recent_failure_timestamps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        timestamps.retain(|&ts| now_ms.saturating_sub(ts) < FAILURE_HEALTH_WINDOW_MS);
+        evict_expired(&mut timestamps, now_ms);
         timestamps.len() as u64
     }
 
@@ -321,6 +341,34 @@ mod tests {
                 EPOCH_MS + MAX_TRACKED_FAILURE_TIMESTAMPS as u64 + 2
             ),
             MAX_TRACKED_FAILURE_TIMESTAMPS as u64
+        );
+    }
+
+    #[test]
+    fn monotonic_clock_never_moves_backward() {
+        let first = now_millis();
+        let second = now_millis();
+        assert!(second >= first);
+    }
+
+    #[test]
+    fn front_eviction_removes_only_expired_prefix() {
+        let metrics = Metrics::new();
+        metrics.record_request_failure_at(EPOCH_MS);
+        metrics.record_request_failure_at(EPOCH_MS + 10_000);
+        metrics.record_request_failure_at(EPOCH_MS + 20_000);
+
+        assert_eq!(
+            metrics.request_failures_within_window(EPOCH_MS + FAILURE_HEALTH_WINDOW_MS),
+            2
+        );
+        assert_eq!(
+            metrics.request_failures_within_window(EPOCH_MS + 10_000 + FAILURE_HEALTH_WINDOW_MS),
+            1
+        );
+        assert_eq!(
+            metrics.request_failures_within_window(EPOCH_MS + 20_000 + FAILURE_HEALTH_WINDOW_MS),
+            0
         );
     }
 }

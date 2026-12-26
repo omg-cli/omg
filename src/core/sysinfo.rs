@@ -132,6 +132,7 @@ fn detect_cpu_cores() -> Result<usize> {
 }
 
 /// Detect kernel version
+#[cfg(target_os = "linux")]
 fn detect_kernel() -> Result<String> {
     let content =
         std::fs::read_to_string("/proc/version").context("Failed to read /proc/version")?;
@@ -142,13 +143,30 @@ fn detect_kernel() -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("Kernel version missing from /proc/version"))
 }
 
-/// Detect total RAM in gigabytes from /proc/meminfo
+/// Detect kernel version on non-Linux targets without `/proc/version`.
+#[cfg(not(target_os = "linux"))]
+fn detect_kernel() -> Result<String> {
+    Ok(std::env::consts::OS.to_string())
+}
+
+/// Detect total RAM in gigabytes from `/proc/meminfo`.
+#[cfg(target_os = "linux")]
 fn detect_ram_gb() -> Result<f64> {
     let content =
         std::fs::read_to_string("/proc/meminfo").context("Failed to read /proc/meminfo")?;
     ram_gb_from_meminfo(&content)
 }
 
+/// Non-Linux fallback where `/proc/meminfo` is unavailable.
+#[cfg(not(target_os = "linux"))]
+fn detect_ram_gb() -> Result<f64> {
+    anyhow::bail!(
+        "Automatic RAM detection via /proc/meminfo is only supported on Linux (current OS: {})",
+        std::env::consts::OS
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn ram_gb_from_meminfo(content: &str) -> Result<f64> {
     for line in content.lines() {
         let Some(rest) = line.strip_prefix("MemTotal:") else {
@@ -191,6 +209,14 @@ mod tests {
     fn test_detect_ram_gb() {
         let ram = detect_ram_gb().unwrap();
         assert!(ram > 0.0);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn non_linux_proc_readers_fail_or_fallback_cleanly() {
+        assert_eq!(detect_kernel().unwrap(), std::env::consts::OS);
+        let err = detect_ram_gb().unwrap_err();
+        assert!(err.to_string().contains("only supported on Linux"));
     }
 
     #[test]

@@ -149,8 +149,7 @@ struct RustToolchainMetadata {
 pub(crate) struct RustManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
-    #[cfg(feature = "pgp")]
+    client: reqwest::Client,
     verify_manifest_signatures: bool,
 }
 
@@ -159,19 +158,17 @@ impl RustManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/rust"),
-            client: download_client(),
-            #[cfg(feature = "pgp")]
+            client: download_client().clone(),
             verify_manifest_signatures: true,
         }
     }
 
     #[cfg(test)]
-    fn test_fixture(versions_dir: PathBuf, client: &'static reqwest::Client) -> Self {
+    fn test_fixture(versions_dir: PathBuf, client: reqwest::Client) -> Self {
         Self {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir,
             client,
-            #[cfg(feature = "pgp")]
             verify_manifest_signatures: false,
         }
     }
@@ -446,7 +443,7 @@ impl RustManager {
     ) -> Result<()> {
         let toolchain_name = toolchain.name();
         let version_dir = self.toolchain_dir(toolchain);
-        let admission = self
+        let _admission = self
             .security
             .installed(
                 "rust",
@@ -454,7 +451,6 @@ impl RustManager {
                 super::security::ReviewMode::FreshAttended,
             )
             .context("Failed to review installed Rust toolchain")?;
-        admission.verify(&version_dir)?;
         activate_version_with_lease(
             &self.versions_dir,
             &toolchain_name,
@@ -621,7 +617,13 @@ impl RustManager {
         .context("Failed to record exact Rust release metadata")?;
         let _admission = self
             .security
-            .prepare_staged("rust", &toolchain.name(), dest_dir, &version_dir)
+            .prepare_staged_async(
+                "rust",
+                toolchain.name(),
+                dest_dir.to_path_buf(),
+                version_dir.clone(),
+            )
+            .await
             .context("Failed to review staged Rust toolchain")?;
         match publication {
             ToolchainPublication::Create => {
@@ -738,7 +740,8 @@ impl RustManager {
         .context("Failed to record exact Rust release metadata")?;
         let _admission = self
             .security
-            .prepare_incremental(&base, &toolchain.name(), staging.path())
+            .prepare_incremental_async(base, toolchain.name(), staging.path().to_path_buf())
+            .await
             .context("Failed to review staged Rust component update")?;
         replace_staged_install_with_lease(
             &staging,
@@ -772,7 +775,7 @@ impl RustManager {
             .context("Failed to create temporary Rust component directory")?;
         let download_path = download_dir.path().join(filename);
 
-        download_with_progress(self.client, url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, url, &download_path, &checksum).await?;
         tracing::info!("{} Extracting {}...", style::informative("→"), component);
         tokio::task::spawn_blocking(move || {
             let _download_dir = download_dir;
@@ -848,54 +851,43 @@ impl RustManager {
         channel: &str,
         date: Option<&str>,
     ) -> Result<toml::Value> {
-        let filename = format!("{RUST_MANIFEST_PREFIX}-{channel}.toml");
-        let url = match date {
-            Some(d) => format!("{dist_url}/{d}/{filename}"),
-            None => format!("{dist_url}/{filename}"),
-        };
-
-        let manifest = crate::core::http::fetch_metadata_text(self.client, &url)
-            .await
-            .with_context(|| format!("Failed to fetch Rust manifest from {url}"))?;
-
         #[cfg(feature = "pgp")]
         if self.verify_manifest_signatures {
             let verifier = rust_release_verifier()?;
-            let sig_url = format!("{url}.asc");
-            let signature = super::common::download_bounded_sidecar(
-                &sig_url,
-                RUST_MANIFEST_SIGNATURE_LIMIT,
-                std::time::Duration::from_secs(30),
-            )
-            .await
-            .with_context(|| {
-                format!("Failed to fetch detached Rust manifest signature from {sig_url}")
-            })?;
-            verify_manifest_signature(manifest.as_bytes(), &signature, &verifier)?;
+            return self
+                .fetch_manifest_verified(dist_url, channel, date, &verifier)
+                .await;
+        }
+        #[cfg(not(feature = "pgp"))]
+        if self.verify_manifest_signatures {
+            anyhow::bail!(
+                "Authenticated Rust installation requires an OMG build with PGP support (installation root: {})",
+                self.versions_dir.display()
+            );
         }
 
+        let url = manifest_url(dist_url, channel, date);
+        let manifest = crate::core::http::fetch_metadata_text(&self.client, &url)
+            .await
+            .with_context(|| format!("Failed to fetch Rust manifest from {url}"))?;
         toml::from_str(&manifest).map_err(Into::into)
     }
 
-    #[cfg(all(test, feature = "pgp"))]
-    async fn fetch_manifest_with_verifier(
+    #[cfg(feature = "pgp")]
+    async fn fetch_manifest_verified(
         &self,
+        dist_url: &str,
         channel: &str,
         date: Option<&str>,
         verifier: &crate::core::security::pgp::PgpVerifier,
     ) -> Result<toml::Value> {
-        let filename = format!("{RUST_MANIFEST_PREFIX}-{channel}.toml");
-        let url = match date {
-            Some(d) => format!("{RUST_DIST_URL}/{d}/{filename}"),
-            None => format!("{RUST_DIST_URL}/{filename}"),
-        };
-
-        let manifest = crate::core::http::fetch_metadata_text(self.client, &url)
+        let url = manifest_url(dist_url, channel, date);
+        let manifest = crate::core::http::fetch_metadata_text(&self.client, &url)
             .await
             .with_context(|| format!("Failed to fetch Rust manifest from {url}"))?;
         let sig_url = format!("{url}.asc");
         let signature = crate::core::http::fetch_metadata_text_limited(
-            self.client,
+            &self.client,
             &sig_url,
             RUST_MANIFEST_SIGNATURE_LIMIT,
         )
@@ -906,6 +898,14 @@ impl RustManager {
         verify_manifest_signature(manifest.as_bytes(), signature.as_bytes(), verifier)?;
 
         toml::from_str(&manifest).map_err(Into::into)
+    }
+}
+
+fn manifest_url(dist_url: &str, channel: &str, date: Option<&str>) -> String {
+    let filename = format!("{RUST_MANIFEST_PREFIX}-{channel}.toml");
+    match date {
+        Some(d) => format!("{dist_url}/{d}/{filename}"),
+        None => format!("{dist_url}/{filename}"),
     }
 }
 
@@ -1168,10 +1168,8 @@ mod tests {
         )
         .await?;
         let directory = TempDir::new()?;
-        let manager = RustManager::test_fixture(
-            directory.path().to_path_buf(),
-            Box::leak(Box::new(fixture.client(true)?)),
-        );
+        let manager =
+            RustManager::test_fixture(directory.path().to_path_buf(), fixture.client(true)?);
 
         let channels = manager.list_available().await?;
         let actual = channels
@@ -1210,7 +1208,8 @@ mod tests {
     #[tokio::test]
     async fn pinned_install_refuses_invalid_publisher_identity_without_changing_current() {
         let fixture = super::super::test_archive::PublicationFixture::new("rust", "bin/rustc");
-        let manager = RustManager::test_fixture(fixture.versions.clone(), download_client());
+        let manager =
+            RustManager::test_fixture(fixture.versions.clone(), download_client().clone());
         let toolchain = RustToolchainSpec::parse("1.93.1").expect("exact pinned Rust coordinate");
         let candidate = manager.toolchain_dir(&toolchain);
         fs::create_dir_all(candidate.join("bin")).expect("create owned installed Rust fixture");
@@ -1275,10 +1274,8 @@ mod tests {
         )
         .await?;
         let directory = tempfile::tempdir()?;
-        let manager = RustManager::test_fixture(
-            directory.path().to_path_buf(),
-            Box::leak(Box::new(fixture.client(true)?)),
-        );
+        let manager =
+            RustManager::test_fixture(directory.path().to_path_buf(), fixture.client(true)?);
         let manifest = manager.fetch_manifest("1.85.0", None).await?;
         assert_eq!(manifest["manifest-version"].as_str(), Some("2"));
         assert_eq!(
@@ -1298,10 +1295,8 @@ mod tests {
         )
         .await?;
         let directory = tempfile::tempdir()?;
-        let manager = RustManager::test_fixture(
-            directory.path().to_path_buf(),
-            Box::leak(Box::new(fixture.client(true)?)),
-        );
+        let manager =
+            RustManager::test_fixture(directory.path().to_path_buf(), fixture.client(true)?);
         assert!(manager.fetch_manifest("1.85.0", None).await.is_err());
         assert_eq!(fixture.finish().await?.len(), 1);
         assert_eq!(fs::read_dir(directory.path())?.count(), 0);
@@ -1451,10 +1446,8 @@ mod tests {
         )
         .await?;
         let versions = TempDir::new()?;
-        let manager = RustManager::test_fixture(
-            versions.path().to_path_buf(),
-            Box::leak(Box::new(fixture.client(true)?)),
-        );
+        let manager =
+            RustManager::test_fixture(versions.path().to_path_buf(), fixture.client(true)?);
         let request = RustToolchainRequest {
             channel: "1.93.1".into(),
             profile: Some("minimal".into()),
@@ -1710,10 +1703,8 @@ mod tests {
         )
         .await?;
         let versions = TempDir::new()?;
-        let manager = RustManager::test_fixture(
-            versions.path().to_path_buf(),
-            Box::leak(Box::new(fixture.client(true)?)),
-        );
+        let manager =
+            RustManager::test_fixture(versions.path().to_path_buf(), fixture.client(true)?);
         let previous = if incremental {
             toolchain.clone()
         } else {
@@ -2110,7 +2101,8 @@ mod tests {
     #[tokio::test]
     async fn ensure_toolchain_locks_before_reading_and_releases_after_error() -> Result<()> {
         let versions = TempDir::new()?;
-        let manager = RustManager::test_fixture(versions.path().to_path_buf(), download_client());
+        let manager =
+            RustManager::test_fixture(versions.path().to_path_buf(), download_client().clone());
         let request = RustToolchainRequest {
             channel: "1.93.1".to_string(),
             ..Default::default()
@@ -2143,7 +2135,8 @@ mod tests {
     #[cfg(unix)]
     fn mutation_lock_rejects_symlinks_without_changing_the_target() -> Result<()> {
         let versions = TempDir::new()?;
-        let manager = RustManager::test_fixture(versions.path().to_path_buf(), download_client());
+        let manager =
+            RustManager::test_fixture(versions.path().to_path_buf(), download_client().clone());
         let target = versions.path().join("preserved");
         fs::write(&target, b"unchanged")?;
         std::os::unix::fs::symlink(&target, versions.path().join(".mutation.lock"))?;
@@ -2195,7 +2188,7 @@ mod tests {
         ] {
             let versions = TempDir::new()?;
             let manager =
-                RustManager::test_fixture(versions.path().to_path_buf(), download_client());
+                RustManager::test_fixture(versions.path().to_path_buf(), download_client().clone());
             let toolchain = RustToolchainSpec::parse("nightly")?;
             let version_dir = manager.toolchain_dir(&toolchain);
             fs::create_dir_all(version_dir.join("bin"))?;
@@ -2514,7 +2507,8 @@ mod tests {
     #[test]
     fn status_requests_each_non_host_target_once() -> Result<()> {
         let versions = TempDir::new()?;
-        let manager = RustManager::test_fixture(versions.path().to_path_buf(), download_client());
+        let manager =
+            RustManager::test_fixture(versions.path().to_path_buf(), download_client().clone());
         let status = manager.toolchain_status(&RustToolchainRequest {
             channel: "stable-x86_64-unknown-linux-gnu".into(),
             targets: vec![
@@ -2748,30 +2742,28 @@ xz_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         )
         .await?;
         let directory = TempDir::new()?;
-        let manager = RustManager::test_fixture(
-            directory.path().to_path_buf(),
-            Box::leak(Box::new(fixture.client(true)?)),
-        );
+        let manager =
+            RustManager::test_fixture(directory.path().to_path_buf(), fixture.client(true)?);
 
         let parsed = manager
-            .fetch_manifest_with_verifier("1.93.1", None, &verifier)
+            .fetch_manifest_verified(RUST_DIST_URL, "1.93.1", None, &verifier)
             .await?;
         assert_eq!(parsed["manifest-version"].as_str(), Some("2"));
 
         let err = manager
-            .fetch_manifest_with_verifier("1.93.1", None, &verifier)
+            .fetch_manifest_verified(RUST_DIST_URL, "1.93.1", None, &verifier)
             .await
             .expect_err("tampered manifest must fail signature check before TOML parse");
         assert!(format!("{err:#}").contains("Rust channel manifest is not authenticated"));
 
         let err = manager
-            .fetch_manifest_with_verifier("1.93.1", None, &verifier)
+            .fetch_manifest_verified(RUST_DIST_URL, "1.93.1", None, &verifier)
             .await
             .expect_err("foreign signature must be rejected");
         assert!(format!("{err:#}").contains("Rust channel manifest is not authenticated"));
 
         let err = manager
-            .fetch_manifest_with_verifier("1.93.1", None, &verifier)
+            .fetch_manifest_verified(RUST_DIST_URL, "1.93.1", None, &verifier)
             .await
             .expect_err("missing signature sidecar must fail closed");
         assert!(format!("{err:#}").contains("Failed to fetch detached Rust manifest signature"));
@@ -2948,23 +2940,10 @@ xz_hash = "{xz_hash}"
         .await
         .expect("https fixture");
         let dir = tempfile::tempdir().expect("temp dir");
-        let manager = {
-            #[cfg(feature = "pgp")]
-            let mut manager = RustManager::test_fixture(
-                dir.path().to_path_buf(),
-                Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
-            );
-            #[cfg(feature = "pgp")]
-            {
-                manager.verify_manifest_signatures = false;
-            }
-            #[cfg(not(feature = "pgp"))]
-            let manager = RustManager::test_fixture(
-                dir.path().to_path_buf(),
-                Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
-            );
-            manager
-        };
+        let manager = RustManager::test_fixture(
+            dir.path().to_path_buf(),
+            fixture.client(true).expect("fixture client"),
+        );
         assert!(manager.restore("stable").await.is_err());
 
         #[cfg(feature = "pgp")]
@@ -2972,7 +2951,12 @@ xz_hash = "{xz_hash}"
             let (verifier, _) = fixture_rust_signer().expect("fixture signer");
             assert!(
                 manager
-                    .fetch_manifest_with_verifier("nightly", Some("2025-01-15"), &verifier)
+                    .fetch_manifest_verified(
+                        RUST_DIST_URL,
+                        "nightly",
+                        Some("2025-01-15"),
+                        &verifier
+                    )
                     .await
                     .is_err()
             );
@@ -3047,8 +3031,7 @@ version = "1.80.0 (2024-07-25)"
             .build()?;
         let dir = TempDir::new()?;
         let client = reqwest::Client::builder().no_proxy().build()?;
-        let mut manager =
-            RustManager::test_fixture(dir.path().to_path_buf(), Box::leak(Box::new(client)));
+        let mut manager = RustManager::test_fixture(dir.path().to_path_buf(), client);
         manager.verify_manifest_signatures = true;
 
         let (missing_sig, invalid_sig) = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
@@ -3100,6 +3083,25 @@ version = "1.80.0 (2024-07-25)"
             )
             .contains("Rust channel manifest is not authenticated")
         );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "pgp"))]
+    #[tokio::test]
+    async fn rust_manifest_without_pgp_refuses_before_contacting_the_publisher() -> Result<()> {
+        let fixture =
+            super::super::test_https::HttpsFixture::new("static.rust-lang.org", vec![]).await?;
+        let dir = TempDir::new()?;
+        let mut manager =
+            RustManager::test_fixture(dir.path().to_path_buf(), fixture.client(true)?);
+        manager.verify_manifest_signatures = true;
+        let err = manager
+            .fetch_manifest("1.93.1", None)
+            .await
+            .expect_err("PGP-free builds must fail closed before fetching unsigned Rust manifests");
+        assert!(format!("{err:#}").contains("requires an OMG build with PGP support"));
+        assert!(fixture.finish().await?.is_empty());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         Ok(())
     }
 }

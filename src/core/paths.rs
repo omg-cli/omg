@@ -15,7 +15,9 @@ use std::sync::RwLock;
 #[cfg(any(test, debug_assertions))]
 #[derive(Default, Debug)]
 struct PathOverrides {
+    #[cfg(feature = "arch")]
     pacman_root: Option<PathBuf>,
+    #[cfg(feature = "arch")]
     pacman_db_dir: Option<PathBuf>,
 }
 
@@ -34,11 +36,18 @@ fn get_overrides() -> &'static RwLock<PathOverrides> {
 /// release binaries ship without this API.
 #[cfg(any(test, debug_assertions))]
 pub fn set_test_overrides(root: Option<PathBuf>, db_dir: Option<PathBuf>) {
-    let mut guard = get_overrides()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.pacman_root = root;
-    guard.pacman_db_dir = db_dir;
+    #[cfg(feature = "arch")]
+    {
+        let mut guard = get_overrides()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.pacman_root = root;
+        guard.pacman_db_dir = db_dir;
+    }
+    #[cfg(not(feature = "arch"))]
+    {
+        let _ = (root, db_dir);
+    }
 }
 
 /// Reset all path overrides. Test/debug builds only; see [`set_test_overrides`].
@@ -56,8 +65,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
     // A root process must never take a state or configuration location from the
     // caller: every pacman override and every OMG state/config/socket override
     // is ignored so an inherited variable cannot redirect the policy, the
-    // configuration, the caches, or the daemon socket of a root child
-    // (csf_640a559599992bb4a020f8d2).
+    // configuration, the caches, or the daemon socket of a root child.
     if crate::core::is_root() && is_root_protected_env(var) {
         return None;
     }
@@ -289,8 +297,18 @@ fn root_debug_config_override() -> Option<PathBuf> {
     let path = std::env::var_os("OMG_CONFIG_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)?;
-    let in_tmp = path.starts_with("/tmp") || path.starts_with("/var/tmp");
-    (path.is_absolute() && in_tmp).then_some(path)
+    #[cfg(unix)]
+    {
+        trusted_root_test_data_dir(&path).then_some(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let in_tmp = path.starts_with("/tmp") || path.starts_with("/var/tmp");
+        let no_parent_dir = !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        (path.is_absolute() && in_tmp && no_parent_dir).then_some(path)
+    }
 }
 
 fn lookup_account_home(user: &str) -> Option<PathBuf> {
@@ -366,7 +384,7 @@ pub fn cache_dir() -> PathBuf {
     })
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(all(feature = "arch", any(test, debug_assertions)))]
 fn overridden_pacman_root() -> Option<PathBuf> {
     let guard = get_overrides()
         .read()
@@ -374,7 +392,7 @@ fn overridden_pacman_root() -> Option<PathBuf> {
     guard.pacman_root.clone()
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(all(feature = "arch", any(test, debug_assertions)))]
 fn overridden_pacman_db_dir() -> Option<PathBuf> {
     let guard = get_overrides()
         .read()
@@ -396,17 +414,6 @@ fn pacman_root_overridden() -> bool {
     env_path("OMG_PACMAN_ROOT").is_some()
 }
 
-/// Pacman root directory (default: /). Honors [`set_test_overrides`] in test
-/// and debug builds only.
-#[must_use]
-pub fn pacman_root() -> PathBuf {
-    #[cfg(any(test, debug_assertions))]
-    if let Some(root) = overridden_pacman_root() {
-        return root;
-    }
-    env_path("OMG_PACMAN_ROOT").unwrap_or_else(|| PathBuf::from("/"))
-}
-
 #[cfg(feature = "arch")]
 fn require_absolute_pacman_path(path: PathBuf, setting: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
@@ -418,8 +425,8 @@ fn require_absolute_pacman_path(path: PathBuf, setting: &str) -> anyhow::Result<
 }
 
 /// Resolve pacman's root using test override, explicit environment, then
-/// pacman.conf precedence. Unlike [`pacman_root`], configuration errors are
-/// surfaced instead of silently selecting the host root.
+/// pacman.conf precedence. Configuration errors are surfaced instead of
+/// silently selecting the host root.
 #[cfg(feature = "arch")]
 pub fn pacman_root_result() -> anyhow::Result<PathBuf> {
     #[cfg(any(test, debug_assertions))]
@@ -438,45 +445,6 @@ pub fn pacman_root_result() -> anyhow::Result<PathBuf> {
     )
 }
 
-fn pacman_env_dir(name: &str, require_root_owned: bool) -> Option<PathBuf> {
-    let path = env_path(name)?;
-    #[cfg(not(unix))]
-    let _ = require_root_owned;
-    #[cfg(unix)]
-    if require_root_owned {
-        use std::os::unix::fs::MetadataExt as _;
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata)
-                if metadata.file_type().is_dir()
-                    && metadata.uid() == 0
-                    && metadata.mode() & 0o022 == 0 =>
-            {
-                return Some(path);
-            }
-            _ => {
-                tracing::warn!(
-                    "Ignoring {name} {}: privileged pacman directories must be real, root-owned directories that are not group/world-writable",
-                    path.display()
-                );
-                return None;
-            }
-        }
-    }
-    Some(path)
-}
-
-/// Pacman database directory (default: /var/lib/pacman). Honors
-/// [`set_test_overrides`] in test and debug builds only.
-#[must_use]
-pub fn pacman_db_dir() -> PathBuf {
-    #[cfg(any(test, debug_assertions))]
-    if let Some(db) = overridden_pacman_db_dir() {
-        return db;
-    }
-    pacman_env_dir("OMG_PACMAN_DB_DIR", crate::core::privilege::is_root())
-        .unwrap_or_else(|| pacman_root().join("var/lib/pacman"))
-}
-
 /// Resolve pacman's database path using test override, explicit environment,
 /// then pacman.conf. A configured RootDir relocates the default DBPath exactly
 /// as pacman's `setdefaults` does.
@@ -486,7 +454,7 @@ pub fn pacman_db_dir_result() -> anyhow::Result<PathBuf> {
     if let Some(db) = overridden_pacman_db_dir() {
         return require_absolute_pacman_path(db, "pacman database override");
     }
-    if let Some(db) = pacman_env_dir("OMG_PACMAN_DB_DIR", crate::core::privilege::is_root()) {
+    if let Some(db) = env_path("OMG_PACMAN_DB_DIR") {
         return require_absolute_pacman_path(db, "OMG_PACMAN_DB_DIR");
     }
 
@@ -513,32 +481,17 @@ pub fn pacman_db_dir_result() -> anyhow::Result<PathBuf> {
     Ok(root.join("var/lib/pacman"))
 }
 
-/// Pacman sync database directory (default: /var/lib/pacman/sync).
-#[cfg(test)]
-#[must_use]
-pub fn pacman_sync_dir() -> PathBuf {
-    pacman_env_dir("OMG_PACMAN_SYNC_DIR", crate::core::privilege::is_root())
-        .unwrap_or_else(|| pacman_db_dir().join("sync"))
-}
-
 #[cfg(feature = "arch")]
 pub fn pacman_sync_dir_result() -> anyhow::Result<PathBuf> {
-    if let Some(sync) = pacman_env_dir("OMG_PACMAN_SYNC_DIR", crate::core::privilege::is_root()) {
+    if let Some(sync) = env_path("OMG_PACMAN_SYNC_DIR") {
         return require_absolute_pacman_path(sync, "OMG_PACMAN_SYNC_DIR");
     }
     Ok(pacman_db_dir_result()?.join("sync"))
 }
 
-/// Pacman local database directory (default: /var/lib/pacman/local).
-#[must_use]
-pub fn pacman_local_dir() -> PathBuf {
-    pacman_env_dir("OMG_PACMAN_LOCAL_DIR", crate::core::privilege::is_root())
-        .unwrap_or_else(|| pacman_db_dir().join("local"))
-}
-
 #[cfg(feature = "arch")]
 pub fn pacman_local_dir_result() -> anyhow::Result<PathBuf> {
-    if let Some(local) = pacman_env_dir("OMG_PACMAN_LOCAL_DIR", crate::core::privilege::is_root()) {
+    if let Some(local) = env_path("OMG_PACMAN_LOCAL_DIR") {
         return require_absolute_pacman_path(local, "OMG_PACMAN_LOCAL_DIR");
     }
     Ok(pacman_db_dir_result()?.join("local"))
@@ -546,38 +499,39 @@ pub fn pacman_local_dir_result() -> anyhow::Result<PathBuf> {
 
 #[cfg(feature = "arch")]
 pub fn pacman_cache_dirs_result() -> anyhow::Result<Vec<PathBuf>> {
-    if let Some(cache_dir) = pacman_env_dir("OMG_PACMAN_CACHE_DIR", true) {
+    if let Some(cache_dir) = env_path("OMG_PACMAN_CACHE_DIR") {
         return Ok(vec![require_absolute_pacman_path(
             cache_dir,
             "OMG_PACMAN_CACHE_DIR",
         )?]);
     }
 
-    let root = pacman_root_result()?;
-    if !pacman_root_overridden() {
-        let config = crate::core::pacman_conf::PacmanConfig::parse(pacman_conf_path())?;
-        if !config.cache_dirs.is_empty() {
-            return Ok(config
-                .cache_dirs
-                .into_iter()
-                .map(PathBuf::from)
-                .map(|path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        root.join(path)
-                    }
-                })
-                .collect());
-        }
+    if pacman_root_overridden() {
+        return Ok(vec![pacman_root_result()?.join("var/cache/pacman/pkg")]);
+    }
+
+    let config = crate::core::pacman_conf::PacmanConfig::parse(pacman_conf_path())?;
+    let root = require_absolute_pacman_path(
+        config
+            .root_dir
+            .map_or_else(|| PathBuf::from("/"), PathBuf::from),
+        "RootDir",
+    )?;
+    if !config.cache_dirs.is_empty() {
+        return Ok(config
+            .cache_dirs
+            .into_iter()
+            .map(PathBuf::from)
+            .map(|path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    root.join(path)
+                }
+            })
+            .collect());
     }
     Ok(vec![root.join("var/cache/pacman/pkg")])
-}
-
-/// Pacman cache root directory (default: /var/cache/pacman).
-#[must_use]
-pub fn pacman_cache_root_dir() -> PathBuf {
-    env_path("OMG_PACMAN_CACHE_ROOT_DIR").unwrap_or_else(|| pacman_root().join("var/cache/pacman"))
 }
 
 #[cfg(feature = "arch")]
@@ -586,12 +540,6 @@ pub fn pacman_cache_root_dir_result() -> anyhow::Result<PathBuf> {
         return require_absolute_pacman_path(root, "OMG_PACMAN_CACHE_ROOT_DIR");
     }
     Ok(pacman_root_result()?.join("var/cache/pacman"))
-}
-
-/// Pacman mirrorlist path (default: /etc/pacman.d/mirrorlist).
-#[must_use]
-pub fn pacman_mirrorlist_path() -> PathBuf {
-    env_path("OMG_PACMAN_MIRRORLIST").unwrap_or_else(|| PathBuf::from("/etc/pacman.d/mirrorlist"))
 }
 
 /// Pacman configuration file path (default: /etc/pacman.conf).
@@ -897,7 +845,6 @@ mod tests {
             }
             if crate::core::is_root() {
                 assert_eq!(pacman_conf_path(), PathBuf::from("/etc/pacman.conf"));
-                assert_eq!(pacman_root(), PathBuf::from("/"));
                 #[cfg(feature = "arch")]
                 assert!(!pacman_root_overridden());
             }
@@ -1150,29 +1097,49 @@ mod tests {
                 assert_eq!(root_debug_config_override(), None);
             },
         );
-        temp_env::with_vars(
-            [
-                ("OMG_TEST_MODE", None::<&str>),
-                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
-                ("OMG_CONFIG_DIR", Some("/tmp/omg-debug-cfg")),
-            ],
-            || {
-                assert_eq!(
-                    root_debug_config_override(),
-                    Some(PathBuf::from("/tmp/omg-debug-cfg"))
-                );
-            },
-        );
-        temp_env::with_vars(
-            [
-                ("OMG_TEST_MODE", None::<&str>),
-                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
-                ("OMG_CONFIG_DIR", Some("/etc/omg-rejected")),
-            ],
-            || {
-                assert_eq!(root_debug_config_override(), None);
-            },
-        );
+        #[cfg(unix)]
+        {
+            let fixture = tempfile::Builder::new()
+                .tempdir_in("/tmp")
+                .expect("temporary fixture");
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", None::<&std::ffi::OsStr>),
+                    ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                    ("OMG_CONFIG_DIR", Some(fixture.path().as_os_str())),
+                ],
+                || {
+                    assert_eq!(
+                        root_debug_config_override(),
+                        crate::core::is_root().then(|| fixture.path().to_path_buf())
+                    );
+                },
+            );
+            let linked = fixture.path().join("linked");
+            std::os::unix::fs::symlink("/etc", &linked).expect("symlink fixture");
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", None::<&std::ffi::OsStr>),
+                    ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                    ("OMG_CONFIG_DIR", Some(linked.as_os_str())),
+                ],
+                || {
+                    assert_eq!(root_debug_config_override(), None);
+                },
+            );
+        }
+        for rejected in ["/etc/omg-rejected", "/tmp/../etc"] {
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", None::<&str>),
+                    ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                    ("OMG_CONFIG_DIR", Some(rejected)),
+                ],
+                || {
+                    assert_eq!(root_debug_config_override(), None);
+                },
+            );
+        }
         #[cfg(unix)]
         {
             assert!(lookup_account_home("root").is_some());
@@ -1391,19 +1358,6 @@ mod tests {
         assert!(marker.to_string_lossy().contains(".installed"));
     }
 
-    #[test]
-    fn pacman_root_default_is_absolute() {
-        if crate::core::testing::run_isolated_test(
-            "core::paths::tests::pacman_root_default_is_absolute",
-        ) {
-            return;
-        }
-        temp_env::with_var_unset("OMG_PACMAN_ROOT", || {
-            let root = pacman_root();
-            assert_eq!(root, PathBuf::from("/"));
-        });
-    }
-
     #[cfg(feature = "arch")]
     #[test]
     #[serial_test::serial]
@@ -1466,81 +1420,83 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn privileged_pacman_override_rejects_writable_and_symlinked_directories() {
-        if crate::core::testing::run_isolated_test(
-            "core::paths::tests::privileged_pacman_override_rejects_writable_and_symlinked_directories",
-        ) {
-            return;
-        }
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let temp = tempfile::tempdir().expect("temporary pacman path");
-        let writable = temp.path().join("writable");
-        std::fs::create_dir(&writable).expect("create writable directory");
-        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777))
-            .expect("set writable mode");
-        temp_env::with_var("OMG_PACMAN_DB_DIR", Some(writable.as_os_str()), || {
-            assert!(pacman_env_dir("OMG_PACMAN_DB_DIR", true).is_none());
-        });
-
-        let trusted_target = temp.path().join("target");
-        std::fs::create_dir(&trusted_target).expect("create target directory");
-        std::fs::set_permissions(&trusted_target, std::fs::Permissions::from_mode(0o700))
-            .expect("set target mode");
-        let linked = temp.path().join("linked");
-        symlink(&trusted_target, &linked).expect("link override");
-        temp_env::with_var("OMG_PACMAN_DB_DIR", Some(linked.as_os_str()), || {
-            assert!(pacman_env_dir("OMG_PACMAN_DB_DIR", true).is_none());
-        });
-    }
-
+    #[cfg(feature = "arch")]
     #[test]
     #[serial_test::serial]
-    fn pacman_db_dir_honors_test_override() {
-        set_test_overrides(None, Some(PathBuf::from("/srv/override-db")));
-        let resolved = pacman_db_dir();
-        reset_test_overrides();
-        assert_eq!(resolved, PathBuf::from("/srv/override-db"));
-    }
-
-    #[test]
-    fn pacman_db_dir_defaults_under_the_root() {
-        if crate::core::testing::run_isolated_test(
-            "core::paths::tests::pacman_db_dir_defaults_under_the_root",
-        ) {
+    fn pacman_cache_dirs_result_honors_env_config_and_root_override() {
+        const NAME: &str =
+            "core::paths::tests::pacman_cache_dirs_result_honors_env_config_and_root_override";
+        if crate::config::Settings::rerun_test_unprivileged(NAME)
+            || crate::core::testing::run_isolated_test(NAME)
+        {
             return;
         }
-        temp_env::with_var_unset("OMG_PACMAN_DB_DIR", || {
-            let db = pacman_db_dir();
-            assert_eq!(db, PathBuf::from("/var/lib/pacman"));
-        });
-    }
+        assert!(!crate::core::is_root(), "fixture requires an ordinary user");
+        let directory = tempfile::tempdir().expect("temporary cache fixture");
+        let user_cache = directory.path().join("user-cache");
+        std::fs::create_dir(&user_cache).expect("create user cache dir");
+        let config = directory.path().join("pacman.conf");
+        std::fs::write(
+            &config,
+            "[options]\nRootDir = /srv/arch-root\nCacheDir = /srv/abs-cache relative-cache\n",
+        )
+        .expect("write pacman config");
 
-    #[test]
-    fn pacman_sync_dir_defaults_under_the_db_dir() {
-        if crate::core::testing::run_isolated_test(
-            "core::paths::tests::pacman_sync_dir_defaults_under_the_db_dir",
-        ) {
-            return;
-        }
-        temp_env::with_var_unset("OMG_PACMAN_SYNC_DIR", || {
-            let sync = pacman_sync_dir();
-            assert_eq!(sync, pacman_db_dir().join("sync"));
-        });
-    }
+        temp_env::with_vars(
+            [
+                ("OMG_PACMAN_CONF", Some(config.as_os_str())),
+                ("OMG_PACMAN_ROOT", None::<&std::ffi::OsStr>),
+                ("OMG_PACMAN_CACHE_DIR", Some(user_cache.as_os_str())),
+            ],
+            || {
+                assert_eq!(
+                    pacman_cache_dirs_result().unwrap(),
+                    std::slice::from_ref(&user_cache)
+                );
+            },
+        );
 
-    #[test]
-    fn pacman_local_dir_defaults_under_the_db_dir() {
-        if crate::core::testing::run_isolated_test(
-            "core::paths::tests::pacman_local_dir_defaults_under_the_db_dir",
-        ) {
-            return;
-        }
-        temp_env::with_var_unset("OMG_PACMAN_LOCAL_DIR", || {
-            let local = pacman_local_dir();
-            assert_eq!(local, pacman_db_dir().join("local"));
-        });
+        temp_env::with_vars(
+            [
+                ("OMG_PACMAN_CONF", Some(config.as_os_str())),
+                ("OMG_PACMAN_ROOT", None::<&std::ffi::OsStr>),
+                ("OMG_PACMAN_CACHE_DIR", None::<&std::ffi::OsStr>),
+            ],
+            || {
+                assert_eq!(
+                    pacman_cache_dirs_result().unwrap(),
+                    vec![
+                        PathBuf::from("/srv/abs-cache"),
+                        PathBuf::from("/srv/arch-root/relative-cache"),
+                    ]
+                );
+                set_test_overrides(Some(PathBuf::from("/srv/test-root")), None);
+                let overridden = pacman_cache_dirs_result();
+                reset_test_overrides();
+                assert_eq!(
+                    overridden.unwrap(),
+                    vec![PathBuf::from("/srv/test-root/var/cache/pacman/pkg")]
+                );
+            },
+        );
+
+        let relative_root_config = directory.path().join("relative-root.conf");
+        std::fs::write(
+            &relative_root_config,
+            "[options]\nRootDir = relative-root\n",
+        )
+        .expect("write relative root pacman config");
+        temp_env::with_vars(
+            [
+                ("OMG_PACMAN_CONF", Some(relative_root_config.as_os_str())),
+                ("OMG_PACMAN_ROOT", None::<&std::ffi::OsStr>),
+                ("OMG_PACMAN_CACHE_DIR", None::<&std::ffi::OsStr>),
+            ],
+            || {
+                let err = pacman_cache_dirs_result()
+                    .expect_err("relative RootDir in pacman.conf must fail");
+                assert!(err.to_string().contains("RootDir"), "{err:#}");
+            },
+        );
     }
 }

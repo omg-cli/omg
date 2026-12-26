@@ -483,9 +483,9 @@ pub(super) fn install_reviewed_with_downloader(
             .starts_with(staging.canonicalize()?),
         "Python venv interpreter escaped the owned staging tree"
     );
-    let interpreter_sha256 = artifacts::hash(&artifacts::read(&python, 512 * 1024 * 1024)?);
+    let (interpreter_sha256, _) = super::security::file_digest(&python, 512 * 1024 * 1024)?;
     ensure!(
-        artifacts::hash(&artifacts::read(&isolated, 512 * 1024 * 1024)?) == interpreter_sha256,
+        super::security::file_digest(&isolated, 512 * 1024 * 1024)?.0 == interpreter_sha256,
         "Venv interpreter differs from the reviewed managed Python"
     );
     let installer_roots = [staging.join("bin"), staging.join("lib")];
@@ -681,7 +681,7 @@ pub(super) fn install_reviewed_with_downloader(
         "Pip frozen requirements changed during installation"
     );
     ensure!(
-        artifacts::hash(&artifacts::read(&isolated, 512 * 1024 * 1024)?) == interpreter_sha256,
+        super::security::file_digest(&isolated, 512 * 1024 * 1024)?.0 == interpreter_sha256,
         "Wheel installation replaced the reviewed Python interpreter"
     );
     ensure!(

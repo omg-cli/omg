@@ -2,14 +2,16 @@ use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
 
-use super::{Phase, Plan, is_registry_selector, path_exists_no_follow};
+use super::{
+    DOTENV_FILES, Phase, Plan, is_registry_selector, path_exists_no_follow, regular_file_present,
+};
 
 /// Resolve and save the graph without materializing dependencies. A frozen
 /// replay then consumes that graph after the caller has reviewed it.
 pub(super) fn plan(args: &[String], root: &Path) -> Result<Plan> {
     check_configuration(root)?;
-    let migrate_binary =
-        !lockfile_present(&root.join("bun.lock"))? && lockfile_present(&root.join("bun.lockb"))?;
+    let migrate_binary = !regular_file_present(&root.join("bun.lock"), "Bun lockfile")?
+        && regular_file_present(&root.join("bun.lockb"), "Bun lockfile")?;
     build_plan(args, migrate_binary)
 }
 
@@ -30,16 +32,7 @@ fn check_bunfig_dirs(home: Option<&Path>, xdg: Option<&Path>) -> Result<()> {
 fn check_configuration(root: &Path) -> Result<()> {
     for directory in root.ancestors() {
         check_bunfig(&directory.join("bunfig.toml"))?;
-        for env_file in [
-            ".env",
-            ".env.local",
-            ".env.production",
-            ".env.production.local",
-            ".env.development",
-            ".env.development.local",
-            ".env.test",
-            ".env.test.local",
-        ] {
+        for env_file in DOTENV_FILES {
             let path = directory.join(env_file);
             ensure!(
                 !path_exists_no_follow(&path)?,
@@ -51,21 +44,6 @@ fn check_configuration(root: &Path) -> Result<()> {
     let home = std::env::home_dir();
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
     check_bunfig_dirs(home.as_deref(), xdg.as_deref())
-}
-
-fn lockfile_present(path: &Path) -> Result<bool> {
-    match path.symlink_metadata() {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_file(),
-                "Bun lockfile {} must be a regular file",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn build_plan(args: &[String], migrate_binary: bool) -> Result<Plan> {
@@ -139,14 +117,14 @@ fn build_plan(args: &[String], migrate_binary: bool) -> Result<Plan> {
         }
         Some(Phase {
             args: resolution_args,
-            env: vec![("BUN_CONFIG_NO_DOTENV", "1"), ("GIT_ALLOW_PROTOCOL", "")],
+            env: vec![("BUN_CONFIG_NO_DOTENV", "1")],
         })
     } else {
         None
     };
     let activate = (!lock_only).then_some(Phase {
         args: activation_args,
-        env: vec![("BUN_CONFIG_NO_DOTENV", "1"), ("GIT_ALLOW_PROTOCOL", "")],
+        env: vec![("BUN_CONFIG_NO_DOTENV", "1")],
     });
     Ok(Plan {
         resolve,
@@ -320,10 +298,14 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home dir");
         std::fs::create_dir_all(&xdg).expect("xdg dir");
 
-        // lockfile_present: absent, regular file, and non-regular directory.
-        assert!(!lockfile_present(&root.join("bun.lock")).expect("absent lock"));
+        // regular_file_present: absent, regular file, and non-regular directory.
+        assert!(
+            !regular_file_present(&root.join("bun.lock"), "Bun lockfile").expect("absent lock")
+        );
         std::fs::write(root.join("bun.lockb"), b"binlock").expect("bin lock");
-        assert!(lockfile_present(&root.join("bun.lockb")).expect("present lock"));
+        assert!(
+            regular_file_present(&root.join("bun.lockb"), "Bun lockfile").expect("present lock")
+        );
 
         temp_env::with_vars(
             [
@@ -344,7 +326,7 @@ mod tests {
 
         // Non-regular lockfile directory fails closed.
         std::fs::create_dir(root.join("bun.lock")).expect("lock dir");
-        assert!(lockfile_present(&root.join("bun.lock")).is_err());
+        assert!(regular_file_present(&root.join("bun.lock"), "Bun lockfile").is_err());
 
         // Malformed bunfig sections, install.preload, unknown top-level key, and non-NotFound error.
         let bunfig = root.join("bunfig.toml");
@@ -361,7 +343,7 @@ mod tests {
         {
             let regular = root.join("plain-file");
             std::fs::write(&regular, b"x").expect("regular file");
-            assert!(lockfile_present(&regular.join("bun.lock")).is_err());
+            assert!(regular_file_present(&regular.join("bun.lock"), "Bun lockfile").is_err());
             assert!(check_bunfig(&regular.join("bunfig.toml")).is_err());
         }
     }

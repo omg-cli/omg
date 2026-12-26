@@ -1282,8 +1282,13 @@ fn invalid_runtime_version_records_error_and_omits_payload() {
         "rejected runtime must emit an explicit failing build step"
     );
     assert!(
-        generated.content.contains("ENV NODE_VERSION=20"),
-        "rejected node version must fall back to safe default major"
+        !generated.content.contains("ENV NODE_VERSION="),
+        "rejected runtime must not fall through to emit a fallback installer"
+    );
+    assert!(
+        generated.unpinned_urls.is_empty(),
+        "rejected runtime must not record unpinned installer URLs: {:?}",
+        generated.unpinned_urls
     );
 }
 

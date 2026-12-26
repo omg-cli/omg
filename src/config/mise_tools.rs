@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use super::mise_config::Document;
 
 pub(crate) fn normalize_runtime_name(name: &str) -> String {
-    match name.to_lowercase().as_str() {
-        "nodejs" | "node" => "node".to_string(),
-        "bun" | "bunjs" => "bun".to_string(),
-        "python3" | "python" => "python".to_string(),
-        "golang" | "go" => "go".to_string(),
-        "rustlang" | "rust" => "rust".to_string(),
-        other => other.to_string(),
+    let lower = name.to_lowercase();
+    match lower.as_str() {
+        "nodejs" | "node" => "node".to_owned(),
+        "bun" | "bunjs" => "bun".to_owned(),
+        "python3" | "python" => "python".to_owned(),
+        "golang" | "go" => "go".to_owned(),
+        "rustlang" | "rust" => "rust".to_owned(),
+        "jdk" | "openjdk" | "java" => "java".to_owned(),
+        "ziglang" | "zig" => "zig".to_owned(),
+        _ => lower,
     }
 }
 
@@ -76,5 +79,23 @@ mod tests {
             super::super::mise_config::load_directory(root.path(), &HashMap::new()).unwrap();
         let pins = native_pins(&documents);
         assert_eq!(pins, HashMap::from([("python".into(), "3.13".into())]));
+    }
+
+    #[test]
+    fn normalize_runtime_name_matches_cli_aliases() {
+        for (alias, expected) in [
+            ("nodejs", "node"),
+            ("NODE", "node"),
+            ("bunjs", "bun"),
+            ("python3", "python"),
+            ("golang", "go"),
+            ("rustlang", "rust"),
+            ("jdk", "java"),
+            ("OpenJDK", "java"),
+            ("ziglang", "zig"),
+            ("Deno", "deno"),
+        ] {
+            assert_eq!(normalize_runtime_name(alias), expected);
+        }
     }
 }

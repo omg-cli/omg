@@ -15,11 +15,13 @@ use anyhow::Context;
 use self::elevation::sudo_payload_status;
 #[cfg(all(test, target_os = "linux"))]
 use self::elevation::{ElevationPathEntry, root_controlled_elevation_path};
+#[cfg(all(test, unix))]
+use self::elevation::{combine_privileged_program_result, run_privileged_program_with};
 #[cfg(test)]
 use self::elevation::{
-    describe_program_failure, elevation_executable, payload_command,
-    reject_privileged_program_in_dev_mode, run_privileged_program_in, snapshot_install_inputs,
-    sudo_payload_status_in, trusted_executable_path,
+    describe_program_failure, elevation_executable, payload_command, reject_in_dev_mode,
+    run_privileged_program_in, snapshot_install_inputs, strip_dnf_comment_prefix,
+    sudo_payload_status_in, sudo_preflight_timeout_error, trusted_executable_path,
 };
 #[cfg(all(test, target_os = "linux"))]
 use self::terminal_review::review_terminal_device_path;
@@ -263,34 +265,6 @@ fn validate_elevation_operation(operation: &str, args: &[String]) -> std::io::Re
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod elevate_wrapper_tests {
-    use super::*;
-
-    #[test]
-    #[serial_test::serial]
-    fn elevate_if_needed_and_elevate_for_operation_wrappers_execute_safely() {
-        let args = vec!["omg".to_string(), "sync".to_string()];
-        temp_env::with_var("CARGO_PRIMARY_PACKAGE", Some("1"), || {
-            let _ = elevate_if_needed(&args);
-            let _ = elevate_for_operation("sync", &args);
-        });
-    }
-
-    #[test]
-    fn validate_elevation_operation_rejects_flow_parent_records_marker() {
-        let args = vec![
-            "omg".to_string(),
-            "install".to_string(),
-            FLOW_PARENT_RECORDS.to_string(),
-            "ripgrep".to_string(),
-        ];
-        let err = validate_elevation_operation("install", &args)
-            .expect_err("FLOW_PARENT_RECORDS marker must be rejected");
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-    }
-}
 
 #[cfg(all(test, unix))]
 mod trusted_program_tests;

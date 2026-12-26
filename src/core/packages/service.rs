@@ -60,42 +60,66 @@ impl PackageService {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn check_candidate(
         &self,
         policy: &SecurityPolicy,
         package: SecurityPackage,
     ) -> Result<()> {
+        self.check_candidates(policy, &[package]).await
+    }
+
+    async fn check_candidates(
+        &self,
+        policy: &SecurityPolicy,
+        packages: &[SecurityPackage],
+    ) -> Result<()> {
+        if packages.is_empty() {
+            return Ok(());
+        }
         use crate::core::security::policy::AdvisoryRequirement;
         use crate::core::security::vulnerability::{
             AssessmentUse, PackageAssessment, UnknownCoverage, validate_assessment_inventory,
         };
-        let packages = [package];
         let prepared_arch_admission = cfg!(feature = "arch") && self.backend.name() == "pacman";
         let assessments = if policy.advisory_requirement == AdvisoryRequirement::Optional
             || (prepared_arch_admission
                 && policy.advisory_requirement == AdvisoryRequirement::FreshSnapshot)
         {
-            vec![PackageAssessment::unknown(
-                packages[0].clone(),
-                UnknownCoverage::NotRequested,
-            )]
+            packages
+                .iter()
+                .map(|package| {
+                    PackageAssessment::unknown(package.clone(), UnknownCoverage::NotRequested)
+                })
+                .collect()
         } else {
             self.vulnerability_source
-                .assess_packages(&packages, AssessmentUse::Admission)
+                .assess_packages(packages, AssessmentUse::Admission)
                 .await?
         };
-        validate_assessment_inventory(&packages, &assessments)?;
+        validate_assessment_inventory(packages, &assessments)?;
         if prepared_arch_admission {
             policy.validate_advisory_scope()?;
-            let package = &packages[0];
-            let license = crate::core::security::policy::combined_license_expression(
-                package.licenses.iter().map(String::as_str),
-            );
-            policy.check_source(&package.name, &package.origin, license.as_deref())?;
+            for package in packages {
+                let license = crate::core::security::policy::combined_license_expression(
+                    package.licenses.iter().map(String::as_str),
+                );
+                policy.check_source(&package.name, &package.origin, license.as_deref())?;
+            }
         } else {
             policy.check_assessments(&assessments)?;
         }
         Ok(())
+    }
+
+    fn package_origin(&self, source: crate::core::PackageSource) -> SecurityOrigin {
+        if source == crate::core::PackageSource::Aur {
+            SecurityOrigin::AurArchive
+        } else if matches!(self.backend.name(), "apt" | "apt-pure" | "dnf" | "dnf5") {
+            SecurityOrigin::DistributionPackage
+        } else {
+            SecurityOrigin::Unknown
+        }
     }
 
     fn repository_origin(&self, repository: &str) -> SecurityOrigin {
@@ -125,178 +149,187 @@ impl PackageService {
         let pinned = crate::core::security::artifact::SnapshotInputs::capture(packages)?;
         #[cfg(unix)]
         let packages = pinned.targets.as_slice();
-        let mut changes: Vec<PackageChange> = Vec::new();
 
+        let mut candidates = Vec::with_capacity(packages.len());
+        let mut official = Vec::with_capacity(packages.len());
+        let mut official_changes = Vec::with_capacity(packages.len());
         #[cfg(feature = "arch")]
-        let local_metadata = {
-            let mut metadata = std::collections::HashMap::new();
-            for package in packages
-                .iter()
-                .filter(|package| crate::core::security::is_local_package_file(package))
-            {
-                let path = package.clone();
+        let mut aur_pkgs = Vec::new();
+        #[cfg(feature = "arch")]
+        let mut aur_changes = Vec::new();
+        #[cfg(feature = "arch")]
+        let has_aur = self.aur_client.is_some();
+
+        for pkg in packages {
+            #[cfg(feature = "arch")]
+            if crate::core::security::is_local_package_file(pkg) {
+                let path = pkg.clone();
                 let local = tokio::task::spawn_blocking(move || {
                     crate::package_managers::alpm_ops::load_local_package_metadata(&path)
                 })
                 .await??;
-                self.check_candidate(
-                    &self.policy,
-                    SecurityPackage {
-                        origin: SecurityOrigin::LocalArchive,
-                        name: local.name.clone(),
-                        version: local.version.version_string(),
-                        advisory_source: None,
-                        architecture: None,
-                        description: String::new(),
-                        licenses: local.license.iter().cloned().collect(),
-                    },
-                )
-                .await?;
-                metadata.insert(package.clone(), local);
-            }
-            metadata
-        };
-
-        #[cfg(feature = "arch")]
-        if let Some(aur) = &self.aur_client {
-            let mut official = Vec::new();
-            let mut aur_pkgs = Vec::new();
-
-            for pkg in packages {
-                if let Some(local) = local_metadata.get(pkg) {
-                    official.push(pkg.clone());
-                    changes.push(PackageChange {
-                        architecture: None,
-                        name: local.name.clone(),
-                        old_version: None,
-                        new_version: Some(local.version.version_string()),
-                        source: "local".to_string(),
-                    });
-                    continue;
-                }
-
-                // Check if it's in official repos. Repository lookup errors
-                // are distinct from a package not being present.
-                if let Some(info) = self.backend.info(pkg).await? {
-                    self.check_candidate(
-                        &self.policy,
-                        SecurityPackage {
-                            origin: SecurityOrigin::Unknown,
-                            name: info.name.clone(),
-                            version: info.version.version_string(),
-                            advisory_source: None,
-                            architecture: None,
-                            description: info.description.clone(),
-                            licenses: Vec::new(),
-                        },
-                    )
-                    .await?;
-
-                    official.push(pkg.clone());
-                    changes.push(PackageChange {
-                        architecture: None,
-                        name: info.name,
-                        old_version: None,
-                        new_version: Some(info.version.version_string()),
-                        source: "official".to_string(),
-                    });
-                } else if let Some(info) = aur.info(pkg).await? {
-                    self.check_candidate(
-                        &self.policy,
-                        SecurityPackage {
-                            origin: SecurityOrigin::AurArchive,
-                            name: info.name.clone(),
-                            version: info.version.version_string(),
-                            advisory_source: None,
-                            architecture: None,
-                            description: info.description.clone(),
-                            licenses: Vec::new(),
-                        },
-                    )
-                    .await?;
-
-                    aur_pkgs.push(pkg.clone());
-                    changes.push(PackageChange {
-                        architecture: None,
-                        name: info.name,
-                        old_version: None,
-                        new_version: Some(info.version.version_string()),
-                        source: "aur".to_string(),
-                    });
-                } else {
-                    anyhow::bail!("Package not found: {pkg}");
-                }
-            }
-
-            let result = async {
-                if !official.is_empty() {
-                    self.backend.install(&official).await?;
-                }
-
-                for pkg in aur_pkgs {
-                    aur.install(&pkg).await?;
-                }
-                Ok(())
-            }
-            .await;
-
-            return self.finish_transaction(TransactionType::Install, changes, result);
-        }
-
-        for pkg in packages {
-            #[cfg(feature = "arch")]
-            if let Some(local) = local_metadata.get(pkg) {
-                changes.push(PackageChange {
-                    architecture: None,
+                let version = local.version.version_string();
+                candidates.push(SecurityPackage {
+                    origin: SecurityOrigin::LocalArchive,
                     name: local.name.clone(),
+                    version: version.clone(),
+                    advisory_source: None,
+                    architecture: None,
+                    description: String::new(),
+                    licenses: local.license.iter().cloned().collect(),
+                });
+                official.push(pkg.clone());
+                official_changes.push(PackageChange {
+                    architecture: None,
+                    name: local.name,
                     old_version: None,
-                    new_version: Some(local.version.version_string()),
+                    new_version: Some(version),
                     source: "local".to_string(),
                 });
                 continue;
             }
 
-            let Some(info) = self.backend.info(pkg).await? else {
-                anyhow::bail!("Package not found: {pkg}");
-            };
-            self.check_candidate(
-                &self.policy,
-                SecurityPackage {
-                    origin: if info.source == crate::core::PackageSource::Aur {
-                        SecurityOrigin::AurArchive
-                    } else if matches!(self.backend.name(), "apt" | "apt-pure" | "dnf" | "dnf5") {
-                        SecurityOrigin::DistributionPackage
-                    } else {
-                        SecurityOrigin::Unknown
-                    },
+            if let Some(info) = self.backend.info(pkg).await? {
+                let version = info.version.version_string();
+                candidates.push(SecurityPackage {
+                    origin: self.package_origin(info.source),
                     name: info.name.clone(),
-                    version: info.version.version_string(),
+                    version: version.clone(),
                     advisory_source: None,
                     architecture: None,
-                    description: info.description.clone(),
+                    description: info.description,
                     licenses: Vec::new(),
-                },
-            )
-            .await?;
+                });
+                official.push(pkg.clone());
+                #[cfg(feature = "arch")]
+                let source = if has_aur {
+                    "official".to_string()
+                } else {
+                    self.backend.name().to_string()
+                };
+                #[cfg(not(feature = "arch"))]
+                let source = self.backend.name().to_string();
+                official_changes.push(PackageChange {
+                    architecture: None,
+                    name: info.name,
+                    old_version: None,
+                    new_version: Some(version),
+                    source,
+                });
+                continue;
+            }
 
-            changes.push(PackageChange {
-                architecture: None,
-                name: info.name,
-                old_version: None,
-                new_version: Some(info.version.version_string()),
-                source: self.backend.name().to_string(),
-            });
+            #[cfg(feature = "arch")]
+            if let Some(aur) = &self.aur_client
+                && let Some(info) = aur.info(pkg).await?
+            {
+                let version = info.version.version_string();
+                candidates.push(SecurityPackage {
+                    origin: SecurityOrigin::AurArchive,
+                    name: info.name.clone(),
+                    version: version.clone(),
+                    advisory_source: None,
+                    architecture: None,
+                    description: info.description,
+                    licenses: Vec::new(),
+                });
+                aur_pkgs.push(pkg.clone());
+                aur_changes.push(PackageChange {
+                    architecture: None,
+                    name: info.name,
+                    old_version: None,
+                    new_version: Some(version),
+                    source: "aur".to_string(),
+                });
+                continue;
+            }
+
+            anyhow::bail!("Package not found: {pkg}");
+        }
+
+        self.check_candidates(&self.policy, &candidates).await?;
+
+        #[cfg(feature = "arch")]
+        if let Some(aur) = &self.aur_client
+            && !aur_pkgs.is_empty()
+        {
+            return self
+                .install_mixed_with_aur(aur, &official, official_changes, &aur_pkgs, aur_changes)
+                .await;
         }
 
         if let Some(operation) = self.backend.transact_with_history(
             TransactionType::Install,
-            packages,
+            &official,
             self.history.as_ref(),
         ) {
             return operation.await;
         }
-        let result = self.backend.install(packages).await;
-        self.finish_transaction(TransactionType::Install, changes, result)
+        let result = self.backend.install(&official).await;
+        self.finish_transaction(TransactionType::Install, official_changes, result)
+    }
+
+    #[cfg(feature = "arch")]
+    async fn install_mixed_with_aur(
+        &self,
+        aur: &crate::package_managers::AurClient,
+        official: &[String],
+        official_changes: Vec<PackageChange>,
+        aur_pkgs: &[String],
+        aur_changes: Vec<PackageChange>,
+    ) -> Result<()> {
+        self.execute_mixed_install(
+            official,
+            official_changes,
+            aur_pkgs,
+            aur_changes,
+            |name| async move { aur.install(&name).await },
+        )
+        .await
+    }
+
+    #[cfg(feature = "arch")]
+    async fn execute_mixed_install<F, Fut>(
+        &self,
+        official: &[String],
+        official_changes: Vec<PackageChange>,
+        aur_pkgs: &[String],
+        aur_changes: Vec<PackageChange>,
+        mut install_aur: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let mut committed = Vec::new();
+        if !official.is_empty() {
+            if let Err(error) = self.backend.install(official).await {
+                let mut all_changes = official_changes;
+                all_changes.extend(aur_changes);
+                return self.finish_transaction(TransactionType::Install, all_changes, Err(error));
+            }
+            committed.extend(official_changes);
+        }
+
+        let mut remaining = aur_changes.into_iter();
+        for pkg in aur_pkgs {
+            match install_aur(pkg.clone()).await {
+                Ok(()) => {
+                    if let Some(change) = remaining.next() {
+                        committed.push(change);
+                    }
+                }
+                Err(error) => {
+                    let failed: Vec<PackageChange> = remaining.collect();
+                    if !committed.is_empty() {
+                        self.finish_transaction(TransactionType::Install, committed, Ok(()))?;
+                    }
+                    return self.finish_transaction(TransactionType::Install, failed, Err(error));
+                }
+            }
+        }
+
+        self.finish_transaction(TransactionType::Install, committed, Ok(()))
     }
 
     /// Remove packages using the configured backend's removal policy.
@@ -343,6 +376,7 @@ impl PackageService {
         self.require_persisted_policy()?;
         self.backend.sync().await?;
         let (updates, native_count) = self.update_inventory().await?;
+        let mut candidates = Vec::with_capacity(updates.len());
         let mut changes = Vec::with_capacity(updates.len());
         // License metadata is checked on the prepared transaction.
         let mut candidate_policy = self.policy.clone();
@@ -357,20 +391,15 @@ impl PackageService {
                 crate::package_managers::parse_version(&up.new_version)
                     .context("Invalid update version")?;
             }
-            self.check_candidate(
-                &candidate_policy,
-                SecurityPackage {
-                    origin: self.repository_origin(&up.repo),
-                    name: up.name.clone(),
-                    version: up.new_version.clone(),
-                    advisory_source: None,
-                    architecture: up.architecture.clone(),
-                    description: String::new(),
-                    licenses: Vec::new(),
-                },
-            )
-            .await?;
-
+            candidates.push(SecurityPackage {
+                origin: self.repository_origin(&up.repo),
+                name: up.name.clone(),
+                version: up.new_version.clone(),
+                advisory_source: None,
+                architecture: up.architecture.clone(),
+                description: String::new(),
+                licenses: Vec::new(),
+            });
             changes.push(PackageChange {
                 architecture: up.architecture,
                 name: up.name,
@@ -380,7 +409,9 @@ impl PackageService {
             });
         }
 
-        self.require_persisted_policy()?;
+        self.check_candidates(&candidate_policy, &candidates)
+            .await?;
+
         if let Some(operation) =
             self.backend
                 .transact_with_history(TransactionType::Update, &[], self.history.as_ref())
@@ -1396,5 +1427,237 @@ mod tests {
             source: "aur".to_owned(),
         }];
         assert!(service.apply_aur_updates(&bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn update_batches_vulnerability_assessments_into_one_call() -> Result<()> {
+        struct CountingSource {
+            calls: std::sync::atomic::AtomicUsize,
+            batch_sizes: std::sync::Mutex<Vec<usize>>,
+        }
+        impl VulnerabilitySource for CountingSource {
+            fn assess_packages<'a>(
+                &'a self,
+                packages: &'a [SecurityPackage],
+                _evidence_use: crate::core::security::vulnerability::AssessmentUse,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<
+                                Vec<crate::core::security::vulnerability::PackageAssessment>,
+                                crate::core::security::vulnerability::VulnerabilityError,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.batch_sizes
+                        .lock()
+                        .expect("batch sizes")
+                        .push(packages.len());
+                    Ok(packages
+                        .iter()
+                        .map(|package| {
+                            crate::core::security::vulnerability::PackageAssessment::unknown(
+                                package.clone(),
+                                crate::core::security::vulnerability::UnknownCoverage::NotRequested,
+                            )
+                        })
+                        .collect())
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir()?;
+        let backend = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "debian",
+            directory.path(),
+        ));
+        for name in ["alpha", "beta"] {
+            backend
+                .db
+                .add_package(name, "2.0.0", "Batched update", "main");
+            backend.set_installed_version(name, "1.0.0")?;
+            backend.set_available_version(name, "2.0.0")?;
+        }
+        let source = Arc::new(CountingSource {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_sizes: std::sync::Mutex::new(Vec::new()),
+        });
+        let service = PackageService::builder(backend)
+            .policy(SecurityPolicy {
+                advisory_requirement:
+                    crate::core::security::policy::AdvisoryRequirement::FreshSnapshot,
+                ..SecurityPolicy::default()
+            })
+            .vulnerability_source(source.clone())
+            .without_history()
+            .build()?;
+
+        let _ = service.update().await;
+        assert_eq!(source.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(*source.batch_sizes.lock().expect("batch sizes"), vec![2]);
+        Ok(())
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    #[serial_test::serial(history_ownership)]
+    async fn mixed_install_records_committed_official_and_failed_aur_separately() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let backend = Arc::new(crate::core::testing::TestPackageManager::new());
+        backend.add_package("official-pkg", "1.0.0", "Official package");
+        let history_path = directory.path().join("mixed-partial-history.json");
+        let service = PackageService::builder(backend)
+            .policy(SecurityPolicy::default())
+            .history(HistoryManager::new_in(&history_path)?)
+            .build()?;
+
+        let official_changes = vec![PackageChange {
+            architecture: None,
+            name: "official-pkg".to_owned(),
+            old_version: None,
+            new_version: Some("1.0.0".to_owned()),
+            source: "official".to_owned(),
+        }];
+        let aur_changes = vec![
+            PackageChange {
+                architecture: None,
+                name: "aur-ok".to_owned(),
+                old_version: None,
+                new_version: Some("1.0-1".to_owned()),
+                source: "aur".to_owned(),
+            },
+            PackageChange {
+                architecture: None,
+                name: "aur-fail".to_owned(),
+                old_version: None,
+                new_version: Some("1.0-1".to_owned()),
+                source: "aur".to_owned(),
+            },
+        ];
+
+        let err = service
+            .execute_mixed_install(
+                &["official-pkg".to_owned()],
+                official_changes,
+                &["aur-ok".to_owned(), "aur-fail".to_owned()],
+                aur_changes,
+                |name| async move {
+                    if name == "aur-fail" {
+                        anyhow::bail!("aur build failed");
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("second AUR install failure must propagate");
+        assert!(err.to_string().contains("aur build failed"));
+
+        let records = HistoryManager::new_in(&history_path)?.load()?;
+        assert_eq!(records.len(), 2);
+        assert!(records[0].success);
+        assert_eq!(
+            records[0]
+                .changes
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["official-pkg", "aur-ok"]
+        );
+        assert!(!records[1].success);
+        assert_eq!(
+            records[1]
+                .changes
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aur-fail"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_candidates_accepts_empty_inventory() -> Result<()> {
+        let backend = Arc::new(crate::core::testing::TestPackageManager::new());
+        let service = PackageService::builder(backend)
+            .policy(SecurityPolicy::default())
+            .without_history()
+            .build()
+            .expect("build service");
+        service
+            .check_candidates(&SecurityPolicy::default(), &[])
+            .await
+            .expect("empty inventory is valid");
+        Ok(())
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    #[serial_test::serial(history_ownership)]
+    async fn mixed_install_succeeds_and_install_mixed_with_aur_validates_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let backend = Arc::new(crate::core::testing::TestPackageManager::new());
+        backend.add_package("official-ok", "1.0.0", "Official package");
+        let history_path = directory.path().join("mixed-success-history.json");
+        let service = PackageService::builder(backend.clone())
+            .policy(SecurityPolicy::default())
+            .history(HistoryManager::new_in(&history_path)?)
+            .build()
+            .expect("build service");
+
+        let official_changes = vec![PackageChange {
+            architecture: None,
+            name: "official-ok".to_owned(),
+            old_version: None,
+            new_version: Some("1.0.0".to_owned()),
+            source: "official".to_owned(),
+        }];
+        let aur_changes = vec![PackageChange {
+            architecture: None,
+            name: "aur-ok".to_owned(),
+            old_version: None,
+            new_version: Some("1.0-1".to_owned()),
+            source: "aur".to_owned(),
+        }];
+
+        service
+            .execute_mixed_install(
+                &["official-ok".to_owned()],
+                official_changes,
+                &["aur-ok".to_owned()],
+                aur_changes,
+                |_| async { Ok(()) },
+            )
+            .await
+            .expect("mixed install succeeds");
+
+        let records = HistoryManager::new_in(&history_path)?.load()?;
+        assert_eq!(records.len(), 1);
+        assert!(records[0].success);
+        assert_eq!(records[0].changes.len(), 2);
+
+        let aur = crate::package_managers::AurClient::new()?;
+        let bad_changes = vec![PackageChange {
+            architecture: None,
+            name: "../invalid".to_owned(),
+            old_version: None,
+            new_version: Some("1.0-1".to_owned()),
+            source: "aur".to_owned(),
+        }];
+        let err = service
+            .install_mixed_with_aur(
+                &aur,
+                &[],
+                Vec::new(),
+                &["../invalid".to_owned()],
+                bad_changes,
+            )
+            .await
+            .expect_err("invalid AUR target must fail validation");
+        assert!(!err.to_string().is_empty());
+        Ok(())
     }
 }

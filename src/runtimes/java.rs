@@ -119,7 +119,7 @@ pub(crate) struct JavaVersion {
 pub(crate) struct JavaManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl JavaManager {
@@ -127,7 +127,7 @@ impl JavaManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/java"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -247,7 +247,7 @@ impl JavaManager {
         );
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(archive_name);
-        download_with_progress(self.client, &package.link, &download_path, &checksum).await?;
+        download_with_progress(&self.client, &package.link, &download_path, &checksum).await?;
         let signature_file = tempfile::NamedTempFile::new_in(download.path())?;
         fs::write(signature_file.path(), signature)?;
         verifier.verify_detached(&download_path, signature_file.path()).context(
@@ -480,7 +480,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         let error = manager.install("21").await.unwrap_err();
         assert!(format!("{error:#}").contains("requires an OMG build with PGP support"));
@@ -503,7 +503,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         let versions = manager.list_available().await?;
         let summary: Vec<(&str, bool)> = versions
@@ -714,7 +714,7 @@ mod tests {
         let manager = JavaManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install_authenticated("21", &verifier)
@@ -835,7 +835,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = stage_java_archive(versions.path(), "Contents/Home/").await?;
 
@@ -864,7 +864,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = stage_java_archive(versions.path(), "").await?;
 
@@ -884,7 +884,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = begin_staged_install(versions.path())?;
 
@@ -900,7 +900,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = begin_staged_install(versions.path())?;
         fs::create_dir_all(staging.path().join("Contents/Home/bin"))?;
@@ -924,7 +924,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = begin_staged_install(versions.path())?;
         fs::create_dir_all(staging.path().join("Contents/Home/bin"))?;
@@ -952,7 +952,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = begin_staged_install(versions.path())?;
         fs::create_dir_all(staging.path().join("Contents/Home/bin"))?;
@@ -1002,7 +1002,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: temp.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
 
         bind_candidate("java", "17", &version_dir, &version_dir).unwrap();
@@ -1023,7 +1023,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
 
         assert!(manager.uninstall("21.0.1").is_err());
@@ -1083,7 +1083,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
 
         let error = manager
@@ -1115,7 +1115,7 @@ mod tests {
         let manager = JavaManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: temp.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
 
         bind_candidate("java", "21", &version_dir, &version_dir).unwrap();

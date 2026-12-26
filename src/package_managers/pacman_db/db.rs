@@ -740,7 +740,7 @@ fn parse_desc_manual(content: &str, repo: &str) -> Result<SyncDbPackage> {
             continue;
         }
 
-        if line.len() > 2 && line.starts_with('%') && line.ends_with('%') {
+        if is_desc_section_header(line) {
             current_section = line;
             continue;
         }
@@ -818,6 +818,17 @@ const fn known_desc_section_bit(section: &str) -> Option<u32> {
     Some(1u32 << idx)
 }
 
+fn is_desc_section_header(line: &str) -> bool {
+    let Some(inner) = line.strip_prefix('%').and_then(|s| s.strip_suffix('%')) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.as_bytes()[0].is_ascii_uppercase()
+        && inner
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 fn validate_desc_cardinality(content: &str, scalar_sections: &[&str]) -> Result<()> {
     // Sparse vendor records still follow the upstream section cardinality rules.
     let mut seen_known: u32 = 0;
@@ -829,7 +840,7 @@ fn validate_desc_cardinality(content: &str, scalar_sections: &[&str]) -> Result<
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if line.starts_with('%') && line.ends_with('%') {
+        if is_desc_section_header(line) {
             let is_new = if let Some(bit) = known_desc_section_bit(line) {
                 let fresh = (seen_known & bit) == 0;
                 seen_known |= bit;
@@ -859,8 +870,7 @@ fn validate_desc_cardinality(content: &str, scalar_sections: &[&str]) -> Result<
 #[cfg(test)]
 pub(crate) fn check_local_db_health(path: &Path) -> Result<(usize, Vec<UnsatisfiedDependency>)> {
     let snapshot = LocalHealthSnapshot::capture(path)?;
-    validate_health_relations(&snapshot.packages)?;
-    let missing = unsatisfied_dependencies(&snapshot.packages);
+    let missing = validate_and_find_unsatisfied_dependencies(&snapshot.packages)?;
     snapshot.revalidate(path)?;
     Ok((snapshot.packages.len(), missing))
 }
@@ -882,9 +892,15 @@ pub(crate) async fn check_native_local_db_health(path: &Path) -> Result<NativeLo
         path.file_name() == Some(std::ffi::OsStr::new("local")),
         "Native ALPM check requires a local directory under its database path"
     );
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || check_native_local_db_health_blocking(&path))
+        .await
+        .context("Native local database health task panicked")?
+}
+
+fn check_native_local_db_health_blocking(path: &Path) -> Result<NativeLocalDbHealth> {
     let snapshot = LocalHealthSnapshot::capture(path)?;
-    validate_health_relations(&snapshot.packages)?;
-    let missing = unsatisfied_dependencies(&snapshot.packages);
+    let missing = validate_and_find_unsatisfied_dependencies(&snapshot.packages)?;
     let result = inspect_native_local_database(path, &snapshot);
     snapshot.revalidate(path)?;
     Ok(NativeLocalDbHealth {
@@ -959,133 +975,36 @@ fn inspect_native_local_database(path: &Path, snapshot: &LocalHealthSnapshot) ->
     Ok(())
 }
 
-#[cfg(test)]
-mod native_health_tests {
-    use super::check_native_local_db_health;
-    use std::path::Path;
-
-    fn package(database: &Path, name: &str, version: &str, extra: &str, files: &str) {
-        let directory = database.join("local").join(format!("{name}-{version}"));
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join("desc"),
-            format!("%NAME%\n{name}\n\n%VERSION%\n{version}\n\n%REASON%\n0\n\n{extra}"),
-        )
-        .unwrap();
-        std::fs::write(directory.join("files"), format!("%FILES%\n{files}\n\n")).unwrap();
-    }
-
-    #[tokio::test]
-    async fn native_health_accepts_shared_directories_without_writes_or_repository_access() {
-        let owner = tempfile::tempdir().unwrap();
-        let database = owner.path();
-        let local = database.join("local");
-        package(
-            database,
-            "app",
-            "1.0-1",
-            "%DEPENDS%\nvirtual>=2\n\n",
-            "usr/\nusr/bin/app",
-        );
-        package(
-            database,
-            "provider",
-            "1.0-1",
-            "%PROVIDES%\nvirtual=2\n\n",
-            "usr/\nusr/lib/provider",
-        );
-        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
-        let before = super::LocalHealthSnapshot::capture(&local).unwrap();
-        let report = check_native_local_db_health(&local).await.unwrap();
-        assert_eq!(report.packages, 2);
-        assert!(report.missing.is_empty());
-        report.native.unwrap();
-        before.revalidate(&local).unwrap();
-        assert!(!database.join("db.lck").exists());
-        assert!(!database.join("sync").exists());
-    }
-
-    #[tokio::test]
-    async fn native_health_accepts_an_explicit_zero_epoch_in_the_local_database() {
-        let owner = tempfile::tempdir().unwrap();
-        let local = owner.path().join("local");
-        package(owner.path(), "app", "0:1.0-1", "", "usr/bin/app");
-        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
-        let mut before = super::LocalHealthSnapshot::capture(&local).unwrap();
-        let report = check_native_local_db_health(&local).await.unwrap();
-        assert_eq!(report.packages, 1);
-        report.native.unwrap();
-        before.revalidate(&local).unwrap();
-        before.packages.get_mut("app").unwrap().version =
-            super::require_package_version("1:1.0-1").unwrap();
-        let mismatch = super::inspect_native_local_database(&local, &before).unwrap_err();
-        assert_eq!(
-            mismatch.to_string(),
-            "Native local database version differs for app"
-        );
-        assert!(!owner.path().join("db.lck").exists());
-    }
-
-    #[tokio::test]
-    async fn native_health_refuses_missing_dependencies_conflicts_and_shared_files() {
-        for (extra, files, expected) in [
-            (
-                "%DEPENDS%\nabsent>=2\n\n",
-                "usr/bin/app",
-                "requires absent>=2",
-            ),
-            (
-                "%CONFLICTS%\nother\n\n",
-                "usr/bin/app",
-                "Installed package conflict",
-            ),
-            ("", "usr/bin/shared", "Duplicate installed file ownership"),
-        ] {
-            let owner = tempfile::tempdir().unwrap();
-            let local = owner.path().join("local");
-            package(owner.path(), "app", "1.0-1", extra, files);
-            package(owner.path(), "other", "1.0-1", "", "usr/bin/shared");
-            std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
-            let before = super::LocalHealthSnapshot::capture(&local).unwrap();
-            let report = check_native_local_db_health(&local).await.unwrap();
-            let error = report.native.expect_err("unhealthy native database");
-            assert!(
-                error.to_string().contains(expected),
-                "{expected}: {error:#}"
-            );
-            before.revalidate(&local).unwrap();
-            assert!(!owner.path().join("db.lck").exists());
-        }
-    }
+#[derive(PartialEq, Eq)]
+enum HealthFingerprint {
+    Entry([u8; 64]),
+    File([u8; 64], [u8; 32]),
 }
 
 struct LocalHealthSnapshot {
     packages: HashMap<String, LocalDbPackage>,
-    fingerprints: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    fingerprints: std::collections::BTreeMap<PathBuf, HealthFingerprint>,
 }
 
-fn health_identity(metadata: &fs::Metadata) -> Vec<u8> {
-    let mut result = Vec::with_capacity(64);
-    for value in [
-        metadata.dev(),
-        metadata.ino(),
-        metadata.len(),
-        u64::from(metadata.mode()),
-    ] {
-        result.extend_from_slice(&value.to_be_bytes());
+fn metadata_identity_bytes(metadata: &fs::Metadata) -> [u8; 64] {
+    let mut bytes = [0u8; 64];
+    let fields: [[u8; 8]; 8] = [
+        metadata.dev().to_le_bytes(),
+        metadata.ino().to_le_bytes(),
+        metadata.len().to_le_bytes(),
+        u64::from(metadata.mode()).to_le_bytes(),
+        metadata.mtime().to_le_bytes(),
+        metadata.mtime_nsec().to_le_bytes(),
+        metadata.ctime().to_le_bytes(),
+        metadata.ctime_nsec().to_le_bytes(),
+    ];
+    for (chunk, field) in bytes.chunks_exact_mut(8).zip(fields) {
+        chunk.copy_from_slice(&field);
     }
-    for value in [
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec(),
-    ] {
-        result.extend_from_slice(&value.to_be_bytes());
-    }
-    result
+    bytes
 }
 
-fn health_file(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+fn health_file(path: &Path) -> Result<(Vec<u8>, HealthFingerprint)> {
     let before = fs::symlink_metadata(path)?;
     anyhow::ensure!(
         before.is_file(),
@@ -1102,9 +1021,9 @@ fn health_file(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
         .with_context(|| format!("Failed to open local package file {}", path.display()))?;
-    let identity = health_identity(&before);
+    let identity = metadata_identity_bytes(&before);
     anyhow::ensure!(
-        identity == health_identity(&file.metadata()?),
+        identity == metadata_identity_bytes(&file.metadata()?),
         "Local package file changed: {}",
         path.display()
     );
@@ -1116,14 +1035,13 @@ fn health_file(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         path.display()
     );
     anyhow::ensure!(
-        identity == health_identity(&file.metadata()?)
-            && identity == health_identity(&fs::symlink_metadata(path)?),
+        identity == metadata_identity_bytes(&file.metadata()?)
+            && identity == metadata_identity_bytes(&fs::symlink_metadata(path)?),
         "Local package file changed: {}",
         path.display()
     );
-    let mut fingerprint = identity;
-    fingerprint.extend_from_slice(&Sha256::digest(&bytes));
-    Ok((bytes, fingerprint))
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    Ok((bytes, HealthFingerprint::File(identity, digest)))
 }
 
 impl LocalHealthSnapshot {
@@ -1148,7 +1066,7 @@ impl LocalHealthSnapshot {
     fn observe(
         path: &Path,
         mut packages: Option<&mut HashMap<String, LocalDbPackage>>,
-    ) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    ) -> Result<std::collections::BTreeMap<PathBuf, HealthFingerprint>> {
         let root = fs::symlink_metadata(path).with_context(|| {
             format!(
                 "Failed to observe local package database {}",
@@ -1159,9 +1077,9 @@ impl LocalHealthSnapshot {
             root.is_dir(),
             "Local package database must be a nonsymlink directory"
         );
-        let root_identity = health_identity(&root);
+        let root_identity = metadata_identity_bytes(&root);
         let mut fingerprints = std::collections::BTreeMap::new();
-        fingerprints.insert(PathBuf::new(), root_identity.clone());
+        fingerprints.insert(PathBuf::new(), HealthFingerprint::Entry(root_identity));
         let mut directories = 0;
         let mut entries = 0;
         for entry in fs::read_dir(path)
@@ -1179,8 +1097,8 @@ impl LocalHealthSnapshot {
                 !metadata.file_type().is_symlink(),
                 "Local package entry must not be a symlink"
             );
-            let identity = health_identity(&metadata);
-            fingerprints.insert(relative.clone(), identity.clone());
+            let identity = metadata_identity_bytes(&metadata);
+            fingerprints.insert(relative.clone(), HealthFingerprint::Entry(identity));
             if !metadata.is_dir() {
                 continue;
             }
@@ -1208,13 +1126,13 @@ impl LocalHealthSnapshot {
                 fingerprints.insert(relative.join(required), fingerprint);
             }
             anyhow::ensure!(
-                identity == health_identity(&fs::symlink_metadata(entry.path())?),
+                identity == metadata_identity_bytes(&fs::symlink_metadata(entry.path())?),
                 "Local package directory changed during health inspection"
             );
         }
         anyhow::ensure!(directories > 0, "Local package database is empty");
         anyhow::ensure!(
-            root_identity == health_identity(&fs::symlink_metadata(path)?),
+            root_identity == metadata_identity_bytes(&fs::symlink_metadata(path)?),
             "Local package database changed during health inspection"
         );
         Ok(fingerprints)
@@ -1292,7 +1210,19 @@ where
     D: serde::Deserializer<'de>,
 {
     let version = alpm_types::Version::deserialize(deserializer)?;
-    require_package_version(&version.to_string()).map_err(serde::de::Error::custom)
+    if version.pkgver.as_ref().as_bytes().contains(&0) {
+        return Err(serde::de::Error::custom(format!(
+            "Invalid package version {version:?}"
+        )));
+    }
+    #[cfg(feature = "fedora")]
+    {
+        Ok(Version::Arch(version))
+    }
+    #[cfg(not(feature = "fedora"))]
+    {
+        Ok(version)
+    }
 }
 
 fn parse_local_desc(path: &Path) -> Result<LocalDbPackage> {
@@ -1388,7 +1318,7 @@ fn parse_local_desc_manual(content: &str) -> Result<LocalDbPackage> {
             continue;
         }
 
-        if line.len() > 2 && line.starts_with('%') && line.ends_with('%') {
+        if is_desc_section_header(line) {
             current_field = Some(line);
             continue;
         }
@@ -1584,7 +1514,7 @@ fn load_cache_from_disk_in<T: for<'de> Deserialize<'de>>(
         "Package cache exceeds size limit"
     );
     anyhow::ensure!(
-        health_identity(&before) == health_identity(&file.metadata()?),
+        metadata_identity_bytes(&before) == metadata_identity_bytes(&file.metadata()?),
         "Package cache changed while reading"
     );
     let cache: T = bitcode::deserialize(&data)?;
@@ -1861,22 +1791,7 @@ struct DirectoryMetadata {
 
 impl DirectoryMetadata {
     fn hash_metadata(hash: &mut Sha256, metadata: &fs::Metadata) {
-        for value in [
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            u64::from(metadata.mode()),
-        ] {
-            hash.update(value.to_le_bytes());
-        }
-        for value in [
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ] {
-            hash.update(value.to_le_bytes());
-        }
+        hash.update(metadata_identity_bytes(metadata));
     }
 
     fn observe(directory_path: &Path) -> Result<Self> {
@@ -1936,6 +1851,12 @@ impl DirectoryMetadata {
     }
 }
 
+fn observe_local_package_fingerprint(package: &Path) -> Result<[u8; 32]> {
+    DirectoryMetadata::observe(package)?
+        .fingerprint
+        .with_context(|| format!("Package directory disappeared: {}", package.display()))
+}
+
 /// Metadata identity of local/ and the files in each package directory.
 /// This is neither chronological ordering nor content authentication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1954,16 +1875,23 @@ impl LocalDbEpoch {
         let Some(fingerprint) = root.fingerprint else {
             return Ok(Self::UNIX_EPOCH);
         };
+        let child_fingerprints = if root.directories.len() >= 32 {
+            root.directories
+                .into_par_iter()
+                .map(|package| observe_local_package_fingerprint(&package))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            root.directories
+                .into_iter()
+                .map(|package| observe_local_package_fingerprint(&package))
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut hash = Sha256::new();
         hash.update(fingerprint);
         // ALPM stores package metadata as files directly inside each package
         // directory. Observe those files, not only the local/ directory entry.
-        for package in root.directories {
-            let child = DirectoryMetadata::observe(&package)?;
-            let fingerprint = child
-                .fingerprint
-                .with_context(|| format!("Package directory disappeared: {}", package.display()))?;
-            hash.update(fingerprint);
+        for child_fingerprint in child_fingerprints {
+            hash.update(child_fingerprint);
         }
         Ok(Self(Some(hash.finalize().into())))
     }
@@ -2088,10 +2016,39 @@ fn with_local_cache<T>(
     ensure_local_cache_loaded_at(&local_dir, epoch)?;
 
     let cache = read_lock(&LOCAL_DB_CACHE);
-    let result = f(&cache.packages)?;
     anyhow::ensure!(
-        cache.last_modified == Some(LocalDbEpoch::from_local_dir(&local_dir)?),
-        "Local package database changed while {action}; retry the operation"
+        cache.last_modified == Some(epoch),
+        "Local package cache was invalidated while {action}; retry the operation"
+    );
+    f(&cache.packages)
+}
+
+fn with_both_caches<T>(
+    action: &str,
+    usage: RepoUsage,
+    f: impl FnOnce(&DbCache, &HashMap<String, LocalDbPackage>) -> Result<T>,
+) -> Result<T> {
+    let before = AlpmCatalogEpoch::observe()?;
+    let sync_dir = paths::pacman_sync_dir_result()?;
+    let local_dir = paths::pacman_local_dir_result()?;
+
+    ensure_sync_cache_loaded_at(&sync_dir, before.sync)?;
+    ensure_local_cache_loaded_at(&local_dir, before.local)?;
+
+    let sync_cache = read_lock(&SYNC_DB_CACHE);
+    let local_cache = read_lock(&LOCAL_DB_CACHE);
+    anyhow::ensure!(
+        sync_cache.last_modified == Some(before.sync)
+            && local_cache.last_modified == Some(before.local),
+        "Package caches were invalidated while {action}; retry the operation"
+    );
+    sync_cache.validate_usage(usage)?;
+
+    let result = f(&sync_cache, &local_cache.packages)?;
+
+    anyhow::ensure!(
+        before == AlpmCatalogEpoch::observe()?,
+        "Package catalogs changed while {action}; retry the operation"
     );
     Ok(result)
 }
@@ -2119,69 +2076,57 @@ pub struct CachedUpdate {
 /// Cached update check across all configured repositories.
 #[instrument]
 pub fn check_updates_cached() -> Result<Vec<CachedUpdate>> {
-    let before = AlpmCatalogEpoch::observe()?;
-    let pacman_config = crate::core::pacman_conf::PacmanConfig::parse(paths::pacman_conf_path())
-        .context("Failed to load update filters from pacman.conf")?;
-    let ignored_packages = compile_package_patterns(&pacman_config.ignore_pkg, "IgnorePkg")?;
-    let ignored_groups = compile_package_patterns(&pacman_config.ignore_group, "IgnoreGroup")?;
-    let sync_dir = paths::pacman_sync_dir_result()?;
-    let local_dir = paths::pacman_local_dir_result()?;
+    with_both_caches(
+        "checking updates",
+        RepoUsage::UPGRADE,
+        |sync_cache, local_packages| {
+            let pacman_config =
+                crate::core::pacman_conf::PacmanConfig::parse(paths::pacman_conf_path())
+                    .context("Failed to load update filters from pacman.conf")?;
+            let ignored_packages =
+                compile_package_patterns(&pacman_config.ignore_pkg, "IgnorePkg")?;
+            let ignored_groups =
+                compile_package_patterns(&pacman_config.ignore_group, "IgnoreGroup")?;
 
-    ensure_sync_cache_loaded_at(&sync_dir, before.sync)?;
-    ensure_local_cache_loaded_at(&local_dir, before.local)?;
-
-    let sync_cache = read_lock(&SYNC_DB_CACHE);
-    let local_cache = read_lock(&LOCAL_DB_CACHE);
-    anyhow::ensure!(
-        sync_cache.last_modified == Some(before.sync)
-            && local_cache.last_modified == Some(before.local),
-        "Package caches were invalidated while checking updates; retry the operation"
-    );
-    sync_cache.validate_usage(RepoUsage::UPGRADE)?;
-
-    let updates: Vec<_> = local_cache
-        .packages
-        .par_iter()
-        .filter_map(|(name, local_pkg)| {
-            if package_is_ignored(
-                &local_pkg.name,
-                &local_pkg.groups,
-                &ignored_packages,
-                &ignored_groups,
-            ) {
-                return None;
-            }
-            sync_cache
-                .get_validated(name.as_str(), RepoUsage::UPGRADE)
-                .filter(|sync_pkg| {
-                    !package_is_ignored(
-                        &sync_pkg.name,
-                        &sync_pkg.groups,
+            let updates: Vec<_> = local_packages
+                .par_iter()
+                .filter_map(|(name, local_pkg)| {
+                    if package_is_ignored(
+                        &local_pkg.name,
+                        &local_pkg.groups,
                         &ignored_packages,
                         &ignored_groups,
-                    )
+                    ) {
+                        return None;
+                    }
+                    sync_cache
+                        .get_validated(name.as_str(), RepoUsage::UPGRADE)
+                        .filter(|sync_pkg| {
+                            !package_is_ignored(
+                                &sync_pkg.name,
+                                &sync_pkg.groups,
+                                &ignored_packages,
+                                &ignored_groups,
+                            )
+                        })
+                        .filter(|sync_pkg| {
+                            crate::package_managers::types::compare_versions(
+                                &local_pkg.version,
+                                &sync_pkg.version,
+                            ) == std::cmp::Ordering::Less
+                        })
+                        .map(|sync_pkg| (name, local_pkg, sync_pkg))
                 })
-                .filter(|sync_pkg| {
-                    crate::package_managers::types::compare_versions(
-                        &local_pkg.version,
-                        &sync_pkg.version,
-                    ) == std::cmp::Ordering::Less
+                .map(|(name, local_pkg, sync_pkg)| CachedUpdate {
+                    name: name.clone(),
+                    old_version: local_pkg.version.clone(),
+                    new_version: sync_pkg.version.clone(),
+                    repo: sync_pkg.repo.clone(),
                 })
-                .map(|sync_pkg| (name, local_pkg, sync_pkg))
-        })
-        .map(|(name, local_pkg, sync_pkg)| CachedUpdate {
-            name: name.clone(),
-            old_version: local_pkg.version.clone(),
-            new_version: sync_pkg.version.clone(),
-            repo: sync_pkg.repo.clone(),
-        })
-        .collect();
-
-    anyhow::ensure!(
-        before == AlpmCatalogEpoch::observe()?,
-        "Package catalogs changed while checking updates; retry the operation"
-    );
-    Ok(updates)
+                .collect();
+            Ok(updates)
+        },
+    )
 }
 
 pub(crate) struct PacmanPatterns(Vec<(String, std::ffi::CString)>);
@@ -2251,17 +2196,32 @@ pub(crate) fn read_local_package_at(
     Ok(package)
 }
 
+fn local_dir_matches_package_name(dir_name: &std::ffi::OsStr, name: &str) -> bool {
+    let Some(dir_name) = dir_name.to_str() else {
+        return false;
+    };
+    let Some(rest) = dir_name
+        .strip_prefix(name)
+        .and_then(|tail| tail.strip_prefix('-'))
+    else {
+        return false;
+    };
+    match rest.split_once('-') {
+        None => !rest.is_empty(),
+        Some((pkgver, pkgrel)) => !pkgver.is_empty() && !pkgrel.is_empty() && !pkgrel.contains('-'),
+    }
+}
+
 fn find_local_package(local_dir: &Path, name: &str) -> Result<Option<LocalDbPackage>> {
     let entries = match fs::read_dir(local_dir) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("Failed to read local package database"),
     };
-    let prefix = format!("{name}-");
     let mut package = None;
     for entry in entries.into_iter().flatten() {
         let entry = entry.context("Failed to enumerate local package database")?;
-        if !entry.file_name().as_bytes().starts_with(prefix.as_bytes()) {
+        if !local_dir_matches_package_name(&entry.file_name(), name) {
             continue;
         }
         let metadata = entry
@@ -2322,34 +2282,46 @@ pub struct UnsatisfiedDependency {
     pub dependency: String,
 }
 
-/// Required relations use the installed or explicitly provided version.
+/// Validate declared names, dependencies, and provisions in a single pass and
+/// return all required dependencies that nothing installed satisfies.
 /// Optional dependencies are excluded. Diagnostics retain the original relation.
-fn unsatisfied_dependencies(
+fn validate_and_find_unsatisfied_dependencies(
     packages: &HashMap<String, LocalDbPackage>,
-) -> Vec<UnsatisfiedDependency> {
+) -> Result<Vec<UnsatisfiedDependency>> {
     let mut provided: AHashMap<&str, Vec<HealthRelation<'_>>> =
         AHashMap::with_capacity(packages.len() / 2);
     for package in packages.values() {
+        alpm_types::Name::from_str(&package.name).context("Invalid local package name")?;
         for raw in &package.provides {
-            if let Ok(relation) = health_relation(raw)
-                && matches!(relation.operator, "" | "=")
-            {
-                provided.entry(relation.name).or_default().push(relation);
-            }
+            let relation = health_relation(raw)
+                .with_context(|| format!("Invalid provision declared by {}", package.name))?;
+            anyhow::ensure!(
+                matches!(relation.operator, "" | "="),
+                "Unsupported provision {raw} declared by {}",
+                package.name
+            );
+            provided.entry(relation.name).or_default().push(relation);
         }
     }
+    let mut version_strings: AHashMap<&str, String> = AHashMap::new();
     let mut missing = Vec::new();
     for package in packages.values() {
         for raw in &package.depends {
-            let satisfied = health_relation(raw).is_ok_and(|required| {
-                packages
-                    .get(required.name)
-                    .is_some_and(|installed| required.accepts(Some(&installed.version.to_string())))
-                    || provided.get(required.name).is_some_and(|providers| {
-                        providers
-                            .iter()
-                            .any(|provider| required.accepts(provider.version))
-                    })
+            let required = health_relation(raw)
+                .with_context(|| format!("Invalid dependency declared by {}", package.name))?;
+            let satisfied = packages.get(required.name).is_some_and(|installed| {
+                if required.version.is_none() {
+                    true
+                } else {
+                    let candidate = version_strings
+                        .entry(required.name)
+                        .or_insert_with(|| installed.version.to_string());
+                    required.accepts(Some(candidate.as_str()))
+                }
+            }) || provided.get(required.name).is_some_and(|providers| {
+                providers
+                    .iter()
+                    .any(|provider| required.accepts(provider.version))
             });
             if !satisfied {
                 missing.push(UnsatisfiedDependency {
@@ -2364,7 +2336,7 @@ fn unsatisfied_dependencies(
             .cmp(&b.package)
             .then_with(|| a.dependency.cmp(&b.dependency))
     });
-    missing
+    Ok(missing)
 }
 
 struct HealthRelation<'a> {
@@ -2421,59 +2393,24 @@ impl HealthRelation<'_> {
     }
 }
 
-fn validate_health_relations(packages: &HashMap<String, LocalDbPackage>) -> Result<()> {
-    for package in packages.values() {
-        alpm_types::Name::from_str(&package.name).context("Invalid local package name")?;
-        for dependency in &package.depends {
-            health_relation(dependency)
-                .with_context(|| format!("Invalid dependency declared by {}", package.name))?;
-        }
-        for provision in &package.provides {
-            let relation = health_relation(provision)
-                .with_context(|| format!("Invalid provision declared by {}", package.name))?;
-            anyhow::ensure!(
-                matches!(relation.operator, "" | "="),
-                "Unsupported provision {provision} declared by {}",
-                package.name
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Read foreign identities and metadata from the same epoch-checked cached catalogs.
 pub(crate) fn get_potential_aur_package_records() -> Result<Vec<LocalDbPackage>> {
-    let before = AlpmCatalogEpoch::observe()?;
-    let sync_dir = paths::pacman_sync_dir_result()?;
-    let local_dir = paths::pacman_local_dir_result()?;
-
-    ensure_sync_cache_loaded_at(&sync_dir, before.sync)?;
-    ensure_local_cache_loaded_at(&local_dir, before.local)?;
-
-    let sync_cache = read_lock(&SYNC_DB_CACHE);
-    let local_cache = read_lock(&LOCAL_DB_CACHE);
-    anyhow::ensure!(
-        sync_cache.last_modified == Some(before.sync)
-            && local_cache.last_modified == Some(before.local),
-        "Package caches were invalidated while classifying foreign packages; retry the operation"
-    );
-
-    sync_cache.validate_usage(RepoUsage::ALL)?;
-    let mut potential = Vec::with_capacity(local_cache.packages.len() / 10);
-    for package in local_cache.packages.values() {
-        if sync_cache
-            .get_validated(package.name.as_str(), RepoUsage::ALL)
-            .is_none()
-        {
-            potential.push(package.clone());
-        }
-    }
-
-    anyhow::ensure!(
-        before == AlpmCatalogEpoch::observe()?,
-        "Package catalogs changed while classifying foreign packages; retry the operation"
-    );
-    Ok(potential)
+    with_both_caches(
+        "classifying foreign packages",
+        RepoUsage::ALL,
+        |sync_cache, local_packages| {
+            let mut potential = Vec::with_capacity(local_packages.len() / 10);
+            for package in local_packages.values() {
+                if sync_cache
+                    .get_validated(package.name.as_str(), RepoUsage::ALL)
+                    .is_none()
+                {
+                    potential.push(package.clone());
+                }
+            }
+            Ok(potential)
+        },
+    )
 }
 
 /// Names of installed packages that at least one other installed package
@@ -2504,6 +2441,7 @@ fn compute_required_names<'a>(
         }
     }
 
+    let mut version_strings: AHashMap<&'a str, String> = AHashMap::new();
     let mut required: AHashSet<&'a str> = AHashSet::with_capacity(packages.len());
     for pkg in packages.values() {
         for raw in pkg.depends.iter().chain(&pkg.optdepends) {
@@ -2514,8 +2452,12 @@ fn compute_required_names<'a>(
                 .with_context(|| format!("Invalid dependency declared by {}", pkg.name))?;
             if let Some(installed) = packages.get(relation.name)
                 && installed.name != pkg.name
-                && (relation.operator.is_empty()
-                    || relation.accepts(Some(&installed.version.to_string())))
+                && (relation.operator.is_empty() || {
+                    let candidate = version_strings
+                        .entry(installed.name.as_str())
+                        .or_insert_with(|| installed.version.to_string());
+                    relation.accepts(Some(candidate.as_str()))
+                })
             {
                 required.insert(installed.name.as_str());
             }
@@ -2605,7 +2547,21 @@ mod tests {
         }
     }
 
-    fn batch2_write_sync(path: &Path, version: &str) {
+    struct TestCatalogGuard;
+
+    impl Drop for TestCatalogGuard {
+        fn drop(&mut self) {
+            paths::reset_test_overrides();
+            *write_lock(&SYNC_DB_CACHE) = DbCache::default();
+            *write_lock(&LOCAL_DB_CACHE) = LocalDbCache::default();
+            crate::package_managers::alpm_direct::clear_alpm_cache();
+            AFTER_LOCAL_PARSE.with(|hook| {
+                hook.borrow_mut().take();
+            });
+        }
+    }
+
+    fn write_minimal_sync_db(path: &Path, version: &str) {
         let content = format!("%NAME%\nwidget\n\n%VERSION%\n{version}\n\n");
         let mut archive = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -2625,7 +2581,7 @@ mod tests {
         fs::write(path, gzip.finish().unwrap()).unwrap();
     }
 
-    fn batch2_catalog_fixture(test_name: &str, repos: &str, run: impl FnOnce(&Path)) {
+    fn with_isolated_catalog_fixture(test_name: &str, repos: &str, run: impl FnOnce(&Path)) {
         if crate::core::testing::run_isolated_test(test_name)
             || crate::config::Settings::rerun_test_unprivileged(test_name)
         {
@@ -2654,18 +2610,7 @@ mod tests {
         .unwrap();
         let cache = temp.path().join("cache");
         let config_dir = temp.path().join("config");
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                *write_lock(&SYNC_DB_CACHE) = DbCache::default();
-                *write_lock(&LOCAL_DB_CACHE) = LocalDbCache::default();
-                AFTER_LOCAL_PARSE.with(|hook| {
-                    hook.borrow_mut().take();
-                });
-            }
-        }
-        let _restore = Restore;
+        let _restore = TestCatalogGuard;
         crate::core::paths::set_test_overrides(Some(root), Some(db.clone()));
         temp_env::with_vars(
             [
@@ -2680,12 +2625,12 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_empty_configuration_is_empty_repository_universe() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_empty_configuration_is_empty_repository_universe",
+    fn empty_configuration_is_empty_repository_universe() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::empty_configuration_is_empty_repository_universe",
             "",
             |db| {
-                batch2_write_sync(&db.join("sync/unconfigured.db"), "99-1");
+                write_minimal_sync_db(&db.join("sync/unconfigured.db"), "99-1");
                 assert!(check_updates_cached().unwrap().is_empty());
                 assert_eq!(
                     get_potential_aur_package_records()
@@ -2702,7 +2647,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn foreign_package_records_keep_identity_and_groups_across_cache_refresh() {
-        batch2_catalog_fixture(
+        with_isolated_catalog_fixture(
             "package_managers::pacman_db::db::tests::foreign_package_records_keep_identity_and_groups_across_cache_refresh",
             "",
             |db| {
@@ -2755,13 +2700,13 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_native_search_respects_usage() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_native_search_respects_usage",
+    fn native_search_respects_usage() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::native_search_respects_usage",
             "[hidden]\nUsage = Sync Upgrade\n[visible]\nUsage = Search\n",
             |db| {
-                batch2_write_sync(&db.join("sync/hidden.db"), "9-1");
-                batch2_write_sync(&db.join("sync/visible.db"), "2-1");
+                write_minimal_sync_db(&db.join("sync/hidden.db"), "9-1");
+                write_minimal_sync_db(&db.join("sync/visible.db"), "2-1");
                 let matches = crate::package_managers::alpm_direct::search_sync("widget").unwrap();
                 assert_eq!(
                     matches.len(),
@@ -2776,9 +2721,9 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_unreadable_local_desc_rejects_installed_and_counts() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_unreadable_local_desc_rejects_installed_and_counts",
+    fn unreadable_local_desc_rejects_installed_and_counts() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::unreadable_local_desc_rejects_installed_and_counts",
             "",
             |db| {
                 use std::os::unix::fs::PermissionsExt;
@@ -2801,13 +2746,13 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_updates_choose_lower_eligible_repository() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_updates_choose_lower_eligible_repository",
+    fn updates_choose_lower_eligible_repository() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::updates_choose_lower_eligible_repository",
             "[testing]\nUsage = Sync Search\n[stable]\n",
             |db| {
-                batch2_write_sync(&db.join("sync/testing.db"), "9-1");
-                batch2_write_sync(&db.join("sync/stable.db"), "2-1");
+                write_minimal_sync_db(&db.join("sync/testing.db"), "9-1");
+                write_minimal_sync_db(&db.join("sync/stable.db"), "2-1");
                 let updates = check_updates_cached().unwrap();
                 assert_eq!(updates.len(), 1);
                 assert_eq!(
@@ -2833,12 +2778,12 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_missing_required_repository_rejects_updates_and_foreign() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_missing_required_repository_rejects_updates_and_foreign",
+    fn missing_required_repository_rejects_updates_and_foreign() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::missing_required_repository_rejects_updates_and_foreign",
             "[core]\n[extra]\n",
             |db| {
-                batch2_write_sync(&db.join("sync/core.db"), "2-1");
+                write_minimal_sync_db(&db.join("sync/core.db"), "2-1");
                 let updates = check_updates_cached();
                 assert!(
                     updates.is_err(),
@@ -2849,7 +2794,7 @@ mod tests {
                     foreign.is_err(),
                     "incomplete foreign catalog succeeded: {foreign:?}"
                 );
-                batch2_write_sync(&db.join("sync/extra.db"), "3-1");
+                write_minimal_sync_db(&db.join("sync/extra.db"), "3-1");
                 assert_eq!(check_updates_cached().unwrap()[0].repo, "core");
                 assert!(get_potential_aur_package_records().unwrap().is_empty());
             },
@@ -2858,12 +2803,12 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_missing_ineligible_repository_allows_updates_but_not_foreign() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_missing_ineligible_repository_allows_updates_but_not_foreign",
+    fn missing_ineligible_repository_allows_updates_but_not_foreign() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::missing_ineligible_repository_allows_updates_but_not_foreign",
             "[testing]\nUsage = Search\n[stable]\n",
             |db| {
-                batch2_write_sync(&db.join("sync/stable.db"), "2-1");
+                write_minimal_sync_db(&db.join("sync/stable.db"), "2-1");
                 assert_eq!(check_updates_cached().unwrap()[0].repo, "stable");
                 let foreign = get_potential_aur_package_records();
                 assert!(
@@ -2876,9 +2821,9 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_absent_sync_directory_does_not_block_local_only_queries() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_absent_sync_directory_does_not_block_local_only_queries",
+    fn absent_sync_directory_does_not_block_local_only_queries() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::absent_sync_directory_does_not_block_local_only_queries",
             "[core]\n",
             |db| {
                 fs::remove_dir(db.join("sync")).unwrap();
@@ -2898,13 +2843,13 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_corrupt_high_priority_sync_entry_is_not_absence() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_corrupt_high_priority_sync_entry_is_not_absence",
+    fn corrupt_high_priority_sync_entry_is_not_absence() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::corrupt_high_priority_sync_entry_is_not_absence",
             "[first]\n[second]\n",
             |db| {
-                batch2_write_sync(&db.join("sync/first.db"), "not a version!!!");
-                batch2_write_sync(&db.join("sync/second.db"), "2-1");
+                write_minimal_sync_db(&db.join("sync/first.db"), "not a version!!!");
+                write_minimal_sync_db(&db.join("sync/second.db"), "2-1");
                 let result = check_updates_cached();
                 assert!(
                     result.is_err(),
@@ -2915,7 +2860,7 @@ mod tests {
     }
 
     #[test]
-    fn batch2_corrupt_local_entries_reject_complete_catalog() {
+    fn corrupt_local_entries_reject_complete_catalog() {
         for desc in [
             None,
             Some("%NAME%\nwidget\n\n%VERSION%\nnot a version!!!\n"),
@@ -2937,9 +2882,9 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_local_parse_rejects_observed_epoch_change() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_local_parse_rejects_observed_epoch_change",
+    fn local_parse_rejects_observed_epoch_change() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::local_parse_rejects_observed_epoch_change",
             "",
             |db| {
                 let desc = db.join("local/widget-1/desc");
@@ -2968,12 +2913,12 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn sync_cache_cannot_reuse_metadata_from_before_complete_stream_validation() {
-        batch2_catalog_fixture(
+        with_isolated_catalog_fixture(
             "package_managers::pacman_db::db::tests::sync_cache_cannot_reuse_metadata_from_before_complete_stream_validation",
             "[core]\n",
             |db| {
                 let source = db.join("sync/core.db");
-                batch2_write_sync(&source, "2-1");
+                write_minimal_sync_db(&source, "2-1");
                 let mut damaged = fs::read(&source).unwrap();
                 let checksum = damaged.len() - 8;
                 damaged[checksum] ^= 1;
@@ -3014,7 +2959,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn older_caches_cannot_skip_descriptor_cardinality_validation() {
-        batch2_catalog_fixture(
+        with_isolated_catalog_fixture(
             "package_managers::pacman_db::db::tests::older_caches_cannot_skip_descriptor_cardinality_validation",
             "[core]\n",
             |db| {
@@ -3075,7 +3020,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn installed_info_uses_source_metadata_instead_of_derived_cache() {
-        batch2_catalog_fixture(
+        with_isolated_catalog_fixture(
             "package_managers::pacman_db::db::tests::installed_info_uses_source_metadata_instead_of_derived_cache",
             "",
             |db| {
@@ -3114,7 +3059,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn cached_updates_preserve_installed_ignore_groups_across_disk_reuse() {
-        batch2_catalog_fixture(
+        with_isolated_catalog_fixture(
             "package_managers::pacman_db::db::tests::cached_updates_preserve_installed_ignore_groups_across_disk_reuse",
             "IgnoreGroup = pinned\n[core]\n",
             |db| {
@@ -3126,7 +3071,7 @@ mod tests {
                         ),
                     )
                     .unwrap();
-                    batch2_write_sync(&db.join("sync/core.db"), "2-1");
+                    write_minimal_sync_db(&db.join("sync/core.db"), "2-1");
                     invalidate_caches().unwrap();
                     assert_eq!(
                         check_updates_cached().unwrap().len(),
@@ -3148,7 +3093,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn cached_updates_do_not_reuse_group_unaware_local_cache() {
-        batch2_catalog_fixture(
+        with_isolated_catalog_fixture(
             "package_managers::pacman_db::db::tests::cached_updates_do_not_reuse_group_unaware_local_cache",
             "IgnoreGroup = pinned\n[core]\n",
             |db| {
@@ -3157,7 +3102,7 @@ mod tests {
                     "%NAME%\nwidget\n\n%VERSION%\n1-1\n\n%REASON%\n0\n\n%GROUPS%\npinned\n\n",
                 )
                 .unwrap();
-                batch2_write_sync(&db.join("sync/core.db"), "2-1");
+                write_minimal_sync_db(&db.join("sync/core.db"), "2-1");
                 let legacy = LocalDbCache {
                     packages: HashMap::from([(
                         "widget".to_owned(),
@@ -3187,9 +3132,9 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch3_cached_updates_reject_nul_before_native_comparison() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch3_cached_updates_reject_nul_before_native_comparison",
+    fn cached_updates_reject_nul_before_native_comparison() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::cached_updates_reject_nul_before_native_comparison",
             "[core]\n",
             |db| {
                 for (installed, available) in [("1\0-1", "0:2-1"), ("1-1", "0:2\0-1")] {
@@ -3198,7 +3143,7 @@ mod tests {
                         format!("%NAME%\nwidget\n\n%VERSION%\n{installed}\n\n%REASON%\n0\n"),
                     )
                     .unwrap();
-                    batch2_write_sync(&db.join("sync/core.db"), available);
+                    write_minimal_sync_db(&db.join("sync/core.db"), available);
                     invalidate_caches().unwrap();
                     let error =
                         check_updates_cached().expect_err("malformed versions must fail closed");
@@ -3213,9 +3158,9 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn batch2_cached_updates_preserve_optional_epoch_and_release_semantics() {
-        batch2_catalog_fixture(
-            "package_managers::pacman_db::db::tests::batch2_cached_updates_preserve_optional_epoch_and_release_semantics",
+    fn cached_updates_preserve_optional_epoch_and_release_semantics() {
+        with_isolated_catalog_fixture(
+            "package_managers::pacman_db::db::tests::cached_updates_preserve_optional_epoch_and_release_semantics",
             "[core]\n",
             |db| {
                 for (installed, available, expected_count) in [
@@ -3239,7 +3184,7 @@ mod tests {
                         format!("%NAME%\nwidget\n\n%VERSION%\n{installed}\n\n%REASON%\n0\n"),
                     )
                     .unwrap();
-                    batch2_write_sync(&db.join("sync/core.db"), available);
+                    write_minimal_sync_db(&db.join("sync/core.db"), available);
                     invalidate_caches().unwrap();
 
                     let result = check_updates_cached();
@@ -3878,7 +3823,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn sync_archive_identity_does_not_reuse_unvalidated_legacy_cache() {
-        batch2_catalog_fixture(
+        with_isolated_catalog_fixture(
             "package_managers::pacman_db::db::tests::sync_archive_identity_does_not_reuse_unvalidated_legacy_cache",
             "[core]\n",
             |db| {
@@ -3943,22 +3888,19 @@ mod tests {
         fs::create_dir_all(database.join("local"))?;
         fs::create_dir(database.join("sync"))?;
         fs::write(database.join("local/ALPM_DB_VERSION"), "9\n")?;
-        let compressed = [
-            66, 90, 104, 57, 49, 65, 89, 38, 83, 89, 55, 125, 43, 15, 0, 0, 177, 95, 128, 204, 144,
-            66, 3, 255, 3, 47, 103, 221, 16, 127, 173, 94, 114, 4, 8, 48, 0, 185, 33, 170, 102,
-            166, 147, 212, 211, 212, 0, 61, 65, 163, 65, 181, 27, 77, 70, 77, 27, 72, 208, 195, 67,
-            64, 0, 0, 104, 0, 0, 0, 1, 37, 33, 161, 26, 100, 104, 208, 3, 65, 160, 0, 13, 3, 77,
-            177, 85, 11, 1, 4, 45, 16, 33, 235, 80, 12, 172, 235, 200, 16, 192, 109, 20, 252, 130,
-            94, 87, 6, 64, 5, 164, 18, 83, 97, 250, 39, 89, 231, 112, 219, 93, 42, 153, 28, 99, 21,
-            158, 209, 187, 38, 73, 146, 91, 165, 67, 113, 196, 192, 107, 142, 231, 245, 150, 84,
-            44, 96, 228, 184, 213, 206, 93, 163, 114, 216, 210, 130, 23, 4, 52, 55, 95, 25, 220,
-            107, 228, 138, 19, 10, 78, 20, 84, 13, 78, 46, 176, 35, 57, 226, 50, 141, 147, 46, 43,
-            193, 38, 9, 143, 131, 5, 100, 255, 84, 204, 5, 108, 136, 93, 97, 223, 117, 160, 78,
-            235, 70, 55, 156, 126, 3, 188, 46, 91, 27, 80, 76, 31, 171, 5, 69, 231, 240, 36, 131,
-            248, 187, 146, 41, 194, 132, 129, 187, 233, 88, 120,
-        ];
+        let mut archive = tar::Builder::new(Vec::new());
+        let desc = b"%FILENAME%\nfixture-1-1-any.pkg.tar.zst\n\n%NAME%\nfixture\n\n%VERSION%\n1-1\n\n%CSIZE%\n12\n\n%ISIZE%\n34\n\n%DEPENDS%\nglibc>=2\n\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(desc.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive.append_data(&mut header, "fixture-1-1/desc", &desc[..])?;
+        let raw_tar = archive.into_inner()?;
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+        encoder.write_all(&raw_tar)?;
+        let compressed = encoder.finish()?;
         let source = database.join("sync/core.db");
-        fs::write(&source, compressed)?;
+        fs::write(&source, &compressed)?;
         let native = alpm::Alpm::new(root.to_str().unwrap(), database.to_str().unwrap())?;
         let repository = native.register_syncdb("core", alpm::SigLevel::NONE)?;
         assert_eq!(repository.pkg("fixture")?.version().to_string(), "1-1");
@@ -4393,10 +4335,6 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(names, ["custom", "core"]);
         });
-        println!(
-            "[omg-config-fixture] test=package_managers::pacman_db::db::tests::sync_database_order_follows_pacman_configuration uid={}",
-            nix::unistd::geteuid()
-        );
     }
 
     #[test]
@@ -4469,10 +4407,6 @@ mod tests {
             !collected_names.contains(&"not-a-db.txt"),
             "Should NOT include non-.db files"
         );
-        println!(
-            "[omg-config-fixture] test=package_managers::pacman_db::db::tests::test_collect_sync_db_paths_excludes_sig_files uid={}",
-            nix::unistd::geteuid()
-        );
     }
 
     #[test]
@@ -4517,10 +4451,6 @@ mod tests {
         let denied =
             std::fs::read_dir(temp_dir.path()).expect_err("fixture must enforce permission denial");
         assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
-        println!(
-            "[omg-permission-fixture] test=package_managers::pacman_db::db::tests::test_collect_sync_db_paths_unreadable_dir_errors uid={} errno=PermissionDenied",
-            nix::unistd::geteuid()
-        );
         let result = temp_env::with_var("OMG_PACMAN_CONF", Some(config.as_os_str()), || {
             collect_sync_db_paths(temp_dir.path())
         });
@@ -5154,13 +5084,7 @@ mod tests {
         };
         let database = soname_fixture_catalog(&db);
         let top_level = std::fs::read(&conf).unwrap();
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-            }
-        }
-        let _restore = Restore;
+        let _restore = TestCatalogGuard;
         crate::core::paths::set_test_overrides(Some(root), Some(db.clone()));
         temp_env::with_vars(
             [
@@ -5203,10 +5127,6 @@ mod tests {
                     );
                 }
                 assert_eq!(before.local, after.local, "local catalog did not change");
-                println!(
-                    "[config-epoch-fixture] included={included} uid={} before={before:?} after={after:?}",
-                    nix::unistd::geteuid()
-                );
                 assert_ne!(
                     before, after,
                     "repository-order configuration change must invalidate catalog state"
@@ -5288,10 +5208,6 @@ mod tests {
         let denied =
             std::fs::read_dir(temp_dir.path()).expect_err("fixture must enforce permission denial");
         assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
-        println!(
-            "[omg-permission-fixture] test=package_managers::pacman_db::db::tests::sync_identity_unreadable_directory_errors uid={} errno=PermissionDenied",
-            nix::unistd::geteuid()
-        );
         let result = SyncDbEpoch::from_sync_dir(temp_dir.path());
         std::fs::set_permissions(temp_dir.path(), original).expect("restore fixture permissions");
         let error = result.expect_err("unreadable sync dir must fail closed");
@@ -5464,7 +5380,6 @@ mod tests {
                 .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied)),
             "production health read must preserve PermissionDenied: {error:#}"
         );
-        println!("[omg-alpm-permission] cause={error:#}");
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
@@ -5803,7 +5718,7 @@ mod tests {
         );
 
         let packages = parse_local_db(temp.path()).unwrap();
-        let missing = unsatisfied_dependencies(&packages);
+        let missing = validate_and_find_unsatisfied_dependencies(&packages).unwrap();
 
         assert_eq!(
             missing,
@@ -5927,12 +5842,6 @@ mod tests {
         ) {
             return;
         }
-        println!(
-            "[omg-count-fixture-identity] uid={} euid={} groups={:?}",
-            nix::unistd::getuid().as_raw(),
-            nix::unistd::geteuid().as_raw(),
-            nix::unistd::getgroups().expect("read fixture supplementary groups")
-        );
         if crate::core::testing::run_isolated_test(
             "package_managers::pacman_db::db::tests::fast_path_and_libalpm_counts_agree_on_fixture_local_db",
         ) {
@@ -5980,14 +5889,7 @@ mod tests {
 
         crate::package_managers::alpm_direct::clear_alpm_cache();
         crate::core::paths::set_test_overrides(Some(root), Some(db_dir.clone()));
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-            }
-        }
-        let _restore = Restore;
+        let _restore = TestCatalogGuard;
 
         let expected = (7, 3, 1);
         temp_env::with_vars(
@@ -6064,12 +5966,6 @@ mod tests {
         if crate::config::Settings::rerun_test_unprivileged(test_name) {
             return;
         }
-        println!(
-            "[omg-count-fixture-identity] uid={} euid={} groups={:?}",
-            nix::unistd::getuid().as_raw(),
-            nix::unistd::geteuid().as_raw(),
-            nix::unistd::getgroups().expect("read fixture supplementary groups")
-        );
         if crate::core::testing::run_isolated_test(test_name) {
             return;
         }
@@ -6109,14 +6005,7 @@ mod tests {
         let database_before = soname_fixture_catalog(&db_dir);
         let configuration_before = soname_fixture_catalog(&conf);
 
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-            }
-        }
-        let _restore = Restore;
+        let _restore = TestCatalogGuard;
         crate::package_managers::alpm_direct::clear_alpm_cache();
         crate::core::paths::set_test_overrides(Some(root), Some(db_dir.clone()));
         temp_env::with_vars(
@@ -6167,10 +6056,6 @@ mod tests {
                     "fast count reads must preserve the private database"
                 );
                 assert_eq!(soname_fixture_catalog(&conf), configuration_before);
-                println!(
-                    "[omg-soname-fixture] test={test_name} uid={} test_mode=false native={native:?} fast={fast:?} expected=(3, 1, 1)",
-                    nix::unistd::geteuid()
-                );
                 assert_eq!(
                     fast,
                     (3, 1, 1),
@@ -6540,14 +6425,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn has_local_package_checks_installed_names() {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                paths::reset_test_overrides();
-                let _ = invalidate_caches();
-            }
-        }
-
         let dir = tempfile::tempdir().expect("tempdir");
         let local = dir.path().join("local");
         fs::create_dir_all(local.join("widget-1.0-1")).unwrap();
@@ -6558,7 +6435,7 @@ mod tests {
         )
         .unwrap();
 
-        let _restore = Restore;
+        let _restore = TestCatalogGuard;
         paths::set_test_overrides(
             Some(dir.path().to_path_buf()),
             Some(dir.path().to_path_buf()),
@@ -6566,5 +6443,232 @@ mod tests {
         invalidate_caches().expect("invalidate caches");
         assert!(has_local_package("widget").expect("present package"));
         assert!(!has_local_package("absent").expect("absent package"));
+    }
+
+    fn write_native_health_package(
+        database: &Path,
+        name: &str,
+        version: &str,
+        extra: &str,
+        files: &str,
+    ) {
+        let directory = database.join("local").join(format!("{name}-{version}"));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("desc"),
+            format!("%NAME%\n{name}\n\n%VERSION%\n{version}\n\n%REASON%\n0\n\n{extra}"),
+        )
+        .unwrap();
+        fs::write(directory.join("files"), format!("%FILES%\n{files}\n\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_health_accepts_shared_directories_without_writes_or_repository_access() {
+        let owner = tempfile::tempdir().unwrap();
+        let database = owner.path();
+        let local = database.join("local");
+        write_native_health_package(
+            database,
+            "app",
+            "1.0-1",
+            "%DEPENDS%\nvirtual>=2\n\n",
+            "usr/\nusr/bin/app",
+        );
+        write_native_health_package(
+            database,
+            "provider",
+            "1.0-1",
+            "%PROVIDES%\nvirtual=2\n\n",
+            "usr/\nusr/lib/provider",
+        );
+        fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+        let before = LocalHealthSnapshot::capture(&local).unwrap();
+        let report = check_native_local_db_health(&local).await.unwrap();
+        assert_eq!(report.packages, 2);
+        assert!(report.missing.is_empty());
+        report.native.unwrap();
+        before.revalidate(&local).unwrap();
+        assert!(!database.join("db.lck").exists());
+        assert!(!database.join("sync").exists());
+    }
+
+    #[tokio::test]
+    async fn native_health_accepts_an_explicit_zero_epoch_in_the_local_database() {
+        let owner = tempfile::tempdir().unwrap();
+        let local = owner.path().join("local");
+        write_native_health_package(owner.path(), "app", "0:1.0-1", "", "usr/bin/app");
+        fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+        let mut before = LocalHealthSnapshot::capture(&local).unwrap();
+        let report = check_native_local_db_health(&local).await.unwrap();
+        assert_eq!(report.packages, 1);
+        report.native.unwrap();
+        before.revalidate(&local).unwrap();
+        before.packages.get_mut("app").unwrap().version =
+            require_package_version("1:1.0-1").unwrap();
+        let mismatch = inspect_native_local_database(&local, &before).unwrap_err();
+        assert_eq!(
+            mismatch.to_string(),
+            "Native local database version differs for app"
+        );
+        assert!(!owner.path().join("db.lck").exists());
+    }
+
+    #[tokio::test]
+    async fn native_health_refuses_missing_dependencies_conflicts_and_shared_files() {
+        for (extra, files, expected) in [
+            (
+                "%DEPENDS%\nabsent>=2\n\n",
+                "usr/bin/app",
+                "requires absent>=2",
+            ),
+            (
+                "%CONFLICTS%\nother\n\n",
+                "usr/bin/app",
+                "Installed package conflict",
+            ),
+            ("", "usr/bin/shared", "Duplicate installed file ownership"),
+        ] {
+            let owner = tempfile::tempdir().unwrap();
+            let local = owner.path().join("local");
+            write_native_health_package(owner.path(), "app", "1.0-1", extra, files);
+            write_native_health_package(owner.path(), "other", "1.0-1", "", "usr/bin/shared");
+            fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+            let before = LocalHealthSnapshot::capture(&local).unwrap();
+            let report = check_native_local_db_health(&local).await.unwrap();
+            let error = report.native.expect_err("unhealthy native database");
+            assert!(
+                error.to_string().contains(expected),
+                "{expected}: {error:#}"
+            );
+            before.revalidate(&local).unwrap();
+            assert!(!owner.path().join("db.lck").exists());
+        }
+    }
+
+    #[test]
+    fn local_dir_matches_package_name_rejects_prefix_collisions_and_malformed_segments() {
+        use std::ffi::OsStr;
+
+        assert!(local_dir_matches_package_name(
+            OsStr::new("python-3.12.7-1"),
+            "python"
+        ));
+        assert!(local_dir_matches_package_name(
+            OsStr::new("widget-1"),
+            "widget"
+        ));
+        assert!(local_dir_matches_package_name(
+            OsStr::new("widget-1-1"),
+            "widget"
+        ));
+
+        for non_match in [
+            "python-pip-24.2-1",
+            "python-foo-bar-1.0-1",
+            "python3-3.12.7-1",
+            "python-",
+            "python--1",
+            "python-1-",
+            "other-1.0-1",
+        ] {
+            assert!(
+                !local_dir_matches_package_name(OsStr::new(non_match), "python"),
+                "unexpected match for {non_match:?}"
+            );
+        }
+        assert!(!local_dir_matches_package_name(
+            OsStr::from_bytes(b"python-\xff-1"),
+            "python"
+        ));
+    }
+
+    #[test]
+    fn find_local_package_ignores_prefix_colliding_symlinks_and_corrupt_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join("local");
+        let python_dir = local.join("python-3.12.7-1");
+        fs::create_dir_all(&python_dir)?;
+        let python_desc = "%NAME%\npython\n\n%VERSION%\n3.12.7-1\n\n%REASON%\n0\n";
+        fs::write(python_dir.join("desc"), python_desc)?;
+        let broken_subpkg = local.join("python-broken-1.0-1");
+        fs::create_dir_all(&broken_subpkg)?;
+        fs::write(broken_subpkg.join("desc"), "%NAME%\n\n%VERSION%\nbad\n")?;
+        std::os::unix::fs::symlink(&python_dir, local.join("python-pip-24.2-1"))?;
+
+        let found = find_local_package(&local, "python")?.expect("python must be found");
+        assert_eq!(found.name, "python");
+        assert_eq!(found.version.to_string(), "3.12.7-1");
+        Ok(())
+    }
+
+    #[test]
+    fn is_desc_section_header_aligns_validator_and_manual_parsers() -> Result<()> {
+        for header in ["%NAME%", "%SHA256SUM%", "%CUSTOM_TAG%"] {
+            assert!(is_desc_section_header(header), "expected header: {header}");
+        }
+        for non_header in ["%", "%%", "%100%", "%lower%", "%A B%", "NAME"] {
+            assert!(
+                !is_desc_section_header(non_header),
+                "expected value, not header: {non_header}"
+            );
+        }
+
+        let sync_desc =
+            "%NAME%\npct-tool\n\n%VERSION%\n1.0-1\n\n%DESC%\n%100%\n\n%DEPENDS%\n%\n%\n%%\n";
+        let sync_pkg = parse_desc_manual(sync_desc, "core")?;
+        assert_eq!(sync_pkg.desc, "%100%");
+        assert_eq!(sync_pkg.depends, ["%", "%", "%%"]);
+
+        let local_desc = "%NAME%\npct-tool\n\n%VERSION%\n1.0-1\n\n%DESC%\n%100%\n\n%REASON%\n0\n\n%DEPENDS%\n%\n%\n";
+        let local_pkg = parse_local_desc_manual(local_desc)?;
+        assert_eq!(local_pkg.desc, "%100%");
+        assert_eq!(local_pkg.depends, ["%", "%"]);
+        Ok(())
+    }
+
+    #[test]
+    fn local_db_epoch_parallel_scan_is_deterministic_and_sensitive_to_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for idx in 0..35 {
+            let pkg_dir = dir.path().join(format!("pkg{idx}-1.0-1"));
+            fs::create_dir(&pkg_dir)?;
+            let desc = format!("%NAME%\npkg{idx}\n\n%VERSION%\n1.0-1\n");
+            fs::write(pkg_dir.join("desc"), desc)?;
+        }
+        let first = LocalDbEpoch::from_local_dir(dir.path())?;
+        let second = LocalDbEpoch::from_local_dir(dir.path())?;
+        assert_eq!(first, second);
+
+        let updated = "%NAME%\npkg17\n\n%VERSION%\n2.0-1\n\n%DESC%\nupdated\n";
+        fs::write(dir.path().join("pkg17-1.0-1/desc"), updated)?;
+        let after = LocalDbEpoch::from_local_dir(dir.path())?;
+        assert_ne!(first, after);
+        Ok(())
+    }
+
+    #[test]
+    fn observe_local_package_fingerprint_errors_when_directory_is_missing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("gone-1.0-1");
+        let error = observe_local_package_fingerprint(&missing)
+            .expect_err("missing package directory must fail");
+        assert!(error.to_string().contains("Package directory disappeared:"));
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_identity_bytes_detects_content_size_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("desc");
+        fs::write(&file, b"short")?;
+        let before = metadata_identity_bytes(&fs::symlink_metadata(&file)?);
+        assert_eq!(
+            before,
+            metadata_identity_bytes(&fs::symlink_metadata(&file)?)
+        );
+        fs::write(&file, b"longer content")?;
+        let after = metadata_identity_bytes(&fs::symlink_metadata(&file)?);
+        assert_ne!(before, after);
+        Ok(())
     }
 }

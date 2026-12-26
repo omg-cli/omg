@@ -319,41 +319,7 @@ pub(super) fn dependencies_from_status(
     content: &str,
     package_name: &str,
 ) -> (Vec<String>, Vec<String>) {
-    let mut dependencies = Vec::new();
-    let mut reverse_deps = Vec::new();
-    let (target_base, target_arch) = package_name
-        .split_once(':')
-        .map_or((package_name, None), |(name, arch)| (name, Some(arch)));
-
-    for paragraph in status_paragraphs(content) {
-        if !status_paragraph_is_installed(paragraph) {
-            continue;
-        }
-
-        let Some(current_pkg) = control_field(paragraph, "Package").filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let current_arch = control_field(paragraph, "Architecture").unwrap_or("");
-        if selector_matches_package(current_pkg, current_arch, package_name) {
-            dependencies = status_dependency_names(paragraph, &["Depends", "Pre-Depends"]);
-        } else {
-            let current_dep_selectors =
-                status_dependency_selectors(paragraph, &["Depends", "Pre-Depends"]);
-            if reverse_dep_matches_target(
-                &current_dep_selectors,
-                current_arch,
-                target_base,
-                target_arch,
-            ) {
-                reverse_deps.push(super::DpkgPackageEntry::selector(
-                    current_pkg.to_owned(),
-                    current_arch,
-                ));
-            }
-        }
-    }
-
+    let (_, dependencies, reverse_deps) = scan_dependencies_from_status(content, package_name);
     (dependencies, reverse_deps)
 }
 
@@ -414,10 +380,10 @@ fn append_dependency_selectors(value: &str, out: &mut Vec<String>, delimiters: &
     }
 }
 
-fn lookup_dependencies_from_status(
+fn scan_dependencies_from_status(
     content: &str,
     package_name: &str,
-) -> Option<(Vec<String>, Vec<String>)> {
+) -> (bool, Vec<String>, Vec<String>) {
     let mut found_target = false;
     let mut dependencies = Vec::new();
     let mut seen_deps = AHashSet::new();
@@ -463,6 +429,15 @@ fn lookup_dependencies_from_status(
         }
     }
 
+    (found_target, dependencies, reverse_deps)
+}
+
+pub(super) fn lookup_dependencies_from_status(
+    content: &str,
+    package_name: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let (found_target, dependencies, reverse_deps) =
+        scan_dependencies_from_status(content, package_name);
     found_target.then_some((dependencies, reverse_deps))
 }
 
@@ -585,6 +560,20 @@ pub(super) fn auto_installed_names_from_extended_states(content: &str) -> AHashS
     auto_installed
 }
 
+pub(super) fn is_auto_installed_in_set(
+    auto_installed: &AHashSet<String>,
+    package_name: &str,
+) -> bool {
+    if let Some((name, arch)) = package_name.split_once(':') {
+        auto_installed.contains(package_name)
+            || auto_installed.contains(name)
+            || (arch == "all" && auto_installed.contains(&format!("{name}:{}", debian_arch())))
+    } else {
+        auto_installed.contains(&format!("{package_name}:{}", debian_arch()))
+            || auto_installed.contains(package_name)
+    }
+}
+
 /// Check if package is auto-installed (dependency) from `/var/lib/apt/extended_states`
 /// Returns `true` if auto-installed, `false` if explicitly installed
 pub fn is_package_auto_installed(package_name: &str) -> Result<bool> {
@@ -593,12 +582,7 @@ pub fn is_package_auto_installed(package_name: &str) -> Result<bool> {
     }
 
     let auto_installed = read_auto_installed_names(Path::new("/var/lib/apt/extended_states"))?;
-    let qualified = if package_name.contains(':') {
-        package_name.to_owned()
-    } else {
-        format!("{package_name}:{}", debian_arch())
-    };
-    Ok(auto_installed.contains(&qualified) || auto_installed.contains(package_name))
+    Ok(is_auto_installed_in_set(&auto_installed, package_name))
 }
 
 /// List orphaned packages on Debian/Ubuntu systems

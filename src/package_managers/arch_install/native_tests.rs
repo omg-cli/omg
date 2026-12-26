@@ -395,7 +395,11 @@ fn native_installation_preserves_mixed_intents() -> Result<()> {
             root.to_str().context("fixture root")?,
             db.to_str().context("fixture database")?,
         )?;
-        crate::package_managers::alpm_ops::register_configured_syncdbs(&alpm, &configuration)?;
+        crate::package_managers::alpm_ops::register_configured_syncdbs_with(
+            &alpm,
+            &configuration,
+            &crate::core::security::SecurityPolicy::load_current()?,
+        )?;
         for attempt in 0..2 {
             let audit_before = fs::read_to_string(audit_path)?.lines().count();
             crate::package_managers::execute_transaction(
@@ -488,7 +492,11 @@ fn native_installation_preserves_mixed_intents() -> Result<()> {
         root.to_str().context("conflict fixture root")?,
         db.to_str().context("conflict fixture database")?,
     )?;
-    crate::package_managers::alpm_ops::register_configured_syncdbs(&alpm, &configuration)?;
+    crate::package_managers::alpm_ops::register_configured_syncdbs_with(
+        &alpm,
+        &configuration,
+        &crate::core::security::SecurityPolicy::load_current()?,
+    )?;
     let error = crate::package_managers::execute_transaction(
         vec![conflicting.handoff()],
         crate::package_managers::TransactionKind::Install,

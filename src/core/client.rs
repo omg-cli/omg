@@ -50,7 +50,7 @@ pub fn wait_for_daemon_ready(
     attempts: u32,
     interval: Duration,
 ) -> bool {
-    if attempts == 0 {
+    if attempts == 0 || DaemonClient::daemon_disabled() {
         return false;
     }
     let total_budget = interval.saturating_mul(attempts).max(interval);
@@ -1122,6 +1122,25 @@ mod tests {
             2,
             std::time::Duration::ZERO
         ));
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn wait_for_daemon_ready_short_circuits_when_daemon_disabled() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sock = dir.path().join("disabled.sock");
+        temp_env::with_var("OMG_DISABLE_DAEMON", Some("1"), || {
+            let start = std::time::Instant::now();
+            assert!(!super::wait_for_daemon_ready(
+                &sock,
+                5,
+                std::time::Duration::from_secs(10),
+            ));
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "wait_for_daemon_ready must not sleep when daemon is disabled"
+            );
+        });
     }
 
     #[tokio::test]

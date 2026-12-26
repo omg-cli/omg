@@ -2,8 +2,6 @@
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -23,7 +21,7 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ChildObservation {
+pub(super) enum ChildObservation {
     Pending,
     Exited,
     Interrupted,
@@ -39,7 +37,7 @@ fn classify_child_wait<T>(result: &rustix::io::Result<Option<T>>) -> Result<Chil
     }
 }
 
-fn observe_child_exit(process: u32) -> Result<ChildObservation> {
+pub(super) fn observe_child_exit(process: u32) -> Result<ChildObservation> {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
@@ -57,6 +55,14 @@ fn observe_child_exit(process: u32) -> Result<ChildObservation> {
     }
 }
 
+#[cfg(unix)]
+pub(super) fn kill_process_group(pid: i32) -> nix::Result<()> {
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+}
+
 fn read_bounded(
     reader: &mut dyn std::io::Read,
     limit: usize,
@@ -66,6 +72,7 @@ fn read_bounded(
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 16384];
+    let mut draining_after_completion = false;
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -78,8 +85,18 @@ fn read_bounded(
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if completed.load(Ordering::Acquire) || Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     break;
+                }
+                if completed.load(Ordering::Acquire) {
+                    if draining_after_completion {
+                        break;
+                    }
+                    // Perform one final non-blocking drain pass after observing
+                    // `completed` so bytes written before child exit are never
+                    // truncated on a raced `WouldBlock`.
+                    draining_after_completion = true;
+                    continue;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -151,10 +168,7 @@ fn run_owned(
         fn stop_group(&self) {
             #[cfg(unix)]
             if let Ok(pid) = i32::try_from(self.child.id()) {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                let _ = kill_process_group(pid);
             }
         }
         fn stop(&mut self) {
@@ -264,62 +278,16 @@ fn run_owned(
 }
 
 pub(crate) fn tree(root: &Path) -> Result<String> {
-    let canonical = root.canonicalize()?;
-    let mut pending = vec![root.to_path_buf()];
-    let mut rows = BTreeMap::new();
-    let mut total = 0u64;
-    let mut entries = 0usize;
-    while let Some(directory) = pending.pop() {
-        ensure!(
-            fs::symlink_metadata(&directory)?.is_dir(),
-            "Registry source is not a real directory"
-        );
-        for child in fs::read_dir(&directory)? {
-            let path = child?.path();
-            entries += 1;
-            ensure!(
-                entries <= 200_000 && pending.len() <= 200_000,
-                "Registry source exceeds its entry bound"
-            );
-            let relative = path.strip_prefix(root)?.to_path_buf();
-            let metadata = fs::symlink_metadata(&path)?;
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt as _;
-                metadata.permissions().mode() & 0o7777
-            };
-            #[cfg(not(unix))]
-            let mode = 0;
-            if metadata.is_dir() {
-                rows.insert(relative, ("dir", mode, String::new()));
-                pending.push(path);
-            } else if metadata.is_symlink() {
-                ensure!(
-                    path.canonicalize()?.starts_with(&canonical),
-                    "Registry source link escapes its owned tree"
-                );
-                rows.insert(
-                    relative,
-                    (
-                        "link",
-                        mode,
-                        fs::read_link(path)?
-                            .to_str()
-                            .context("Registry link is not UTF-8")?
-                            .to_owned(),
-                    ),
-                );
-            } else {
-                let remaining = (2 * 1024 * 1024 * 1024_u64).saturating_sub(total);
-                let limit = remaining.min(1024 * 1024 * 1024);
-                let (digest, count) =
-                    super::security::file_digest_checked(&path, limit, Some(&metadata))?;
-                total += count;
-                rows.insert(relative, ("file", mode, digest));
-            }
-        }
-    }
-    Ok(hash(&serde_json::to_vec(&rows)?))
+    super::security::digest_tree_with_options(
+        root,
+        &super::security::TreeDigestOptions {
+            max_bytes: 2 * 1024 * 1024 * 1024,
+            max_file_bytes: 1024 * 1024 * 1024,
+            max_entries: 200_000,
+            skip_top_level: &[],
+            normalize_npm_receipt: false,
+        },
+    )
 }
 
 pub(crate) fn context(
@@ -421,21 +389,58 @@ fn worker_panic(_: Box<dyn std::any::Any + Send>) -> anyhow::Error {
     anyhow::anyhow!("Owned worker panicked")
 }
 
+fn resolve_bridge_runtime(
+    init: &std::result::Result<tokio::runtime::Runtime, String>,
+) -> Result<&tokio::runtime::Runtime> {
+    match init {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => anyhow::bail!("Failed to initialize shared async bridge runtime: {error}"),
+    }
+}
+
+fn shared_bridge_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    resolve_bridge_runtime(RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }))
+}
+
+fn block_on_catching_panic<T>(
+    handle: &tokio::runtime::Handle,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.block_on(future)))
+        .map_err(worker_panic)
+        .context("Registry metadata worker failed")?
+}
+
 pub(crate) fn scoped_future<T: Send>(
     future: impl std::future::Future<Output = Result<T>> + Send,
 ) -> Result<T> {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(future)
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| block_on_catching_panic(&handle, future))
+        }
+        Ok(_) => {
+            let runtime = shared_bridge_runtime()?;
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| block_on_catching_panic(runtime.handle(), future))
+                    .join()
+                    .map_err(worker_panic)
+                    .context("Registry metadata worker failed")?
             })
-            .join()
-            .map_err(worker_panic)
-            .context("Registry metadata worker failed")?
-    })
+        }
+        Err(_) => {
+            let runtime = shared_bridge_runtime()?;
+            block_on_catching_panic(runtime.handle(), future)
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -449,6 +454,8 @@ pub(super) mod tests {
         AssessmentUse, PackageAssessment, PackageCoverage, VulnerabilityError,
     };
     use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::PathBuf;
 
@@ -1598,6 +1605,85 @@ esac
             tick_before_exit.load(Ordering::Acquire),
             "sibling Tokio task must make progress while subprocess runs"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_bounded_drains_buffered_bytes_after_completed_would_block() -> Result<()> {
+        struct RacedReader<'a> {
+            step: usize,
+            completed: &'a AtomicBool,
+            payload: &'static [u8],
+        }
+        impl std::io::Read for RacedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let current = self.step;
+                self.step += 1;
+                match current {
+                    0 => {
+                        self.completed.store(true, Ordering::Release);
+                        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                    }
+                    1 => {
+                        let count = self.payload.len().min(buf.len());
+                        buf[..count].copy_from_slice(&self.payload[..count]);
+                        Ok(count)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        let exceeded = AtomicBool::new(false);
+        let completed = AtomicBool::new(false);
+        let mut reader = RacedReader {
+            step: 0,
+            completed: &completed,
+            payload: b"trailing output",
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bytes = read_bounded(&mut reader, 1024, &exceeded, &completed, deadline)?;
+        assert_eq!(bytes, b"trailing output");
+        assert!(!exceeded.load(Ordering::Acquire));
+
+        struct StalledReader;
+        impl std::io::Read for StalledReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
+        }
+        let mut stalled = StalledReader;
+        let bytes = read_bounded(&mut stalled, 1024, &exceeded, &completed, deadline)?;
+        assert!(bytes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_bridge_runtime_reports_init_error() {
+        let error = resolve_bridge_runtime(&Err("init failed".to_owned()))
+            .expect_err("runtime init failure must propagate");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to initialize shared async bridge runtime: init failed")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_future_reuses_multi_thread_runtime_without_spawning() -> Result<()> {
+        let mut value = 41u32;
+        let result = scoped_future(async {
+            value += 1;
+            Ok(value)
+        })?;
+        assert_eq!(result, 42);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scoped_future_succeeds_from_current_thread_runtime() -> Result<()> {
+        let result = scoped_future(async { Ok(99u32) })?;
+        assert_eq!(result, 99);
         Ok(())
     }
 }

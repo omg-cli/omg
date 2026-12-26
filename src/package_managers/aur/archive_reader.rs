@@ -84,6 +84,53 @@ impl<R: BufRead> Read for ZstdFrames<R> {
     }
 }
 
+const XZ_MAGIC: &[u8; 6] = &[0xfd, b'7', b'z', b'X', b'Z', 0x00];
+
+fn decode_xz_to_tempfile<R: BufRead>(buffered: R, limit: u64) -> Result<File> {
+    let temporary = tempfile::tempfile()?;
+    let mut output = BudgetedWriter::new(std::io::BufWriter::new(temporary), limit);
+    decode_xz_to(buffered, &mut output).context("Invalid, corrupt or oversized xz AUR archive")?;
+    let mut output = output.into_inner().into_inner()?;
+    output.rewind()?;
+    Ok(output)
+}
+
+/// Decoded archive source that can be read in multiple passes without
+/// re-decompressing `.xz` payloads into `/tmp`.
+pub(super) enum RewindableArchive {
+    Materialized(File),
+    Streaming { file: File, limit: u64 },
+}
+
+impl RewindableArchive {
+    pub(super) fn open(mut file: File, limit: u64) -> Result<Self> {
+        let mut magic = [0_u8; 6];
+        let length = file.read(&mut magic)?;
+        file.rewind()?;
+        if magic[..length].starts_with(XZ_MAGIC) {
+            let buffered = BufReader::with_capacity(IO_BUFFER_BYTES, file);
+            Ok(Self::Materialized(decode_xz_to_tempfile(buffered, limit)?))
+        } else {
+            Ok(Self::Streaming { file, limit })
+        }
+    }
+
+    pub(super) fn reader(&mut self) -> Result<Box<dyn Read>> {
+        match self {
+            Self::Materialized(file) => {
+                let mut cloned = file.try_clone()?;
+                cloned.rewind()?;
+                Ok(Box::new(cloned))
+            }
+            Self::Streaming { file, limit } => {
+                let mut cloned = file.try_clone()?;
+                cloned.rewind()?;
+                decode(cloned, *limit)
+            }
+        }
+    }
+}
+
 pub(super) fn decode(mut file: File, limit: u64) -> Result<Box<dyn Read>> {
     let mut magic = [0_u8; 6];
     let length = file.read(&mut magic)?;
@@ -95,14 +142,8 @@ pub(super) fn decode(mut file: File, limit: u64) -> Result<Box<dyn Read>> {
             ZstdFrames::new(buffered)?,
             limit,
         )))
-    } else if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
-        let temporary = tempfile::tempfile()?;
-        let mut output = BudgetedWriter::new(std::io::BufWriter::new(temporary), limit);
-        decode_xz_to(buffered, &mut output)
-            .context("Invalid, corrupt or oversized xz AUR archive")?;
-        let mut output = output.into_inner().into_inner()?;
-        output.rewind()?;
-        Ok(Box::new(output))
+    } else if magic.starts_with(XZ_MAGIC) {
+        Ok(Box::new(decode_xz_to_tempfile(buffered, limit)?))
     } else if magic.starts_with(&[0x1f, 0x8b]) {
         Ok(Box::new(BudgetedReader::new(
             flate2::bufread::MultiGzDecoder::new(buffered),
@@ -288,5 +329,34 @@ mod tests {
         let mut output = Vec::new();
         reader.read_to_end(&mut output).expect("read bzip2");
         assert_eq!(output, b"bzip2 payload");
+    }
+
+    #[test]
+    fn rewindable_archive_replays_materialized_xz_and_streaming_sources() -> Result<()> {
+        let payload = b"rewindable archive payload";
+
+        let mut xz_bytes = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(payload), &mut xz_bytes)?;
+        let xz_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(xz_file.path(), &xz_bytes)?;
+        let mut xz_archive = RewindableArchive::open(xz_file.reopen()?, 1024)?;
+        assert!(matches!(xz_archive, RewindableArchive::Materialized(_)));
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            xz_archive.reader()?.read_to_end(&mut out)?;
+            assert_eq!(out, payload);
+        }
+
+        let zst_bytes = zstd::stream::encode_all(payload.as_slice(), 1)?;
+        let zst_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(zst_file.path(), &zst_bytes)?;
+        let mut zst_archive = RewindableArchive::open(zst_file.reopen()?, 1024)?;
+        assert!(matches!(zst_archive, RewindableArchive::Streaming { .. }));
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            zst_archive.reader()?.read_to_end(&mut out)?;
+            assert_eq!(out, payload);
+        }
+        Ok(())
     }
 }

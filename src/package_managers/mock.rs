@@ -4,9 +4,7 @@
 //! Persists state to a JSON file in `OMG_DATA_DIR` to allow stateful tests across CLI runs.
 
 use std::collections::HashMap;
-use std::fs;
 use std::future::Future;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -277,38 +275,11 @@ impl MockPackageManager {
     }
 
     fn read_state_file(path: &Path) -> Result<Option<String>> {
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
-        let file = match options.open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to read mock state at {}", path.display()));
-            }
+        let Some(bytes) = super::read_regular_file_bounded_sync(path, MAX_MOCK_STATE_BYTES)
+            .map_err(|error| anyhow!("failed to read mock state at {}: {error}", path.display()))?
+        else {
+            return Ok(None);
         };
-        let meta = file
-            .metadata()
-            .with_context(|| format!("failed to read mock state at {}", path.display()))?;
-        anyhow::ensure!(
-            meta.is_file(),
-            "failed to read mock state at {}: not a regular file",
-            path.display()
-        );
-        let mut bytes = Vec::new();
-        file.take(MAX_MOCK_STATE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("failed to read mock state at {}", path.display()))?;
-        anyhow::ensure!(
-            bytes.len() <= MAX_MOCK_STATE_BYTES,
-            "failed to read mock state at {}: exceeds {MAX_MOCK_STATE_BYTES} byte limit",
-            path.display()
-        );
         let data = String::from_utf8(bytes)
             .with_context(|| format!("failed to read mock state at {}", path.display()))?;
         Ok(Some(data))
@@ -537,6 +508,8 @@ impl PackageManager for MockPackageManager {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use tempfile::tempdir;
 

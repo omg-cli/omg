@@ -399,10 +399,15 @@ async fn mirror_git_repository_with(
 
     // Clone into a same-filesystem staging path so an interrupted clone never
     // leaves a half-populated mirror that makepkg would accept as a cache.
-    let staging = tempfile::Builder::new()
-        .prefix(".vcs-")
-        .tempdir_in(parent)
-        .with_context(|| format!("Failed to stage a mirror in {}", parent.display()))?;
+    let parent_dir = parent.to_path_buf();
+    let staging = tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".vcs-")
+            .tempdir_in(&parent_dir)
+    })
+    .await
+    .context("Mirror staging task failed")?
+    .with_context(|| format!("Failed to stage a mirror in {}", parent.display()))?;
     let staging_path = staging.path().join("mirror");
 
     let mut command = tokio::process::Command::new(git_program);
@@ -642,13 +647,20 @@ async fn download_file(
     dest_path: &Path,
     task: ProgressTask,
 ) -> Result<()> {
-    tokio::time::timeout(MAX_AUR_SOURCE_DURATION, async {
+    let result = tokio::time::timeout(MAX_AUR_SOURCE_DURATION, async {
         let response = fetch.await?;
 
         store_source_response(response, dest_path, &task).await
     })
     .await
-    .context("AUR source download deadline exceeded")?
+    .context("AUR source download deadline exceeded")
+    .and_then(|inner| inner);
+
+    match &result {
+        Ok(()) => task.finish(Outcome::Done),
+        Err(_) => task.finish(Outcome::Failed),
+    }
+    result
 }
 
 async fn store_source_response(
@@ -658,7 +670,6 @@ async fn store_source_response(
 ) -> Result<()> {
     if !response.status().is_success() {
         task.set_message(&format!("HTTP {}", response.status()));
-        task.finish(Outcome::Failed);
         return Err(anyhow::anyhow!("HTTP error: {}", response.status()));
     }
 
@@ -674,15 +685,20 @@ async fn store_source_response(
     }
 
     let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
-    let temporary = tempfile::Builder::new()
-        .prefix(".src-")
-        .tempfile_in(parent)
-        .with_context(|| {
-            format!(
-                "Failed to create temporary AUR source in {}",
-                parent.display()
-            )
-        })?;
+    let parent_dir = parent.to_path_buf();
+    let temporary = tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".src-")
+            .tempfile_in(&parent_dir)
+    })
+    .await
+    .context("Temporary AUR source creation task failed")?
+    .with_context(|| {
+        format!(
+            "Failed to create temporary AUR source in {}",
+            parent.display()
+        )
+    })?;
     let (std_file, temporary_path) = temporary.into_parts();
 
     download_to_file(
@@ -705,6 +721,27 @@ async fn download_to_file(
     expected_length: Option<u64>,
     response: reqwest::Response,
 ) -> Result<()> {
+    download_to_file_with_limit(
+        std_file,
+        temporary_path,
+        dest_path,
+        task,
+        expected_length,
+        response,
+        MAX_AUR_SOURCE_BYTES,
+    )
+    .await
+}
+
+async fn download_to_file_with_limit(
+    std_file: std::fs::File,
+    temporary_path: tempfile::TempPath,
+    dest_path: &Path,
+    task: &ProgressTask,
+    expected_length: Option<u64>,
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<()> {
     let mut file = File::from_std(std_file);
 
     // Stream download with progress updates
@@ -718,17 +755,17 @@ async fn download_to_file(
     {
         let chunk = chunk.context("Failed to read download chunk")?;
 
-        file.write_all(&chunk)
-            .await
-            .context("Failed to write chunk to file")?;
-
         downloaded = downloaded
             .checked_add(u64::try_from(chunk.len()).context("AUR source chunk is too large")?)
             .context("AUR source byte count overflowed")?;
         anyhow::ensure!(
-            downloaded <= MAX_AUR_SOURCE_BYTES,
-            "AUR source exceeded the {MAX_AUR_SOURCE_BYTES}-byte limit"
+            downloaded <= max_bytes,
+            "AUR source exceeded the {max_bytes}-byte limit"
         );
+
+        file.write_all(&chunk)
+            .await
+            .context("Failed to write chunk to file")?;
         task.set_position(downloaded);
     }
 
@@ -742,18 +779,17 @@ async fn download_to_file(
     if let Some(expected) = expected_length
         && downloaded != expected
     {
-        task.finish(Outcome::Failed);
         return Err(anyhow::anyhow!(
             "Download incomplete: got {downloaded} bytes, expected {expected}"
         ));
     }
 
-    temporary_path
-        .persist(dest_path)
-        .map_err(|error| error.error)
+    let dest = dest_path.to_path_buf();
+    tokio::task::spawn_blocking(move || temporary_path.persist(&dest).map_err(|error| error.error))
+        .await
+        .context("AUR source persist task failed")?
         .with_context(|| format!("Failed to persist AUR source at {}", dest_path.display()))?;
 
-    task.finish(Outcome::Done);
     Ok(())
 }
 
@@ -873,6 +909,57 @@ mod tests {
             .expect("source body must have its own deadline")
             .expect_err("incomplete source must fail");
         assert!(format!("{error:#}").contains("deadline"), "{error:#}");
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_source_body_is_rejected_before_writing_overflow_chunk() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 4096];
+            anyhow::ensure!(socket.read(&mut request).await? > 0, "empty source request");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n12345678")
+                .await?;
+            anyhow::Ok(())
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()?
+            .get(format!("http://{address}"))
+            .send()
+            .await?;
+        let directory = tempfile::tempdir()?;
+        let destination = directory.path().join("source");
+        let temporary = tempfile::NamedTempFile::new_in(directory.path())?;
+        let (file, temporary_path) = temporary.into_parts();
+        let task = ProgressTask::start(&TaskSpec {
+            label: "oversized fixture".into(),
+            kind: TaskKind::Bytes { total: None },
+            accent: Accent::Network,
+        });
+        let error = download_to_file_with_limit(
+            file,
+            temporary_path,
+            &destination,
+            &task,
+            None,
+            response,
+            4,
+        )
+        .await
+        .expect_err("oversized streaming body must be rejected");
+        server.await??;
+        assert!(
+            error.to_string().contains("exceeded the 4-byte limit"),
+            "{error}"
+        );
         assert!(!destination.exists());
         assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
         Ok(())
@@ -1722,5 +1809,41 @@ mod public_source_tests {
             .await
             .expect_err("non-HTTPS URL must be refused");
         assert!(error.to_string().contains("public HTTPS URL"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn store_source_response_reports_missing_parent_directory() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0; 4096];
+            let read = socket.read(&mut request).await.expect("read");
+            assert!(read > 0, "empty source request");
+            let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            socket.write_all(payload).await.expect("write");
+        });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let response = client.get(format!("http://{address}")).send().await?;
+        let directory = tempfile::tempdir()?;
+        let destination = directory.path().join("missing-parent").join("source");
+        let task = ProgressTask::start(&TaskSpec {
+            label: "missing parent fixture".into(),
+            kind: TaskKind::Bytes { total: None },
+            accent: Accent::Network,
+        });
+        let error = store_source_response(response, &destination, &task)
+            .await
+            .expect_err("missing parent directory must fail temporary file creation");
+        server.await.expect("server");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to create temporary AUR source in"),
+            "{error:#}"
+        );
+        Ok(())
     }
 }

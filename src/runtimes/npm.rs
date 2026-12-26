@@ -5,44 +5,94 @@ use crate::cli::tool::{
     host_environment_is_allowed, package_is_allowed, secured_manager_command,
 };
 use crate::core::security::npm::read_metadata as read_npm_metadata;
+use crate::core::security::scan::{AdvisoryProvenance, Vulnerability};
+use crate::core::security::vulnerability::UnknownCoverage;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct NpmReceiptAssessment {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) source: Option<AdvisoryProvenance>,
+    pub(super) findings: Vec<Vulnerability>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct NpmUnknownCoverage {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) reason: UnknownCoverage,
+    pub(super) source: Option<AdvisoryProvenance>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct NpmAdvisoryReceipt {
+    pub(super) schema_version: u32,
+    pub(super) package: String,
+    pub(super) lock_sha256: String,
+    pub(super) node_version: String,
+    pub(super) node_path: PathBuf,
+    pub(super) runtime_content_sha256: String,
+    pub(super) node_root: PathBuf,
+    pub(super) reviewed_at: jiff::Timestamp,
+    pub(super) review_id: Option<String>,
+    pub(super) risk_accepted: bool,
+    pub(super) coverage: String,
+    pub(super) security_overrides: Vec<String>,
+    pub(super) lifecycle_scripts_ran: bool,
+    pub(super) npm_signatures_verified: bool,
+    pub(super) assessments: Vec<NpmReceiptAssessment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) coverage_review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unknown_coverage: Option<Vec<NpmUnknownCoverage>>,
+}
+
+impl NpmAdvisoryReceipt {
+    pub(super) fn verify_freshness(&self) -> Result<()> {
+        super::security::fresh(self.reviewed_at, jiff::Timestamp::now())
+            .context("Cached npm review expired")
+    }
+}
+
+/// Minimal Node-binding projection of `.omg-npm-advisory-review.json` used when
+/// verifying Pi's managed Node dependency in `security::verify_pi_dependency`.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct NpmNodeBindingReceipt {
+    pub(super) reviewed_at: jiff::Timestamp,
+    pub(super) node_root: PathBuf,
+    pub(super) node_version: String,
+    pub(super) node_path: PathBuf,
+    pub(super) runtime_content_sha256: String,
+}
+
+impl NpmNodeBindingReceipt {
+    pub(super) fn verify_freshness(&self) -> Result<()> {
+        super::security::fresh(self.reviewed_at, jiff::Timestamp::now())
+    }
+}
+
 pub(crate) struct ManagedNpm {
-    versions_dir: PathBuf,
-    version_dir: PathBuf,
-    version: String,
+    selected: super::package_manager::SelectedRuntime,
     node: PathBuf,
     npm: PathBuf,
     identity: BTreeMap<String, String>,
-    _lease: crate::runtimes::common::RuntimeLease,
 }
 
 impl ManagedNpm {
     pub(crate) fn open(tools_dir: &Path) -> Result<Self> {
         const REQUIRED: &str =
             "NPM admission requires an active OMG-managed Node runtime; run omg use node@lts first";
-        let versions_dir =
-            super::package_manager::managed_versions(tools_dir, "node").context(REQUIRED)?;
-        let lease = crate::runtimes::common::try_lock_runtime_use(&versions_dir)?;
-        let version =
-            crate::runtimes::common::get_current_version(&versions_dir).context(REQUIRED)?;
-        crate::core::security::validate_runtime_version(&version)?;
-        let version_dir = versions_dir.join(&version).canonicalize()?;
-        anyhow::ensure!(
-            version_dir == versions_dir.join(&version),
-            "Managed Node escapes its versions tree"
-        );
-        let node = version_dir.join("bin/node").canonicalize()?;
-        let npm = version_dir.join("bin/npm").canonicalize()?;
-        anyhow::ensure!(
-            node.starts_with(&version_dir) && npm.starts_with(&version_dir),
-            "Managed Node/npm escapes its release directory"
-        );
+        let selected =
+            super::package_manager::SelectedRuntime::open("node", tools_dir, Some(REQUIRED))?;
+        let node = selected.resolve_contained_bin_entry("node")?;
+        let npm = selected.resolve_contained_bin_entry("npm")?;
         let metadata = read_npm_metadata(
-            &version_dir.join("lib/node_modules/npm/package.json"),
+            &selected.root().join("lib/node_modules/npm/package.json"),
             1024 * 1024,
         )?;
         let metadata: serde_json::Value = serde_json::from_slice(&metadata)?;
@@ -55,19 +105,16 @@ impl ManagedNpm {
             npm_version >= semver::Version::new(11, 15, 0),
             "NPM admission requires bundled npm >=11.15.0 to block non-registry resolver sources; update the OMG-managed Node release"
         );
-        let identity = crate::core::security::npm::manager_identity(&version_dir)?;
+        let identity = crate::core::security::npm::manager_identity(selected.root())?;
         anyhow::ensure!(
             identity.contains_key("bin/node") && identity.contains_key("bin/npm"),
             "Managed Node/npm executable identity is incomplete"
         );
         Ok(Self {
-            versions_dir,
-            version_dir,
-            version,
+            selected,
             node,
             npm,
             identity,
-            _lease: lease,
         })
     }
 
@@ -86,12 +133,11 @@ impl ManagedNpm {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
+        self.selected
+            .verify_selection()
+            .context("Managed Node/npm changed after advisory review; installation cancelled")?;
         anyhow::ensure!(
-            crate::runtimes::common::get_current_version(&self.versions_dir).as_deref()
-                == Some(&self.version)
-                && self.versions_dir.join(&self.version).canonicalize()? == self.version_dir
-                && crate::core::security::npm::manager_identity(&self.version_dir)?
-                    == self.identity,
+            crate::core::security::npm::manager_identity(self.selected.root())? == self.identity,
             "Managed Node/npm changed after advisory review; installation cancelled"
         );
         Ok(())
@@ -116,7 +162,7 @@ pub(crate) fn install_reviewed_npm<'a>(
     let runtime = ManagedNpm::open(tools_dir)?;
     let node_admission = security.installed(
         "node",
-        &runtime.version_dir,
+        runtime.selected.root(),
         crate::runtimes::security::ReviewMode::FreshAttended,
     )?;
     let overrides = active_security_overrides("npm", package);
@@ -130,8 +176,6 @@ pub(crate) fn install_reviewed_npm<'a>(
     let install_path = staging_dir
         .to_str()
         .context("npm staging path is not UTF-8")?;
-    runtime.verify()?;
-    node_admission.verify(&runtime.version_dir)?;
     let mut lock_cmd = runtime.command(staging_dir, package)?;
     lock_cmd.args([
         "install",
@@ -163,7 +207,7 @@ pub(crate) fn install_reviewed_npm<'a>(
     )?;
     let verify_inputs = || -> Result<()> {
         runtime.verify()?;
-        node_admission.verify(&runtime.version_dir)?;
+        node_admission.verify(runtime.selected.root())?;
         anyhow::ensure!(
             active_security_overrides("npm", package) == overrides
                 && NpmLock::parse(&read_npm_metadata(&lock_path, 16 * 1024 * 1024)?, &spec)?.sha256
@@ -258,19 +302,18 @@ impl ReviewedNpm<'_> {
                 receipt_sha256,
             } => {
                 let receipt = read_advisory_receipt(prefix)?;
-                verify_receipt_freshness(&receipt)?;
+                receipt.verify_freshness()?;
                 anyhow::ensure!(
-                    receipt["coverage"] == "assessed"
+                    receipt.coverage == "assessed"
                         && super::tool_artifacts::hash(&serde_json::to_vec(&receipt)?)
                             == *receipt_sha256,
                     "Cached npm receipt changed before activation"
                 );
-                super::security::admit_installed(
+                let _admitted = super::security::admit_installed(
                     runtime_name,
                     prefix,
                     super::security::ReviewMode::CachedOnly,
-                )?
-                .verify(prefix)?;
+                )?;
                 let policy = crate::core::security::policy::SecurityPolicy::load_current()?;
                 for package in npm_inventory(&self.lock) {
                     policy.check_source(&package.name, &package.origin, None)?;
@@ -302,7 +345,7 @@ fn verify_installation(
 ) -> Result<()> {
     let (package, overrides) = request;
     runtime.verify()?;
-    node_admission.verify(&runtime.version_dir)?;
+    node_admission.verify(runtime.selected.root())?;
     anyhow::ensure!(
         active_security_overrides("npm", package) == overrides
             && crate::core::security::npm::NpmLock::parse(
@@ -355,7 +398,7 @@ fn transaction_context(
         package,
         install_dir,
         &lock.sha256,
-        &runtime.version,
+        runtime.selected.version(),
         &runtime.identity,
         overrides,
         uid,
@@ -379,7 +422,7 @@ fn review_lock(
     )
 }
 
-fn read_advisory_receipt(prefix: &Path) -> Result<serde_json::Value> {
+fn read_advisory_receipt(prefix: &Path) -> Result<NpmAdvisoryReceipt> {
     let bytes = read_npm_metadata(
         &prefix.join(".omg-npm-advisory-review.json"),
         16 * 1024 * 1024,
@@ -400,43 +443,67 @@ fn write_receipt(
     let (prefix, destination) = paths;
     let runtime_content_sha256 =
         hex::encode(Sha256::digest(serde_json::to_vec(&runtime.identity)?));
+    let overrides = active_security_overrides("npm", package);
     let legacy_id = review.legacy_id_for_context(&transaction_context(
         package,
         destination,
         runtime,
         lock,
-        &active_security_overrides("npm", package),
+        &overrides,
     )?);
     let assessed = review
         .assessments()
         .iter()
         .all(|item| item.coverage.is_assessed());
-    let mut receipt = serde_json::json!({
-        "schema_version":2,"package":package,"lock_sha256":lock.sha256,"node_version":runtime.version,
-        "node_path":runtime.node,"runtime_content_sha256":runtime_content_sha256,
-        "node_root":runtime.version_dir,"reviewed_at":jiff::Timestamp::now().to_string(),
-        "review_id":legacy_id,
-        "risk_accepted":review.accepted(),"coverage":if assessed { "assessed" } else { "unknown" },
-        "security_overrides":active_security_overrides("npm", package),
-        "lifecycle_scripts_ran":scripts_ran,"npm_signatures_verified":signatures_verified,
-        "assessments":review.assessments().iter().map(|item|serde_json::json!({"name":item.package.name,"version":item.package.version,"source":item.coverage.provenance(),"findings":item.findings})).collect::<Vec<_>>(),
-    });
-    if !assessed {
-        receipt["coverage_review_id"] = serde_json::to_value(review.id())?;
-        receipt["unknown_coverage"] =
-            serde_json::Value::Array(
-                review
-                    .assessments()
-                    .iter()
-                    .filter_map(|item| {
-                        item.coverage.unknown_reason().map(|reason| serde_json::json!({
-                "name":item.package.name,"version":item.package.version,"reason":reason,
-                "source":item.coverage.provenance(),
-            }))
-                    })
-                    .collect::<Vec<_>>(),
-            );
-    }
+    let receipt = NpmAdvisoryReceipt {
+        schema_version: 2,
+        package: package.to_owned(),
+        lock_sha256: lock.sha256.clone(),
+        node_version: runtime.selected.version().to_owned(),
+        node_path: runtime.node.clone(),
+        runtime_content_sha256,
+        node_root: runtime.selected.root().to_path_buf(),
+        reviewed_at: jiff::Timestamp::now(),
+        review_id: legacy_id,
+        risk_accepted: review.accepted(),
+        coverage: if assessed {
+            "assessed".to_owned()
+        } else {
+            "unknown".to_owned()
+        },
+        security_overrides: overrides.into_iter().map(str::to_owned).collect(),
+        lifecycle_scripts_ran: scripts_ran,
+        npm_signatures_verified: signatures_verified,
+        assessments: review
+            .assessments()
+            .iter()
+            .map(|item| NpmReceiptAssessment {
+                name: item.package.name.clone(),
+                version: item.package.version.clone(),
+                source: item.coverage.provenance().cloned(),
+                findings: item.findings.clone(),
+            })
+            .collect(),
+        coverage_review_id: (!assessed)
+            .then(|| review.id().map(str::to_owned))
+            .flatten(),
+        unknown_coverage: (!assessed).then(|| {
+            review
+                .assessments()
+                .iter()
+                .filter_map(|item| {
+                    item.coverage
+                        .unknown_reason()
+                        .map(|reason| NpmUnknownCoverage {
+                            name: item.package.name.clone(),
+                            version: item.package.version.clone(),
+                            reason,
+                            source: item.coverage.provenance().cloned(),
+                        })
+                })
+                .collect()
+        }),
+    };
     crate::core::safe_ops::atomic_write_file_sync(
         prefix.join(".omg-npm-advisory-review.json"),
         serde_json::to_vec_pretty(&receipt)?,
@@ -460,16 +527,16 @@ pub(crate) fn review_installed_npm<'a>(
         .context("This Pi installation has no reviewed dependency lock; install a current Pi release before selecting it")?, &spec)?;
     let previous = read_advisory_receipt(prefix)?;
     anyhow::ensure!(
-        previous["schema_version"] == 2
-            && previous["package"].as_str() == Some(package)
-            && previous["lock_sha256"].as_str() == Some(lock.sha256.as_str()),
+        previous.schema_version == 2
+            && previous.package == package
+            && previous.lock_sha256 == lock.sha256,
         "NPM activation receipt does not bind the selected package and dependency lock"
     );
     lock.verify_installed(prefix, &spec)?;
     let runtime = ManagedNpm::open(tools_dir)?;
     let node_admission = security.installed(
         "node",
-        &runtime.version_dir,
+        runtime.selected.root(),
         crate::runtimes::security::ReviewMode::FreshAttended,
     )?;
     let overrides = active_security_overrides("npm", package);
@@ -507,7 +574,7 @@ pub(crate) fn review_installed_npm<'a>(
         &runtime,
         &lock,
         &review,
-        previous["lifecycle_scripts_ran"].as_bool().unwrap_or(false),
+        previous.lifecycle_scripts_ran,
         require_signatures,
     )?;
     Ok(ReviewedNpm {
@@ -522,19 +589,6 @@ pub(crate) fn review_installed_npm<'a>(
             source: advisories,
         },
     })
-}
-
-fn verify_receipt_freshness(receipt: &serde_json::Value) -> Result<()> {
-    let reviewed_at: jiff::Timestamp = receipt["reviewed_at"]
-        .as_str()
-        .context("Cached npm review has no timestamp")?
-        .parse()?;
-    let now = jiff::Timestamp::now();
-    anyhow::ensure!(
-        reviewed_at <= now && now.as_second() - reviewed_at.as_second() <= 1800,
-        "Cached npm review expired"
-    );
-    Ok(())
 }
 
 /// Reuse an intact complete review only while its runtime and Node authorities,
@@ -566,53 +620,46 @@ pub(crate) fn cached_installed_npm(
     let runtime = ManagedNpm::open(tools_dir)?;
     let node_admission = security.installed(
         "node",
-        &runtime.version_dir,
+        runtime.selected.root(),
         crate::runtimes::security::ReviewMode::CachedOnly,
     )?;
     let overrides = active_security_overrides("npm", package);
     let signatures = !package_is_allowed(ALLOW_UNVERIFIED_ENV, &format!("npm:{package}"));
     let manager_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&runtime.identity)?));
     anyhow::ensure!(
-        receipt["schema_version"] == 2
-            && receipt["package"].as_str() == Some(package)
-            && receipt["coverage"] == "assessed"
-            && receipt["lock_sha256"].as_str() == Some(lock.sha256.as_str())
-            && receipt["node_version"].as_str() == Some(runtime.version.as_str())
-            && receipt["node_root"] == serde_json::to_value(&runtime.version_dir)?
-            && receipt["node_path"] == serde_json::to_value(&runtime.node)?
-            && receipt["runtime_content_sha256"].as_str() == Some(manager_sha256.as_str())
-            && receipt["security_overrides"] == serde_json::to_value(&overrides)?
-            && receipt["npm_signatures_verified"].as_bool() == Some(signatures)
-            && receipt["lifecycle_scripts_ran"].is_boolean(),
+        receipt.schema_version == 2
+            && receipt.package == package
+            && receipt.coverage == "assessed"
+            && receipt.lock_sha256 == lock.sha256
+            && receipt.node_version == runtime.selected.version()
+            && receipt.node_root == runtime.selected.root()
+            && receipt.node_path == runtime.node
+            && receipt.runtime_content_sha256 == manager_sha256
+            && receipt.security_overrides.len() == overrides.len()
+            && receipt
+                .security_overrides
+                .iter()
+                .zip(overrides.iter())
+                .all(|(actual, expected)| actual == expected)
+            && receipt.npm_signatures_verified == signatures,
         "Cached npm review identity or security choices changed"
     );
-    verify_receipt_freshness(&receipt)?;
+    receipt.verify_freshness()?;
     let coordinates = lock
         .packages
         .values()
         .map(|item| (item.name.clone(), item.version.clone()))
         .collect::<std::collections::BTreeSet<_>>();
-    let rows = receipt["assessments"]
-        .as_array()
-        .context("Cached npm review has no complete inventory")?;
     anyhow::ensure!(
-        rows.len() == coordinates.len(),
+        receipt.assessments.len() == coordinates.len(),
         "Cached npm review omitted dependencies"
     );
     let mut assessed = BTreeMap::new();
-    for row in rows {
-        let name = row["name"]
-            .as_str()
-            .context("Cached npm assessment has no name")?
-            .to_owned();
-        let version = row["version"]
-            .as_str()
-            .context("Cached npm assessment has no version")?
-            .to_owned();
+    for row in &receipt.assessments {
         let package = SecurityPackage {
             origin: SecurityOrigin::NpmRegistry,
-            name: name.clone(),
-            version: version.clone(),
+            name: row.name.clone(),
+            version: row.version.clone(),
             advisory_source: None,
             architecture: None,
             description: String::new(),
@@ -621,13 +668,18 @@ pub(crate) fn cached_installed_npm(
         let assessment = PackageAssessment {
             package,
             coverage: PackageCoverage::Assessed {
-                provenance: serde_json::from_value(row["source"].clone())?,
+                provenance: row
+                    .source
+                    .clone()
+                    .context("Cached npm assessment has no provenance")?,
             },
-            findings: serde_json::from_value(row["findings"].clone())?,
+            findings: row.findings.clone(),
         };
         anyhow::ensure!(
-            coordinates.contains(&(name.clone(), version.clone()))
-                && assessed.insert((name, version), assessment).is_none(),
+            coordinates.contains(&(row.name.clone(), row.version.clone()))
+                && assessed
+                    .insert((row.name.clone(), row.version.clone()), assessment)
+                    .is_none(),
             "Cached npm review inventory changed"
         );
     }
@@ -635,8 +687,8 @@ pub(crate) fn cached_installed_npm(
     let transaction = transaction_context(package, prefix, &runtime, &lock, &overrides)?;
     let review = AdvisoryRiskReview::new(&assessments, &transaction)?;
     anyhow::ensure!(
-        receipt["review_id"] == serde_json::to_value(review.as_ref().map(AdvisoryRiskReview::id))?
-            && receipt["risk_accepted"].as_bool() == Some(review.is_some()),
+        receipt.review_id.as_deref() == review.as_ref().map(AdvisoryRiskReview::id)
+            && receipt.risk_accepted == review.is_some(),
         "Cached npm risk decision does not match its complete evidence"
     );
     let binding = ReviewedNpm {
@@ -652,7 +704,6 @@ pub(crate) fn cached_installed_npm(
         },
     };
     binding.verify(prefix)?;
-    runtime_admission.verify(prefix)?;
     Ok(binding)
 }
 
@@ -1045,16 +1096,17 @@ assert code == 0 and b'1 passed; 0 failed' in transcript, transcript.decode(erro
             .expect("unchanged accepted Unknown evidence");
         let receipt =
             read_advisory_receipt(&fixture.prefix).expect("published honest Unknown receipt");
-        assert_eq!(receipt["coverage"], "unknown");
-        assert_eq!(receipt["risk_accepted"], true);
+        assert_eq!(receipt.coverage, "unknown");
+        assert!(receipt.risk_accepted);
         assert!(
-            receipt["coverage_review_id"]
-                .as_str()
+            receipt
+                .coverage_review_id
+                .as_deref()
                 .is_some_and(|id| id.len() == 64)
         );
         assert_eq!(
-            receipt["unknown_coverage"][0]["reason"],
-            "evidence_unavailable"
+            receipt.unknown_coverage.as_deref().unwrap()[0].reason,
+            UnknownCoverage::EvidenceUnavailable
         );
         drop(admission);
         let security = super::super::security::RuntimeSecurity::fixture();
@@ -1530,13 +1582,11 @@ esac
                 let mut receipt =
                     read_advisory_receipt(&fixture.prefix).expect("owned cached receipt");
                 if case == "expired" {
-                    receipt["reviewed_at"] =
+                    receipt.reviewed_at =
                         jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() - 1801)
-                            .expect("expired controlled timestamp")
-                            .to_string()
-                            .into();
+                            .expect("expired controlled timestamp");
                 } else {
-                    receipt["coverage"] = "unknown".into();
+                    receipt.coverage = "unknown".to_owned();
                 }
                 fs::write(
                     fixture.prefix.join(".omg-npm-advisory-review.json"),
@@ -1678,5 +1728,38 @@ esac
                 .expect("failed npm rebuild must refuse activation")
         });
         assert!(format!("{error:#}").contains("NPM lifecycle-script rebuild failed"));
+    }
+
+    #[test]
+    fn advisory_receipt_freshness_matches_strict_nanosecond_window() {
+        let now = jiff::Timestamp::now();
+        let make_receipt = |reviewed_at| NpmAdvisoryReceipt {
+            schema_version: 2,
+            package: PACKAGE.to_owned(),
+            lock_sha256: "a".repeat(64),
+            node_version: "24.22.3".to_owned(),
+            node_path: PathBuf::from("/tmp/node/bin/node"),
+            runtime_content_sha256: "b".repeat(64),
+            node_root: PathBuf::from("/tmp/node"),
+            reviewed_at,
+            review_id: None,
+            risk_accepted: false,
+            coverage: "assessed".to_owned(),
+            security_overrides: Vec::new(),
+            lifecycle_scripts_ran: false,
+            npm_signatures_verified: true,
+            assessments: Vec::new(),
+            coverage_review_id: None,
+            unknown_coverage: None,
+        };
+        assert!(make_receipt(now).verify_freshness().is_ok());
+        let stale = jiff::Timestamp::from_nanosecond(
+            now.as_nanosecond() - 1800 * 1_000_000_000 - 500_000_000,
+        )
+        .expect("stale timestamp");
+        let err = make_receipt(stale)
+            .verify_freshness()
+            .expect_err("sub-second past 1800s must fail strict freshness check");
+        assert!(format!("{err:#}").contains("Cached npm review expired"));
     }
 }

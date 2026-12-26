@@ -18,7 +18,7 @@ const CIRCUIT_OPEN_DURATION: Duration = Duration::from_mins(5);
 static CIRCUIT: Mutex<CircuitState> = Mutex::new(CircuitState::Closed(0));
 
 /// Command-level telemetry event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEvent {
     /// Command name (e.g., "install", "search", "update")
     pub command: String,
@@ -32,7 +32,7 @@ pub struct CommandEvent {
 }
 
 /// Session tracking event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEvent {
     /// Session ID (UUID)
     pub session_id: String,
@@ -53,7 +53,7 @@ pub struct SessionEvent {
 }
 
 /// Performance metrics event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerformanceEvent {
     /// Metric type: "startup", "search", "install", "sync", etc.
     pub metric_type: String,
@@ -62,7 +62,7 @@ pub struct PerformanceEvent {
 }
 
 /// Feature usage event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureEvent {
     /// Feature name: "daemon", "parallel", "sbom", "fleet", "aur", etc.
     pub feature: String,
@@ -71,7 +71,7 @@ pub struct FeatureEvent {
 }
 
 /// Unified telemetry event wrapper
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TelemetryEvent {
     Command(CommandEvent),
