@@ -942,7 +942,6 @@ fedora = {
     'dnf_rpm_database::database_probe': False,
     'dnf_operations::cleanup_probe': True,
     'dnf_error_handling::command_error_probe': False,
-    'common::tests::explicit_timeout_overrides_inherited_timeout': False,
 }
 listing = {'rust-suites': {
     'omg': {'binary-id': 'omg', 'status': 'listed', 'testcases': {
@@ -1046,9 +1045,9 @@ elif args[:2] == ['nextest', 'run']:
                           status=result.returncode, calls=calls, error=json.loads(error.read_text()))))
                     continue
                 observed = json.loads((root / 'staged-unit-tests' / 'selection.json').read_text())
-                self.assertEqual(observed['counts'], dict(discovered=9, selected=8, executed=8,
-                                      passed=8, failed=0, skipped=1, filtered=0, retried=0) if mode == 'intact'
-                                      else dict(discovered=9, selected=8, executed=7, passed=7, failed=0,
+                self.assertEqual(observed['counts'], dict(discovered=8, selected=7, executed=7,
+                                      passed=7, failed=0, skipped=1, filtered=0, retried=0) if mode == 'intact'
+                                      else dict(discovered=8, selected=7, executed=6, passed=6, failed=0,
                                             skipped=2, filtered=0, retried=0))
                 self.assertTrue(observed['executed_required_binaries'])
                 self.assertEqual(set(observed['tests']), {
@@ -1059,7 +1058,6 @@ elif args[:2] == ['nextest', 'run']:
                     'omg::fedora_tests::dnf_integration::async_probe',
                     'omg::fedora_tests::dnf_rpm_database::database_probe',
                     'omg::fedora_tests::dnf_error_handling::command_error_probe',
-                    'omg::fedora_tests::common::tests::explicit_timeout_overrides_inherited_timeout',
                 })
                 print('STAGED_UNIT_FIXTURE '+json.dumps(dict(workflow=label, mode=mode,
                       status=result.returncode, calls=calls, selection=observed)))
