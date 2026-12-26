@@ -762,16 +762,6 @@ pub(crate) fn load_env_file(directive: &EnvFileDirective) -> Result<Option<Vec<(
     Ok(Some(pairs))
 }
 
-/// How strictly to treat missing inputs.
-///
-/// Explicit `run` and task execution always fail closed. Retained as a marker
-/// type until cross-slice callers drop the parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Strictness {
-    /// Fail closed on missing files and unmet `required` entries.
-    Strict,
-}
-
 /// Insertion-ordered environment accumulator with O(1) amortized lookups,
 /// overrides, and removals (via tombstones instead of shifting `Vec` slots).
 #[derive(Default)]
@@ -1038,30 +1028,6 @@ pub(crate) fn resolve_task_env(
     )
 }
 
-/// Merge one [`ResolvedEnv`] into an accumulated chain result: later files
-/// override earlier assignments, removals win over prior assignments, and
-/// redactions accumulate across layers.
-#[cfg(test)]
-fn merge_chain(accumulated: &mut ResolvedEnv, next: ResolvedEnv) {
-    let mut env = OrderedEnvMap::default();
-    for (key, value) in std::mem::take(&mut accumulated.set) {
-        env.assign(key, value);
-    }
-    for removed in std::mem::take(&mut accumulated.unset) {
-        env.remove(removed);
-    }
-    for (key, value) in next.set {
-        env.assign(key, value);
-    }
-    for removed in next.unset {
-        env.remove(removed);
-    }
-    let (set, unset) = env.into_parts();
-    accumulated.set = set;
-    accumulated.unset = unset;
-    accumulated.redacted.extend(next.redacted);
-}
-
 /// Load and resolve `[env]` from `start` and its ancestors.
 ///
 /// `base` is the process environment snapshot. Fails closed on missing required inputs.
@@ -1070,7 +1036,7 @@ pub(crate) fn load_mise_env_chain(
     start: &Path,
     base: &HashMap<String, String>,
 ) -> Result<ResolvedEnv> {
-    load_mise_env_chain_with_sources(start, base, Strictness::Strict, true)
+    load_mise_env_chain_with_sources(start, base, true)
 }
 
 /// Environment variables that alter dynamic loading, runtime hooks, shell
@@ -1147,7 +1113,6 @@ fn validate_reviewed_env_pairs(
 pub(crate) fn load_mise_env_chain_with_sources(
     start: &Path,
     base: &HashMap<String, String>,
-    _strict: Strictness,
     allow_sources: bool,
 ) -> Result<ResolvedEnv> {
     let mut merged_env = OrderedEnvMap::default();
@@ -1490,38 +1455,5 @@ mod coverage_tests {
         let err = parse_entry("NONE", &empty).expect_err("empty [env] table must fail");
         assert!(err.to_string().contains("needs exactly one action"));
         Ok(())
-    }
-
-    #[test]
-    fn merge_chain_accumulates_sets_unsets_and_redactions() {
-        let mut accumulated = ResolvedEnv {
-            set: vec![
-                ("KEEP".to_string(), "1".to_string()),
-                ("DROP_ME".to_string(), "old".to_string()),
-            ],
-            unset: vec!["PRIOR_UNSET".to_string()],
-            redacted: std::collections::HashSet::from(["SECRET_A".to_string()]),
-        };
-        let next = ResolvedEnv {
-            set: vec![("ADDED".to_string(), "2".to_string())],
-            unset: vec!["DROP_ME".to_string()],
-            redacted: std::collections::HashSet::from(["SECRET_B".to_string()]),
-        };
-
-        merge_chain(&mut accumulated, next);
-
-        assert_eq!(
-            accumulated.set,
-            vec![
-                ("KEEP".to_string(), "1".to_string()),
-                ("ADDED".to_string(), "2".to_string()),
-            ]
-        );
-        assert_eq!(
-            accumulated.unset,
-            vec!["PRIOR_UNSET".to_string(), "DROP_ME".to_string()]
-        );
-        assert!(accumulated.redacted.contains("SECRET_A"));
-        assert!(accumulated.redacted.contains("SECRET_B"));
     }
 }
