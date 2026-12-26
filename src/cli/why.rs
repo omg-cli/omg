@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 ))]
 use crate::cli::tea::Cmd;
 
-#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
+#[cfg(feature = "arch")]
 const REVERSE_DEPENDENCY_DISPLAY_LIMIT: usize = 20;
 
 /// Explain why a package is installed
@@ -559,11 +559,7 @@ fn render_reverse_deps_debian(safe_package: String, deps: Vec<String>) -> Cmd<()
             format!("packages that depend on {safe_package}"),
         ),
         Cmd::spacer(),
-        Components::limited_card(
-            format!("Dependents ({})", safe_deps.len()),
-            safe_deps,
-            REVERSE_DEPENDENCY_DISPLAY_LIMIT,
-        ),
+        Cmd::card(format!("Dependents ({})", safe_deps.len()), safe_deps),
     ])
 }
 
@@ -677,7 +673,7 @@ fn not_installed_sanitizes_terminal_escapes() {
 
 #[cfg(all(test, any(feature = "debian", feature = "debian-pure")))]
 #[test]
-fn debian_reverse_deps_limits_display_rows() {
+fn debian_reverse_deps_renders_all_dependents() {
     use crate::cli::tea::View;
     let deps: Vec<String> = (0..25).map(|i| format!("dep-{i}")).collect();
     let Cmd::Batch(items) = render_reverse_deps_debian("libc6".to_string(), deps) else {
@@ -687,7 +683,7 @@ fn debian_reverse_deps_limits_display_rows() {
         Cmd::View(View::Card(title, rows)) if title == "Dependents (25)" => Some(rows.len()),
         _ => None,
     });
-    assert_eq!(card_rows, Some(REVERSE_DEPENDENCY_DISPLAY_LIMIT));
+    assert_eq!(card_rows, Some(25));
 }
 
 #[cfg(all(

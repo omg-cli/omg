@@ -25,6 +25,12 @@ pub struct MigrationManifest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PackageMapping {
     pub original_name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub alternatives: Vec<String>,
 }
 
 pub async fn export(output: &str) -> Result<()> {
@@ -378,7 +384,34 @@ fn plan_package_migration(
 fn create_package_mapping(name: &str) -> PackageMapping {
     PackageMapping {
         original_name: name.to_string(),
+        category: categorize_package(name).to_string(),
+        description: None,
+        alternatives: get_alternatives(name),
     }
+}
+
+fn categorize_package(name: &str) -> &'static str {
+    if name.contains("lib") {
+        "library"
+    } else if name.contains("dev") {
+        "development"
+    } else if name.ends_with("-doc") || name.ends_with("-docs") {
+        "documentation"
+    } else {
+        "application"
+    }
+}
+
+fn get_alternatives(name: &str) -> Vec<String> {
+    let alternatives: &[&str] = match name {
+        "vim" => &["vim", "vim-nox", "neovim"],
+        "gcc" | "make" => &[name, "build-essential"],
+        "git" | "curl" | "wget" => &[name],
+        "python" => &["python3", "python"],
+        "nodejs" => &["nodejs", "node"],
+        _ => &[],
+    };
+    alternatives.iter().map(ToString::to_string).collect()
 }
 
 fn map_package(name: &str, from: &str, to: &str) -> String {
