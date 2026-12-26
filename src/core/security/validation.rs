@@ -232,31 +232,6 @@ pub fn is_local_debian_package_file(name: &str) -> bool {
         && has_safe_archive_path_chars(name)
 }
 
-#[cfg(unix)]
-fn check_ancestor_owner(
-    anc_uid: u32,
-    owner_allowed: impl Fn(u32) -> bool,
-    ancestor: &std::path::Path,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        owner_allowed(anc_uid),
-        "local package ancestor directory is owned by an untrusted user: {}",
-        crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-fn canonicalize_local_archive_with(
-    input: &std::path::Path,
-    safe_path: &str,
-    canonicalize: impl FnOnce(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
-) -> anyhow::Result<std::path::PathBuf> {
-    canonicalize(input).map_err(|error| {
-        anyhow::anyhow!("Cannot resolve local package archive {safe_path}: {error}")
-    })
-}
-
 /// Resolve a local package archive through an ownership and mode boundary.
 ///
 /// The archive and its immediate directory must be owned by root or the
@@ -278,8 +253,7 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
         "local package archive must not be a symlink: {safe_path}"
     );
 
-    let canonical =
-        canonicalize_local_archive_with(input, &safe_path, |p| std::fs::canonicalize(p))?;
+    let canonical = std::fs::canonicalize(input)?;
     let metadata = std::fs::metadata(&canonical)?;
     anyhow::ensure!(
         metadata.is_file(),
@@ -309,11 +283,15 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
         if is_sticky_root_dir && ancestor != parent {
             continue;
         }
-        check_ancestor_owner(anc_uid, owner_allowed, ancestor)?;
+        let safe_ancestor =
+            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string());
+        anyhow::ensure!(
+            owner_allowed(anc_uid),
+            "local package ancestor directory is owned by an untrusted user: {safe_ancestor}"
+        );
         anyhow::ensure!(
             anc_mode & 0o022 == 0,
-            "local package ancestor directory must not be group/world writable: {}",
-            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+            "local package ancestor directory must not be group/world writable: {safe_ancestor}"
         );
     }
     Ok(canonical)
@@ -881,23 +859,6 @@ mod tests {
             .expect_err("directory archive must fail");
         assert!(err.to_string().contains("is not a regular file"));
 
-        let canon_err = canonicalize_local_archive_with(
-            std::path::Path::new("vanished.pkg.tar.zst"),
-            "vanished.pkg.tar.zst",
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "vanished",
-                ))
-            },
-        )
-        .expect_err("canonicalize failure must propagate");
-        assert!(
-            canon_err
-                .to_string()
-                .contains("Cannot resolve local package archive")
-        );
-
         use std::os::unix::fs::PermissionsExt as _;
         let writable_dir = dir.path().join("world-writable");
         std::fs::create_dir(&writable_dir).expect("mkdir world-writable");
@@ -928,6 +889,5 @@ mod tests {
             .is_ok()
         );
         assert!(validate_debian_package_names_or_files(&["bad;name".to_string()]).is_err());
-        assert!(check_ancestor_owner(1000, |_| false, dir.path()).is_err());
     }
 }

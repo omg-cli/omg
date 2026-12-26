@@ -345,11 +345,10 @@ impl AuditLogger {
         Ok(None)
     }
 
-    fn open_existing_metadata(
-        log_path: &Path,
-        metadata: io::Result<std::fs::Metadata>,
-    ) -> Result<Option<Self>, AuditError> {
-        match metadata {
+    fn open_existing_in(log_path: &Path) -> Result<Option<Self>, AuditError> {
+        // The containing directory stays present while the active file rotates.
+        // Taking the sidecar lock first avoids confusing rotation with absence.
+        match with_audit_read_lock(log_path, || match log_path.symlink_metadata() {
             Ok(_) => Self::new_in_with_limits_unlocked(
                 log_path,
                 DEFAULT_MAX_AUDIT_BYTES,
@@ -358,14 +357,6 @@ impl AuditLogger {
             .map(Some),
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(open_err(log_path, source)),
-        }
-    }
-
-    fn open_existing_in(log_path: &Path) -> Result<Option<Self>, AuditError> {
-        // The containing directory stays present while the active file rotates.
-        // Taking the sidecar lock first avoids confusing rotation with absence.
-        match with_audit_read_lock(log_path, || {
-            Self::open_existing_metadata(log_path, log_path.symlink_metadata())
         }) {
             Err(AuditError::Open { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 Ok(None)
@@ -432,28 +423,52 @@ impl AuditLogger {
         resource: &str,
         description: &str,
     ) -> Result<(), AuditError> {
+        // Resolve the invoking username before taking the cross-process file
+        // lock so NSS/LDAP/SSSD lookups never stall concurrent audit writers.
+        let user = bounded_audit_field(&Self::current_audit_user());
         let lock_path = self.log_path.with_extension("lock");
         let lock = open_lock_file(&lock_path)?;
         lock.lock().map_err(|source| open_err(&lock_path, source))?;
 
-        let result = self.log_locked(event, severity, resource, description);
-        if let Err(source) = lock.unlock() {
-            return match result {
-                Ok(()) => Err(unlock_err(&self.log_path, source)),
-                Err(operation_error) => Err(operation_error),
-            };
-        }
-        result
+        let result = self.log_locked(event, severity, user, resource, description);
+        let unlock = lock
+            .unlock()
+            .map_err(|source| unlock_err(&lock_path, source));
+        storage::finish_locked_operation(result, unlock, "append")
     }
 
     #[cfg(unix)]
     fn format_audit_user(invoking: Option<u32>, euid: u32) -> String {
+        static CACHED_USER: std::sync::OnceLock<(u32, String)> = std::sync::OnceLock::new();
         match invoking {
-            Some(uid) => nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
-                .ok()
-                .flatten()
-                .map_or_else(|| format!("uid:{uid}"), |account| account.name),
+            Some(uid) => {
+                if let Some((cached_uid, cached_name)) = CACHED_USER.get()
+                    && *cached_uid == uid
+                {
+                    return cached_name.clone();
+                }
+                let name = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| format!("uid:{uid}"), |account| account.name);
+                let _ = CACHED_USER.set((uid, name.clone()));
+                name
+            }
             None => format!("uid:{euid}"),
+        }
+    }
+
+    fn current_audit_user() -> String {
+        #[cfg(unix)]
+        {
+            Self::format_audit_user(
+                crate::core::privilege::invoking_uid().ok(),
+                nix::unistd::geteuid().as_raw(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
         }
     }
 
@@ -461,6 +476,7 @@ impl AuditLogger {
         &mut self,
         event: AuditEventType,
         severity: AuditSeverity,
+        user: String,
         resource: &str,
         description: &str,
     ) -> Result<(), AuditError> {
@@ -473,20 +489,6 @@ impl AuditLogger {
             .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         let id = uuid::Uuid::new_v4().to_string();
-        let user = {
-            #[cfg(unix)]
-            {
-                Self::format_audit_user(
-                    crate::core::privilege::invoking_uid().ok(),
-                    nix::unistd::geteuid().as_raw(),
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
-            }
-        };
-        let user = bounded_audit_field(&user);
 
         let mut entry = AuditEntry {
             id,
@@ -584,30 +586,11 @@ impl AuditLogger {
         Ok(())
     }
 
-    fn metadata_for_rotation(
-        path: &Path,
-        metadata: io::Result<std::fs::Metadata>,
-    ) -> Result<Option<std::fs::Metadata>, AuditError> {
-        match metadata {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(open_err(path, source)),
-        }
-    }
-
-    fn ignore_not_found_write(result: io::Result<()>, path: &Path) -> Result<(), AuditError> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(write_err(path, source)),
-        }
-    }
-
     fn rotate_if_needed(&mut self) -> Result<bool, AuditError> {
-        let Some(metadata) =
-            Self::metadata_for_rotation(&self.log_path, std::fs::symlink_metadata(&self.log_path))?
-        else {
-            return Ok(true);
+        let metadata = match std::fs::symlink_metadata(&self.log_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(source) => return Err(open_err(&self.log_path, source)),
         };
         if !metadata.file_type().is_file() {
             return Err(AuditError::Open {
@@ -627,11 +610,11 @@ impl AuditLogger {
                 .map_err(|source| write_err(&self.log_path, source))?;
         } else {
             let oldest = rotated_path(&self.log_path, self.max_archives);
-            Self::ignore_not_found_write(std::fs::remove_file(&oldest), &oldest)?;
+            ignore_not_found(std::fs::remove_file(&oldest), &oldest)?;
             for index in (1..self.max_archives).rev() {
                 let from = rotated_path(&self.log_path, index);
                 let to = rotated_path(&self.log_path, index + 1);
-                Self::ignore_not_found_write(std::fs::rename(&from, &to), &from)?;
+                ignore_not_found(std::fs::rename(&from, &to), &from)?;
             }
             let first = rotated_path(&self.log_path, 1);
             std::fs::rename(&self.log_path, &first)
@@ -661,6 +644,9 @@ impl AuditLogger {
                 path: path_str.to_owned(),
                 source,
             })?;
+            if line.is_empty() {
+                continue;
+            }
             *total_entries += 1;
 
             if let Ok(entry) = serde_json::from_str::<AuditEntry>(&line) {
@@ -797,12 +783,59 @@ impl AuditIntegrityReport {
     }
 }
 
+fn ignore_not_found(result: io::Result<()>, path: &Path) -> Result<(), AuditError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(write_err(path, source)),
+    }
+}
+
 #[cfg(test)]
 mod completeness_tests;
 #[cfg(test)]
 mod recovery_diagnostic_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rotation_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn rotate_if_needed_propagates_non_not_found_metadata_and_archive_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+
+        let mut bad_parent_logger = AuditLogger {
+            log_path: blocker.join("audit.jsonl"),
+            last_hash: "genesis".to_string(),
+            max_bytes: 1,
+            max_archives: 2,
+        };
+        assert!(matches!(
+            bad_parent_logger.rotate_if_needed(),
+            Err(AuditError::Open { .. })
+        ));
+
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(&log_path, b"0123456789").expect("write audit log");
+        let oldest_dir = rotated_path(&log_path, 2);
+        std::fs::create_dir(&oldest_dir).expect("create dir at oldest archive path");
+
+        let mut bad_archive_logger = AuditLogger {
+            log_path,
+            last_hash: "genesis".to_string(),
+            max_bytes: 1,
+            max_archives: 2,
+        };
+        assert!(matches!(
+            bad_archive_logger.rotate_if_needed(),
+            Err(AuditError::Write { .. })
+        ));
+    }
+}
 
 #[cfg(test)]
 mod archive_integrity_tests {
@@ -974,18 +1007,6 @@ mod archive_integrity_tests {
         #[cfg(unix)]
         {
             assert_eq!(AuditLogger::format_audit_user(None, 42), "uid:42");
-            assert!(
-                AuditLogger::open_existing_metadata(&rot_path, Err(io::Error::other("stat")))
-                    .is_err()
-            );
-            assert!(
-                AuditLogger::metadata_for_rotation(&rot_path, Err(io::Error::other("stat")))
-                    .is_err()
-            );
-            assert!(
-                AuditLogger::ignore_not_found_write(Err(io::Error::other("io")), &rot_path)
-                    .is_err()
-            );
             let archive_1 = rotated_path(&rot_path, 1);
             std::fs::write(&archive_1, vec![b'x'; MAX_AUDIT_ENTRY_BYTES + 16])
                 .expect("oversized archive line");
@@ -994,5 +1015,35 @@ mod archive_integrity_tests {
             std::os::unix::fs::symlink(&rot_path, &archive_1).expect("symlink archive 1");
             assert!(rot_logger.verify_integrity().is_err());
         }
+    }
+
+    #[test]
+    fn verify_integrity_skips_blank_lines_consistently_with_reader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blank_only = dir.path().join("blank.jsonl");
+        std::fs::write(&blank_only, "\n\r\n").expect("write blank log");
+        let logger = AuditLogger::new_in(&blank_only).expect("logger");
+        let report = logger.verify_integrity().expect("verify blank");
+        assert!(report.is_valid());
+        assert_eq!(report.total_entries, 0);
+        assert_eq!(report.valid_entries, 0);
+
+        let mixed = dir.path().join("mixed.jsonl");
+        let mut mixed_logger = AuditLogger::new_in(&mixed).expect("mixed logger");
+        mixed_logger
+            .log(
+                AuditEventType::SecurityAudit,
+                AuditSeverity::Info,
+                "r",
+                "e1",
+            )
+            .expect("log 1");
+        let content = std::fs::read_to_string(&mixed).expect("read");
+        std::fs::write(&mixed, format!("\n{content}\n")).expect("add blank lines");
+        let report = mixed_logger.verify_integrity().expect("verify mixed");
+        assert!(report.is_valid(), "{report:?}");
+        assert_eq!(report.total_entries, 1);
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(mixed_logger.get_recent(10).expect("recent").len(), 1);
     }
 }

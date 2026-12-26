@@ -1,10 +1,11 @@
 //! Exact public npm identities admitted before package materialization.
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
+
+const MAX_LOCK_PACKAGES: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NpmSpec {
@@ -160,8 +161,8 @@ impl NpmLock {
             "npm advisory review requires a version 3 lock"
         );
         ensure!(
-            (2..=4097).contains(&lock.packages.len()),
-            "npm lock inventory must contain 1 to 4096 packages"
+            (2..=MAX_LOCK_PACKAGES + 1).contains(&lock.packages.len()),
+            "npm lock inventory must contain 1 to {MAX_LOCK_PACKAGES} packages"
         );
         ensure!(
             registry_name(&requested.name),
@@ -226,30 +227,15 @@ impl NpmLock {
                 .version
                 .as_deref()
                 .context("npm lock package has no version")?;
-            exact_version(version)?;
             let resolved = entry
                 .resolved
                 .as_deref()
                 .context("npm lock package has no registry tarball")?;
-            let basename = name
-                .rsplit('/')
-                .next()
-                .context("npm package has no basename")?;
-            ensure!(
-                resolved == format!("https://registry.npmjs.org/{name}/-/{basename}-{version}.tgz"),
-                "npm lock tarball does not bind its public registry package and version"
-            );
             let integrity = entry
                 .integrity
                 .as_deref()
                 .context("npm lock package has no integrity")?;
-            let digest = integrity
-                .strip_prefix("sha512-")
-                .context("npm lock requires SHA-512 integrity")?;
-            ensure!(
-                STANDARD.decode(digest)?.len() == 64,
-                "npm lock has invalid SHA-512 integrity"
-            );
+            validate_public_tarball_entry(name, version, resolved, integrity, true)?;
             packages.insert(
                 path.clone(),
                 NpmPackage {
@@ -303,8 +289,8 @@ impl NpmLock {
     }
 }
 
-pub(crate) fn read_metadata(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read as _;
+/// Open a regular file without following symlinks or blocking on FIFOs (CWE-59 / CWE-400).
+pub(super) fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -313,13 +299,21 @@ pub(crate) fn read_metadata(path: &std::path::Path, limit: usize) -> Result<Vec<
         options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "npm metadata is not a regular file"
-    );
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_metadata(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = open_regular_nofollow(path)?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= limit, "npm metadata exceeds its byte limit");
+    ensure!(bytes.len() <= limit, "Metadata file exceeds its byte limit");
     Ok(bytes)
 }
 
@@ -328,11 +322,18 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
     use std::io::Read as _;
     let root = release.canonicalize()?;
     let npm = root.join("lib/node_modules/npm");
+    let bin_dir = root.join("bin");
+    let bin_npm = bin_dir.join("npm");
+    let bin_node = bin_dir.join("node");
     ensure!(
-        fs::symlink_metadata(&npm)?.is_dir(),
+        fs::symlink_metadata(&npm)?.is_dir() && npm.canonicalize()? == npm,
         "Bundled npm must have a real implementation directory"
     );
-    let mut pending = vec![npm.clone(), root.join("bin/npm"), root.join("bin/node")];
+    ensure!(
+        bin_dir.canonicalize()? == bin_dir,
+        "Managed bin directory must not traverse a symlink"
+    );
+    let mut pending = vec![npm.clone(), bin_npm.clone(), bin_node.clone()];
     let mut directories = std::collections::BTreeSet::new();
     let mut identity = BTreeMap::new();
     let mut entries = 0usize;
@@ -354,19 +355,20 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
             "npm implementation path contains a backslash"
         );
         let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
-        let target = path.canonicalize()?;
-        ensure!(
-            target.starts_with(&root),
-            "npm implementation escapes its managed release"
-        );
-        if path.starts_with(&npm) || path == root.join("bin/npm") {
-            ensure!(
-                target.starts_with(&npm),
-                "npm implementation escapes its package directory"
-            );
-        }
         let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_symlink() {
+        let is_symlink = metadata.is_symlink();
+        let (target, expected) = if is_symlink {
+            let target = path.canonicalize()?;
+            ensure!(
+                target.starts_with(&root),
+                "npm implementation escapes its managed release"
+            );
+            if path.starts_with(&npm) || path == bin_npm {
+                ensure!(
+                    target.starts_with(&npm),
+                    "npm implementation escapes its package directory"
+                );
+            }
             let target_name = target
                 .strip_prefix(&root)?
                 .to_str()
@@ -375,8 +377,11 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
                 format!("link:{relative}"),
                 hex::encode(Sha256::digest(target_name.as_bytes())),
             );
-        }
-        let expected = fs::symlink_metadata(&target)?;
+            let expected = fs::symlink_metadata(&target)?;
+            (target, expected)
+        } else {
+            (path.clone(), metadata)
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -409,8 +414,8 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
             expected.is_file(),
             "npm implementation contains a special file"
         );
-        let is_node = path == root.join("bin/node");
-        let binary = is_node || path == root.join("bin/npm");
+        let is_node = path == bin_node;
+        let binary = is_node || path == bin_npm;
         #[cfg(unix)]
         if binary {
             use std::os::unix::fs::PermissionsExt as _;
@@ -430,16 +435,8 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
             expected.len() <= limit,
             "npm implementation file exceeds its byte limit"
         );
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
-        let mut file = options.open(&target)?;
+        let mut file = open_regular_nofollow(&target)?;
         let opened = file.metadata()?;
-        ensure!(opened.is_file(), "npm implementation is not a regular file");
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -470,11 +467,27 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
             digest.update(&buffer[..count]);
         }
         let after = file.metadata()?;
+        let path_unchanged = if is_symlink {
+            path.canonicalize()? == target
+        } else {
+            let current = fs::symlink_metadata(&path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                !current.is_symlink()
+                    && current.dev() == opened.dev()
+                    && current.ino() == opened.ino()
+            }
+            #[cfg(not(unix))]
+            {
+                !current.is_symlink()
+            }
+        };
         ensure!(
             bytes == opened.len()
                 && after.len() == opened.len()
                 && after.modified()? == opened.modified()?
-                && path.canonicalize()? == target,
+                && path_unchanged,
             "npm implementation changed while hashing it"
         );
         identity.insert(relative, hex::encode(digest.finalize()));
@@ -486,6 +499,36 @@ pub(crate) fn manager_identity(release: &std::path::Path) -> Result<BTreeMap<Str
         "Managed Node/npm content identity is incomplete"
     );
     Ok(identity)
+}
+
+fn validate_public_tarball_entry(
+    name: &str,
+    version: &str,
+    resolved: &str,
+    integrity: &str,
+    require_sha512: bool,
+) -> Result<()> {
+    exact_version(version)?;
+    let basename = name
+        .rsplit('/')
+        .next()
+        .context("npm package has no basename")?;
+    ensure!(
+        resolved == format!("https://registry.npmjs.org/{name}/-/{basename}-{version}.tgz"),
+        "npm lock tarball does not bind its public registry package and version"
+    );
+    if require_sha512 {
+        ensure!(
+            integrity.starts_with("sha512-") && super::project_lock::valid_integrity(integrity),
+            "npm lock requires valid SHA-512 integrity"
+        );
+    } else {
+        ensure!(
+            super::project_lock::valid_integrity(integrity),
+            "npm lock has invalid integrity"
+        );
+    }
+    Ok(())
 }
 
 fn exact_version(version: &str) -> Result<()> {
@@ -568,28 +611,19 @@ pub(crate) fn project_coordinates_with_workspaces(
         let installed = relative.rsplit("/node_modules/").next().unwrap_or_default();
         let name = entry.name.as_deref().unwrap_or(installed);
         let version = entry.version.as_deref().unwrap_or_default();
-        let basename = name.rsplit('/').next().unwrap_or_default();
+        let resolved = entry.resolved.as_deref().unwrap_or_default();
+        let integrity = entry.integrity.as_deref().unwrap_or_default();
         if entry.link
             || !relative.split("/node_modules/").all(registry_name)
             || !registry_name(name)
-            || version.len() > 128
-            || exact_version(version).is_err()
-            || !entry
-                .integrity
-                .as_deref()
-                .is_some_and(super::project_lock::valid_integrity)
-            || entry.resolved.as_deref()
-                != Some(
-                    format!("https://registry.npmjs.org/{name}/-/{basename}-{version}.tgz")
-                        .as_str(),
-                )
+            || validate_public_tarball_entry(name, version, resolved, integrity, false).is_err()
         {
             incomplete = true;
             continue;
         }
         public.insert((name.to_owned(), version.to_owned()));
         ensure!(
-            public.len() < 4096,
+            public.len() <= MAX_LOCK_PACKAGES,
             "Project exceeds the dependency review limit"
         );
     }
@@ -701,6 +735,19 @@ mod tests {
         std::fs::remove_file(&imported).unwrap();
         symlink("..", root.join("lib/node_modules/npm/lib/cycle")).unwrap();
         assert!(manager_identity(&root).is_err());
+        std::fs::remove_file(root.join("lib/node_modules/npm/lib/cycle")).unwrap();
+
+        // Symlink inside npm pointing inside release root but outside npm package dir must fail.
+        let escape_pkg = root.join("lib/node_modules/npm/lib/escape_pkg.js");
+        symlink(root.join("bin/node"), &escape_pkg).unwrap();
+        assert!(manager_identity(&root).is_err());
+        std::fs::remove_file(&escape_pkg).unwrap();
+
+        // Symlink for bin/node inside the release root is permitted (not subject to npm-dir check).
+        let node_real = root.join("bin/node-real");
+        std::fs::rename(root.join("bin/node"), &node_real).unwrap();
+        symlink("node-real", root.join("bin/node")).unwrap();
+        assert!(manager_identity(&root).is_ok());
     }
 
     #[cfg(target_os = "linux")]
@@ -1062,7 +1109,11 @@ mod tests {
         let path = directory.path().join("metadata");
         std::fs::write(&path, b"12345678")?;
         assert_eq!(read_metadata(&path, 8)?, b"12345678");
-        assert!(read_metadata(&path, 4).is_err());
+        let limit_err = read_metadata(&path, 4).expect_err("oversized metadata must fail");
+        assert_eq!(
+            limit_err.to_string(),
+            "Metadata file exceeds its byte limit"
+        );
         assert!(read_metadata(directory.path(), 8).is_err());
         #[cfg(unix)]
         {
@@ -1078,6 +1129,25 @@ mod tests {
             .expect("create the native FIFO fixture");
             assert!(read_metadata(&pipe, 8).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn project_coordinates_enforces_exact_max_lock_packages_bound() -> Result<()> {
+        let mut packages = serde_json::Map::new();
+        packages.insert(String::new(), json!({}));
+        for index in 0..MAX_LOCK_PACKAGES {
+            let name = format!("pkg-{index}");
+            packages.insert(format!("node_modules/{name}"), package(&name, "1.0.0"));
+        }
+        let at_limit = json!({ "lockfileVersion": 3, "packages": packages });
+        let (coords, incomplete) = project_coordinates(&serde_json::to_vec(&at_limit)?)?;
+        assert_eq!(coords.len(), MAX_LOCK_PACKAGES);
+        assert!(!incomplete);
+
+        let mut over_limit = at_limit;
+        over_limit["packages"]["node_modules/pkg-overflow"] = package("pkg-overflow", "1.0.0");
+        assert!(project_coordinates(&serde_json::to_vec(&over_limit)?).is_err());
         Ok(())
     }
 }
