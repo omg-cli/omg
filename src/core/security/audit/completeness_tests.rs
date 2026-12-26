@@ -152,69 +152,16 @@ impl tracing::Subscriber for MessageCapture {
 }
 
 async fn capture_in_isolated_child(test_name: &str) -> anyhow::Result<bool> {
-    use anyhow::Context;
-
     const CHILD_MARKER: &str = "OMG_AUDIT_CAPTURE_ISOLATED_CHILD";
     if std::env::var_os(CHILD_MARKER).as_deref() != Some(std::ffi::OsStr::new(test_name)) {
         // A temporary subscriber shares callsite registration with parallel
         // tests. Run this same real logging oracle in a fresh test process.
-        use tokio::io::AsyncReadExt;
-        const MAX_CAPTURE: u64 = 256 * 1024;
-        let mut child = tokio::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", test_name, "--nocapture", "--color", "never"])
-            .env(CHILD_MARKER, test_name)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stdout = child.stdout.take().context("child stdout must be piped")?;
-        let stderr = child.stderr.take().context("child stderr must be piped")?;
-        let capture = async {
-            let (status, stdout, stderr) = tokio::try_join!(
-                child.wait(),
-                async {
-                    let mut bytes = Vec::new();
-                    stdout.take(MAX_CAPTURE + 1).read_to_end(&mut bytes).await?;
-                    Ok::<_, std::io::Error>(bytes)
-                },
-                async {
-                    let mut bytes = Vec::new();
-                    stderr.take(MAX_CAPTURE + 1).read_to_end(&mut bytes).await?;
-                    Ok::<_, std::io::Error>(bytes)
-                },
-            )?;
-            Ok::<_, std::io::Error>((status, stdout, stderr))
-        };
-        let (status, stdout, stderr) =
-            match tokio::time::timeout(std::time::Duration::from_secs(20), capture).await {
-                Ok(Ok(output)) => output,
-                result => {
-                    // Kill only this owned child, then reap it before returning.
-                    if child.try_wait()?.is_none() {
-                        child.kill().await?;
-                    }
-                    child.wait().await?;
-                    anyhow::bail!("isolated audit capture did not complete: {result:?}");
-                }
-            };
-        anyhow::ensure!(
-            stdout.len() <= MAX_CAPTURE as usize && stderr.len() <= MAX_CAPTURE as usize,
-            "isolated audit capture output exceeded its bound"
-        );
-        let stdout = String::from_utf8(stdout)?;
-        let stderr = String::from_utf8(stderr)?;
-        anyhow::ensure!(
-            status.success(),
-            "isolated audit capture failed: {status}\n{stdout}\n{stderr}"
-        );
-        anyhow::ensure!(
-            stdout
-                .lines()
-                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
-            "isolated audit capture must execute exactly one passing test: {stdout}"
-        );
-        println!("AUDIT_CAPTURE_CHILD_BEGIN\n{stdout}\n{stderr}\nAUDIT_CAPTURE_CHILD_END");
+        super::recovery_diagnostic_tests::isolated_child(
+            test_name,
+            CHILD_MARKER,
+            std::ffi::OsStr::new(test_name),
+        )
+        .await?;
         return Ok(true);
     }
     Ok(false)

@@ -6,12 +6,16 @@
 //! File sealing semantics: https://man7.org/linux/man-pages/man2/memfd_create.2.html
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::Seek;
+#[cfg(target_os = "linux")]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "/__omg_archive/";
+#[cfg(target_os = "linux")]
 const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -25,8 +29,11 @@ pub struct ArchiveSnapshot {
 
 /// Keep the internal descriptor transport out of user-facing package labels.
 pub fn display_target(path: &str) -> &str {
-    if is_handoff(path) {
-        path.rsplit('/').next().unwrap_or(path)
+    if let Some(rest) = path.strip_prefix(PREFIX) {
+        rest.split('/')
+            .nth(4)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(path)
     } else {
         path
     }
@@ -36,6 +43,7 @@ pub fn is_handoff(path: &str) -> bool {
     path.starts_with(PREFIX)
 }
 
+#[cfg(target_os = "linux")]
 fn digest(file: &mut File) -> Result<String> {
     file.rewind()?;
     let mut hash = Sha256::new();
@@ -61,15 +69,6 @@ fn validate_file_trust(file: &File, invoking_uid: u32, label: &str) -> Result<()
         "Untrusted {label} ownership or permissions"
     );
     Ok(())
-}
-
-/// Open a local path without following symlinks or blocking on FIFOs (CWE-59 / CWE-400).
-fn open_nofollow_nonblock(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -135,11 +134,11 @@ impl ArchiveSnapshot {
             .to_owned();
         // Validate the opened file, not just an earlier stat of its pathname.
         let invoking_uid = crate::core::privilege::invoking_uid()?;
-        let source = open_nofollow_nonblock(&canonical)?;
+        let source = super::npm::open_regular_nofollow(&canonical)?;
         validate_file_trust(&source, invoking_uid, "package file")?;
         let (file, digest) = sealed_copy(source)?;
         let signature_path = PathBuf::from(format!("{}.sig", canonical.display()));
-        let signature = match open_nofollow_nonblock(&signature_path) {
+        let signature = match super::npm::open_regular_nofollow(&signature_path) {
             Ok(source) => {
                 validate_file_trust(&source, invoking_uid, "package signature file")?;
                 Some(sealed_copy(source)?)
@@ -175,12 +174,10 @@ impl ArchiveSnapshot {
         Ok(cloned)
     }
 
-    /// Re-hash the sealed descriptor so callers can bind parsed metadata to
-    /// the exact bytes retained across elevation (constant-time comparison).
+    /// Verify `expected` against the sealed snapshot's verified SHA-256 digest
+    /// in constant time without re-hashing the immutable memfd.
     pub fn verify_sha256(&self, expected: &str) -> Result<()> {
-        let mut reader = self.reader()?;
-        let actual = digest(&mut reader)?;
-        let actual_bytes = actual.as_bytes();
+        let actual_bytes = self.digest.as_bytes();
         let expected_bytes = expected.as_bytes();
         let equal = actual_bytes.len() == expected_bytes.len()
             && actual_bytes
@@ -260,29 +257,24 @@ fn original_field<'a>(name: &'a str, path: Option<&'a str>) -> &'a str {
         .unwrap_or(name)
 }
 
+#[cfg(target_os = "linux")]
 fn open_sealed(pid: u32, fd: u32, expected: &str) -> Result<File> {
+    use rustix::fs::{SealFlags, fcntl_get_seals};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     anyhow::ensure!(
         expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid package digest"
     );
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NONBLOCK);
-    }
-    let mut file = options.open(format!("/proc/{pid}/fd/{fd}"))?;
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{SealFlags, fcntl_get_seals};
-        let seals = fcntl_get_seals(&file)?;
-        anyhow::ensure!(
-            seals
-                .contains(SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL),
-            "Package handoff is not immutable"
-        );
-    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(format!("/proc/{pid}/fd/{fd}"))?;
+    let seals = fcntl_get_seals(&file)?;
+    anyhow::ensure!(
+        seals.contains(SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL),
+        "Package handoff is not immutable"
+    );
     let metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file() && metadata.len() <= MAX_ARCHIVE_BYTES,
@@ -293,6 +285,11 @@ fn open_sealed(pid: u32, fd: u32, expected: &str) -> Result<File> {
         "Package changed after approval"
     );
     Ok(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_sealed(_pid: u32, _fd: u32, _expected: &str) -> Result<File> {
+    anyhow::bail!("Immutable local package handoff requires Linux")
 }
 
 fn is_archive_input(target: &str) -> bool {
@@ -510,6 +507,14 @@ mod tests {
     fn display_target_hides_handoff_prefix() {
         assert_eq!(
             display_target("/__omg_archive/1/3/deadbeef/none/foo.pkg.tar.zst"),
+            "foo.pkg.tar.zst"
+        );
+        assert_eq!(
+            display_target("/__omg_archive/1/3/deadbeef/none/foo.pkg.tar.zst/"),
+            "foo.pkg.tar.zst"
+        );
+        assert_eq!(
+            display_target("/__omg_archive/1/3/deadbeef/none/foo.pkg.tar.zst/tmp/foo.pkg.tar.zst"),
             "foo.pkg.tar.zst"
         );
         assert_eq!(display_target("foo.pkg.tar.zst"), "foo.pkg.tar.zst");

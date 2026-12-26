@@ -25,8 +25,6 @@ pub struct Sbom {
     pub metadata: SbomMetadata,
     pub components: Vec<SbomComponent>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub dependencies: Vec<SbomDependency>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub vulnerabilities: Vec<SbomVulnerability>,
 }
 
@@ -37,10 +35,6 @@ pub struct SbomMetadata {
     pub tools: Vec<SbomTool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component: Option<SbomComponent>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub manufacture: Option<SbomOrganization>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supplier: Option<SbomOrganization>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -52,19 +46,10 @@ pub struct SbomTool {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct SbomOrganization {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<Vec<String>>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SbomComponent {
     #[serde(rename = "type")]
     pub component_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mime_type: Option<String>,
     #[serde(rename = "bom-ref", skip_serializing_if = "Option::is_none")]
     pub bom_ref: Option<String>,
     pub name: String,
@@ -76,10 +61,6 @@ pub struct SbomComponent {
     pub purl: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub licenses: Vec<SbomLicense>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub hashes: Vec<SbomHash>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub external_references: Vec<SbomExternalRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<Vec<SbomProperty>>,
 }
@@ -128,31 +109,9 @@ pub struct SbomLicenseInfo {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct SbomHash {
-    pub alg: String,
-    pub content: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct SbomExternalRef {
-    #[serde(rename = "type")]
-    pub ref_type: String,
-    pub url: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SbomProperty {
     pub name: String,
     pub value: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SbomDependency {
-    #[serde(rename = "ref")]
-    pub dep_ref: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -347,11 +306,8 @@ mod tests {
                     version: "0.1.0".to_string(),
                 }],
                 component: None,
-                manufacture: None,
-                supplier: None,
             },
             components: vec![],
-            dependencies: vec![],
             vulnerabilities: vec![],
         }
     }

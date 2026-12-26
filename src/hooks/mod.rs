@@ -8,7 +8,6 @@ mod detect;
 mod resolve;
 mod templates;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -18,56 +17,67 @@ use crate::core::paths;
 use self::detect::detect_versions_for_hook;
 #[cfg(test)]
 use self::detect::{
-    detect_versions_with_env, parse_global_json_file, parse_go_mod_file, parse_tool_versions_file,
-    read_pin_file,
+    detect_versions_with_env, parse_global_json_content, parse_go_mod_content,
+    parse_tool_versions_content, read_pin_file_checked,
 };
 #[cfg(test)]
 use self::resolve::{
-    flat_version_bin_path, node_version_bin_path, nvm_node_bin, resolve_installed_version_req,
-    resolve_node_bin_path, resolve_nvm_alias, selected_runtime_paths_in, validated_runtime_bin_dir,
+    nvm_node_bin, resolve_installed_version_req, resolve_node_bin_path, resolve_nvm_alias,
+    selected_runtime_paths_in, validated_runtime_bin_dir,
 };
-use self::templates::{BASH_HOOK, FISH_HOOK, ZSH_HOOK, fish_single_quoted};
+#[cfg(test)]
+use self::templates::FISH_HOOK;
+use self::templates::{fish_single_quoted, render_hook};
 
 pub use self::detect::{detect_versions, get_active_versions};
 pub use self::resolve::build_path_additions;
 pub(crate) use self::resolve::{normalize_version_req, selected_runtime_paths};
 pub(crate) use self::templates::posix_single_quoted;
 
+const MAX_SHELL_RC_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HookShell {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+impl std::str::FromStr for HookShell {
+    type Err = anyhow::Error;
+
+    fn from_str(shell: &str) -> Result<Self> {
+        if shell.eq_ignore_ascii_case("zsh") {
+            Ok(Self::Zsh)
+        } else if shell.eq_ignore_ascii_case("bash") {
+            Ok(Self::Bash)
+        } else if shell.eq_ignore_ascii_case("fish") {
+            Ok(Self::Fish)
+        } else {
+            anyhow::bail!("Unsupported shell: {shell}. Supported: zsh, bash, fish")
+        }
+    }
+}
+
 /// Print the shell hook script to be added to shell rc file
 ///
 /// Usage: eval "$(omg hook zsh)"
 pub fn print_hook(shell: &str) -> Result<()> {
-    let normalized = shell.to_lowercase();
-    let script = match normalized.as_str() {
-        "zsh" => ZSH_HOOK,
-        "bash" => BASH_HOOK,
-        "fish" => FISH_HOOK,
-        _ => {
-            anyhow::bail!("Unsupported shell: {shell}. Supported: zsh, bash, fish");
-        }
-    };
+    let shell: HookShell = shell.parse()?;
     let status_path = paths::fast_status_path().to_string_lossy().into_owned();
-    let quoted_status_path = if normalized == "fish" {
-        fish_single_quoted(&status_path)
-    } else {
-        posix_single_quoted(&status_path)
-    };
-
-    println!(
-        "{}",
-        script.replace("__OMG_STATUS_FILE__", &quoted_status_path)
-    );
+    println!("{}", render_hook(shell, &status_path));
     Ok(())
 }
 
-fn hook_line(shell: &str) -> String {
-    match shell.to_lowercase().as_str() {
-        "fish" => "omg hook fish | source".to_string(),
-        other => format!("eval \"$(omg hook {other})\""),
+fn hook_line(shell: HookShell) -> &'static str {
+    match shell {
+        HookShell::Fish => "omg hook fish | source",
+        HookShell::Bash => "eval \"$(omg hook bash)\"",
+        HookShell::Zsh => "eval \"$(omg hook zsh)\"",
     }
 }
 
-fn without_hook(content: &str, shell: &str) -> String {
+fn without_hook(content: &str, shell: HookShell) -> String {
     let hook = hook_line(shell);
     let mut kept: Vec<&str> = Vec::new();
     for line in content.split_inclusive('\n') {
@@ -99,63 +109,26 @@ fn without_hook(content: &str, shell: &str) -> String {
     kept.concat()
 }
 
-fn rc_file_for_shell(shell: &str) -> Result<PathBuf> {
+fn rc_file_for_shell(shell: HookShell) -> Result<PathBuf> {
     let home = dirs::home_dir().context("No home directory for shell hook removal")?;
-    let relative = match shell.to_lowercase().as_str() {
-        "bash" => ".bashrc",
-        "zsh" => ".zshrc",
-        "fish" => ".config/fish/config.fish",
-        _ => anyhow::bail!("Unsupported shell: {shell}. Supported: zsh, bash, fish"),
+    let relative = match shell {
+        HookShell::Bash => ".bashrc",
+        HookShell::Zsh => ".zshrc",
+        HookShell::Fish => ".config/fish/config.fish",
     };
     Ok(home.join(relative))
+}
+
+fn read_regular_rc_file(rc: &Path, max_bytes: u64) -> Result<Option<String>> {
+    crate::config::mise_env::read_bounded_regular_file_with_limit(rc, max_bytes)
 }
 
 /// Remove OMG shell integration lines from the shell's rc file, keeping a
 /// `.omg-backup` copy. Returns whether anything was removed.
 ///
-const MAX_SHELL_RC_BYTES: u64 = 1024 * 1024;
-
-fn read_regular_rc_file(rc: &Path, max_bytes: u64) -> Result<Option<String>> {
-    use std::io::Read as _;
-
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    }
-    let file = match options.open(rc) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Refusing to open symlink-managed or inaccessible shell config {}",
-                    rc.display()
-                )
-            });
-        }
-    };
-    anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "Shell config must be a regular file: {}",
-        rc.display()
-    );
-    let mut content = String::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_string(&mut content)
-        .with_context(|| format!("Failed to read shell config {}", rc.display()))?;
-    anyhow::ensure!(
-        content.len() as u64 <= max_bytes,
-        "Shell config exceeds {max_bytes} bytes: {}",
-        rc.display()
-    );
-    Ok(Some(content))
-}
-
 /// Refuses symlink-managed rc files instead of replacing their link with a copy.
 pub fn remove_hook(shell: &str) -> Result<bool> {
+    let shell: HookShell = shell.parse()?;
     let rc = rc_file_for_shell(shell)?;
     let Some(content) = read_regular_rc_file(&rc, MAX_SHELL_RC_BYTES)? else {
         return Ok(false);
@@ -182,11 +155,7 @@ pub fn remove_hook(shell: &str) -> Result<bool> {
 /// This is the fast path - only outputs changes when version changes.
 /// Target: <10ms execution time
 pub fn hook_env(shell: &str) -> Result<()> {
-    // SECURITY: Validate shell
-    if !matches!(shell.to_lowercase().as_str(), "zsh" | "bash" | "fish") {
-        anyhow::bail!("Unsupported shell: {shell}");
-    }
-
+    let shell: HookShell = shell.parse()?;
     let cwd = std::env::current_dir()?;
     print!("{}", hook_env_output(shell, &cwd)?);
     Ok(())
@@ -195,13 +164,13 @@ pub fn hook_env(shell: &str) -> Result<()> {
 /// Automatic prompts only select installed runtimes. Project environment
 /// assignments (including prompt/loader variables), files, paths and scripts
 /// require explicit `omg run` or task execution, where their semantics remain.
-fn hook_env_output(shell: &str, cwd: &Path) -> Result<String> {
+fn hook_env_output(shell: HookShell, cwd: &Path) -> Result<String> {
     use std::fmt::Write as _;
     let versions = detect_versions_for_hook(cwd);
     let additions = build_path_additions(&versions)?;
     let mut output = String::new();
-    match shell.to_ascii_lowercase().as_str() {
-        "bash" | "zsh" => {
+    match shell {
+        HookShell::Bash | HookShell::Zsh => {
             if !additions.is_empty() {
                 let quoted: Vec<String> = additions
                     .iter()
@@ -218,7 +187,7 @@ fn hook_env_output(shell: &str, cwd: &Path) -> Result<String> {
                 writeln!(output, "unset _omg_base")?;
             }
         }
-        "fish" => {
+        HookShell::Fish => {
             if !additions.is_empty() {
                 let paths = additions
                     .iter()
@@ -234,7 +203,6 @@ fn hook_env_output(shell: &str, cwd: &Path) -> Result<String> {
                 writeln!(output, "set -gx PATH $_OMG_PATH_PREFIX {paths} $_omg_base")?;
             }
         }
-        _ => anyhow::bail!("Unsupported shell: {shell}"),
     }
     Ok(output)
 }
@@ -245,12 +213,21 @@ mod tests;
 
 #[cfg(test)]
 mod coverage_tests {
-    use super::{read_regular_rc_file, without_hook};
+    use super::{HookShell, hook_env, read_regular_rc_file, without_hook};
+
+    #[test]
+    fn hook_shell_parses_case_insensitively_and_rejects_unknown() {
+        assert_eq!("ZSH".parse::<HookShell>().unwrap(), HookShell::Zsh);
+        assert_eq!("Bash".parse::<HookShell>().unwrap(), HookShell::Bash);
+        assert_eq!("fish".parse::<HookShell>().unwrap(), HookShell::Fish);
+        assert!("tcsh".parse::<HookShell>().is_err());
+        assert!(hook_env("tcsh").is_err());
+    }
 
     #[test]
     fn without_hook_removes_bare_hook_line_without_header() {
         let input = "export FOO=1\neval \"$(omg hook bash)\"\n";
-        assert_eq!(without_hook(input, "bash"), "export FOO=1\n");
+        assert_eq!(without_hook(input, HookShell::Bash), "export FOO=1\n");
     }
 
     #[test]
