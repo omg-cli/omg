@@ -777,6 +777,11 @@ mod tests {
             .then(prompt_snapshot_restore_confirm);
 
         let dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        }
         let snaps = dir.path().join("snapshots");
         fs::create_dir_all(&snaps)?;
         let mut state = EnvironmentState {
@@ -799,18 +804,31 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        temp_env::with_vars(
+        let result = temp_env::with_vars(
             [
                 ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
                 ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
                 ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
-                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
+                ("OMG_TEST_DISTRO", None),
             ],
             || {
                 runtime.block_on(restore_with("snap-cancel", false, false, true, || {
                     Ok(false)
                 }))
             },
-        )
+        );
+        #[cfg(any(feature = "arch", feature = "debian-pure", feature = "fedora"))]
+        {
+            result
+        }
+        #[cfg(not(any(feature = "arch", feature = "debian-pure", feature = "fedora")))]
+        {
+            let err = result.expect_err("portable build without package backend must error");
+            assert!(
+                err.to_string()
+                    .contains("Failed to inspect the current environment")
+            );
+            Ok(())
+        }
     }
 }

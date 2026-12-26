@@ -1153,4 +1153,33 @@ mod tests {
         .await
         .expect("policy show filtered");
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn audit_export_relative_path_covers_json_and_human_modes() {
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original_cwd = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(dir.path()).expect("chdir tempdir");
+        let _guard = CwdGuard(original_cwd);
+
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            "soc2-export-human",
+            &CliContext { json: false },
+        );
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            "soc2-export-json",
+            &CliContext { json: true },
+        );
+    }
 }

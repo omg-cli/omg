@@ -351,12 +351,13 @@ impl TerminalInputWorker {
         self.pause.store(true, Ordering::Release);
         loop {
             tokio::select! {
-                _ = self.paused_rx.recv() => break,
+                biased;
                 ev = self.event_rx.recv() => {
                     if ev.is_none() {
                         break;
                     }
                 }
+                _ = self.paused_rx.recv() => break,
             }
         }
     }
@@ -1595,6 +1596,26 @@ mod tests {
         .expect_err("alternate screen write must fail");
         assert!(alt_err.to_string().contains("write failed"));
 
+        let alt_err_clean = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(FailingWriter)),
+                create_terminal: Box::new(|_| Err(io::Error::other("unreachable"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect_err("alternate screen write must fail with clean raw cleanup");
+        assert!(alt_err_clean.to_string().contains("write failed"));
+
         let init_err = run_tui_with(
             &mut app,
             true,
@@ -1614,6 +1635,26 @@ mod tests {
         .await
         .expect_err("terminal init must fail");
         assert!(init_err.to_string().contains("terminal init failed"));
+
+        let init_err_clean = run_tui_with(
+            &mut app,
+            true,
+            TerminalHooks {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(|_| Err(io::Error::other("terminal init failed"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
+            },
+        )
+        .await
+        .expect_err("terminal init must fail with clean cleanup");
+        assert!(init_err_clean.to_string().contains("terminal init failed"));
 
         let panic_res = std::panic::AssertUnwindSafe(run_tui_with(
             &mut app,
