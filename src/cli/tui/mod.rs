@@ -542,6 +542,19 @@ async fn recv_daemon_status(_rx: &mut ()) -> Option<()> {
     std::future::pending().await
 }
 
+async fn execute_confirmed_action<W: io::Write + Send>(
+    input: &mut TerminalInputWorker,
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    app: &mut app::App,
+    action: app::ConfirmationAction,
+    run_action: &mut impl TerminalActionRunner<W>,
+) -> Result<()> {
+    input.pause().await;
+    let action_result = run_action.run(terminal, app, action).await;
+    input.resume();
+    action_result
+}
+
 async fn run_app<W: io::Write + Send>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     app: &mut app::App,
@@ -767,10 +780,14 @@ async fn run_app<W: io::Write + Send>(
                         }
 
                         if let Some(action) = terminal_action {
-                            input.pause().await;
-                            let action_result = run_action.run(terminal, app, action).await;
-                            input.resume();
-                            action_result?;
+                            execute_confirmed_action(
+                                &mut input,
+                                terminal,
+                                app,
+                                action,
+                                &mut run_action,
+                            )
+                            .await?;
                         }
                         needs_redraw = true;
                     }
