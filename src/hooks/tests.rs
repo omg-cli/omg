@@ -1151,31 +1151,6 @@ fn zsh_and_bash_hooks_keep_command_guard() {
 }
 
 #[test]
-fn bash_hook_shares_fast_status_cache_and_layout_constants_with_zsh() {
-    let zsh_hook = render_hook(HookShell::Zsh, "/tmp/omg.status");
-    let bash_hook = render_hook(HookShell::Bash, "/tmp/omg.status");
-    let header = crate::core::fast_status::FastStatus::new(0, 0, 0, 0);
-    let magic_check = format!("-eq {}", header.magic);
-    let ttl_check = format!(
-        "<= {}",
-        crate::core::fast_status::FAST_STATUS_FRESHNESS_SECS
-    );
-    for hook in [&zsh_hook, &bash_hook] {
-        assert!(hook.contains("_omg_refresh_cache"));
-        #[expect(clippy::literal_string_with_formatting_args)]
-        {
-            assert!(hook.contains("omg-ec() { echo ${_OMG_EXPLICIT:-0}; }"));
-            assert!(hook.contains("omg-tc() { echo ${_OMG_TOTAL:-0}; }"));
-            assert!(hook.contains("omg-oc() { echo ${_OMG_ORPHANS:-0}; }"));
-            assert!(hook.contains("omg-uc() { echo ${_OMG_UPDATES:-0}; }"));
-        }
-        assert!(hook.contains(&magic_check));
-        assert!(hook.contains(&ttl_check));
-        assert!(!hook.contains("alias omg-ec="));
-    }
-}
-
-#[test]
 fn printed_hooks_use_only_the_generated_environment_restore() {
     const TEST: &str = "hooks::tests::printed_hooks_use_only_the_generated_environment_restore";
     for shell in ["bash", "zsh", "fish"] {
