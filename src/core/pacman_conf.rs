@@ -594,6 +594,34 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn missing_pacman_config_is_not_replaced_with_fabricated_repositories() {
+        const NAME: &str = "core::pacman_conf::tests::missing_pacman_config_is_not_replaced_with_fabricated_repositories";
+        if crate::config::Settings::rerun_test_unprivileged(NAME) {
+            return;
+        }
+        if crate::core::testing::run_isolated_test(NAME) {
+            return;
+        }
+        assert!(!crate::core::is_root(), "fixture must run as ordinary user");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let missing = directory.path().join("missing-pacman.conf");
+
+        temp_env::with_var("OMG_PACMAN_CONF", Some(missing.as_os_str()), || {
+            let conf_path = crate::core::paths::pacman_conf_path();
+            assert_eq!(conf_path, missing);
+            let error = PacmanConfig::parse(&conf_path)
+                .expect_err("missing pacman config must be reported explicitly");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to resolve pacman configuration"),
+                "{error:#}"
+            );
+        });
+    }
+
+    #[test]
     fn file_parser_applies_includes_in_options_and_repository_sections() {
         let directory = tempfile::tempdir().expect("temp dir");
         let options = directory.path().join("options.conf");
