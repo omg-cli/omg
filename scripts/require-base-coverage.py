@@ -257,6 +257,46 @@ def ensure_source_commit(repo, commit):
         raise ValueError("Acquired source commit identity mismatch")
 
 
+def first_parent(repo, commit):
+    commit = sha(commit)
+    command = ["git", "-C", str(repo)]
+    parent = subprocess.run(command + ["rev-parse", "--verify", commit + "^1"],
+                            capture_output=True, text=True, timeout=30)
+    if parent.returncode != 0:
+        subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(repo),
+                        "fetch", "--no-auto-maintenance", "--no-tags", "--depth=2", "origin", commit],
+                       check=False, capture_output=True, timeout=180)
+        parent = subprocess.run(command + ["rev-parse", "--verify", commit + "^1"],
+                                capture_output=True, text=True, timeout=30)
+    if parent.returncode != 0:
+        return None
+    return sha(parent.stdout.strip())
+
+
+def resolve_base_run(repo, base_sha, workflow_id, max_ancestors=5):
+    try:
+        return base_sha, successful_base_run(base_sha, workflow_id)
+    except ValueError as error:
+        if str(error) != "No successful main coverage run for the exact base commit":
+            raise
+    candidate = base_sha
+    for _ in range(max_ancestors):
+        parent = first_parent(repo, candidate)
+        if parent is None:
+            break
+        try:
+            run = successful_base_run(parent, workflow_id)
+        except ValueError as error:
+            if str(error) != "No successful main coverage run for the exact base commit":
+                raise
+            candidate = parent
+            continue
+        print(f"Base commit {base_sha} has no successful main coverage run; "
+              f"using nearest successful first-parent ancestor {parent}", flush=True)
+        return parent, run
+    raise ValueError("No successful main coverage run for the exact base commit")
+
+
 def main():
     if os.environ["GITHUB_REPOSITORY"] != REPOSITORY:
         raise ValueError("Unexpected coverage repository")
@@ -272,23 +312,24 @@ def main():
         raise ValueError("Current coverage run attempt no longer matches this job")
     workflow_id = api(f"repos/{REPOSITORY}/actions/workflows/coverage.yml")["id"]
     validate_run(current, head_sha, event_name, workflow_id)
-    base = successful_base_run(base_sha, workflow_id)
+    resolved_base_sha, base = resolve_base_run(Path.cwd(), base_sha, workflow_id)
+    ensure_source_commit(Path.cwd(), resolved_base_sha)
     root = Path("coverage-comparison")
     root.mkdir(exist_ok=False)
-    base_pair, base_attempt, base_job = coverage_artifacts(base, base_sha)
+    base_pair, base_attempt, base_job = coverage_artifacts(base, resolved_base_sha)
     head_pair, head_attempt, head_job = coverage_artifacts(current, head_sha)
-    base_artifact, base_report = download(base, base_sha, root / "base", artifact=base_pair["coverage-lcov"])
+    base_artifact, base_report = download(base, resolved_base_sha, root / "base", artifact=base_pair["coverage-lcov"])
     head_artifact, head_report = download(current, head_sha, root / "head", artifact=head_pair["coverage-lcov"])
     receipt = {"base_producer_attempt": base_attempt, "head_producer_attempt": head_attempt,
                "base_producer_job": base_job, "head_producer_job": head_job,
-               "base_sha": base_sha, "head_sha": head_sha,
+               "base_sha": resolved_base_sha, "head_sha": head_sha,
                "base_run": base["id"], "head_run": current_id,
                "base_artifact": base_artifact["id"], "head_artifact": head_artifact["id"]}
     (root / "identity.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     result = subprocess.run([sys.executable, str(Path(__file__).with_name("check-line-coverage.py")),
                              "--diff-coverage",
                              "--base", str(base_report), "--head", str(head_report),
-                             "--source-repo", str(Path.cwd()), "--base-sha", base_sha, "--head-sha", head_sha],
+                             "--source-repo", str(Path.cwd()), "--base-sha", resolved_base_sha, "--head-sha", head_sha],
                             capture_output=True, text=True, timeout=60)
     (root / "comparison.log").write_text(result.stdout + result.stderr, encoding="utf-8")
     print(json.dumps(receipt, sort_keys=True))
