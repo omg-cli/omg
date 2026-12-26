@@ -285,7 +285,7 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
         style::accent("→"),
         style::emphasis(&format!("{:.2} MB", total_size as f64 / 1024.0 / 1024.0))
     );
-    ui::print_dry_run_footer();
+    ui::print_dry_run_preview_footer();
 
     Ok(())
 }

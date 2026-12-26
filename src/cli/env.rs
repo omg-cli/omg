@@ -225,7 +225,10 @@ fn sanitize_remote_error_body(body: &str) -> String {
 
 fn validate_github_token(raw: &str) -> Result<&str> {
     let token = raw.trim();
-    anyhow::ensure!(!token.is_empty(), "GITHUB_TOKEN must not be empty");
+    anyhow::ensure!(
+        !token.is_empty(),
+        "GITHUB_TOKEN must not be empty for GitHub Gist upload"
+    );
     anyhow::ensure!(
         !token.chars().any(char::is_control),
         "GITHUB_TOKEN contains invalid control characters"

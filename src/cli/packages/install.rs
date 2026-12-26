@@ -266,6 +266,21 @@ fn validate_install_request_for_backend(
         Backend::Fedora => {
             crate::package_managers::DnfPackageManager::validate_install_selectors(packages)?;
         }
+        Backend::Mock => match crate::core::env::distro::detect_distro() {
+            crate::core::env::distro::Distro::Debian | crate::core::env::distro::Distro::Ubuntu => {
+                crate::core::security::validate_debian_package_names_or_files(packages)?;
+            }
+            crate::core::env::distro::Distro::Arch => {
+                crate::core::security::validate_package_names_or_files(packages)?;
+            }
+            #[cfg(feature = "fedora")]
+            crate::core::env::distro::Distro::Fedora => {
+                crate::package_managers::DnfPackageManager::validate_install_selectors(packages)?;
+            }
+            _ => {
+                crate::core::security::validate_package_names(packages)?;
+            }
+        },
         _ => {
             crate::core::security::validate_package_names(packages)?;
         }
@@ -296,7 +311,7 @@ async fn install_dry_run(packages: &[String]) -> Result<()> {
         let preview = crate::package_managers::DnfPackageManager::preview_install(packages).await?;
         crate::cli::modern_ui::print_phase_header("📋", "Install Preview", "dry run");
         super::common::print_dnf_preview(&preview);
-        crate::cli::ui::print_dry_run_footer();
+        crate::cli::ui::print_dry_run_preview_footer();
         return Ok(());
     }
 
@@ -430,8 +445,6 @@ mod tests {
         let local_deb = ["/tmp/pkg.deb".to_string()];
         assert!(validate_install_request_for_backend(&local_arch, true, Backend::Arch).is_ok());
         assert!(validate_install_request_for_backend(&local_deb, true, Backend::Debian).is_ok());
-        assert!(validate_install_request_for_backend(&local_arch, true, Backend::Mock).is_err());
-        assert!(validate_install_request_for_backend(&local_deb, true, Backend::Mock).is_err());
         assert!(
             validate_install_request_for_backend(&["git".to_string()], false, Backend::Mock)
                 .is_ok()

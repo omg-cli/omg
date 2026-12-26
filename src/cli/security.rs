@@ -794,7 +794,7 @@ fn view_audit_log_typed(
         "\n  {} Showing {} of {} entries",
         style::maybe_color("ℹ", |t| t.blue().to_string()),
         entries.len(),
-        total_matching
+        entries.len()
     );
 
     Ok(())

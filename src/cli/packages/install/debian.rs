@@ -320,7 +320,7 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         println!("{}", style::sanitize_terminal_text(line));
     }
-    crate::cli::ui::print_dry_run_footer();
+    crate::cli::ui::print_dry_run_preview_footer();
     Ok(())
 }
 
@@ -391,7 +391,7 @@ fn install_dry_run_fixture(packages: &[String]) -> Result<()> {
             resolution.to_upgrade.len()
         );
     }
-    crate::cli::ui::print_dry_run_footer();
+    crate::cli::ui::print_dry_run_preview_footer();
 
     Ok(())
 }

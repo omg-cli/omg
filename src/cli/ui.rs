@@ -257,6 +257,14 @@ pub fn print_dry_run_footer() {
     );
 }
 
+/// Dry-run preview footer for install commands: confirms no mutations will occur.
+pub fn print_dry_run_preview_footer() {
+    println!(
+        "\n  {} No changes will be made (dry run)",
+        crate::cli::style::dim("ℹ")
+    );
+}
+
 fn format_kv_key(key: &str) -> String {
     let padded = format!("{key:>12}");
     Style::new().foreground(Color::Gray).render(padded)

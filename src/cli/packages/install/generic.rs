@@ -157,7 +157,7 @@ pub async fn install_dry_run(packages: &[String]) -> Result<()> {
     }
 
     println!("{table}");
-    crate::cli::ui::print_dry_run_footer();
+    crate::cli::ui::print_dry_run_preview_footer();
 
     Ok(())
 }

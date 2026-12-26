@@ -12,7 +12,6 @@ use std::io::{self, BufWriter, Write};
 pub struct Renderer<W: Write = BufWriter<io::Stdout>> {
     writer: W,
     no_color: bool,
-    route_warnings_to_stderr: bool,
 }
 
 impl Default for Renderer {
@@ -34,7 +33,6 @@ impl Renderer<BufWriter<io::Stdout>> {
         Self {
             writer: BufWriter::new(io::stdout()),
             no_color: colors_disabled(),
-            route_warnings_to_stderr: true,
         }
     }
 }
@@ -46,7 +44,6 @@ impl<W: Write> Renderer<W> {
         Self {
             writer,
             no_color: colors_disabled(),
-            route_warnings_to_stderr: false,
         }
     }
 
@@ -86,23 +83,13 @@ impl<W: Write> Renderer<W> {
         }
     }
 
-    /// Print a warning message (routed to `stderr` for the default stdout renderer)
+    /// Print a warning message
     pub fn warning(&mut self, msg: &str) -> io::Result<()> {
         let msg = crate::cli::style::sanitize_terminal_multiline(msg);
-        let line = if self.no_color {
-            format!("  ⚠ {msg}")
+        if self.no_color {
+            writeln!(self.writer, "  ⚠ {msg}")
         } else {
-            format!("  {} {}", "⚠".yellow().bold(), msg)
-        };
-        if self.route_warnings_to_stderr {
-            self.writer.flush()?;
-            crate::cli::modern_ui::emit_or_defer_to(
-                crate::cli::modern_ui::OutputStream::Stderr,
-                line,
-            );
-            Ok(())
-        } else {
-            writeln!(self.writer, "{line}")
+            writeln!(self.writer, "  {} {}", "⚠".yellow().bold(), msg)
         }
     }
 
@@ -364,25 +351,6 @@ mod tests {
                 .unwrap();
             let output = String::from_utf8(cursor.into_inner()).unwrap();
             assert_eq!(output, "  plain\n");
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn default_renderer_routes_warnings_to_stderr_and_sanitizes() {
-        use crate::cli::modern_ui::{self, OutputStream};
-
-        temp_env::with_var("NO_COLOR", Some("1"), || {
-            modern_ui::configure_output(0, false);
-            let guard = modern_ui::quiesce_terminal();
-            let mut renderer = Renderer::new();
-            renderer.warning("careful\x1b[31m\u{202e}").unwrap();
-
-            let deferred = modern_ui::deferred_snapshot_for_test();
-            assert_eq!(deferred.len(), 1);
-            assert_eq!(deferred[0].0, OutputStream::Stderr);
-            assert_eq!(deferred[0].1, "  ⚠ careful[31m");
-            drop(guard);
         });
     }
 
