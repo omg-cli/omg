@@ -116,7 +116,7 @@ pub fn execute_native_omarchy_operation(
             const MAX_KEYRING_LIST_BYTES: usize = 64 * 1024;
             let mut names = vec!["archlinux-keyring".to_owned(), "omarchy-keyring".to_owned()];
             #[cfg(target_arch = "aarch64")]
-            if super::is_installed_fast("archlinuxarm-keyring")? {
+            if super::alpm_direct::is_installed_fast("archlinuxarm-keyring")? {
                 names.push("archlinuxarm-keyring".to_owned());
             }
             let path = std::path::Path::new("/usr/share/omarchy-platform/keyrings");
@@ -149,7 +149,7 @@ pub fn execute_native_omarchy_operation(
                         continue;
                     }
                     if !names.iter().any(|existing| existing == name)
-                        && super::is_installed_fast(name)?
+                        && super::alpm_direct::is_installed_fast(name)?
                     {
                         names.push(name.to_owned());
                     }
@@ -167,7 +167,7 @@ pub fn execute_native_omarchy_operation(
         | NativeOmarchyOperation::InstallPiCodingAgent
         | NativeOmarchyOperation::InstallKmscon
         | NativeOmarchyOperation::InstallPodmanAndCrun => {
-            resolve_install_targets(operation, super::is_installed_fast)?
+            resolve_install_targets(operation, super::alpm_direct::is_installed_fast)?
         }
     };
     if operation == NativeOmarchyOperation::RefreshKeyrings {
@@ -197,7 +197,7 @@ pub fn execute_native_omarchy_operation(
     } else {
         let mut changes = Vec::new();
         for name in &targets {
-            let previous = super::get_package_info(name)?;
+            let previous = super::alpm_direct::get_package_info(name)?;
             let next = if removing {
                 None
             } else {

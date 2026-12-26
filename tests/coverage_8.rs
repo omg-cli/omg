@@ -775,7 +775,8 @@ fn audit_scan_cli_reports_findings_and_refuses_false_clean_daemon_results() {
                     assert!(!result.stdout.contains('\u{7}'));
                     assert_eq!(result.stdout.contains('\u{1b}'), colors == "always");
                 } else if partial {
-                    assert!(text.contains("1 package(s) with unknown coverage"));
+                    let stderr_text = console::strip_ansi_codes(&result.stderr);
+                    assert!(stderr_text.contains("1 package(s) with unknown coverage"));
                     assert!(
                         text.contains(
                             "No findings were reported; advisory coverage is incomplete."

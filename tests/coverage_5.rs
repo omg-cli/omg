@@ -388,7 +388,7 @@ fn pull_detects_drift_when_lock_differs_from_environment() {
 
     let res = project.run(&["team", "pull"]);
     res.assert_failure();
-    res.assert_stdout_contains("Environment drift detected!");
+    res.assert_stderr_contains("Environment drift detected!");
     res.assert_stdout_contains("Run 'omg env check' to see differences");
     res.assert_stderr_contains("Error: Environment drift detected");
 }
@@ -555,7 +555,7 @@ fn golden_path_delete_missing_template_warns() {
     let project = TestProject::new();
     let res = project.run(&["team", "golden-path", "delete", "whatever"]);
     res.assert_success();
-    res.assert_stdout_contains("Template 'whatever' not found");
+    res.assert_stderr_contains("Template 'whatever' not found");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

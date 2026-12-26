@@ -248,18 +248,22 @@ fn read_config_with_mode(config_path: &std::path::Path) -> Result<Option<(String
 
 /// Validate configuration file
 pub fn validate() -> Result<()> {
+    validate_at(&Settings::config_path()?)
+}
+
+fn validate_at(config_file: &std::path::Path) -> Result<()> {
     println!("{} Validating configuration...", style::info("→"));
     println!();
 
-    let config_file = Settings::config_path()?;
     let mut issues = 0;
+    let mut schema_error: Option<anyhow::Error> = None;
 
     let safe_config_file = style::sanitize_terminal_text(&config_file.display().to_string());
     // Open once without following symlinks so dangling symlinks, non-regular
     // files, oversized configs, and loose permissions are all checked against
     // the same file descriptor.
     let Some((content, mode)) =
-        read_config_with_mode(&config_file).context("Configuration validation failed")?
+        read_config_with_mode(config_file).context("Configuration validation failed")?
     else {
         println!(
             "  {} No config file found (using defaults)",
@@ -299,7 +303,7 @@ pub fn validate() -> Result<()> {
     // Validate schema and settings only when TOML syntax succeeded; record
     // failures as validation issues so the permissions check and summary still run.
     if toml_valid {
-        match Settings::load() {
+        match Settings::parse_and_validate(&content, config_file) {
             Ok(settings) => {
                 println!("  {} Configuration schema is valid", style::success("✓"));
 
@@ -326,7 +330,8 @@ pub fn validate() -> Result<()> {
                     style::error("✗"),
                     style::sanitize_terminal_text(&format!("{e:#}"))
                 );
-                return Err(e).context("Configuration validation failed");
+                issues += 1;
+                schema_error = Some(e);
             }
         }
     }
@@ -354,6 +359,11 @@ pub fn validate() -> Result<()> {
         println!("{} Configuration is valid!", style::success("✓"));
     } else {
         println!("{} Found {} issue(s)", style::warning("⚠"), issues);
+        if let Some(err) = schema_error {
+            return Err(err).context(format!(
+                "Configuration validation failed: {issues} issue(s)"
+            ));
+        }
         anyhow::bail!("Configuration validation failed: {issues} issue(s)");
     }
 
@@ -487,6 +497,29 @@ fn read_config_with_mode_handles_missing_regular_and_symlink() -> Result<()> {
     file.set_len(MAX_CONFIG_SIZE + 1)?;
     let size_err = read_config_with_mode(&oversized).expect_err("oversized config must fail");
     assert!(size_err.to_string().contains("too large"));
+
+    Ok(())
+}
+
+#[test]
+fn validate_continues_to_permissions_check_after_schema_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config_file = dir.path().join("config.toml");
+    std::fs::write(&config_file, "unknown_key_for_test = true\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&config_file, std::fs::Permissions::from_mode(0o644))?;
+    }
+
+    let err = validate_at(&config_file).expect_err("invalid schema must fail validation");
+    #[cfg(unix)]
+    assert!(
+        err.to_string().contains("2 issue(s)"),
+        "expected both schema and permissions issues, got: {err:#}"
+    );
+    #[cfg(not(unix))]
+    assert!(err.to_string().contains("1 issue(s)"));
 
     Ok(())
 }
