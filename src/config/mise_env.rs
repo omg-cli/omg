@@ -1466,3 +1466,62 @@ fn parse_nul_env(output: &[u8]) -> HashMap<String, String> {
 #[cfg(test)]
 #[path = "mise_env_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn parse_entry_handles_integer_default_integer_value_and_invalid_action_combos() -> Result<()> {
+        let default_int: toml::Value = toml::from_str("default = 42")?;
+        let entry = parse_entry("PORT", &default_int)?;
+        assert_eq!(entry.action, EnvAction::Default("42".to_string()));
+
+        let value_int: toml::Value = toml::from_str("value = 7")?;
+        let entry = parse_entry("WORKERS", &value_int)?;
+        assert_eq!(entry.action, EnvAction::Set("7".to_string()));
+
+        let both: toml::Value = toml::from_str("value = \"a\"\ndefault = \"b\"")?;
+        let err =
+            parse_entry("CONFLICT", &both).expect_err("multiple actions in [env] table must fail");
+        assert!(err.to_string().contains("needs exactly one action"));
+
+        let empty: toml::Value = toml::from_str("")?;
+        let err = parse_entry("NONE", &empty).expect_err("empty [env] table must fail");
+        assert!(err.to_string().contains("needs exactly one action"));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_chain_accumulates_sets_unsets_and_redactions() {
+        let mut accumulated = ResolvedEnv {
+            set: vec![
+                ("KEEP".to_string(), "1".to_string()),
+                ("DROP_ME".to_string(), "old".to_string()),
+            ],
+            unset: vec!["PRIOR_UNSET".to_string()],
+            redacted: std::collections::HashSet::from(["SECRET_A".to_string()]),
+        };
+        let next = ResolvedEnv {
+            set: vec![("ADDED".to_string(), "2".to_string())],
+            unset: vec!["DROP_ME".to_string()],
+            redacted: std::collections::HashSet::from(["SECRET_B".to_string()]),
+        };
+
+        merge_chain(&mut accumulated, next);
+
+        assert_eq!(
+            accumulated.set,
+            vec![
+                ("KEEP".to_string(), "1".to_string()),
+                ("ADDED".to_string(), "2".to_string()),
+            ]
+        );
+        assert_eq!(
+            accumulated.unset,
+            vec!["PRIOR_UNSET".to_string(), "DROP_ME".to_string()]
+        );
+        assert!(accumulated.redacted.contains("SECRET_A"));
+        assert!(accumulated.redacted.contains("SECRET_B"));
+    }
+}

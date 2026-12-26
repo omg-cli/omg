@@ -1805,4 +1805,72 @@ mod metadata_limit_tests {
         server.await?;
         Ok(())
     }
+
+    #[test]
+    fn metadata_body_timeout_error_formats_seconds() {
+        let error = MetadataBodyTimeoutError(Duration::from_secs(30));
+        assert_eq!(
+            error.to_string(),
+            "Metadata response exceeded 30 second deadline"
+        );
+    }
+
+    #[test]
+    #[expect(unsafe_code)] // Process-wide environment is changed only in the isolated child.
+    fn fetch_public_download_fresh_retries_with_and_without_total_timeout() -> anyhow::Result<()> {
+        const NAME: &str = "core::http::metadata_limit_tests::fetch_public_download_fresh_retries_with_and_without_total_timeout";
+        if crate::core::testing::run_isolated_test(NAME) {
+            return Ok(());
+        }
+        // SAFETY: isolated single-test child process with no concurrent env readers.
+        unsafe {
+            std::env::set_var("OMG_TEST_MODE", "1");
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                use tokio::net::TcpListener;
+
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let address = listener.local_addr()?;
+                let server = tokio::spawn(async move {
+                    for attempt in 0..4_u8 {
+                        let (mut stream, _) = listener.accept().await.expect("accept request");
+                        let mut buf = [0_u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        let response = if attempt % 2 == 0 {
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .as_slice()
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                .as_slice()
+                        };
+                        let _ = stream.write_all(response).await;
+                    }
+                });
+
+                let url = format!("http://{address}/archive.tar.gz");
+                let with_timeout = fetch_public_download_fresh(
+                    &url,
+                    "omg-fresh-retry-test",
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+                .expect("fresh download with timeout");
+                assert_eq!(with_timeout.status(), reqwest::StatusCode::OK);
+                assert_eq!(with_timeout.text().await.expect("body"), "ok");
+
+                let without_timeout =
+                    fetch_public_download_fresh(&url, "omg-fresh-retry-test", None)
+                        .await
+                        .expect("fresh download without timeout");
+                assert_eq!(without_timeout.status(), reqwest::StatusCode::OK);
+                assert_eq!(without_timeout.text().await.expect("body"), "ok");
+
+                server.await.expect("server task");
+                Ok(())
+            })
+    }
 }

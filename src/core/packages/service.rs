@@ -254,13 +254,7 @@ impl PackageService {
             && !aur_pkgs.is_empty()
         {
             return self
-                .execute_mixed_install(
-                    &official,
-                    official_changes,
-                    &aur_pkgs,
-                    aur_changes,
-                    |name| async move { aur.install(&name).await },
-                )
+                .install_mixed_with_aur(aur, &official, official_changes, &aur_pkgs, aur_changes)
                 .await;
         }
 
@@ -273,6 +267,25 @@ impl PackageService {
         }
         let result = self.backend.install(&official).await;
         self.finish_transaction(TransactionType::Install, official_changes, result)
+    }
+
+    #[cfg(feature = "arch")]
+    async fn install_mixed_with_aur(
+        &self,
+        aur: &crate::package_managers::AurClient,
+        official: &[String],
+        official_changes: Vec<PackageChange>,
+        aur_pkgs: &[String],
+        aur_changes: Vec<PackageChange>,
+    ) -> Result<()> {
+        self.execute_mixed_install(
+            official,
+            official_changes,
+            aur_pkgs,
+            aur_changes,
+            |name| async move { aur.install(&name).await },
+        )
+        .await
     }
 
     #[cfg(feature = "arch")]
@@ -1563,6 +1576,88 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["aur-fail"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_candidates_accepts_empty_inventory() -> Result<()> {
+        let backend = Arc::new(crate::core::testing::TestPackageManager::new());
+        let service = PackageService::builder(backend)
+            .policy(SecurityPolicy::default())
+            .without_history()
+            .build()
+            .expect("build service");
+        service
+            .check_candidates(&SecurityPolicy::default(), &[])
+            .await
+            .expect("empty inventory is valid");
+        Ok(())
+    }
+
+    #[cfg(feature = "arch")]
+    #[tokio::test]
+    #[serial_test::serial(history_ownership)]
+    async fn mixed_install_succeeds_and_install_mixed_with_aur_validates_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let backend = Arc::new(crate::core::testing::TestPackageManager::new());
+        backend.add_package("official-ok", "1.0.0", "Official package");
+        let history_path = directory.path().join("mixed-success-history.json");
+        let service = PackageService::builder(backend.clone())
+            .policy(SecurityPolicy::default())
+            .history(HistoryManager::new_in(&history_path)?)
+            .build()
+            .expect("build service");
+
+        let official_changes = vec![PackageChange {
+            architecture: None,
+            name: "official-ok".to_owned(),
+            old_version: None,
+            new_version: Some("1.0.0".to_owned()),
+            source: "official".to_owned(),
+        }];
+        let aur_changes = vec![PackageChange {
+            architecture: None,
+            name: "aur-ok".to_owned(),
+            old_version: None,
+            new_version: Some("1.0-1".to_owned()),
+            source: "aur".to_owned(),
+        }];
+
+        service
+            .execute_mixed_install(
+                &["official-ok".to_owned()],
+                official_changes,
+                &["aur-ok".to_owned()],
+                aur_changes,
+                |_| async { Ok(()) },
+            )
+            .await
+            .expect("mixed install succeeds");
+
+        let records = HistoryManager::new_in(&history_path)?.load()?;
+        assert_eq!(records.len(), 1);
+        assert!(records[0].success);
+        assert_eq!(records[0].changes.len(), 2);
+
+        let aur = crate::package_managers::AurClient::new()?;
+        let bad_changes = vec![PackageChange {
+            architecture: None,
+            name: "../invalid".to_owned(),
+            old_version: None,
+            new_version: Some("1.0-1".to_owned()),
+            source: "aur".to_owned(),
+        }];
+        let err = service
+            .install_mixed_with_aur(
+                &aur,
+                &[],
+                Vec::new(),
+                &["../invalid".to_owned()],
+                bad_changes,
+            )
+            .await
+            .expect_err("invalid AUR target must fail validation");
+        assert!(!err.to_string().is_empty());
         Ok(())
     }
 }

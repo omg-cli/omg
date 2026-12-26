@@ -42,8 +42,6 @@ impl PersistedCompletionCache {
     }
 
     fn load_from(path: &Path, max_bytes: u64) -> Self {
-        use std::io::Read as _;
-
         let Ok(file) = std::fs::File::open(path) else {
             return Self::default();
         };
@@ -54,8 +52,14 @@ impl PersistedCompletionCache {
             tracing::debug!("Discarding oversized or non-regular completion cache");
             return Self::default();
         }
+        Self::load_from_reader(file, max_bytes)
+    }
+
+    fn load_from_reader(reader: impl std::io::Read, max_bytes: u64) -> Self {
+        use std::io::Read as _;
+
         let mut content = String::new();
-        if file
+        if reader
             .take(max_bytes.saturating_add(1))
             .read_to_string(&mut content)
             .is_err()
@@ -314,14 +318,33 @@ impl CompletionEngine {
 
     /// Get AUR package names from cache or refresh if needed
     pub async fn get_aur_package_names(&self) -> Result<Vec<String>> {
-        if let Ok(Some(names)) = tokio::task::spawn_blocking(Self::cached_aur_package_names).await {
+        Self::get_aur_package_names_with(
+            Self::cached_aur_package_names,
+            Self::fetch_aur_names,
+            PersistedCompletionCache::save,
+        )
+        .await
+    }
+
+    async fn get_aur_package_names_with<Load, Fetch, FetchFut, Save>(
+        load_cached: Load,
+        fetch: Fetch,
+        save: Save,
+    ) -> Result<Vec<String>>
+    where
+        Load: FnOnce() -> Option<Vec<String>> + Send + 'static,
+        Fetch: FnOnce() -> FetchFut,
+        FetchFut: std::future::Future<Output = Result<Vec<String>>>,
+        Save: FnOnce(&PersistedCompletionCache) -> Result<()> + Send + 'static,
+    {
+        if let Ok(Some(names)) = tokio::task::spawn_blocking(load_cached).await {
             return Ok(names);
         }
 
         // Refresh cache without re-reading the stale file on miss.
-        let names = self.fetch_aur_names().await?;
+        let names = fetch().await?;
         let cache = PersistedCompletionCache::with_aur_packages(&names, Timestamp::now());
-        match tokio::task::spawn_blocking(move || cache.save()).await {
+        match tokio::task::spawn_blocking(move || save(&cache)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!("AUR completion cache could not be persisted: {error:#}");
@@ -334,7 +357,7 @@ impl CompletionEngine {
         Ok(names)
     }
 
-    async fn fetch_aur_names(&self) -> Result<Vec<String>> {
+    async fn fetch_aur_names() -> Result<Vec<String>> {
         let url = "https://aur.archlinux.org/packages.gz";
         // Shared client: bounded timeouts (a bare reqwest::get has none and
         // hung shell completions when aur.archlinux.org black-holed).
@@ -468,6 +491,86 @@ mod tests {
         let oversized =
             PersistedCompletionCache::load_from(&cache_file, (serialized.len() - 1) as u64);
         assert!(oversized.entries.is_empty());
+
+        assert!(
+            PersistedCompletionCache::load_from_reader(&[0xff_u8, 0xfe][..], 64)
+                .entries
+                .is_empty()
+        );
+        assert!(
+            PersistedCompletionCache::load_from_reader(&b"1234567890"[..], 4)
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn get_aur_package_names_covers_cache_hit_and_save_outcomes() {
+        let dir = TempDir::new().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cache = PersistedCompletionCache::with_aur_packages(
+            &["ripgrep".to_string(), "fd".to_string()],
+            Timestamp::now(),
+        );
+        std::fs::write(
+            dir.path().join("completion-cache.json"),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(dir.path().as_os_str())),
+            ],
+            || {
+                let engine = CompletionEngine::new();
+                let cached = runtime.block_on(engine.get_aur_package_names()).unwrap();
+                assert_eq!(cached, vec!["ripgrep".to_string(), "fd".to_string()]);
+            },
+        );
+
+        async fn fetch_fixture() -> Result<Vec<String>> {
+            Ok(vec!["bat".to_string()])
+        }
+        #[expect(clippy::unnecessary_wraps)]
+        fn save_ok(_: &PersistedCompletionCache) -> Result<()> {
+            Ok(())
+        }
+        fn save_err(_: &PersistedCompletionCache) -> Result<()> {
+            Err(anyhow::anyhow!("disk full"))
+        }
+        fn save_panic(_: &PersistedCompletionCache) -> Result<()> {
+            panic!("simulated completion cache save panic")
+        }
+
+        runtime.block_on(async {
+            let ok = CompletionEngine::get_aur_package_names_with(|| None, fetch_fixture, save_ok)
+                .await
+                .unwrap();
+            assert_eq!(ok, vec!["bat".to_string()]);
+
+            let err =
+                CompletionEngine::get_aur_package_names_with(|| None, fetch_fixture, save_err)
+                    .await
+                    .unwrap();
+            assert_eq!(err, vec!["bat".to_string()]);
+
+            let panicked =
+                CompletionEngine::get_aur_package_names_with(|| None, fetch_fixture, save_panic)
+                    .await
+                    .unwrap();
+            assert_eq!(panicked, vec!["bat".to_string()]);
+        });
     }
 
     #[test]

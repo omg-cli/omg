@@ -55,10 +55,26 @@ pub(super) fn should_rerun(project_root: &Path, event: &notify::Event) -> bool {
 ///
 /// Synchronous and blocking by design: the process lives in the watch loop.
 pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
+    run_task_watch_with(
+        task_name,
+        extra_args,
+        std::env::current_dir,
+        setup_watcher,
+        Duration::from_millis(300),
+    )
+}
+
+fn run_task_watch_with<W>(
+    task_name: &str,
+    extra_args: &[String],
+    current_dir: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+    watch: impl FnOnce(&Path) -> Result<(W, std::sync::mpsc::Receiver<()>)>,
+    debounce: Duration,
+) -> Result<()> {
     // Fail fast on invalid task names instead of watching forever for a task
     // that can never pass validation.
     validate_task_name(task_name)?;
-    let current_dir = std::env::current_dir()?;
+    let current_dir = current_dir()?;
 
     println!(
         "{} Watch mode: {} (Ctrl+C to stop)\n",
@@ -66,7 +82,7 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
         style::package(task_name)
     );
 
-    let (_watcher, rx) = setup_watcher(&current_dir)?;
+    let (_watcher, rx) = watch(&current_dir)?;
 
     // Subscribe first so edits during the initial run queue a follow-up.
     if let Err(error) = run_task_in(&current_dir, task_name, extra_args) {
@@ -74,7 +90,7 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
     }
     println!("  {} Watching for changes...\n", style::dim("→"));
 
-    process_watch_events(&rx, Duration::from_millis(300), || {
+    process_watch_events(&rx, debounce, || {
         println!(
             "\n{} File changed, re-running {}...\n",
             style::caution("→"),
@@ -84,6 +100,52 @@ pub fn run_task_watch(task_name: &str, extra_args: &[String]) -> Result<()> {
             eprintln!("{} Task failed: {error}", style::caution("!"));
         }
     });
+    Ok(())
+}
+
+fn handle_watch_event(
+    watch_root: &Path,
+    tx: &std::sync::mpsc::SyncSender<()>,
+    res: std::result::Result<notify::Event, notify::Error>,
+) {
+    match res {
+        Ok(event) if should_rerun(watch_root, &event) => {
+            let _ = tx.try_send(());
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("{} Watch error: {error}", style::caution("!")),
+    }
+}
+
+fn watch_source_dirs(
+    current_dir: &Path,
+    mut watch_path: impl FnMut(&Path) -> std::result::Result<(), notify::Error>,
+) -> Result<()> {
+    // Watch conventional source directories. Only when none exist do we fall
+    // back to the project root (with the noise filter above as protection).
+    let watch_dirs = ["src", "lib", "app", "pages", "components", "tests"];
+    let mut watched_any = false;
+    for dir in watch_dirs {
+        let path = current_dir.join(dir);
+        if !path.exists() {
+            continue;
+        }
+        match watch_path(&path) {
+            Ok(()) => watched_any = true,
+            Err(error) => {
+                eprintln!(
+                    "{} Failed to watch {}: {error}",
+                    style::caution("!"),
+                    path.display()
+                );
+            }
+        }
+    }
+    if !watched_any {
+        watch_path(current_dir).map_err(|error| {
+            anyhow::anyhow!("Failed to watch {}: {error}", current_dir.display())
+        })?;
+    }
     Ok(())
 }
 
@@ -100,44 +162,12 @@ fn setup_watcher(
     // pending trigger so slow jobs cannot accumulate unbounded event queues.
     let (tx, rx) = sync_channel::<()>(1);
     let config = Config::default().with_poll_interval(Duration::from_millis(500));
-    let mut watcher = RecommendedWatcher::new(
-        move |res: std::result::Result<notify::Event, notify::Error>| match res {
-            Ok(event) if should_rerun(&watch_root, &event) => {
-                let _ = tx.try_send(());
-            }
-            Ok(_) => {}
-            Err(error) => eprintln!("{} Watch error: {error}", style::caution("!")),
-        },
-        config,
-    )?;
+    let mut watcher =
+        RecommendedWatcher::new(move |res| handle_watch_event(&watch_root, &tx, res), config)?;
 
-    // Watch conventional source directories. Only when none exist do we fall
-    // back to the project root (with the noise filter above as protection).
-    let watch_dirs = ["src", "lib", "app", "pages", "components", "tests"];
-    let mut watched_any = false;
-    for dir in watch_dirs {
-        let path = current_dir.join(dir);
-        if !path.exists() {
-            continue;
-        }
-        match watcher.watch(&path, RecursiveMode::Recursive) {
-            Ok(()) => watched_any = true,
-            Err(error) => {
-                eprintln!(
-                    "{} Failed to watch {}: {error}",
-                    style::caution("!"),
-                    path.display()
-                );
-            }
-        }
-    }
-    if !watched_any {
-        watcher
-            .watch(current_dir, RecursiveMode::Recursive)
-            .map_err(|error| {
-                anyhow::anyhow!("Failed to watch {}: {error}", current_dir.display())
-            })?;
-    }
+    watch_source_dirs(current_dir, |path| {
+        watcher.watch(path, RecursiveMode::Recursive)
+    })?;
 
     Ok((watcher, rx))
 }
@@ -263,14 +293,17 @@ mod tests {
 
         let with_src = TempDir::new().expect("src tempdir");
         std::fs::create_dir(with_src.path().join("src")).expect("create src");
-        let (watcher, _rx) = setup_watcher(with_src.path()).expect("watch setup with src dir");
+        let (watcher, rx) = setup_watcher(with_src.path()).expect("watch setup with src dir");
+        std::fs::write(with_src.path().join("src/trigger.rs"), "fn main() {}\n")
+            .expect("write trigger");
+        let _ = rx.recv_timeout(Duration::from_secs(2));
         drop(watcher);
 
         // Missing root directory fails watcher.watch on the root fallback.
         let missing = root_only.path().join("no-such-dir");
         assert!(setup_watcher(&missing).is_err());
 
-        // Exercise should_rerun filtering on source vs ignored paths.
+        // Exercise should_rerun filtering and handle_watch_event across all outcomes.
         let valid_event =
             notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
                 .add_path(root_only.path().join("src/main.rs"));
@@ -279,6 +312,43 @@ mod tests {
                 .add_path(root_only.path().join("target/debug/out"));
         assert!(should_rerun(root_only.path(), &valid_event));
         assert!(!should_rerun(root_only.path(), &ignored_event));
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        handle_watch_event(root_only.path(), &tx, Ok(valid_event));
+        assert!(rx.try_recv().is_ok());
+        handle_watch_event(root_only.path(), &tx, Ok(ignored_event));
+        assert!(rx.try_recv().is_err());
+        handle_watch_event(
+            root_only.path(),
+            &tx,
+            Err(notify::Error::generic("simulated watch error")),
+        );
+
+        // Exercise watch_source_dirs error logging and fallback to project root.
+        watch_source_dirs(with_src.path(), |path| {
+            if path.ends_with("src") {
+                Err(notify::Error::generic("simulated src watch error"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("root fallback succeeds when src watch fails");
+
+        // Exercise run_task_watch validation entry point and full watch loop.
+        assert!(run_task_watch("invalid;task", &[]).is_err());
+        run_task_watch_with(
+            "omg-missing-watch-task",
+            &[],
+            || Ok(root_only.path().to_path_buf()),
+            |_| {
+                let (event_tx, event_rx) = std::sync::mpsc::sync_channel(1);
+                event_tx.send(()).expect("queue watch rerun");
+                drop(event_tx);
+                Ok(((), event_rx))
+            },
+            Duration::from_millis(1),
+        )
+        .expect("watch loop completes when watcher channel closes");
 
         #[cfg(target_os = "linux")]
         {

@@ -177,13 +177,14 @@ impl ContainerManager {
     ) -> Result<i32> {
         validate_run_config(config)?;
         let program = self.resolve_runtime_program()?;
+        let err_context = if detach {
+            "Failed to run detached container"
+        } else {
+            "Failed to run container"
+        };
         let status = Self::build_validated_run_command(&program, config, command, detach)
             .status()
-            .context(if detach {
-                "Failed to run detached container"
-            } else {
-                "Failed to run container"
-            })?;
+            .context(err_context)?;
         Ok(status.code().unwrap_or(1))
     }
 

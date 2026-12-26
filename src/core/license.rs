@@ -356,13 +356,7 @@ impl StoredLicense {
 
     #[cfg(test)]
     fn verified_payload_with_key(&self, verification_key: &[u8]) -> Option<JwtPayload> {
-        let key = match ed25519_public_key_from_pem(verification_key) {
-            Ok(raw) => DecodingKey::from_ed_der(&raw),
-            Err(error) => {
-                tracing::debug!("License public key rejected: {error}");
-                return None;
-            }
-        };
+        let key = decoding_key_from_pem(verification_key)?;
         self.verified_payload_with_decoding_key(&key)
     }
 
@@ -604,19 +598,21 @@ fn ed25519_public_key_from_pem(pem: &[u8]) -> Result<[u8; 32]> {
         .context("Ed25519 public key has an invalid length")
 }
 
+fn decoding_key_from_pem(pem: &[u8]) -> Option<DecodingKey> {
+    match ed25519_public_key_from_pem(pem) {
+        Ok(key) => Some(DecodingKey::from_ed_der(&key)),
+        Err(error) => {
+            tracing::debug!("License public key rejected: {error}");
+            None
+        }
+    }
+}
+
 static PRODUCTION_DECODING_KEY: OnceLock<Option<DecodingKey>> = OnceLock::new();
 
 fn production_decoding_key() -> Option<&'static DecodingKey> {
     PRODUCTION_DECODING_KEY
-        .get_or_init(
-            || match ed25519_public_key_from_pem(LICENSE_JWT_VERIFICATION_KEY) {
-                Ok(key) => Some(DecodingKey::from_ed_der(&key)),
-                Err(error) => {
-                    tracing::debug!("Production license public key rejected: {error}");
-                    None
-                }
-            },
-        )
+        .get_or_init(|| decoding_key_from_pem(LICENSE_JWT_VERIFICATION_KEY))
         .as_ref()
 }
 
@@ -640,13 +636,7 @@ fn verify_jwt_with_decoding_key(token: &str, key: &DecodingKey) -> Option<JwtPay
 
 #[cfg(test)]
 fn verify_jwt_with_key(token: &str, public_key_pem: &[u8]) -> Option<JwtPayload> {
-    let key = match ed25519_public_key_from_pem(public_key_pem) {
-        Ok(key) => DecodingKey::from_ed_der(&key),
-        Err(error) => {
-            tracing::debug!("License public key rejected: {error}");
-            return None;
-        }
-    };
+    let key = decoding_key_from_pem(public_key_pem)?;
     verify_jwt_with_decoding_key(token, &key)
 }
 
@@ -1161,6 +1151,19 @@ mod tests {
 
         let wrong_audience = signed_test_token(LICENSE_TOKEN_ISSUER, "another-client");
         assert!(verify_jwt_with_key(&wrong_audience, TEST_PUBLIC_KEY).is_none());
+        assert!(verify_jwt_with_key(&valid, b"not-a-pem").is_none());
+
+        let stored = StoredLicense {
+            key: "license-1".to_string(),
+            tier: "pro".to_string(),
+            features: vec!["sbom".to_string()],
+            customer: None,
+            expires_at: None,
+            validated_at: 0,
+            token: Some(valid),
+            machine_id: None,
+        };
+        assert!(stored.verified_payload_with_key(b"not-a-pem").is_none());
     }
 
     /// Wave-16 durability fix: rolling the system clock back cannot revive a

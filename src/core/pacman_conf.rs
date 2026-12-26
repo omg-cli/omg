@@ -187,11 +187,11 @@ fn load_config_with_includes(
                 };
                 let glob_iter = glob::glob_with(&pattern, options)
                     .with_context(|| format!("Invalid pacman Include pattern {include:?}"))?;
+                let glob_error_context =
+                    format!("Failed to expand pacman Include pattern {include:?}");
                 let mut paths = glob_iter
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .with_context(|| {
-                        format!("Failed to expand pacman Include pattern {include:?}")
-                    })?;
+                    .context(glob_error_context)?;
                 anyhow::ensure!(
                     !paths.is_empty(),
                     "Pacman Include pattern {include:?} matched no files"
@@ -973,7 +973,8 @@ Server = https://example.com/$repo/$arch
             std::fs::write(
                 directory.path().join(format!("level-{level}.conf")),
                 format!("Include = {next}\nInclude = {next}\n"),
-            )?;
+            )
+            .expect("write level config");
         }
         let dag_root = directory.path().join("dag.conf");
         std::fs::write(&dag_root, "[core]\nInclude = level-0.conf\n")?;
@@ -985,6 +986,27 @@ Server = https://example.com/$repo/$arch
 
         let dir_err = PacmanConfig::parse(directory.path()).expect_err("directory must be refused");
         assert!(dir_err.to_string().contains("regular file"), "{dir_err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_read_and_fingerprint_report_size_and_include_errors() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let oversized = directory.path().join("oversized.conf");
+        std::fs::write(&oversized, "Server = https://mirror.invalid\n")?;
+        let err = read_bounded_config_file(&oversized, 4)
+            .expect_err("file exceeding byte limit must fail");
+        assert!(err.to_string().contains("byte limit"), "{err:#}");
+
+        let broken = directory.path().join("broken.conf");
+        std::fs::write(&broken, "[core]\nInclude = missing-mirror.conf\n")?;
+        let err = PacmanConfig::fingerprint(&broken)
+            .expect_err("fingerprint must fail on missing include");
+        assert!(
+            err.to_string()
+                .contains("Failed to resolve pacman configuration"),
+            "{err:#}"
+        );
         Ok(())
     }
 }

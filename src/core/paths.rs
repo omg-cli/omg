@@ -1479,5 +1479,24 @@ mod tests {
                 );
             },
         );
+
+        let relative_root_config = directory.path().join("relative-root.conf");
+        std::fs::write(
+            &relative_root_config,
+            "[options]\nRootDir = relative-root\n",
+        )
+        .expect("write relative root pacman config");
+        temp_env::with_vars(
+            [
+                ("OMG_PACMAN_CONF", Some(relative_root_config.as_os_str())),
+                ("OMG_PACMAN_ROOT", None::<&std::ffi::OsStr>),
+                ("OMG_PACMAN_CACHE_DIR", None::<&std::ffi::OsStr>),
+            ],
+            || {
+                let err = pacman_cache_dirs_result()
+                    .expect_err("relative RootDir in pacman.conf must fail");
+                assert!(err.to_string().contains("RootDir"), "{err:#}");
+            },
+        );
     }
 }

@@ -196,6 +196,22 @@ pub(super) fn review_io_count(result: std::io::Result<usize>) -> anyhow::Result<
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn handle_select_result(
+    result: rustix::io::Result<i32>,
+    check_cancelled: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<i32> {
+    use anyhow::Context as _;
+    match result {
+        Ok(ready_count) => Ok(ready_count),
+        Err(rustix::io::Errno::INTR) => {
+            check_cancelled()?;
+            Ok(0)
+        }
+        Err(error) => Err(error).context("Security acknowledgement interrupted"),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_security_review(
     tty: &std::fs::File,
     prompt: &str,
@@ -238,22 +254,14 @@ fn read_security_review(
                 unsafe_code,
                 reason = "select requires proof that every selected descriptor remains open"
             )]
-            let result = match unsafe {
+            let select_result = unsafe {
                 if writing {
                     select(bound, None, Some(&mut descriptors), None, Some(&timeout))
                 } else {
                     select(bound, Some(&mut descriptors), None, None, Some(&timeout))
                 }
-            } {
-                Ok(ready_count) => ready_count,
-                Err(rustix::io::Errno::INTR) => {
-                    check_cancelled()?;
-                    continue;
-                }
-                Err(error) => {
-                    return Err(error).context("Security acknowledgement interrupted");
-                }
             };
+            let result = handle_select_result(select_result, check_cancelled)?;
             check_cancelled()?;
             anyhow::ensure!(
                 nix::unistd::tcgetpgrp(tty)? == nix::unistd::getpgrp(),
@@ -344,4 +352,29 @@ pub(crate) fn confirm_security_review(
     anyhow::bail!(
         "{safe_details}\nSecurity acknowledgement requires a supported foreground terminal"
     )
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_select_result_covers_ready_intr_and_error() {
+        assert_eq!(handle_select_result(Ok(1), &|| Ok(())).unwrap(), 1);
+        assert_eq!(
+            handle_select_result(Err(rustix::io::Errno::INTR), &|| Ok(())).unwrap(),
+            0
+        );
+        let cancelled =
+            handle_select_result(Err(rustix::io::Errno::INTR), &|| anyhow::bail!("cancelled"))
+                .expect_err("cancelled INTR must propagate");
+        assert!(cancelled.to_string().contains("cancelled"));
+
+        let err = handle_select_result(Err(rustix::io::Errno::BADF), &|| Ok(()))
+            .expect_err("non-INTR select error must fail");
+        assert!(
+            err.to_string()
+                .contains("Security acknowledgement interrupted")
+        );
+    }
 }

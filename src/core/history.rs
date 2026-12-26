@@ -212,11 +212,8 @@ impl HistoryManager {
                 "History archive",
             ) {
                 Ok(file) => {
-                    anyhow::ensure!(
-                        file.metadata()?.len() <= MAX_HISTORY_ARCHIVE_BYTES,
-                        "History archive exceeds {MAX_HISTORY_ARCHIVE_BYTES} bytes: {}",
-                        archive_path.display()
-                    );
+                    let len = file.metadata()?.len();
+                    check_archive_limit(len, "History archive", &archive_path)?;
                     Some(file)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -489,11 +486,7 @@ impl HistoryManager {
             .unwrap_or(0);
         if scan_offset < metadata.len() {
             let scan_bytes = metadata.len().saturating_sub(scan_offset);
-            anyhow::ensure!(
-                scan_bytes <= MAX_HISTORY_ARCHIVE_BYTES,
-                "History archive tail exceeds {MAX_HISTORY_ARCHIVE_BYTES} bytes: {}",
-                archive_path.display()
-            );
+            check_archive_limit(scan_bytes, "History archive tail", &archive_path)?;
             archive
                 .seek(std::io::SeekFrom::Start(scan_offset))
                 .context("Failed to seek history archive")?;
@@ -679,6 +672,15 @@ fn read_bounded_history_file(file: &mut fs::File, limit: u64, path: &Path) -> Re
         path.display()
     );
     Ok(content)
+}
+
+fn check_archive_limit(bytes: u64, label: &str, archive_path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        bytes <= MAX_HISTORY_ARCHIVE_BYTES,
+        "{label} exceeds {MAX_HISTORY_ARCHIVE_BYTES} bytes: {}",
+        archive_path.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1661,10 +1663,23 @@ mod tests {
         let error = manager
             .load()
             .expect_err("directory at history lock path must be refused");
+        let message = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("Is a directory")
-                || format!("{error:#}").contains("regular file"),
-            "{error:#}"
+            message.contains("Is a directory") || message.contains("regular file"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_archive_limit_enforces_cap() -> Result<()> {
+        let path = Path::new("/tmp/history.archive.jsonl");
+        check_archive_limit(MAX_HISTORY_ARCHIVE_BYTES, "History archive", path)?;
+        let err = check_archive_limit(MAX_HISTORY_ARCHIVE_BYTES + 1, "History archive tail", path)
+            .expect_err("oversized archive must fail");
+        assert!(
+            err.to_string().contains("History archive tail exceeds"),
+            "{err:#}"
         );
         Ok(())
     }

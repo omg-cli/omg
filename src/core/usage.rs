@@ -223,7 +223,6 @@ impl UsageStats {
 
     fn load_from(path: &std::path::Path) -> Result<Self> {
         let read = || -> std::io::Result<String> {
-            use std::io::Read as _;
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
             #[cfg(unix)]
@@ -245,16 +244,7 @@ impl UsageStats {
                     format!("usage storage exceeds {MAX_USAGE_FILE_BYTES} bytes"),
                 ));
             }
-            let mut content = String::new();
-            file.take(MAX_USAGE_FILE_BYTES.saturating_add(1))
-                .read_to_string(&mut content)?;
-            if content.len() as u64 > MAX_USAGE_FILE_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("usage storage exceeds {MAX_USAGE_FILE_BYTES} bytes"),
-                ));
-            }
-            Ok(content)
+            read_bounded_usage(file, MAX_USAGE_FILE_BYTES)
         };
         let content = match read() {
             Ok(content) => content,
@@ -762,6 +752,22 @@ fn licensed_for_sync() -> bool {
 
 /// Remote dashboard sync posts only when telemetry is enabled AND an account
 /// is linked. Local usage counters are independent of this decision.
+fn read_bounded_usage(reader: impl std::io::Read, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut content = String::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("usage storage exceeds {max_bytes} bytes"),
+        ));
+    }
+    Ok(content)
+}
+
 fn sync_decision(telemetry_enabled: bool, license_valid: impl FnOnce() -> bool) -> bool {
     telemetry_enabled && license_valid()
 }
@@ -1210,22 +1216,30 @@ mod tests {
     #[test]
     fn sync_candidate_skips_license_check_when_sync_is_not_due() {
         let license_checks = std::cell::Cell::new(0_u32);
+        let check_license = || {
+            license_checks.set(license_checks.get() + 1);
+            true
+        };
         let not_due = UsageStats {
             total_commands: 2,
             last_sync: jiff::Timestamp::now().as_second(),
             last_synced_commands: 2,
             ..Default::default()
         };
-        let result = sync_candidate_with(
-            true,
-            || Some(not_due),
-            || {
-                license_checks.set(license_checks.get() + 1);
-                true
-            },
-        );
+        let result = sync_candidate_with(true, || Some(not_due), check_license);
         assert!(result.is_none());
         assert_eq!(license_checks.get(), 0);
+
+        let due = UsageStats {
+            total_commands: 1,
+            ..Default::default()
+        };
+        let allowed = sync_candidate_with(true, || Some(due.clone()), check_license);
+        assert!(allowed.is_some());
+        assert_eq!(license_checks.get(), 1);
+
+        let unlicensed = sync_candidate_with(true, || Some(due), || false);
+        assert!(unlicensed.is_none());
     }
 
     #[test]
@@ -1236,6 +1250,11 @@ mod tests {
             .expect("write oversized usage file");
         let error = UsageStats::load_from(&path).expect_err("oversized usage file must fail");
         assert!(format!("{error:#}").contains("exceeds"));
+
+        let stream_err = read_bounded_usage(&b"12345"[..], 4)
+            .expect_err("bounded usage reader must reject oversized streams");
+        assert_eq!(stream_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(stream_err.to_string().contains("exceeds"));
     }
 
     #[test]
@@ -1679,5 +1698,65 @@ mod tests {
         );
         server.await.expect("server done");
         sync_res.expect("loopback usage sync succeeds");
+        due.sync_with_consent_at(false, dir.path().join("usage.json"))
+            .await
+            .expect("disabled sync_with_consent_at is a no-op");
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn sync_with_consent_uses_resolved_usage_path() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = lock_fixture_tempdir();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("set private dir permissions");
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let (addr, server) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.expect("read req");
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .expect("write resp");
+            });
+            (addr, server)
+        });
+
+        *REPORT_USAGE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(format!("http://{addr}/usage"));
+        let sync_res = temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(dir.path().as_os_str())),
+            ],
+            || {
+                let mut stats = UsageStats {
+                    total_commands: 1,
+                    ..UsageStats::default()
+                };
+                runtime.block_on(stats.sync_with_consent(true))
+            },
+        );
+        *REPORT_USAGE_ENDPOINT_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        runtime.block_on(server).expect("server done");
+        sync_res.expect("sync_with_consent(true) succeeds");
     }
 }

@@ -10,6 +10,10 @@ use super::ContainerRuntime;
 pub(super) const GENERATED_RECIPE_MARKER: &str = "# OMG Development Environment";
 const MAX_REVIEW_FILE_BYTES: u64 = 1024 * 1024;
 
+fn read_review_utf8(path: &Path, kind: &str) -> Result<Option<String>> {
+    crate::core::env::files::read_optional_utf8(path, kind, MAX_REVIEW_FILE_BYTES)
+}
+
 pub(super) struct ReviewedGeneratedBuild {
     _directory: tempfile::TempDir,
     original: PathBuf,
@@ -95,11 +99,7 @@ impl ReviewedGeneratedBuild {
         let mut ignore_sources = Vec::new();
         let mut ignore = String::new();
         for path in priorities {
-            let value = crate::core::env::files::read_optional_utf8(
-                &path,
-                "ignore file",
-                MAX_REVIEW_FILE_BYTES,
-            )?;
+            let value = read_review_utf8(&path, "ignore file")?;
             let found = value.is_some();
             if let Some(content) = &value {
                 ignore.clone_from(content);
@@ -221,19 +221,9 @@ impl ReviewedGeneratedBuild {
             generated_recipe(&self.original)?.as_deref() == Some(self.recipe.as_str())
                 && self.context.canonicalize()? == self.context
                 && self.cwd.canonicalize()? == self.cwd
-                && crate::core::env::files::read_optional_utf8(
-                    &self.recipe_path,
-                    "recipe snapshot",
-                    MAX_REVIEW_FILE_BYTES,
-                )?
-                .as_deref()
+                && read_review_utf8(&self.recipe_path, "recipe snapshot")?.as_deref()
                     == Some(self.recipe.as_str())
-                && crate::core::env::files::read_optional_utf8(
-                    &self.ignore_path,
-                    "ignore snapshot",
-                    MAX_REVIEW_FILE_BYTES,
-                )?
-                .as_deref()
+                && read_review_utf8(&self.ignore_path, "ignore snapshot")?.as_deref()
                     == Some(self.ignore.as_str())
                 && crate::runtimes::security::file_digest(&self.program, 512 * 1024 * 1024)?.0
                     == self.program_sha256,
@@ -284,5 +274,26 @@ mod review_hardening_tests {
         assert!(is_scrubbed_build_env_key("LD_PRELOAD"));
         assert!(is_scrubbed_build_env_key("NODE_OPTIONS"));
         assert!(!is_scrubbed_build_env_key("PATH"));
+    }
+
+    #[test]
+    fn read_review_utf8_handles_missing_valid_and_non_utf8() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(
+            read_review_utf8(&dir.path().join("missing"), "ignore file")?,
+            None
+        );
+
+        let valid = dir.path().join("valid.dockerignore");
+        std::fs::write(&valid, "target/\n")?;
+        assert_eq!(
+            read_review_utf8(&valid, "ignore file")?.as_deref(),
+            Some("target/\n")
+        );
+
+        let bad = dir.path().join("bad.dockerignore");
+        std::fs::write(&bad, [0xff, 0xfe])?;
+        assert!(read_review_utf8(&bad, "ignore file").is_err());
+        Ok(())
     }
 }

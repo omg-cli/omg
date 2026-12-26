@@ -522,14 +522,14 @@ fn persist_queue_delta(
         return Ok(());
     }
     let _lock = SiblingFileLock::acquire(path, "telemetry queue")?;
-    let mut disk_events = load_versioned_json::<PersistedEventQueue>(
+    let loaded = load_versioned_json::<PersistedEventQueue>(
         path,
         "telemetry queue",
         QUEUE_FORMAT_VERSION,
         MAX_QUEUE_FILE_BYTES,
         |queue| queue.format_version,
-    )?
-    .map_or_else(Vec::new, |queue| queue.events);
+    );
+    let mut disk_events = loaded?.map_or_else(Vec::new, |queue| queue.events);
 
     for sent in remove_persisted {
         if let Some(pos) = disk_events.iter().position(|existing| existing == sent) {
@@ -651,11 +651,8 @@ impl SiblingFileLock {
                 .with_context(|| format!("{label} lock has no filename"))?;
             let directory_flags =
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let mut directory = open(
-                if parent.is_absolute() { "/" } else { "." },
-                directory_flags,
-                Mode::empty(),
-            )?;
+            let root = if parent.is_absolute() { "/" } else { "." };
+            let mut directory = open(root, directory_flags, Mode::empty())?;
             for component in parent.components() {
                 match component {
                     Component::RootDir | Component::CurDir => {}
@@ -1250,10 +1247,19 @@ async fn flush_queue_at<SendBatch, Sending, Enabled>(
     })
     .await;
 
+    handle_persist_result(queue, &new_unpersisted, failure_context, persist_result);
+}
+
+fn handle_persist_result(
+    queue: &Mutex<EventQueue>,
+    new_unpersisted: &[Arc<TelemetryEvent>],
+    failure_context: &str,
+    persist_result: std::result::Result<Result<()>, tokio::task::JoinError>,
+) {
     match persist_result {
         Ok(Ok(())) => {
             if let Ok(mut guard) = queue.lock() {
-                guard.mark_persisted(&new_unpersisted);
+                guard.mark_persisted(new_unpersisted);
             }
         }
         Ok(Err(error)) => {
@@ -2037,5 +2043,203 @@ mod tests {
 
         let after_flush = EventQueue::load_from(&path).expect("load post-flush queue");
         assert_eq!(overlap_event_ids(&after_flush.snapshot()), vec![2]);
+    }
+
+    #[test]
+    fn queue_and_session_needs_persist_and_record_activity() {
+        let now = jiff::Timestamp::now().as_second();
+        let mut queue = EventQueue {
+            last_persist: now,
+            ..EventQueue::default()
+        };
+        assert!(!queue.needs_persist());
+        for i in 0..PERSIST_EVERY_N_EVENTS {
+            queue.push(overlap_event(u64::from(i)));
+        }
+        assert!(queue.needs_persist());
+        queue.events_since_persist = 0;
+        queue.last_persist = now - PERSIST_INTERVAL_SECS - 1;
+        assert!(queue.needs_persist());
+
+        let mut session = TelemetrySession::new();
+        assert!(!session.needs_persist());
+        for _ in 0..PERSIST_EVERY_N_EVENTS {
+            session.record_activity();
+        }
+        assert_eq!(
+            session.commands_run.load(Ordering::Relaxed),
+            PERSIST_EVERY_N_EVENTS
+        );
+        assert!(session.needs_persist());
+        session.persist_counter = 0;
+        session.last_persist = now - PERSIST_INTERVAL_SECS - 1;
+        assert!(session.needs_persist());
+    }
+
+    #[test]
+    fn persist_queue_delta_handles_noop_malformed_and_overflow() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("telemetry_queue.json");
+
+        persist_queue_delta(&path, &[], &[]).expect("empty delta is a no-op");
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"{malformed").expect("write malformed queue");
+        assert!(persist_queue_delta(&path, &[], &[overlap_event(1)]).is_err());
+        std::fs::remove_file(&path).expect("remove malformed queue");
+
+        let overflow: Vec<TelemetryEvent> = (0..(MAX_QUEUE_SIZE as u64 + 5))
+            .map(overlap_event)
+            .collect();
+        persist_queue_delta(&path, &[], &overflow).expect("persist capped queue");
+        let loaded = EventQueue::load_from(&path).expect("load capped queue");
+        assert_eq!(loaded.events.len(), MAX_QUEUE_SIZE);
+        assert_eq!(overlap_event_ids(&loaded.snapshot())[0], 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_file_lock_rejects_fifo_hardlink_and_parent_traversal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let fifo = dir.path().join("queue.lock");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("create fifo");
+        let fifo_err = SiblingFileLock::open_and_lock(&fifo, "telemetry queue")
+            .err()
+            .expect("fifo lock must be rejected");
+        assert!(fifo_err.to_string().contains("not a regular file"));
+
+        let target = dir.path().join("target.lock");
+        let hardlink = dir.path().join("hardlink.lock");
+        std::fs::write(&target, b"").expect("create target");
+        std::fs::hard_link(&target, &hardlink).expect("create hardlink");
+        let link_err = SiblingFileLock::open_and_lock(&hardlink, "telemetry queue")
+            .err()
+            .expect("hardlinked lock must be rejected");
+        assert!(link_err.to_string().contains("exactly one link"));
+
+        let traversal_err = SiblingFileLock::acquire_anchored(
+            std::path::Path::new("../escape.lock"),
+            "telemetry queue",
+        )
+        .err()
+        .expect("parent traversal must be rejected");
+        assert!(
+            traversal_err
+                .to_string()
+                .contains("must not traverse parent directories")
+        );
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn record_session_activity_and_default_path_flush_work() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("set private dir permissions");
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(dir.path().as_os_str())),
+            ],
+            || {
+                record_session_activity();
+
+                let mut queue = EventQueue::default();
+                queue.push(overlap_event(42));
+                let queue = Mutex::new(queue);
+                runtime.block_on(flush_queue(
+                    &queue,
+                    |_| async { Err(anyhow::anyhow!("offline")) },
+                    || true,
+                ));
+            },
+        );
+        let saved = EventQueue::load_from(&dir.path().join("telemetry_queue.json"))
+            .expect("load saved queue from default path");
+        assert_eq!(overlap_event_ids(&saved.snapshot()), vec![42]);
+    }
+
+    #[tokio::test]
+    async fn flush_queue_at_covers_poison_noop_and_persist_errors() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        // Unpersisted event confirmed sent: nothing to remove or append on disk.
+        let mut noop_q = EventQueue::default();
+        noop_q.push(overlap_event(1));
+        let noop_q = Mutex::new(noop_q);
+        flush_queue_at(
+            &noop_q,
+            Some(dir.path().join("unused.json")),
+            |_| async { Ok(()) },
+            || true,
+        )
+        .await;
+        assert!(!dir.path().join("unused.json").exists());
+
+        // Poisoned queue lock after Ok send and after Err send.
+        for succeed in [true, false] {
+            let mut q = EventQueue::default();
+            q.push(overlap_event(2));
+            let q = Arc::new(Mutex::new(q));
+            let q_poison = Arc::clone(&q);
+            flush_queue_at(
+                &q,
+                Some(dir.path().join("poison.json")),
+                |_| async move {
+                    let _ = std::thread::spawn(move || {
+                        let _guard = q_poison.lock().expect("lock to poison");
+                        panic!("poison queue during flush");
+                    })
+                    .join();
+                    if succeed {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("send failed"))
+                    }
+                },
+                || true,
+            )
+            .await;
+        }
+
+        // Persist failure (ENOTDIR) exercises Ok(Err(error)) warning path.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let mut err_q = EventQueue::default();
+        err_q.push(overlap_event(3));
+        let err_q = Mutex::new(err_q);
+        flush_queue_at(
+            &err_q,
+            Some(blocker.join("telemetry_queue.json")),
+            |_| async { Err(anyhow::anyhow!("offline")) },
+            || true,
+        )
+        .await;
+
+        // JoinError exercises Err(join_error) warning path.
+        let join_err = tokio::task::spawn_blocking(|| -> Result<()> {
+            panic!("simulated persist join error");
+        })
+        .await;
+        assert!(join_err.is_err());
+        handle_persist_result(
+            &err_q,
+            &[],
+            "Failed to preserve telemetry queue after send failure",
+            join_err,
+        );
     }
 }

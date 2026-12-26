@@ -1303,12 +1303,13 @@ mod tests {
                 .expect("non-empty pnpm lock");
                 let mut review_cmd = Command::new("pnpm");
                 review_cmd.arg("install").current_dir(&pnpm_proj);
+                let verify_ok = || Ok(());
                 assert!(
                     execute_with_scanner(
                         "pnpm",
                         &review_cmd,
                         &pnpm_proj,
-                        || Ok(()),
+                        verify_ok,
                         &CleanVulnerabilitySource,
                     )
                     .expect("reviewed pnpm execute ok")
@@ -1333,7 +1334,7 @@ mod tests {
                             "pnpm",
                             &blocked,
                             &pnpm_proj,
-                            || Ok(()),
+                            verify_ok,
                             &CleanVulnerabilitySource,
                         )
                         .is_err()

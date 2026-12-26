@@ -804,6 +804,50 @@ mod coverage_tests {
             ensure_js_manager_available("yarn", true, None)
                 .expect("managed node satisfies yarn availability");
             assert!(ensure_js_manager_available("yarn", false, Some("")).is_err());
+
+            // Cover project_manager::execute returning Ok(true) through execute_process_in.
+            let pnpm_install_dir = sandbox.path().join("pnpm-install");
+            let cache = sandbox.path().join("cache");
+            let config = sandbox.path().join("config");
+            for d in [&pnpm_install_dir, &cache, &config] {
+                fs::create_dir_all(d).expect("mkdir");
+            }
+            fs::write(
+                pnpm_install_dir.join("package.json"),
+                br#"{"name":"p","version":"1.0.0"}"#,
+            )
+            .expect("write package.json");
+            fs::write(
+                pnpm_install_dir.join("pnpm-lock.yaml"),
+                b"lockfileVersion: '9.0'\n",
+            )
+            .expect("write pnpm-lock.yaml");
+            temp_env::with_vars(
+                [
+                    ("HOME", Some(home.as_os_str())),
+                    ("OMG_CACHE_DIR", Some(cache.as_os_str())),
+                    ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                    ("OMG_TEST_MODE", Some(OsStr::new("1"))),
+                    ("PATH", Some(bin_dir.as_os_str())),
+                    ("XDG_CONFIG_HOME", None),
+                    ("PNPM_HOME", None),
+                    ("LOCALAPPDATA", None),
+                    ("APPDATA", None),
+                    ("npm_config_registry", None),
+                ],
+                || {
+                    execute_process_in(
+                        "pnpm",
+                        &["install".into()],
+                        &[],
+                        None,
+                        &pnpm_install_dir,
+                        &pnpm_install_dir,
+                        &pnpm_install_dir,
+                    )
+                    .expect("pnpm install handled by project_manager::execute");
+                },
+            );
         }
 
         fs::write(

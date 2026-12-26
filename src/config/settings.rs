@@ -165,11 +165,10 @@ fn validate_config_path(path: &Path, field_name: &str) -> Result<()> {
     if path.is_absolute() {
         validate_config_path_resolved(path, field_name)
     } else {
-        let cwd = std::env::current_dir().with_context(|| {
-            format!(
-                "Config error: failed to resolve relative {field_name} against current directory"
-            )
-        })?;
+        let context = format!(
+            "Config error: failed to resolve relative {field_name} against current directory"
+        );
+        let cwd = std::env::current_dir().context(context)?;
         validate_config_path_with_base(path, &cwd, field_name)
     }
 }
@@ -895,3 +894,22 @@ impl Settings {
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn validate_config_path_handles_relative_and_absolute_with_base() -> Result<()> {
+        let relative_result = validate_config_path(Path::new("subdir"), "pkgdest");
+        if let Err(error) = relative_result {
+            let rendered = error.to_string();
+            assert!(!rendered.contains("parent-directory"));
+            assert!(!rendered.contains("null byte"));
+        }
+
+        let dir = tempfile::tempdir()?;
+        validate_config_path_with_base(dir.path(), Path::new("/"), "pkgdest")?;
+        Ok(())
+    }
+}

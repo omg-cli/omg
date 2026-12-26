@@ -33,6 +33,21 @@ fn require_regular_file(metadata: &fs::Metadata, kind: &str, path: &Path) -> Res
     Ok(())
 }
 
+fn map_open_error(
+    result: std::io::Result<fs::File>,
+    allow_missing: bool,
+    kind: &str,
+    path: &Path,
+) -> Result<Option<fs::File>> {
+    match result {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("Failed to open {kind} {} safely", path.display()))
+        }
+    }
+}
+
 fn open_bounded_regular_file(
     path: &Path,
     kind: &str,
@@ -66,19 +81,13 @@ fn open_bounded_regular_file(
         };
         options.custom_flags(flags);
     }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to open {kind} {} safely", path.display()));
-        }
-    };
-    let metadata = file.metadata()?;
-    require_regular_file(&metadata, kind, path)?;
-    Ok(Some(file))
+    map_open_error(options.open(path), allow_missing, kind, path)?
+        .map(|file| {
+            let metadata = file.metadata()?;
+            require_regular_file(&metadata, kind, path)?;
+            Ok(file)
+        })
+        .transpose()
 }
 
 fn read_bounded_bytes(file: fs::File, max_bytes: u64, kind: &str, path: &Path) -> Result<Vec<u8>> {
@@ -204,6 +213,30 @@ mod tests {
         let error = read_utf8(&link, "snapshot index", Symlinks::Refuse)
             .expect_err("managed snapshot index must not follow the final link");
         assert!(error.to_string().contains("symlink"));
+        Ok(())
+    }
+
+    #[test]
+    fn map_open_error_handles_ok_missing_and_io_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.txt");
+        fs::write(&path, "ok")?;
+
+        let opened = map_open_error(fs::File::open(&path), false, "sample", &path)?;
+        assert!(opened.is_some());
+
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "vanished");
+        assert!(map_open_error(Err(not_found), true, "sample", &path)?.is_none());
+
+        let not_found_required = std::io::Error::new(std::io::ErrorKind::NotFound, "vanished");
+        let err = map_open_error(Err(not_found_required), false, "sample", &path)
+            .expect_err("missing required file must fail");
+        assert!(err.to_string().contains("Failed to open sample"));
+
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let err = map_open_error(Err(denied), true, "sample", &path)
+            .expect_err("non-NotFound error must fail even when allow_missing=true");
+        assert!(err.to_string().contains("Failed to open sample"));
         Ok(())
     }
 }
