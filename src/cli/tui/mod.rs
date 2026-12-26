@@ -110,25 +110,15 @@ pub async fn run_with_tab(tab: app::Tab) -> Result<()> {
     run_tui_with_app(app).await
 }
 
-struct TerminalHooks<W, E, D, M, C, I, H, A, R> {
-    enable_raw: E,
-    disable_raw: D,
-    make_writer: M,
-    create_terminal: C,
-    spawn_input: I,
-    spawn_history: H,
-    run_action: A,
-    restore: R,
-    _writer: std::marker::PhantomData<fn() -> W>,
-}
-
+type TuiWriter = Box<dyn io::Write + Send>;
+type TuiTerminal = Terminal<CrosstermBackend<TuiWriter>>;
 type ActionFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 
-trait TerminalActionRunner<W: io::Write + Send>: Send {
+trait TerminalActionRunner: Send {
     fn run<'a>(
         &'a mut self,
-        terminal: &'a mut Terminal<CrosstermBackend<W>>,
+        terminal: &'a mut TuiTerminal,
         app: &'a mut app::App,
         action: app::ConfirmationAction,
     ) -> ActionFuture<'a>;
@@ -136,10 +126,10 @@ trait TerminalActionRunner<W: io::Write + Send>: Send {
 
 struct LiveTerminalActionRunner;
 
-impl TerminalActionRunner<io::Stdout> for LiveTerminalActionRunner {
+impl TerminalActionRunner for LiveTerminalActionRunner {
     fn run<'a>(
         &'a mut self,
-        terminal: &'a mut Terminal<CrosstermBackend<io::Stdout>>,
+        terminal: &'a mut TuiTerminal,
         app: &'a mut app::App,
         action: app::ConfirmationAction,
     ) -> ActionFuture<'a> {
@@ -147,38 +137,36 @@ impl TerminalActionRunner<io::Stdout> for LiveTerminalActionRunner {
     }
 }
 
+struct TerminalHooks {
+    enable_raw: Box<dyn FnOnce() -> io::Result<()> + Send>,
+    disable_raw: Box<dyn Fn() -> io::Result<()> + Send>,
+    make_writer: Box<dyn FnMut() -> TuiWriter + Send>,
+    create_terminal: Box<dyn FnOnce(CrosstermBackend<TuiWriter>) -> io::Result<TuiTerminal> + Send>,
+    spawn_input: Box<dyn FnOnce() -> io::Result<TerminalInputWorker> + Send>,
+    spawn_history: Box<
+        dyn FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>
+            + Send,
+    >,
+    run_action: Box<dyn TerminalActionRunner>,
+    restore: Box<dyn FnMut(&mut TuiTerminal) -> Result<()> + Send>,
+}
+
 /// Centralized TUI setup and teardown to avoid code duplication
 async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     let hooks = TerminalHooks {
-        enable_raw: enable_raw_mode,
-        disable_raw: disable_raw_mode,
-        make_writer: io::stdout,
-        create_terminal: Terminal::new,
-        spawn_input: TerminalInputWorker::spawn,
-        spawn_history: spawn_history_refresh,
-        run_action: LiveTerminalActionRunner,
-        restore: restore_terminal,
-        _writer: std::marker::PhantomData,
+        enable_raw: Box::new(enable_raw_mode),
+        disable_raw: Box::new(disable_raw_mode),
+        make_writer: Box::new(|| Box::new(io::stdout())),
+        create_terminal: Box::new(Terminal::new),
+        spawn_input: Box::new(TerminalInputWorker::spawn),
+        spawn_history: Box::new(spawn_history_refresh),
+        run_action: Box::new(LiveTerminalActionRunner),
+        restore: Box::new(restore_terminal),
     };
     run_tui_with(&mut app, console::user_attended(), hooks).await
 }
 
-async fn run_tui_with<W, E, D, M, C, I, H, A, R>(
-    app: &mut app::App,
-    attended: bool,
-    mut hooks: TerminalHooks<W, E, D, M, C, I, H, A, R>,
-) -> Result<()>
-where
-    W: io::Write + Send,
-    E: FnOnce() -> io::Result<()> + Send,
-    D: Fn() -> io::Result<()> + Send,
-    M: FnMut() -> W + Send,
-    C: FnOnce(CrosstermBackend<W>) -> io::Result<Terminal<CrosstermBackend<W>>> + Send,
-    I: FnOnce() -> io::Result<TerminalInputWorker> + Send,
-    H: FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String> + Send,
-    A: TerminalActionRunner<W>,
-    R: FnMut(&mut Terminal<CrosstermBackend<W>>) -> Result<()> + Send,
-{
+async fn run_tui_with(app: &mut app::App, attended: bool, mut hooks: TerminalHooks) -> Result<()> {
     anyhow::ensure!(
         attended,
         "Interactive dashboard requires an interactive terminal"
@@ -252,7 +240,7 @@ fn first_cleanup_error(steps: impl IntoIterator<Item = io::Result<()>>) -> Resul
 }
 
 /// Restore terminal state, attempting every cleanup step and returning the first error.
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     first_cleanup_error([
         disable_raw_mode(),
         execute!(terminal.backend_mut(), LeaveAlternateScreen),
@@ -260,7 +248,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
     ])
 }
 
-fn resume_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn resume_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     enable_raw_mode()?;
     redraw_alternate_screen(terminal)
 }
@@ -542,12 +530,12 @@ async fn recv_daemon_status(_rx: &mut ()) -> Option<()> {
     std::future::pending().await
 }
 
-async fn execute_confirmed_action<W: io::Write + Send>(
+async fn execute_confirmed_action(
     input: &mut TerminalInputWorker,
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+    terminal: &mut TuiTerminal,
     app: &mut app::App,
     action: app::ConfirmationAction,
-    run_action: &mut impl TerminalActionRunner<W>,
+    run_action: &mut dyn TerminalActionRunner,
 ) -> Result<()> {
     input.pause().await;
     let action_result = run_action.run(terminal, app, action).await;
@@ -555,15 +543,15 @@ async fn execute_confirmed_action<W: io::Write + Send>(
     action_result
 }
 
-async fn run_app<W: io::Write + Send>(
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+async fn run_app(
+    terminal: &mut TuiTerminal,
     app: &mut app::App,
-    spawn_input: impl FnOnce() -> io::Result<TerminalInputWorker> + Send,
-    mut spawn_history: impl FnMut(
-        &tokio::sync::mpsc::Sender<HistoryResult>,
-    ) -> std::result::Result<(), String>
-    + Send,
-    mut run_action: impl TerminalActionRunner<W>,
+    spawn_input: Box<dyn FnOnce() -> io::Result<TerminalInputWorker> + Send>,
+    mut spawn_history: Box<
+        dyn FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>
+            + Send,
+    >,
+    mut run_action: Box<dyn TerminalActionRunner>,
 ) -> Result<()> {
     let mut input = spawn_input()?;
     let mut last_search = String::new();
@@ -785,7 +773,7 @@ async fn run_app<W: io::Write + Send>(
                                 terminal,
                                 app,
                                 action,
-                                &mut run_action,
+                                run_action.as_mut(),
                             )
                             .await?;
                         }
@@ -1021,7 +1009,7 @@ where
 }
 
 async fn run_terminal_action(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut TuiTerminal,
     app: &mut app::App,
     action: app::ConfirmationAction,
 ) -> Result<()> {
@@ -1480,9 +1468,7 @@ mod tests {
         }
     }
 
-    fn test_terminal(
-        backend: CrosstermBackend<Vec<u8>>,
-    ) -> io::Result<Terminal<CrosstermBackend<Vec<u8>>>> {
+    fn test_terminal(backend: CrosstermBackend<TuiWriter>) -> io::Result<TuiTerminal> {
         Terminal::with_options(
             backend,
             ratatui::TerminalOptions {
@@ -1492,10 +1478,10 @@ mod tests {
     }
 
     struct NoopActionRunner;
-    impl<W: io::Write + Send> TerminalActionRunner<W> for NoopActionRunner {
+    impl TerminalActionRunner for NoopActionRunner {
         fn run<'a>(
             &'a mut self,
-            _terminal: &'a mut Terminal<CrosstermBackend<W>>,
+            _terminal: &'a mut TuiTerminal,
             _app: &'a mut app::App,
             _action: app::ConfirmationAction,
         ) -> ActionFuture<'a> {
@@ -1504,10 +1490,10 @@ mod tests {
     }
 
     struct CountingActionRunner(Arc<std::sync::atomic::AtomicUsize>);
-    impl<W: io::Write + Send> TerminalActionRunner<W> for CountingActionRunner {
+    impl TerminalActionRunner for CountingActionRunner {
         fn run<'a>(
             &'a mut self,
-            _terminal: &'a mut Terminal<CrosstermBackend<W>>,
+            _terminal: &'a mut TuiTerminal,
             _app: &'a mut app::App,
             _action: app::ConfirmationAction,
         ) -> ActionFuture<'a> {
@@ -1562,15 +1548,14 @@ mod tests {
             &mut app,
             false,
             TerminalHooks {
-                enable_raw: || Ok(()),
-                disable_raw: || Ok(()),
-                make_writer: Vec::<u8>::new,
-                create_terminal: test_terminal,
-                spawn_input: || Err(io::Error::other("unused")),
-                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: NoopActionRunner,
-                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
-                _writer: std::marker::PhantomData,
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(|| Err(io::Error::other("unused"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                run_action: Box::new(NoopActionRunner),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
         .await
@@ -1581,17 +1566,14 @@ mod tests {
             &mut app,
             true,
             TerminalHooks {
-                enable_raw: || Ok(()),
-                disable_raw: || Err(io::Error::other("raw cleanup failed")),
-                make_writer: || FailingWriter,
-                create_terminal: |_: CrosstermBackend<FailingWriter>| {
-                    Err(io::Error::other("unreachable"))
-                },
-                spawn_input: || Err(io::Error::other("unreachable")),
-                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: NoopActionRunner,
-                restore: |_: &mut Terminal<CrosstermBackend<FailingWriter>>| Ok(()),
-                _writer: std::marker::PhantomData,
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Err(io::Error::other("raw cleanup failed"))),
+                make_writer: Box::new(|| Box::new(FailingWriter)),
+                create_terminal: Box::new(|_| Err(io::Error::other("unreachable"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                run_action: Box::new(NoopActionRunner),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
         .await
@@ -1602,17 +1584,14 @@ mod tests {
             &mut app,
             true,
             TerminalHooks {
-                enable_raw: || Ok(()),
-                disable_raw: || Err(io::Error::other("raw cleanup failed")),
-                make_writer: Vec::<u8>::new,
-                create_terminal: |_: CrosstermBackend<Vec<u8>>| {
-                    Err(io::Error::other("terminal init failed"))
-                },
-                spawn_input: || Err(io::Error::other("unreachable")),
-                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: NoopActionRunner,
-                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
-                _writer: std::marker::PhantomData,
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Err(io::Error::other("raw cleanup failed"))),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(|_| Err(io::Error::other("terminal init failed"))),
+                spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                run_action: Box::new(NoopActionRunner),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
         .await
@@ -1623,17 +1602,14 @@ mod tests {
             &mut app,
             true,
             TerminalHooks {
-                enable_raw: || Ok(()),
-                disable_raw: || Ok(()),
-                make_writer: Vec::<u8>::new,
-                create_terminal: test_terminal,
-                spawn_input: || -> io::Result<TerminalInputWorker> { panic!("tui boom") },
-                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: NoopActionRunner,
-                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| {
-                    Err(anyhow::anyhow!("restore failed"))
-                },
-                _writer: std::marker::PhantomData,
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(|| -> io::Result<TerminalInputWorker> { panic!("tui boom") }),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                run_action: Box::new(NoopActionRunner),
+                restore: Box::new(|_: &mut TuiTerminal| Err(anyhow::anyhow!("restore failed"))),
             },
         ))
         .catch_unwind()
@@ -1760,22 +1736,21 @@ mod tests {
             &mut app,
             true,
             TerminalHooks {
-                enable_raw: || Ok(()),
-                disable_raw: || Ok(()),
-                make_writer: Vec::<u8>::new,
-                create_terminal: test_terminal,
-                spawn_input: move || scripted_input_worker(event_rx),
-                spawn_history: move |tx: &tokio::sync::mpsc::Sender<HistoryResult>| {
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(move || scripted_input_worker(event_rx)),
+                spawn_history: Box::new(move |tx: &tokio::sync::mpsc::Sender<HistoryResult>| {
                     if history_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
                         Err("history unavailable".to_string())
                     } else {
                         let _ = tx.try_send(Ok(Vec::new()));
                         Ok(())
                     }
-                },
-                run_action: CountingActionRunner(action_count_hook),
-                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
-                _writer: std::marker::PhantomData,
+                }),
+                run_action: Box::new(CountingActionRunner(action_count_hook)),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
         .await
@@ -1797,15 +1772,14 @@ mod tests {
             &mut idle_app,
             true,
             TerminalHooks {
-                enable_raw: || Ok(()),
-                disable_raw: || Ok(()),
-                make_writer: Vec::<u8>::new,
-                create_terminal: test_terminal,
-                spawn_input: move || scripted_input_worker(idle_rx),
-                spawn_history: |_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(()),
-                run_action: NoopActionRunner,
-                restore: |_: &mut Terminal<CrosstermBackend<Vec<u8>>>| Ok(()),
-                _writer: std::marker::PhantomData,
+                enable_raw: Box::new(|| Ok(())),
+                disable_raw: Box::new(|| Ok(())),
+                make_writer: Box::new(|| Box::new(Vec::<u8>::new())),
+                create_terminal: Box::new(test_terminal),
+                spawn_input: Box::new(move || scripted_input_worker(idle_rx)),
+                spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
+                run_action: Box::new(NoopActionRunner),
+                restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
         .await
