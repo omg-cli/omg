@@ -213,69 +213,77 @@ impl RuntimeDispatch {
     }
 
     async fn print_available(&self, canonical: &str) -> Result<()> {
-        fn print_rows<T>(
+        async fn print_rows<T>(
             heading: &str,
-            items: &[T],
+            fetch: impl std::future::Future<Output = Result<Vec<T>>>,
             mut format_row: impl FnMut(&T) -> (&str, Option<String>),
-        ) {
+        ) -> Result<()> {
             println!("{} {heading}:", style::informative("→"));
+            let items = fetch.await?;
             for item in items.iter().take(20) {
                 let (label, meta) = format_row(item);
                 ui::print_list_item(label, meta.as_deref());
             }
+            Ok(())
         }
 
         let pre_label = |pre: bool| Some(if pre { " (pre-release)" } else { "" }.to_string());
 
         match self {
             Self::Node(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions", &items, |v| {
+                print_rows("Available remote versions", mgr.list_available(), |v| {
                     let lts = crate::runtimes::node::get_lts_name(v)
                         .map(|s| format!(" ({})", style::accent(s)))
                         .unwrap_or_default();
                     (&v.version, Some(lts))
-                });
+                })
+                .await?;
             }
             Self::Python(mgr) => {
-                let items = mgr.list_available().await?;
                 print_rows(
                     "Available remote versions (python-build-standalone)",
-                    &items,
+                    mgr.list_available(),
                     |v| (&v.version, pre_label(v.prerelease)),
-                );
+                )
+                .await?;
             }
             Self::Rust(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions", &items, |v| {
+                print_rows("Available remote versions", mgr.list_available(), |v| {
                     (&v.version, Some(v.channel.clone()))
-                });
+                })
+                .await?;
             }
             Self::Go(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions", &items, |v| {
+                print_rows("Available remote versions", mgr.list_available(), |v| {
                     let stable = if v.stable() { " (stable)" } else { "" };
                     (v.version(), Some(stable.to_string()))
-                });
+                })
+                .await?;
             }
             Self::Ruby(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions (ruby-builder)", &items, |v| {
-                    (&v.version, None)
-                });
+                print_rows(
+                    "Available remote versions (ruby-builder)",
+                    mgr.list_available(),
+                    |v| (&v.version, None),
+                )
+                .await?;
             }
             Self::Java(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions (Adoptium)", &items, |v| {
-                    let lts = if v.lts { " (LTS)" } else { "" };
-                    (&v.version, Some(lts.to_string()))
-                });
+                print_rows(
+                    "Available remote versions (Adoptium)",
+                    mgr.list_available(),
+                    |v| {
+                        let lts = if v.lts { " (LTS)" } else { "" };
+                        (&v.version, Some(lts.to_string()))
+                    },
+                )
+                .await?;
             }
             Self::Bun(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions", &items, |v| {
+                print_rows("Available remote versions", mgr.list_available(), |v| {
                     (&v.version, pre_label(v.prerelease))
-                });
+                })
+                .await?;
             }
             Self::Pi(_) => {
                 anyhow::bail!(
@@ -283,49 +291,57 @@ impl RuntimeDispatch {
                 );
             }
             Self::Deno(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions (denoland/deno)", &items, |v| {
-                    (&v.version, pre_label(v.prerelease))
-                });
+                print_rows(
+                    "Available remote versions (denoland/deno)",
+                    mgr.list_available(),
+                    |v| (&v.version, pre_label(v.prerelease)),
+                )
+                .await?;
             }
             Self::Zig(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions (ziglang.org)", &items, |v| {
-                    (&v.version, None)
-                });
+                print_rows(
+                    "Available remote versions (ziglang.org)",
+                    mgr.list_available(),
+                    |v| (&v.version, None),
+                )
+                .await?;
             }
             Self::Dotnet(mgr) => {
-                let items = mgr.list_available().await?;
                 print_rows(
                     "Available remote versions (builds.dotnet.microsoft.com)",
-                    &items,
+                    mgr.list_available(),
                     |v| (&v.version, pre_label(v.prerelease)),
-                );
+                )
+                .await?;
             }
             Self::Erlang(mgr) => {
-                let items = mgr.list_available().await?;
                 print_rows(
                     "Available remote versions (builds.hex.pm / erlef/otp_builds)",
-                    &items,
+                    mgr.list_available(),
                     |v| (&v.version, None),
-                );
+                )
+                .await?;
             }
             Self::Swift(mgr) => {
-                let items = mgr.list_available().await?;
-                print_rows("Available remote versions", &items, |v| (&v.version, None));
+                print_rows("Available remote versions", mgr.list_available(), |v| {
+                    (&v.version, None)
+                })
+                .await?;
             }
             Self::Php(mgr) => {
-                let items = mgr.list_available().await?;
                 print_rows(
                     "Available remote channels (shivammathur/php-builder)",
-                    &items,
+                    mgr.list_available(),
                     |v| (&v.version, None),
-                );
+                )
+                .await?;
             }
             Self::Generic(mgr) => {
-                let items = mgr.list_available().await?;
                 let heading = format!("Available {canonical} versions ({})", mgr.description());
-                print_rows(&heading, &items, |v| (&v.version, pre_label(v.prerelease)));
+                print_rows(&heading, mgr.list_available(), |v| {
+                    (&v.version, pre_label(v.prerelease))
+                })
+                .await?;
             }
         }
         Ok(())

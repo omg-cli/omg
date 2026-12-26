@@ -955,7 +955,6 @@ impl<H: MigrationHost> Commands<H> {
                 }
                 if let Ok(result) = tokio::time::timeout(TERMINATION_GRACE, child.wait()).await {
                     result.context("Failed to reap interrupted Omarchy stage")?;
-                    return Ok(());
                 }
                 let result = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
                 if let Err(error) = result
@@ -1210,6 +1209,7 @@ fn read_migration(path: &Path) -> Result<String> {
     let bytes = read_bounded_bytes(file, MAX_MIGRATION_BYTES)?
         .context("Omarchy migration grew beyond its limit")?;
     String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
         .with_context(|| format!("Omarchy migration {} is not valid UTF-8", path.display()))
 }
 

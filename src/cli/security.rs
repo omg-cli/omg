@@ -1826,11 +1826,6 @@ async fn fix_vulnerabilities_typed(
     min_severity: crate::core::security::scan::MinimumSeverity,
     ctx: &CliContext,
 ) -> Result<()> {
-    #[cfg(not(feature = "arch"))]
-    fix_requires_arch()?;
-    #[cfg(feature = "arch")]
-    require_native_remediation(crate::package_managers::resolve_backend()?)?;
-
     Box::pin(fix_vulnerabilities_with(
         dry_run,
         yes,
@@ -1841,6 +1836,7 @@ async fn fix_vulnerabilities_typed(
         |packages| async move {
             #[cfg(feature = "arch")]
             {
+                require_native_remediation(crate::package_managers::resolve_backend()?)?;
                 let pacman = crate::package_managers::ArchPackageManager::new();
                 let history = crate::core::history::HistoryManager::new()?;
                 apply_security_updates(&pacman, &history, &packages).await

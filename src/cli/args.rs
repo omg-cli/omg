@@ -29,7 +29,7 @@ pub struct Cli {
     pub json: bool,
 
     /// Show all commands including advanced ones
-    #[arg(long = "all-commands")]
+    #[arg(long = "all-commands", global = true)]
     pub all_commands: bool,
 
     #[command(subcommand)]
@@ -1592,17 +1592,14 @@ mod tests {
     }
 
     #[test]
-    fn all_commands_flag_is_root_only() {
+    fn all_commands_flag_is_global() {
         let root = Cli::command();
         let flag = root
             .get_arguments()
             .find(|arg| arg.get_long() == Some("all-commands"))
             .expect("root command must expose --all-commands");
-        assert!(
-            !flag.is_global_set(),
-            "--all-commands must not pollute subcommand help"
-        );
-        assert!(Cli::try_parse_from(["omg", "install", "--all-commands", "ripgrep"]).is_err());
+        assert!(flag.is_global_set());
+        assert!(Cli::try_parse_from(["omg", "install", "--all-commands", "ripgrep"]).is_ok());
     }
 
     #[test]
