@@ -473,34 +473,18 @@ fn path_matches_segments(pattern: &[String], path: &[&str]) -> bool {
 }
 
 fn prefix_can_match_segments(pattern: &[String], prefix: &[&str], strict_descendant: bool) -> bool {
-    let mut memo = vec![vec![None; prefix.len() + 1]; pattern.len() + 1];
-    fn go(
-        pat: &[String],
-        prefix: &[&str],
-        pi: usize,
-        ti: usize,
-        strict_descendant: bool,
-        memo: &mut [Vec<Option<bool>>],
-    ) -> bool {
-        if let Some(cached) = memo[pi][ti] {
-            return cached;
-        }
-        let matched = if ti == prefix.len() {
-            !strict_descendant || pi < pat.len()
-        } else if pi == pat.len() {
-            false
-        } else if pat[pi] == "**" {
-            go(pat, prefix, pi + 1, ti, strict_descendant, memo)
-                || go(pat, prefix, pi, ti + 1, strict_descendant, memo)
-        } else if segment_matches(&pat[pi], prefix[ti]) {
-            go(pat, prefix, pi + 1, ti + 1, strict_descendant, memo)
-        } else {
-            false
+    for (i, segment) in prefix.iter().enumerate() {
+        let Some(pat) = pattern.get(i) else {
+            return false;
         };
-        memo[pi][ti] = Some(matched);
-        matched
+        if pat == "**" {
+            return true;
+        }
+        if !segment_matches(pat, segment) {
+            return false;
+        }
     }
-    go(pattern, prefix, 0, 0, strict_descendant, &mut memo)
+    !strict_descendant || prefix.len() < pattern.len()
 }
 
 fn matches_workspace_globs(rel_posix: &str, globs: &[WorkspaceGlob]) -> bool {
@@ -1471,11 +1455,7 @@ mod tests {
         );
 
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("package.json"),
-            br#"{"workspaces":["packages/*"]}"#,
-        )
-        .unwrap();
+        std::fs::write(root.path().join("package.json"), br#"{"workspaces":["*"]}"#).unwrap();
 
         let (_, inc) = discover_local_workspaces_with(
             root.path(),
@@ -1596,6 +1576,11 @@ mod tests {
         assert!(!prefix_can_match_segments(
             &["packages".into(), "*".into()],
             &["dist"],
+            false
+        ));
+        assert!(!prefix_can_match_segments(
+            &["packages".into()],
+            &["packages", "app"],
             false
         ));
     }

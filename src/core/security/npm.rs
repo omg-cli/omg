@@ -735,6 +735,19 @@ mod tests {
         std::fs::remove_file(&imported).unwrap();
         symlink("..", root.join("lib/node_modules/npm/lib/cycle")).unwrap();
         assert!(manager_identity(&root).is_err());
+        std::fs::remove_file(root.join("lib/node_modules/npm/lib/cycle")).unwrap();
+
+        // Symlink inside npm pointing inside release root but outside npm package dir must fail.
+        let escape_pkg = root.join("lib/node_modules/npm/lib/escape_pkg.js");
+        symlink(root.join("bin/node"), &escape_pkg).unwrap();
+        assert!(manager_identity(&root).is_err());
+        std::fs::remove_file(&escape_pkg).unwrap();
+
+        // Symlink for bin/node inside the release root is permitted (not subject to npm-dir check).
+        let node_real = root.join("bin/node-real");
+        std::fs::rename(root.join("bin/node"), &node_real).unwrap();
+        symlink("node-real", root.join("bin/node")).unwrap();
+        assert!(manager_identity(&root).is_ok());
     }
 
     #[cfg(target_os = "linux")]

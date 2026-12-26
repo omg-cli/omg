@@ -420,14 +420,50 @@ mod version_request_tests {
         )
         .expect("mark rg");
 
+        // Rust toolchain with valid version dir but missing bin/ is skipped.
+        let rust_v = data.path().join("versions/rust/1.80.0");
+        fs::create_dir_all(&rust_v).expect("create rust version dir");
+        fs::write(rust_v.join(".omg-install-complete"), b"1.80.0\n").expect("mark rust");
+
         let versions = HashMap::from([
             ("bun".to_owned(), "9.9.9".to_owned()),
-            ("rust".to_owned(), String::new()),
+            ("rust".to_owned(), "1.80.0".to_owned()),
             ("ripgrep".to_owned(), "14.1.0".to_owned()),
             ("fd".to_owned(), "9.9.9".to_owned()),
         ]);
         let selected = selected_runtime_paths_in(data.path(), &versions).expect("select paths");
         assert_eq!(selected, vec![("ripgrep".to_owned(), rg_bin)]);
+
+        // Invalid rust spec is skipped; installed bun and rust with bin/ are selected.
+        let rust_bin = rust_v.join("bin");
+        fs::create_dir_all(&rust_bin).expect("create rust bin");
+        let invalid_rust = HashMap::from([("rust".to_owned(), String::new())]);
+        assert!(
+            selected_runtime_paths_in(data.path(), &invalid_rust)
+                .expect("invalid rust")
+                .is_empty()
+        );
+        let installed = HashMap::from([
+            ("bun".to_owned(), "1.2.0".to_owned()),
+            ("rust".to_owned(), "1.80.0".to_owned()),
+        ]);
+        let selected_installed =
+            selected_runtime_paths_in(data.path(), &installed).expect("select installed");
+        assert_eq!(
+            selected_installed,
+            vec![
+                ("bun".to_owned(), data.path().join("versions/bun/1.2.0")),
+                ("rust".to_owned(), rust_bin),
+            ]
+        );
+
+        // Unreadable flat runtime versions directory propagates error.
+        let bad_data = tempfile::tempdir().expect("bad tempdir");
+        fs::create_dir_all(bad_data.path().join("versions")).expect("create versions");
+        fs::write(bad_data.path().join("versions/bun"), b"not a dir").expect("write bun file");
+        let bun_err = HashMap::from([("bun".to_owned(), "1.2.0".to_owned())]);
+        assert!(selected_runtime_paths_in(bad_data.path(), &bun_err).is_err());
+
         assert_eq!(
             nvm_node_bin_in(None, "20.0.0").expect("missing nvm dir"),
             None

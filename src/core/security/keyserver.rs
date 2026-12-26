@@ -506,9 +506,24 @@ fn ensure_gnupg_home(gnupg_home: &Path) -> Result<(), KeyserverError> {
     }
 }
 
+fn staging_err(source: io::Error) -> KeyserverError {
+    KeyserverError::GnuPgLaunch {
+        operation: "staging a certificate",
+        source,
+    }
+}
+
 /// Import a verified certificate through GnuPG so it updates `pubring.kbx`
 /// using the keybox format GnuPG owns.
 pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), KeyserverError> {
+    import_key_into_gnupg_with(cert, gnupg_home, gnupg_command)
+}
+
+fn import_key_into_gnupg_with(
+    cert: &Cert,
+    gnupg_home: &Path,
+    command_for: impl FnOnce(&Path) -> Result<std::process::Command, KeyserverError>,
+) -> Result<(), KeyserverError> {
     use sequoia_openpgp::serialize::Serialize;
     use std::io::Write as _;
 
@@ -530,13 +545,7 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
-    let mut certificate =
-        builder
-            .tempfile_in(gnupg_home)
-            .map_err(|source| KeyserverError::GnuPgLaunch {
-                operation: "staging a certificate",
-                source,
-            })?;
+    let mut certificate = builder.tempfile_in(gnupg_home).map_err(staging_err)?;
     cert.serialize(&mut certificate)
         .map_err(|source| KeyserverError::Serialize {
             source: SequoiaSource(source),
@@ -544,12 +553,9 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
     certificate
         .flush()
         .and_then(|()| certificate.as_file().sync_all())
-        .map_err(|source| KeyserverError::GnuPgLaunch {
-            operation: "staging a certificate",
-            source,
-        })?;
+        .map_err(staging_err)?;
 
-    let output = gnupg_command(gnupg_home)?
+    let output = command_for(gnupg_home)?
         .arg("--import")
         .arg(certificate.path())
         .stdout(std::process::Stdio::null())
@@ -1193,5 +1199,64 @@ mod tests {
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"x").expect("write blocker");
         assert!(import_key_into_gnupg(&public_cert, &blocker).is_err());
+
+        assert!(matches!(
+            staging_err(io::Error::other("disk full")),
+            KeyserverError::GnuPgLaunch {
+                operation: "staging a certificate",
+                ..
+            }
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let fake_home = dir.path().join("gnupg-home");
+            std::fs::create_dir(&fake_home).expect("mkdir fake_home");
+            std::fs::set_permissions(&fake_home, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod fake_home");
+
+            import_key_into_gnupg_with(&public_cert, &fake_home, |_| {
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "exit 0", "--"]);
+                Ok(cmd)
+            })
+            .expect("fake gpg import success");
+
+            assert!(matches!(
+                import_key_into_gnupg_with(&public_cert, &fake_home, |_| {
+                    let mut cmd = std::process::Command::new("/bin/sh");
+                    cmd.args(["-c", "echo 'gpg: import failed' >&2; exit 2", "--"]);
+                    Ok(cmd)
+                }),
+                Err(KeyserverError::GnuPgFailed {
+                    operation: "importing a certificate",
+                    ..
+                })
+            ));
+
+            assert!(matches!(
+                import_key_into_gnupg_with(&public_cert, &fake_home, |_| {
+                    let mut cmd = std::process::Command::new("/bin/sh");
+                    cmd.args(["-c", "exit 1", "--"]);
+                    Ok(cmd)
+                }),
+                Err(KeyserverError::GnuPgFailed {
+                    operation: "importing a certificate",
+                    ..
+                })
+            ));
+
+            assert!(matches!(
+                import_key_into_gnupg_with(&public_cert, &fake_home, |_| {
+                    Ok(std::process::Command::new("/nonexistent-omg-gpg-binary"))
+                }),
+                Err(KeyserverError::GnuPgLaunch {
+                    operation: "importing a certificate",
+                    ..
+                })
+            ));
+        }
     }
 }

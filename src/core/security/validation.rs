@@ -253,9 +253,7 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
         "local package archive must not be a symlink: {safe_path}"
     );
 
-    let canonical = std::fs::canonicalize(input).map_err(|error| {
-        anyhow::anyhow!("Cannot resolve local package archive {safe_path}: {error}")
-    })?;
+    let canonical = std::fs::canonicalize(input)?;
     let metadata = std::fs::metadata(&canonical)?;
     anyhow::ensure!(
         metadata.is_file(),
@@ -285,15 +283,15 @@ fn validate_local_archive_file(path: &str, supported: bool) -> anyhow::Result<st
         if is_sticky_root_dir && ancestor != parent {
             continue;
         }
+        let safe_ancestor =
+            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string());
         anyhow::ensure!(
             owner_allowed(anc_uid),
-            "local package ancestor directory is owned by an untrusted user: {}",
-            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+            "local package ancestor directory is owned by an untrusted user: {safe_ancestor}"
         );
         anyhow::ensure!(
             anc_mode & 0o022 == 0,
-            "local package ancestor directory must not be group/world writable: {}",
-            crate::cli::style::sanitize_terminal_text(&ancestor.display().to_string())
+            "local package ancestor directory must not be group/world writable: {safe_ancestor}"
         );
     }
     Ok(canonical)

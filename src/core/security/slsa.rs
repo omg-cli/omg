@@ -1807,17 +1807,22 @@ impl SlsaVerifier {
         Ok(bytes)
     }
 
+    fn unwrap_hash_join(
+        path: &Path,
+        joined: Result<Result<String, SlsaError>, tokio::task::JoinError>,
+    ) -> Result<String, SlsaError> {
+        joined.map_err(|err| SlsaError::Read {
+            path: path.display().to_string(),
+            source: io::Error::other(err),
+        })?
+    }
+
     /// Stream-hash a regular file in O(1) memory (64 KiB buffer) without
     /// following symlinks or blocking on FIFOs (CWE-59 / CWE-400).
     async fn calculate_hash_async(path: &Path) -> Result<String, SlsaError> {
         let path_buf = path.to_path_buf();
-        let display_path = path.display().to_string();
-        tokio::task::spawn_blocking(move || Self::calculate_hash(path_buf))
-            .await
-            .map_err(|err| SlsaError::Read {
-                path: display_path,
-                source: io::Error::other(err),
-            })?
+        let joined = tokio::task::spawn_blocking(move || Self::calculate_hash(path_buf)).await;
+        Self::unwrap_hash_join(path, joined)
     }
 
     async fn read_bounded_string(
@@ -2210,16 +2215,14 @@ impl SlsaVerifier {
             let digest_bytes = base64::engine::general_purpose::STANDARD
                 .decode(digest_b64.trim())
                 .map_err(|source| SlsaError::RekorBodyDecode { source })?;
-            let Ok(digest): Result<[u8; 32], _> = digest_bytes.as_slice().try_into() else {
-                return Ok(slsa_unverified(
-                    "Bundle messageSignature digest does not match artifact SHA-256",
-                ));
+            let digest: [u8; 32] = match digest_bytes.as_slice().try_into() {
+                Ok(digest) if hex::encode(digest).eq_ignore_ascii_case(artifact_hash) => digest,
+                _ => {
+                    return Ok(slsa_unverified(
+                        "Bundle messageSignature digest does not match artifact SHA-256",
+                    ));
+                }
             };
-            if !hex::encode(digest).eq_ignore_ascii_case(artifact_hash) {
-                return Ok(slsa_unverified(
-                    "Bundle messageSignature digest does not match artifact SHA-256",
-                ));
-            }
             let sig_b64 = msg_sig
                 .get("signature")
                 .and_then(Value::as_str)
@@ -5884,5 +5887,16 @@ mod tests {
             assert!(matches!(err, SlsaError::Read { .. }));
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unwrap_hash_join_maps_task_join_errors_to_read_error() {
+        let joined = tokio::task::spawn_blocking(|| -> Result<String, SlsaError> {
+            panic!("simulated hash worker panic");
+        })
+        .await;
+        let err = SlsaVerifier::unwrap_hash_join(Path::new("artifact.bin"), joined)
+            .expect_err("panicking hash worker must surface as SlsaError::Read");
+        assert!(matches!(err, SlsaError::Read { .. }));
     }
 }

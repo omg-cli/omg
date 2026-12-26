@@ -53,32 +53,40 @@ pub(super) enum AuditQueueMessage {
 pub(super) static AUDIT_QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<AuditQueueMessage>> =
     std::sync::OnceLock::new();
 
+fn init_audit_queue_with(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> std::sync::mpsc::SyncSender<AuditQueueMessage> {
+    let (sender, receiver) =
+        std::sync::mpsc::sync_channel::<AuditQueueMessage>(AUDIT_QUEUE_CAPACITY);
+    if let Err(error) = spawn(Box::new(move || {
+        while let Ok(message) = receiver.recv() {
+            match message {
+                AuditQueueMessage::Event(message) => record_global(
+                    message.event,
+                    message.severity,
+                    &message.resource,
+                    &message.description,
+                ),
+                AuditQueueMessage::Drain(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    })) {
+        let error = tracing_safe_audit_text(&error.to_string());
+        tracing::error!("Failed to start audit writer thread: {error}");
+    }
+    sender
+}
+
 fn audit_queue() -> &'static std::sync::mpsc::SyncSender<AuditQueueMessage> {
     AUDIT_QUEUE.get_or_init(|| {
-        let (sender, receiver) =
-            std::sync::mpsc::sync_channel::<AuditQueueMessage>(AUDIT_QUEUE_CAPACITY);
-        if let Err(error) = std::thread::Builder::new()
-            .name("omg-audit-writer".to_string())
-            .spawn(move || {
-                while let Ok(message) = receiver.recv() {
-                    match message {
-                        AuditQueueMessage::Event(message) => record_global(
-                            message.event,
-                            message.severity,
-                            &message.resource,
-                            &message.description,
-                        ),
-                        AuditQueueMessage::Drain(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            })
-        {
-            let error = tracing_safe_audit_text(&error.to_string());
-            tracing::error!("Failed to start audit writer thread: {error}");
-        }
-        sender
+        init_audit_queue_with(|task| {
+            std::thread::Builder::new()
+                .name("omg-audit-writer".to_string())
+                .spawn(task)
+                .map(|_| ())
+        })
     })
 }
 
@@ -258,6 +266,19 @@ pub(super) fn enqueue_audit_event(
     }
 }
 
+fn finish_audit_drain_join(
+    joined: Result<anyhow::Result<()>, tokio::task::JoinError>,
+    on_join_error: impl FnOnce(),
+) -> anyhow::Result<()> {
+    match joined {
+        Ok(inner) => inner,
+        Err(error) => {
+            on_join_error();
+            Err(error.into())
+        }
+    }
+}
+
 /// Wait until all events submitted before this barrier have been written or
 /// marked incomplete. A stopped daemon must not leave its audit writer using
 /// a collection after the daemon's state has been torn down.
@@ -265,13 +286,10 @@ pub(crate) async fn drain_audit_queue() -> anyhow::Result<()> {
     if AUDIT_QUEUE.get().is_none() {
         return Ok(());
     }
-    match tokio::task::spawn_blocking(flush_pending_audit_events).await {
-        Ok(inner) => inner,
-        Err(error) => {
-            mark_audit_incomplete();
-            Err(error.into())
-        }
-    }
+    finish_audit_drain_join(
+        tokio::task::spawn_blocking(flush_pending_audit_events).await,
+        mark_audit_incomplete,
+    )
 }
 
 /// Flush accepted audit events before a synchronous process or collection exits.
@@ -355,21 +373,16 @@ fn clear_marker_retry_backoff() {
 /// Persist the incompleteness marker without running blocking fsync I/O on a
 /// Tokio worker thread or repeating fsync storms when marker writes fail.
 fn mark_audit_incomplete_nonblocking() {
-    if AUDIT_INCOMPLETE_RECORDED.load(std::sync::atomic::Ordering::Acquire)
-        || marker_retry_backed_off(std::time::Instant::now())
+    if marker_retry_backed_off(std::time::Instant::now())
+        || AUDIT_INCOMPLETE_RECORDED.swap(true, std::sync::atomic::Ordering::AcqRel)
     {
         return;
     }
-    let guard = AUDIT_INCOMPLETE_MARKER
+    let marker = AUDIT_INCOMPLETE_MARKER
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if AUDIT_INCOMPLETE_RECORDED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
-    let marker = guard
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .unwrap_or_else(|| paths::data_dir().join("audit/incomplete"));
-    drop(guard);
     let persist = move || {
         if !mark_audit_incomplete_at_or_log(&marker) {
             record_marker_retry_backoff(MARKER_RETRY_BACKOFF);
@@ -497,5 +510,76 @@ mod queue_coverage_tests {
         assert!(marker_retry_backed_off(std::time::Instant::now()));
         clear_marker_retry_backoff();
         assert!(!marker_retry_backed_off(std::time::Instant::now()));
+
+        // Cover writer thread spawn failure logging.
+        let _sender = init_audit_queue_with(|_| Err(io::Error::other("spawn failed")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn nonblocking_marker_records_backoff_when_write_fails_outside_tokio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+
+        let previous_marker = AUDIT_INCOMPLETE_MARKER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(blocker.join("incomplete"));
+        let previous_recorded =
+            AUDIT_INCOMPLETE_RECORDED.swap(false, std::sync::atomic::Ordering::AcqRel);
+        clear_marker_retry_backoff();
+
+        mark_audit_incomplete_nonblocking();
+        assert!(marker_retry_backed_off(std::time::Instant::now()));
+        assert!(!AUDIT_INCOMPLETE_RECORDED.load(std::sync::atomic::Ordering::Acquire));
+
+        // Second call while backed off returns immediately without retrying.
+        mark_audit_incomplete_nonblocking();
+
+        *AUDIT_INCOMPLETE_MARKER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = previous_marker;
+        AUDIT_INCOMPLETE_RECORDED.store(previous_recorded, std::sync::atomic::Ordering::Release);
+        clear_marker_retry_backoff();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn drain_join_error_and_tokio_nonblocking_marker_paths() {
+        assert!(finish_audit_drain_join(Ok(Ok(())), || {}).is_ok());
+
+        let joined = tokio::task::spawn_blocking(|| -> anyhow::Result<()> {
+            panic!("simulated drain worker panic");
+        })
+        .await;
+        let mut marked = false;
+        assert!(finish_audit_drain_join(joined, || marked = true).is_err());
+        assert!(marked);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("incomplete");
+        let previous_marker = AUDIT_INCOMPLETE_MARKER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(marker.clone());
+        let previous_recorded =
+            AUDIT_INCOMPLETE_RECORDED.swap(false, std::sync::atomic::Ordering::AcqRel);
+        clear_marker_retry_backoff();
+
+        mark_audit_incomplete_nonblocking();
+        for _ in 0..50 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(marker.exists());
+
+        *AUDIT_INCOMPLETE_MARKER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = previous_marker;
+        AUDIT_INCOMPLETE_RECORDED.store(previous_recorded, std::sync::atomic::Ordering::Release);
+        clear_marker_retry_backoff();
     }
 }

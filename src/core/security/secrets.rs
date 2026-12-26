@@ -110,132 +110,132 @@ struct SecretPattern {
 }
 
 impl SecretPattern {
-    const fn new(secret_type: SecretType, raw: &'static str, severity: SecretSeverity) -> Self {
-        Self {
-            secret_type,
-            raw,
-            compiled: OnceLock::new(),
-            severity,
-        }
-    }
-
     fn regex(&self) -> &Regex {
-        self.compiled.get_or_init(|| match Regex::new(self.raw) {
-            Ok(regex) => regex,
-            Err(error) => panic!("invalid built-in secret regex: {error}"),
-        })
+        self.compiled
+            .get_or_init(|| Regex::new(self.raw).expect("invalid built-in secret regex"))
     }
+}
+
+macro_rules! secret_pattern {
+    ($secret_type:expr, $raw:expr, $severity:expr $(,)?) => {
+        SecretPattern {
+            secret_type: $secret_type,
+            raw: $raw,
+            compiled: OnceLock::new(),
+            severity: $severity,
+        }
+    };
 }
 
 /// Static list of all secret patterns. Individual `Regex` instances are compiled
 /// lazily only when `PATTERN_SET` matches that index.
 static PATTERNS: [SecretPattern; 22] = [
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::AwsAccessKey,
         r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::AwsSecretKey,
         r#"(?i)aws[_-]?secret[_-]?access[_-]?key['"]?\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})"#,
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::GithubToken,
         r"(ghp_[a-zA-Z0-9]{36}|github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}|gho_[a-zA-Z0-9]{36}|ghu_[a-zA-Z0-9]{36}|ghs_[a-zA-Z0-9]{36}|ghr_[a-zA-Z0-9]{36})",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::GitlabToken,
         r"(glpat-[a-zA-Z0-9\-]{20,})",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::SlackToken,
         r"(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-zA-Z0-9]+)",
         SecretSeverity::High,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::SlackWebhook,
         r"https://hooks\.slack\.com/services/T[a-zA-Z0-9_]+/B[a-zA-Z0-9_]+/[a-zA-Z0-9_]+",
         SecretSeverity::High,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::PrivateKey,
         r"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::JwtToken,
         r"\beyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b",
         SecretSeverity::Medium,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::GoogleApiKey,
         r"AIza[0-9A-Za-z\-_]{35}",
         SecretSeverity::High,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::GoogleOAuth,
         r"(ya29\.[a-zA-Z0-9_\-]{25,}|GOCSPX-[a-zA-Z0-9_\-]{16,})",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::OpenAiKey,
         r"sk-(proj-[a-zA-Z0-9_\-]{20,}|[a-zA-Z0-9]{48})",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::AnthropicKey,
         r"sk-ant-(?:api[0-9]{2}-|admin[0-9]{2}-)?[a-zA-Z0-9_\-]{20,}",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::StripeKey,
         r"((?:sk|rk)_live_[0-9a-zA-Z]{24,}|whsec_[0-9a-zA-Z]{24,})",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::TwilioKey,
         r"\bSK[0-9a-fA-F]{32}\b",
         SecretSeverity::High,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::SendgridKey,
         r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}",
         SecretSeverity::High,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::NpmToken,
         r"npm_[a-zA-Z0-9]{36}",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::PypiToken,
         r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,}",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::DockerHubToken,
         r"dckr_pat_[a-zA-Z0-9_-]{27}",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::HerokuApiKey,
         r#"(?i)heroku[_-]?api[_-]?key['"]?\s*[:=]\s*['"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"#,
         SecretSeverity::High,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::DigitalOceanToken,
         r"dop_v1_[a-f0-9]{64}",
         SecretSeverity::Critical,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::GenericApiKey,
         r#"(?i)api[_-]?key['"]?\s*[:=]\s*['"]?([a-zA-Z0-9_-]{20,})"#,
         SecretSeverity::Medium,
     ),
-    SecretPattern::new(
+    secret_pattern!(
         SecretType::GenericPassword,
         r#"(?i)(password|passwd|pwd)['"]?\s*[:=]\s*['"]?([^\s'"]{8,})"#,
         SecretSeverity::Medium,

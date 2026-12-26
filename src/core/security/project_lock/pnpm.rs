@@ -860,6 +860,7 @@ packages:
             b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    dependencies:\n      foo: link:../bar\n".as_slice(),
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    custom: {a: b}\n      nested: link:../x\n".as_slice(),
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a: {specifier: ^1}\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a: 1.0.0\n        nested: link:../x\n".as_slice(),
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: link:packages/shared\n".as_slice(),
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        specifier: ^2.0.0\n        version: 1.0.0\n".as_slice(),
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0\n        version: 2.0.0\n".as_slice(),

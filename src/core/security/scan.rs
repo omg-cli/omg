@@ -224,16 +224,7 @@ pub(crate) async fn scan_installed_in(
     scanner: &dyn VulnerabilitySource,
     log_path: &std::path::Path,
 ) -> Result<SecurityAuditResult> {
-    if let Some(native) = manager.security_audit() {
-        let result = native.await?;
-        log_completed_scan(&result, log_path).await?;
-        return Ok(result);
-    }
-    let installed = manager
-        .security_inventory()
-        .await
-        .map_err(|error| anyhow::anyhow!("Failed to list packages: {error}"))?;
-    scan_inventory_in(installed, scanner, log_path).await
+    scan_with_optional_inventory_in(manager, None, scanner, log_path).await
 }
 
 /// Audit using an already-collected inventory when the package manager has no
@@ -253,11 +244,27 @@ pub(super) async fn scan_installed_with_inventory_in(
     scanner: &dyn VulnerabilitySource,
     log_path: &std::path::Path,
 ) -> Result<SecurityAuditResult> {
+    scan_with_optional_inventory_in(manager, Some(installed), scanner, log_path).await
+}
+
+async fn scan_with_optional_inventory_in(
+    manager: &dyn PackageManager,
+    installed: Option<Vec<crate::package_managers::types::SecurityPackage>>,
+    scanner: &dyn VulnerabilitySource,
+    log_path: &std::path::Path,
+) -> Result<SecurityAuditResult> {
     if let Some(native) = manager.security_audit() {
         let result = native.await?;
         log_completed_scan(&result, log_path).await?;
         return Ok(result);
     }
+    let installed = match installed {
+        Some(installed) => installed,
+        None => manager
+            .security_inventory()
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to list packages: {error}"))?,
+    };
     scan_inventory_in(installed, scanner, log_path).await
 }
 

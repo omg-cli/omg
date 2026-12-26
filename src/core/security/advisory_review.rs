@@ -1293,4 +1293,37 @@ mod tests {
         assert!(review.details().contains("unknown-package-499"));
         Ok(())
     }
+
+    #[test]
+    fn mixed_large_unknown_review_condenses_unknown_section_with_arch_hint() -> anyhow::Result<()> {
+        use super::super::vulnerability::PackageCoverage;
+        let mut subjects = Vec::with_capacity(501);
+        let mut vulnerable = package("vulnerable-pkg");
+        vulnerable
+            .findings
+            .push(finding("CVE-2026-54321", FindingApplicability::Applicable));
+        subjects.push(vulnerable);
+        for index in 0..500 {
+            let mut item = package(&format!("untracked-arch-{index}"));
+            item.package.origin = SecurityOrigin::OtherRepository {
+                repository: "core".into(),
+            };
+            item.package.licenses = vec!["Apache-2.0".into(), "MIT".into(), "BSD-3-Clause".into()];
+            item.coverage = PackageCoverage::Unknown {
+                reason: UnknownCoverage::SourceNotCovered,
+                provenance: None,
+            };
+            subjects.push(item);
+        }
+        let review = AdvisoryRiskReview::new_with_unknown(&subjects, "mixed-large-unknown")?
+            .context("mixed condensed unknown review")?;
+        assert!(review.details().len() <= MAX_REVIEW_DETAILS_BYTES);
+        assert!(review.details().contains("Condensed unknown coverage"));
+        assert!(review.details().contains("arch_advisory_repositories"));
+        assert_eq!(
+            review.kind(),
+            AdvisoryReviewKind::AdvisoryWithUnknownCoverage
+        );
+        Ok(())
+    }
 }

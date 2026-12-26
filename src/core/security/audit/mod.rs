@@ -610,19 +610,11 @@ impl AuditLogger {
                 .map_err(|source| write_err(&self.log_path, source))?;
         } else {
             let oldest = rotated_path(&self.log_path, self.max_archives);
-            match std::fs::remove_file(&oldest) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(write_err(&oldest, source)),
-            }
+            ignore_not_found(std::fs::remove_file(&oldest), &oldest)?;
             for index in (1..self.max_archives).rev() {
                 let from = rotated_path(&self.log_path, index);
                 let to = rotated_path(&self.log_path, index + 1);
-                match std::fs::rename(&from, &to) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => return Err(write_err(&from, source)),
-                }
+                ignore_not_found(std::fs::rename(&from, &to), &from)?;
             }
             let first = rotated_path(&self.log_path, 1);
             std::fs::rename(&self.log_path, &first)
@@ -791,12 +783,59 @@ impl AuditIntegrityReport {
     }
 }
 
+fn ignore_not_found(result: io::Result<()>, path: &Path) -> Result<(), AuditError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(write_err(path, source)),
+    }
+}
+
 #[cfg(test)]
 mod completeness_tests;
 #[cfg(test)]
 mod recovery_diagnostic_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rotation_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn rotate_if_needed_propagates_non_not_found_metadata_and_archive_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+
+        let mut bad_parent_logger = AuditLogger {
+            log_path: blocker.join("audit.jsonl"),
+            last_hash: "genesis".to_string(),
+            max_bytes: 1,
+            max_archives: 2,
+        };
+        assert!(matches!(
+            bad_parent_logger.rotate_if_needed(),
+            Err(AuditError::Open { .. })
+        ));
+
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(&log_path, b"0123456789").expect("write audit log");
+        let oldest_dir = rotated_path(&log_path, 2);
+        std::fs::create_dir(&oldest_dir).expect("create dir at oldest archive path");
+
+        let mut bad_archive_logger = AuditLogger {
+            log_path,
+            last_hash: "genesis".to_string(),
+            max_bytes: 1,
+            max_archives: 2,
+        };
+        assert!(matches!(
+            bad_archive_logger.rotate_if_needed(),
+            Err(AuditError::Write { .. })
+        ));
+    }
+}
 
 #[cfg(test)]
 mod archive_integrity_tests {

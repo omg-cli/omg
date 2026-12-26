@@ -333,19 +333,7 @@ impl PgpVerifier {
         struct Helper<'a>(&'a PgpVerifier);
         impl VerificationHelper for Helper<'_> {
             fn get_certs(&mut self, ids: &[openpgp::KeyHandle]) -> openpgp::Result<Vec<Cert>> {
-                if ids.is_empty() {
-                    return Ok(self.0.certs.clone());
-                }
-                Ok(self
-                    .0
-                    .certs
-                    .iter()
-                    .filter(|cert| {
-                        ids.iter()
-                            .any(|id| cert.keys().any(|k| k.key().key_handle().aliases(id)))
-                    })
-                    .cloned()
-                    .collect())
+                Ok(self.0.matching_cleartext_certs(ids))
             }
 
             fn check(&mut self, structure: MessageStructure<'_>) -> openpgp::Result<()> {
@@ -406,6 +394,20 @@ impl PgpVerifier {
         Ok(plaintext)
     }
 
+    fn matching_cleartext_certs(&self, ids: &[openpgp::KeyHandle]) -> Vec<Cert> {
+        if ids.is_empty() {
+            return self.certs.clone();
+        }
+        self.certs
+            .iter()
+            .filter(|cert| {
+                ids.iter()
+                    .any(|id| cert.keys().any(|k| k.key().key_handle().aliases(id)))
+            })
+            .cloned()
+            .collect()
+    }
+
     fn read_cleartext_plaintext(
         reader: &mut impl std::io::Read,
         max_plaintext: usize,
@@ -454,6 +456,28 @@ impl PgpVerifier {
         Ok(sig_bytes)
     }
 
+    fn hash_package_stream(
+        mut reader: impl io::Read,
+        path: &str,
+        prepared: &mut [(openpgp::packet::Signature, Context, Vec<usize>)],
+    ) -> Result<(), PgpError> {
+        let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+        loop {
+            let read = reader
+                .read(&mut buf)
+                .map_err(|source| PgpError::PackageRead {
+                    path: path.to_owned(),
+                    source,
+                })?;
+            if read == 0 {
+                return Ok(());
+            }
+            for (_, hasher, _) in prepared.iter_mut() {
+                hasher.update(&buf[..read]);
+            }
+        }
+    }
+
     /// Verify a file against a detached signature using the loaded keyring.
     ///
     /// Bounds detached signature size and packet count and streams `file_path`
@@ -461,8 +485,6 @@ impl PgpVerifier {
     /// multi-packet `.sig` file cannot trigger O(N * file_size) re-hash DoS
     /// (CWE-400).
     pub fn verify_detached(&self, file_path: &Path, sig_path: &Path) -> Result<(), PgpError> {
-        use std::io::Read as _;
-
         let path = file_path.display().to_string();
         let mut data_file = super::npm::open_regular_nofollow(file_path).map_err(|source| {
             PgpError::PackageOpen {
@@ -505,21 +527,7 @@ impl PgpVerifier {
             return Err(hash_error.unwrap_or(PgpError::NoValidSignature));
         }
 
-        let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
-        loop {
-            let read = data_file
-                .read(&mut buf)
-                .map_err(|source| PgpError::PackageRead {
-                    path: path.clone(),
-                    source,
-                })?;
-            if read == 0 {
-                break;
-            }
-            for (_, hasher, _) in &mut prepared {
-                hasher.update(&buf[..read]);
-            }
-        }
+        Self::hash_package_stream(&mut data_file, &path, &mut prepared)?;
 
         for (sig, hasher, candidate_certs) in &prepared {
             if self.verify_signature_hash(sig, hasher, candidate_certs) {
@@ -1795,6 +1803,19 @@ pub(crate) mod tests {
         assert!(matches!(
             PgpVerifier::read_bounded_sig_bytes(FailReader, &unknown_sig_path),
             Err(PgpError::SignatureOpen { .. })
+        ));
+        assert!(matches!(
+            PgpVerifier::hash_package_stream(FailReader, "pkg.tar", &mut []),
+            Err(PgpError::PackageRead { .. })
+        ));
+        assert_eq!(verifier.matching_cleartext_certs(&[]).len(), 1);
+        let mut marker_bytes = Vec::new();
+        openpgp::Packet::Marker(openpgp::packet::Marker::default())
+            .serialize(&mut marker_bytes)
+            .expect("serialize marker packet");
+        assert!(matches!(
+            verifier.verify_memory(b"payload", &marker_bytes),
+            Err(PgpError::NoValidSignature)
         ));
 
         // Reject non-regular files (directories) and oversized (>16 MiB) keyrings.

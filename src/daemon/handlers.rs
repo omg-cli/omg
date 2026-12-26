@@ -310,6 +310,30 @@ enum CachedSearchKind {
     Debian,
 }
 
+impl CachedSearchKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Official => "Search",
+            Self::Debian => "Debian search",
+        }
+    }
+}
+
+#[expect(clippy::result_large_err)]
+fn unwrap_cached_search_results(
+    id: RequestId,
+    kind: CachedSearchKind,
+    outcome: Result<Vec<PackageInfo>, String>,
+) -> Result<Vec<PackageInfo>, Response> {
+    match outcome {
+        Ok(results) => Ok(results),
+        Err(error) => Err(internal_error(
+            id,
+            format!("{} task failed: {error}", kind.label()),
+        )),
+    }
+}
+
 async fn search_cached_index(
     state: &DaemonState,
     id: RequestId,
@@ -335,15 +359,11 @@ async fn search_cached_index(
     // Cache the full result set and serve truncated views per request limit.
     let index = state.index_snapshot();
     let cache_gen = state.cache_generation();
-    let mut results = search_index_blocking(Arc::clone(&index), query.clone())
-        .await
-        .map_err(|error| {
-            let label = match kind {
-                CachedSearchKind::Official => "Search",
-                CachedSearchKind::Debian => "Debian search",
-            };
-            internal_error(id, format!("{label} task failed: {error}"))
-        })?;
+    let mut results = unwrap_cached_search_results(
+        id,
+        kind,
+        search_index_blocking(Arc::clone(&index), query.clone()).await,
+    )?;
     if matches!(kind, CachedSearchKind::Debian) {
         for package in &mut results {
             package.source = WirePackageSource::Apt;
@@ -1055,5 +1075,97 @@ mod coverage_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cached_search_task_errors_include_kind_label() {
+        let ok = unwrap_cached_search_results(10, CachedSearchKind::Official, Ok(vec![]))
+            .expect("ok results pass through");
+        assert!(ok.is_empty());
+
+        let official_err = unwrap_cached_search_results(
+            11,
+            CachedSearchKind::Official,
+            Err("join boom".to_string()),
+        )
+        .expect_err("official search error must map to Response::Error");
+        assert!(matches!(
+            official_err,
+            Response::Error {
+                id: 11,
+                code: error_codes::INTERNAL_ERROR,
+                message,
+            } if message == "Search task failed: join boom"
+        ));
+
+        let debian_err = unwrap_cached_search_results(
+            12,
+            CachedSearchKind::Debian,
+            Err("join boom".to_string()),
+        )
+        .expect_err("debian search error must map to Response::Error");
+        assert!(matches!(
+            debian_err,
+            Response::Error {
+                id: 12,
+                code: error_codes::INTERNAL_ERROR,
+                message,
+            } if message == "Debian search task failed: join boom"
+        ));
+    }
+
+    #[cfg(feature = "arch")]
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn arch_debounced_refresh_index_succeeds_without_rebuilding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pm = Arc::new(crate::package_managers::mock::MockPackageManager::new_in(
+            "arch",
+            dir.path(),
+        ));
+        let state = Arc::new(
+            DaemonState::new_isolated(dir.path(), PackageIndex::empty(), pm).expect("state"),
+        );
+
+        let (started_tx, _started_rx) = std::sync::mpsc::channel();
+        let shutdown_started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = Arc::new(
+            crate::package_managers::alpm_worker::worker_with_shutdown_gate(
+                started_tx,
+                shutdown_started,
+                release_rx,
+            ),
+        );
+        // Release the mock worker's shutdown gate immediately so retirement during
+        // debounced backend refresh completes without blocking.
+        let _ = release_tx.send(());
+        {
+            let mut backends = super::super::state::write_lock(&state.system_backends);
+            *backends = SystemBackendAccess::Production {
+                alpm_worker: Some(worker),
+            };
+        }
+
+        let live_epoch = crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()
+            .expect("live ALPM epoch on Arch");
+        super::super::state::write_lock(&state.index).epoch = live_epoch;
+        state
+            .refresh_debounce
+            .record_completion(std::time::Instant::now());
+
+        let refresh_resp = handle_refresh_index(Arc::clone(&state), 93).await;
+        assert!(matches!(
+            refresh_resp,
+            Response::Success {
+                id: 93,
+                result: ResponseResult::IndexRefreshed { packages: 0 },
+            }
+        ));
+
+        state
+            .drain_native_backends(std::time::Duration::from_secs(5))
+            .await
+            .expect("drain live ALPM worker");
     }
 }

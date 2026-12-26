@@ -285,6 +285,12 @@ pub struct DaemonState {
     background_worker_failures: AtomicU64,
 }
 
+fn log_disk_cache_invalidation_outcome(outcome: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = outcome {
+        tracing::warn!("Disk cache invalidation task failed: {error}");
+    }
+}
+
 impl DaemonState {
     /// Clone the current immutable index snapshot without holding the read
     /// lock during searches.
@@ -771,17 +777,16 @@ impl DaemonState {
         let disk_cache_lock = Arc::clone(&self.disk_cache_lock);
         let persistent = self.persistent.clone();
         let fast_status_path = self.fast_status_path.get().cloned();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            Self::clear_disk_caches_locked(
-                &disk_cache_lock,
-                &persistent,
-                fast_status_path.as_deref(),
-            );
-        })
-        .await
-        {
-            tracing::warn!("Disk cache invalidation task failed: {error}");
-        }
+        log_disk_cache_invalidation_outcome(
+            tokio::task::spawn_blocking(move || {
+                Self::clear_disk_caches_locked(
+                    &disk_cache_lock,
+                    &persistent,
+                    fast_status_path.as_deref(),
+                );
+            })
+            .await,
+        );
         Ok(packages)
     }
 
@@ -1271,10 +1276,15 @@ mod tests {
             ),
         );
         let held_lease = Arc::clone(&worker);
-        let retired =
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish();
+        let retired = tracing::subscriber::with_default(subscriber, || {
             retire_alpm_worker_with_deadline(worker, std::time::Duration::from_millis(5), || {
                 std::thread::sleep(std::time::Duration::from_millis(2));
-            });
+            })
+        });
         assert!(
             !retired,
             "retirement must detach cleanly once deadline expires with held lease"
@@ -1338,5 +1348,20 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn disk_cache_invalidation_outcome_logs_join_error() {
+        let panic_err = tokio::task::spawn_blocking(|| -> () { panic!("disk cache boom") })
+            .await
+            .expect_err("panicking task must return JoinError");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_disk_cache_invalidation_outcome(Ok(()));
+            log_disk_cache_invalidation_outcome(Err(panic_err));
+        });
     }
 }

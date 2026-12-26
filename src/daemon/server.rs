@@ -205,6 +205,12 @@ fn persist_status_if_current(
     }
 }
 
+fn log_status_persist_outcome(outcome: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = outcome {
+        tracing::error!("Status persistence task panicked: {error}");
+    }
+}
+
 /// Compute `(request_deadline, handler_deadline)` within one combined timeout
 /// budget, reserving a bounded flush window (`min(1s, write_cap)`) so a timed-out
 /// request can still deliver its error envelope before `request_deadline`.
@@ -455,13 +461,12 @@ async fn run_with_status_path(
             // disk under `disk_cache_lock` on the blocking pool so `index`
             // RwLock is never held across `fsync` (Tokio docs: spawn_blocking).
             let state_persist = Arc::clone(state);
-            if let Err(error) = tokio::task::spawn_blocking(move || {
-                persist_status_if_current(&state_persist, &index, cache_gen, &res_arc);
-            })
-            .await
-            {
-                tracing::error!("Status persistence task panicked: {error}");
-            }
+            log_status_persist_outcome(
+                tokio::task::spawn_blocking(move || {
+                    persist_status_if_current(&state_persist, &index, cache_gen, &res_arc);
+                })
+                .await,
+            );
         }
 
         async fn maintain(
@@ -2629,5 +2634,40 @@ mod tests {
         while let Some(res) = connections.join_next().await {
             res.expect("client task joined");
         }
+    }
+
+    #[tokio::test]
+    async fn status_persist_outcome_logs_join_error() {
+        let panic_err = tokio::task::spawn_blocking(|| -> () { panic!("persist boom") })
+            .await
+            .expect_err("panicking task must return JoinError");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_status_persist_outcome(Ok(()));
+            super::log_status_persist_outcome(Err(panic_err));
+        });
+    }
+
+    #[tokio::test]
+    async fn retire_handler_fixture_reports_panic_and_timeout() {
+        let panicked: tokio::task::JoinHandle<Result<()>> =
+            tokio::spawn(async { panic!("fixture boom") });
+        let panic_err = retire_handler_fixture(panicked, Duration::from_secs(1))
+            .await
+            .expect_err("panicking fixture must return Err");
+        assert!(panic_err.to_string().contains("fixture boom"));
+
+        let stalled = tokio::spawn(std::future::pending::<Result<()>>());
+        let timeout_err = retire_handler_fixture(stalled, Duration::from_millis(1))
+            .await
+            .expect_err("stalled fixture must time out");
+        assert!(
+            timeout_err
+                .to_string()
+                .contains("handler fixture timed out")
+        );
     }
 }

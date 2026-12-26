@@ -242,8 +242,9 @@ fn oh_my_zsh_completions_dir(home: &Path) -> Option<PathBuf> {
         })?;
     let completions = omz_root.join("completions");
     if let Err(error) = fs::create_dir_all(&completions) {
+        let completions_display = completions.display();
         tracing::warn!(
-            path = %completions.display(),
+            path = %completions_display,
             %error,
             "Failed to create Oh My Zsh completions directory; falling back to ~/.zfunc"
         );
@@ -363,6 +364,9 @@ mod tests {
         );
         assert!("tcsh".parse::<CompletionShell>().is_err());
         assert!(generate_completions("tcsh", true).is_err());
+        for shell in ["bash", "zsh", "fish", "powershell", "pwsh", "elvish"] {
+            generate_completions(shell, true).unwrap();
+        }
     }
 
     #[test]
