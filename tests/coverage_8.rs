@@ -18,13 +18,8 @@
 //! NOTE for maintainers: `TempDir` cleanup races with the mock-server thread, and
 //! the server only observes EOF once the *client* drops its connection. Every
 //! test must therefore `drop(client)` before joining the captured-request handle.
-//!
-//! The single `unsafe` usage mirrors `tests/common/mod.rs`: scoped, documented
-//! process-environment writes inside an RAII guard, safe because every test
-//! touching them is `#[serial]`.
 
 #![cfg(unix)]
-#![expect(unsafe_code)]
 
 pub mod common;
 
@@ -43,43 +38,6 @@ use tempfile::TempDir;
 // Environment pinning
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// Pin the three environment variables every client entry point consults.
-///
-/// Returns prior values and restores them on drop; tests are `#[serial]`, so
-/// no other test in this binary observes intermediate state.
-struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-fn pin_env(vars: &[(&'static str, Option<&OsStr>)]) -> EnvGuard {
-    let mut saved = Vec::new();
-    // SAFETY: same justification as tests/common/mod.rs `init_test_env`: every
-    // caller runs under #[serial], so no other test thread observes intermediate
-    // state, and prior values are restored exactly once on guard drop.
-    unsafe {
-        for (key, value) in vars {
-            saved.push((*key, std::env::var_os(key)));
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-    EnvGuard(saved)
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: see `pin_env`; drop runs while the #[serial] lock is held.
-        unsafe {
-            for (key, previous) in &self.0 {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
 /// Run `f` with OMG_TEST_MODE / OMG_DISABLE_DAEMON / OMG_SOCKET_PATH pinned.
 ///
 /// `disable_daemon` and `test_mode` are set verbatim (`None` removes the var);
@@ -92,17 +50,19 @@ fn with_client_env<R>(
     socket_path: Option<&Path>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let _guard = pin_env(&[
-        ("OMG_DISABLE_DAEMON", disable_daemon.map(OsStr::new)),
-        ("OMG_TEST_MODE", test_mode.map(OsStr::new)),
-        (
-            "OMG_SOCKET_PATH",
-            socket_path.map(std::path::Path::as_os_str),
-        ),
-        // Keep telemetry quiet for the duration; restore afterwards.
-        ("OMG_DISABLE_TELEMETRY", Some(OsStr::new("1"))),
-    ]);
-    f()
+    temp_env::with_vars(
+        [
+            ("OMG_DISABLE_DAEMON", disable_daemon.map(OsStr::new)),
+            ("OMG_TEST_MODE", test_mode.map(OsStr::new)),
+            (
+                "OMG_SOCKET_PATH",
+                socket_path.map(std::path::Path::as_os_str),
+            ),
+            // Keep telemetry quiet for the duration; restore afterwards.
+            ("OMG_DISABLE_TELEMETRY", Some(OsStr::new("1"))),
+        ],
+        f,
+    )
 }
 
 /// Drive an async block on a dedicated single-threaded runtime.
@@ -508,12 +468,12 @@ fn native_audit_fix_dry_runs_preserve_unknown_scope_and_inert_advisory_text() {
         native_arch_fixture_available(),
         "real native Arch fixture required"
     );
-    let _colors = pin_env(&[("NO_COLOR", None)]);
-    for colors in ["never", "always"] {
-        for case in ["empty", "partial", "possible", "applicable"] {
-            let finding = matches!(case, "possible" | "applicable");
-            let identity = serde_json::json!({"name":"omg-security-fixture", "version":"1-1", "architecture":"x86_64"});
-            let audit: omg_lib::core::security::scan::SecurityAuditResult = serde_json::from_value(serde_json::json!({
+    temp_env::with_var_unset("NO_COLOR", || {
+        for colors in ["never", "always"] {
+            for case in ["empty", "partial", "possible", "applicable"] {
+                let finding = matches!(case, "possible" | "applicable");
+                let identity = serde_json::json!({"name":"omg-security-fixture", "version":"1-1", "architecture":"x86_64"});
+                let audit: omg_lib::core::security::scan::SecurityAuditResult = serde_json::from_value(serde_json::json!({
                 "coverage":{"status":"reported",
                     "assessed": if case=="applicable" {serde_json::json!([identity])} else {serde_json::json!([])},
                     "unassessed": if matches!(case,"partial"|"possible") {serde_json::json!([{"package":identity, "reason":"origin_unestablished"}])} else {serde_json::json!([])},
@@ -524,114 +484,117 @@ fn native_audit_fix_dry_runs_preserve_unknown_scope_and_inert_advisory_text() {
                     "applicability":if case=="possible" {"possible"} else {"applicable"},
                     "affected_installed":[identity]}]]])} else {serde_json::json!([])}
             })).expect("valid audit fixture");
-            let mut daemon = MockDaemon::spawn(Box::new(move |request| {
-                assert!(matches!(request, Request::SecurityAudit { .. }));
-                Some(echo_frame(
-                    request,
-                    &ResponseResult::SecurityAudit(audit.clone()),
-                ))
-            }));
-            let project = TestProject::new();
-            let root = project.pacman_root.path();
-            let database = root.join("db");
-            let local = database.join("local");
-            let sync = database.join("sync");
-            let cache = root.join("cache");
-            for path in [&local, &sync, &cache] {
-                std::fs::create_dir_all(path).expect("private native fixture directories");
-            }
-            std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("native database marker");
-            let conf = root.join("pacman.conf");
-            let configuration = format!(
-                "[options]\nRootDir = {}\nDBPath = {}\nCacheDir = {}\nLogFile = {}\nArchitecture = auto\nSigLevel = Required TrustedOnly\n",
-                root.display(),
-                database.display(),
-                cache.display(),
-                root.join("pacman.log").display()
-            );
-            std::fs::write(&conf, &configuration).expect("private native configuration");
-            let result = project.run_with_env(
-                &[
-                    "audit",
-                    "fix",
-                    "--dry-run",
-                    "--yes",
-                    "--min-severity",
-                    "high",
-                ],
-                &[
-                    ("OMG_TEST_MODE", "0"),
-                    ("OMG_DISABLE_DAEMON", "0"),
-                    ("OMG_COLORS", colors),
-                    ("RUST_LOG", "off"),
-                    (
-                        "OMG_SOCKET_PATH",
-                        daemon.socket_path.to_str().expect("socket path"),
-                    ),
-                    (
-                        "OMG_PACMAN_CONF",
-                        conf.to_str().expect("configuration path"),
-                    ),
-                    (
-                        "OMG_PACMAN_DB_DIR",
-                        database.to_str().expect("database path"),
-                    ),
-                    ("OMG_PACMAN_LOCAL_DIR", local.to_str().expect("local path")),
-                    ("OMG_PACMAN_SYNC_DIR", sync.to_str().expect("sync path")),
-                    ("OMG_PACMAN_CACHE_DIR", cache.to_str().expect("cache path")),
-                ],
-            );
-            drop(std::os::unix::net::UnixStream::connect(&daemon.socket_path));
-            assert_eq!(daemon.take_requests().len(), 1, "case={case}: {result:?}");
-            result.assert_success();
-            let text = console::strip_ansi_codes(&result.stdout);
-            assert_eq!(
-                text.contains("No vulnerabilities found in assessed packages!"),
-                case == "empty",
-                "{result:?}"
-            );
-            assert_eq!(
-                text.contains("advisory coverage is incomplete"),
-                case == "partial",
-                "{result:?}"
-            );
-            if finding {
-                assert!(text.contains("No packages can be auto-fixed"), "{result:?}");
-                assert!(
-                    text.contains("OMG-FIXTURE"),
-                    "advisory identity must remain visible: {result:?}"
+                let mut daemon = MockDaemon::spawn(Box::new(move |request| {
+                    assert!(matches!(request, Request::SecurityAudit { .. }));
+                    Some(echo_frame(
+                        request,
+                        &ResponseResult::SecurityAudit(audit.clone()),
+                    ))
+                }));
+                let project = TestProject::new();
+                let root = project.pacman_root.path();
+                let database = root.join("db");
+                let local = database.join("local");
+                let sync = database.join("sync");
+                let cache = root.join("cache");
+                for path in [&local, &sync, &cache] {
+                    std::fs::create_dir_all(path).expect("private native fixture directories");
+                }
+                std::fs::write(local.join("ALPM_DB_VERSION"), "9\n")
+                    .expect("native database marker");
+                let conf = root.join("pacman.conf");
+                let configuration = format!(
+                    "[options]\nRootDir = {}\nDBPath = {}\nCacheDir = {}\nLogFile = {}\nArchitecture = auto\nSigLevel = Required TrustedOnly\n",
+                    root.display(),
+                    database.display(),
+                    cache.display(),
+                    root.join("pacman.log").display()
                 );
+                std::fs::write(&conf, &configuration).expect("private native configuration");
+                let result = project.run_with_env(
+                    &[
+                        "audit",
+                        "fix",
+                        "--dry-run",
+                        "--yes",
+                        "--min-severity",
+                        "high",
+                    ],
+                    &[
+                        ("OMG_TEST_MODE", "0"),
+                        ("OMG_DISABLE_DAEMON", "0"),
+                        ("OMG_COLORS", colors),
+                        ("RUST_LOG", "off"),
+                        (
+                            "OMG_SOCKET_PATH",
+                            daemon.socket_path.to_str().expect("socket path"),
+                        ),
+                        (
+                            "OMG_PACMAN_CONF",
+                            conf.to_str().expect("configuration path"),
+                        ),
+                        (
+                            "OMG_PACMAN_DB_DIR",
+                            database.to_str().expect("database path"),
+                        ),
+                        ("OMG_PACMAN_LOCAL_DIR", local.to_str().expect("local path")),
+                        ("OMG_PACMAN_SYNC_DIR", sync.to_str().expect("sync path")),
+                        ("OMG_PACMAN_CACHE_DIR", cache.to_str().expect("cache path")),
+                    ],
+                );
+                drop(std::os::unix::net::UnixStream::connect(&daemon.socket_path));
+                assert_eq!(daemon.take_requests().len(), 1, "case={case}: {result:?}");
+                result.assert_success();
+                let text = console::strip_ansi_codes(&result.stdout);
                 assert_eq!(
-                    text.contains("manual package-source review"),
-                    case == "possible",
+                    text.contains("No vulnerabilities found in assessed packages!"),
+                    case == "empty",
                     "{result:?}"
                 );
-                assert!(
-                    !result.stdout.contains("\u{1b}]"),
-                    "remote advisory text must remain inert: {result:?}"
+                assert_eq!(
+                    text.contains("advisory coverage is incomplete"),
+                    case == "partial",
+                    "{result:?}"
                 );
-                assert!(
-                    !result.stdout.contains('\u{7}'),
-                    "remote advisory text must not ring a bell: {result:?}"
+                if finding {
+                    assert!(text.contains("No packages can be auto-fixed"), "{result:?}");
+                    assert!(
+                        text.contains("OMG-FIXTURE"),
+                        "advisory identity must remain visible: {result:?}"
+                    );
+                    assert_eq!(
+                        text.contains("manual package-source review"),
+                        case == "possible",
+                        "{result:?}"
+                    );
+                    assert!(
+                        !result.stdout.contains("\u{1b}]"),
+                        "remote advisory text must remain inert: {result:?}"
+                    );
+                    assert!(
+                        !result.stdout.contains('\u{7}'),
+                        "remote advisory text must not ring a bell: {result:?}"
+                    );
+                }
+                assert_eq!(
+                    std::fs::read_to_string(&conf).expect("preserved configuration"),
+                    configuration
                 );
+                assert_eq!(
+                    std::fs::read_to_string(local.join("ALPM_DB_VERSION"))
+                        .expect("preserved database"),
+                    "9\n"
+                );
+                assert_eq!(std::fs::read_dir(&local).expect("local entries").count(), 1);
+                assert_eq!(std::fs::read_dir(&sync).expect("sync entries").count(), 0);
+                assert!(
+                    !database.join("db.lck").exists(),
+                    "dry run must not acquire a package transaction lock"
+                );
+                project.close_checked();
             }
-            assert_eq!(
-                std::fs::read_to_string(&conf).expect("preserved configuration"),
-                configuration
-            );
-            assert_eq!(
-                std::fs::read_to_string(local.join("ALPM_DB_VERSION")).expect("preserved database"),
-                "9\n"
-            );
-            assert_eq!(std::fs::read_dir(&local).expect("local entries").count(), 1);
-            assert_eq!(std::fs::read_dir(&sync).expect("sync entries").count(), 0);
-            assert!(
-                !database.join("db.lck").exists(),
-                "dry run must not acquire a package transaction lock"
-            );
-            project.close_checked();
         }
-    }
+    });
 }
 
 #[test]
@@ -682,26 +645,26 @@ fn audit_scan_cli_reports_findings_and_refuses_false_clean_daemon_results() {
     use omg_lib::core::security::scan::{
         AdvisorySeverity, FindingApplicability, SecurityAuditResult,
     };
-    let _colors = pin_env(&[("NO_COLOR", None)]);
-    let identity = serde_json::json!({"name":"fixture\u{1b}]52;c;PKG\u{7}","version":"1-1","architecture":null});
-    let findings = serde_json::json!([["fixture\u{1b}]52;c;PKG\u{7}", [
-        {"id":"CVE-2026-1234\u{1b}]52;c;ID\u{7}", "summary":"issue\u{1b}]52;c;SUMMARY\u{7}", "score":"9.8", "applicability":FindingApplicability::Applicable,"affected_installed":[identity]},
-        {"id":"CVE-2026-1235", "summary":"published severity", "advisory_severity":AdvisorySeverity::Important,"affected_installed":[identity]},
-        {"id":"CVE-2026-1236", "summary":"possible issue", "applicability":FindingApplicability::Possible,"affected_installed":[identity]}
-    ]]]);
-    for colors in ["never", "always"] {
-        for case in [
-            "findings",
-            "fail-on-findings",
-            "empty",
-            "partial",
-            "false-clean",
-            "legacy-unreported",
-            "daemon-unavailable",
-        ] {
-            let partial = case == "partial";
-            let has_findings = matches!(case, "findings" | "fail-on-findings" | "false-clean");
-            let audit: SecurityAuditResult = serde_json::from_value(serde_json::json!({
+    temp_env::with_var_unset("NO_COLOR", || {
+        let identity = serde_json::json!({"name":"fixture\u{1b}]52;c;PKG\u{7}","version":"1-1","architecture":null});
+        let findings = serde_json::json!([["fixture\u{1b}]52;c;PKG\u{7}", [
+            {"id":"CVE-2026-1234\u{1b}]52;c;ID\u{7}", "summary":"issue\u{1b}]52;c;SUMMARY\u{7}", "score":"9.8", "applicability":FindingApplicability::Applicable,"affected_installed":[identity]},
+            {"id":"CVE-2026-1235", "summary":"published severity", "advisory_severity":AdvisorySeverity::Important,"affected_installed":[identity]},
+            {"id":"CVE-2026-1236", "summary":"possible issue", "applicability":FindingApplicability::Possible,"affected_installed":[identity]}
+        ]]]);
+        for colors in ["never", "always"] {
+            for case in [
+                "findings",
+                "fail-on-findings",
+                "empty",
+                "partial",
+                "false-clean",
+                "legacy-unreported",
+                "daemon-unavailable",
+            ] {
+                let partial = case == "partial";
+                let has_findings = matches!(case, "findings" | "fail-on-findings" | "false-clean");
+                let audit: SecurityAuditResult = serde_json::from_value(serde_json::json!({
                 "coverage": if case == "legacy-unreported" { serde_json::json!({"status":"unreported"}) } else { serde_json::json!({ "status":"reported", "assessed":if has_findings {serde_json::json!([identity])} else {serde_json::json!([])}, "sources":if has_findings {serde_json::json!([{"kind":"osv","ecosystem":"Arch Linux:fixture"}])} else {serde_json::json!([])},
                     "unassessed": if partial { serde_json::json!([{
                         "package":{"name":"custom","version":"1-1","architecture":null},
@@ -712,112 +675,118 @@ fn audit_scan_cli_reports_findings_and_refuses_false_clean_daemon_results() {
                 "high_severity": if has_findings && case != "false-clean" {2} else {0},
                 "vulnerabilities": if has_findings {findings.clone()} else {serde_json::json!([])}
             })).expect("valid audit wire shape");
-            let mut daemon = MockDaemon::spawn(Box::new(move |request| {
-                assert!(matches!(request, Request::SecurityAudit { .. }));
-                Some(echo_frame(
-                    request,
-                    &ResponseResult::SecurityAudit(audit.clone()),
-                ))
-            }));
-            let project = TestProject::new();
-            let missing_conf = project.pacman_root.path().join("missing-pacman.conf");
-            let missing_socket = project.path().join("missing.sock");
-            let socket = if case == "daemon-unavailable" {
-                &missing_socket
-            } else {
-                &daemon.socket_path
-            };
-            let mut args = vec!["audit", "scan"];
-            if case == "fail-on-findings" {
-                args.push("--fail-on-findings");
-            }
-            let result = project.run_with_env(
-                &args,
-                &[
-                    ("OMG_TEST_MODE", "0"),
-                    ("OMG_DISABLE_DAEMON", "0"),
-                    (
-                        "OMG_SOCKET_PATH",
-                        socket.to_str().expect("UTF-8 fixture path"),
-                    ),
-                    ("OMG_COLORS", colors),
-                    // Force native HTTPS lookups offline even on a healthy Debian host.
-                    ("HTTPS_PROXY", "http://127.0.0.1:0"),
-                    ("https_proxy", "http://127.0.0.1:0"),
-                    ("NO_PROXY", ""),
-                    ("no_proxy", ""),
-                    ("RUST_LOG", if colors == "always" { "warn" } else { "off" }),
-                    (
-                        "OMG_PACMAN_CONF",
-                        missing_conf.to_str().expect("UTF-8 fixture path"),
-                    ),
-                ],
-            );
-            // Wake the private accept loop if the CLI failed before connecting.
-            drop(std::os::unix::net::UnixStream::connect(&daemon.socket_path));
-            let requests = daemon.take_requests();
-            assert_eq!(
-                requests.len(),
-                usize::from(case != "daemon-unavailable"),
-                "case={case}: {result:?}"
-            );
-            let text = console::strip_ansi_codes(&result.stdout);
-            assert_eq!(
-                result.success,
-                !matches!(
-                    case,
-                    "fail-on-findings" | "false-clean" | "legacy-unreported" | "daemon-unavailable"
-                ),
-                "case={case}: {result:?}"
-            );
-            assert_eq!(
-                text.contains("No vulnerabilities found in assessed packages."),
-                case == "empty",
-                "case={case}: {result:?}"
-            );
-            if case == "false-clean" {
-                assert!(result.stderr.contains("mismatch"), "{result:?}");
-            } else if matches!(case, "legacy-unreported" | "daemon-unavailable") {
-                assert_eq!(
-                    result
-                        .stderr
-                        .contains("Daemon audit omitted coverage; using the native audit instead"),
-                    case == "legacy-unreported" && colors == "always",
-                    "explicit logging mode must control fallback diagnostics: {result:?}"
-                );
-                assert!(
-                    !result.stderr.is_empty(),
-                    "missing native evidence must explain the refusal"
-                );
-                assert!(
-                    !missing_conf.exists(),
-                    "read-only fallback must preserve the missing configuration"
-                );
-            } else if has_findings {
-                assert!(text.contains("Found 3 vulnerabilities (2 high severity)"));
-                assert!(text.contains("[Score: 9.8]"));
-                assert!(text.contains("[Advisory severity: Important]"));
-                assert_eq!(
-                    text.matches("[possible match; applicability unverified]")
-                        .count(),
-                    2
-                );
-                for marker in ["PKG", "ID", "SUMMARY"] {
-                    assert!(text.contains(marker));
+                let mut daemon = MockDaemon::spawn(Box::new(move |request| {
+                    assert!(matches!(request, Request::SecurityAudit { .. }));
+                    Some(echo_frame(
+                        request,
+                        &ResponseResult::SecurityAudit(audit.clone()),
+                    ))
+                }));
+                let project = TestProject::new();
+                let missing_conf = project.pacman_root.path().join("missing-pacman.conf");
+                let missing_socket = project.path().join("missing.sock");
+                let socket = if case == "daemon-unavailable" {
+                    &missing_socket
+                } else {
+                    &daemon.socket_path
+                };
+                let mut args = vec!["audit", "scan"];
+                if case == "fail-on-findings" {
+                    args.push("--fail-on-findings");
                 }
-                assert!(!result.stdout.contains("\u{1b}]"));
-                assert!(!result.stdout.contains('\u{7}'));
-                assert_eq!(result.stdout.contains('\u{1b}'), colors == "always");
-            } else if partial {
-                let stderr_text = console::strip_ansi_codes(&result.stderr);
-                assert!(stderr_text.contains("1 package(s) with unknown coverage"));
-                assert!(
-                    text.contains("No findings were reported; advisory coverage is incomplete.")
+                let result = project.run_with_env(
+                    &args,
+                    &[
+                        ("OMG_TEST_MODE", "0"),
+                        ("OMG_DISABLE_DAEMON", "0"),
+                        (
+                            "OMG_SOCKET_PATH",
+                            socket.to_str().expect("UTF-8 fixture path"),
+                        ),
+                        ("OMG_COLORS", colors),
+                        // Force native HTTPS lookups offline even on a healthy Debian host.
+                        ("HTTPS_PROXY", "http://127.0.0.1:0"),
+                        ("https_proxy", "http://127.0.0.1:0"),
+                        ("NO_PROXY", ""),
+                        ("no_proxy", ""),
+                        ("RUST_LOG", if colors == "always" { "warn" } else { "off" }),
+                        (
+                            "OMG_PACMAN_CONF",
+                            missing_conf.to_str().expect("UTF-8 fixture path"),
+                        ),
+                    ],
                 );
+                // Wake the private accept loop if the CLI failed before connecting.
+                drop(std::os::unix::net::UnixStream::connect(&daemon.socket_path));
+                let requests = daemon.take_requests();
+                assert_eq!(
+                    requests.len(),
+                    usize::from(case != "daemon-unavailable"),
+                    "case={case}: {result:?}"
+                );
+                let text = console::strip_ansi_codes(&result.stdout);
+                assert_eq!(
+                    result.success,
+                    !matches!(
+                        case,
+                        "fail-on-findings"
+                            | "false-clean"
+                            | "legacy-unreported"
+                            | "daemon-unavailable"
+                    ),
+                    "case={case}: {result:?}"
+                );
+                assert_eq!(
+                    text.contains("No vulnerabilities found in assessed packages."),
+                    case == "empty",
+                    "case={case}: {result:?}"
+                );
+                if case == "false-clean" {
+                    assert!(result.stderr.contains("mismatch"), "{result:?}");
+                } else if matches!(case, "legacy-unreported" | "daemon-unavailable") {
+                    assert_eq!(
+                        result.stderr.contains(
+                            "Daemon audit omitted coverage; using the native audit instead"
+                        ),
+                        case == "legacy-unreported" && colors == "always",
+                        "explicit logging mode must control fallback diagnostics: {result:?}"
+                    );
+                    assert!(
+                        !result.stderr.is_empty(),
+                        "missing native evidence must explain the refusal"
+                    );
+                    assert!(
+                        !missing_conf.exists(),
+                        "read-only fallback must preserve the missing configuration"
+                    );
+                } else if has_findings {
+                    assert!(text.contains("Found 3 vulnerabilities (2 high severity)"));
+                    assert!(text.contains("[Score: 9.8]"));
+                    assert!(text.contains("[Advisory severity: Important]"));
+                    assert_eq!(
+                        text.matches("[possible match; applicability unverified]")
+                            .count(),
+                        2
+                    );
+                    for marker in ["PKG", "ID", "SUMMARY"] {
+                        assert!(text.contains(marker));
+                    }
+                    assert!(!result.stdout.contains("\u{1b}]"));
+                    assert!(!result.stdout.contains('\u{7}'));
+                    assert_eq!(result.stdout.contains('\u{1b}'), colors == "always");
+                } else if partial {
+                    let stderr_text = console::strip_ansi_codes(&result.stderr);
+                    assert!(stderr_text.contains("1 package(s) with unknown coverage"));
+                    assert!(
+                        text.contains(
+                            "No findings were reported; advisory coverage is incomplete."
+                        )
+                    );
+                }
+                project.close_checked();
             }
-            project.close_checked();
         }
-    }
+    });
 }
 
 /// Contract: a Success response carrying a foreign id is rejected with the

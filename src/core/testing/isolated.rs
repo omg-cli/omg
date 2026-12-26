@@ -1,12 +1,12 @@
 /// Runs process-wide fixture mutations outside the parallel parent harness.
 #[cfg(test)]
-pub(crate) fn run_isolated_test(name: &str) -> bool {
+pub fn run_isolated_test(name: &str) -> bool {
     run_isolated_test_with_timeout(name, std::time::Duration::from_secs(20))
 }
 
 /// Run an isolated test with a caller-selected total deadline.
 #[cfg(test)]
-pub(crate) fn run_isolated_test_with_timeout(name: &str, timeout: std::time::Duration) -> bool {
+pub fn run_isolated_test_with_timeout(name: &str, timeout: std::time::Duration) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};

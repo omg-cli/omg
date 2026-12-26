@@ -371,13 +371,12 @@ def fedora_source_tests():
             'unaccounted Fedora source test')
     common = Path('tests/common/mod.rs').read_text()
     helper_tests = re.findall(pattern, common)
-    require(helper_tests == [('', 'explicit_timeout_overrides_inherited_timeout')],
+    require(helper_tests == [],
             'unreviewed Fedora helper tests')
     require(len(helper_tests) == len(re.findall(r'#\[(?:test|tokio::test)\]', common)),
             'unaccounted Fedora helper test')
     require(not re.search(r'#\[(?:test|tokio::test)\]', Path('tests/platform_semantics.rs').read_text()),
             'unreviewed Fedora platform helper tests')
-    declared['common::tests::explicit_timeout_overrides_inherited_timeout'] = False
     return declared
 
 
