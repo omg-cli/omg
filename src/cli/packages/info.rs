@@ -1050,12 +1050,14 @@ mod tests {
         use std::io::Write as _;
 
         let (_dir, root, db) = super::super::test_support::create_alpm_fixture();
-        let mut core_db = flate2::write::GzEncoder::new(
-            std::fs::File::create(db.join("sync/core.db"))?,
-            flate2::Compression::fast(),
-        );
-        core_db.write_all(&[0u8; 1024])?;
-        core_db.finish()?;
+        for repo in ["core", "extra", "multilib"] {
+            let mut sync_db = flate2::write::GzEncoder::new(
+                std::fs::File::create(db.join(format!("sync/{repo}.db")))?,
+                flate2::Compression::fast(),
+            );
+            sync_db.write_all(&[0u8; 1024])?;
+            sync_db.finish()?;
+        }
         let data_dir = tempfile::tempdir()?;
         let pacman_conf = data_dir.path().join("pacman.conf");
         std::fs::write(
