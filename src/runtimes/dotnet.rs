@@ -9,8 +9,10 @@ use super::common::{
     download_with_progress_sha512, make_staged_executable, normalize_version, parse_sha512_digest,
     print_already_installed, print_installed, print_using, remove_file_best_effort,
 };
+use crate::cli::style;
 use crate::core::http::BoundedResponseExt;
-use crate::{cli::style, core::http::download_client};
+#[cfg(test)]
+use crate::core::http::download_client;
 
 const DOTNET_RELEASE_INDEX_URL: &str =
     "https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json";
@@ -24,6 +26,7 @@ pub(crate) type DotnetVersion = super::common::ReleaseVersion;
 pub(crate) struct DotnetManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
+    #[cfg(test)]
     client: reqwest::Client,
     #[cfg(test)]
     use_custom_client: bool,
@@ -34,6 +37,7 @@ impl DotnetManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/dotnet"),
+            #[cfg(test)]
             client: download_client().clone(),
             #[cfg(test)]
             use_custom_client: false,
@@ -175,7 +179,7 @@ impl DotnetManager {
         println!("{} Downloading {filename}...", style::informative("→"));
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(filename);
-        download_with_progress_sha512(&self.client, &url, &download_path, &checksum).await?;
+        download_with_progress_sha512(&url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         let publisher = super::security::record_download(
@@ -271,18 +275,13 @@ super::common::impl_runtime_common!(DotnetManager);
 /// (`https://builds.dotnet.microsoft.com/dotnet/...`) with no port, credentials,
 /// query string, or fragment.
 fn validate_dotnet_url(raw_url: &str, kind: &str) -> Result<String> {
-    let url = reqwest::Url::parse(raw_url).with_context(|| format!("Invalid .NET {kind} URL"))?;
-    anyhow::ensure!(
-        url.scheme() == "https"
-            && url.host_str() == Some("builds.dotnet.microsoft.com")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.path().starts_with("/dotnet/"),
-        ".NET {kind} URL must be under https://builds.dotnet.microsoft.com/dotnet/"
-    );
+    let url = super::common::validate_pinned_https_url(
+        raw_url,
+        "builds.dotnet.microsoft.com",
+        Some("/dotnet/"),
+        false,
+        &format!(".NET {kind}"),
+    )?;
     Ok(url.into())
 }
 

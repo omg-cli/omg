@@ -775,7 +775,7 @@ impl RustManager {
             .context("Failed to create temporary Rust component directory")?;
         let download_path = download_dir.path().join(filename);
 
-        download_with_progress(&self.client, url, &download_path, &checksum).await?;
+        download_with_progress(url, &download_path, &checksum).await?;
         tracing::info!("{} Extracting {}...", style::informative("→"), component);
         tokio::task::spawn_blocking(move || {
             let _download_dir = download_dir;
@@ -1060,36 +1060,20 @@ fn manifest_component_target<'a>(
 
 /// Pin Rust distribution component downloads strictly to `https://static.rust-lang.org/dist/`.
 fn validate_rust_dist_url(raw_url: &str) -> Result<()> {
-    let url = reqwest::Url::parse(raw_url).context("Invalid Rust component download URL")?;
-    anyhow::ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "Rust component download URL must not contain credentials, query parameters, or fragments"
-    );
-    if crate::core::paths::test_mode()
-        && url.scheme() == "http"
-        && url.host_str().is_some_and(|host| {
-            let bare = host.trim_start_matches('[').trim_end_matches(']');
-            bare.eq_ignore_ascii_case("localhost")
-                || bare
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
-    {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        url.scheme() == "https"
-            && url.host_str() == Some("static.rust-lang.org")
-            && url.port().is_none()
-            && url.path().starts_with("/dist/")
-            && url
-                .path_segments()
+    let url = super::common::validate_pinned_https_url(
+        raw_url,
+        "static.rust-lang.org",
+        Some("/dist/"),
+        true,
+        "Rust component download",
+    )?;
+    if url.scheme() == "https" {
+        anyhow::ensure!(
+            url.path_segments()
                 .is_some_and(|mut segments| segments.all(|part| !part.is_empty() && part != "..")),
-        "Rust component download URL does not match the pinned static.rust-lang.org/dist/ origin"
-    );
+            "Rust component download URL does not match the pinned static.rust-lang.org/dist/ origin"
+        );
+    }
     Ok(())
 }
 
@@ -2491,14 +2475,10 @@ mod tests {
     async fn manifest_component_downloads_cannot_target_private_networks() -> Result<()> {
         let temp = TempDir::new()?;
         let dest = temp.path().join("evil.tar.xz");
-        let error = download_with_progress(
-            download_client(),
-            "http://192.168.1.5/evil.tar.xz",
-            &dest,
-            &"a".repeat(64),
-        )
-        .await
-        .expect_err("plain-HTTP private-network downloads must be refused");
+        let error =
+            download_with_progress("http://192.168.1.5/evil.tar.xz", &dest, &"a".repeat(64))
+                .await
+                .expect_err("plain-HTTP private-network downloads must be refused");
         assert!(error.to_string().contains("HTTPS"), "{error}");
         assert!(!dest.exists(), "nothing may be written for refused URLs");
         Ok(())

@@ -114,11 +114,15 @@ fn report(bytes: &[u8], requested: Option<&str>) -> Result<(Vec<Wheel>, Vec<Stri
             url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
             "Python artifact URL contains credentials or a fragment"
         );
-        let public = url.scheme() == "https"
-            && url.host_str() == Some("files.pythonhosted.org")
-            && url.port_or_known_default() == Some(443)
-            && url.query().is_none()
-            && !item.is_direct;
+        let public = !item.is_direct
+            && super::common::validate_pinned_https_url(
+                &item.download_info.url,
+                "files.pythonhosted.org",
+                None,
+                false,
+                "Python wheel",
+            )
+            .is_ok();
         let filename = url
             .path_segments()
             .and_then(Iterator::last)

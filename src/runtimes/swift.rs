@@ -106,9 +106,6 @@ fn map_os_release(distro_id: &str, version_id: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(test)]
-use super::common::os_release_field;
-
 /// Detect the Swift.org Ubuntu build for this host, bailing on anything
 /// without a published toolchain.
 fn ubuntu_release() -> Result<String> {
@@ -181,8 +178,8 @@ fn parse_swift_versions(releases: &[GithubRelease]) -> Vec<SwiftVersion> {
 /// Download into the install's private staging directory with the common
 /// bounded retry and validated range path. Integrity remains the caller's
 /// detached GPG verification before extraction.
-async fn download_file(client: &reqwest::Client, url: &str, dest: &Path) -> Result<()> {
-    download_to_temp_for_signature(client, url, dest)
+async fn download_file(url: &str, dest: &Path) -> Result<()> {
+    download_to_temp_for_signature(url, dest)
         .await?
         .persist(dest)
         .map_err(|error| error.error)
@@ -460,7 +457,7 @@ impl SwiftManager {
         let sig_path = downloads.path().join(&sig_filename);
         fs::write(&sig_path, &signature_bytes)
             .context("Failed to stage Swift detached signature")?;
-        download_file(&self.client, &url, &download_path).await?;
+        download_file(&url, &download_path).await?;
 
         let staging =
             verify_and_extract_tarball(&keyring, &download_path, &sig_path, &self.versions_dir)
@@ -848,8 +845,7 @@ mod tests {
                 );
                 Ok::<_, anyhow::Error>(())
             };
-            let client = reqwest::Client::new();
-            let download = download_file(&client, &url, &dest);
+            let download = download_file(&url, &dest);
             let (served, result) =
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
                     tokio::join!(server, download)
@@ -1118,14 +1114,6 @@ mod tests {
         assert_eq!(map_os_release("fedora", "42"), None);
         assert_eq!(map_os_release("arch", ""), None);
         assert_eq!(map_os_release("", ""), None);
-    }
-
-    #[test]
-    fn os_release_fields_parse_quoted_values() {
-        let content = "ID=ubuntu\nVERSION_ID=\"24.04\"\n";
-        assert_eq!(os_release_field(content, "ID"), "ubuntu");
-        assert_eq!(os_release_field(content, "VERSION_ID"), "24.04");
-        assert_eq!(os_release_field(content, "MISSING"), "");
     }
 
     #[test]

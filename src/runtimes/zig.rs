@@ -26,10 +26,7 @@ const ZIG_SIGNATURE_LIMIT: usize = 4 * 1024;
 const ZIG_SIGNATURE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Zig release version info (tarball URL and checksum come from the index).
-#[derive(Debug, Clone)]
-pub(crate) struct ZigVersion {
-    pub(crate) version: String,
-}
+pub(crate) type ZigVersion = super::common::ReleaseVersion;
 
 pub(crate) struct ZigManager {
     security: super::security::RuntimeSecurity,
@@ -114,7 +111,7 @@ impl ZigManager {
         println!("{} Downloading {filename}...", style::informative("→"));
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&filename);
-        download_with_progress(&self.client, url.as_str(), &download_path, &checksum).await?;
+        download_with_progress(url.as_str(), &download_path, &checksum).await?;
 
         let archive_path = download_path.clone();
         let publisher_key = self.publisher_key;
@@ -202,6 +199,7 @@ fn parse_zig_versions(index: &serde_json::Value) -> Vec<ZigVersion> {
             let parsed = semver::Version::parse(key).ok()?;
             parsed.pre.is_empty().then(|| ZigVersion {
                 version: key.clone(),
+                prerelease: false,
             })
         })
         .collect();
@@ -227,17 +225,13 @@ fn index_artifact(index: &serde_json::Value, version: &str, target: &str) -> Res
         .get("tarball")
         .and_then(serde_json::Value::as_str)
         .with_context(|| format!("Zig {version} {target} entry has no tarball URL"))?;
-    let url = reqwest::Url::parse(raw_url).context("Invalid Zig tarball URL")?;
-    anyhow::ensure!(
-        url.scheme() == "https"
-            && url.host_str() == Some("ziglang.org")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "Zig tarball URL must be on https://ziglang.org"
-    );
+    let url = super::common::validate_pinned_https_url(
+        raw_url,
+        "ziglang.org",
+        None,
+        false,
+        "Zig tarball",
+    )?;
     let filename = url.path().rsplit('/').next().unwrap_or_default();
     let (arch, os) = target.split_once('-').context("Invalid Zig target")?;
     let release = if version == "master" {
