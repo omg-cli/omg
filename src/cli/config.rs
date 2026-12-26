@@ -256,6 +256,7 @@ fn validate_at(config_file: &std::path::Path) -> Result<()> {
     println!();
 
     let mut issues = 0;
+    let mut schema_error: Option<anyhow::Error> = None;
 
     let safe_config_file = style::sanitize_terminal_text(&config_file.display().to_string());
     // Open once without following symlinks so dangling symlinks, non-regular
@@ -330,6 +331,7 @@ fn validate_at(config_file: &std::path::Path) -> Result<()> {
                     style::sanitize_terminal_text(&format!("{e:#}"))
                 );
                 issues += 1;
+                schema_error = Some(e);
             }
         }
     }
@@ -357,6 +359,11 @@ fn validate_at(config_file: &std::path::Path) -> Result<()> {
         println!("{} Configuration is valid!", style::success("✓"));
     } else {
         println!("{} Found {} issue(s)", style::warning("⚠"), issues);
+        if let Some(err) = schema_error {
+            return Err(err).context(format!(
+                "Configuration validation failed: {issues} issue(s)"
+            ));
+        }
         anyhow::bail!("Configuration validation failed: {issues} issue(s)");
     }
 

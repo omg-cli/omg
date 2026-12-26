@@ -529,7 +529,7 @@ def audit_contract(case, data, config, stdout):
         require(entries == [audit_entries()[2], audit_entries()[1]] and path.stat().st_mode & 0o777 == 0o600, 'audit export disregarded severity/order/limit/schema/privacy')
         require(str(Path.cwd() / path) in stdout and 'Export successful' in stdout, 'audit export omitted selected artifact')
     else:
-        require(re.findall(r'Fixture event number (\d)', stdout) == ['4', '3', '2'] and 'Showing 3 of 3 entries' in stdout, 'audit log displayed wrong selection/order/count')
+        require(re.findall(r'Fixture event number (\d)', stdout) == ['4', '3', '2'] and 'Showing 3 of 4 entries' in stdout, 'audit log displayed wrong selection/order/count')
         for entry in audit_entries()[1:]:
             require('[' + entry['severity'].upper() + '] PackageInstall - ' + entry['description'] in stdout and 'Resource: ' + entry['resource'] in stdout, 'audit log displayed wrong event/severity/resource')
 

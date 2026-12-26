@@ -768,7 +768,7 @@ mod dnf_integration {
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(daemon_socket)]
     fn full_status_accepts_a_live_fedora_daemon_reply_after_half_a_second() -> Result<()> {
         use omg_lib::daemon::protocol::{
             Request, Response, ResponseResult, StatusAdvisorySummary, StatusMetadata, encode_frame,
